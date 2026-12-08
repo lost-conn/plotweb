@@ -174,16 +174,17 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = 8439034…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = f9e7389…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `8439034` is the current tip of that branch: upstream `main` (23dc8cc) plus
-  our open upstream PR #3042 (`rinch::font::register_font`, which the desktop
-  build uses to register the Typography panel's downloaded fonts). Our earlier
-  PRs #836/#837/#838 landed upstream as #847/#846/#859. Repin every site above
+  `f9e7389` is the current tip of that branch: a merge whose tree is exactly
+  upstream `main` (01d6512), with nothing unmerged on top. Our PRs
+  #836/#837/#838 landed upstream as #847/#846/#859, and #3042
+  (`rinch::font::register_font`, which the desktop build uses to register the
+  Typography panel's downloaded fonts) as d627e68. Repin every site above
   as the `plotweb` branch advances; all sites must name the same rev.
 - **Collab coordinated upgrades:** rinch-editor-collab changes what it writes
   without moving its format tag, and an older peer is poisoned by what a newer one
@@ -191,7 +192,7 @@ source.
   rinch #1503/#1851 every newly inserted inline atom (`image`, `hard_break` /
   Shift+Enter) carries `@for`, and `blockquote`, `embed` and tables entered the
   scope (see rinch `docs/internals/editor.md`, "coordinated upgrade"). The
-  5ff256a → 8439034 bump leaves rinch-editor-collab and rinch-storage untouched;
+  5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
   stores an explicit `text_align: left` instead of leaving it unset. Server and
   SPA ship together, but a browser tab still running a pre-deploy bundle, or a

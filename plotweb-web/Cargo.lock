@@ -442,6 +442,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -842,6 +851,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1000,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "fontique"
 version = "0.12.0"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 dependencies = [
  "hashbrown 0.17.2",
  "libc",
@@ -2629,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "parlance"
 version = "0.1.1"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 dependencies = [
  "bytemuck",
 ]
@@ -2637,7 +2658,7 @@ dependencies = [
 [[package]]
 name = "parley"
 version = "0.12.0"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 dependencies = [
  "fontique",
  "hashbrown 0.17.2",
@@ -2650,7 +2671,7 @@ dependencies = [
 [[package]]
 name = "parley_data"
 version = "0.12.0"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 dependencies = [
  "icu_collections",
  "icu_properties",
@@ -2659,12 +2680,12 @@ dependencies = [
 [[package]]
 name = "parley_emoji"
 version = "0.12.0"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 
 [[package]]
 name = "parley_engine"
 version = "0.12.0"
-source = "git+https://github.com/joeleaver/parley-fork?rev=a95d78063bc05502327e384d9fdac927016d877a#a95d78063bc05502327e384d9fdac927016d877a"
+source = "git+https://github.com/joeleaver/parley-fork?rev=3f0748fb598fc40ed09a7447f960c22f992e41f9#3f0748fb598fc40ed09a7447f960c22f992e41f9"
 dependencies = [
  "fontique",
  "harfrust",
@@ -2886,6 +2907,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
 name = "polycool"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2907,6 +2934,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
 ]
 
 [[package]]
@@ -3227,13 +3266,15 @@ dependencies = [
 [[package]]
 name = "rinch"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
  "calloop-wayland-source",
+ "futures-util",
  "js-sys",
  "keyboard-types 0.7.0",
+ "libc",
  "log",
  "muda",
  "objc2 0.6.5",
@@ -3241,6 +3282,7 @@ dependencies = [
  "parley",
  "peniko",
  "png 0.17.16",
+ "pollster",
  "rinch-components",
  "rinch-core",
  "rinch-debug",
@@ -3250,19 +3292,23 @@ dependencies = [
  "rinch-editor-view",
  "rinch-macros",
  "rinch-platform",
+ "rinch-renderer",
  "rinch-spell",
  "rinch-theme",
  "rinch-words",
  "rustix",
  "serde_json",
  "softbuffer",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
+ "vello",
  "wasm-bindgen",
  "wayland-backend",
  "wayland-client",
  "web-sys",
+ "wgpu",
  "windows-sys 0.59.0",
  "winit",
  "x11rb 0.13.2",
@@ -3271,7 +3317,7 @@ dependencies = [
 [[package]]
 name = "rinch-android"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "android-activity",
  "base64 0.22.1",
@@ -3284,7 +3330,7 @@ dependencies = [
 [[package]]
 name = "rinch-clipboard"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "arboard",
  "js-sys",
@@ -3297,7 +3343,7 @@ dependencies = [
 [[package]]
 name = "rinch-components"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "rinch-core",
  "rinch-macros",
@@ -3309,7 +3355,7 @@ dependencies = [
 [[package]]
 name = "rinch-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -3319,7 +3365,7 @@ dependencies = [
 [[package]]
 name = "rinch-debug"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -3331,7 +3377,7 @@ dependencies = [
 [[package]]
 name = "rinch-dom"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -3340,6 +3386,7 @@ dependencies = [
  "bytemuck",
  "cssparser",
  "euclid",
+ "harfrust",
  "icu_properties",
  "icu_segmenter",
  "image",
@@ -3376,7 +3423,7 @@ dependencies = [
 [[package]]
 name = "rinch-editable"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "rinch-words",
 ]
@@ -3384,7 +3431,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-collab"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "rinch-editor-core",
  "thiserror 1.0.69",
@@ -3394,7 +3441,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "regex",
  "rinch-core",
@@ -3406,7 +3453,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-view"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "rinch-core",
  "rinch-editor-collab",
@@ -3417,7 +3464,7 @@ dependencies = [
 [[package]]
 name = "rinch-http"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "js-sys",
  "rinch-core",
@@ -3430,7 +3477,7 @@ dependencies = [
 [[package]]
 name = "rinch-macros"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3440,7 +3487,7 @@ dependencies = [
 [[package]]
 name = "rinch-platform"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "peniko",
  "vello",
@@ -3448,9 +3495,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinch-renderer"
+version = "0.1.0"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
+dependencies = [
+ "rinch-core",
+ "thiserror 1.0.69",
+ "tracing",
+ "vello",
+ "wgpu",
+]
+
+[[package]]
 name = "rinch-spell"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "dispatch2",
  "icu_normalizer",
@@ -3466,7 +3525,7 @@ dependencies = [
 [[package]]
 name = "rinch-storage"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "dirs",
  "js-sys",
@@ -3478,7 +3537,7 @@ dependencies = [
 [[package]]
 name = "rinch-tabler-icons"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "heck 0.5.0",
  "rinch-core",
@@ -3490,12 +3549,12 @@ dependencies = [
 [[package]]
 name = "rinch-theme"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 
 [[package]]
 name = "rinch-web"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "js-sys",
  "rinch",
@@ -3511,7 +3570,7 @@ dependencies = [
 [[package]]
 name = "rinch-words"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=8439034#8439034b7af472b3c79a434b90aee7e7a7d681df"
+source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
  "icu_segmenter",
  "regex",
@@ -4275,7 +4334,7 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.14.0"
-source = "git+https://github.com/joeleaver/taffy-fork?rev=c1b43f9a8967a12e37982875baf327d675ed133b#c1b43f9a8967a12e37982875baf327d675ed133b"
+source = "git+https://github.com/joeleaver/taffy-fork?rev=02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1#02d4ac22d65e7d3cdb8a92781b5050fa6ed18fb1"
 dependencies = [
  "arrayvec",
  "serde",
@@ -4500,6 +4559,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "pin-project-lite",
+ "tokio-macros",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4815,13 +4886,15 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "vello"
 version = "0.11.0"
-source = "git+https://github.com/joeleaver/vello-fork?rev=b800513d819ab7e7d78f0ac0501893280b6394cc#b800513d819ab7e7d78f0ac0501893280b6394cc"
+source = "git+https://github.com/joeleaver/vello-fork?rev=433e3e6e5a325e05bebcfe0e4b12cda07216b205#433e3e6e5a325e05bebcfe0e4b12cda07216b205"
 dependencies = [
  "bytemuck",
  "futures-intrusive",
  "log",
+ "naga",
  "peniko",
  "png 0.18.1",
+ "postcard",
  "skrifa",
  "static_assertions",
  "thiserror 2.0.21",
@@ -4833,7 +4906,7 @@ dependencies = [
 [[package]]
 name = "vello_encoding"
 version = "0.11.0"
-source = "git+https://github.com/joeleaver/vello-fork?rev=b800513d819ab7e7d78f0ac0501893280b6394cc#b800513d819ab7e7d78f0ac0501893280b6394cc"
+source = "git+https://github.com/joeleaver/vello-fork?rev=433e3e6e5a325e05bebcfe0e4b12cda07216b205#433e3e6e5a325e05bebcfe0e4b12cda07216b205"
 dependencies = [
  "bytemuck",
  "guillotiere",
@@ -4845,11 +4918,12 @@ dependencies = [
 [[package]]
 name = "vello_shaders"
 version = "0.11.0"
-source = "git+https://github.com/joeleaver/vello-fork?rev=b800513d819ab7e7d78f0ac0501893280b6394cc#b800513d819ab7e7d78f0ac0501893280b6394cc"
+source = "git+https://github.com/joeleaver/vello-fork?rev=433e3e6e5a325e05bebcfe0e4b12cda07216b205#433e3e6e5a325e05bebcfe0e4b12cda07216b205"
 dependencies = [
  "bytemuck",
  "log",
  "naga",
+ "postcard",
  "thiserror 2.0.21",
  "vello_encoding",
 ]
