@@ -1,0 +1,7 @@
+# Per-run state: generated demo password, session cookie, seeded ids, raw captures, built canvas.
+pass.txt
+cookies.txt
+ids.env
+out/
+canvas/
+.run/
