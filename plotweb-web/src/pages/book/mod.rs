@@ -573,13 +573,53 @@ pub fn book_page(book_id: String) -> NodeHandle {
         mousemove.forget();
     }
 
+    // ── Native (desktop) key shortcuts ──────────────────────────
+    // The block above is browser-only (`platform::window()` is `None` and
+    // `Closure::wrap` aborts off-wasm), which left the desktop app with no
+    // Escape-to-reveal, Ctrl+S or Ctrl+F at all — and, with the chrome faded,
+    // no way back to the dashboard. `on_app_key` is rinch's own window-level key
+    // listener: it hears every press nothing focused has consumed, and is
+    // released with this page's scope. Web keeps its `window` listener above
+    // (it also handles Enter-in-find via the DOM), so this is native-only.
+    #[cfg(not(target_arch = "wasm32"))]
+    rinch_core::on_app_key(move |e| {
+        // Same stale guard as `bail_if_stale!`, spelled out because that macro
+        // `return`s `()` and this closure answers a bool.
+        if PAGE_GEN.with(|g| g.get()) != page_gen || !active_pane.is_alive() {
+            return false;
+        }
+        if !e.is_down() {
+            return false;
+        }
+        let accel = e.ctrl || e.meta;
+        if accel && e.key.eq_ignore_ascii_case("s") {
+            if let BookPane::Editor(ref cid) = active_pane.get() {
+                save_content(cid.clone());
+            }
+            true
+        } else if accel && e.key.eq_ignore_ascii_case("f") {
+            panes::find::open(state, store, e.shift);
+            true
+        } else if e.key == "Escape" {
+            // Not consumed: Escape also dismisses popups and the like, which
+            // run after the app listeners.
+            if panes::find::is_open(state) {
+                panes::find::close(state);
+            }
+            stop_writing();
+            false
+        } else {
+            false
+        }
+    });
+
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/
     // IME/commands), and deliberately not for selection-only changes or for
     // `load_doc`, so opening a chapter can't re-trigger a save or a collapse.
-    // Registered outside the `window` guard above so the autosave half runs on
-    // native too (the collapse itself is a web-only visual affordance — native
-    // has no mouse-leaves-then-returns chrome to hide).
+    // Registered outside the `window` guard above so it runs on native too;
+    // the way back (Escape, edge reveal) is wired for native just above and on
+    // the workspace's `onmousemove`.
     chapter_handle.get().on_change(move || {
         bail_if_stale!();
         if matches!(active_pane.get(), BookPane::Editor(_)) {
@@ -1380,6 +1420,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
             div {
                 class: {move || if editor_writing.get() { "book-workspace is-writing" } else { "book-workspace" }},
+                // Edge-reveal for the faded chrome on desktop (web has its
+                // `window` mousemove listener). The workspace fills the window,
+                // so its move coordinates are viewport coordinates.
+                onmousemove: move || {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        bail_if_stale!();
+                        if !editor_writing.get() {
+                            return;
+                        }
+                        let ctx = rinch_core::events::get_click_context();
+                        if chrome_zone::in_reveal_zone(
+                            ctx.mouse_x as f64,
+                            ctx.mouse_y as f64,
+                            ctx.viewport_width as f64,
+                        ) {
+                            stop_writing();
+                        }
+                    }
+                },
                 // ── Backdrop for mobile sidebar ──
                 div {
                     class: {move || if store.sidebar_open.get() { "sidebar-backdrop open" } else { "sidebar-backdrop" }},
