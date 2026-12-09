@@ -830,7 +830,6 @@ pub(in crate::pages::book) fn render(
 ) -> NodeHandle {
     let BookState {
         find_open,
-        find_query,
         find_replace,
         find_match_case,
         find_whole_word,
@@ -841,7 +840,6 @@ pub(in crate::pages::book) fn render(
         ..
     } = state;
 
-    let rerun = move || schedule_search(state, store);
     // Every re-search the *author* asks for is refused mid-walk, for the reason
     // on `busy`. The walk's own final re-search calls `run_search` directly.
     let rerun_now = move || {
