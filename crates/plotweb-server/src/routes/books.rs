@@ -246,7 +246,7 @@ pub async fn update(
     // build cannot parse.
     let canonical = {
         let req = req.clone();
-        super::edit_cutover_structure(&state, &id, Vec::new(), move |s| {
+        super::edit_cutover_structure(&state, &id, move |s| {
             if let Some(title) = req.title {
                 s.title = title;
             }
@@ -265,7 +265,7 @@ pub async fn update(
             if let Some(rule) = req.span_rule {
                 s.span_rule = plotweb_crdt::span_rule_str(rule);
             }
-            Ok(())
+            Ok(Vec::new())
         })
         .await
     };

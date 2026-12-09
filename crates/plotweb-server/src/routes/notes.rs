@@ -251,18 +251,65 @@ pub(crate) async fn create_note_inner(
         .format("%Y-%m-%d %H:%M:%S")
         .to_string();
 
-    let n = state
+    let body = body.filter(|b| !b.trim().is_empty());
+
+    let Some(body) = body else {
+        // Canonical first (phase F, F2): filed into the book document's own tree, so
+        // nothing else in it is rewritten. Git follows as the mirror.
+        let canonical = {
+            let (id, title) = (id.clone(), title.to_string());
+            let (parent, color) = (parent_id.map(str::to_string), color.map(str::to_string));
+            super::edit_cutover_structure(state, book_id, move |s| {
+                if let Some(parent) = &parent
+                    && !s.has_note(parent)
+                {
+                    return Err("parent note not found".to_string());
+                }
+                s.add_note(&id, &title, parent.as_deref(), color.as_deref());
+                Ok(Vec::new())
+            })
+            .await
+        };
+        if let super::CanonicalWrite::Refused(e) = canonical {
+            return Err(e);
+        }
+        let created = state.books.create_note(book_id, &id, title, parent_id, color, &now).await;
+        if canonical.is_legacy() {
+            let n = created.map_err(|e| e.to_string())?;
+            super::apply_cutover_structure(state, book_id, &[]).await;
+            // A new note is lore — no span, no entity mark, no event parent, and an
+            // empty body, so no edges either. Facets only ever arrive by a later edit.
+            return Ok(git_note(book_id, n, &LinkIndex::new()));
+        }
+        // The note exists — the canonical document is the book — whether or not git
+        // took it (a parent filed on a device has not reached git yet, say).
+        let n = created.unwrap_or_else(|e| {
+            eprintln!("[cutover] book:{book_id}: note {id} is canonical, git will catch up: {e}");
+            plotweb_git::note::NoteData {
+                id: id.clone(),
+                title: title.to_string(),
+                content: String::new(),
+                color: color.map(str::to_string),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                span: None,
+                relative: None,
+                is_entity: false,
+                event_parent: None,
+                pinned: false,
+            }
+        });
+        return Ok(git_note(book_id, n, &LinkIndex::new()));
+    };
+
+    // With a body, git goes first: the body has to be stored (and projected) before
+    // the note is published into the structure, which is how a syncing client learns
+    // the id — see above.
+    state
         .books
         .create_note(book_id, &id, title, parent_id, color, &now)
         .await
         .map_err(|e| e.to_string())?;
-
-    let Some(body) = body.filter(|b| !b.trim().is_empty()) else {
-        super::apply_cutover_structure(state, book_id, &[]).await;
-        // A new note is lore — no span, no entity mark, no event parent, and an
-        // empty body, so no edges either. Facets only ever arrive by a later edit.
-        return Ok(git_note(book_id, n, &LinkIndex::new()));
-    };
 
     // Git first: it is the store every read falls back to.
     state
@@ -291,8 +338,20 @@ pub(crate) async fn create_note_inner(
     )
     .await;
     // Only now publish the note into the book's structure, with its link index derived
-    // from the body just written.
-    super::apply_cutover_structure_with_note_body(state, book_id, &id, body).await;
+    // from the body just written — as one edit to the canonical document.
+    let canonical = {
+        let (nid, title, body) = (id.clone(), title.to_string(), body.to_string());
+        let (parent, color) = (parent_id.map(str::to_string), color.map(str::to_string));
+        super::edit_cutover_structure(state, book_id, move |s| {
+            s.add_note(&nid, &title, parent.as_deref(), color.as_deref());
+            set_links(s, &nid, &body);
+            Ok(Vec::new())
+        })
+        .await
+    };
+    if canonical.is_legacy() {
+        super::apply_cutover_structure_with_note_body(state, book_id, &id, body).await;
+    }
 
     get_note_inner(state, book_id, &id)
         .await
@@ -356,10 +415,46 @@ pub(crate) async fn update_note_inner(
     let wrote_to_git =
         content.is_some() || req.title.is_some() || req.color.is_some() || !facets.is_empty();
 
+    // Title, colour, facets and — when a body came with the request — the link index
+    // derived from it are structure: canonical first (phase F, F2), as an edit to this
+    // one note. The body is used for its links even when sync owns it, because git has
+    // not seen this text yet and the canonical structure must not wait for it.
+    let touches_structure =
+        req.title.is_some() || req.color.is_some() || !facets.is_empty() || req.content.is_some();
+    let canonical = if touches_structure {
+        let nid = note_id.to_string();
+        let (title, color, body, facets) =
+            (req.title.clone(), req.color.clone(), req.content.clone(), facets.clone());
+        super::edit_cutover_structure(state, book_id, move |s| {
+            if !s.has_note(&nid) {
+                return Err("note not found".to_string());
+            }
+            if let Some(title) = title {
+                s.note_titles.insert(nid.clone(), title);
+            }
+            if let Some(color) = color {
+                s.note_colors.insert(nid.clone(), color);
+            }
+            apply_facets(s, &nid, facets);
+            if let Some(body) = body {
+                set_links(s, &nid, &body);
+            }
+            Ok(Vec::new())
+        })
+        .await
+    } else {
+        super::CanonicalWrite::Legacy
+    };
+    if let super::CanonicalWrite::Refused(e) = canonical {
+        return Err(e);
+    }
+    let structure_is_canonical = matches!(canonical, super::CanonicalWrite::Applied);
+
     // For color, if it's present in the request we pass Some(value), otherwise None (don't update)
     let color = req.color.as_ref().map(|c| Some(c.as_str()));
 
-    state
+    let mut wrote_to_git = wrote_to_git;
+    if let Err(e) = state
         .books
         .update_note(
             book_id,
@@ -370,7 +465,16 @@ pub(crate) async fn update_note_inner(
             facets.clone(),
         )
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        // Structure the canonical document has already taken is saved; git is the
+        // mirror and will catch up. A body git was meant to hold is still a failure.
+        if structure_is_canonical && content.is_none() {
+            eprintln!("[cutover] book:{book_id}: note {note_id} is canonical, git will catch up: {e}");
+            wrote_to_git = false;
+        } else {
+            return Err(e.to_string());
+        }
+    }
 
     // The canonical copy could not carry it: clear the claim, so the next write does
     // not stand down for a writer that cannot deliver.
@@ -406,15 +510,17 @@ pub(crate) async fn update_note_inner(
     //
     // The body is passed through rather than re-read, because when sync owns it git has
     // not seen this text yet and would yield the *previous* index.
-    match req.content.as_deref() {
-        Some(content) => {
-            super::apply_cutover_structure_with_note_body(state, book_id, note_id, content)
-                .await
+    if !structure_is_canonical {
+        match req.content.as_deref() {
+            Some(content) => {
+                super::apply_cutover_structure_with_note_body(state, book_id, note_id, content)
+                    .await
+            }
+            None if req.title.is_some() || req.color.is_some() || !facets.is_empty() => {
+                super::apply_cutover_structure(state, book_id, &[]).await
+            }
+            None => {}
         }
-        None if req.title.is_some() || req.color.is_some() || !facets.is_empty() => {
-            super::apply_cutover_structure(state, book_id, &[]).await
-        }
-        None => {}
     }
 
     let mut receipt = SaveReceipt {
@@ -439,16 +545,28 @@ pub async fn delete(
         );
     }
 
-    if let Err(e) = state.books.delete_note(&book_id, &note_id).await {
-        eprintln!("Failed to delete note: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to delete note" })),
-        );
-    }
     // As with chapters: removal from the tree is the deletion (§D7), and stated rather
-    // than inferred from git's silence.
-    super::apply_cutover_structure(&state, &book_id, &[note_id.clone()]).await;
+    // than inferred from absence. Git deletes the whole subtree, so the canonical edit
+    // does too — including notes filed under this one on a device git has not seen.
+    let canonical = {
+        let nid = note_id.clone();
+        super::edit_cutover_structure(&state, &book_id, move |s| Ok(s.remove_note_subtree(&nid)))
+            .await
+    };
+
+    if let Err(e) = state.books.delete_note(&book_id, &note_id).await {
+        if canonical.is_legacy() {
+            eprintln!("Failed to delete note: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to delete note" })),
+            );
+        }
+        eprintln!("[cutover] book:{book_id}: note {note_id} deleted canonically, git will catch up: {e}");
+    }
+    if canonical.is_legacy() {
+        super::apply_cutover_structure(&state, &book_id, &[note_id.clone()]).await;
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -492,12 +610,110 @@ pub(crate) async fn move_note_inner(
     new_parent_id: Option<&str>,
     index: usize,
 ) -> Result<(), plotweb_git::error::GitStoreError> {
-    state
-        .books
-        .move_note(book_id, note_id, new_parent_id, index)
-        .await?;
-    super::apply_cutover_structure(state, book_id, &[]).await;
+    use plotweb_git::error::GitStoreError;
+    let canonical = {
+        let (nid, parent) = (note_id.to_string(), new_parent_id.map(str::to_string));
+        super::edit_cutover_structure(state, book_id, move |s| {
+            if let Some(parent) = &parent
+                && !s.has_note(parent)
+            {
+                return Err(MOVE_NO_PARENT.to_string());
+            }
+            match s.move_note(&nid, parent.as_deref(), index) {
+                Ok(()) => Ok(Vec::new()),
+                Err(plotweb_crdt::MoveError::IntoOwnSubtree) => Err(MOVE_CIRCULAR.to_string()),
+                Err(plotweb_crdt::MoveError::NoSuchNote) => Err(MOVE_NO_NOTE.to_string()),
+            }
+        })
+        .await
+    };
+    match &canonical {
+        super::CanonicalWrite::Refused(e) if e == MOVE_CIRCULAR => {
+            return Err(GitStoreError::CircularReference);
+        }
+        super::CanonicalWrite::Refused(e) if e == MOVE_NO_PARENT => {
+            return Err(GitStoreError::NoteNotFound(new_parent_id.unwrap_or_default().to_string()));
+        }
+        super::CanonicalWrite::Refused(_) => {
+            return Err(GitStoreError::NoteNotFound(note_id.to_string()));
+        }
+        _ => {}
+    }
+
+    let moved = state.books.move_note(book_id, note_id, new_parent_id, index).await;
+    if canonical.is_legacy() {
+        moved?;
+        super::apply_cutover_structure(state, book_id, &[]).await;
+    } else if let Err(e) = moved {
+        eprintln!("[cutover] book:{book_id}: note {note_id} moved canonically, git will catch up: {e}");
+    }
     Ok(())
+}
+
+const MOVE_CIRCULAR: &str = "cannot move note into its own subtree";
+const MOVE_NO_PARENT: &str = "parent note not found";
+const MOVE_NO_NOTE: &str = "note not found";
+
+/// Record `body`'s link index for one note, resolved against the structure's titles.
+/// An empty index is stored as no entry, as a projection would.
+fn set_links(s: &mut plotweb_crdt::BookStructure, note_id: &str, body: &str) {
+    let links = extract_note_links_in(body, &s.link_index());
+    if links.is_empty() {
+        s.note_links.remove(note_id);
+    } else {
+        s.note_links.insert(note_id.to_string(), links);
+    }
+}
+
+/// A facet patch, applied to the stored structure the way `plotweb_git` applies it to a
+/// note file: absent leaves a facet alone, `null` clears it, a value sets it.
+fn apply_facets(
+    s: &mut plotweb_crdt::BookStructure,
+    note_id: &str,
+    facets: plotweb_git::note::NoteFacetPatch,
+) {
+    let id = note_id.to_string();
+    match facets.span {
+        Some(Some(span)) => {
+            s.note_spans.insert(id.clone(), span);
+        }
+        Some(None) => {
+            s.note_spans.remove(&id);
+        }
+        None => {}
+    }
+    match facets.relative {
+        Some(Some(relative)) => {
+            s.note_relatives.insert(id.clone(), relative);
+        }
+        Some(None) => {
+            s.note_relatives.remove(&id);
+        }
+        None => {}
+    }
+    match facets.event_parent {
+        Some(Some(parent)) => {
+            s.note_event_parents.insert(id.clone(), parent);
+        }
+        Some(None) => {
+            s.note_event_parents.remove(&id);
+        }
+        None => {}
+    }
+    if let Some(entity) = facets.is_entity {
+        if entity {
+            s.note_entities.insert(id.clone());
+        } else {
+            s.note_entities.remove(&id);
+        }
+    }
+    if let Some(pinned) = facets.pinned {
+        if pinned {
+            s.note_pinned.insert(id);
+        } else {
+            s.note_pinned.remove(&id);
+        }
+    }
 }
 
 pub async fn update_tree(
@@ -519,14 +735,31 @@ pub async fn update_tree(
         collapsed: req.tree.collapsed,
     };
 
+    // Canonical first (phase F, F2). A tree from a client a sync behind can omit notes
+    // another device has filed since; `replace_note_tree` keeps those where they were
+    // rather than leaving them in the book but filed nowhere.
+    let canonical = {
+        let tree = tree.clone();
+        super::edit_cutover_structure(&state, &book_id, move |s| {
+            s.replace_note_tree(tree.root_order, tree.children, tree.collapsed);
+            Ok(Vec::new())
+        })
+        .await
+    };
+
     if let Err(e) = state.books.update_note_tree(&book_id, &tree).await {
-        eprintln!("Failed to update note tree: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to save note tree" })),
-        );
+        if canonical.is_legacy() {
+            eprintln!("Failed to update note tree: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to save note tree" })),
+            );
+        }
+        eprintln!("[cutover] book:{book_id}: note tree is canonical, git will catch up: {e}");
     }
-    super::apply_cutover_structure(&state, &book_id, &[]).await;
+    if canonical.is_legacy() {
+        super::apply_cutover_structure(&state, &book_id, &[]).await;
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }

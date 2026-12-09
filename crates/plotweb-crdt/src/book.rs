@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc};
 
-use plotweb_common::{Calendar, FontSettings, NoteLinks, RelativeTime, SpanRule, TimeSpan};
+use plotweb_common::{
+    Calendar, FontSettings, LinkIndex, NoteLinks, RelativeTime, SpanRule, TimeSpan,
+};
 
 use crate::RoundTrip;
 
@@ -340,25 +342,225 @@ pub fn apply_book_structure(
 /// `edit` works on the stored form ([`BookStructure`]: font settings and calendar as
 /// their JSON strings, the span rule as its word), so a value this build cannot parse is
 /// carried through untouched rather than defaulted. Use [`font_settings_json`],
-/// [`calendar_json`] and [`span_rule_str`] to set those fields.
+/// [`calendar_json`] and [`span_rule_str`] to set those fields. (A note facet this build
+/// cannot parse is not in the materialised structure at all, and the write never
+/// touches a key it did not read, so that survives too.)
 ///
-/// Deletions still have to be named in `removable`, exactly as for
-/// [`apply_book_structure`]: dropping an id from `structure.chapters` without listing it
-/// keeps it, which is the guard that makes an edit unable to lose what it did not mean
-/// to touch.
+/// `edit` returns the chapter and note ids it **removes**. Dropping an id without
+/// returning it keeps it where it was — the guard that makes an edit unable to lose
+/// what it did not mean to touch, and what lets a stale client's reorder leave a chapter
+/// it had not heard of in place.
+///
+/// After the edit every note's link index is re-resolved against the edited titles
+/// ([`BookStructure::relink_notes`]), so renaming, adding or removing a note or a
+/// chapter re-points the `@`/`$` edges that name it.
 ///
 /// Returns `Ok(Err(e))` when `edit` refuses (say, renaming a chapter the book does not
 /// have), and the document is untouched.
 pub fn edit_book_structure<E>(
     canonical: &[u8],
-    removable: &[String],
-    edit: impl FnOnce(&mut BookStructure) -> Result<(), E>,
+    edit: impl FnOnce(&mut BookStructure) -> Result<Vec<String>, E>,
 ) -> Result<Result<Vec<u8>, E>, String> {
     let mut structure = materialize_book_structure(canonical)?;
-    if let Err(e) = edit(&mut structure) {
-        return Ok(Err(e));
+    let removable = match edit(&mut structure) {
+        Ok(removable) => removable,
+        Err(e) => return Ok(Err(e)),
+    };
+    structure.relink_notes();
+    apply_book_structure_value(canonical, structure, &removable).map(Ok)
+}
+
+/// Where a note sits in the notes tree, and the operations a REST write makes on it.
+///
+/// Each one matches what `plotweb_git::note` does to `notes.json` for the same request,
+/// so the mirror carries the canonical result to git without a diff.
+impl BookStructure {
+    /// The titles a sigil in this book's notes can name. Notes first, so they win a
+    /// title shared with a chapter (see `LinkIndex`).
+    pub fn link_index(&self) -> LinkIndex {
+        LinkIndex::new()
+            .with_notes(self.note_titles.iter())
+            .with_chapters(self.chapters.iter().map(|(id, title)| (id, title)))
     }
-    apply_book_structure_value(canonical, structure, removable).map(Ok)
+
+    /// Re-resolve every note's stored edges against the current titles.
+    pub fn relink_notes(&mut self) {
+        let index = self.link_index();
+        for links in self.note_links.values_mut() {
+            *links = index.relink(links);
+        }
+    }
+
+    /// Whether `id` is a note this book has.
+    pub fn has_note(&self, id: &str) -> bool {
+        self.note_titles.contains_key(id)
+    }
+
+    /// File a new note at the end of `parent`'s children, or of the root.
+    pub fn add_note(&mut self, id: &str, title: &str, parent: Option<&str>, color: Option<&str>) {
+        self.note_titles.insert(id.to_string(), title.to_string());
+        if let Some(color) = color {
+            self.note_colors.insert(id.to_string(), color.to_string());
+        }
+        match parent {
+            Some(parent) => self
+                .children
+                .entry(parent.to_string())
+                .or_default()
+                .push(id.to_string()),
+            None => self.root_order.push(id.to_string()),
+        }
+    }
+
+    /// `id` and everything filed beneath it, depth first.
+    pub fn note_subtree(&self, id: &str) -> Vec<String> {
+        let mut out = vec![id.to_string()];
+        let mut stack = vec![id.to_string()];
+        while let Some(at) = stack.pop() {
+            for child in self.children.get(&at).into_iter().flatten() {
+                if !out.contains(child) {
+                    out.push(child.clone());
+                    stack.push(child.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Delete a note and its whole subtree, as git does. Returns the ids removed, for
+    /// [`edit_book_structure`]'s removal list.
+    pub fn remove_note_subtree(&mut self, id: &str) -> Vec<String> {
+        let gone = self.note_subtree(id);
+        for note in &gone {
+            self.unfile(note);
+            self.children.remove(note);
+            self.collapsed.remove(note);
+            self.note_titles.remove(note);
+            self.note_colors.remove(note);
+            self.note_spans.remove(note);
+            self.note_relatives.remove(note);
+            self.note_entities.remove(note);
+            self.note_pinned.remove(note);
+            self.note_event_parents.remove(note);
+            self.note_links.remove(note);
+        }
+        gone
+    }
+
+    /// Move a note to `index` among `parent`'s children (or the root's).
+    ///
+    /// `index` is read the way git reads it: in the list *before* the note leaves its
+    /// old place, so moving a note down within its own list lands where the user
+    /// dropped it rather than one slot late.
+    pub fn move_note(&mut self, id: &str, parent: Option<&str>, index: usize) -> Result<(), MoveError> {
+        if !self.has_note(id) {
+            return Err(MoveError::NoSuchNote);
+        }
+        if let Some(parent) = parent
+            && self.note_subtree(id).iter().any(|n| n == parent)
+        {
+            return Err(MoveError::IntoOwnSubtree);
+        }
+        let old = match parent {
+            Some(p) => self.children.get(p).and_then(|c| c.iter().position(|n| n == id)),
+            None => self.root_order.iter().position(|n| n == id),
+        };
+        self.unfile(id);
+        let index = match old {
+            Some(old) if old < index => index - 1,
+            _ => index,
+        };
+        let list = match parent {
+            Some(p) => self.children.entry(p.to_string()).or_default(),
+            None => &mut self.root_order,
+        };
+        let at = index.min(list.len());
+        list.insert(at, id.to_string());
+        Ok(())
+    }
+
+    /// Replace the whole notes tree with a client's, without losing a note it omits.
+    ///
+    /// A client a sync behind sends a tree missing the notes another device just
+    /// filed. Taking it verbatim would leave those notes in the book but filed nowhere,
+    /// so a note the new tree does not place keeps its old parent (at the end) when
+    /// that parent is still in the tree, and goes to the end of the root otherwise. Ids
+    /// that are not notes of this book are dropped, as is any repeat.
+    pub fn replace_note_tree(
+        &mut self,
+        root_order: Vec<String>,
+        children: impl IntoIterator<Item = (String, Vec<String>)>,
+        collapsed: impl IntoIterator<Item = String>,
+    ) {
+        let old_parent: HashMap<String, Option<String>> = self.note_parents();
+        let mut placed: BTreeSet<String> = BTreeSet::new();
+        let keep = |id: &String, placed: &mut BTreeSet<String>| {
+            self.note_titles.contains_key(id) && placed.insert(id.clone())
+        };
+        let new_root: Vec<String> =
+            root_order.into_iter().filter(|id| keep(id, &mut placed)).collect();
+        let mut new_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (parent, kids) in children {
+            if !self.note_titles.contains_key(&parent) {
+                continue;
+            }
+            let kids: Vec<String> = kids.into_iter().filter(|id| keep(id, &mut placed)).collect();
+            if !kids.is_empty() {
+                new_children.entry(parent).or_default().extend(kids);
+            }
+        }
+        self.root_order = new_root;
+        self.children = new_children;
+
+        let unplaced: Vec<String> = self
+            .note_titles
+            .keys()
+            .filter(|id| !placed.contains(*id) && old_parent.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in unplaced {
+            match old_parent.get(&id).cloned().flatten() {
+                Some(parent) if placed.contains(&parent) || self.root_order.contains(&parent) => {
+                    self.children.entry(parent).or_default().push(id.clone())
+                }
+                _ => self.root_order.push(id.clone()),
+            }
+            placed.insert(id);
+        }
+        self.collapsed = collapsed
+            .into_iter()
+            .filter(|id| self.note_titles.contains_key(id))
+            .collect();
+    }
+
+    /// Each filed note's parent (`None` for a root note).
+    fn note_parents(&self) -> HashMap<String, Option<String>> {
+        let mut parents: HashMap<String, Option<String>> =
+            self.root_order.iter().map(|id| (id.clone(), None)).collect();
+        for (parent, kids) in &self.children {
+            for kid in kids {
+                parents.entry(kid.clone()).or_insert_with(|| Some(parent.clone()));
+            }
+        }
+        parents
+    }
+
+    /// Take a note out of whichever list holds it, dropping a child list it empties.
+    fn unfile(&mut self, id: &str) {
+        self.root_order.retain(|n| n != id);
+        for kids in self.children.values_mut() {
+            kids.retain(|n| n != id);
+        }
+        self.children.retain(|_, kids| !kids.is_empty());
+    }
+}
+
+/// Why [`BookStructure::move_note`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveError {
+    NoSuchNote,
+    /// A note cannot become its own descendant.
+    IntoOwnSubtree,
 }
 
 /// The writing half of both, given the structure wanted.
@@ -1156,9 +1358,9 @@ mod tests {
     #[test]
     fn an_edit_changes_only_what_it_is_about() {
         let canonical = project_book_structure(&sample()).unwrap();
-        let updated = edit_book_structure(&canonical, &[], |s| {
+        let updated = edit_book_structure(&canonical, |s| {
             s.chapters[1].1 = "The Calm".into();
-            Ok::<(), String>(())
+            Ok::<_, String>(Vec::new())
         })
         .unwrap()
         .unwrap();
@@ -1171,9 +1373,9 @@ mod tests {
     #[test]
     fn a_refused_edit_leaves_the_document_alone() {
         let canonical = project_book_structure(&sample()).unwrap();
-        let refused = edit_book_structure(&canonical, &[], |s| {
+        let refused = edit_book_structure(&canonical, |s| {
             s.title = "half-applied".into();
-            Err("no such chapter")
+            Err::<Vec<String>, _>("no such chapter")
         })
         .unwrap();
         assert_eq!(refused, Err("no such chapter"));
@@ -1182,17 +1384,17 @@ mod tests {
     #[test]
     fn an_edit_cannot_drop_a_chapter_it_did_not_name() {
         let canonical = project_book_structure(&sample()).unwrap();
-        let unnamed = edit_book_structure(&canonical, &[], |s| {
+        let unnamed = edit_book_structure(&canonical, |s| {
             s.chapters.retain(|(id, _)| id != "c1");
-            Ok::<(), String>(())
+            Ok::<_, String>(Vec::new())
         })
         .unwrap()
         .unwrap();
         assert_eq!(materialize_book_structure(&unnamed).unwrap().chapters.len(), 2);
 
-        let named = edit_book_structure(&canonical, &["c1".to_string()], |s| {
+        let named = edit_book_structure(&canonical, |s| {
             s.chapters.retain(|(id, _)| id != "c1");
-            Ok::<(), String>(())
+            Ok::<_, String>(vec!["c1".to_string()])
         })
         .unwrap()
         .unwrap();
@@ -1211,15 +1413,84 @@ mod tests {
         doc.put(&meta, "span_rule", "spiral-from-the-future").unwrap();
         let canonical = doc.save();
 
-        let updated = edit_book_structure(&canonical, &[], |s| {
+        let updated = edit_book_structure(&canonical, |s| {
             s.title = "Renamed".into();
-            Ok::<(), String>(())
+            Ok::<_, String>(Vec::new())
         })
         .unwrap()
         .unwrap();
         let after = materialize_book_structure(&updated).unwrap();
         assert_eq!(after.title, "Renamed");
         assert_eq!(after.span_rule.as_deref(), Some("spiral-from-the-future"));
+    }
+
+    // ── note edits on the stored structure (F2b) ─────────────────────────
+
+    #[test]
+    fn deleting_a_note_takes_its_subtree_and_every_trace_of_it() {
+        let canonical = project_book_structure(&faceted()).unwrap();
+        let updated = edit_book_structure(&canonical, |s| Ok::<_, String>(s.remove_note_subtree("n1")))
+            .unwrap()
+            .unwrap();
+        let after = materialize_book_structure(&updated).unwrap();
+        assert_eq!(after.root_order, vec!["n3".to_string()]);
+        assert!(after.children.is_empty());
+        assert!(after.collapsed.is_empty());
+        assert!(!after.note_titles.contains_key("n1") && !after.note_titles.contains_key("n2"));
+        assert!(!after.note_spans.contains_key("n2"));
+        assert!(!after.note_entities.contains("n2"));
+    }
+
+    #[test]
+    fn moving_a_note_down_its_own_list_lands_where_it_was_dropped() {
+        let mut s = sample().structure();
+        s.add_note("n4", "Weather", None, None);
+        // root: n1 n3 n4 — drop n1 at index 2 ("before n4" in the pre-move list).
+        s.move_note("n1", None, 2).unwrap();
+        assert_eq!(s.root_order, vec!["n3", "n1", "n4"]);
+    }
+
+    #[test]
+    fn a_note_cannot_move_into_its_own_subtree() {
+        let mut s = sample().structure();
+        assert_eq!(s.move_note("n1", Some("n2"), 0), Err(MoveError::IntoOwnSubtree));
+        assert_eq!(s.move_note("ghost", None, 0), Err(MoveError::NoSuchNote));
+    }
+
+    #[test]
+    fn a_stale_tree_keeps_a_note_it_did_not_place() {
+        let mut s = sample().structure();
+        s.add_note("n4", "Alice's brother", Some("n1"), None);
+        // The client only knew n1 > n2 and n3; it swapped the roots and expanded n1.
+        s.replace_note_tree(
+            vec!["n3".into(), "n1".into(), "nobody".into()],
+            [("n1".to_string(), vec!["n2".to_string()])],
+            Vec::<String>::new(),
+        );
+        assert_eq!(s.root_order, vec!["n3", "n1"]);
+        assert_eq!(s.children.get("n1").unwrap(), &vec!["n2".to_string(), "n4".to_string()]);
+        assert!(s.collapsed.is_empty());
+    }
+
+    #[test]
+    fn renaming_a_note_re_points_the_edges_that_name_it() {
+        let mut input = sample();
+        input.notes[2].links = plotweb_common::extract_note_links_in(
+            &serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"@Alice and @Bob"}]}]})
+            .to_string(),
+            &plotweb_common::LinkIndex::new().with_notes([("n2", "Alice")]),
+        );
+        let canonical = project_book_structure(&input).unwrap();
+        let updated = edit_book_structure(&canonical, |s| {
+            s.note_titles.insert("n2".into(), "Bob".into());
+            Ok::<_, String>(Vec::new())
+        })
+        .unwrap()
+        .unwrap();
+        let mentions = materialize_book_structure(&updated).unwrap().note_links["n3"].mentions.clone();
+        assert_eq!(mentions[0].id, None, "@Alice names nothing now");
+        assert_eq!(mentions[1].id.as_deref(), Some("n2"), "@Bob is the renamed note");
     }
 
     /// The same book with the notes revamp's facets on it: n2 is an entity with a

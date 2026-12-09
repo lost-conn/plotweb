@@ -974,8 +974,7 @@ pub enum StructureEdit<E> {
 pub fn edit_structure<E>(
     crdt_dir: &Path,
     book_id: &str,
-    removable: &[String],
-    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<(), E>,
+    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<Vec<String>, E>,
 ) -> Result<StructureEdit<E>, SyncError> {
     let doc_id = format!("book:{book_id}");
     let store = FsStore::open(PathBuf::from(crdt_dir))
@@ -984,7 +983,7 @@ pub fn edit_structure<E>(
     let Some(existing) = load_snapshot(&store, &doc_id, manifest.as_ref())? else {
         return Ok(StructureEdit::NoCanonical);
     };
-    let updated = match plotweb_crdt::edit_book_structure(&existing, removable, edit)
+    let updated = match plotweb_crdt::edit_book_structure(&existing, edit)
         .map_err(SyncError::Automerge)?
     {
         Ok(updated) => updated,
