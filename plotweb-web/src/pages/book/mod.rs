@@ -79,6 +79,23 @@ fn find_field_focused() -> bool {
         })
 }
 
+/// Issue a request whose reply must outlive the inline row that committed it.
+///
+/// Natively, `rinch-http` ties a request's callback to whatever scope is rendering
+/// (or handling the event) when it is issued, and drops the callback unrun if that
+/// scope is disposed before the reply arrives (rinch `park_main_callback`; the log
+/// says "dropping parked callback … unmounted"). The chapters pane's inline title
+/// field commits from its own Enter/blur handler, and committing is exactly what
+/// unmounts it — so the reply to "add chapter" or "rename" was thrown away and the
+/// list never learned of a change the server had made. The web backend never
+/// cancels, which is why only the desktop app showed it.
+///
+/// Callers guard the reply with `bail_if_stale!` instead: what they actually depend
+/// on is this *page*, not the row.
+fn detach_from_row(f: impl FnOnce()) {
+    rinch_core::reactive::unowned(f)
+}
+
 #[component]
 pub fn book_page(book_id: String) -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -597,10 +614,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
         let req = CreateChapterRequest { title };
-        api::post::<_, Chapter>(
+        // `unowned`: see `detach_from_row` — the draft row this was committed from
+        // is already gone, and with it the scope the reply would otherwise be tied to.
+        detach_from_row(|| api::post::<_, Chapter>(
             &format!("/api/books/{}/chapters", bid),
             &req,
             move |result| {
+                bail_if_stale!();
                 if let Ok(chapter) = result {
                     // The snapshot the projection reads, beside the REST call that
                     // changed which chapters exist. See `local_book::rest_chapters`.
@@ -609,7 +629,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
                 }
             },
-        );
+        ));
     };
 
     // ── Book settings save ──────────────────────────────────────
@@ -666,10 +686,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             title: Some(title.clone()),
             content: None,
         };
-        api::put::<_, serde_json::Value>(
+        // `unowned` for the same reason as `add_chapter`: committing the rename is
+        // what unmounted the row's edit field.
+        detach_from_row(|| api::put::<_, serde_json::Value>(
             &format!("/api/books/{}/chapters/{}", bid, cid),
             &req,
             move |result| {
+                bail_if_stale!();
                 if result.is_ok() {
                     store.chapters.update(|chapters| {
                         if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
@@ -685,7 +708,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     }
                 }
             },
-        );
+        ));
     };
 
     // ── Inline chapter title save (debounced) ─────────────────────
