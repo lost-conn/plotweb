@@ -86,6 +86,7 @@ async fn main() {
     let state_cutover = state.cutover.clone();
     let mirror_state = state.clone();
     let times_state = state.clone();
+    let beta_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
     let dist_path = std::env::var("DIST_DIR").unwrap_or_else(|_| "../plotweb-web/dist".into());
@@ -119,6 +120,10 @@ async fn main() {
     // F3: copy git's document timestamps into any canonical manifest that predates
     // them, while git still holds them. Idempotent; reads fall back to git meanwhile.
     tokio::spawn(plotweb_server::doc_times::run_boot(times_state));
+
+    // F4: give every link pinned to a git commit a frozen copy of it, while git still
+    // holds the commit. Idempotent; pinned reads fall back to git until it has run.
+    tokio::spawn(plotweb_server::beta_frozen::run_boot(beta_state));
 
     let addr = "0.0.0.0:3000";
     println!("PlotWeb server running on http://{}", addr);

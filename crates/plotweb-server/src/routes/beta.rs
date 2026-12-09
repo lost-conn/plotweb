@@ -136,15 +136,27 @@ pub async fn create_link(
     let token = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    // Resolve pinned_commit: "HEAD" → actual commit hash
-    let pinned_commit = if let Some(ref pc) = req.pinned_commit {
-        if pc.eq_ignore_ascii_case("HEAD") {
-            state.books.get_head_oid(&book_id).await.ok()
-        } else {
-            Some(pc.clone())
+    // Pinning freezes a copy of the book for this link (F4): "HEAD" means the book
+    // as it is now; anything else is a git commit (the pre-F4 API).
+    let pinned_commit = match req.pinned_commit.as_deref() {
+        None => None,
+        Some(pc) => {
+            let pinned = if pc.eq_ignore_ascii_case("HEAD") {
+                crate::beta_frozen::pin_now(&state, &book_id, &id).await
+            } else {
+                crate::beta_frozen::pin_commit(&state, &book_id, &id, pc).await
+            };
+            match pinned {
+                Ok(marker) => Some(marker),
+                Err(e) => {
+                    eprintln!("[beta] could not pin a new link for book {book_id}: {e}");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "could not pin this version" })),
+                    );
+                }
+            }
         }
-    } else {
-        None
     };
 
     // Resolve optional username to user_id
@@ -172,6 +184,9 @@ pub async fn create_link(
 
     if let Err(e) = state.rhype.create(format!("BetaLink.create({fields})")).await {
         eprintln!("Failed to create beta link: {e}");
+        if pinned_commit.is_some() {
+            crate::beta_frozen::delete_frozen(&state, &id).await;
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "failed to create link" })),
@@ -223,10 +238,42 @@ pub async fn update_link(
         any = true;
     }
     if let Some(ref pinned) = req.pinned_commit {
-        let resolved = match pinned {
-            Some(pc) if pc.eq_ignore_ascii_case("HEAD") => state.books.get_head_oid(&book_id).await.ok(),
-            Some(pc) => Some(pc.clone()),
-            None => None,
+        // A frozen copy is keyed by the link alone, so make sure this link is this
+        // book's before writing one for it.
+        let belongs = state
+            .rhype
+            .exists(format!(
+                "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
+                quote(&link_id),
+                quote(&book_id)
+            ))
+            .await
+            .unwrap_or(false);
+        if !belongs {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" })));
+        }
+        let resolved = match pinned.as_deref() {
+            Some(pc) => {
+                let frozen = if pc.eq_ignore_ascii_case("HEAD") {
+                    crate::beta_frozen::pin_now(&state, &book_id, &link_id).await
+                } else {
+                    crate::beta_frozen::pin_commit(&state, &book_id, &link_id, pc).await
+                };
+                match frozen {
+                    Ok(marker) => Some(marker),
+                    Err(e) => {
+                        eprintln!("[beta] link {link_id}: could not pin: {e}");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "could not pin this version" })),
+                        );
+                    }
+                }
+            }
+            None => {
+                crate::beta_frozen::delete_frozen(&state, &link_id).await;
+                None
+            }
         };
         fields = match resolved {
             Some(v) => fields.str("pinned_commit", &v),
@@ -282,6 +329,7 @@ pub async fn delete_link(
         .await
         .unwrap_or(false);
     if belongs {
+        crate::beta_frozen::delete_frozen(&state, &link_id).await;
         delete_link_cascade(&state, &link_id).await;
     }
 
@@ -320,37 +368,21 @@ pub async fn reader_view(
     let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
 
-    // Get book data from git (pinned or live)
-    let (book_data, chapters) = if let Some(ref commit) = pinned_commit {
-        let book_data = match state.books.get_book_at_commit(&book_id, commit).await {
-            Ok(data) => data,
-            Err(_) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
-        };
-        let chapters = state
-            .books
-            .list_chapters_at_commit(&book_id, commit)
-            .await
-            .unwrap_or_default();
-        (book_data, chapters)
-    } else {
-        let book_data = match state.books.get_book(&book_id).await {
-            Ok(data) => data,
-            Err(_) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
-        };
-        let chapters = state.books.list_chapters(&book_id).await.unwrap_or_default();
-        (book_data, chapters)
+    // The frozen copy for a pinned link, the canonical book for a live one (F4).
+    let Some(book) =
+        crate::beta_frozen::reader_book(&state, &book_id, &link_id, pinned_commit.as_deref()).await
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     };
-
-    let mut summaries: Vec<BetaChapterSummary> = chapters
+    let summaries: Vec<BetaChapterSummary> = book
+        .accessible(max_chapter_index)
         .into_iter()
-        .filter(|ch| max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true))
         .map(|ch| BetaChapterSummary {
-            id: ch.id,
-            title: ch.title,
+            id: ch.id.clone(),
+            title: ch.title.clone(),
             sort_order: ch.sort_order,
         })
         .collect();
-    summaries.sort_by_key(|s| s.sort_order);
 
     // Improved reader mode: resume position + bookmarks. Only surface a saved
     // position/bookmark for a chapter this reader can still access (mirrors the
@@ -367,12 +399,12 @@ pub async fn reader_view(
         .collect();
 
     let view = BetaReaderView {
-        book_title: book_data.title,
-        book_description: book_data.description,
+        book_title: book.title,
+        book_description: book.description,
         reader_name,
         chapters: summaries,
-        font_settings: book_data.font_settings,
-        cover_image: rewrite_cover_for_beta(book_data.cover_image, &token),
+        font_settings: book.font_settings,
+        cover_image: rewrite_cover_for_beta(book.cover_image, &token),
         last_chapter_id,
         last_page,
         bookmarks,
@@ -395,18 +427,22 @@ pub async fn reader_chapter(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
     }
 
+    let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
 
-    let ch_result = if let Some(ref commit) = pinned_commit {
-        state.books.get_chapter_at_commit(&book_id, &chapter_id, commit).await
-    } else {
-        state.books.get_chapter(&book_id, &chapter_id).await
-    };
+    let ch_result = crate::beta_frozen::reader_chapter(
+        &state,
+        &book_id,
+        &link_id,
+        pinned_commit.as_deref(),
+        &chapter_id,
+    )
+    .await;
 
     match ch_result {
-        Ok(ch) => {
+        Some(ch) => {
             if let Some(max) = max_chapter_index {
                 if ch.sort_order > max {
                     return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
@@ -430,7 +466,7 @@ pub async fn reader_chapter(
             };
             (StatusCode::OK, Json(serde_json::to_value(chapter).unwrap()))
         }
-        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     }
 }
 
@@ -443,17 +479,21 @@ async fn reader_can_access_chapter(
     link: &crate::rhype::RhypeObject,
     chapter_id: &str,
 ) -> bool {
+    let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
-    let ch = if let Some(ref commit) = pinned_commit {
-        state.books.get_chapter_at_commit(&book_id, chapter_id, commit).await
-    } else {
-        state.books.get_chapter(&book_id, chapter_id).await
-    };
+    let ch = crate::beta_frozen::reader_chapter(
+        state,
+        &book_id,
+        &link_id,
+        pinned_commit.as_deref(),
+        chapter_id,
+    )
+    .await;
     match ch {
-        Ok(ch) => max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true),
-        Err(_) => false,
+        Some(ch) => max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true),
+        None => false,
     }
 }
 
@@ -474,21 +514,14 @@ async fn read_progress_for_link(
 ) -> (Option<i64>, Option<i64>) {
     let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
+    let link_id = link.string("uuid").unwrap_or_default();
 
-    let chapters = if let Some(ref commit) = pinned_commit {
-        state.books.list_chapters_at_commit(book_id, commit).await
-    } else {
-        state.books.list_chapters(book_id).await
-    };
-    let Ok(chapters) = chapters else {
+    let Some(book) =
+        crate::beta_frozen::reader_book(state, book_id, &link_id, pinned_commit.as_deref()).await
+    else {
         return (None, None);
     };
-
-    let mut accessible: Vec<_> = chapters
-        .into_iter()
-        .filter(|ch| max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true))
-        .collect();
-    accessible.sort_by_key(|c| c.sort_order);
+    let accessible = book.accessible(max_chapter_index);
 
     let chapter_count = accessible.len() as i64;
     let last_chapter_id = link.string("last_chapter_id").filter(|cid| !cid.is_empty());
@@ -666,14 +699,17 @@ pub async fn reader_create_feedback(
 
     // Verify the chapter exists and is within this reader's allowed range
     // (mirrors reader_chapter's access check).
-    let ch_result = if let Some(ref commit) = pinned_commit {
-        state.books.get_chapter_at_commit(&book_id, &req.chapter_id, commit).await
-    } else {
-        state.books.get_chapter(&book_id, &req.chapter_id).await
-    };
+    let ch_result = crate::beta_frozen::reader_chapter(
+        &state,
+        &book_id,
+        &link_id,
+        pinned_commit.as_deref(),
+        &req.chapter_id,
+    )
+    .await;
     let chapter = match ch_result {
-        Ok(ch) => ch,
-        Err(_) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
+        Some(ch) => ch,
+        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     };
     if let Some(max) = max_chapter_index {
         if chapter.sort_order > max {

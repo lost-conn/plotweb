@@ -646,6 +646,7 @@ pub async fn delete_book_beta_metadata(state: &AppState, book_id: &str) {
         .unwrap_or_default();
     for link in &links {
         if let Some(link_id) = link.str("uuid") {
+            crate::beta_frozen::delete_frozen(state, link_id).await;
             delete_feedback_for_link(state, link_id).await;
             let _ = state
                 .rhype

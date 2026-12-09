@@ -7,6 +7,7 @@
 pub mod audit;
 pub mod auth;
 pub mod backfill;
+pub mod beta_frozen;
 pub mod cutover;
 pub mod db;
 pub mod doc_times;
