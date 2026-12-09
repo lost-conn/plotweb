@@ -19,7 +19,7 @@ four kinds of dependency:
 |---|---|---|
 | **Structure writes go through git** | `routes/{books,chapters,notes,import}.rs` → `apply_cutover_structure` → `structure::read_structure_input` | A REST route writes git, then *re-reads git* to work out the canonical delta. Canonical is downstream of git for every REST structure change. Device (sync) writes go the other way, canonical → git, through `mirror.rs`. |
 | **Metadata reads** | `routes/books.rs` (get/list, `book_word_count`), chapter and note lists (timestamps, word counts), `mcp.rs` (`list_notes` tree, `get_book`), `routes/mod.rs:411` | Titles and order come from canonical; timestamps, word counts and a few fields still come from git. |
-| **Whole surfaces that read git** | `routes/history.rs` (4 of 5 endpoints), `routes/export.rs`, `routes/beta.rs` (the whole reader surface plus pinned commits), `routes/sync.rs::doc_type_in_book` | No cutover branch at all. These work only because git is current. |
+| **Whole surfaces that read git** | `routes/history.rs` (4 of 5 endpoints), `routes/export.rs`, `routes/beta.rs` (the whole reader surface plus pinned commits; canonical since F4), `routes/sync.rs::doc_type_in_book` | No cutover branch at all. These work only because git is current. |
 | **Git as a path** | `routes/images.rs` (`base_dir()/{book}/images`) | Images are files under the repo directory. Not a git dependency, only a location; it survives as a plain directory. |
 
 ## Decisions (2026-12-09)
@@ -87,10 +87,24 @@ Each slice must leave the system correct whether or not git is still running.
     live generation's directory (`{doc}/{gen}/wordcount`). Every save publishes a new
     generation and sweeps the old one, so the cache invalidates itself and the dashboard
     opens only bodies that changed.
-- **F4 — Beta from canonical, plus frozen pins.** Live reader views use `cutover_body` and
-  `cutover_structure`. Pinning writes a frozen copy. A one-shot boot pass converts every
-  existing `pinned_commit` into a frozen copy (idempotent, logged, and it keeps the commit
-  hash for reference).
+- **F4 — Beta from canonical, plus frozen pins.** Everything a reader sees goes through
+  `beta_frozen::reader_book` / `reader_chapter`; `routes/beta.rs` no longer calls
+  `state.books`.
+  - **Live** links read the author's own canonical paths (`list_chapters_inner`,
+    `get_chapter_inner`, the canonical structure), so a reader sees a device's edit before
+    git's mirror does.
+  - **Pinned** links read a **frozen copy**: the whole reader-facing book (title,
+    description, fonts, cover, every chapter's title, position and body) written once
+    when the pin is made, as JSON under `_frozen/beta/{link_id}` in the canonical store.
+    Not a CRDT document: nothing edits it, and no sync, sweep or backfill path reads `_`
+    keys. Unpinning or deleting the link (or the book) drops it.
+  - A new pin's `pinned_commit` is the copy's SHA-256 cut to 40 hex characters, so the
+    author's "Pinned: abc1234" badge still identifies the version. Pinning to an explicit
+    commit still works while git exists and freezes that commit.
+  - **Conversion:** a boot pass (`beta_frozen::run_boot`) freezes every link that holds a
+    commit but no copy, from git at that commit, and keeps the commit in `pinned_commit`.
+    Idempotent, logs `[beta] N pinned link(s): …`. Until it has run for a link, reads fall
+    back to git at the commit. **F6 must not start until production logs 0 failed.**
 - **F5 — Checkpoint history.** Record checkpoints where `mirror` commits today, serve the
   history list, preview, diff and restore from them, and append the frozen git log below the
   divider.

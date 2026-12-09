@@ -396,6 +396,29 @@ pub fn canonical_snapshot(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<u8
     load_snapshot(&store, doc_id, manifest.as_ref())
 }
 
+/// Raw key/value access to the canonical store, for data that is not a sync document
+/// (F4's frozen beta copies). Keys under `_`-prefixed roots are never doc ids, so no
+/// sync, sweep or backfill path touches them.
+pub fn store_get(crdt_dir: &Path, key: &str) -> Result<Option<Vec<u8>>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    block_on(store.get(key)).map_err(|e| SyncError::Store(e.to_string()))
+}
+
+/// See [`store_get`].
+pub fn store_put(crdt_dir: &Path, key: &str, bytes: &[u8]) -> Result<(), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    block_on(store.put(key, bytes)).map_err(|e| SyncError::Store(e.to_string()))
+}
+
+/// See [`store_get`].
+pub fn store_delete(crdt_dir: &Path, key: &str) -> Result<(), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    block_on(store.delete(key)).map_err(|e| SyncError::Store(e.to_string()))
+}
+
 /// A document's timestamps as the manifest records them, `(created_at, updated_at)`.
 /// Either is `None` for a document that predates F3 and has not been backfilled, and
 /// both are for a document the store has never held.
