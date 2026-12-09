@@ -58,3 +58,11 @@ git2 = "0.20"
 thiserror = "2"
 chrono = "0.4"
 anyhow = "1"
+
+# Dev/test builds keep only line tables (file:line in backtraces and panics), not
+# full DWARF. With the default `debug = 2` each test binary was ~410 MB, and a
+# workspace `cargo test` linking ~25 of them at once ran a 30 GB machine out of
+# RAM. Release builds are unaffected. For a debugging session that needs locals
+# and types: `CARGO_PROFILE_DEV_DEBUG=2 cargo build`.
+[profile.dev]
+debug = "line-tables-only"
