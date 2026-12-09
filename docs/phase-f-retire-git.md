@@ -44,11 +44,22 @@ Each slice must leave the system correct whether or not git is still running.
 - **F1 — Sync membership from canonical.** `doc_type_in_book` reads the canonical `book:`
   document. Fixes the real bug that a chapter created on a device can't be synced for 30s–5min,
   until the mirror lands it in git. Falls back to git only for a book with no canonical copy.
-- **F2 — Canonical-first structure writes.** REST routes edit the `book:` document directly,
-  through a small edit API in `plotweb-crdt`, and `mirror.rs` carries every change to git,
-  the same path device writes already take. `apply_cutover_structure` and
-  `read_structure_input` go away. Watch for the cutover bug class: a route that forgets the
-  canonical write is invisible.
+- **F2 — Canonical-first structure writes.** A REST structure write makes *one edit*
+  to the canonical `book:` document, computed from the document itself
+  (`plotweb_crdt::edit_book_structure`, server helper `routes::edit_cutover_structure`),
+  instead of writing git and copying git's whole structure back. That copy-back reverted
+  whatever a device had synced and the mirror had not yet carried (a web rename of chapter
+  B undid a device's rename of chapter A), and it made a chapter git hadn't heard of
+  impossible to rename from the web. Routes **still write git afterwards** as the mirror
+  (reads of timestamps and word counts depend on it until F3). For a cut-over book a git
+  failure there is logged rather than fatal, and the mirror catches it up. F6 drops that
+  write.
+  - **F2a (done):** chapters (create, rename, delete, reorder), book settings, import.
+    Import mints ids in git, so git goes first there and only the new chapters are
+    appended canonically.
+  - **F2b:** notes (create, update, delete, move, tree/collapse, and the link index).
+    `apply_cutover_structure` and `read_structure_input` stay until F2b is done, as the
+    legacy path for books without a canonical copy.
 - **F3 — Metadata and export reads.** Book get/list, chapter and note lists, MCP and export
   read canonical. Word counts and `updated_at` are derived from bodies and cached per doc,
   invalidated on change, so a list doesn't open every body.

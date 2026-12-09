@@ -148,11 +148,25 @@ pub async fn confirm(
         .await
     {
         Ok(chapters) => {
-            // Import writes git directly, like every other structure-changing route, so
-            // a cut-over book has to be told: its chapter list is read from the canonical
-            // `book:` document, which would otherwise never learn about the new chapters
-            // and the whole imported manuscript would be invisible in the UI.
-            super::apply_cutover_structure(&state, &book_id, &[]).await;
+            // Import mints the chapter ids in git, so git goes first here. A cut-over
+            // book reads its chapter list from the canonical `book:` document, which has
+            // to be told or the whole import would be invisible — and it is told only
+            // about these chapters, appended, rather than having git's whole structure
+            // written back over changes a device has synced (phase F, F2).
+            let added: Vec<(String, String)> =
+                chapters.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
+            let canonical = super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+                for chapter in added {
+                    if !s.chapters.iter().any(|(id, _)| *id == chapter.0) {
+                        s.chapters.push(chapter);
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            if canonical.is_legacy() {
+                super::apply_cutover_structure(&state, &book_id, &[]).await;
+            }
             let chapters: Vec<Chapter> = chapters
                 .into_iter()
                 .map(|ch| Chapter {

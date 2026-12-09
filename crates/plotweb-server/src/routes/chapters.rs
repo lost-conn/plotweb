@@ -171,9 +171,22 @@ pub async fn create(
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
+    // Canonical first (phase F, F2): appended to the book document's own chapter list,
+    // so nothing else in it is rewritten. Git follows as the mirror.
+    let canonical = {
+        let (id, title) = (id.clone(), req.title.clone());
+        super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+            s.chapters.push((id, title));
+            Ok(())
+        })
+        .await
+    };
+
     match state.books.create_chapter(&book_id, &id, &req.title, &now).await {
         Ok(ch) => {
-            super::apply_cutover_structure(&state, &book_id, &[]).await;
+            if canonical.is_legacy() {
+                super::apply_cutover_structure(&state, &book_id, &[]).await;
+            }
             let chapter = Chapter {
                 id: ch.id,
                 book_id,
@@ -183,6 +196,22 @@ pub async fn create(
                 word_count: ch.word_count,
                 created_at: ch.created_at,
                 updated_at: ch.updated_at,
+            };
+            (StatusCode::CREATED, Json(serde_json::to_value(chapter).unwrap()))
+        }
+        // The chapter exists — the canonical document is the book now — and the mirror
+        // will land it in git. Answer with what was created.
+        Err(e) if !canonical.is_legacy() => {
+            eprintln!("[cutover] book:{book_id}: chapter {id} is canonical, git will catch up: {e}");
+            let chapter = Chapter {
+                id,
+                book_id,
+                title: req.title,
+                content: String::new(),
+                sort_order: 0,
+                word_count: 0,
+                created_at: now.clone(),
+                updated_at: now,
             };
             (StatusCode::CREATED, Json(serde_json::to_value(chapter).unwrap()))
         }
@@ -235,14 +264,45 @@ pub async fn update(
         title: req.title,
         content: if sync_owns_body { None } else { req.content },
     };
-    let wrote_to_git = req.content.is_some() || req.title.is_some();
+    // A retitle goes to the canonical document first (phase F, F2), as an edit to this
+    // one chapter's title — not as git's whole structure written back.
+    let canonical_title = match req.title.clone() {
+        Some(title) => {
+            let cid = chapter_id.clone();
+            super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+                match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
+                    Some(chapter) => {
+                        chapter.1 = title;
+                        Ok(())
+                    }
+                    None => Err("chapter not found".to_string()),
+                }
+            })
+            .await
+        }
+        None => super::CanonicalWrite::Legacy,
+    };
+    if let super::CanonicalWrite::Refused(e) = &canonical_title {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": e })));
+    }
+    let title_is_canonical = matches!(canonical_title, super::CanonicalWrite::Applied);
+
+    let mut wrote_to_git = req.content.is_some() || req.title.is_some();
 
     if let Err(e) = state.books.update_chapter(&book_id, &chapter_id, &req).await {
-        eprintln!("Failed to update chapter: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to save chapter" })),
-        );
+        // A title-only write the canonical document has already taken is done: git is
+        // the mirror, and it will catch up. Anything carrying content git was meant to
+        // hold is still a failed save.
+        if title_is_canonical && req.content.is_none() {
+            eprintln!("[cutover] book:{book_id}: title of {chapter_id} is canonical, git will catch up: {e}");
+            wrote_to_git = false;
+        } else {
+            eprintln!("Failed to update chapter: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to save chapter" })),
+            );
+        }
     }
 
     // The canonical copy could not carry this body, so stop it advertising itself as a
@@ -281,7 +341,7 @@ pub async fn update(
     // Only when a title came with the request. An autosave carries content alone, and
     // re-reading the whole book on every keystroke's worth of save would be a real cost
     // for a structure that did not move.
-    if req.title.is_some() {
+    if req.title.is_some() && !title_is_canonical {
         super::apply_cutover_structure(&state, &book_id, &[]).await;
     }
 
@@ -307,17 +367,31 @@ pub async fn delete(
         );
     }
 
-    if let Err(e) = state.books.delete_chapter(&book_id, &chapter_id).await {
-        eprintln!("Failed to delete chapter: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to delete chapter" })),
-        );
-    }
     // Removal from the parent index *is* the deletion (§D7); the orphaned body document
     // is left in the store, and phase F decides when unreferenced blobs are collected.
-    // Named explicitly, because absence from git alone means nothing — see there.
-    super::apply_cutover_structure(&state, &book_id, &[chapter_id.clone()]).await;
+    // Named explicitly in `removable`, because an edit cannot drop what it did not name.
+    let canonical = {
+        let cid = chapter_id.clone();
+        super::edit_cutover_structure(&state, &book_id, vec![chapter_id.clone()], move |s| {
+            s.chapters.retain(|(id, _)| *id != cid);
+            Ok(())
+        })
+        .await
+    };
+
+    if let Err(e) = state.books.delete_chapter(&book_id, &chapter_id).await {
+        if canonical.is_legacy() {
+            eprintln!("Failed to delete chapter: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to delete chapter" })),
+            );
+        }
+        eprintln!("[cutover] book:{book_id}: {chapter_id} deleted canonically, git will catch up: {e}");
+    }
+    if canonical.is_legacy() {
+        super::apply_cutover_structure(&state, &book_id, &[chapter_id.clone()]).await;
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -335,14 +409,38 @@ pub async fn reorder(
         );
     }
 
+    // The requested order, applied to the chapters the book document actually has. A
+    // client a sync behind may omit a chapter another device just added (it keeps its
+    // place, by the edit's no-silent-removal rule) or list one another device just
+    // deleted (dropped here, not resurrected).
+    let canonical = {
+        let order = req.chapter_ids.clone();
+        super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+            let titles: std::collections::HashMap<String, String> = s.chapters.iter().cloned().collect();
+            let mut seen = std::collections::HashSet::new();
+            s.chapters = order
+                .into_iter()
+                .filter(|id| seen.insert(id.clone()))
+                .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
+                .collect();
+            Ok(())
+        })
+        .await
+    };
+
     if let Err(e) = state.books.reorder_chapters(&book_id, &req.chapter_ids).await {
-        eprintln!("Failed to reorder chapters: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to reorder chapters" })),
-        );
+        if canonical.is_legacy() {
+            eprintln!("Failed to reorder chapters: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to reorder chapters" })),
+            );
+        }
+        eprintln!("[cutover] book:{book_id}: reordered canonically, git will catch up: {e}");
     }
-    super::apply_cutover_structure(&state, &book_id, &[]).await;
+    if canonical.is_legacy() {
+        super::apply_cutover_structure(&state, &book_id, &[]).await;
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }

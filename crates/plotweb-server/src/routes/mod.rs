@@ -266,6 +266,80 @@ pub async fn cutover_structure(
     Some(structure)
 }
 
+/// How a canonical-first structure write went (phase F, slice F2).
+pub enum CanonicalWrite {
+    /// Not carried by the canonical document: the book is not cut over, has no
+    /// canonical copy yet, or the store could not be written. The route writes git and
+    /// records that with [`apply_cutover_structure`], exactly as before F2.
+    Legacy,
+    /// Recorded in the canonical document. The route still writes git, as the mirror,
+    /// but a failure there is no longer the write failing — the mirror catches git up —
+    /// and it must **not** call [`apply_cutover_structure`] afterwards, which would read
+    /// git back and write its lagging values over what was just recorded.
+    Applied,
+    /// The edit refused (it named a chapter the book does not have). Nothing written.
+    Refused(String),
+}
+
+impl CanonicalWrite {
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, CanonicalWrite::Legacy)
+    }
+}
+
+/// The canonical-first half of a REST structure write to a cut-over book.
+///
+/// `edit` changes only what the request is about, on the document's own current
+/// structure, so nothing else in the book is touched — see
+/// [`plotweb_crdt::edit_book_structure`]. Deletions are named in `removable`.
+///
+/// This is what [`apply_cutover_structure`] cannot do: that re-reads git and writes the
+/// whole structure as git has it, so any change a device had synced and the mirror had
+/// not yet carried — a rename, a reorder, a chapter added offline — was reverted by the
+/// next unrelated write from the web.
+pub async fn edit_cutover_structure(
+    state: &AppState,
+    book_id: &str,
+    removable: Vec<String>,
+    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<(), String> + Send + 'static,
+) -> CanonicalWrite {
+    if !state.cutover.is_cut_over(book_id) {
+        return CanonicalWrite::Legacy;
+    }
+    let doc_id = format!("book:{book_id}");
+    let lock = state.doc_locks.for_doc(&doc_id);
+    let _guard = lock.lock().await;
+
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let edited = tokio::task::spawn_blocking(move || {
+        crate::sync::edit_structure(&crdt_dir, &book, &removable, edit)
+    })
+    .await;
+
+    match edited {
+        Ok(Ok(crate::sync::StructureEdit::Applied(changed))) => {
+            // Git is written by the route straight after, but if that write fails (git
+            // has never heard of a chapter created on a device) the mirror is what
+            // carries this change there.
+            if changed && let Some(target) = crate::mirror::target_of_doc(&doc_id) {
+                state.mirror.mark(book_id, &doc_id, target);
+            }
+            CanonicalWrite::Applied
+        }
+        Ok(Ok(crate::sync::StructureEdit::Refused(e))) => CanonicalWrite::Refused(e),
+        Ok(Ok(crate::sync::StructureEdit::NoCanonical)) => CanonicalWrite::Legacy,
+        Ok(Err(e)) => {
+            eprintln!("[cutover] {doc_id}: canonical edit failed, writing git first: {e}");
+            CanonicalWrite::Legacy
+        }
+        Err(e) => {
+            eprintln!("[cutover] {doc_id}: canonical edit worker panicked: {e}");
+            CanonicalWrite::Legacy
+        }
+    }
+}
+
 /// Record a structure change — create, rename, reorder, delete, move, retitle — into
 /// the canonical `book:` document of a cut-over book.
 ///

@@ -239,14 +239,48 @@ pub async fn update(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason })));
     }
 
-    // Update git repo first; bail with 500 if it fails so the metadata row
-    // doesn't drift ahead of the git content.
+    // Title, description, typography, cover, calendar and span rule all live in the
+    // book structure. Canonical first (phase F, F2): only the fields this request
+    // carries are written, in their stored form, so a field it leaves out keeps
+    // whatever the document holds — including a value a newer client wrote that this
+    // build cannot parse.
+    let canonical = {
+        let req = req.clone();
+        super::edit_cutover_structure(&state, &id, Vec::new(), move |s| {
+            if let Some(title) = req.title {
+                s.title = title;
+            }
+            if let Some(description) = req.description {
+                s.description = description;
+            }
+            if let Some(fs) = req.font_settings {
+                s.font_settings_json = plotweb_crdt::font_settings_json(&Some(fs));
+            }
+            if let Some(cover) = req.cover_image {
+                s.cover_ref = cover;
+            }
+            if let Some(calendar) = req.calendar {
+                s.calendar_json = plotweb_crdt::calendar_json(&calendar);
+            }
+            if let Some(rule) = req.span_rule {
+                s.span_rule = plotweb_crdt::span_rule_str(rule);
+            }
+            Ok(())
+        })
+        .await
+    };
+
+    // Then git, as the mirror. Before cutover it is the book, so a failure is a 500 and
+    // the metadata row below is left alone rather than drifting ahead of it.
     if let Err(e) = state.books.update_book(&id, &req).await {
-        eprintln!("Failed to update book in git: {}", e);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "failed to update book" })),
-        );
+        if canonical.is_legacy() {
+            eprintln!("Failed to update book in git: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to update book" })),
+            );
+        }
+        eprintln!("[cutover] book:{id}: settings are canonical, git will catch up: {e}");
     }
 
     // Only now apply the metadata title update.
@@ -261,8 +295,9 @@ pub async fn update(
             .await;
     }
 
-    // Title, description, typography and cover all live in the book structure.
-    super::apply_cutover_structure(&state, &id, &[]).await;
+    if canonical.is_legacy() {
+        super::apply_cutover_structure(&state, &id, &[]).await;
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
