@@ -73,6 +73,24 @@ impl BookDevice {
         self.doc.put(&titles, id, title).unwrap();
     }
 
+    fn notes(&self, key: &str) -> ObjId {
+        let notes = self.doc.get(ROOT, "notes").unwrap().expect("notes").1;
+        self.doc.get(&notes, key).unwrap().expect(key).1
+    }
+
+    fn rename_note(&mut self, id: &str, title: &str) {
+        let titles = self.notes("titles");
+        self.doc.put(&titles, id, title).unwrap();
+    }
+
+    /// File a new note at the end of the root, as a device's notes tree would.
+    fn add_root_note(&mut self, id: &str, title: &str) {
+        let (titles, root) = (self.notes("titles"), self.notes("root_order"));
+        self.doc.put(&titles, id, title).unwrap();
+        let at = self.doc.length(&root);
+        self.doc.insert(&root, at, id).unwrap();
+    }
+
     fn append(&mut self, id: &str, title: &str) {
         let (list, titles) = (self.list(), self.titles());
         let at = self.doc.length(&list);
@@ -268,5 +286,179 @@ async fn web_structure_writes_still_reach_git() {
     assert_eq!(
         git_chapters(&app, &book).await,
         vec![(b, "Beta".to_string()), (a, "Alpha Prime".to_string())]
+    );
+}
+
+// ── notes (F2b) ─────────────────────────────────────────────────────────────
+
+async fn create_note(app: &mut TestApp, book: &str, title: &str, parent: Option<&str>) -> String {
+    let r = app
+        .post(&format!("/api/books/{book}/notes"), &json!({ "title": title, "parent_id": parent }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json);
+    r.json["id"].as_str().unwrap().to_string()
+}
+
+/// The notes list as the API serves it: `(titles by id, tree)`.
+async fn notes(app: &mut TestApp, book: &str) -> (std::collections::BTreeMap<String, serde_json::Value>, serde_json::Value) {
+    let r = app.get(&format!("/api/books/{book}/notes")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let by_id = r.json["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap().to_string(), n.clone()))
+        .collect();
+    (by_id, r.json["tree"].clone())
+}
+
+#[tokio::test]
+async fn a_web_note_edit_does_not_revert_a_device_chapter_rename() {
+    let mut app = TestApp::new().await;
+    let (book, a, _b) = cut_over_book(&mut app).await;
+    let note = create_note(&mut app, &book, "Characters", None).await;
+
+    let mut device = BookDevice::pull(&mut app, &book).await;
+    device.rename(&a, "Alpha, from the device");
+    device.sync(&mut app).await;
+
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{note}"), &json!({ "title": "Cast" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    assert_eq!(chapters(&mut app, &book).await[0].1, "Alpha, from the device");
+    assert_eq!(notes(&mut app, &book).await.0[&note]["title"], "Cast");
+}
+
+#[tokio::test]
+async fn a_web_note_rename_does_not_revert_a_device_rename_of_another_note() {
+    let mut app = TestApp::new().await;
+    let (book, _a, _b) = cut_over_book(&mut app).await;
+    let n1 = create_note(&mut app, &book, "Places", None).await;
+    let n2 = create_note(&mut app, &book, "People", None).await;
+
+    let mut device = BookDevice::pull(&mut app, &book).await;
+    device.rename_note(&n1, "Locations");
+    device.sync(&mut app).await;
+
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{n2}"), &json!({ "color": "teal" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let (by_id, _) = notes(&mut app, &book).await;
+    assert_eq!(by_id[&n1]["title"], "Locations");
+    assert_eq!(by_id[&n2]["color"], "teal");
+}
+
+#[tokio::test]
+async fn a_note_filed_on_a_device_can_parent_move_and_delete_from_the_web() {
+    let mut app = TestApp::new().await;
+    let (book, _a, _b) = cut_over_book(&mut app).await;
+    let older = create_note(&mut app, &book, "Older", None).await;
+
+    let offline = uuid::Uuid::new_v4().to_string();
+    let mut device = BookDevice::pull(&mut app, &book).await;
+    device.add_root_note(&offline, "Written offline");
+    device.sync(&mut app).await;
+
+    // File a child under the note git has never heard of.
+    let child = create_note(&mut app, &book, "Child", Some(&offline)).await;
+    let (_, tree) = notes(&mut app, &book).await;
+    assert_eq!(tree["children"][&offline], json!([child.clone()]));
+
+    // Move it to the front of the root.
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/move"),
+            &json!({ "note_id": offline, "new_parent_id": null, "index": 0 }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let (_, tree) = notes(&mut app, &book).await;
+    assert_eq!(tree["root_order"], json!([offline.clone(), older.clone()]));
+
+    // Deleting it takes the child too.
+    let r = app.delete(&format!("/api/books/{book}/notes/{offline}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let (by_id, tree) = notes(&mut app, &book).await;
+    assert_eq!(by_id.keys().cloned().collect::<Vec<_>>(), vec![older.clone()]);
+    assert_eq!(tree["root_order"], json!([older]));
+}
+
+#[tokio::test]
+async fn moving_a_note_into_its_own_subtree_is_still_refused() {
+    let mut app = TestApp::new().await;
+    let (book, _a, _b) = cut_over_book(&mut app).await;
+    let parent = create_note(&mut app, &book, "Parent", None).await;
+    let child = create_note(&mut app, &book, "Child", Some(&parent)).await;
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/move"),
+            &json!({ "note_id": parent, "new_parent_id": child, "index": 0 }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_stale_tree_save_keeps_a_note_filed_on_a_device() {
+    let mut app = TestApp::new().await;
+    let (book, _a, _b) = cut_over_book(&mut app).await;
+    let n1 = create_note(&mut app, &book, "One", None).await;
+    let n2 = create_note(&mut app, &book, "Two", None).await;
+
+    let offline = uuid::Uuid::new_v4().to_string();
+    let mut device = BookDevice::pull(&mut app, &book).await;
+    device.add_root_note(&offline, "Written offline");
+    device.sync(&mut app).await;
+
+    // A browser a sync behind swaps the two notes it knows and collapses nothing.
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/tree"),
+            &json!({ "tree": { "root_order": [n2.clone(), n1.clone()], "children": {}, "collapsed": [] } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let (by_id, tree) = notes(&mut app, &book).await;
+    assert!(by_id.contains_key(&offline));
+    assert_eq!(tree["root_order"], json!([n2, n1, offline]));
+}
+
+#[tokio::test]
+async fn renaming_a_note_re_points_the_links_that_name_it() {
+    let mut app = TestApp::new().await;
+    let (book, _a, _b) = cut_over_book(&mut app).await;
+    let target = create_note(&mut app, &book, "Alice", None).await;
+    let r = app
+        .post(
+            &format!("/api/books/{book}/notes"),
+            &json!({ "title": "Scene" }),
+        )
+        .await;
+    let scene = r.json["id"].as_str().unwrap().to_string();
+    let body = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"$Alice meets $Bob"}]}]}"#;
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{scene}"), &json!({ "content": body }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.json);
+    let refs = |n: &serde_json::Value| -> Vec<Option<String>> {
+        n["links"]["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .collect()
+    };
+    assert_eq!(refs(&notes(&mut app, &book).await.0[&scene]), vec![Some(target.clone()), None]);
+
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{target}"), &json!({ "title": "Bob" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        refs(&notes(&mut app, &book).await.0[&scene]),
+        vec![None, Some(target)],
+        "$Alice names nothing now; $Bob is the renamed note"
     );
 }

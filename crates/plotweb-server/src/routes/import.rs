@@ -155,13 +155,13 @@ pub async fn confirm(
             // written back over changes a device has synced (phase F, F2).
             let added: Vec<(String, String)> =
                 chapters.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
-            let canonical = super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+            let canonical = super::edit_cutover_structure(&state, &book_id, move |s| {
                 for chapter in added {
                     if !s.chapters.iter().any(|(id, _)| *id == chapter.0) {
                         s.chapters.push(chapter);
                     }
                 }
-                Ok(())
+                Ok(Vec::new())
             })
             .await;
             if canonical.is_legacy() {

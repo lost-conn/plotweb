@@ -219,6 +219,20 @@ impl LinkIndex {
         self.by_title.get(&fold_token(token)).cloned()
     }
 
+    /// Re-resolve an existing index against these titles, without the body it came from.
+    ///
+    /// Every edge keeps the token as written, so resolving `text` again is exactly what
+    /// extracting from the body would do now. This is what lets a rename re-point (or
+    /// orphan) other notes' `@`/`$` edges from the structure document alone (phase F,
+    /// slice F2), where re-extraction would need every note's body.
+    pub fn relink(&self, links: &NoteLinks) -> NoteLinks {
+        NoteLinks {
+            tags: links.tags.clone(),
+            mentions: links.mentions.iter().map(|l| self.edge(&l.text)).collect(),
+            refs: links.refs.iter().map(|l| self.edge(&l.text)).collect(),
+        }
+    }
+
     fn edge(&self, token: &str) -> NoteLink {
         match self.resolve(token) {
             Some((target, id)) => NoteLink {

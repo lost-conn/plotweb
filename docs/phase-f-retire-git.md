@@ -54,12 +54,22 @@ Each slice must leave the system correct whether or not git is still running.
   (reads of timestamps and word counts depend on it until F3). For a cut-over book a git
   failure there is logged rather than fatal, and the mirror catches it up. F6 drops that
   write.
-  - **F2a (done):** chapters (create, rename, delete, reorder), book settings, import.
+  - **F2a:** chapters (create, rename, delete, reorder), book settings, import.
     Import mints ids in git, so git goes first there and only the new chapters are
     appended canonically.
-  - **F2b:** notes (create, update, delete, move, tree/collapse, and the link index).
-    `apply_cutover_structure` and `read_structure_input` stay until F2b is done, as the
-    legacy path for books without a canonical copy.
+  - **F2b:** notes: create, update (title, colour, facets, link index), delete (whole
+    subtree, like git), move, and tree save. A tree from a stale client keeps notes it
+    didn't place. A note created *with* a body still writes git and the body first, then
+    publishes into the structure.
+  - Every edit returns the ids it removes; an id dropped without being returned stays.
+    After each edit every note's link index is **re-resolved** from its stored tokens
+    against the edited titles (`LinkIndex::relink`), so renames re-point `@`/`$` edges
+    without reading any bodies. Before, this came from re-extracting git's lagging
+    bodies.
+  - What's left of the old path: `apply_cutover_structure` (books with no canonical
+    copy yet) and `apply_cutover_restore` (history restore, F5's territory).
+    `read_structure_input` still feeds the mirror, the shadow pass and the reconciler.
+
 - **F3 — Metadata and export reads.** Book get/list, chapter and note lists, MCP and export
   read canonical. Word counts and `updated_at` are derived from bodies and cached per doc,
   invalidated on change, so a list doesn't open every body.

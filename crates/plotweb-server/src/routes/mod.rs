@@ -277,7 +277,8 @@ pub enum CanonicalWrite {
     /// and it must **not** call [`apply_cutover_structure`] afterwards, which would read
     /// git back and write its lagging values over what was just recorded.
     Applied,
-    /// The edit refused (it named a chapter the book does not have). Nothing written.
+    /// The edit refused (it named a chapter or note the book does not have, say).
+    /// Nothing written.
     Refused(String),
 }
 
@@ -291,7 +292,7 @@ impl CanonicalWrite {
 ///
 /// `edit` changes only what the request is about, on the document's own current
 /// structure, so nothing else in the book is touched — see
-/// [`plotweb_crdt::edit_book_structure`]. Deletions are named in `removable`.
+/// [`plotweb_crdt::edit_book_structure`]. It returns the ids it deletes.
 ///
 /// This is what [`apply_cutover_structure`] cannot do: that re-reads git and writes the
 /// whole structure as git has it, so any change a device had synced and the mirror had
@@ -300,8 +301,9 @@ impl CanonicalWrite {
 pub async fn edit_cutover_structure(
     state: &AppState,
     book_id: &str,
-    removable: Vec<String>,
-    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<(), String> + Send + 'static,
+    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<Vec<String>, String>
+        + Send
+        + 'static,
 ) -> CanonicalWrite {
     if !state.cutover.is_cut_over(book_id) {
         return CanonicalWrite::Legacy;
@@ -313,7 +315,7 @@ pub async fn edit_cutover_structure(
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let edited = tokio::task::spawn_blocking(move || {
-        crate::sync::edit_structure(&crdt_dir, &book, &removable, edit)
+        crate::sync::edit_structure(&crdt_dir, &book, edit)
     })
     .await;
 

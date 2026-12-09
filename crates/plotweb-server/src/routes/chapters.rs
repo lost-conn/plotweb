@@ -175,9 +175,9 @@ pub async fn create(
     // so nothing else in it is rewritten. Git follows as the mirror.
     let canonical = {
         let (id, title) = (id.clone(), req.title.clone());
-        super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+        super::edit_cutover_structure(&state, &book_id, move |s| {
             s.chapters.push((id, title));
-            Ok(())
+            Ok(Vec::new())
         })
         .await
     };
@@ -269,11 +269,11 @@ pub async fn update(
     let canonical_title = match req.title.clone() {
         Some(title) => {
             let cid = chapter_id.clone();
-            super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+            super::edit_cutover_structure(&state, &book_id, move |s| {
                 match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
                     Some(chapter) => {
                         chapter.1 = title;
-                        Ok(())
+                        Ok(Vec::new())
                     }
                     None => Err("chapter not found".to_string()),
                 }
@@ -372,9 +372,9 @@ pub async fn delete(
     // Named explicitly in `removable`, because an edit cannot drop what it did not name.
     let canonical = {
         let cid = chapter_id.clone();
-        super::edit_cutover_structure(&state, &book_id, vec![chapter_id.clone()], move |s| {
+        super::edit_cutover_structure(&state, &book_id, move |s| {
             s.chapters.retain(|(id, _)| *id != cid);
-            Ok(())
+            Ok(vec![cid])
         })
         .await
     };
@@ -415,7 +415,7 @@ pub async fn reorder(
     // deleted (dropped here, not resurrected).
     let canonical = {
         let order = req.chapter_ids.clone();
-        super::edit_cutover_structure(&state, &book_id, Vec::new(), move |s| {
+        super::edit_cutover_structure(&state, &book_id, move |s| {
             let titles: std::collections::HashMap<String, String> = s.chapters.iter().cloned().collect();
             let mut seen = std::collections::HashSet::new();
             s.chapters = order
@@ -423,7 +423,7 @@ pub async fn reorder(
                 .filter(|id| seen.insert(id.clone()))
                 .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
                 .collect();
-            Ok(())
+            Ok(Vec::new())
         })
         .await
     };

@@ -57,7 +57,7 @@ pub use body::{
 };
 pub use book::{
     apply_book_structure, calendar_json, compare_book_structure, edit_book_structure,
-    font_settings_json, materialize_book_structure, span_rule_str,
+    font_settings_json, materialize_book_structure, span_rule_str, MoveError,
     project_book_structure, roundtrip_book_structure, BookStructure, BookStructureInput,
     NoteEntry,
 };
