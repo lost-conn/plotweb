@@ -51,7 +51,7 @@ Each slice must leave the system correct whether or not git is still running.
   whatever a device had synced and the mirror had not yet carried (a web rename of chapter
   B undid a device's rename of chapter A), and it made a chapter git hadn't heard of
   impossible to rename from the web. Routes **still write git afterwards** as the mirror
-  (reads of timestamps and word counts depend on it until F3). For a cut-over book a git
+  (reads of timestamps and word counts depended on it until F3). For a cut-over book a git
   failure there is logged rather than fatal, and the mirror catches it up. F6 drops that
   write.
   - **F2a:** chapters (create, rename, delete, reorder), book settings, import.
@@ -70,9 +70,23 @@ Each slice must leave the system correct whether or not git is still running.
     copy yet) and `apply_cutover_restore` (history restore, F5's territory).
     `read_structure_input` still feeds the mirror, the shadow pass and the reconciler.
 
-- **F3 — Metadata and export reads.** Book get/list, chapter and note lists, MCP and export
-  read canonical. Word counts and `updated_at` are derived from bodies and cached per doc,
-  invalidated on change, so a list doesn't open every body.
+- **F3 — Metadata and export reads.** Book get/list, chapter and note lists and gets, the
+  MCP tools and export read the canonical store for a cut-over book; git is consulted only
+  for a value the store doesn't have yet (per field, so a missing number never shows as 0).
+  - The canonical structure decides what exists: a chapter or note a device created is
+    listed and readable before git has it, and one a device deleted is gone before git
+    drops it.
+  - **Timestamps** live in each document's manifest. Every save stamps `updated_at` when
+    the heads changed (a save that changes nothing leaves it), and a document's first
+    save stamps `created_at`. A boot pass (`doc_times`) copies git's values into
+    manifests that predate the fields, never overwriting a stamp, idempotently, while git
+    still exists.
+  - A book's `updated_at` is now the latest change to its structure **or any chapter
+    body**. Git reported `book.json`'s mtime, which a chapter edit never touched.
+  - **Word counts** use the same `count_words` as before, cached in a file inside the
+    live generation's directory (`{doc}/{gen}/wordcount`). Every save publishes a new
+    generation and sweeps the old one, so the cache invalidates itself and the dashboard
+    opens only bodies that changed.
 - **F4 — Beta from canonical, plus frozen pins.** Live reader views use `cutover_body` and
   `cutover_structure`. Pinning writes a frozen copy. A one-shot boot pass converts every
   existing `pinned_commit` into a frozen copy (idempotent, logged, and it keeps the commit

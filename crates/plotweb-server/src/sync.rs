@@ -200,6 +200,35 @@ pub struct DocManifest {
     /// server deliberately abandoned, and may hold text nothing else has.
     #[serde(default)]
     pub epoch: u64,
+    /// When this document first existed (phase F, F3). Stamped on a document's first
+    /// save; a document that predates the field gets git's value from
+    /// [`backfill_doc_times`] while git still holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// When its content last changed: stamped by every save whose heads differ from
+    /// the previous ones, and carried untouched by a save that changes nothing. This is
+    /// what replaces git's file mtimes once git is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl DocManifest {
+    /// The timestamps a save carries forward: `created_at` minted only for a document
+    /// with no manifest at all (an old one without the field is left for the backfill),
+    /// `updated_at` moved only when the content did.
+    fn times_after_save(prev: Option<&DocManifest>, heads: &[String]) -> (Option<String>, Option<String>) {
+        match prev {
+            None => (Some(now_stamp()), Some(now_stamp())),
+            Some(m) => {
+                let updated = if m.heads.as_slice() == heads {
+                    m.updated_at.clone()
+                } else {
+                    Some(now_stamp())
+                };
+                (m.created_at.clone(), updated)
+            }
+        }
+    }
 }
 
 /// Carry a document's identity across a save, minting it the first time.
@@ -255,6 +284,7 @@ fn save_snapshot(
     let snap_key = format!("{doc_id}/{generation}/snapshot");
     block_on(store.put(&snap_key, snapshot)).map_err(|e| SyncError::Store(e.to_string()))?;
 
+    let (created_at, updated_at) = DocManifest::times_after_save(prev, &heads);
     let manifest = DocManifest {
         doc_id: doc_id.to_string(),
         doc_type: prev
@@ -269,6 +299,8 @@ fn save_snapshot(
         lineage: Some(carry_lineage(prev)),
         // An ordinary save continues the document; only a rebuild forks it.
         epoch: prev.map(|m| m.epoch).unwrap_or(0),
+        created_at,
+        updated_at,
     };
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
@@ -364,6 +396,93 @@ pub fn canonical_snapshot(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<u8
     load_snapshot(&store, doc_id, manifest.as_ref())
 }
 
+/// A document's timestamps as the manifest records them, `(created_at, updated_at)`.
+/// Either is `None` for a document that predates F3 and has not been backfilled, and
+/// both are for a document the store has never held.
+pub fn doc_times(crdt_dir: &Path, doc_id: &str) -> Result<(Option<String>, Option<String>), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    Ok(read_manifest(&store, doc_id)?
+        .map(|m| (m.created_at, m.updated_at))
+        .unwrap_or((None, None)))
+}
+
+/// Fill in timestamps a manifest is missing, from the values git has been serving.
+/// Never overwrites one the manifest already has, and never touches anything else.
+/// Returns whether it wrote.
+///
+/// The caller holds the document's lock: this is a read-modify-write of the manifest,
+/// the same commit point every save goes through.
+pub fn backfill_doc_times(
+    crdt_dir: &Path,
+    doc_id: &str,
+    created_at: &str,
+    updated_at: &str,
+) -> Result<bool, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let Some(m) = read_manifest(&store, doc_id)? else {
+        return Ok(false);
+    };
+    let fill = |have: &Option<String>, git: &str| match have {
+        Some(v) => Some(v.clone()),
+        None if !git.is_empty() => Some(git.to_string()),
+        None => None,
+    };
+    let filled = DocManifest {
+        created_at: fill(&m.created_at, created_at),
+        updated_at: fill(&m.updated_at, updated_at),
+        ..m.clone()
+    };
+    if filled.created_at == m.created_at && filled.updated_at == m.updated_at {
+        return Ok(false);
+    }
+    let encoded =
+        serde_json::to_vec(&filled).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
+    block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+        .map_err(|e| SyncError::Store(e.to_string()))?;
+    Ok(true)
+}
+
+/// A body document's word count, counted the way every count in the product is
+/// (`plotweb_git::chapter::count_words`) and cached per generation.
+///
+/// The cache lives inside the live generation's directory, so every save — which
+/// publishes a new generation and sweeps the old one — invalidates it with no extra
+/// bookkeeping, and a list of chapters only opens the bodies that changed. A racing
+/// save at worst leaves one orphaned cache file under a generation it has already
+/// replaced, which the next save sweeps. `None` when the store has no such document or
+/// it cannot be read.
+pub fn body_word_count(crdt_dir: &Path, doc_id: &str) -> Result<Option<u64>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let manifest = read_manifest(&store, doc_id)?;
+    // A backfill-written flat blob has no generation, and the backfill rewrites it in
+    // place when git's source changes, so its cache is keyed by that source's sha
+    // instead. Either way the directory is swept by the first real save.
+    let generation = match manifest.as_ref() {
+        Some(DocManifest { generation: Some(g), .. }) => g.clone(),
+        Some(DocManifest { src_sha: Some(sha), .. }) => format!("flat-{sha}"),
+        _ => "flat".to_string(),
+    };
+    let key = format!("{doc_id}/{generation}/wordcount");
+    if let Some(bytes) = block_on(store.get(&key)).map_err(|e| SyncError::Store(e.to_string()))?
+        && let Some(count) = std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse().ok())
+    {
+        return Ok(Some(count));
+    }
+    let Some(bytes) = load_snapshot(&store, doc_id, manifest.as_ref())? else {
+        return Ok(None);
+    };
+    let Ok(content) = plotweb_crdt::materialize_body(&bytes) else {
+        return Ok(None);
+    };
+    let count = plotweb_git::chapter::count_words(&content);
+    // Best-effort: an unwritable cache only costs the next read a recount.
+    let _ = block_on(store.put(&key, count.to_string().as_bytes()));
+    Ok(Some(count))
+}
+
 /// Clear a document's ownership without touching its bytes, making it provisional
 /// again so the next client to sync *claims* it rather than merging into it.
 ///
@@ -446,6 +565,9 @@ pub fn replace_canonical_from_git(
         // Same chapter, new history — that distinction is the whole point.
         lineage: Some(carry_lineage(prev.as_ref())),
         epoch,
+        // The same chapter, so the same birth; a rebuild is a content change.
+        created_at: prev.as_ref().and_then(|m| m.created_at.clone()),
+        updated_at: Some(now_stamp()),
     };
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;

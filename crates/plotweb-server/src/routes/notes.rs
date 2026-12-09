@@ -34,6 +34,42 @@ fn git_note(book_id: &str, n: plotweb_git::note::NoteData, index: &LinkIndex) ->
     }
 }
 
+/// One note of a cut-over book, as the API serves it: title, colour, facets and edges
+/// from the canonical structure; body and timestamps from the note's own document and
+/// manifest; git's copy (`git`, when it has the note) only where the store has none.
+fn canonical_note(
+    state: &AppState,
+    book_id: &str,
+    id: &str,
+    structure: &plotweb_crdt::BookStructure,
+    git: Option<plotweb_git::note::NoteData>,
+) -> Note {
+    let doc_id = format!("note:{id}");
+    let (created_at, updated_at) = super::canonical_times(state, book_id, &doc_id);
+    let content = super::canonical_body_content(state, book_id, &doc_id)
+        .or_else(|| git.as_ref().map(|n| n.content.clone()))
+        .unwrap_or_default();
+    Note {
+        id: id.to_string(),
+        book_id: book_id.to_string(),
+        title: structure.note_titles.get(id).cloned().unwrap_or_default(),
+        content,
+        color: structure.note_colors.get(id).cloned(),
+        created_at: created_at
+            .or_else(|| git.as_ref().map(|n| n.created_at.clone()))
+            .unwrap_or_default(),
+        updated_at: updated_at
+            .or_else(|| git.as_ref().map(|n| n.updated_at.clone()))
+            .unwrap_or_default(),
+        span: structure.note_spans.get(id).cloned(),
+        relative: structure.note_relatives.get(id).cloned(),
+        is_entity: structure.note_entities.contains(id),
+        event_parent: structure.note_event_parents.get(id).cloned(),
+        pinned: structure.note_pinned.contains(id),
+        links: structure.note_links.get(id).cloned().unwrap_or_default(),
+    }
+}
+
 pub async fn list(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -54,60 +90,34 @@ pub async fn list(
 /// tools read them). A git read failure answers an empty list, as the route always has.
 pub(crate) async fn list_notes_inner(state: &AppState, book_id: &str) -> NotesResponse {
     let book_id = book_id.to_string();
+    // Cut over: notes, tree, bodies and timestamps all from the canonical store
+    // (phase F, F3), git consulted only for a value the store lacks.
+    if let Some(structure) = super::cutover_structure(state, &book_id).await {
+        let git = state.books.list_notes(&book_id).await.map(|(n, _)| n).unwrap_or_default();
+        let notes = structure
+            .note_titles
+            .keys()
+            .map(|id| {
+                let git = git.iter().find(|n| &n.id == id).cloned();
+                canonical_note(state, &book_id, id, &structure, git)
+            })
+            .collect();
+        let tree = NoteTree {
+            root_order: structure.root_order.clone(),
+            children: structure.children.clone().into_iter().collect(),
+            collapsed: structure.collapsed.iter().cloned().collect(),
+        };
+        return NotesResponse { notes, tree };
+    }
     match state.books.list_notes(&book_id).await {
         Ok((notes, tree)) => {
-            // Cut over: titles, colours and the tree come from the canonical document;
-            // bodies and timestamps stay git's. Same overlay as the chapter list, and
-            // for the same reason.
-            let (notes, tree) = match super::cutover_structure(state, &book_id).await {
-                Some(structure) => {
-                    let listed = structure
-                        .note_titles
-                        .iter()
-                        .map(|(id, title)| {
-                            let git = notes.iter().find(|n| &n.id == id);
-                            Note {
-                                id: id.clone(),
-                                book_id: book_id.clone(),
-                                title: title.clone(),
-                                content: git.map(|n| n.content.clone()).unwrap_or_default(),
-                                color: structure.note_colors.get(id).cloned(),
-                                created_at: git.map(|n| n.created_at.clone()).unwrap_or_default(),
-                                updated_at: git.map(|n| n.updated_at.clone()).unwrap_or_default(),
-                                // Facets come from the canonical structure for the same
-                                // reason titles do: it is the source of truth for a
-                                // cut-over book, and it is the copy the timeline will be
-                                // drawn from.
-                                span: structure.note_spans.get(id).cloned(),
-                                relative: structure.note_relatives.get(id).cloned(),
-                                is_entity: structure.note_entities.contains(id),
-                                event_parent: structure.note_event_parents.get(id).cloned(),
-                                pinned: structure.note_pinned.contains(id),
-                                links: structure.note_links.get(id).cloned().unwrap_or_default(),
-                            }
-                        })
-                        .collect();
-                    let tree = NoteTree {
-                        root_order: structure.root_order.clone(),
-                        children: structure.children.clone().into_iter().collect(),
-                        collapsed: structure.collapsed.iter().cloned().collect(),
-                    };
-                    (listed, tree)
-                }
-                None => {
-                    let index = crate::structure::read_link_index(&state.books, &book_id).await;
-                    (
-                    notes
-                        .into_iter()
-                        .map(|n| git_note(&book_id, n, &index))
-                        .collect(),
-                    NoteTree {
-                        root_order: tree.root_order,
-                        children: tree.children,
-                        collapsed: tree.collapsed,
-                    },
-                )
-                }
+            // No canonical structure: git's notes and tree, with edges resolved here.
+            let index = crate::structure::read_link_index(&state.books, &book_id).await;
+            let notes = notes.into_iter().map(|n| git_note(&book_id, n, &index)).collect();
+            let tree = NoteTree {
+                root_order: tree.root_order,
+                children: tree.children,
+                collapsed: tree.collapsed,
             };
             NotesResponse { notes, tree }
         }
@@ -146,6 +156,15 @@ pub async fn get(
 /// One note as `GET /api/books/{id}/notes/{nid}` serves it (and the MCP tools read it),
 /// or `None` when it does not exist.
 pub(crate) async fn get_note_inner(state: &AppState, book_id: &str, note_id: &str) -> Option<Note> {
+    // Cut over: the canonical structure decides whether the note exists, so one filed
+    // on a device is readable before git has it (F3).
+    if let Some(structure) = super::cutover_structure(state, book_id).await {
+        if !structure.note_titles.contains_key(note_id) {
+            return None;
+        }
+        let git = state.books.get_note(book_id, note_id).await.ok();
+        return Some(canonical_note(state, book_id, note_id, &structure, git));
+    }
     let n = state.books.get_note(book_id, note_id).await.ok()?;
     // Cut over: the body comes from the canonical document, with git as the
     // fallback when there is no canonical copy (see routes::cutover_body).
@@ -162,18 +181,6 @@ pub(crate) async fn get_note_inner(state: &AppState, book_id: &str, note_id: &st
     let index = crate::structure::read_link_index(&state.books, book_id).await;
     let mut note = git_note(book_id, n, &index);
     note.content = content;
-    // Facets are structure, so for a cut-over book they come from the canonical
-    // document — git's copy of them lags by the mirror's debounce exactly as its
-    // titles do.
-    if let Some(structure) = super::cutover_structure(state, book_id).await {
-        let id = &note.id;
-        note.span = structure.note_spans.get(id).cloned();
-        note.relative = structure.note_relatives.get(id).cloned();
-        note.is_entity = structure.note_entities.contains(id);
-        note.event_parent = structure.note_event_parents.get(id).cloned();
-        note.pinned = structure.note_pinned.contains(id);
-        note.links = structure.note_links.get(id).cloned().unwrap_or_default();
-    }
     Some(note)
 }
 

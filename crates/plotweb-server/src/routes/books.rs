@@ -29,6 +29,12 @@ pub async fn list(
     for row in rows {
         let id = row.string("uuid").unwrap_or_default();
         let created_at = row.string("created_at").unwrap_or_default();
+        // Cut over: the dashboard card is the canonical store's (phase F, F3).
+        if let Some(structure) = super::cutover_structure(&state, &id).await {
+            let git = state.books.get_book(&id).await.ok();
+            books.push(canonical_book(&state, id, &structure, git).await);
+            continue;
+        }
         // Read extra data from git
         match state.books.get_book(&id).await {
             Ok(data) => {
@@ -152,52 +158,31 @@ pub async fn get(
         );
     }
 
+    // Cut over: everything about the book from the canonical store (phase F, F3) —
+    // and still answered when git has no copy of it at all.
+    if let Some(structure) = super::cutover_structure(&state, &id).await {
+        let git = state.books.get_book(&id).await.ok();
+        let book = canonical_book(&state, id, &structure, git).await;
+        return (StatusCode::OK, Json(serde_json::to_value(book).unwrap()));
+    }
+
     match state.books.get_book(&id).await {
         Ok(data) => {
             let word_count = state.books.book_word_count(&id).await;
-            // Cut over: title, description, typography and cover come from the canonical
-            // structure. Word count stays git's — the CRDT structure does not hold it,
-            // and the body mirror keeps it current.
-            let canonical = super::cutover_structure(&state, &id).await;
-            let chapter_count = canonical
-                .as_ref()
-                .map(|s| s.chapters.len())
-                .unwrap_or(data.chapter_order.len()) as i64;
-            let cut_over = state.cutover.is_cut_over(&id);
+            // No canonical structure (not cut over, or none written yet): git's.
             let book = Book {
-                id,
-                title: canonical.as_ref().map(|s| s.title.clone()).unwrap_or(data.title),
-                description: canonical
-                    .as_ref()
-                    .map(|s| s.description.clone())
-                    .unwrap_or(data.description),
+                id: id.clone(),
+                title: data.title,
+                description: data.description,
                 created_at: data.created_at,
                 updated_at: data.updated_at,
-                chapter_count: Some(chapter_count),
+                chapter_count: Some(data.chapter_order.len() as i64),
                 word_count: Some(word_count),
-                font_settings: canonical
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str(&s.font_settings_json).ok())
-                    .or(data.font_settings),
-                cover_image: canonical
-                    .as_ref()
-                    .map(|s| s.cover_ref.clone())
-                    .unwrap_or(data.cover_image),
-            cutover: cut_over,
-                // Structure, like typography: the canonical copy's when cut over.
-                calendar: match &canonical {
-                    Some(s) => s
-                        .calendar_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str(json).ok()),
-                    None => data.calendar,
-                },
-                // Structure, like the calendar: the canonical copy's when cut over. An
-                // unrecognised word reads as None (auto SpanRule::Fit), never an error.
-                span_rule: match &canonical {
-                    Some(s) => s.span_rule.as_deref().and_then(SpanRule::parse),
-                    None => data.span_rule,
-                },
+                font_settings: data.font_settings,
+                cover_image: data.cover_image,
+                cutover: state.cutover.is_cut_over(&id),
+                calendar: data.calendar,
+                span_rule: data.span_rule,
             };
             (StatusCode::OK, Json(serde_json::to_value(book).unwrap()))
         }
@@ -328,4 +313,75 @@ pub async fn delete(
     }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+/// A cut-over book as the API serves it, from its canonical structure and the
+/// manifests of its documents (phase F, F3).
+///
+/// - Word count: the sum of each chapter body's cached count, falling back to git's
+///   count for a chapter the store has no body for.
+/// - `updated_at`: the latest change to the book's structure or to any chapter body.
+///   Git reported `book.json`'s mtime, which a chapter edit never touched, so a book
+///   being written in looked untouched on the dashboard; this is what "edited" means.
+/// - `created_at`: the structure's own record of it.
+///
+/// `git` is only a fallback, so a book git has no copy of is still served whole.
+pub(crate) async fn canonical_book(
+    state: &crate::AppState,
+    id: String,
+    structure: &plotweb_crdt::BookStructure,
+    git: Option<plotweb_git::BookData>,
+) -> Book {
+    let mut git_chapters: Option<Vec<plotweb_git::ChapterData>> = None;
+    let mut word_count: u64 = 0;
+    let (_, mut updated_at) = super::canonical_times(state, &id, &format!("book:{id}"));
+    for (chapter_id, _) in &structure.chapters {
+        let doc_id = format!("chapter:{chapter_id}");
+        word_count += match super::canonical_word_count(state, &id, &doc_id) {
+            Some(count) => count,
+            None => {
+                if git_chapters.is_none() {
+                    git_chapters = Some(state.books.list_chapters(&id).await.unwrap_or_default());
+                }
+                git_chapters
+                    .as_ref()
+                    .and_then(|all| all.iter().find(|c| &c.id == chapter_id))
+                    .map(|c| c.word_count)
+                    .unwrap_or(0)
+            }
+        };
+        // Stamps share one format ("%Y-%m-%d %H:%M:%S"), so lexical order is time order.
+        if let (_, Some(changed)) = super::canonical_times(state, &id, &doc_id)
+            && updated_at.as_ref().is_none_or(|u| &changed > u)
+        {
+            updated_at = Some(changed);
+        }
+    }
+    let created_at = if structure.created_at.is_empty() {
+        git.as_ref().map(|g| g.created_at.clone()).unwrap_or_default()
+    } else {
+        structure.created_at.clone()
+    };
+    Book {
+        title: structure.title.clone(),
+        description: structure.description.clone(),
+        updated_at: updated_at
+            .or_else(|| git.as_ref().map(|g| g.updated_at.clone()))
+            .unwrap_or_else(|| created_at.clone()),
+        created_at,
+        chapter_count: Some(structure.chapters.len() as i64),
+        word_count: Some(word_count),
+        font_settings: serde_json::from_str(&structure.font_settings_json)
+            .ok()
+            .or_else(|| git.as_ref().and_then(|g| g.font_settings.clone())),
+        cover_image: structure.cover_ref.clone(),
+        cutover: state.cutover.is_cut_over(&id),
+        calendar: structure
+            .calendar_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok()),
+        // An unrecognised word reads as None (auto SpanRule::Fit), never an error.
+        span_rule: structure.span_rule.as_deref().and_then(SpanRule::parse),
+        id,
+    }
 }

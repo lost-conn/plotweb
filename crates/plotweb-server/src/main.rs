@@ -85,6 +85,7 @@ async fn main() {
     let boot_books = state.books.clone();
     let state_cutover = state.cutover.clone();
     let mirror_state = state.clone();
+    let times_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
     let dist_path = std::env::var("DIST_DIR").unwrap_or_else(|_| "../plotweb-web/dist".into());
@@ -114,6 +115,10 @@ async fn main() {
     // beta-reader views keep seeing current content — and so the cutover flag stays a
     // real rollback. Idle books cost nothing; see `mirror`'s module docs.
     tokio::spawn(plotweb_server::mirror::run(mirror_state));
+
+    // F3: copy git's document timestamps into any canonical manifest that predates
+    // them, while git still holds them. Idempotent; reads fall back to git meanwhile.
+    tokio::spawn(plotweb_server::doc_times::run_boot(times_state));
 
     let addr = "0.0.0.0:3000";
     println!("PlotWeb server running on http://{}", addr);

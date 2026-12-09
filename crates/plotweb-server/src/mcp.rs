@@ -463,38 +463,17 @@ impl PlotwebMcp {
                 eprintln!("[mcp] list chapters for {book_id}: {e}");
                 tool_error("could not read the book's chapters")
             })?;
-        // Bodies for a cut-over book come from the canonical store — a file read and a
-        // CRDT materialize per chapter — so do the lot off the async reactor.
-        let state = self.state.clone();
-        let book = book_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            listed
-                .into_iter()
-                .map(|ch| {
-                    let content = match crate::routes::cutover_body(
-                        &state,
-                        &book,
-                        &format!("chapter:{}", ch.id),
-                        &ch.content,
-                        plotweb_crdt::BodyKind::Chapter,
-                    ) {
-                        crate::routes::CutoverRead::Git => ch.content,
-                        crate::routes::CutoverRead::Canonical(c) => c,
-                    };
-                    ChapterText {
-                        word_count: plotweb_git::chapter::count_words(&content),
-                        blocks: text::text_blocks(&content, Legacy::Markdown),
-                        id: ch.id,
-                        title: ch.title,
-                    }
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| {
-            eprintln!("[mcp] manuscript read worker failed: {e}");
-            tool_error("could not read the book's chapters")
-        })
+        // `list_chapters_inner` already serves a cut-over book's bodies from the
+        // canonical store (F3); this only splits them into text blocks.
+        Ok(listed
+            .into_iter()
+            .map(|ch| ChapterText {
+                word_count: ch.word_count,
+                blocks: text::text_blocks(&ch.content, Legacy::Markdown),
+                id: ch.id,
+                title: ch.title,
+            })
+            .collect())
     }
 
     /// Validate a facets patch against the book's notes and turn it into the REST
@@ -543,9 +522,10 @@ impl PlotwebMcp {
         Ok(req)
     }
 
-    /// A note's place in the git notes tree: (parent, index among its siblings).
+    /// A note's place in the notes tree — the canonical one for a cut-over book (F3) —
+    /// as (parent, index among its siblings).
     async fn tree_position(&self, book_id: &str, note_id: &str) -> Option<(Option<String>, usize)> {
-        let (_, tree) = self.state.books.list_notes(book_id).await.ok()?;
+        let tree = notes::list_notes_inner(&self.state, book_id).await.tree;
         if let Some(i) = tree.root_order.iter().position(|id| id == note_id) {
             return Some((None, i));
         }
@@ -557,9 +537,7 @@ impl PlotwebMcp {
     }
 
     async fn sibling_count(&self, book_id: &str, parent: Option<&str>) -> usize {
-        let Ok((_, tree)) = self.state.books.list_notes(book_id).await else {
-            return 0;
-        };
+        let tree = notes::list_notes_inner(&self.state, book_id).await.tree;
         match parent {
             None => tree.root_order.len(),
             Some(p) => tree.children.get(p).map(Vec::len).unwrap_or(0),
@@ -601,14 +579,15 @@ impl PlotwebMcp {
             if !auth.in_scope(&id) {
                 continue;
             }
-            let git = self.state.books.get_book(&id).await.ok();
-            let chapter_count = match crate::routes::cutover_structure(&self.state, &id).await {
-                Some(structure) => structure.chapters.len(),
-                None => git.as_ref().map(|b| b.chapter_order.len()).unwrap_or(0),
-            };
-            let title = git
-                .map(|b| b.title)
-                .unwrap_or_else(|| row.string("title").unwrap_or_default());
+            // Cut over: the canonical structure's title and chapters (F3).
+            let (title, chapter_count) =
+                match crate::routes::cutover_structure(&self.state, &id).await {
+                    Some(structure) => (structure.title, structure.chapters.len()),
+                    None => match self.state.books.get_book(&id).await.ok() {
+                        Some(git) => (git.title, git.chapter_order.len()),
+                        None => (row.string("title").unwrap_or_default(), 0),
+                    },
+                };
             books.push(json!({ "id": id, "title": title, "chapter_count": chapter_count }));
         }
         Ok(json_result(json!({ "books": books })))

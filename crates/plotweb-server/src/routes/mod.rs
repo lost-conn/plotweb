@@ -109,6 +109,97 @@ pub fn cutover_body(
     }
 }
 
+// ── Canonical metadata reads (phase F, F3) ─────────────────────────────────
+//
+// What git used to answer for a cut-over book beyond titles and order — a body's
+// content in a list, its word count, when it was made and last changed — read from the
+// canonical store instead. Each returns `None` when the book is not cut over or the
+// store has no usable answer, and the caller falls back to git's value: git is still
+// a live mirror until F6, and a missing number is worse than a slightly stale one.
+
+/// A body document's content, from the canonical store.
+pub fn canonical_body_content(state: &AppState, book_id: &str, doc_id: &str) -> Option<String> {
+    if !state.cutover.is_cut_over(book_id) {
+        return None;
+    }
+    match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
+        Ok(Some(bytes)) => plotweb_crdt::materialize_body(&bytes)
+            .inspect_err(|e| eprintln!("[cutover] {doc_id}: canonical unreadable, serving git: {e}"))
+            .ok(),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[cutover] {doc_id}: store read failed, serving git: {e}");
+            None
+        }
+    }
+}
+
+/// A body document's word count, from the canonical store's per-generation cache —
+/// see [`crate::sync::body_word_count`]. For a list that does not otherwise need the
+/// bodies (the dashboard, the book header).
+pub fn canonical_word_count(state: &AppState, book_id: &str, doc_id: &str) -> Option<u64> {
+    if !state.cutover.is_cut_over(book_id) {
+        return None;
+    }
+    crate::sync::body_word_count(&state.crdt_dir, doc_id)
+        .inspect_err(|e| eprintln!("[cutover] {doc_id}: word count unavailable: {e}"))
+        .ok()
+        .flatten()
+}
+
+/// A document's `(created_at, updated_at)`, from its manifest.
+pub fn canonical_times(
+    state: &AppState,
+    book_id: &str,
+    doc_id: &str,
+) -> (Option<String>, Option<String>) {
+    if !state.cutover.is_cut_over(book_id) {
+        return (None, None);
+    }
+    crate::sync::doc_times(&state.crdt_dir, doc_id)
+        .inspect_err(|e| eprintln!("[cutover] {doc_id}: timestamps unavailable: {e}"))
+        .unwrap_or((None, None))
+}
+
+/// One chapter of a cut-over book, as the API serves it: title and position from the
+/// canonical structure, body, count and timestamps from the canonical store, each
+/// falling back to git's copy (`git`, when git has this chapter at all).
+pub fn canonical_chapter(
+    state: &AppState,
+    book_id: &str,
+    position: usize,
+    id: &str,
+    title: &str,
+    git: Option<plotweb_git::ChapterData>,
+) -> plotweb_common::Chapter {
+    let doc_id = format!("chapter:{id}");
+    let (created_at, updated_at) = canonical_times(state, book_id, &doc_id);
+    let (content, word_count) = match canonical_body_content(state, book_id, &doc_id) {
+        Some(content) => {
+            let count = plotweb_git::chapter::count_words(&content);
+            (content, count)
+        }
+        None => git
+            .as_ref()
+            .map(|c| (c.content.clone(), c.word_count))
+            .unwrap_or_default(),
+    };
+    plotweb_common::Chapter {
+        id: id.to_string(),
+        book_id: book_id.to_string(),
+        title: title.to_string(),
+        content,
+        sort_order: position as i64,
+        word_count,
+        created_at: created_at
+            .or_else(|| git.as_ref().map(|c| c.created_at.clone()))
+            .unwrap_or_default(),
+        updated_at: updated_at
+            .or_else(|| git.as_ref().map(|c| c.updated_at.clone()))
+            .unwrap_or_default(),
+    }
+}
+
 /// The author-facing half of a degraded write.
 ///
 /// Silence here is what made the original failure invisible: the save answered `200`
