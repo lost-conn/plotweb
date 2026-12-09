@@ -1,0 +1,72 @@
+# Phase F — retire git
+
+**Status:** in progress (started 2026-12-09). The design `docs/MIGRATION-HANDOFF.md` asked for
+before opening phase F. Phase F is also step 1 of the projects restructure
+(`design/06-projects-mockup.html`): git mirrors a flat chapter order, and the restructure
+should not have to teach that mirror about trees.
+
+## Where things stand
+
+Every book is cut over: the canonical Automerge store is authoritative and git is a **live
+mirror**. Turning cutover off brings git back as authoritative within one restart, at current
+content. Phase F ends that, so it goes in slices, and each slice stays reversible until the
+last one.
+
+"Git is a mirror" is only half true today. Grepping `state.books.*` / `BookStore` turned up
+four kinds of dependency:
+
+| Kind | Where | What it means |
+|---|---|---|
+| **Structure writes go through git** | `routes/{books,chapters,notes,import}.rs` → `apply_cutover_structure` → `structure::read_structure_input` | A REST route writes git, then *re-reads git* to work out the canonical delta. Canonical is downstream of git for every REST structure change. Device (sync) writes go the other way, canonical → git, through `mirror.rs`. |
+| **Metadata reads** | `routes/books.rs` (get/list, `book_word_count`), chapter and note lists (timestamps, word counts), `mcp.rs` (`list_notes` tree, `get_book`), `routes/mod.rs:411` | Titles and order come from canonical; timestamps, word counts and a few fields still come from git. |
+| **Whole surfaces that read git** | `routes/history.rs` (4 of 5 endpoints), `routes/export.rs`, `routes/beta.rs` (the whole reader surface plus pinned commits), `routes/sync.rs::doc_type_in_book` | No cutover branch at all. These work only because git is current. |
+| **Git as a path** | `routes/images.rs` (`base_dir()/{book}/images`) | Images are files under the repo directory. Not a git dependency, only a location; it survives as a plain directory. |
+
+## Decisions (2026-12-09)
+
+1. **Version history = CRDT checkpoints.** Where the mirror commits today, the server records
+   a checkpoint `{doc_id, heads, at, label}` in rhypedb. Preview, diff and restore rebuild
+   content at those heads (Automerge keeps full history; the server already holds every
+   change). Pre-retirement history stays readable from the frozen repos, listed under a
+   "before <date>" divider. The repos are frozen, never deleted.
+2. **Beta pins = frozen copies.** Pinning stores an immutable rendered copy (book title,
+   chapter titles and HTML, in reading order) on the server. Existing `pinned_commit` links
+   are converted once, from git, while git still exists. That also suits the restructure,
+   where a pin snapshots one manuscript.
+3. **Delivery = one PR per slice.** Each slice is tested (`cargo test`, e2e where it touches
+   the UI, and a **native desktop smoke** through rinch MCP), then merged once green. Merging
+   deploys to production. **F6 needs the author's explicit go-ahead and a backup.**
+
+## Slices
+
+Each slice must leave the system correct whether or not git is still running.
+
+- **F1 — Sync membership from canonical.** `doc_type_in_book` reads the canonical `book:`
+  document. Fixes the real bug that a chapter created on a device can't be synced for 30s–5min,
+  until the mirror lands it in git. Falls back to git only for a book with no canonical copy.
+- **F2 — Canonical-first structure writes.** REST routes edit the `book:` document directly,
+  through a small edit API in `plotweb-crdt`, and `mirror.rs` carries every change to git,
+  the same path device writes already take. `apply_cutover_structure` and
+  `read_structure_input` go away. Watch for the cutover bug class: a route that forgets the
+  canonical write is invisible.
+- **F3 — Metadata and export reads.** Book get/list, chapter and note lists, MCP and export
+  read canonical. Word counts and `updated_at` are derived from bodies and cached per doc,
+  invalidated on change, so a list doesn't open every body.
+- **F4 — Beta from canonical, plus frozen pins.** Live reader views use `cutover_body` and
+  `cutover_structure`. Pinning writes a frozen copy. A one-shot boot pass converts every
+  existing `pinned_commit` into a frozen copy (idempotent, logged, and it keeps the commit
+  hash for reference).
+- **F5 — Checkpoint history.** Record checkpoints where `mirror` commits today, serve the
+  history list, preview, diff and restore from them, and append the frozen git log below the
+  divider.
+- **F6 — Stop writing git.** Back up and tag every repo, disable the mirror, drop the
+  `BookStore` writes, and keep `plotweb-git` only as the read-only archive reader for F4's
+  conversion (finished by then) and F5's divider. **Irreversible: explicit go-ahead only.**
+
+## Invariants every slice keeps
+
+- Unsent device work survives. Nothing in phase F rewrites a body document.
+- A book with no canonical copy keeps working (git fallback) until F6, and F6 first proves
+  none is left (shadow report: 0 "no canonical copy").
+- The desktop app is smoke-tested on every slice: login, open book, edit, sync, and the
+  surface the slice touched.
