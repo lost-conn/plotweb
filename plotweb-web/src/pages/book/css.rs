@@ -1606,7 +1606,7 @@ pub(super) const NOTES_CSS: &str = r#"
 pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .book-workspace {
     display: flex;
-    height: 100dvh;
+    height: 100%;
 }
 
 .book-sidebar {

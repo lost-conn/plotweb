@@ -139,6 +139,13 @@ fn warm_overrides(dark: bool) -> String {
 
 /// CSS for the app shell layout.
 const APP_SHELL_CSS: &str = r#"
+/* A page component mounts inside an unstyled fragment host between the route
+   wrapper and its own root. Give that host the wrapper's full height so a page
+   root's `height: 100%` resolves against what the banners left over. */
+.shell-route > [data-fragment] {
+    height: 100%;
+}
+
 * {
     box-sizing: border-box;
     margin: 0;
@@ -716,65 +723,79 @@ pub fn app_shell() -> NodeHandle {
             style { {|| warm_overrides(store.dark_mode.get())} }
             style { {APP_SHELL_CSS} }
 
-            if !store.rescued.get().is_empty() {
-                {rescue_banner(__scope, store)}
-            }
-            if store.rescue_open.get().is_some() {
-                {rescue_viewer(__scope, store)}
-            }
-            if store
-                .current_book
-                .get()
-                .is_some_and(|b| b.cutover && !crate::sync::enabled_for_book(&b.id))
-            {
-                {sync_off_banner(__scope)}
-            }
+            // One full-height column: banners take their own rows and the route fills
+            // what is left, so a banner never pushes the page past the window.
+            div {
+                style: "height: 100dvh; display: flex; flex-direction: column; overflow: hidden;",
+                if !store.rescued.get().is_empty() {
+                    {rescue_banner(__scope, store)}
+                }
+                if store.rescue_open.get().is_some() {
+                    {rescue_viewer(__scope, store)}
+                }
+                if store
+                    .current_book
+                    .get()
+                    .is_some_and(|b| b.cutover && !crate::sync::enabled_for_book(&b.id))
+                {
+                    {sync_off_banner(__scope)}
+                }
 
-            match store.current_route.get() {
-                Route::Login => div {
-                    {crate::pages::login::login_page(__scope)}
-                },
-                Route::Register => div {
-                    {crate::pages::register::register_page(__scope)}
-                },
-                Route::ForgotPassword => div {
-                    {crate::pages::forgot_password::forgot_password_page(__scope)}
-                },
-                Route::ResetPassword(_token) => div {
-                    {crate::pages::reset_password::reset_password_page(__scope, _token)}
-                },
-                Route::ThemePreview => div {
-                    style: "height: 100dvh; overflow-y: auto; padding: 40px 48px; background: var(--rinch-color-body);",
-                    {crate::pages::theme_preview::theme_preview_page(__scope)}
-                },
-                Route::EditorSpike => div {
-                    style: "height: 100dvh; overflow-y: auto; background: var(--rinch-color-body);",
-                    {crate::pages::editor_spike::editor_spike_page(__scope)}
-                },
-                Route::OpfsSpike => div {
-                    style: "height: 100dvh; overflow-y: auto; background: var(--rinch-color-body);",
-                    {crate::pages::opfs_spike::opfs_spike_page(__scope)}
-                },
-                Route::Dashboard => div {
-                    style: "height: 100dvh; display: flex; flex-direction: column; overflow: hidden;",
-                    {crate::pages::dashboard::dashboard_page(__scope)}
-                },
-                Route::Settings => div {
-                    style: "height: 100dvh; display: flex; flex-direction: column; overflow: hidden;",
-                    {crate::pages::settings::settings_page(__scope)}
-                },
-                Route::Book(_id) => div {
-                    style: "height: 100dvh; overflow: hidden;",
-                    {crate::pages::book::book_page(__scope, _id)}
-                },
-                Route::Reader(_token) => div {
-                    style: "height: 100dvh; overflow: hidden;",
-                    {crate::pages::reader::reader_page(__scope, _token)}
-                },
-                Route::ReaderPreview(_book_id) => div {
-                    style: "height: 100dvh; overflow: hidden;",
-                    {crate::pages::reader::reader_preview_page(__scope, _book_id)}
-                },
+                match store.current_route.get() {
+                    Route::Login => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto;",
+                        {crate::pages::login::login_page(__scope)}
+                    },
+                    Route::Register => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto;",
+                        {crate::pages::register::register_page(__scope)}
+                    },
+                    Route::ForgotPassword => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto;",
+                        {crate::pages::forgot_password::forgot_password_page(__scope)}
+                    },
+                    Route::ResetPassword(_token) => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto;",
+                        {crate::pages::reset_password::reset_password_page(__scope, _token)}
+                    },
+                    Route::ThemePreview => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto; padding: 40px 48px; background: var(--rinch-color-body);",
+                        {crate::pages::theme_preview::theme_preview_page(__scope)}
+                    },
+                    Route::EditorSpike => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto; background: var(--rinch-color-body);",
+                        {crate::pages::editor_spike::editor_spike_page(__scope)}
+                    },
+                    Route::OpfsSpike => div {
+                        style: "flex: 1; min-height: 0; overflow-y: auto; background: var(--rinch-color-body);",
+                        {crate::pages::opfs_spike::opfs_spike_page(__scope)}
+                    },
+                    Route::Dashboard => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::dashboard::dashboard_page(__scope)}
+                    },
+                    Route::Settings => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::settings::settings_page(__scope)}
+                    },
+                    Route::Book(_id) => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; overflow: hidden;",
+                        {crate::pages::book::book_page(__scope, _id)}
+                    },
+                    Route::Reader(_token) => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; overflow: hidden;",
+                        {crate::pages::reader::reader_page(__scope, _token)}
+                    },
+                    Route::ReaderPreview(_book_id) => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; overflow: hidden;",
+                        {crate::pages::reader::reader_preview_page(__scope, _book_id)}
+                    },
+                }
             }
         }
     }
