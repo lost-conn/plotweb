@@ -627,13 +627,18 @@ async fn capture_chapter(
     .map_err(|e| format!("worker: {e}"))??;
     let (content, heads) = match canonical {
         Some(found) => found,
-        None => match state.books.get_chapter(book_id, id).await {
+        // No canonical body: git's copy while git is live. Once it is frozen (F6) git
+        // is no copy of the chapter, and a body no store holds is empty.
+        None => match state.live_git().map(|git| git.get_chapter(book_id, id)) {
+            None => (String::new(), Vec::new()),
+            Some(read) => match read.await {
             Ok(c) => (c.content, Vec::new()),
             Err(
                 plotweb_git::error::GitStoreError::ChapterNotFound(_)
                 | plotweb_git::error::GitStoreError::BookNotFound(_),
             ) => (String::new(), Vec::new()),
             Err(e) => return Err(format!("{doc_id}: git read failed: {e}")),
+            },
         },
     };
     let words = plotweb_git::chapter::count_words(&content);

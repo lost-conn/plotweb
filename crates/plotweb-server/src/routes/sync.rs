@@ -207,14 +207,21 @@ pub async fn get_book_heads(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // Every document this book owns, from git — the same membership rule the sync
-    // and adopt routes authorize against.
+    // Every document this book owns — the same membership rule the sync and adopt
+    // routes authorize against (`doc_type_in_book`): the canonical structure for a
+    // cut-over book (every book, once git is frozen), git only while it is live and the
+    // book has no canonical structure.
     let mut doc_ids = vec![format!("book:{book_id}")];
-    if let Ok(chapters) = state.books.list_chapters(&book_id).await {
-        doc_ids.extend(chapters.iter().map(|c| format!("chapter:{}", c.id)));
-    }
-    if let Ok((notes, _tree)) = state.books.list_notes(&book_id).await {
-        doc_ids.extend(notes.iter().map(|n| format!("note:{}", n.id)));
+    if let Some(structure) = super::cutover_structure(&state, &book_id).await {
+        doc_ids.extend(structure.chapters.iter().map(|(id, _)| format!("chapter:{id}")));
+        doc_ids.extend(structure.note_titles.keys().map(|id| format!("note:{id}")));
+    } else if let Some(git) = state.live_git() {
+        if let Ok(chapters) = git.list_chapters(&book_id).await {
+            doc_ids.extend(chapters.iter().map(|c| format!("chapter:{}", c.id)));
+        }
+        if let Ok((notes, _tree)) = git.list_notes(&book_id).await {
+            doc_ids.extend(notes.iter().map(|n| format!("note:{}", n.id)));
+        }
     }
 
     let crdt_dir = state.crdt_dir.clone();
@@ -490,12 +497,14 @@ async fn doc_type_in_book(
     if let Some(structure) = super::cutover_structure(state, book_id).await {
         return structure_doc_type(&structure, doc_id);
     }
+    // Frozen git (F6) says nothing about what a book has now.
+    let git = state.live_git()?;
     if let Some(chapter_id) = doc_id.strip_prefix("chapter:") {
-        let chapters = state.books.list_chapters(book_id).await.ok()?;
+        let chapters = git.list_chapters(book_id).await.ok()?;
         return chapters.iter().any(|c| c.id == chapter_id).then_some("chapter");
     }
     if let Some(note_id) = doc_id.strip_prefix("note:") {
-        let (notes, _tree) = state.books.list_notes(book_id).await.ok()?;
+        let (notes, _tree) = git.list_notes(book_id).await.ok()?;
         return notes.iter().any(|n| n.id == note_id).then_some("note");
     }
     None

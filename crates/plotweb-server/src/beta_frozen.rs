@@ -75,12 +75,15 @@ pub async fn live_book(state: &AppState, book_id: &str) -> Option<ReaderBook> {
             Some(s) => {
                 let fonts = match serde_json::from_str(&s.font_settings_json) {
                     Ok(f) => Some(f),
-                    Err(_) => state.books.get_book(book_id).await.ok().and_then(|b| b.font_settings),
+                    Err(_) => match state.live_git() {
+                        Some(git) => git.get_book(book_id).await.ok().and_then(|b| b.font_settings),
+                        None => None,
+                    },
                 };
                 (s.title, s.description, fonts, s.cover_ref)
             }
             None => {
-                let b = state.books.get_book(book_id).await.ok()?;
+                let b = state.live_git()?.get_book(book_id).await.ok()?;
                 (b.title, b.description, b.font_settings, b.cover_image)
             }
         };

@@ -1122,12 +1122,19 @@ pub async fn list_shared_books(
             None => String::new(),
         };
 
-        let (description, cover_image) = state
-            .books
-            .get_book(&book_id)
-            .await
-            .map(|b| (b.description, b.cover_image))
-            .unwrap_or_default();
+        // The book's own copy: canonical once cut over (always, once git is frozen),
+        // git only while it is live and the book has no canonical structure.
+        let (description, cover_image) = match crate::routes::cutover_structure(&state, &book_id).await {
+            Some(s) => (s.description, s.cover_ref),
+            None => match state.live_git() {
+                Some(git) => git
+                    .get_book(&book_id)
+                    .await
+                    .map(|b| (b.description, b.cover_image))
+                    .unwrap_or_default(),
+                None => Default::default(),
+            },
+        };
         let cover_image = rewrite_cover_for_beta(cover_image, &token);
 
         let (chapter_count, unread_count) = read_progress_for_link(&state, &link, &book_id).await;

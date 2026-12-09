@@ -583,10 +583,16 @@ impl PlotwebMcp {
             let (title, chapter_count) =
                 match crate::routes::cutover_structure(&self.state, &id).await {
                     Some(structure) => (structure.title, structure.chapters.len()),
-                    None => match self.state.books.get_book(&id).await.ok() {
-                        Some(git) => (git.title, git.chapter_order.len()),
-                        None => (row.string("title").unwrap_or_default(), 0),
-                    },
+                    None => {
+                        let git = match self.state.live_git() {
+                            Some(git) => git.get_book(&id).await.ok(),
+                            None => None,
+                        };
+                        match git {
+                            Some(git) => (git.title, git.chapter_order.len()),
+                            None => (row.string("title").unwrap_or_default(), 0),
+                        }
+                    }
                 };
             books.push(json!({ "id": id, "title": title, "chapter_count": chapter_count }));
         }

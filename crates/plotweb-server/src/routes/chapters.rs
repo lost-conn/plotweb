@@ -52,7 +52,10 @@ pub(crate) async fn list_chapters_inner(
     // than hidden, or it would vanish from the sidebar for half a minute after someone
     // adds it on their phone.
     if let Some(structure) = super::cutover_structure(state, book_id).await {
-        let git = state.books.list_chapters(book_id).await.unwrap_or_default();
+        let git = match state.live_git() {
+            Some(git) => git.list_chapters(book_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
         return Ok(structure
             .chapters
             .iter()
@@ -63,9 +66,12 @@ pub(crate) async fn list_chapters_inner(
             })
             .collect());
     }
-    // Not a failed read and an empty book: see `list`.
-    let chapters = state
-        .books
+    // Not a failed read and an empty book: see `list`. Frozen git (F6) is no copy of
+    // the book, so a book without a readable canonical structure is a failed read.
+    let Some(git) = state.live_git() else {
+        return Err(format!("book:{book_id}: no readable canonical structure"));
+    };
+    let chapters = git
         .list_chapters(book_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -121,10 +127,13 @@ pub(crate) async fn get_chapter_inner(
             .iter()
             .enumerate()
             .find(|(_, (id, _))| id == chapter_id)?;
-        let git = state.books.get_chapter(book_id, chapter_id).await.ok();
+        let git = match state.live_git() {
+            Some(git) => git.get_chapter(book_id, chapter_id).await.ok(),
+            None => None,
+        };
         return Some(super::canonical_chapter(state, book_id, position, id, title, git));
     }
-    let ch = state.books.get_chapter(book_id, chapter_id).await.ok()?;
+    let ch = state.live_git()?.get_chapter(book_id, chapter_id).await.ok()?;
     // No canonical structure: git answers, with the body from the canonical document
     // when there is a readable one (see routes::cutover_body).
     let content = match super::cutover_body(
@@ -182,8 +191,15 @@ pub async fn create(
         })
         .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    match state.books.create_chapter(&book_id, &id, &req.title, &now).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.create_chapter(&book_id, &id, &req.title, &now).await,
+        None => Err(plotweb_git::error::GitStoreError::ReadOnly),
+    };
+    match mirrored {
         Ok(ch) => {
             if canonical.is_legacy() {
                 super::apply_cutover_structure(&state, &book_id, &[]).await;
@@ -201,15 +217,22 @@ pub async fn create(
             (StatusCode::CREATED, Json(serde_json::to_value(chapter).unwrap()))
         }
         // The chapter exists — the canonical document is the book now — and the mirror
-        // will land it in git. Answer with what was created.
+        // will land it in git (or, once git is frozen, nothing will: it never needed to).
+        // Answer with what was created.
         Err(e) if !canonical.is_legacy() => {
-            eprintln!("[cutover] book:{book_id}: chapter {id} is canonical, git will catch up: {e}");
+            if state.git_is_live() {
+                eprintln!("[cutover] book:{book_id}: chapter {id} is canonical, git will catch up: {e}");
+            }
+            let sort_order = super::cutover_structure(&state, &book_id)
+                .await
+                .and_then(|s| s.chapters.iter().position(|(cid, _)| *cid == id))
+                .unwrap_or(0) as i64;
             let chapter = Chapter {
                 id,
                 book_id,
                 title: req.title,
                 content: String::new(),
-                sort_order: 0,
+                sort_order,
                 word_count: 0,
                 created_at: now.clone(),
                 updated_at: now,
@@ -258,7 +281,10 @@ pub async fn update(
     // it fails we take the content after all, and say so on the receipt.
     let cut_over = state.cutover.is_cut_over(&book_id);
     let sync_owns_body = cut_over && super::canonical_is_authoritative(&state, &book_id, &doc_id);
-    let degraded = cut_over && !sync_owns_body && req.content.is_some();
+    // "Degraded" means git took a body the canonical copy should have carried. With git
+    // frozen (F6) the body goes to the canonical copy (creating it if need be), and a
+    // write that fails there shows as not durable on the receipt instead.
+    let degraded = cut_over && !sync_owns_body && req.content.is_some() && state.git_is_live();
 
     let carries_content = req.content.is_some();
     let req = UpdateChapterRequest {
@@ -286,11 +312,20 @@ pub async fn update(
     if let super::CanonicalWrite::Refused(e) = &canonical_title {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": e })));
     }
+    if let Some(reply) = canonical_title.failed_reply() {
+        return reply;
+    }
     let title_is_canonical = matches!(canonical_title, super::CanonicalWrite::Applied);
 
-    let mut wrote_to_git = req.content.is_some() || req.title.is_some();
+    // Once git is frozen (F6) nothing goes there; a body sync does not own is written
+    // into the canonical document below instead.
+    let mut wrote_to_git = state.git_is_live() && (req.content.is_some() || req.title.is_some());
 
-    if let Err(e) = state.books.update_chapter(&book_id, &chapter_id, &req).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.update_chapter(&book_id, &chapter_id, &req).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         // A title-only write the canonical document has already taken is done: git is
         // the mirror, and it will catch up. Anything carrying content git was meant to
         // hold is still a failed save.
@@ -308,8 +343,9 @@ pub async fn update(
 
     // The canonical copy could not carry this body, so stop it advertising itself as a
     // syncing client's responsibility. Until it is repaired, git is where this body
-    // lives; a stale claim would make the next write stand down all over again.
-    if degraded {
+    // lives; a stale claim would make the next write stand down all over again. (With
+    // git frozen there is no such place: the write below goes to the canonical copy.)
+    if degraded && state.git_is_live() {
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         if let Ok(Err(e)) =
@@ -379,8 +415,15 @@ pub async fn delete(
         })
         .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    if let Err(e) = state.books.delete_chapter(&book_id, &chapter_id).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.delete_chapter(&book_id, &chapter_id).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         if canonical.is_legacy() {
             eprintln!("Failed to delete chapter: {}", e);
             return (
@@ -428,8 +471,15 @@ pub async fn reorder(
         })
         .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    if let Err(e) = state.books.reorder_chapters(&book_id, &req.chapter_ids).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.reorder_chapters(&book_id, &req.chapter_ids).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         if canonical.is_legacy() {
             eprintln!("Failed to reorder chapters: {}", e);
             return (

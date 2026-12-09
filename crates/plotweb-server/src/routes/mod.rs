@@ -116,6 +116,7 @@ pub fn cutover_body(
 // canonical store instead. Each returns `None` when the book is not cut over or the
 // store has no usable answer, and the caller falls back to git's value: git is still
 // a live mirror until F6, and a missing number is worse than a slightly stale one.
+// Once git is frozen (F6) callers pass no git value at all, so there is no fallback.
 
 /// A body document's content, from the canonical store.
 pub fn canonical_body_content(state: &AppState, book_id: &str, doc_id: &str) -> Option<String> {
@@ -376,11 +377,29 @@ pub enum CanonicalWrite {
     /// The edit refused (it named a chapter or note the book does not have, say).
     /// Nothing written.
     Refused(String),
+    /// Git is frozen (phase F, F6) and the canonical document could not take the edit
+    /// (no canonical copy, or the store failed). There is no git to fall back to, so the
+    /// write failed and the route answers 500. Never returned while git is live.
+    Failed(String),
 }
 
 impl CanonicalWrite {
     pub fn is_legacy(&self) -> bool {
         matches!(self, CanonicalWrite::Legacy)
+    }
+
+    /// The reply for a [`CanonicalWrite::Failed`] write, `None` for anything else.
+    pub fn failed_reply(&self) -> Option<(axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+        match self {
+            CanonicalWrite::Failed(e) => {
+                eprintln!("[f6] structure write failed and git is frozen: {e}");
+                Some((
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": "the change could not be saved" })),
+                ))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -415,6 +434,16 @@ pub async fn edit_cutover_structure(
     })
     .await;
 
+    // Once git is frozen a write the canonical document cannot take has nowhere else to
+    // go: the legacy git-first path is gone.
+    let frozen = !state.git_is_live();
+    let unavailable = |why: String| {
+        if frozen {
+            CanonicalWrite::Failed(format!("{doc_id}: {why}"))
+        } else {
+            CanonicalWrite::Legacy
+        }
+    };
     match edited {
         Ok(Ok(crate::sync::StructureEdit::Applied(changed))) => {
             // Git is written by the route straight after, but if that write fails (git
@@ -429,14 +458,14 @@ pub async fn edit_cutover_structure(
             CanonicalWrite::Applied
         }
         Ok(Ok(crate::sync::StructureEdit::Refused(e))) => CanonicalWrite::Refused(e),
-        Ok(Ok(crate::sync::StructureEdit::NoCanonical)) => CanonicalWrite::Legacy,
+        Ok(Ok(crate::sync::StructureEdit::NoCanonical)) => unavailable("no canonical copy".into()),
         Ok(Err(e)) => {
-            eprintln!("[cutover] {doc_id}: canonical edit failed, writing git first: {e}");
-            CanonicalWrite::Legacy
+            eprintln!("[cutover] {doc_id}: canonical edit failed: {e}");
+            unavailable(e.to_string())
         }
         Err(e) => {
             eprintln!("[cutover] {doc_id}: canonical edit worker panicked: {e}");
-            CanonicalWrite::Legacy
+            unavailable(format!("worker panicked: {e}"))
         }
     }
 }
@@ -460,7 +489,7 @@ pub async fn edit_cutover_structure(
 /// reordering — and the frequent path, an autosave of a chapter body, does not come
 /// through here.
 pub async fn apply_cutover_structure(state: &AppState, book_id: &str, removable: &[String]) {
-    if !state.cutover.is_cut_over(book_id) {
+    if !state.cutover.is_cut_over(book_id) || !state.git_is_live() {
         return;
     }
     let Some(input) = crate::structure::read_structure_input(&state.books, book_id).await else {
@@ -488,7 +517,7 @@ pub async fn apply_cutover_structure_with_note_body(
     note_id: &str,
     content: &str,
 ) {
-    if !state.cutover.is_cut_over(book_id) {
+    if !state.cutover.is_cut_over(book_id) || !state.git_is_live() {
         return;
     }
     let Some(mut input) = crate::structure::read_structure_input(&state.books, book_id).await
@@ -562,7 +591,7 @@ async fn apply_cutover_structure_with(
 ///
 /// Notes are untouched: `restore_to_commit` operates on the manuscript repo only.
 pub async fn apply_cutover_restore(state: &AppState, book_id: &str) {
-    if !state.cutover.is_cut_over(book_id) {
+    if !state.cutover.is_cut_over(book_id) || !state.git_is_live() {
         return;
     }
     let Some(input) = crate::structure::read_structure_input(&state.books, book_id).await else {

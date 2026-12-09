@@ -131,6 +131,11 @@ pub async fn list(
         if query.archived == Some(true) {
             return ok_list(Vec::new());
         }
+        // A book created after git was frozen (F6) has no repository, and until its
+        // first checkpoint no history at all.
+        if !state.books.has_repo(&book_id) {
+            return ok_list(Vec::new());
+        }
         return match state.books.list_commits(&book_id, query.limit, query.offset).await {
             Ok(commits) => ok_list(commits),
             Err(e) => {
@@ -345,7 +350,12 @@ async fn git_target(
 /// copy if there is one to carry it into. Books that are not cut over, or have no
 /// canonical copy yet.
 async fn git_restore(state: &AppState, book_id: &str, commit: &str) -> Reply {
-    match state.books.restore_to_commit(book_id, commit).await {
+    // Rewinding a repository is a git write: never once git is frozen (F6).
+    let Some(git) = state.live_git() else {
+        eprintln!("[history] book:{book_id}: no canonical copy to restore {commit} into, and git is frozen");
+        return server_error("this book has no copy to restore into");
+    };
+    match git.restore_to_commit(book_id, commit).await {
         Ok(()) => {
             super::apply_cutover_restore(state, book_id).await;
             (StatusCode::OK, Json(json!({ "ok": true })))

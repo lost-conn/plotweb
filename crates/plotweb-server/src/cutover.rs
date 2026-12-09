@@ -36,6 +36,15 @@ impl Cutover {
         Self::parse(&std::env::var("PLOTWEB_CUTOVER_BOOKS").unwrap_or_default())
     }
 
+    /// Every book. What a frozen-git server (phase F, F6) runs with regardless of the
+    /// variable: there is no live git left to read a book from.
+    pub fn every_book() -> Self {
+        Cutover {
+            books: HashSet::new(),
+            all: true,
+        }
+    }
+
     pub fn parse(list: &str) -> Self {
         let entries: Vec<&str> = list.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         Cutover {

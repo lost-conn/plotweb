@@ -25,6 +25,13 @@ pub enum GitStoreError {
 
     #[error("background task failed: {0}")]
     Task(String),
+
+    /// Git is a frozen, read-only archive (phase F, F6): nothing writes a repository.
+    #[error("git is a read-only archive; nothing may write it")]
+    ReadOnly,
+
+    #[error("bundle error: {0}")]
+    Bundle(String),
 }
 
 pub type Result<T> = std::result::Result<T, GitStoreError>;

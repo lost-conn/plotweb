@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use plotweb_server::{build_state, test_router, AppState};
+use plotweb_server::{build_state_with, test_router, AppState, Mode};
 
 // Unique per-test SQLite filename so parallel tests never share a DB.
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -35,6 +35,10 @@ pub struct TestApp {
     book_dir: PathBuf,
     rhype_dir: PathBuf,
     crdt_dir: PathBuf,
+    /// Where backups, the F6 marker and deleted books' repositories go.
+    backup_root: PathBuf,
+    /// F5 (git a live mirror) or F6 (git frozen). `restart` keeps it.
+    mode: Mode,
     // Held for the lifetime of the test so the tempdir isn't deleted early.
     _dir: tempfile::TempDir,
 }
@@ -56,7 +60,18 @@ impl Resp {
 }
 
 impl TestApp {
+    /// An app in F5 mode: git is a live mirror, nothing is cut over unless a test says so.
     pub async fn new() -> Self {
+        Self::with_mode(Mode::Mirror).await
+    }
+
+    /// An app in F6 mode from the start: git frozen, every book cut over, no backup
+    /// (there is nothing to back up). For the transition itself, see `boot`.
+    pub async fn new_frozen() -> Self {
+        Self::with_mode(Mode::Frozen).await
+    }
+
+    async fn with_mode(mode: Mode) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let db_path = dir.path().join(format!("test_{n}.db"));
@@ -64,13 +79,16 @@ impl TestApp {
         let book_dir = dir.path().join("books");
         let rhype_dir = dir.path().join("rhype");
         let crdt_dir = dir.path().join("crdt");
+        let backup_root = dir.path().join("backups");
 
-        let state = build_state(
+        let state = build_state_with(
             &db_url,
             book_dir.clone(),
             &rhype_dir,
             crdt_dir.clone(),
             None,
+            mode.clone(),
+            Some(backup_root.clone()),
         )
         .await;
         TestApp {
@@ -81,8 +99,46 @@ impl TestApp {
             book_dir,
             rhype_dir,
             crdt_dir,
+            backup_root,
+            mode,
             _dir: dir,
         }
+    }
+
+    /// Restart the way production boots (`boot_state`): the F6 transition runs if it is
+    /// due, with `opts` (`None`: the defaults, backups under this app's backup root), and
+    /// the app comes back in whichever mode it decided.
+    pub async fn boot(&mut self, opts: Option<plotweb_server::f6::Options>) {
+        self.router = axum::Router::new();
+        self.state = None;
+        let opts = opts.unwrap_or_else(|| plotweb_server::f6::Options::new(self.backup_root.clone()));
+        let state = plotweb_server::boot_state(
+            &self.db_url,
+            self.book_dir.clone(),
+            &self.rhype_dir,
+            self.crdt_dir.clone(),
+            None,
+            &opts,
+        )
+        .await;
+        self.mode = if state.git_is_live() { Mode::Mirror } else { Mode::Frozen };
+        self.state = Some(state.clone());
+        self.router = test_router(state).await;
+    }
+
+    /// Where backups, the F6 marker and deleted books' repositories go.
+    pub fn backup_root(&self) -> &PathBuf {
+        &self.backup_root
+    }
+
+    /// The SQLite URL this app's database lives at.
+    pub fn db_url(&self) -> &str {
+        &self.db_url
+    }
+
+    /// The rhypedb directory.
+    pub fn rhype_dir(&self) -> &PathBuf {
+        &self.rhype_dir
     }
 
     /// The git `DATA_DIR` these stores live under — so a test can point the
@@ -122,12 +178,14 @@ impl TestApp {
         // one is released. That means BOTH holders: the router and our state clone.
         self.router = axum::Router::new();
         self.state = None;
-        let state = build_state(
+        let state = build_state_with(
             &self.db_url,
             self.book_dir.clone(),
             &self.rhype_dir,
             self.crdt_dir.clone(),
             None,
+            self.mode.clone(),
+            Some(self.backup_root.clone()),
         )
         .await;
         self.state = Some(state.clone());

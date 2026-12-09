@@ -45,6 +45,8 @@ hex = "0.4"
 flate2 = "1"
 # Personal access tokens are base64url (already in the tree; see token_auth.rs).
 base64 = "0.22"
+# Free-space check before the F6 backup (already in the tree).
+fs2 = "0.4"
 # MCP endpoint (`/api/mcp`, see src/mcp.rs): the official Rust SDK, streamable-HTTP
 # server transport only, served statelessly behind bearer-token auth.
 rmcp = { version = "3.4.0", features = ["server", "macros", "transport-streamable-http-server"] }
@@ -58,3 +60,5 @@ tempfile = "3"
 # bodies (rinch #190 moved the editor's CRDT).
 automerge = "0.5"
 yrs = "0.27"
+# Tests inspect repositories directly (HEADs, tags) to prove nothing wrote them.
+git2 = "0.20"

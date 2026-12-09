@@ -4,7 +4,23 @@ use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
 
 use plotweb_server::email::EmailService;
-use plotweb_server::{api_router, build_state, session_layer};
+use plotweb_server::{api_router, boot_state, session_layer};
+
+/// Refuse a command-line tool that writes git or rebuilds the canonical store from it,
+/// once git is a frozen archive (phase F, F6). Returns whether to go on.
+fn allowed_while_frozen(tool: &str) -> bool {
+    let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "data/books".into());
+    if plotweb_server::f6::is_frozen_on_disk(std::path::Path::new(&data_dir)) {
+        eprintln!(
+            "{tool}: refused. Git is a frozen archive (the F6 marker exists in {}), so it is \
+             no copy of the current books to compare against, rebuild from or write to. The \
+             canonical store is the only live copy.",
+            plotweb_server::f6::default_backup_root(std::path::Path::new(&data_dir)).display()
+        );
+        return false;
+    }
+    true
+}
 
 #[tokio::main]
 async fn main() {
@@ -27,19 +43,26 @@ async fn main() {
     // without starting the server. Additive + reversible (only the CRDT store is
     // written); git and rhypedb are read-only.
     if args.get(1).map(String::as_str) == Some("backfill-migration") {
-        plotweb_server::backfill::run().await;
+        if allowed_while_frozen("backfill-migration") {
+            plotweb_server::backfill::run().await;
+        }
         return;
     }
     // `shadow-report` (migration phase D) compares the canonical store against git and
     // exits. Read-only and lock-free, like the audit — safe against production.
     if args.get(1).map(String::as_str) == Some("shadow-report") {
-        plotweb_server::shadow::run().await;
+        if allowed_while_frozen("shadow-report") {
+            plotweb_server::shadow::run().await;
+        }
         return;
     }
     // `reconcile --prefer git|crdt [--dry-run]` resolves documents the shadow pass
     // reports as diverged. Writes — to the canonical store, to git, or (dry run)
     // neither — so it takes an explicit direction rather than guessing.
     if args.get(1).map(String::as_str) == Some("reconcile") {
+        if !allowed_while_frozen("reconcile") {
+            return;
+        }
         let prefer = args
             .iter()
             .position(|a| a == "--prefer")
@@ -68,14 +91,19 @@ async fn main() {
     let crdt_dir = std::env::var("PLOTWEB_CRDT_DIR")
         .unwrap_or_else(|_| plotweb_server::sync::DEFAULT_CRDT_DIR.into());
 
-    let state = build_state(
+    // Phase F, F6: decide whether git is still written, and take the one-time backup
+    // that freezes it if that is due — before any store is opened or any pass starts.
+    let f6_options = plotweb_server::f6::Options::from_env(std::path::Path::new(&data_dir));
+    let state = boot_state(
         &db_url,
         PathBuf::from(&data_dir),
         &rhype_dir,
         PathBuf::from(&crdt_dir),
         EmailService::from_env(),
+        &f6_options,
     )
     .await;
+    let git_frozen = !state.git_is_live();
 
     // Handles for the boot-time migration hooks below. Cloned before `api_router`
     // consumes the state — the `user:` backfill pass reuses the server's own rhypedb
@@ -103,7 +131,17 @@ async fn main() {
 
     // Say which books read from the canonical store. Without this the only way to
     // confirm a cutover took effect is to read a chapter and infer it.
-    if state_cutover.is_empty() {
+    if git_frozen {
+        println!(
+            "[f6] git is a frozen, read-only archive: no mirror, no git writes; every book \
+             reads and writes the canonical store"
+        );
+        if let Ok(list) = std::env::var("PLOTWEB_CUTOVER_BOOKS")
+            && list.trim() != "*"
+        {
+            println!("[f6] PLOTWEB_CUTOVER_BOOKS={list:?} is ignored: every book is cut over");
+        }
+    } else if state_cutover.is_empty() {
         println!("[cutover] no books cut over (PLOTWEB_CUTOVER_BOOKS unset)");
     } else if state_cutover.is_all() {
         println!("[cutover] EVERY book reads from the canonical store (PLOTWEB_CUTOVER_BOOKS=*)");
@@ -117,7 +155,10 @@ async fn main() {
     // This pass carries them across, debounced, so version history, export and the
     // beta-reader views keep seeing current content — and so the cutover flag stays a
     // real rollback. Idle books cost nothing; see `mirror`'s module docs.
-    tokio::spawn(plotweb_server::mirror::run(mirror_state));
+    // Not once git is frozen (F6): there is nothing left to mirror into.
+    if !git_frozen {
+        tokio::spawn(plotweb_server::mirror::run(mirror_state));
+    }
 
     // F3: copy git's document timestamps into any canonical manifest that predates
     // them, while git still holds them. Idempotent; reads fall back to git meanwhile.
@@ -143,10 +184,12 @@ async fn main() {
     // serving, no rhypedb lock, no writes — and logs the report to stdout so the
     // migration fidelity of production data can be reviewed via the platform logs
     // without stopping the server or copying its volume. Unset the flag afterward.
-    if std::env::var("PLOTWEB_AUDIT_ON_BOOT")
+    let want_audit = std::env::var("PLOTWEB_AUDIT_ON_BOOT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    if want_audit && git_frozen {
+        println!("[f6] PLOTWEB_AUDIT_ON_BOOT is ignored: git is a frozen archive. Unset it.");
+    } else if want_audit {
         let dd = data_dir.clone();
         tokio::spawn(async move {
             plotweb_server::audit::run_boot_audit(dd).await;
@@ -191,6 +234,16 @@ async fn main() {
         );
     }
 
+    // Both compare against or rebuild from git, which once frozen (F6) is no copy of the
+    // current books: the backfill would write git's old text over newer canonical
+    // documents, and the shadow pass would report every edit since as a divergence.
+    if git_frozen && (want_backfill || want_shadow) {
+        println!(
+            "[f6] PLOTWEB_BACKFILL_ON_BOOT / PLOTWEB_SHADOW_ON_BOOT are ignored: git is a \
+             frozen archive. Unset them."
+        );
+    }
+    let (want_backfill, want_shadow) = (want_backfill && !git_frozen, want_shadow && !git_frozen);
     if want_backfill || want_shadow {
         let dd = data_dir.clone();
         let cd = crdt_dir.clone();

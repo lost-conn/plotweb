@@ -59,6 +59,9 @@ struct Pending {
 #[derive(Clone, Default)]
 pub struct MirrorQueue {
     pending: Arc<StdMutex<HashMap<(String, String), Pending>>>,
+    /// Once git is frozen (phase F, F6) nothing is mirrored: `mark` records nothing and
+    /// `flush` writes nothing, whoever calls them.
+    disabled: bool,
 }
 
 /// What a document id owes git, or `None` for one git has no representation of
@@ -80,8 +83,23 @@ impl MirrorQueue {
         Self::default()
     }
 
+    /// A queue that never holds anything: git is a frozen archive (F6).
+    pub fn disabled() -> Self {
+        MirrorQueue {
+            disabled: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// Note that `doc_id` (in `book_id`) has changed and owes git a write.
     pub fn mark(&self, book_id: &str, doc_id: &str, target: Target) {
+        if self.disabled {
+            return;
+        }
         let now = Instant::now();
         let mut pending = self.pending.lock().unwrap();
         pending
@@ -131,6 +149,9 @@ impl MirrorQueue {
 /// dropped from the queue rather than retried forever: the shadow pass reports the
 /// resulting difference, which is a better signal than a queue silently growing.
 pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usize {
+    if state.mirror.is_disabled() || !state.git_is_live() {
+        return 0;
+    }
     let mut due = state.mirror.take_due(idle, max_wait);
     // Structures first: a body can only be written into a chapter file git has, and a
     // chapter brought back by a restore (or created on a device) gets its file from
@@ -503,6 +524,9 @@ async fn mirror_notes(
 /// The background pass. Cheap when idle: it holds no locks and touches nothing unless a
 /// sync write has marked a document.
 pub async fn run(state: AppState) {
+    if state.mirror.is_disabled() || !state.git_is_live() {
+        return;
+    }
     loop {
         tokio::time::sleep(TICK).await;
         flush(&state, IDLE, MAX_WAIT).await;

@@ -443,6 +443,28 @@ pub fn store_delete(crdt_dir: &Path, key: &str) -> Result<(), SyncError> {
     block_on(store.delete(key)).map_err(|e| SyncError::Store(e.to_string()))
 }
 
+/// Remove every key of a canonical document — its manifest, generations, flat blob,
+/// `src-sha` and word-count cache. For deleting a whole book once git is no longer a
+/// copy of it (phase F, F6); nothing else deletes documents. Returns how many keys
+/// went. The caller holds the document's lock.
+pub fn delete_doc(crdt_dir: &Path, doc_id: &str) -> Result<usize, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let keys = block_on(store.list(&format!("{doc_id}/")))
+        .map_err(|e| SyncError::Store(e.to_string()))?;
+    // The manifest first: it is what publishes a generation, so once it is gone the
+    // document reads as absent even if the sweep below is interrupted.
+    let (manifest, rest): (Vec<String>, Vec<String>) = keys
+        .into_iter()
+        .partition(|k| *k == format!("{doc_id}/manifest"));
+    let mut removed = 0;
+    for key in manifest.iter().chain(rest.iter()) {
+        block_on(store.delete(key)).map_err(|e| SyncError::Store(e.to_string()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// A document's timestamps as the manifest records them, `(created_at, updated_at)`.
 /// Either is `None` for a document that predates F3 and has not been backfilled, and
 /// both are for a document the store has never held.

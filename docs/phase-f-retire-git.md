@@ -7,6 +7,9 @@ should not have to teach that mirror about trees.
 
 ## Where things stand
 
+**Since F6** git is a frozen archive and the canonical store is the only live copy; the rest of
+this section describes the state phase F started from.
+
 Every book is cut over: the canonical Automerge store is authoritative and git is a **live
 mirror**. Turning cutover off brings git back as authoritative within one restart, at current
 content. Phase F ends that, so it goes in slices, and each slice stays reversible until the
@@ -179,14 +182,89 @@ Each slice must leave the system correct whether or not git is still running.
   - **For F6:** the archive reads (`list_commits_until`, `list_chapters_at_commit`,
     `get_chapter_at_commit`, `diff_commit`) are what must survive in `plotweb-git`. A book
     with no repo simply lists no archive.
-- **F6 — Stop writing git.** Back up and tag every repo, disable the mirror, drop the
-  `BookStore` writes, and keep `plotweb-git` only as the read-only archive reader for F4's
-  conversion (finished by then) and F5's divider. **Irreversible: explicit go-ahead only.**
+- **F6 — Stop writing git.** The server never writes a git repository again. Git is a frozen,
+  read-only archive, read only by F5's archive history (`list_commits_until`,
+  `list_chapters_at_commit`, `get_chapter_at_commit`, `diff_commit`), git-era restore (a
+  forward canonical write), F4's one-time pin conversion (`get_book_at_commit`) and F3's
+  `doc_times` boot pass. Repositories are never deleted.
+  - **The transition** (`src/f6.rs`, `f6::prepare`, run from `boot_state` before SQLite or
+    rhypedb is opened and before any pass or the mirror starts). If the marker
+    `{backups}/pre-f6.json` exists the server is in F6 mode; that file is the one switch.
+    Otherwise, on the first boot of an F6 build:
+    1. **Every book gets a canonical copy** (`ensure_canonical`). A missing `book:` document
+       or a missing body the canonical structure lists is created from git
+       (`backfill::backfill_absent`, which only ever writes a document that does not exist,
+       so nothing newer is overwritten). A canonical document that exists but cannot be
+       read, or a book git cannot read either, stops the transition. A body neither has (a
+       device chapter not synced yet) is counted, not a failure.
+    2. **Disk check**: the size of every repo's `.git`, the canonical store, rhypedb and SQLite,
+       plus 20% and a 64 MiB reserve, against `fs2::available_space` of the backup root.
+    3. **Backup** into `{backups}/pre-f6-<UTC>.partial/`: a `git bundle` of each repository
+       (written with libgit2's pack builder in bundle v2 format, since the runtime image has
+       no `git` binary), each one verified by indexing it into a scratch repo and walking
+       every commit and tree, and its refs compared with the repo's (plus `git bundle verify`
+       when a `git` binary is on PATH); copies of the canonical store (`crdt/`), rhypedb
+       (`rhypedb/`) and the SQLite files (`sqlite/`), each size-checked. Both databases are
+       copied before this process opens them, so the copies are consistent.
+    4. **Tag** every repository `pre-f6` at its HEAD (the last git write), checking the tag
+       equals the HEAD the bundle carries. Then `MANIFEST.json`, the rename to
+       `pre-f6-<UTC>/`, and the marker (counts, sizes, backfilled docs, tagged HEADs,
+       timestamp) written via temp file + rename + directory fsync. One log line:
+       `[f6] backup … ok: …`.
+    Any failure removes the `.partial` directory, prints a loud `NOT STOPPING GIT WRITES`
+    banner with the reason, and boots in **F5 mode** (mirror running, every git write as
+    before). The transition is retried on every boot. `PLOTWEB_F6=off` skips it (stays F5).
+    `PLOTWEB_BACKUP_DIR` overrides the backup root (default: `backups/` beside `DATA_DIR`,
+    so `/data/backups` in production, on the same volume).
+  - **F6 mode** (`AppState.storage` frozen; `AppState::git_is_live()` / `live_git()`):
+    `BookStore::freeze()` makes every write method return `GitStoreError::ReadOnly` as a
+    backstop; the mirror is never spawned and its queue is disabled; every book is cut over
+    whatever `PLOTWEB_CUTOVER_BOOKS` says (logged as ignored); the git-era SQLite→git
+    migrations are skipped. Every route writes canonical only, and a canonical write that
+    cannot be made is a 500 (`CanonicalWrite::Failed`), never a quiet fallback to git. Reads
+    never fall back to git for live content or metadata; a book without a readable
+    canonical structure is a 404/failed read. A REST body write to a body no document holds
+    yet creates it (`apply_cutover_body`), as before.
+  - **New books** get no repository: `create_canonical_book` writes the `book:` document
+    (title, description, created date, empty chapter and note lists; typography, cover,
+    calendar and span rule set later all live there too). Import mints ids, writes each
+    body, then appends the chapters to the structure in one edit. MCP `create_note` with a
+    body stores the body before publishing the note. History of a repo-less book is
+    checkpoints only.
+  - **Deleting a book** removes its row, beta data and checkpoints as before; in F6 also its
+    canonical `book:` document and every chapter and note document it lists. Its directory
+    under `DATA_DIR` (repositories and images) is **moved**, in F5 and F6 alike, to
+    `{backups}/deleted-books/<id>-<UTC>/`; nothing deletes a repository.
+  - **Retired, gated rather than deleted:** the mirror (not spawned), shadow and reconcile
+    (`PLOTWEB_SHADOW_ON_BOOT` / `PLOTWEB_BACKFILL_ON_BOOT` / `PLOTWEB_AUDIT_ON_BOOT` are
+    ignored with a log; the `reconcile`, `backfill-migration` and `shadow-report`
+    subcommands refuse once the marker exists), and every `apply_cutover_structure*` path
+    that re-read git's structure (early return). They stay compiled so an F5 build and these
+    tools keep working on a server that never transitioned.
+  - **Rollback** (redeploying an F5 build after F6 ran): the F5 build ignores the marker and
+    starts the mirror again. With `PLOTWEB_CUTOVER_BOOKS=*` still set (it must stay set)
+    the canonical store stays authoritative, so nothing written under F6 is lost: git is
+    simply stale at `pre-f6`, and the F5 mirror catches each document up the next time it
+    changes (a structure change carries the whole structure). Books created under F6 have
+    no repository, so the F5 mirror logs git write errors for them and their history is
+    checkpoints only; they keep working. **Do not set `PLOTWEB_BACKFILL_ON_BOOT` during a
+    rollback**: it would project stale git text into documents no client has claimed.
+    Rolling forward again needs nothing: the marker is still there, so the F6 build boots
+    straight into F6 without a second backup.
+  - Tests: `tests/stop_writing_git.rs` (REST and device writes leave every repo byte-for-byte
+    untouched; a repo-less book works across lists, chapters, notes, history, export, beta
+    live and pinned, MCP and import; the backup is taken once with verifying bundles,
+    copies and tags; a blocked backup root, too little disk or `enabled=false` keep F5 with
+    the mirror carrying writes into git; a git-only book is backfilled before freezing; an
+    unreadable canonical copy keeps F5; delete moves repos aside; the archive stays
+    readable and a git-era restore writes forward without moving HEAD). `TestApp::new()` is
+    F5, `TestApp::new_frozen()` F6, `TestApp::boot(opts)` boots the production way.
 
 ## Invariants every slice keeps
 
 - Unsent device work survives. Nothing in phase F rewrites a body document.
 - A book with no canonical copy keeps working (git fallback) until F6, and F6 first proves
-  none is left (shadow report: 0 "no canonical copy").
+  none is left: its transition creates every missing copy from git and refuses to freeze
+  git while any document has no usable canonical copy.
 - The desktop app is smoke-tested on every slice: login, open book, edit, sync, and the
   surface the slice touched.

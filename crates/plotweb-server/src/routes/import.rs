@@ -142,11 +142,11 @@ pub async fn confirm(
         })
         .collect();
 
-    match state
-        .books
-        .import_chapters(&book_id, &import_chapters)
-        .await
-    {
+    // Once git is frozen (F6) the chapters go straight into the canonical store.
+    let Some(git) = state.live_git() else {
+        return import_canonical(&state, &book_id, import_chapters).await;
+    };
+    match git.import_chapters(&book_id, &import_chapters).await {
         Ok(chapters) => {
             // Import mints the chapter ids in git, so git goes first here. A cut-over
             // book reads its chapter list from the canonical `book:` document, which has
@@ -193,4 +193,75 @@ pub async fn confirm(
             )
         }
     }
+}
+
+/// Import into the canonical store alone, for a frozen-git server (phase F, F6).
+///
+/// Ids are minted here, every body is written as its chapter's first canonical document,
+/// and only then are the chapters appended to the book's structure in one edit — the
+/// same order as a note created with a body: a syncing client learns a chapter id from
+/// the structure, so its body must already exist when it does.
+async fn import_canonical(
+    state: &AppState,
+    book_id: &str,
+    chapters: Vec<ImportChapter>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut added: Vec<(String, String, String)> = Vec::with_capacity(chapters.len());
+    for ch in chapters {
+        let id = uuid::Uuid::new_v4().to_string();
+        let stored = super::apply_cutover_body(
+            state,
+            book_id,
+            &format!("chapter:{id}"),
+            "chapter",
+            &ch.content,
+            plotweb_crdt::BodyKind::Chapter,
+        )
+        .await;
+        if !stored {
+            eprintln!("[import] book:{book_id}: chapter \"{}\" could not be stored", ch.title);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to import chapters" })),
+            );
+        }
+        added.push((id, ch.title, ch.content));
+    }
+
+    let entries: Vec<(String, String)> = added.iter().map(|(id, t, _)| (id.clone(), t.clone())).collect();
+    let canonical = super::edit_cutover_structure(state, book_id, move |s| {
+        for entry in entries {
+            if !s.chapters.iter().any(|(id, _)| *id == entry.0) {
+                s.chapters.push(entry);
+            }
+        }
+        Ok(Vec::new())
+    })
+    .await;
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
+    if let super::CanonicalWrite::Refused(e) = canonical {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
+    }
+
+    let order: Vec<String> = super::cutover_structure(state, book_id)
+        .await
+        .map(|s| s.chapters.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default();
+    let chapters: Vec<Chapter> = added
+        .into_iter()
+        .map(|(id, title, content)| Chapter {
+            sort_order: order.iter().position(|o| *o == id).unwrap_or(0) as i64,
+            word_count: plotweb_git::chapter::count_words(&content),
+            id,
+            book_id: book_id.to_string(),
+            title,
+            content,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .collect();
+    (StatusCode::CREATED, Json(serde_json::to_value(chapters).unwrap()))
 }
