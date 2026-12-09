@@ -4,7 +4,7 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
-    BetaFeedback, BetaReaderLink, Book, Chapter, CommitInfo, CreateBetaLinkRequest,
+    BetaFeedback, BetaReaderLink, Book, Chapter, CreateBetaLinkRequest,
     CreateBetaReplyRequest, CreateChapterRequest, CreateNoteRequest,
     Note, NoteTree, NotesResponse,
     ReorderChaptersRequest, UpdateBetaLinkRequest, UpdateBookRequest, UpdateChapterRequest,
@@ -173,7 +173,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         new_note_color,
         note_save_status,
         note_save_timer_id,
-        history_commits,
+        history,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -1149,15 +1149,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         flush_pending_edits();
         active_pane.set(BookPane::History);
         store.sidebar_open.set(false);
-        let bid = bid_signal.get();
-        api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{}/history", bid),
-            move |result| {
-                if let Ok(commits) = result {
-                    history_commits.set(commits);
-                }
-            },
-        );
+        history.reload(&bid_signal.get());
     };
 
     // The sidebar's "Manuscript" header opens the chapters pane — the manuscript

@@ -1,44 +1,115 @@
 //! Version History pane: commit list, expandable diff/preview, and "load more".
+//!
+//! Two sections, paged separately so neither can push the other out of reach: the
+//! recent versions (checkpoints; the plain git log for a book without any), then —
+//! once the book has checkpoints — the archive of versions from before they began,
+//! loaded on demand below a "Before <date>" divider.
 
 use rinch::prelude::*;
 use plotweb_common::{Chapter, CommitDiff, CommitInfo};
+use serde::Deserialize;
 
 use crate::api;
 
 use super::super::BookPane;
 use super::super::state::BookState;
 
-/// Pair each history entry with the divider to draw above it: "Before <date>" over
-/// the first archived (git-era) entry that follows a checkpoint, dated by the oldest
-/// checkpoint above it. A list with no checkpoints (a book that is not cut over) has
-/// no divider.
-pub(in crate::pages::book) fn with_dividers(
-    commits: Vec<CommitInfo>,
-) -> Vec<(CommitInfo, Option<String>)> {
-    let mut out = Vec::with_capacity(commits.len());
-    let mut oldest_checkpoint: Option<String> = None;
-    let mut drawn = false;
-    for commit in commits {
-        let divider = if commit.archived && !drawn {
-            oldest_checkpoint.as_ref().map(|at| {
-                drawn = true;
-                format!("Before {}", at.get(..10).unwrap_or(at))
-            })
-        } else {
-            None
-        };
-        if !commit.archived {
-            oldest_checkpoint = Some(commit.created_at.clone());
+/// Entries the server returns per page.
+const PAGE: usize = 50;
+
+/// A full page means there may be more behind it.
+fn has_more(page_len: usize) -> bool {
+    page_len >= PAGE
+}
+
+/// The divider above the archive: the day version history began.
+fn divider_label(started_at: &str) -> String {
+    format!("Before {}", started_at.get(..10).unwrap_or(started_at))
+}
+
+#[derive(Deserialize)]
+struct HistoryStart {
+    started_at: Option<String>,
+}
+
+/// The history pane's lists. `started` is when the book's checkpoints began (`None`:
+/// it has none, so `recent` is its whole git log and there is no archive section).
+#[derive(Clone, Copy)]
+pub struct HistoryLists {
+    pub recent: Signal<Vec<CommitInfo>>,
+    recent_more: Signal<bool>,
+    started: Signal<Option<String>>,
+    archive: Signal<Vec<CommitInfo>>,
+    archive_more: Signal<bool>,
+    /// The author asked to see the archive.
+    archive_shown: Signal<bool>,
+}
+
+impl HistoryLists {
+    pub fn new() -> Self {
+        Self {
+            recent: Signal::new(Vec::new()),
+            recent_more: Signal::new(false),
+            started: Signal::new(None),
+            archive: Signal::new(Vec::new()),
+            archive_more: Signal::new(false),
+            archive_shown: Signal::new(false),
         }
-        out.push((commit, divider));
     }
-    out
+
+    /// Fetch the first page of recent versions and when history began; the archive
+    /// collapses again.
+    pub fn reload(self, bid: &str) {
+        self.archive.set(Vec::new());
+        self.archive_more.set(false);
+        self.archive_shown.set(false);
+        api::get::<Vec<CommitInfo>>(
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}"),
+            move |result| {
+                if let Ok(list) = result {
+                    self.recent_more.set(has_more(list.len()));
+                    self.recent.set(list);
+                }
+            },
+        );
+        api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start"), move |result| {
+            if let Ok(start) = result {
+                self.started.set(start.started_at);
+            }
+        });
+    }
+
+    fn load_more_recent(self, bid: &str) {
+        let offset = self.recent.get().len();
+        api::get::<Vec<CommitInfo>>(
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}"),
+            move |result| {
+                if let Ok(more) = result {
+                    self.recent_more.set(has_more(more.len()));
+                    self.recent.update(|list| list.extend(more));
+                }
+            },
+        );
+    }
+
+    fn load_archive(self, bid: &str) {
+        self.archive_shown.set(true);
+        let offset = self.archive.get().len();
+        api::get::<Vec<CommitInfo>>(
+            &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}"),
+            move |result| {
+                if let Ok(more) = result {
+                    self.archive_more.set(has_more(more.len()));
+                    self.archive.update(|list| list.extend(more));
+                }
+            },
+        );
+    }
 }
 
 fn render_history_commit(
     __scope: &mut RenderScope,
     commit: CommitInfo,
-    divider: Option<String>,
     preview_commit: Signal<Option<String>>,
     preview_chapters: Signal<Vec<Chapter>>,
     preview_content: Signal<Option<Chapter>>,
@@ -56,7 +127,7 @@ fn render_history_commit(
     };
     let is_expanded = move || preview_commit.get().as_deref() == Some(&oid_signal.get());
 
-    let card = rsx! {
+    rsx! {
         div {
             style: "border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm); padding: 12px; margin-bottom: 8px;",
 
@@ -147,28 +218,6 @@ fn render_history_commit(
                 }
             }
         }
-    };
-
-    match divider {
-        None => card,
-        Some(label) => rsx! {
-            div {
-                div {
-                    class: "history-divider",
-                    style: "display: flex; align-items: center; gap: 8px; margin: 16px 0 4px;",
-                    div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
-                    Text { size: "xs", color: "dimmed", {label} }
-                    div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
-                }
-                Text {
-                    size: "xs",
-                    color: "dimmed",
-                    style: "margin-bottom: 8px;",
-                    "Earlier versions, from the book's archive."
-                }
-                {card}
-            }
-        },
     }
 }
 
@@ -317,7 +366,7 @@ fn render_history_chapter_preview(
 pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
     let BookState {
         active_pane,
-        history_commits,
+        history,
         history_preview_commit,
         history_preview_chapters,
         history_preview_content,
@@ -326,6 +375,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         history_diff,
         ..
     } = state;
+    let HistoryLists {
+        recent,
+        recent_more,
+        started,
+        archive,
+        archive_more,
+        archive_shown,
+    } = history;
     rsx! {
         div {
             class: "book-main-scroll",
@@ -342,15 +399,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 }
                 Space { h: "md" }
 
-                if history_commits.get().is_empty() {
+                if recent.get().is_empty() && started.get().is_none() {
                     Text { color: "dimmed", "No history available." }
                 }
 
-                for (commit, divider) in with_dividers(history_commits.get()) {
+                for commit in recent.get() {
                     {render_history_commit(
                         __scope,
                         commit.clone(),
-                        divider.clone(),
                         history_preview_commit,
                         history_preview_chapters,
                         history_preview_content,
@@ -360,29 +416,63 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     )}
                 }
 
-                if !history_commits.get().is_empty() {
-                    Space { h: "md" }
+                if recent_more.get() {
                     Button {
                         variant: "subtle",
                         size: "sm",
-                        onclick: {
-                            let bid = bid_signal.get();
-                            move || {
-                                let offset = history_commits.get().len();
-                                let bid = bid.clone();
-                                api::get::<Vec<CommitInfo>>(
-                                    &format!("/api/books/{}/history?offset={}", bid, offset),
-                                    move |result| {
-                                        if let Ok(more) = result {
-                                            if !more.is_empty() {
-                                                history_commits.update(|list| list.extend(more));
-                                            }
-                                        }
-                                    },
-                                );
-                            }
-                        },
-                        "Load more"
+                        onclick: move || history.load_more_recent(&bid_signal.get()),
+                        "Load older"
+                    }
+                }
+
+                // The archive: versions from before checkpoints began, loaded only when
+                // asked for, with its own paging.
+                if started.get().is_some() {
+                    div {
+                        class: "history-divider",
+                        style: "display: flex; align-items: center; gap: 8px; margin: 16px 0 4px;",
+                        div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
+                        Text { size: "xs", color: "dimmed",
+                            {move || divider_label(&started.get().unwrap_or_default())}
+                        }
+                        div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
+                    }
+                    Text {
+                        size: "xs",
+                        color: "dimmed",
+                        style: "margin-bottom: 8px;",
+                        "Earlier versions, from the book's archive."
+                    }
+
+                    if !archive_shown.get() {
+                        Button {
+                            variant: "subtle",
+                            size: "sm",
+                            onclick: move || history.load_archive(&bid_signal.get()),
+                            "Show earlier versions"
+                        }
+                    }
+
+                    for commit in archive.get() {
+                        {render_history_commit(
+                            __scope,
+                            commit.clone(),
+                            history_preview_commit,
+                            history_preview_chapters,
+                            history_preview_content,
+                            show_restore_confirm,
+                            bid_signal,
+                            history_diff,
+                        )}
+                    }
+
+                    if archive_shown.get() && archive_more.get() {
+                        Button {
+                            variant: "subtle",
+                            size: "sm",
+                            onclick: move || history.load_archive(&bid_signal.get()),
+                            "Load more"
+                        }
                     }
                 }
             }
@@ -394,44 +484,18 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 mod tests {
     use super::*;
 
-    fn entry(oid: &str, at: &str, archived: bool) -> CommitInfo {
-        CommitInfo {
-            oid: oid.into(),
-            message: String::new(),
-            created_at: at.into(),
-            archived,
-        }
+    #[test]
+    fn the_divider_names_the_day_history_began() {
+        assert_eq!(divider_label("2026-12-10 09:00:00"), "Before 2026-12-10");
+        assert_eq!(divider_label("2026-12-10"), "Before 2026-12-10");
+        // Never panics on an odd stamp.
+        assert_eq!(divider_label("soon"), "Before soon");
     }
 
     #[test]
-    fn the_divider_sits_above_the_first_archived_entry() {
-        let list = vec![
-            entry("cp-b", "2026-12-11 10:00:00", false),
-            entry("cp-a", "2026-12-10 09:00:00", false),
-            entry("abc", "2026-12-01 08:00:00", true),
-            entry("def", "2026-11-30 08:00:00", true),
-        ];
-        let dividers: Vec<Option<String>> =
-            with_dividers(list).into_iter().map(|(_, d)| d).collect();
-        assert_eq!(
-            dividers,
-            vec![None, None, Some("Before 2026-12-10".to_string()), None]
-        );
-    }
-
-    #[test]
-    fn no_divider_without_checkpoints() {
-        // A book that is not cut over: plain git log, nothing archived.
-        let legacy = vec![
-            entry("abc", "2026-12-01 08:00:00", false),
-            entry("def", "2026-11-30 08:00:00", false),
-        ];
-        assert!(with_dividers(legacy).iter().all(|(_, d)| d.is_none()));
-        // Only archive entries (no checkpoint above them): nothing to divide.
-        let archive_only = vec![
-            entry("abc", "2026-12-01 08:00:00", true),
-            entry("def", "2026-11-30 08:00:00", true),
-        ];
-        assert!(with_dividers(archive_only).iter().all(|(_, d)| d.is_none()));
+    fn only_a_full_page_offers_more() {
+        assert!(!has_more(0));
+        assert!(!has_more(PAGE - 1));
+        assert!(has_more(PAGE));
     }
 }

@@ -24,7 +24,7 @@
 use rinch::prelude::*;
 use wasm_bindgen::JsCast;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-use plotweb_common::{Book, Chapter, CommitInfo, ImportPreviewResponse};
+use plotweb_common::{Book, Chapter, ImportPreviewResponse};
 
 use crate::api;
 use crate::components::dialog::Dialog;
@@ -139,7 +139,7 @@ where
     let BookState {
         show_restore_confirm,
         bid_signal,
-        history_commits,
+        history,
         history_preview_commit,
         history_preview_chapters,
         history_preview_content,
@@ -237,16 +237,12 @@ where
                                                 store.chapters.set(chapters);
                                             }
                                             // Refresh history
-                                            api::get::<Vec<CommitInfo>>(&format!("/api/books/{}/history", bid_hist), move |commits_result| {
-                                                if let Ok(commits) = commits_result {
-                                                    history_commits.set(commits);
-                                                }
-                                                history_preview_commit.set(None);
-                                                history_preview_chapters.set(Vec::new());
-                                                history_preview_content.set(None);
-                                                history_diff.set(None);
-                                                active_pane.set(BookPane::Chapters);
-                                            });
+                                            history.reload(&bid_hist);
+                                            history_preview_commit.set(None);
+                                            history_preview_chapters.set(Vec::new());
+                                            history_preview_content.set(None);
+                                            history_diff.set(None);
+                                            active_pane.set(BookPane::Chapters);
                                         });
                                     });
                                 }

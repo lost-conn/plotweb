@@ -240,6 +240,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{book_id}/notes/{id}", put(routes::notes::update))
         .route("/api/books/{book_id}/notes/{id}", delete(routes::notes::delete))
         .route("/api/books/{book_id}/history", get(routes::history::list))
+        .route("/api/books/{book_id}/history-start", get(routes::history::start))
         .route(
             "/api/books/{book_id}/history/{commit}/chapters",
             get(routes::history::list_chapters),

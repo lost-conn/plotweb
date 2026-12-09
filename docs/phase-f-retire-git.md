@@ -129,33 +129,56 @@ Each slice must leave the system correct whether or not git is still running.
     `apply_cutover_structure`). `checkpoint::run` records one after 30 s quiet or 5 min of
     continuous change (the mirror's debounce, but per book, so a burst from any path is
     one version), skipping one that changes nothing in the manuscript (a note edit).
-    `checkpoint::run_boot` sets the server-wide history epoch, then records a catch-up
-    checkpoint for any book that moved while the in-memory queue was down, or a
-    **baseline** ("Version history begins") for a book with none. Idempotent.
+    `checkpoint::run_boot` records a catch-up checkpoint for any book that moved while the
+    in-memory queue was down, or a **baseline** ("Version history begins") for a book with
+    none. Idempotent. A checkpoint that fails is re-queued and retried when next due.
+  - **Never invented text:** a chapter whose canonical body cannot be read fails the
+    checkpoint (no git text, no `""` in its place). Only a chapter with no canonical body
+    reads git, and only a chapter in neither is empty. A book whose captures keep failing
+    simply has no checkpoints, and lists its git log as before.
   - **Labels** are derived from the change ("Edited “One”", "Renamed “A” to “B”; Added
     “C”", "Deleted …", "Reordered chapters"). **Diffs** compare prose (one line per text
     block, `line_diff`), against the previous checkpoint or `?against=<cp-id>`; a title-only
-    change is `renamed`. The preview's chapter list carries titles and counts but no
-    bodies (each body is fetched when opened).
-  - **Restore is a forward write**, for checkpoints and git-era commits alike: a checkpoint
-    of the current state first (so undebounced edits survive), then one canonical structure
-    edit setting the chapter list (removed ids returned, deleted chapters come back with
-    their ids), each body through `apply_cutover_body`, the mirror marked, then a "Restored
-    to: …" checkpoint. Document identity (lineage, epoch) is unchanged, so devices merge it.
-    Book settings are not restored. `restore_to_commit` is used only for a book that is not
-    cut over (or has no canonical copy). The mirror now flushes structures before bodies,
-    so a re-added chapter has a git file before its body is written.
-  - **The divider:** the list is checkpoints, newest first, then the git log up to the
-    earlier of the epoch and the book's first checkpoint (`list_commits_until`, now
-    topologically sorted so same-second commits keep their order), with `archived: true`.
-    Later git commits are mirror duplicates and are not listed. Git-era entries preview and
-    diff from git as before. The panel draws "Before <date>" above the first archived
-    entry and hides `cp-` ids.
-  - Deleting a book deletes its checkpoints and `_history/{book_id}/`.
+    change is `renamed`, and the baseline has no diff (it is not a change). The preview's
+    chapter list carries titles and counts but no bodies (each body is fetched when opened).
+    Blob reads and diffs run on the blocking pool.
+  - **Restore is a forward write**, for checkpoints and git-era commits alike, holding the
+    history lock, then the `book:` lock, then (sorted) the lock of every chapter in the
+    current structure or the target for its whole run, so no sync round or REST write can
+    land between its steps (every other path holds one document lock at a time, so this
+    cannot deadlock). Inside: a checkpoint of the current state (so undebounced edits
+    survive), one canonical structure edit setting the chapter list (deleted chapters come
+    back with their ids), each body through `sync::apply_body_content`, the mirror marked,
+    then a "Restored to: …" checkpoint. If the current state cannot be captured the restore
+    still goes ahead but removes no current chapter (its text would be kept nowhere). If a
+    body write fails the request answers 500 naming the chapters, and what was reached is
+    recorded as an ordinary checkpoint, never as "Restored to". Document identity (lineage,
+    epoch) is unchanged, so devices merge it. Book settings are not restored.
+    `restore_to_commit` is used only for a book that is not cut over or has no canonical
+    copy. The mirror flushes structures before bodies, so a re-added chapter has a git
+    file (`mirror_chapters` → `create_chapter`) before its body is written.
+  - **The list:** for a book with checkpoints, checkpoints newest first, then the git log
+    up to its first checkpoint (`list_commits_until`, topologically sorted so same-second
+    commits keep their order) with `archived: true`. Later git commits are mirror
+    duplicates and are not listed. A book with no checkpoints lists its whole git log.
+    `?archived=false` pages the checkpoints alone and `?archived=true` the archive alone;
+    without it the two are one list (what older clients read).
+    `GET /books/{id}/history-start` → `{"started_at"}` dates the divider. The panel shows
+    the recent section with "Load older", then "Before <date>" and a "Show earlier
+    versions" button that loads the archive with its own paging, so the archive is always
+    reachable however many checkpoints there are. Git-era entries preview and diff from
+    git as before. There is no server-wide epoch.
+  - Deleting a book deletes its Book row first, then (under the history lock) drops its
+    queue entry, its checkpoints and `_history/{book_id}/`; a recording that finds the row
+    gone records nothing, so a pending or in-flight checkpoint cannot bring it back.
+  - **Storage:** blobs are gzip-compressed (`flate2`) and named by the hash of the
+    uncompressed bytes; blobs written before compression (no gzip magic) still read.
+    Measured: a ~3,000-word chapter (~20 KB of DocNode JSON) is ~7 KB per checkpoint that
+    changes it (English prose compresses to ~35%); the snapshot is a few hundred bytes.
+    Nothing is pruned.
   - **For F6:** the archive reads (`list_commits_until`, `list_chapters_at_commit`,
     `get_chapter_at_commit`, `diff_commit`) are what must survive in `plotweb-git`. A book
-    with no repo simply lists no archive. History blobs are uncompressed (git compressed);
-    growth is about one copy of each changed chapter per quiet period.
+    with no repo simply lists no archive.
 - **F6 — Stop writing git.** Back up and tag every repo, disable the mirror, drop the
   `BookStore` writes, and keep `plotweb-git` only as the read-only archive reader for F4's
   conversion (finished by then) and F5's divider. **Irreversible: explicit go-ahead only.**

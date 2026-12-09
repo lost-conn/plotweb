@@ -51,8 +51,22 @@
 //! canonical structure edit, each body through the same canonical write a REST save
 //! takes, so devices merge it as an ordinary edit and the mirror carries it to git.
 //! Nothing is rewound. Book settings (title, fonts, cover) are not part of a restore.
+//!
+//! The whole restore — the checkpoint of the version being replaced, the structure
+//! edit, every body write, the checkpoint after — runs holding the per-document locks
+//! of the book's structure and of every chapter involved, the same locks every sync
+//! round and REST save takes. So no device change can land in the middle and be
+//! overwritten without being in either checkpoint.
+//!
+//! # Storage
+//!
+//! Blobs are gzip-compressed on disk and named by the SHA-256 of their *uncompressed*
+//! bytes. A blob written before compression (plain JSON or text, which can never
+//! start with the gzip magic `1f 8b`: `8b` is a UTF-8 continuation byte and cannot follow
+//! `1f`) is read as it is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -113,6 +127,11 @@ impl CheckpointQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Drop anything pending for `book_id` (the book is being deleted).
+    pub fn forget(&self, book_id: &str) {
+        self.pending.lock().unwrap().remove(book_id);
     }
 
     fn take_due(&self, idle: Duration, max_wait: Duration) -> Vec<String> {
@@ -196,13 +215,35 @@ fn sha_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Store `bytes` under their hash (once) and return the hash.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+fn compress(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(bytes).map_err(|e| format!("compress: {e}"))?;
+    enc.finish().map_err(|e| format!("compress: {e}"))
+}
+
+/// A blob as stored → its bytes: gzip is unpacked, anything else (a blob written
+/// before compression) is already plain.
+fn decompress(stored: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !stored.starts_with(&GZIP_MAGIC) {
+        return Ok(stored);
+    }
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(stored.as_slice())
+        .read_to_end(&mut out)
+        .map_err(|e| format!("decompress: {e}"))?;
+    Ok(out)
+}
+
+/// Store `bytes` under their hash (once, compressed) and return the hash.
 fn put_blob(crdt_dir: &Path, book_id: &str, bytes: &[u8]) -> Result<String, String> {
     let store = blob_store(crdt_dir, book_id)?;
     let sha = sha_hex(bytes);
     let path = history_dir(crdt_dir, book_id).unwrap().join(&sha);
     if !path.is_file() {
-        block_on(store.put(&sha, bytes)).map_err(|e| format!("write blob: {e}"))?;
+        let packed = compress(bytes)?;
+        block_on(store.put(&sha, &packed)).map_err(|e| format!("write blob: {e}"))?;
     }
     Ok(sha)
 }
@@ -212,7 +253,10 @@ fn get_blob(crdt_dir: &Path, book_id: &str, sha: &str) -> Result<Option<Vec<u8>>
         return Ok(None);
     }
     let store = blob_store(crdt_dir, book_id)?;
-    block_on(store.get(sha)).map_err(|e| format!("read blob: {e}"))
+    match block_on(store.get(sha)).map_err(|e| format!("read blob: {e}"))? {
+        Some(stored) => decompress(stored).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The `FsStore` futures resolve on first poll.
@@ -273,60 +317,57 @@ pub async fn list(state: &AppState, book_id: &str) -> Vec<Checkpoint> {
     out
 }
 
-/// The snapshot a checkpoint points at, or `None` when its blob is gone — the
-/// checkpoint is then listed but unavailable.
-pub fn load_snapshot(state: &AppState, book_id: &str, cp: &Checkpoint) -> Option<Snapshot> {
-    match get_blob(&state.crdt_dir, book_id, &cp.snapshot) {
+fn read_snapshot(crdt_dir: &Path, book_id: &str, cp_id: &str, sha: &str) -> Option<Snapshot> {
+    match get_blob(crdt_dir, book_id, sha) {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes)
-            .inspect_err(|e| eprintln!("[history] {}: unreadable snapshot: {e}", cp.id))
+            .inspect_err(|e| eprintln!("[history] {cp_id}: unreadable snapshot: {e}"))
             .ok(),
         Ok(None) => None,
         Err(e) => {
-            eprintln!("[history] {}: {e}", cp.id);
+            eprintln!("[history] {cp_id}: {e}");
             None
         }
     }
 }
 
+fn read_content(crdt_dir: &Path, book_id: &str, sha: &str) -> Option<String> {
+    match get_blob(crdt_dir, book_id, sha) {
+        Ok(found) => found.and_then(|b| String::from_utf8(b).ok()),
+        Err(e) => {
+            eprintln!("[history] book:{book_id}: content {sha}: {e}");
+            None
+        }
+    }
+}
+
+/// The snapshot a checkpoint points at, or `None` when its blob is gone — the
+/// checkpoint is then listed but unavailable. Read off the async runtime.
+pub async fn load_snapshot(state: &AppState, book_id: &str, cp: &Checkpoint) -> Option<Snapshot> {
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let id = cp.id.clone();
+    let sha = cp.snapshot.clone();
+    tokio::task::spawn_blocking(move || read_snapshot(&crdt_dir, &book, &id, &sha))
+        .await
+        .unwrap_or(None)
+}
+
 /// One chapter's content at a checkpoint, or `None` when its blob is gone.
-pub fn chapter_content(state: &AppState, book_id: &str, chapter: &SnapChapter) -> Option<String> {
-    get_blob(&state.crdt_dir, book_id, &chapter.content)
-        .ok()
-        .flatten()
-        .and_then(|b| String::from_utf8(b).ok())
+pub async fn chapter_content(state: &AppState, book_id: &str, chapter: &SnapChapter) -> Option<String> {
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let sha = chapter.content.clone();
+    tokio::task::spawn_blocking(move || read_content(&crdt_dir, &book, &sha))
+        .await
+        .unwrap_or(None)
 }
 
-/// When version history began for this book: the earlier of the server-wide history
-/// epoch (the first boot running F5) and the book's first checkpoint. The git log
-/// listed below the divider is everything up to this. `None` when neither exists.
-pub fn history_start(state: &AppState, checkpoints: &[Checkpoint]) -> Option<String> {
-    let first = checkpoints.last().map(|c| c.at.clone());
-    match (epoch(&state.crdt_dir), first) {
-        (Some(e), Some(f)) => Some(e.min(f)),
-        (e, f) => e.or(f),
-    }
-}
-
-fn epoch_path(crdt_dir: &Path) -> PathBuf {
-    crdt_dir.join("_history").join("epoch")
-}
-
-fn epoch(crdt_dir: &Path) -> Option<String> {
-    std::fs::read_to_string(epoch_path(crdt_dir))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Record the history epoch if this store has none. Idempotent.
-pub fn ensure_epoch(crdt_dir: &Path) -> Result<String, String> {
-    if let Some(e) = epoch(crdt_dir) {
-        return Ok(e);
-    }
-    let now = crate::sync::now_stamp();
-    let store = FsStore::open(crdt_dir.join("_history")).map_err(|e| e.to_string())?;
-    block_on(store.put("epoch", now.as_bytes())).map_err(|e| e.to_string())?;
-    Ok(now)
+/// When this book's version history began: its first checkpoint. The git log listed
+/// below the divider is everything up to then. `None` for a book with no checkpoints,
+/// whose whole git log is still its history (not cut over, no canonical copy yet, or a
+/// capture that keeps failing).
+pub fn history_start(checkpoints: &[Checkpoint]) -> Option<String> {
+    checkpoints.last().map(|c| c.at.clone())
 }
 
 /// Unix seconds of an app timestamp (`"%Y-%m-%d %H:%M:%S"`, UTC).
@@ -337,17 +378,47 @@ pub fn stamp_secs(stamp: &str) -> Option<i64> {
 }
 
 /// Delete every checkpoint of a book and its history directory (book deletion).
+///
+/// Call it **after** the book's row is gone. It takes the history lock, so a checkpoint
+/// being recorded finishes first and is deleted with the rest, and one waiting for the
+/// lock then finds no book and records nothing (see [`record_locked`]); and it drops
+/// the book's pending entry. The canonical documents outlive the book, so without all
+/// three a pending checkpoint would recreate the history of a deleted book.
 pub async fn delete_book_history(state: &AppState, book_id: &str) {
-    let _ = state
+    let lock = history_lock(state, book_id);
+    let _guard = lock.lock().await;
+    state.checkpoints.forget(book_id);
+    if let Err(e) = state
         .rhype
         .exec(format!("Checkpoint.filter(.book_id == {}).delete()", quote(book_id)))
-        .await;
-    if let Some(dir) = history_dir(&state.crdt_dir, book_id)
-        && dir.is_dir()
-        && let Err(e) = std::fs::remove_dir_all(&dir)
+        .await
     {
-        eprintln!("[history] book:{book_id}: could not remove {}: {e}", dir.display());
+        eprintln!("[history] book:{book_id}: could not delete checkpoints: {e}");
     }
+    let Some(dir) = history_dir(&state.crdt_dir, book_id) else {
+        return;
+    };
+    let removed = tokio::task::spawn_blocking(move || {
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[history] book:{book_id}: could not remove {e}"),
+        Err(e) => eprintln!("[history] book:{book_id}: remove worker failed: {e}"),
+    }
+}
+
+async fn book_exists(state: &AppState, book_id: &str) -> Result<bool, String> {
+    state
+        .rhype
+        .exists(format!("Book.filter(.uuid == {}).limit(1)", quote(book_id)))
+        .await
+        .map_err(|e| format!("look up book: {e}"))
 }
 
 // ── Recording ───────────────────────────────────────────────────────────────
@@ -371,27 +442,44 @@ fn history_lock(state: &AppState, book_id: &str) -> Arc<tokio::sync::Mutex<()>> 
     state.doc_locks.for_doc(&format!("_history:{book_id}"))
 }
 
+
+/// Whether the caller already holds the per-document locks of the book's structure
+/// and chapters (a restore does, for its whole run) or the capture must take each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Locks {
+    Take,
+    Held,
+}
+
 /// Record a checkpoint of `book_id` now, if its manuscript changed since the last one.
 /// Returns the new checkpoint's id, `None` when there was nothing to record (no
-/// change, not cut over, no canonical copy).
+/// change, not cut over, no canonical copy, the book is gone).
 pub async fn record(state: &AppState, book_id: &str, trigger: Trigger) -> Result<Option<String>, String> {
     let lock = history_lock(state, book_id);
     let _guard = lock.lock().await;
-    record_locked(state, book_id, trigger).await
+    record_locked(state, book_id, trigger, Locks::Take).await
 }
 
 async fn record_locked(
     state: &AppState,
     book_id: &str,
     trigger: Trigger,
+    locks: Locks,
 ) -> Result<Option<String>, String> {
     if !state.cutover.is_cut_over(book_id) {
         return Ok(None);
     }
+    // A deleted book's canonical documents outlive it; its history must not.
+    if !book_exists(state, book_id).await? {
+        return Ok(None);
+    }
     let latest = list(state, book_id).await.into_iter().next();
-    let prev = latest.as_ref().and_then(|cp| load_snapshot(state, book_id, cp));
+    let prev = match &latest {
+        Some(cp) => load_snapshot(state, book_id, cp).await,
+        None => None,
+    };
 
-    let Some(current) = capture(state, book_id, prev.as_ref()).await? else {
+    let Some(current) = capture(state, book_id, prev.as_ref(), locks).await? else {
         return Ok(None);
     };
     if prev.as_ref().is_some_and(|p| p.same_manuscript(&current)) {
@@ -431,30 +519,42 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
+/// The canonical structure of a book, with the heads of the generation it was read
+/// from; `None` when the store holds no structure for it. The caller holds the
+/// `book:` lock.
+async fn read_structure(
+    state: &AppState,
+    book_id: &str,
+) -> Result<Option<(plotweb_crdt::BookStructure, Vec<String>)>, String> {
+    let crdt_dir = state.crdt_dir.clone();
+    let doc = format!("book:{book_id}");
+    tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+        Ok(Some((bytes, heads))) => plotweb_crdt::materialize_book_structure(&bytes)
+            .map(|s| Some((s, heads)))
+            .map_err(|e| format!("{doc}: unreadable: {e}")),
+        Ok(None) => Ok(None),
+        Err(e) => Err(format!("{doc}: {e}")),
+    })
+    .await
+    .map_err(|e| format!("worker: {e}"))?
+}
+
 /// The manuscript as it is now. A chapter whose body document has not moved since
-/// `prev` reuses `prev`'s content hash without being opened.
+/// `prev` reuses `prev`'s content hash without being opened. Any document that cannot
+/// be read fails the capture: a checkpoint never holds text that was not really there.
 async fn capture(
     state: &AppState,
     book_id: &str,
     prev: Option<&Snapshot>,
+    locks: Locks,
 ) -> Result<Option<Snapshot>, String> {
-    let book_doc = format!("book:{book_id}");
-    let structure = {
-        let lock = state.doc_locks.for_doc(&book_doc);
-        let _guard = lock.lock().await;
-        let crdt_dir = state.crdt_dir.clone();
-        let doc = book_doc.clone();
-        tokio::task::spawn_blocking(move || {
-            match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
-                Ok(Some((bytes, heads))) => plotweb_crdt::materialize_book_structure(&bytes)
-                    .map(|s| Some((s, heads)))
-                    .map_err(|e| format!("{doc}: unreadable: {e}")),
-                Ok(None) => Ok(None),
-                Err(e) => Err(format!("{doc}: {e}")),
-            }
-        })
-        .await
-        .map_err(|e| format!("worker: {e}"))??
+    let structure = match locks {
+        Locks::Held => read_structure(state, book_id).await?,
+        Locks::Take => {
+            let lock = state.doc_locks.for_doc(&format!("book:{book_id}"));
+            let _guard = lock.lock().await;
+            read_structure(state, book_id).await?
+        }
     };
     let Some((structure, book_heads)) = structure else {
         return Ok(None);
@@ -463,7 +563,11 @@ async fn capture(
     let mut chapters = Vec::with_capacity(structure.chapters.len());
     for (id, title) in &structure.chapters {
         let doc_id = format!("chapter:{id}");
-        let heads = crate::sync::doc_heads(&state.crdt_dir, &doc_id)
+        let crdt_dir = state.crdt_dir.clone();
+        let doc = doc_id.clone();
+        let heads = tokio::task::spawn_blocking(move || crate::sync::doc_heads(&crdt_dir, &doc))
+            .await
+            .map_err(|e| format!("worker: {e}"))?
             .map_err(|e| format!("{doc_id}: {e}"))?
             .unwrap_or_default();
         if !heads.is_empty()
@@ -476,7 +580,7 @@ async fn capture(
             });
             continue;
         }
-        chapters.push(capture_chapter(state, book_id, id, title).await?);
+        chapters.push(capture_chapter(state, book_id, id, title, locks).await?);
     }
 
     Ok(Some(Snapshot {
@@ -487,40 +591,50 @@ async fn capture(
     }))
 }
 
-/// Read one chapter's content (canonical, or git when the canonical copy is missing
-/// or unreadable — what the author is being served) and store it.
+/// Read one chapter's content and store it. The canonical body is the text; a chapter
+/// with no canonical body yet is served from git, so git's text is what it holds, and
+/// a chapter in neither (created, never written) is empty. An unreadable canonical
+/// body, or a git read that fails for any other reason, fails the capture — it is
+/// retried on the next change or boot rather than recorded as stale or empty text a
+/// restore would then write back.
 async fn capture_chapter(
     state: &AppState,
     book_id: &str,
     id: &str,
     title: &str,
+    locks: Locks,
 ) -> Result<SnapChapter, String> {
     let doc_id = format!("chapter:{id}");
-    let canonical = {
-        let lock = state.doc_locks.for_doc(&doc_id);
-        let _guard = lock.lock().await;
+    let read = || {
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
-                .ok()
-                .map(|content| (content, heads)),
-            _ => None,
+                .map(|content| Some((content, heads)))
+                .map_err(|e| format!("{doc}: unreadable: {e}")),
+            Ok(None) => Ok(None),
+            Err(e) => Err(format!("{doc}: {e}")),
         })
-        .await
-        .map_err(|e| format!("worker: {e}"))?
     };
+    let canonical = match locks {
+        Locks::Held => read().await,
+        Locks::Take => {
+            let lock = state.doc_locks.for_doc(&doc_id);
+            let _guard = lock.lock().await;
+            read().await
+        }
+    }
+    .map_err(|e| format!("worker: {e}"))??;
     let (content, heads) = match canonical {
         Some(found) => found,
-        None => {
-            let git = state
-                .books
-                .get_chapter(book_id, id)
-                .await
-                .map(|c| c.content)
-                .unwrap_or_default();
-            (git, Vec::new())
-        }
+        None => match state.books.get_chapter(book_id, id).await {
+            Ok(c) => (c.content, Vec::new()),
+            Err(
+                plotweb_git::error::GitStoreError::ChapterNotFound(_)
+                | plotweb_git::error::GitStoreError::BookNotFound(_),
+            ) => (String::new(), Vec::new()),
+            Err(e) => return Err(format!("{doc_id}: git read failed: {e}")),
+        },
     };
     let words = plotweb_git::chapter::count_words(&content);
     let crdt_dir = state.crdt_dir.clone();
@@ -602,9 +716,33 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
 
 /// The chapters that differ between `older` (`None` = an empty book) and `newer`, as
 /// prose line diffs: changed and renamed chapters in `newer`'s order, then deleted ones.
-pub fn diff(state: &AppState, book_id: &str, older: Option<&Snapshot>, newer: &Snapshot) -> CommitDiff {
+/// Reads every blob it needs off the async runtime.
+pub async fn diff(
+    state: &AppState,
+    book_id: &str,
+    older: Option<Snapshot>,
+    newer: Snapshot,
+) -> CommitDiff {
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    tokio::task::spawn_blocking(move || diff_blocking(&crdt_dir, &book, older.as_ref(), &newer))
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("[history] book:{book_id}: diff worker failed: {e}");
+            CommitDiff {
+                changed_chapters: Vec::new(),
+            }
+        })
+}
+
+fn diff_blocking(
+    crdt_dir: &Path,
+    book_id: &str,
+    older: Option<&Snapshot>,
+    newer: &Snapshot,
+) -> CommitDiff {
     let lines_of = |ch: &SnapChapter| {
-        crate::line_diff::prose_lines(&chapter_content(state, book_id, ch).unwrap_or_default())
+        crate::line_diff::prose_lines(&read_content(crdt_dir, book_id, &ch.content).unwrap_or_default())
     };
     let mut changed = Vec::new();
     for ch in &newer.chapters {
@@ -657,80 +795,173 @@ pub struct RestoreChapter {
     pub content: String,
 }
 
+/// Why a restore did not (fully) happen.
+#[derive(Debug)]
+pub enum RestoreError {
+    /// The book has no canonical copy to write into; the caller restores through git.
+    NoCanonical,
+    /// Nothing was written.
+    Failed(String),
+    /// The chapter list was written but these chapters' text was not. The state
+    /// reached is recorded as an ordinary checkpoint, not as the restore.
+    Partial(Vec<String>),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreError::NoCanonical => write!(f, "the book has no canonical copy"),
+            RestoreError::Failed(e) => write!(f, "{e}"),
+            RestoreError::Partial(titles) => {
+                write!(f, "could not restore the text of: {}", titles.join(", "))
+            }
+        }
+    }
+}
+
 /// Bring `chapters` back as the book's manuscript, written forward (see the module
 /// docs). `label` names the version, for the checkpoint recorded afterwards.
+///
+/// Holds the `book:` lock and the lock of every chapter in the current structure or
+/// the target for the whole run. Every other path takes at most one document lock at a
+/// time, so taking several here cannot deadlock with them; two restores of one book
+/// are serialized by the history lock, taken first.
 pub async fn restore(
     state: &AppState,
     book_id: &str,
     chapters: Vec<RestoreChapter>,
     label: &str,
-) -> Result<(), String> {
-    let lock = history_lock(state, book_id);
-    let _guard = lock.lock().await;
+) -> Result<(), RestoreError> {
+    let history = history_lock(state, book_id);
+    let _history = history.lock().await;
+
+    let book_doc = format!("book:{book_id}");
+    let _book = state.doc_locks.for_doc(&book_doc).lock_owned().await;
+    let current = match read_structure(state, book_id).await {
+        Ok(Some((structure, _))) => structure,
+        Ok(None) => return Err(RestoreError::NoCanonical),
+        Err(e) => return Err(RestoreError::Failed(e)),
+    };
+    let mut involved: BTreeSet<String> = current.chapters.iter().map(|(id, _)| id.clone()).collect();
+    involved.extend(chapters.iter().map(|c| c.id.clone()));
+    let mut _chapter_guards = Vec::with_capacity(involved.len());
+    for id in &involved {
+        _chapter_guards.push(state.doc_locks.for_doc(&format!("chapter:{id}")).lock_owned().await);
+    }
 
     // Keep the version being replaced, including edits the debounce has not yet
-    // recorded: once restored over, yrs keeps no copy of that text.
-    record_locked(state, book_id, Trigger::BeforeRestore).await?;
+    // recorded: once restored over, yrs keeps no copy of that text. If it cannot be
+    // captured (an unreadable document) the restore still goes ahead — but then no
+    // current chapter is removed, since its text would be kept nowhere.
+    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!(
+                "[history] book:{book_id}: could not keep the version being restored over \
+                 ({e}); keeping every current chapter"
+            );
+            false
+        }
+    };
 
     let want: Vec<(String, String)> = chapters
         .iter()
         .map(|c| (c.id.clone(), c.title.clone()))
         .collect();
-    let written = crate::routes::edit_cutover_structure(state, book_id, move |s| {
-        let removed: Vec<String> = s
-            .chapters
-            .iter()
-            .map(|(id, _)| id.clone())
-            .filter(|id| !want.iter().any(|(w, _)| w == id))
-            .collect();
-        s.chapters = want;
-        Ok(removed)
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let edited = tokio::task::spawn_blocking(move || {
+        crate::sync::edit_structure(&crdt_dir, &book, move |s| {
+            let mut next = want;
+            let mut removed = Vec::new();
+            for (id, title) in &s.chapters {
+                if next.iter().any(|(w, _)| w == id) {
+                    continue;
+                }
+                if kept {
+                    removed.push(id.clone());
+                } else {
+                    next.push((id.clone(), title.clone()));
+                }
+            }
+            s.chapters = next;
+            Ok::<_, String>(removed)
+        })
     })
     .await;
-    match written {
-        crate::routes::CanonicalWrite::Applied => {}
-        crate::routes::CanonicalWrite::Refused(e) => return Err(format!("restore refused: {e}")),
-        crate::routes::CanonicalWrite::Legacy => {
-            return Err("the book has no canonical copy to restore into".into());
+    match edited {
+        Ok(Ok(crate::sync::StructureEdit::Applied(changed))) => {
+            if changed {
+                state.mirror.mark(book_id, &book_doc, crate::mirror::Target::Structure);
+            }
         }
+        Ok(Ok(crate::sync::StructureEdit::Refused(e))) => {
+            return Err(RestoreError::Failed(format!("restore refused: {e}")));
+        }
+        Ok(Ok(crate::sync::StructureEdit::NoCanonical)) => return Err(RestoreError::NoCanonical),
+        Ok(Err(e)) => return Err(RestoreError::Failed(format!("{book_doc}: {e}"))),
+        Err(e) => return Err(RestoreError::Failed(format!("worker: {e}"))),
     }
 
     let mut failed = Vec::new();
     for ch in &chapters {
         let doc_id = format!("chapter:{}", ch.id);
-        let ok = crate::routes::apply_cutover_body(
-            state,
-            book_id,
-            &doc_id,
-            "chapter",
-            &ch.content,
-            plotweb_crdt::BodyKind::Chapter,
-        )
+        let crdt_dir = state.crdt_dir.clone();
+        let doc = doc_id.clone();
+        let content = ch.content.clone();
+        let applied = tokio::task::spawn_blocking(move || {
+            crate::sync::apply_body_content(
+                &crdt_dir,
+                &doc,
+                "chapter",
+                &content,
+                plotweb_crdt::BodyKind::Chapter,
+            )
+        })
         .await;
-        if ok {
-            // Git hears about it from the mirror, like any canonical change.
-            state.mirror.mark(
+        match applied {
+            // Marked even when the text did not change: a chapter brought back may have
+            // no git file yet, and the mirror's body pass is what fills it.
+            Ok(Ok(_)) => state.mirror.mark(
                 book_id,
                 &doc_id,
                 crate::mirror::Target::Body(plotweb_crdt::BodyKind::Chapter),
-            );
-        } else {
-            failed.push(ch.title.clone());
+            ),
+            Ok(Err(e)) => {
+                eprintln!("[history] {doc_id}: restore write failed: {e}");
+                failed.push(ch.title.clone());
+            }
+            Err(e) => {
+                eprintln!("[history] {doc_id}: restore worker failed: {e}");
+                failed.push(ch.title.clone());
+            }
         }
     }
 
-    record_locked(state, book_id, Trigger::Restored(label.to_string())).await?;
+    // A restore that stopped partway is not the version it names: record what the
+    // book now is as an ordinary change, and say what failed.
+    let after = if failed.is_empty() {
+        Trigger::Restored(label.to_string())
+    } else {
+        Trigger::Quiet
+    };
+    if let Err(e) = record_locked(state, book_id, after, Locks::Held).await {
+        eprintln!("[history] book:{book_id}: could not record the restored version: {e}");
+        // The background pass tries again once the book is quiet.
+        state.checkpoints.mark(book_id);
+    }
     if failed.is_empty() {
         Ok(())
     } else {
-        Err(format!("could not restore: {}", failed.join(", ")))
+        Err(RestoreError::Partial(failed))
     }
 }
 
 // ── Background passes ───────────────────────────────────────────────────────
 
 /// Record a checkpoint for every due book. Returns how many were recorded. `idle` /
-/// `max_wait` are parameters so a test can demand everything at once.
+/// `max_wait` are parameters so a test can demand everything at once. A book whose
+/// checkpoint fails goes back in the queue, to be tried again once it is next due.
 pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usize {
     let mut recorded = 0;
     for book_id in state.checkpoints.take_due(idle, max_wait) {
@@ -740,7 +971,10 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
                 println!("[history] book:{book_id}: checkpoint {id}");
             }
             Ok(None) => {}
-            Err(e) => eprintln!("[history] book:{book_id}: checkpoint failed: {e}"),
+            Err(e) => {
+                eprintln!("[history] book:{book_id}: checkpoint failed, will retry: {e}");
+                state.checkpoints.mark(&book_id);
+            }
         }
     }
     recorded
@@ -764,13 +998,10 @@ pub struct BootSummary {
     pub errors: usize,
 }
 
-/// Set the history epoch, then checkpoint every cut-over book whose manuscript moved
-/// since its last checkpoint (a baseline for one with none). Idempotent.
+/// Checkpoint every cut-over book whose manuscript moved since its last checkpoint (a
+/// baseline for one with none). Idempotent.
 pub async fn boot_pass(state: &AppState) -> BootSummary {
     let mut s = BootSummary::default();
-    if let Err(e) = ensure_epoch(&state.crdt_dir) {
-        eprintln!("[history] could not record the history epoch: {e}");
-    }
     let mut books: Vec<String> = state
         .rhype
         .find("Book")
@@ -804,4 +1035,29 @@ pub async fn run_boot(state: AppState) {
         "[history] {} cut-over book(s): {} baseline(s), {} catch-up checkpoint(s), {} unchanged, {} error(s)",
         s.books, s.baselines, s.recorded, s.unchanged, s.errors
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blobs_are_compressed_and_old_plain_blobs_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = uuid::Uuid::new_v4().to_string();
+        let text = "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"The keeper climbed the stairs.\"}]}]}".repeat(40);
+
+        let sha = put_blob(dir.path(), &book, text.as_bytes()).unwrap();
+        assert_eq!(sha, sha_hex(text.as_bytes()), "named by the uncompressed hash");
+        let on_disk = std::fs::read(history_dir(dir.path(), &book).unwrap().join(&sha)).unwrap();
+        assert!(on_disk.starts_with(&GZIP_MAGIC));
+        assert!(on_disk.len() < text.len() / 4, "{} vs {}", on_disk.len(), text.len());
+        assert_eq!(read_content(dir.path(), &book, &sha).as_deref(), Some(text.as_str()));
+
+        // A blob written before compression.
+        let plain = "Rain hammered the glass.";
+        let plain_sha = sha_hex(plain.as_bytes());
+        std::fs::write(history_dir(dir.path(), &book).unwrap().join(&plain_sha), plain).unwrap();
+        assert_eq!(read_content(dir.path(), &book, &plain_sha).as_deref(), Some(plain));
+    }
 }
