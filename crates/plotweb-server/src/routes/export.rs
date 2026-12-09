@@ -60,18 +60,24 @@ pub async fn export_book(
         None => ExportFormat::Markdown,
     };
 
-    let book = match state.books.get_book(&book_id).await {
-        Ok(b) => b,
-        Err(_) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "book not found" })),
-            )
-                .into_response();
-        }
+    // Cut over: title, description and every chapter body from the canonical store
+    // (phase F, F3) — an export is a read of the book as it is now, and git is up to
+    // thirty seconds behind a book someone is writing in.
+    let (title, description) = match super::cutover_structure(&state, &book_id).await {
+        Some(structure) => (structure.title, structure.description),
+        None => match state.books.get_book(&book_id).await {
+            Ok(b) => (b.title, b.description),
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "book not found" })),
+                )
+                    .into_response();
+            }
+        },
     };
 
-    let all = match state.books.list_chapters(&book_id).await {
+    let all = match super::chapters::list_chapters_inner(&state, &book_id).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("export: failed to list chapters: {}", e);
@@ -113,10 +119,10 @@ pub async fn export_book(
             .into_response();
     }
 
-    let filename = format!("{}.{}", slugify(&book.title), format.extension());
+    let filename = format!("{}.{}", slugify(&title), format.extension());
     let input = ExportInput {
-        title: book.title,
-        description: book.description,
+        title,
+        description,
         chapters,
     };
 

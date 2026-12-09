@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backfill;
 pub mod cutover;
 pub mod db;
+pub mod doc_times;
 pub mod email;
 pub mod mcp;
 pub mod mirror;

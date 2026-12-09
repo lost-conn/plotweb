@@ -39,58 +39,49 @@ pub async fn list(
 }
 
 /// A book's chapters in order, as `GET /api/books/{id}/chapters` serves them (and the
-/// MCP tools read them). `content` is git's — for a cut-over book, read a body through
-/// [`get_chapter_inner`], which serves the canonical copy.
+/// MCP tools read them).
 pub(crate) async fn list_chapters_inner(
     state: &AppState,
     book_id: &str,
 ) -> Result<Vec<Chapter>, String> {
+    // Cut over: everything comes from the canonical store (phase F, F3) — order and
+    // titles from the structure document, bodies, counts and timestamps from each
+    // chapter's own document and manifest — with git consulted only for a value the
+    // store does not have yet. A chapter the canonical copy knows and git does not is
+    // one created on a device whose mirror write has not landed; it is listed rather
+    // than hidden, or it would vanish from the sidebar for half a minute after someone
+    // adds it on their phone.
+    if let Some(structure) = super::cutover_structure(state, book_id).await {
+        let git = state.books.list_chapters(book_id).await.unwrap_or_default();
+        return Ok(structure
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(i, (id, title))| {
+                let git = git.iter().find(|c| &c.id == id).cloned();
+                super::canonical_chapter(state, book_id, i, id, title, git)
+            })
+            .collect());
+    }
+    // Not a failed read and an empty book: see `list`.
     let chapters = state
         .books
         .list_chapters(book_id)
         .await
         .map_err(|e| e.to_string())?;
-    // Cut over: order and titles are the canonical document's — they are what it
-    // holds. Everything else (content, word counts, timestamps) is git's, kept
-    // current by the mirror; the CRDT structure has no record of them.
-    //
-    // A chapter the canonical copy knows and git does not is one created on a
-    // device whose mirror write has not landed yet. It is listed rather than
-    // hidden: the alternative is a chapter that vanishes from the sidebar for
-    // half a minute after someone adds it on their phone.
-    Ok(match super::cutover_structure(state, book_id).await {
-        Some(structure) => structure
-            .chapters
-            .iter()
-            .enumerate()
-            .map(|(i, (id, title))| {
-                let git = chapters.iter().find(|c| &c.id == id);
-                Chapter {
-                    id: id.clone(),
-                    book_id: book_id.to_string(),
-                    title: title.clone(),
-                    content: git.map(|c| c.content.clone()).unwrap_or_default(),
-                    sort_order: i as i64,
-                    word_count: git.map(|c| c.word_count).unwrap_or(0),
-                    created_at: git.map(|c| c.created_at.clone()).unwrap_or_default(),
-                    updated_at: git.map(|c| c.updated_at.clone()).unwrap_or_default(),
-                }
-            })
-            .collect(),
-        None => chapters
-            .into_iter()
-            .map(|ch| Chapter {
-                id: ch.id,
-                book_id: book_id.to_string(),
-                title: ch.title,
-                content: ch.content,
-                sort_order: ch.sort_order,
-                word_count: ch.word_count,
-                created_at: ch.created_at,
-                updated_at: ch.updated_at,
-            })
-            .collect(),
-    })
+    Ok(chapters
+        .into_iter()
+        .map(|ch| Chapter {
+            id: ch.id,
+            book_id: book_id.to_string(),
+            title: ch.title,
+            content: ch.content,
+            sort_order: ch.sort_order,
+            word_count: ch.word_count,
+            created_at: ch.created_at,
+            updated_at: ch.updated_at,
+        })
+        .collect())
 }
 
 pub async fn get(
@@ -121,11 +112,21 @@ pub(crate) async fn get_chapter_inner(
     book_id: &str,
     chapter_id: &str,
 ) -> Option<Chapter> {
+    // Cut over: the canonical structure decides whether the chapter exists at all —
+    // one created on a device is readable before git has it, and one deleted on a
+    // device is gone before git drops it — and the store supplies the rest (F3).
+    if let Some(structure) = super::cutover_structure(state, book_id).await {
+        let (position, (id, title)) = structure
+            .chapters
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _))| id == chapter_id)?;
+        let git = state.books.get_chapter(book_id, chapter_id).await.ok();
+        return Some(super::canonical_chapter(state, book_id, position, id, title, git));
+    }
     let ch = state.books.get_chapter(book_id, chapter_id).await.ok()?;
-    // Cut-over books read their body from the canonical document; git still
-    // holds everything else about the chapter (title, order, timestamps) and
-    // remains the mirror. A missing or unreadable canonical copy degrades to
-    // git (see routes::cutover_body).
+    // No canonical structure: git answers, with the body from the canonical document
+    // when there is a readable one (see routes::cutover_body).
     let content = match super::cutover_body(
         state,
         book_id,
