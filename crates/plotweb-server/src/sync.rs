@@ -954,6 +954,58 @@ pub fn apply_structure(
     Ok(true)
 }
 
+/// What [`edit_structure`] did.
+#[derive(Debug, PartialEq)]
+pub enum StructureEdit<E> {
+    /// No canonical `book:` document is stored, so there was nothing to edit. The
+    /// caller decides what that means (the REST routes fall back to git-first).
+    NoCanonical,
+    /// The edit refused; nothing was written.
+    Refused(E),
+    /// Applied. `false` when the edit turned out to change nothing.
+    Applied(bool),
+}
+
+/// Make one edit to a book's canonical structure document, computed from the document
+/// itself — see [`plotweb_crdt::edit_book_structure`] for why that matters.
+///
+/// The caller must hold the `book:` document's lock (`AppState::doc_locks`), as for
+/// every other write to it.
+pub fn edit_structure<E>(
+    crdt_dir: &Path,
+    book_id: &str,
+    removable: &[String],
+    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<(), E>,
+) -> Result<StructureEdit<E>, SyncError> {
+    let doc_id = format!("book:{book_id}");
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let manifest = read_manifest(&store, &doc_id)?;
+    let Some(existing) = load_snapshot(&store, &doc_id, manifest.as_ref())? else {
+        return Ok(StructureEdit::NoCanonical);
+    };
+    let updated = match plotweb_crdt::edit_book_structure(&existing, removable, edit)
+        .map_err(SyncError::Automerge)?
+    {
+        Ok(updated) => updated,
+        Err(e) => return Ok(StructureEdit::Refused(e)),
+    };
+    if updated == existing {
+        return Ok(StructureEdit::Applied(false));
+    }
+    let heads = automerge_heads(&updated)?;
+    save_snapshot(
+        &store,
+        &doc_id,
+        "book",
+        manifest.as_ref(),
+        &updated,
+        heads,
+        manifest.as_ref().and_then(|m| m.synced_at.clone()),
+    )?;
+    Ok(StructureEdit::Applied(true))
+}
+
 fn automerge_heads(bytes: &[u8]) -> Result<Vec<String>, SyncError> {
     let mut doc = AutoCommit::load(bytes)
         .map_err(|e| SyncError::Automerge(format!("reload for heads: {e}")))?;

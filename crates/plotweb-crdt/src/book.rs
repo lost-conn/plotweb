@@ -137,11 +137,15 @@ pub struct BookStructure {
     pub note_links: BTreeMap<String, NoteLinks>,
 }
 
-fn font_settings_json(fs: &Option<FontSettings>) -> String {
+/// `meta.font_settings`'s stored JSON (whole-value LWW, schema §2 v1). Public so an
+/// edit made on a [`BookStructure`] writes exactly what a projection would.
+pub fn font_settings_json(fs: &Option<FontSettings>) -> String {
     serde_json::to_string(&fs.clone().unwrap_or_default()).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn calendar_json(calendar: &Option<Calendar>) -> Option<String> {
+/// `meta.calendar`'s stored JSON, `None` for a book without one. Public for the same
+/// reason as [`font_settings_json`].
+pub fn calendar_json(calendar: &Option<Calendar>) -> Option<String> {
     calendar.as_ref().and_then(|c| serde_json::to_string(c).ok())
 }
 
@@ -319,10 +323,54 @@ pub fn apply_book_structure(
     input: &BookStructureInput,
     removable: &[String],
 ) -> Result<Vec<u8>, String> {
+    apply_book_structure_value(canonical, input.structure(), removable)
+}
+
+/// Make **one** edit to the canonical `book:` document, computed from the document
+/// itself (phase F, slice F2).
+///
+/// [`apply_book_structure`] is told the whole intended structure, and its callers read
+/// that out of git. Git lags the document by the mirror's debounce, so every field the
+/// caller did not mean to change was still written back at git's value: renaming one
+/// chapter from the web reverted a rename another device had just synced to a different
+/// one. Here the starting point is the document's own current structure, `edit` changes
+/// only what the write is about, and everything else is written back exactly as it was
+/// — so it is not written at all.
+///
+/// `edit` works on the stored form ([`BookStructure`]: font settings and calendar as
+/// their JSON strings, the span rule as its word), so a value this build cannot parse is
+/// carried through untouched rather than defaulted. Use [`font_settings_json`],
+/// [`calendar_json`] and [`span_rule_str`] to set those fields.
+///
+/// Deletions still have to be named in `removable`, exactly as for
+/// [`apply_book_structure`]: dropping an id from `structure.chapters` without listing it
+/// keeps it, which is the guard that makes an edit unable to lose what it did not mean
+/// to touch.
+///
+/// Returns `Ok(Err(e))` when `edit` refuses (say, renaming a chapter the book does not
+/// have), and the document is untouched.
+pub fn edit_book_structure<E>(
+    canonical: &[u8],
+    removable: &[String],
+    edit: impl FnOnce(&mut BookStructure) -> Result<(), E>,
+) -> Result<Result<Vec<u8>, E>, String> {
+    let mut structure = materialize_book_structure(canonical)?;
+    if let Err(e) = edit(&mut structure) {
+        return Ok(Err(e));
+    }
+    apply_book_structure_value(canonical, structure, removable).map(Ok)
+}
+
+/// The writing half of both, given the structure wanted.
+fn apply_book_structure_value(
+    canonical: &[u8],
+    want: BookStructure,
+    removable: &[String],
+) -> Result<Vec<u8>, String> {
     let mut doc =
         AutoCommit::load(canonical).map_err(|e| format!("book document did not load: {e}"))?;
     let current = read_book_structure(&doc);
-    let want = keeping_unmirrored(&current, input.structure(), removable);
+    let want = keeping_unmirrored(&current, want, removable);
     // `current` is deduped, so a document holding a repeated id looks identical to a
     // clean one here — and returning early would leave the repeat in place forever.
     // Checking the raw lists is what makes writing the structure *repair* the document
@@ -1101,6 +1149,77 @@ mod tests {
                 NoteEntry::lore("n3", "Places", None),
             ],
         }
+    }
+
+    // ── edit_book_structure (phase F, F2) ─────────────────────────────────
+
+    #[test]
+    fn an_edit_changes_only_what_it_is_about() {
+        let canonical = project_book_structure(&sample()).unwrap();
+        let updated = edit_book_structure(&canonical, &[], |s| {
+            s.chapters[1].1 = "The Calm".into();
+            Ok::<(), String>(())
+        })
+        .unwrap()
+        .unwrap();
+        let after = materialize_book_structure(&updated).unwrap();
+        let mut expected = sample().structure();
+        expected.chapters[1].1 = "The Calm".into();
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn a_refused_edit_leaves_the_document_alone() {
+        let canonical = project_book_structure(&sample()).unwrap();
+        let refused = edit_book_structure(&canonical, &[], |s| {
+            s.title = "half-applied".into();
+            Err("no such chapter")
+        })
+        .unwrap();
+        assert_eq!(refused, Err("no such chapter"));
+    }
+
+    #[test]
+    fn an_edit_cannot_drop_a_chapter_it_did_not_name() {
+        let canonical = project_book_structure(&sample()).unwrap();
+        let unnamed = edit_book_structure(&canonical, &[], |s| {
+            s.chapters.retain(|(id, _)| id != "c1");
+            Ok::<(), String>(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(materialize_book_structure(&unnamed).unwrap().chapters.len(), 2);
+
+        let named = edit_book_structure(&canonical, &["c1".to_string()], |s| {
+            s.chapters.retain(|(id, _)| id != "c1");
+            Ok::<(), String>(())
+        })
+        .unwrap()
+        .unwrap();
+        let chapters = materialize_book_structure(&named).unwrap().chapters;
+        assert_eq!(chapters, vec![("c2".to_string(), "The Storm".to_string())]);
+    }
+
+    /// The point of editing the stored form: a value this build cannot parse (a span
+    /// rule from a newer client, say) rides through an unrelated edit as it was,
+    /// rather than being rewritten as "none".
+    #[test]
+    fn an_edit_carries_a_value_it_cannot_parse_through_untouched() {
+        let canonical = project_book_structure(&sample()).unwrap();
+        let mut doc = AutoCommit::load(&canonical).unwrap();
+        let meta = get_obj(&doc, &ROOT, "meta").unwrap();
+        doc.put(&meta, "span_rule", "spiral-from-the-future").unwrap();
+        let canonical = doc.save();
+
+        let updated = edit_book_structure(&canonical, &[], |s| {
+            s.title = "Renamed".into();
+            Ok::<(), String>(())
+        })
+        .unwrap()
+        .unwrap();
+        let after = materialize_book_structure(&updated).unwrap();
+        assert_eq!(after.title, "Renamed");
+        assert_eq!(after.span_rule.as_deref(), Some("spiral-from-the-future"));
     }
 
     /// The same book with the notes revamp's facets on it: n2 is an entity with a
