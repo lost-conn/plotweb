@@ -822,6 +822,16 @@ pub(in crate::pages::book) fn render(
                                 find_query.set(v);
                                 rerun();
                             },
+                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                // Enter / Shift+Enter step the hits on both
+                                // backends. Returning `true` consumes the key so
+                                // it never also reaches the prose editor.
+                                if e.key != "Enter" {
+                                    return false;
+                                }
+                                step(state, store, if e.shift { -1 } else { 1 });
+                                true
+                            },
                         }
                         span { class: "find-count", {move || position_label(state)} }
                         button {
@@ -854,6 +864,16 @@ pub(in crate::pages::book) fn render(
                             placeholder: "Replace with",
                             value: {move || find_replace.get()},
                             oninput: move |v: String| find_replace.set(v),
+                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                // Enter / Shift+Enter step the hits on both
+                                // backends. Returning `true` consumes the key so
+                                // it never also reaches the prose editor.
+                                if e.key != "Enter" {
+                                    return false;
+                                }
+                                step(state, store, if e.shift { -1 } else { 1 });
+                                true
+                            },
                         }
                         button {
                             class: "find-action",

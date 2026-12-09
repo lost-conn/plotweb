@@ -21,6 +21,28 @@ fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect::<String>()
 }
 
+/// A click on the blank part of `.editor-content` — the padding, or the space
+/// below a short chapter's last paragraph — puts the caret at the end of the
+/// document, as a word processor does.
+///
+/// `.editor-content` is as tall as the pane but the editor inside it is only as
+/// tall as its text (an empty chapter: one ~28px paragraph), and only the editor
+/// takes focus, so a click anywhere else did nothing and the keystrokes after it
+/// went nowhere. This is the same on both backends. A click *inside* the editor
+/// bubbles up here too; it is told apart by its target: the target of a blank
+/// click is the wrapper itself, whose parent is `.editor-scroll`, while the
+/// editor's own nodes sit deeper.
+fn focus_editor_from_blank_click(handle: &crate::rinch_backend::EditorHandle) {
+    let on_wrapper = rinch_core::events::click_ancestors()
+        .first()
+        .is_some_and(|parent| parent.has_class("editor-scroll"));
+    if !on_wrapper {
+        return;
+    }
+    handle.set_selection(rinch_editor_core::Selection::at_end(&handle.doc()));
+    handle.focus();
+}
+
 /// Scroll to and highlight a piece of text within the editor.
 /// Walks all text nodes in `#editor-main`, finds a match for `selected_text`
 /// (disambiguating with `context_block` if there are multiple matches),
@@ -704,6 +726,7 @@ where
                         class: "editor-content",
                         id: "editor-main",
                         oncontextmenu: open_spell_menu,
+                        onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
                         Editor {
                             editor: chapter_handle.get(),
                             content: String::new(),
