@@ -933,3 +933,138 @@ async fn a_quarantined_copy_can_be_listed_and_read_back() {
         "an epoch that was never retired holds nothing"
     );
 }
+
+/// The canonical `book:` document of a cut-over book, pulled onto a fresh device so it
+/// shares history with the server's copy (an edit on a device that never pulled would
+/// be a disjoint history, which the server refuses — §D8).
+async fn pulled_book_doc(app: &mut TestApp, book_id: &str) -> (Device, String) {
+    let uri = format!("/api/books/{book_id}/sync/book:{book_id}");
+    let mut device = Device::new();
+    device.sync(app, &uri).await;
+    assert!(
+        device.doc.get(ROOT, "chapters").unwrap().is_some(),
+        "the device should hold the canonical book document after pulling it"
+    );
+    (device, uri)
+}
+
+fn chapter_ids(device: &Device) -> Vec<String> {
+    let (_, list) = device.doc.get(ROOT, "chapters").unwrap().expect("chapters list");
+    (0..device.doc.length(&list))
+        .filter_map(|i| {
+            device
+                .doc
+                .get(&list, i)
+                .ok()
+                .flatten()
+                .and_then(|(v, _)| v.to_str().map(str::to_string))
+        })
+        .collect()
+}
+
+/// Phase F, slice F1: membership of a body document comes from the canonical `book:`
+/// document, so a chapter created on a device is syncable as soon as its book document
+/// reaches the server — not 30s–5min later, when the mirror lands it in git.
+#[tokio::test]
+async fn a_chapter_created_on_a_device_syncs_before_git_has_it() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let book_id = app.create_book("Device Book").await;
+    app.cut_over(&book_id).await;
+    // A structure write after cutover is what gives the book its canonical document.
+    let _first = app.create_chapter(&book_id, "One").await;
+
+    let (mut device, book_uri) = pulled_book_doc(&mut app, &book_id).await;
+    let new_chapter = uuid::Uuid::new_v4().to_string();
+    {
+        let (_, list) = device.doc.get(ROOT, "chapters").unwrap().unwrap();
+        let at = device.doc.length(&list);
+        device.doc.insert(&list, at, new_chapter.as_str()).unwrap();
+        let (_, titles) = device.doc.get(ROOT, "chapter_titles").unwrap().unwrap();
+        device.doc.put(&titles, new_chapter.as_str(), "Written offline").unwrap();
+    }
+    device.sync(&mut app, &book_uri).await;
+
+    // Git has not heard of this chapter: nothing has mirrored it yet.
+    let git = app.get(&format!("/api/books/{book_id}/chapters")).await;
+    assert!(
+        !app.state()
+            .books
+            .list_chapters(&book_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == new_chapter),
+        "precondition: the chapter must not be in git yet ({:?})",
+        git.json
+    );
+
+    // Its body syncs anyway — `BodyDevice::sync` asserts every round is a 200.
+    let body = BodyDevice::new();
+    body.put("prose", "first lines, typed on a train");
+    body.sync(&mut app, &chapter_uri(&book_id, &new_chapter)).await;
+
+    let other = BodyDevice::new();
+    other.sync(&mut app, &chapter_uri(&book_id, &new_chapter)).await;
+    assert_eq!(other.get("prose").as_deref(), Some("first lines, typed on a train"));
+}
+
+/// The other direction: a chapter deleted on a device stops being a member at once,
+/// even though git still holds it until the mirror catches up.
+#[tokio::test]
+async fn a_chapter_deleted_on_a_device_stops_syncing_before_git_drops_it() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let book_id = app.create_book("Device Book").await;
+    app.cut_over(&book_id).await;
+    let doomed = app.create_chapter(&book_id, "Doomed").await;
+    let _kept = app.create_chapter(&book_id, "Kept").await;
+
+    let (mut device, book_uri) = pulled_book_doc(&mut app, &book_id).await;
+    assert!(chapter_ids(&device).contains(&doomed));
+    {
+        let (_, list) = device.doc.get(ROOT, "chapters").unwrap().unwrap();
+        let at = chapter_ids(&device).iter().position(|c| c == &doomed).unwrap();
+        device.doc.delete(&list, at).unwrap();
+        let (_, titles) = device.doc.get(ROOT, "chapter_titles").unwrap().unwrap();
+        device.doc.delete(&titles, doomed.as_str()).unwrap();
+    }
+    device.sync(&mut app, &book_uri).await;
+
+    assert!(
+        app.state()
+            .books
+            .list_chapters(&book_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == doomed),
+        "precondition: git still has the deleted chapter"
+    );
+    let probe = BodyDevice::new();
+    let (status, _) = app
+        .post_bytes(&chapter_uri(&book_id, &doomed), &probe.state_vector())
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the canonical book document no longer lists it, so it is not a member"
+    );
+}
+
+/// A book that is not cut over keeps asking git, as before.
+#[tokio::test]
+async fn membership_of_a_book_not_cut_over_still_comes_from_git() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book_id, chapter_id) = book_with_chapter(&mut app).await;
+    let body = BodyDevice::new();
+    body.put("prose", "pre-cutover");
+    body.sync(&mut app, &chapter_uri(&book_id, &chapter_id)).await;
+
+    let probe = BodyDevice::new();
+    let (status, _) = app
+        .post_bytes(&chapter_uri(&book_id, "not-a-real-chapter"), &probe.state_vector())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

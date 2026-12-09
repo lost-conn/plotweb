@@ -471,9 +471,12 @@ async fn run_round(
 
 /// The doc type of `doc_id` **if** it is one of `book_id`'s documents, else `None`.
 ///
-/// Membership comes from git, which is still authoritative pre-cutover: the book doc
-/// itself, a chapter in its manuscript, or a note in its notes tree. After cutover
-/// this check moves to the canonical `book:` document.
+/// Membership is the book doc itself, a chapter in its manuscript, or a note in its
+/// notes tree. For a cut-over book that is read from the canonical `book:` document
+/// (phase F, slice F1): a chapter created on a device becomes syncable the moment its
+/// book document reaches the server, rather than when the mirror lands it in git
+/// 30s–5min later. Git answers only for a book that is not cut over or has no readable
+/// canonical copy yet — absence is not evidence (see `cutover_body`).
 async fn doc_type_in_book(
     state: &AppState,
     book_id: &str,
@@ -482,6 +485,9 @@ async fn doc_type_in_book(
     if doc_id == format!("book:{book_id}") {
         return Some("book");
     }
+    if let Some(structure) = super::cutover_structure(state, book_id).await {
+        return structure_doc_type(&structure, doc_id);
+    }
     if let Some(chapter_id) = doc_id.strip_prefix("chapter:") {
         let chapters = state.books.list_chapters(book_id).await.ok()?;
         return chapters.iter().any(|c| c.id == chapter_id).then_some("chapter");
@@ -489,6 +495,25 @@ async fn doc_type_in_book(
     if let Some(note_id) = doc_id.strip_prefix("note:") {
         let (notes, _tree) = state.books.list_notes(book_id).await.ok()?;
         return notes.iter().any(|n| n.id == note_id).then_some("note");
+    }
+    None
+}
+
+/// Membership of a chapter or note body doc in a canonical book structure.
+///
+/// The canonical document is authoritative here in both directions: a chapter the
+/// mirror has not written to git yet is a member, and one deleted on a device (still in
+/// git until the mirror catches up) is not.
+fn structure_doc_type(structure: &plotweb_crdt::BookStructure, doc_id: &str) -> Option<&'static str> {
+    if let Some(chapter_id) = doc_id.strip_prefix("chapter:") {
+        return structure
+            .chapters
+            .iter()
+            .any(|(id, _)| id == chapter_id)
+            .then_some("chapter");
+    }
+    if let Some(note_id) = doc_id.strip_prefix("note:") {
+        return structure.note_titles.contains_key(note_id).then_some("note");
     }
     None
 }
