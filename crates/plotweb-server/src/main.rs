@@ -1,3 +1,4 @@
+use std::future::IntoFuture;
 use std::path::PathBuf;
 
 use axum::Router;
@@ -91,6 +92,15 @@ async fn main() {
     let crdt_dir = std::env::var("PLOTWEB_CRDT_DIR")
         .unwrap_or_else(|_| plotweb_server::sync::DEFAULT_CRDT_DIR.into());
 
+    // Listen first. Until boot finishes `/health` answers 200 and everything else 503,
+    // so a long F6 backup below cannot get the container restarted by the platform's
+    // health check (and restarted again, mid-backup, every time) — see `BootGate`.
+    let addr = "0.0.0.0:3000";
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    println!("PlotWeb server listening on http://{addr} (starting up: only /health answers yet)");
+    let gate = plotweb_server::BootGate::new();
+    let serving = tokio::spawn(axum::serve(listener, gate.router()).into_future());
+
     // Phase F, F6: decide whether git is still written, and take the one-time backup
     // that freezes it if that is due — before any store is opened or any pass starts.
     let f6_options = plotweb_server::f6::Options::from_env(std::path::Path::new(&data_dir));
@@ -175,9 +185,9 @@ async fn main() {
     tokio::spawn(plotweb_server::checkpoint::run(history_state));
     tokio::spawn(plotweb_server::checkpoint::run_boot(history_boot_state));
 
-    let addr = "0.0.0.0:3000";
+    // Boot is done: hand the listener over to the app.
+    gate.open(app);
     println!("PlotWeb server running on http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
 
     // Opt-in boot-time migration content audit (env `PLOTWEB_AUDIT_ON_BOOT`).
     // Runs the lock-free, read-only content audit in the background — alongside
@@ -266,5 +276,5 @@ async fn main() {
         });
     }
 
-    axum::serve(listener, app).await.unwrap();
+    serving.await.unwrap().unwrap();
 }

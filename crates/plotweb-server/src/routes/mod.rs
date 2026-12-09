@@ -118,20 +118,69 @@ pub fn cutover_body(
 // a live mirror until F6, and a missing number is worse than a slightly stale one.
 // Once git is frozen (F6) callers pass no git value at all, so there is no fallback.
 
-/// A body document's content, from the canonical store.
-pub fn canonical_body_content(state: &AppState, book_id: &str, doc_id: &str) -> Option<String> {
+/// What the canonical store holds for one body document.
+pub enum BodyRead {
+    /// The body's content (possibly genuinely empty).
+    Content(String),
+    /// No canonical copy, or the book is not cut over: nothing to say.
+    Absent,
+    /// A copy exists but could not be read or loaded. Not the same as empty: once git
+    /// is frozen there is nothing to fall back to, and serving `""` would hand the
+    /// author a blank chapter to type into (phase F, F6).
+    Unreadable(String),
+}
+
+/// A body document's content from the canonical store, distinguishing "none" from
+/// "there is one and it cannot be read".
+pub fn read_canonical_body(state: &AppState, book_id: &str, doc_id: &str) -> BodyRead {
     if !state.cutover.is_cut_over(book_id) {
-        return None;
+        return BodyRead::Absent;
     }
     match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
-        Ok(Some(bytes)) => plotweb_crdt::materialize_body(&bytes)
-            .inspect_err(|e| eprintln!("[cutover] {doc_id}: canonical unreadable, serving git: {e}"))
-            .ok(),
-        Ok(None) => None,
+        Ok(Some(bytes)) => match plotweb_crdt::materialize_body(&bytes) {
+            Ok(content) => BodyRead::Content(content),
+            Err(e) => {
+                eprintln!("[cutover] {doc_id}: canonical copy unreadable: {e}");
+                BodyRead::Unreadable(format!("{doc_id}: the stored copy could not be read: {e}"))
+            }
+        },
+        Ok(None) => BodyRead::Absent,
         Err(e) => {
-            eprintln!("[cutover] {doc_id}: store read failed, serving git: {e}");
-            None
+            eprintln!("[cutover] {doc_id}: store read failed: {e}");
+            BodyRead::Unreadable(format!("{doc_id}: the store could not be read: {e}"))
         }
+    }
+}
+
+/// A body document's content, from the canonical store. `None` for absent *and* for
+/// unreadable; callers that must tell them apart use [`read_canonical_body`].
+pub fn canonical_body_content(state: &AppState, book_id: &str, doc_id: &str) -> Option<String> {
+    match read_canonical_body(state, book_id, doc_id) {
+        BodyRead::Content(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// A body's content for the API: canonical, else git's copy (`git`, only while git is
+/// live), else empty when there genuinely is none. `Err` when the canonical copy exists
+/// but is unreadable and there is no git copy to serve instead (always, once git is
+/// frozen): an error the author sees, never a blank body.
+pub fn body_for_api(
+    state: &AppState,
+    book_id: &str,
+    doc_id: &str,
+    git: Option<&str>,
+) -> Result<String, String> {
+    match read_canonical_body(state, book_id, doc_id) {
+        BodyRead::Content(c) => Ok(c),
+        BodyRead::Absent => Ok(git.map(str::to_string).unwrap_or_default()),
+        BodyRead::Unreadable(e) => match git {
+            Some(g) => {
+                eprintln!("[cutover] {doc_id}: serving git's copy instead");
+                Ok(g.to_string())
+            }
+            None => Err(e),
+        },
     }
 }
 
@@ -164,7 +213,8 @@ pub fn canonical_times(
 
 /// One chapter of a cut-over book, as the API serves it: title and position from the
 /// canonical structure, body, count and timestamps from the canonical store, each
-/// falling back to git's copy (`git`, when git has this chapter at all).
+/// falling back to git's copy (`git`, when git has this chapter at all). `Err` when the
+/// body's canonical copy is unreadable and there is nothing to serve instead.
 pub fn canonical_chapter(
     state: &AppState,
     book_id: &str,
@@ -172,20 +222,24 @@ pub fn canonical_chapter(
     id: &str,
     title: &str,
     git: Option<plotweb_git::ChapterData>,
-) -> plotweb_common::Chapter {
+) -> Result<plotweb_common::Chapter, String> {
     let doc_id = format!("chapter:{id}");
     let (created_at, updated_at) = canonical_times(state, book_id, &doc_id);
-    let (content, word_count) = match canonical_body_content(state, book_id, &doc_id) {
-        Some(content) => {
+    let (content, word_count) = match read_canonical_body(state, book_id, &doc_id) {
+        BodyRead::Content(content) => {
             let count = plotweb_git::chapter::count_words(&content);
             (content, count)
         }
-        None => git
+        BodyRead::Absent => git
             .as_ref()
             .map(|c| (c.content.clone(), c.word_count))
             .unwrap_or_default(),
+        BodyRead::Unreadable(e) => match git.as_ref() {
+            Some(c) => (c.content.clone(), c.word_count),
+            None => return Err(e),
+        },
     };
-    plotweb_common::Chapter {
+    Ok(plotweb_common::Chapter {
         id: id.to_string(),
         book_id: book_id.to_string(),
         title: title.to_string(),
@@ -198,7 +252,7 @@ pub fn canonical_chapter(
         updated_at: updated_at
             .or_else(|| git.as_ref().map(|c| c.updated_at.clone()))
             .unwrap_or_default(),
-    }
+    })
 }
 
 /// The author-facing half of a degraded write.

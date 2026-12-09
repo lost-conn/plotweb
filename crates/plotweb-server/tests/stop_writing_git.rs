@@ -182,7 +182,8 @@ async fn mint(app: &mut TestApp) -> String {
     r.json["token"].as_str().unwrap().to_string()
 }
 
-async fn mcp_call(app: &mut TestApp, token: &str, tool: &str, args: Value) -> Value {
+/// The raw `result` of an MCP tool call (errors included).
+async fn mcp_result(app: &mut TestApp, token: &str, tool: &str, args: Value) -> Value {
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": tool, "arguments": args },
@@ -205,7 +206,11 @@ async fn mcp_call(app: &mut TestApp, token: &str, tool: &str, args: Value) -> Va
         .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
         .next()
         .unwrap_or_else(|| serde_json::from_str(&text).expect("json"));
-    let result = resp["result"].clone();
+    resp["result"].clone()
+}
+
+async fn mcp_call(app: &mut TestApp, token: &str, tool: &str, args: Value) -> Value {
+    let result = mcp_result(app, token, tool, args).await;
     assert_ne!(result["isError"], json!(true), "{tool} failed: {result}");
     let first = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
     serde_json::from_str(&first).unwrap_or(Value::String(first))
@@ -647,4 +652,301 @@ async fn the_git_store_refuses_writes_once_frozen() {
     assert!(!dir.path().join("b2").exists());
     // Reads still work.
     assert_eq!(books.get_book("b").await.unwrap().title, "Title");
+}
+
+// ── Review fixes ────────────────────────────────────────────────────────────────────
+
+/// Replace a canonical document's current snapshot with bytes that are not a document.
+fn corrupt(app: &TestApp, doc: &str) {
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let m = plotweb_server::sync::read_manifest(&store, doc).unwrap().unwrap();
+    let key = match m.generation {
+        Some(g) => format!("{doc}/{g}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not a document").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_f6_boot_backfills_what_an_f5_rollback_wrote_only_to_git() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, _ch, _note) = f5_book(&mut app, "Rolled Back", "before").await;
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+
+    // What an F5 build does to an import during a rollback: the chapter joins the
+    // canonical structure, its body goes to git only.
+    let chapter = uuid::Uuid::new_v4().to_string();
+    let f5_git = plotweb_git::BookStore::new(app.book_dir().clone());
+    f5_git.create_chapter(&book, &chapter, "Imported", "2026-12-09T00:00:00Z").await.unwrap();
+    f5_git
+        .update_chapter(
+            &book,
+            &chapter,
+            &plotweb_common::UpdateChapterRequest { title: None, content: Some(doc_json("imported while rolled back")) },
+        )
+        .await
+        .unwrap();
+    device_appends_chapter(&mut app, &book, &chapter, "Imported").await;
+    let r = app.get(&format!("/api/books/{book}/chapters/{chapter}")).await;
+    assert!(!r.json["content"].as_str().unwrap_or_default().contains("imported"), "not yet: {}", r.json);
+
+    // Rolling forward again: the marker is there, and the body is backfilled anyway.
+    app.boot(None).await;
+    assert!(!app.state().git_is_live(), "still frozen");
+    let r = app.get(&format!("/api/books/{book}/chapters/{chapter}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(
+        r.json["content"].as_str().unwrap().contains("imported while rolled back"),
+        "the git-only body must not come back blank: {}",
+        r.json
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_transition_waits_until_every_book_is_cut_over() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    f5_book(&mut app, "Half Cut", "text").await;
+    let opts = f6::Options { cutover_all: false, ..f6::Options::new(app.backup_root().clone()) };
+    app.boot(Some(opts)).await;
+    assert!(app.state().git_is_live(), "PLOTWEB_CUTOVER_BOOKS != * must keep F5");
+    assert!(!f6::marker_path(app.backup_root()).exists());
+    assert!(backup_dirs(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_transition_waits_while_git_and_canonical_disagree() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, ch, _note) = f5_book(&mut app, "Forked", "the canonical text").await;
+
+    // A git write whose canonical write failed: git is ahead.
+    app.state()
+        .books
+        .update_chapter(
+            &book,
+            &ch,
+            &plotweb_common::UpdateChapterRequest { title: None, content: Some(doc_json("only git has this")) },
+        )
+        .await
+        .unwrap();
+    let diverged = f6::diverged_documents(app.book_dir(), app.crdt_dir()).await;
+    assert_eq!(diverged.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>(), vec![format!("chapter:{ch}")]);
+
+    app.boot(None).await;
+    assert!(app.state().git_is_live(), "a divergence must keep F5");
+    assert!(!f6::marker_path(app.backup_root()).exists());
+    assert!(backup_dirs(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_book_can_be_recovered_from_its_archive() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, ch, note) = f5_book(&mut app, "Regretted", "pre-freeze text").await;
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+
+    // Written after the freeze: only the canonical store has it.
+    let doc = format!("chapter:{ch}");
+    device_body_edit(&mut app, &book, &doc, "written after the freeze", BodyKind::Chapter).await;
+    assert!(checkpoint::flush(app.state(), NOW, NOW).await >= 1);
+    let live_history = app.crdt_dir().join("_history").join(&book);
+    assert!(live_history.is_dir());
+
+    assert_eq!(app.delete(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+    assert!(plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &doc).unwrap().is_none());
+    assert!(!live_history.exists());
+
+    let archived: Vec<PathBuf> = std::fs::read_dir(app.backup_root().join("deleted-books"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&book))
+        .collect();
+    assert_eq!(archived.len(), 1, "{archived:?}");
+    let archive = &archived[0];
+    assert!(archive.join("manuscript").is_dir(), "the repository is in the archive");
+    let crdt = archive.join("crdt");
+    let body = plotweb_server::sync::canonical_snapshot(&crdt, &doc).unwrap().expect("archived chapter");
+    assert!(plotweb_crdt::materialize_body(&body).unwrap().contains("written after the freeze"));
+    for d in [format!("book:{book}"), format!("note:{note}")] {
+        assert!(plotweb_server::sync::canonical_snapshot(&crdt, &d).unwrap().is_some(), "{d} archived");
+    }
+    assert!(crdt.join("_history").join(&book).read_dir().unwrap().next().is_some(), "history archived");
+    let rows: Value = serde_json::from_slice(&std::fs::read(archive.join("checkpoints.json")).unwrap()).unwrap();
+    assert!(!rows["checkpoints"].as_array().unwrap().is_empty(), "{rows}");
+
+    // Recovery: copy the archive's store back into the live one.
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let t = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy_dir(&e.path(), &t);
+            } else {
+                std::fs::copy(e.path(), t).unwrap();
+            }
+        }
+    }
+    copy_dir(&crdt, app.crdt_dir());
+    let body = plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &doc).unwrap().expect("restored");
+    assert!(plotweb_crdt::materialize_body(&body).unwrap().contains("written after the freeze"));
+
+    // A book with no repository (born after F6) gets an archive of its documents too.
+    let book = app.create_book("Never In Git").await;
+    let ch = app.create_chapter(&book, "Only").await;
+    put_chapter(&mut app, &book, &ch, json!({ "content": doc_json("canonical only") })).await;
+    assert_eq!(app.delete(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+    let archive = std::fs::read_dir(app.backup_root().join("deleted-books"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&book))
+        .expect("archive for a repository-less book");
+    let body = plotweb_server::sync::canonical_snapshot(&archive.join("crdt"), &format!("chapter:{ch}"))
+        .unwrap()
+        .expect("archived");
+    assert!(plotweb_crdt::materialize_body(&body).unwrap().contains("canonical only"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_body_is_an_error_never_a_blank_page() {
+    let mut app = TestApp::new_frozen().await;
+    app.register("author", "password123").await;
+    let book = app.create_book("Damaged Later").await;
+    let bad = app.create_chapter(&book, "Damaged").await;
+    put_chapter(&mut app, &book, &bad, json!({ "content": doc_json("lost to a bad disk") })).await;
+    let empty = app.create_chapter(&book, "Not Started").await;
+    let note = create_note(&mut app, &book, "Damaged note", None).await;
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{note}"), &json!({ "content": doc_json("note text") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let link = app
+        .post(&format!("/api/books/{book}/beta-links"), &json!({ "reader_name": "Reader" }))
+        .await;
+    assert_eq!(link.status, StatusCode::CREATED, "{}", link.json);
+    let token = link.json["token"].as_str().unwrap().to_string();
+    let agent = mint(&mut app).await;
+
+    // A chapter never written is genuinely empty, and reads that way.
+    let r = app.get(&format!("/api/books/{book}/chapters/{empty}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["content"], "");
+
+    corrupt(&app, &format!("chapter:{bad}"));
+    corrupt(&app, &format!("note:{note}"));
+
+    let r = app.get(&format!("/api/books/{book}/chapters/{bad}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "not a blank chapter: {}", r.json);
+    assert!(r.json["error"].as_str().unwrap().contains("could not be read"), "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/export?format=md")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "export must not emit a blank chapter");
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    let r = app.get(&format!("/api/beta/{token}/chapters/{bad}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    let result = mcp_result(&mut app, &agent, "read_chapter", json!({ "book_id": book, "chapter_id": bad })).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+
+    let r = app.get(&format!("/api/books/{book}/notes/{note}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "not a blank note: {}", r.json);
+    let r = app.get(&format!("/api/books/{book}/notes")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    let result = mcp_result(&mut app, &agent, "read_note", json!({ "book_id": book, "note_id": note })).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+
+    // The healthy chapter is still readable on its own.
+    let r = app.get(&format!("/api/books/{book}/chapters/{empty}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_marker_keeps_git_frozen_and_finds_the_backup() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    f5_book(&mut app, "Marked", "text").await;
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+    let dir = backup_dirs(&app).pop().unwrap();
+
+    std::fs::write(f6::marker_path(app.backup_root()), b"{ truncated").unwrap();
+    let opts = f6::Options::new(app.backup_root().clone());
+    let decision = f6::prepare(app.db_url(), app.book_dir(), app.rhype_dir(), app.crdt_dir(), &opts).await;
+    match decision {
+        f6::Decision::Frozen(m) => assert_eq!(Path::new(&m.dir), dir, "described from the backup's MANIFEST.json"),
+        f6::Decision::Mirror(why) => panic!("an unreadable marker must not unfreeze git: {why}"),
+    }
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+    assert_eq!(backup_dirs(&app).len(), 1, "no second backup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marker_that_cannot_be_written_leaves_no_backup_behind() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, _, _) = f5_book(&mut app, "Unlucky", "text").await;
+    let manuscript = app.book_dir().join(&book).join("manuscript");
+    // The marker's temporary file cannot be created: a directory is in the way.
+    let blocker = app.backup_root().join(".pre-f6.json.tmp");
+    std::fs::create_dir_all(&blocker).unwrap();
+
+    for _ in 0..2 {
+        app.boot(None).await;
+        assert!(app.state().git_is_live(), "no marker, no freeze");
+        assert!(!f6::marker_path(app.backup_root()).exists());
+        assert!(backup_dirs(&app).is_empty(), "a retry must not stack copies: {:?}", backup_dirs(&app));
+        assert!(!plotweb_git::bundle::has_tag(&manuscript, "pre-f6"), "no tag without a marker");
+    }
+
+    std::fs::remove_dir(&blocker).unwrap();
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+    assert_eq!(backup_dirs(&app).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_port_answers_health_while_the_server_boots() {
+    use tower::ServiceExt;
+    async fn status(router: &axum::Router, uri: &str) -> StatusCode {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        router.clone().oneshot(req).await.unwrap().status()
+    }
+    let gate = plotweb_server::BootGate::new();
+    let booting = gate.router();
+    assert_eq!(status(&booting, "/health").await, StatusCode::OK);
+    assert_eq!(status(&booting, "/api/auth/me").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status(&booting, "/").await, StatusCode::SERVICE_UNAVAILABLE);
+
+    let app = TestApp::new().await;
+    gate.open(plotweb_server::test_router(app.state().clone()).await);
+    assert!(gate.is_open());
+    assert_eq!(status(&booting, "/health").await, StatusCode::OK);
+    assert_eq!(status(&booting, "/api/auth/me").await, StatusCode::UNAUTHORIZED, "the real app answers now");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_marker_refreezes_instead_of_unfreezing() {
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, ch, _) = f5_book(&mut app, "Lost Marker", "before").await;
+    app.boot(None).await;
+    assert!(!app.state().git_is_live());
+    // Canonical moves on past the frozen git, as it does under F6.
+    device_body_edit(&mut app, &book, &format!("chapter:{ch}"), "after the freeze", BodyKind::Chapter).await;
+    assert!(!f6::diverged_documents(app.book_dir(), app.crdt_dir()).await.is_empty());
+
+    std::fs::remove_file(f6::marker_path(app.backup_root())).unwrap();
+    // Neither the divergence nor a cutover setting may send it back to F5.
+    let opts = f6::Options { cutover_all: false, ..f6::Options::new(app.backup_root().clone()) };
+    app.boot(Some(opts)).await;
+    assert!(!app.state().git_is_live(), "a lost marker must not unfreeze git");
+    assert!(f6::marker_path(app.backup_root()).exists());
+    assert_eq!(backup_dirs(&app).len(), 2, "a fresh backup was taken");
 }

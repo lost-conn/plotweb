@@ -331,6 +331,24 @@ pub async fn delete(
         );
     }
 
+    // Archive first, delete second: the book's directory (repositories and images)
+    // moves out of DATA_DIR, and copies of its canonical documents and checkpoint
+    // history go beside it, so a deletion can be undone (phase F, F6). If the archive
+    // cannot be made, nothing is deleted.
+    let archive = match archive_book(&state, &id).await {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[books] book:{id}: not deleted, the archive could not be made: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "the book could not be archived, so it was not deleted",
+                    "detail": e,
+                })),
+            );
+        }
+    };
+
     // Cascade: beta links/feedback/replies, then the book row (was ON DELETE
     // CASCADE in SQLite).
     delete_book_beta_metadata(&state, &id).await;
@@ -342,22 +360,16 @@ pub async fn delete(
     // book gone, or it would recreate the history just deleted.
     crate::checkpoint::delete_book_history(&state, &id).await;
 
-    // Once git is frozen the canonical documents are the book, so they go with it.
+    // Once git is frozen the canonical documents are the book, so they go with it
+    // (their copies are in the archive).
     if !state.git_is_live() {
         delete_canonical_book(&state, &id).await;
     }
-
-    // The repository is never destroyed: its directory (repos and images) moves out of
-    // DATA_DIR into the backup area, where nothing lists it as a book again.
-    let data_dir = state.books.base_dir().clone();
-    let archive = state.storage.archive_root().to_path_buf();
-    let book = id.clone();
-    match tokio::task::spawn_blocking(move || crate::f6::archive_book_dir(&data_dir, &archive, &book)).await {
-        Ok(Ok(Some(dest))) => println!("[books] book:{id} deleted; its repository is kept at {}", dest.display()),
-        Ok(Ok(None)) => {}
-        Ok(Err(e)) => eprintln!("[books] book:{id} deleted; its directory stays in place: {e}"),
-        Err(e) => eprintln!("[books] book:{id} deleted; moving its directory failed: {e}"),
-    }
+    println!(
+        "[books] book:{id} deleted; archived at {}{}",
+        archive.dest.display(),
+        if archive.moved_repository() { " (with its repository)" } else { "" }
+    );
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -403,7 +415,9 @@ async fn create_canonical_book(
 /// Remove a deleted book's canonical documents: its structure and every chapter and
 /// note body it lists (phase F, F6). Bodies of chapters deleted earlier are orphans no
 /// path reads and are left, as before.
-async fn delete_canonical_book(state: &AppState, id: &str) {
+/// The canonical documents that make up a book: its chapters and notes (as its
+/// structure lists them) and the `book:` document itself, last.
+fn canonical_book_docs(state: &AppState, id: &str) -> Vec<String> {
     let book_doc = format!("book:{id}");
     let mut docs: Vec<String> = Vec::new();
     if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(&state.crdt_dir, &book_doc)
@@ -413,7 +427,59 @@ async fn delete_canonical_book(state: &AppState, id: &str) {
         docs.extend(structure.note_titles.keys().map(|n| format!("note:{n}")));
     }
     docs.push(book_doc);
-    for doc in docs {
+    docs
+}
+
+/// Make a deleted book's archive (see [`crate::f6::BookArchive`]): move its directory,
+/// copy its canonical documents (each under its lock) and checkpoint history. On any
+/// failure everything is put back and nothing has been deleted.
+async fn archive_book(state: &AppState, id: &str) -> Result<crate::f6::BookArchive, String> {
+    let data_dir = state.books.base_dir().clone();
+    let root = state.storage.archive_root().to_path_buf();
+    let book = id.to_string();
+    let archive = tokio::task::spawn_blocking(move || crate::f6::BookArchive::begin(&data_dir, &root, &book))
+        .await
+        .map_err(|e| format!("archive worker failed: {e}"))??;
+    let archive = std::sync::Arc::new(archive);
+    let result: Result<(), String> = async {
+        for doc in canonical_book_docs(state, id) {
+            let lock = state.doc_locks.for_doc(&doc);
+            let _guard = lock.lock().await;
+            let a = archive.clone();
+            let crdt_dir = state.crdt_dir.clone();
+            tokio::task::spawn_blocking(move || a.copy_doc(&crdt_dir, &doc))
+                .await
+                .map_err(|e| format!("archive worker failed: {e}"))??;
+        }
+        let rows: Vec<serde_json::Value> = crate::checkpoint::list(state, id)
+            .await
+            .into_iter()
+            .map(|c| json!({ "id": c.id, "at": c.at, "label": c.label, "kind": c.kind, "snapshot": c.snapshot }))
+            .collect();
+        let rows = json!({ "book_id": id, "checkpoints": rows });
+        let a = archive.clone();
+        let crdt_dir = state.crdt_dir.clone();
+        let book = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            a.copy_history(&crdt_dir, &book, &rows)?;
+            a.sync()
+        })
+        .await
+        .map_err(|e| format!("archive worker failed: {e}"))?
+    }
+    .await;
+    let archive = std::sync::Arc::try_unwrap(archive).map_err(|_| "archive still in use".to_string())?;
+    match result {
+        Ok(()) => Ok(archive),
+        Err(e) => {
+            tokio::task::spawn_blocking(move || archive.undo()).await.ok();
+            Err(e)
+        }
+    }
+}
+
+async fn delete_canonical_book(state: &AppState, id: &str) {
+    for doc in canonical_book_docs(state, id) {
         let lock = state.doc_locks.for_doc(&doc);
         let _guard = lock.lock().await;
         let crdt_dir = state.crdt_dir.clone();

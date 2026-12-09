@@ -52,6 +52,8 @@ fs2 = "0.4"
 rmcp = { version = "3.4.0", features = ["server", "macros", "transport-streamable-http-server"] }
 # Tool parameter schemas for rmcp (same major it uses).
 schemars = "1"
+# `BootGate` (src/lib.rs) forwards requests to the real router once boot finishes.
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

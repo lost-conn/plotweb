@@ -465,6 +465,61 @@ pub async fn health() -> StatusCode {
     StatusCode::OK
 }
 
+/// The listener's router while the server boots.
+///
+/// The F6 transition (see [`f6::prepare`]) backs everything up before any store opens,
+/// and the backup takes as long as the data is big. jkbase health-checks `/health`
+/// every 10 s with a 5 s timeout and restarts a container that keeps failing — so a
+/// server that did not listen until the backup finished could be restarted mid-backup,
+/// on every boot, forever. Instead `main` binds the port first and serves this: `/health`
+/// answers 200 straight away and every other request 503 ("starting"), until
+/// [`BootGate::open`] hands over to the real app, which from then on serves everything
+/// (its own `/health` included).
+#[derive(Clone, Default)]
+pub struct BootGate {
+    app: Arc<std::sync::OnceLock<Router>>,
+}
+
+impl BootGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The router to serve: the boot responses until [`Self::open`], the app after.
+    pub fn router(&self) -> Router {
+        let app = self.app.clone();
+        Router::new().fallback(move |req: axum::extract::Request| {
+            let app = app.get().cloned();
+            async move {
+                use tower::ServiceExt;
+                match app {
+                    Some(app) => match app.oneshot(req).await {
+                        Ok(resp) => resp.into_response(),
+                        Err(never) => match never {},
+                    },
+                    None if req.uri().path() == "/health" => StatusCode::OK.into_response(),
+                    None => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::RETRY_AFTER, "5")],
+                        "PlotWeb is starting up (taking the one-time backup can take a while); \
+                         try again shortly",
+                    )
+                        .into_response(),
+                }
+            }
+        })
+    }
+
+    /// Start serving `app`. Later calls are ignored.
+    pub fn open(&self, app: Router) {
+        let _ = self.app.set(app);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.app.get().is_some()
+    }
+}
+
 /// WebSocket endpoint for author feedback (authenticated via session).
 pub async fn ws_author_feedback(
     State(state): State<AppState>,

@@ -430,6 +430,13 @@ pub fn store_get(crdt_dir: &Path, key: &str) -> Result<Option<Vec<u8>>, SyncErro
 }
 
 /// See [`store_get`].
+/// Every key under `prefix` in the store at `crdt_dir`.
+pub fn store_list(crdt_dir: &Path, prefix: &str) -> Result<Vec<String>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    block_on(store.list(prefix)).map_err(|e| SyncError::Store(e.to_string()))
+}
+
 pub fn store_put(crdt_dir: &Path, key: &str, bytes: &[u8]) -> Result<(), SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;

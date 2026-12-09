@@ -56,7 +56,9 @@ pub(crate) async fn list_chapters_inner(
             Some(git) => git.list_chapters(book_id).await.unwrap_or_default(),
             None => Vec::new(),
         };
-        return Ok(structure
+        // An unreadable body fails the whole read rather than listing a blank chapter
+        // (phase F, F6): export, beta and MCP read through here too.
+        return structure
             .chapters
             .iter()
             .enumerate()
@@ -64,7 +66,7 @@ pub(crate) async fn list_chapters_inner(
                 let git = git.iter().find(|c| &c.id == id).cloned();
                 super::canonical_chapter(state, book_id, i, id, title, git)
             })
-            .collect());
+            .collect();
     }
     // Not a failed read and an empty book: see `list`. Frozen git (F6) is no copy of
     // the book, so a book without a readable canonical structure is a failed read.
@@ -103,37 +105,46 @@ pub async fn get(
     }
 
     match get_chapter_inner(&state, &book_id, &chapter_id).await {
-        Some(chapter) => (StatusCode::OK, Json(serde_json::to_value(chapter).unwrap())),
-        None => (
+        Ok(Some(chapter)) => (StatusCode::OK, Json(serde_json::to_value(chapter).unwrap())),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "chapter not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "this chapter could not be read", "detail": e })),
         ),
     }
 }
 
 /// One chapter as `GET /api/books/{id}/chapters/{cid}` serves it (and the MCP tools
-/// read it), or `None` when it does not exist.
+/// read it): `Ok(None)` when it does not exist, `Err` when its body exists but cannot
+/// be read and there is nothing to serve instead.
 pub(crate) async fn get_chapter_inner(
     state: &AppState,
     book_id: &str,
     chapter_id: &str,
-) -> Option<Chapter> {
+) -> Result<Option<Chapter>, String> {
     // Cut over: the canonical structure decides whether the chapter exists at all —
     // one created on a device is readable before git has it, and one deleted on a
     // device is gone before git drops it — and the store supplies the rest (F3).
     if let Some(structure) = super::cutover_structure(state, book_id).await {
-        let (position, (id, title)) = structure
+        let Some((position, (id, title))) = structure
             .chapters
             .iter()
             .enumerate()
-            .find(|(_, (id, _))| id == chapter_id)?;
+            .find(|(_, (id, _))| id == chapter_id)
+        else {
+            return Ok(None);
+        };
         let git = match state.live_git() {
             Some(git) => git.get_chapter(book_id, chapter_id).await.ok(),
             None => None,
         };
-        return Some(super::canonical_chapter(state, book_id, position, id, title, git));
+        return super::canonical_chapter(state, book_id, position, id, title, git).map(Some);
     }
-    let ch = state.live_git()?.get_chapter(book_id, chapter_id).await.ok()?;
+    let Some(git) = state.live_git() else { return Ok(None) };
+    let Ok(ch) = git.get_chapter(book_id, chapter_id).await else { return Ok(None) };
     // No canonical structure: git answers, with the body from the canonical document
     // when there is a readable one (see routes::cutover_body).
     let content = match super::cutover_body(
@@ -146,7 +157,7 @@ pub(crate) async fn get_chapter_inner(
         super::CutoverRead::Git => ch.content,
         super::CutoverRead::Canonical(content) => content,
     };
-    Some(Chapter {
+    Ok(Some(Chapter {
         id: ch.id,
         book_id: book_id.to_string(),
         title: ch.title,
@@ -155,7 +166,7 @@ pub(crate) async fn get_chapter_inner(
         word_count: ch.word_count,
         created_at: ch.created_at,
         updated_at: ch.updated_at,
-    })
+    }))
 }
 
 pub async fn create(

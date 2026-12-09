@@ -39,6 +39,17 @@
 //! every boot until it is fixed. A failed backup therefore never leaves the canonical
 //! store as the only copy. With the marker present the backup is skipped.
 //!
+//! The transition is also refused unless every book is cut over
+//! (`PLOTWEB_CUTOVER_BOOKS=*`), and unless git and the canonical store agree on every
+//! document both hold ([`diverged_documents`]).
+//!
+//! Every F6 boot (marker present) still runs step 1's backfill: an F5 build run during
+//! a rollback may have written documents to git only, and they must not come back
+//! blank. It only fills documents the store has no copy of.
+//!
+//! An unreadable marker keeps git frozen (see [`read_marker`] for why) and says so
+//! loudly on every boot, as does a marker whose backup directory has gone.
+//!
 //! Deleting the marker makes the next boot take a fresh backup (of a frozen git and a
 //! current canonical store) and re-tag; it does not bring git back. Only running an F5
 //! build does that — see `docs/phase-f-retire-git.md` ("Rollback").
@@ -129,6 +140,10 @@ pub struct Options {
     /// `false` (`PLOTWEB_F6=off`) keeps F5 mode without attempting the transition. It
     /// cannot undo a transition that has already happened.
     pub enabled: bool,
+    /// Whether every book is cut over (`PLOTWEB_CUTOVER_BOOKS=*`). The transition is
+    /// refused otherwise: a book that is not cut over is written to git first, so its
+    /// canonical copy can be arbitrarily stale and freezing would strand its edits.
+    pub cutover_all: bool,
 }
 
 impl Options {
@@ -137,6 +152,8 @@ impl Options {
             backup_root,
             reserve_bytes: DEFAULT_RESERVE,
             enabled: true,
+            // Tests drive cutover themselves; production reads it in `from_env`.
+            cutover_all: true,
         }
     }
 
@@ -147,6 +164,7 @@ impl Options {
         );
         Options {
             enabled,
+            cutover_all: crate::cutover::Cutover::from_env().is_all(),
             ..Options::new(default_backup_root(data_dir))
         }
     }
@@ -197,29 +215,52 @@ pub async fn prepare(
 ) -> Decision {
     let marker = marker_path(&opts.backup_root);
     if marker.exists() {
-        let parsed = std::fs::read(&marker)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Marker>(&b).ok());
-        return match parsed {
-            Some(m) => {
-                println!(
-                    "[f6] backup already taken ({}, {}); skipping. Git is a read-only archive.",
-                    m.dir, m.completed_at
-                );
-                Decision::Frozen(m)
+        let m = read_marker(&opts.backup_root);
+        // Every F6 boot, not only the first: a document an F5 build wrote only to git
+        // while it was rolled back to (an F5 import writes bodies to git alone) would
+        // otherwise read as blank. Idempotent: it only fills documents the canonical
+        // store has no copy of, and never touches one it has. A problem it finds is
+        // logged and does not unfreeze — see `read_marker` for why frozen is sticky.
+        match ensure_canonical(data_dir, crdt_dir).await {
+            Ok(c) if !c.backfilled.is_empty() => println!(
+                "[f6] {} document(s) had no canonical copy and were created from the git \
+                 archive (written there by an F5 build after the freeze?)",
+                c.backfilled.len()
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[f6] ************************************************************");
+                eprintln!("[f6] Some books' canonical copies need attention (git stays frozen):");
+                eprintln!("[f6] {e}");
+                eprintln!("[f6] ************************************************************");
             }
-            None => {
-                eprintln!(
-                    "[f6] {} exists but cannot be read; treating the backup as taken. \
-                     Git is a read-only archive.",
-                    marker.display()
-                );
-                Decision::Frozen(Marker::default())
-            }
-        };
+        }
+        return Decision::Frozen(m);
     }
     if !opts.enabled {
         return Decision::Mirror("PLOTWEB_F6=off: the transition was not attempted".into());
+    }
+    // A `pre-f6` tag means a freeze completed here before and the marker has since been
+    // deleted or lost. Git has been frozen since then and is stale by design, so the
+    // first-freeze checks below would only ever fail — and failing would unfreeze git,
+    // the one outcome a lost marker must not cause. Take the fresh backup and refreeze.
+    let refreeze = repositories(data_dir)
+        .iter()
+        .any(|(_, path)| plotweb_git::bundle::has_tag(path, TAG));
+    if refreeze {
+        println!(
+            "[f6] repositories are already tagged {TAG}: git was frozen before and the marker \
+             is gone. Taking a fresh backup and refreezing (git is stale since the first \
+             freeze, so it is not compared with the canonical store)."
+        );
+    }
+    if !refreeze && !opts.cutover_all {
+        return Decision::Mirror(
+            "PLOTWEB_CUTOVER_BOOKS is not `*`. A book that is not cut over is written to git \
+             first, so its canonical copy may be stale; freezing git would strand its edits. \
+             Cut every book over (PLOTWEB_CUTOVER_BOOKS=*), run on that for a while, then restart."
+                .into(),
+        );
     }
 
     let started = Instant::now();
@@ -237,6 +278,27 @@ pub async fn prepare(
         coverage.absent_everywhere
     );
 
+    // Git can be ahead of a cut-over book's canonical copy (a git write whose canonical
+    // write then failed), or behind it (a mirror write still queued when the server
+    // stopped). Freezing either way would lose or fork something, so the transition
+    // waits until git and canonical agree on every document both hold.
+    let diverged = if refreeze { Vec::new() } else { diverged_documents(data_dir, crdt_dir).await };
+    if !diverged.is_empty() {
+        for (doc, detail) in &diverged {
+            eprintln!("[f6] {doc}: git and the canonical copy differ: {detail}");
+        }
+        return Decision::Mirror(format!(
+            "{} document(s) differ between git and the canonical store: {}. If the mirror \
+             is behind it catches up and the next boot proceeds; otherwise inspect them with \
+             `plotweb-server shadow-report` and settle each one before restarting.",
+            diverged.len(),
+            diverged.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !refreeze {
+        println!("[f6] git and the canonical store agree on every document both hold");
+    }
+
     let sqlite = sqlite_files(db_url);
     let job = BackupJob {
         data_dir: data_dir.to_path_buf(),
@@ -248,6 +310,7 @@ pub async fn prepare(
         books: coverage.books,
         backfilled: coverage.backfilled,
         started,
+        new_tags: Default::default(),
     };
     match tokio::task::spawn_blocking(move || job.run()).await {
         Ok(Ok(m)) => {
@@ -269,9 +332,138 @@ pub async fn prepare(
             );
             Decision::Frozen(m)
         }
+        Ok(Err(reason)) if refreeze => refrozen_without_backup(&opts.backup_root, &reason),
         Ok(Err(reason)) => Decision::Mirror(reason),
+        Err(e) if refreeze => refrozen_without_backup(&opts.backup_root, &format!("the backup worker panicked: {e}")),
         Err(e) => Decision::Mirror(format!("the backup worker panicked: {e}")),
     }
+}
+
+/// A refreeze whose fresh backup failed still freezes: git has been frozen since the
+/// first freeze, and going back to F5 is what a lost marker must never cause. The
+/// first freeze's backup (if it is still there) is what there is; the next boot tries
+/// the fresh one again.
+fn refrozen_without_backup(backup_root: &Path, reason: &str) -> Decision {
+    eprintln!("[f6] ************************************************************");
+    eprintln!("[f6] GIT STAYS FROZEN, BUT THE FRESH BACKUP FAILED: {reason}");
+    eprintln!("[f6] The repositories were frozen before (tagged {TAG}); the marker is");
+    eprintln!("[f6] missing. Retried on every boot until a backup and marker are written.");
+    eprintln!("[f6] ************************************************************");
+    Decision::Frozen(newest_manifest(backup_root).map(|(_, m)| m).unwrap_or_default())
+}
+
+/// The marker as recorded. Its existence is what freezes git; its contents only
+/// describe the backup.
+///
+/// An unreadable marker still means frozen. It exists only because a backup completed
+/// and the server then ran with git frozen, so everything written since lives in the
+/// canonical store alone. Falling back to F5 mode would restart the mirror (harmless
+/// on its own: it writes canonical content into git) but also every F5 path that
+/// treats git as a source — the boot backfill, `edit_cutover_structure`'s legacy
+/// fallback, git-first creates — any of which could write git's pre-freeze state over
+/// newer canonical documents. So it stays frozen, says so loudly on every boot, and
+/// describes the backup from the newest completed `pre-f6-*/MANIFEST.json` instead.
+/// Restoring the marker is copying that MANIFEST.json over it.
+pub fn read_marker(backup_root: &Path) -> Marker {
+    let path = marker_path(backup_root);
+    let parsed = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice::<Marker>(&b).map_err(|e| e.to_string()));
+    let m = match parsed {
+        Ok(m) => {
+            println!(
+                "[f6] backup already taken ({}, {}); skipping. Git is a read-only archive.",
+                m.dir, m.completed_at
+            );
+            m
+        }
+        Err(e) => {
+            let fallback = newest_manifest(backup_root);
+            eprintln!("[f6] ************************************************************");
+            eprintln!("[f6] THE F6 MARKER {} IS UNREADABLE: {e}", path.display());
+            eprintln!("[f6] Git stays frozen anyway: the marker exists, so a backup was taken");
+            eprintln!("[f6] and the canonical store has been the only live copy since.");
+            match &fallback {
+                Some((dir, _)) => eprintln!(
+                    "[f6] The newest complete backup is {}; copy its MANIFEST.json over the \
+                     marker to silence this.",
+                    dir.display()
+                ),
+                None => eprintln!(
+                    "[f6] No complete pre-f6-* backup was found under {} either. Find out \
+                     what happened to it before anything else.",
+                    backup_root.display()
+                ),
+            }
+            eprintln!("[f6] ************************************************************");
+            fallback.map(|(_, m)| m).unwrap_or_default()
+        }
+    };
+    if m.dir.is_empty() || !Path::new(&m.dir).is_dir() {
+        eprintln!("[f6] ************************************************************");
+        eprintln!(
+            "[f6] THE PRE-F6 BACKUP DIRECTORY {:?} DOES NOT EXIST. Git stays frozen, but the",
+            m.dir
+        );
+        eprintln!("[f6] bundles and store copies it recorded are gone: there is no backup");
+        eprintln!("[f6] to restore from. Restore it from elsewhere, or take a new copy.");
+        eprintln!("[f6] ************************************************************");
+    }
+    m
+}
+
+/// The newest completed backup's directory and MANIFEST.json, if any.
+fn newest_manifest(backup_root: &Path) -> Option<(PathBuf, Marker)> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(backup_root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            name.starts_with("pre-f6-") && !name.ends_with(".partial") && p.is_dir()
+        })
+        .collect();
+    dirs.sort();
+    dirs.into_iter().rev().find_map(|d| {
+        let bytes = std::fs::read(d.join("MANIFEST.json")).ok()?;
+        let m = serde_json::from_slice::<Marker>(&bytes).ok()?;
+        Some((d, m))
+    })
+}
+
+/// Documents whose canonical copy and git copy disagree, among those both hold, the
+/// way the shadow pass compares them (`plotweb_crdt::compare_book_structure` /
+/// `compare_body`). One read of each repository and each document: cheap at this
+/// size (prod: 9 books, ~200 documents). An unreadable copy counts too.
+pub async fn diverged_documents(data_dir: &Path, crdt_dir: &Path) -> Vec<(String, String)> {
+    use plotweb_crdt::Shadow;
+    let books = BookStore::new(data_dir.to_path_buf());
+    let mut out = Vec::new();
+    let mut note = |doc: String, outcome: Shadow| match outcome {
+        Shadow::Match => {}
+        Shadow::Diverged { detail } => out.push((doc, detail)),
+        Shadow::Unreadable { reason } => out.push((doc, format!("unreadable: {reason}"))),
+    };
+    for book_id in repo_book_ids(data_dir) {
+        let Ok(book) = books.get_book(&book_id).await else { continue };
+        let chapters = books.list_chapters(&book_id).await.unwrap_or_default();
+        let (notes, tree) = books.list_notes(&book_id).await.unwrap_or_default();
+        let book_doc = format!("book:{book_id}");
+        if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &book_doc) {
+            let input = crate::structure::structure_input(&book, &chapters, &notes, &tree);
+            note(book_doc, plotweb_crdt::compare_book_structure(&input, &bytes));
+        }
+        let bodies = chapters
+            .iter()
+            .map(|c| (format!("chapter:{}", c.id), &c.content, BodyKind::Chapter))
+            .chain(notes.iter().map(|n| (format!("note:{}", n.id), &n.content, BodyKind::Note)));
+        for (doc, content, kind) in bodies {
+            if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &doc) {
+                note(doc, plotweb_crdt::compare_body(content, &bytes, kind));
+            }
+        }
+    }
+    out
 }
 
 /// The loud half of staying in F5 mode. Printed on every boot that stays there.
@@ -419,6 +611,8 @@ struct BackupJob {
     books: usize,
     backfilled: Vec<String>,
     started: Instant,
+    /// Repositories this attempt tagged that had no `pre-f6` tag before.
+    new_tags: std::cell::RefCell<Vec<PathBuf>>,
 }
 
 /// The SQLite database file(s) behind `db_url` that exist: the database and its WAL /
@@ -504,8 +698,14 @@ impl BackupJob {
         }
 
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let final_dir = self.backup_root.join(format!("pre-f6-{stamp}"));
-        let partial = self.backup_root.join(format!("pre-f6-{stamp}.partial"));
+        let mut name = format!("pre-f6-{stamp}");
+        let mut n = 1;
+        while self.backup_root.join(&name).exists() {
+            n += 1;
+            name = format!("pre-f6-{stamp}-{n}");
+        }
+        let final_dir = self.backup_root.join(&name);
+        let partial = self.backup_root.join(format!("{name}.partial"));
         std::fs::create_dir_all(&partial)
             .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
 
@@ -513,6 +713,13 @@ impl BackupJob {
             Ok(marker) => Ok(marker),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&partial);
+                // Tags this attempt added go too: a `pre-f6` tag must keep meaning "a
+                // freeze completed here" (see `prepare`), and this one did not.
+                for repo in self.new_tags.borrow().iter() {
+                    if let Err(e) = plotweb_git::bundle::delete_tag(repo, TAG) {
+                        eprintln!("[f6] could not remove the {TAG} tag from {}: {e}", repo.display());
+                    }
+                }
                 Err(format!("backup failed (nothing was frozen; the incomplete copy was removed): {e}"))
             }
         }
@@ -606,6 +813,9 @@ impl BackupJob {
             if head.is_empty() {
                 continue;
             }
+            if !plotweb_git::bundle::has_tag(repo, TAG) {
+                self.new_tags.borrow_mut().push(repo.clone());
+            }
             let tagged = plotweb_git::bundle::tag_head(repo, TAG).map_err(|e| format!("tag {rel}: {e}"))?;
             if &tagged != head {
                 return Err(format!("{rel} moved while it was being backed up ({head} → {tagged})"));
@@ -617,20 +827,36 @@ impl BackupJob {
         marker.dir = final_dir.display().to_string();
         marker.seconds = self.started.elapsed().as_secs_f64();
         let summary = serde_json::to_vec_pretty(&marker).map_err(|e| format!("encode summary: {e}"))?;
+
+        // Durable before it counts: every bundle and copied file, and every directory
+        // entry naming them, reaches the disk before the manifest and the marker that
+        // vouch for them. Otherwise a power cut could leave a marker (git frozen) over
+        // a backup that was only ever in the page cache.
+        sync_tree(partial)?;
         write_synced(&partial.join("MANIFEST.json"), &summary)?;
+        sync_dir(partial)?;
         std::fs::rename(partial, final_dir)
             .map_err(|e| format!("rename {} → {}: {e}", partial.display(), final_dir.display()))?;
 
-        // The marker last, atomically: it is what switches git off.
-        let marker_file = marker_path(&self.backup_root);
-        let tmp = self.backup_root.join(format!(".{MARKER_FILE}.tmp"));
-        write_synced(&tmp, &summary)?;
-        std::fs::rename(&tmp, &marker_file)
-            .map_err(|e| format!("write {}: {e}", marker_file.display()))?;
-        if let Ok(dir) = std::fs::File::open(&self.backup_root) {
-            let _ = dir.sync_all();
+        // The marker last, atomically: it is what switches git off. If it cannot be
+        // written the completed copy goes too — the transition is retried next boot,
+        // and retries must not stack full copies until the disk fills.
+        if let Err(e) = self.write_marker(&summary) {
+            let _ = std::fs::remove_file(self.backup_root.join(format!(".{MARKER_FILE}.tmp")));
+            let _ = std::fs::remove_dir_all(final_dir);
+            let _ = sync_dir(&self.backup_root);
+            return Err(e);
         }
         Ok(marker)
+    }
+
+    fn write_marker(&self, summary: &[u8]) -> Result<(), String> {
+        sync_dir(&self.backup_root)?;
+        let marker_file = marker_path(&self.backup_root);
+        let tmp = self.backup_root.join(format!(".{MARKER_FILE}.tmp"));
+        write_synced(&tmp, summary)?;
+        std::fs::rename(&tmp, &marker_file).map_err(|e| format!("write {}: {e}", marker_file.display()))?;
+        sync_dir(&self.backup_root)
     }
 }
 
@@ -639,6 +865,45 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     f.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     f.sync_all().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// fsync a directory, so the entries created or renamed in it survive a crash.
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("fsync {}: {e}", dir.display()))
+}
+
+/// fsync every regular file and directory under `root` (and `root` itself): the
+/// backup must be on disk before the marker that relies on it is (phase F, F6).
+/// Symlinks are not followed. A missing `root` is nothing to sync.
+pub fn sync_tree(root: &Path) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("{}: {e}", d.display()))?;
+            let path = entry.path();
+            let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                std::fs::File::open(&path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("fsync {}: {e}", path.display()))?;
+            }
+        }
+        dirs.push(d);
+    }
+    // Deepest first, so each directory is synced after the entries in it.
+    for d in dirs.iter().rev() {
+        sync_dir(d)?;
+    }
+    Ok(())
 }
 
 /// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`.
@@ -735,25 +1000,109 @@ pub fn human(bytes: u64) -> String {
 
 // ── Deleting a book without destroying its repository ────────────────────────────────
 
-/// Move a deleted book's directory under `DATA_DIR` (its repositories and images) to
-/// `{backups}/deleted-books/{book_id}-{timestamp}`. Git history is never destroyed:
-/// the move takes it out of `DATA_DIR`, so nothing lists the book again, and keeps it
-/// on the same volume. `Ok(None)` when the book had no directory (created after F6
-/// and never given an image). A failed move leaves the directory where it was.
-pub fn archive_book_dir(data_dir: &Path, archive_root: &Path, book_id: &str) -> Result<Option<PathBuf>, String> {
-    if uuid::Uuid::parse_str(book_id).is_err() {
-        return Err(format!("{book_id}: not a book id"));
+/// Where a deleted book goes: `{backups}/deleted-books/{book_id}-{timestamp}/`.
+///
+/// - The book's directory under `DATA_DIR` (its repositories and images), when it has
+///   one, is moved there whole — the directory *is* the archive's root, so `manuscript/`
+///   and `notes/` sit at its top as they did in `DATA_DIR`.
+/// - `crdt/` holds a copy of the book's canonical documents (`book:`, every chapter and
+///   note) in the canonical store's own on-disk layout, and of its checkpoint history
+///   (`crdt/_history/{book_id}`): since F6 they are the book, and the repository only
+///   has what it held when git froze.
+/// - `checkpoints.json` lists the book's checkpoint rows.
+///
+/// Restoring is copying `crdt/*` back into `PLOTWEB_CRDT_DIR` (and the directory back
+/// into `DATA_DIR`) with the server stopped, then re-adding the book row.
+pub struct BookArchive {
+    pub dest: PathBuf,
+    moved_from: Option<PathBuf>,
+}
+
+impl BookArchive {
+    /// Open the archive directory for `book_id`, moving its `DATA_DIR` directory there
+    /// when it has one. Nothing is deleted.
+    pub fn begin(data_dir: &Path, archive_root: &Path, book_id: &str) -> Result<BookArchive, String> {
+        if uuid::Uuid::parse_str(book_id).is_err() {
+            return Err(format!("{book_id}: not a book id"));
+        }
+        let parent = archive_root.join("deleted-books");
+        std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let mut dest = parent.join(format!("{book_id}-{stamp}"));
+        let mut n = 1;
+        while dest.exists() {
+            n += 1;
+            dest = parent.join(format!("{book_id}-{stamp}-{n}"));
+        }
+        let dir = data_dir.join(book_id);
+        if dir.exists() {
+            std::fs::rename(&dir, &dest)
+                .map_err(|e| format!("move {} → {}: {e}", dir.display(), dest.display()))?;
+            sync_dir(&parent)?;
+            if let Some(p) = dir.parent() {
+                sync_dir(p)?;
+            }
+            Ok(BookArchive { dest, moved_from: Some(dir) })
+        } else {
+            std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+            Ok(BookArchive { dest, moved_from: None })
+        }
     }
-    let dir = data_dir.join(book_id);
-    if !dir.exists() {
-        return Ok(None);
+
+    /// Whether the book's `DATA_DIR` directory was moved into the archive.
+    pub fn moved_repository(&self) -> bool {
+        self.moved_from.is_some()
     }
-    let parent = archive_root.join("deleted-books");
-    std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let dest = parent.join(format!("{book_id}-{stamp}"));
-    std::fs::rename(&dir, &dest).map_err(|e| format!("move {} → {}: {e}", dir.display(), dest.display()))?;
-    Ok(Some(dest))
+
+    /// Copy one canonical document (every key under `{doc_id}/`) into `crdt/`.
+    /// The caller holds the document's lock. Returns the number of keys copied.
+    pub fn copy_doc(&self, crdt_dir: &Path, doc_id: &str) -> Result<usize, String> {
+        let keys = crate::sync::store_list(crdt_dir, &format!("{doc_id}/")).map_err(|e| format!("{doc_id}: {e}"))?;
+        let dst = self.dest.join("crdt");
+        for key in &keys {
+            let bytes = crate::sync::store_get(crdt_dir, key)
+                .map_err(|e| format!("{key}: {e}"))?
+                .ok_or_else(|| format!("{key}: vanished while being archived"))?;
+            crate::sync::store_put(&dst, key, &bytes).map_err(|e| format!("archive {key}: {e}"))?;
+        }
+        Ok(keys.len())
+    }
+
+    /// Copy the book's checkpoint history (`_history/{book_id}`) and write its rows.
+    pub fn copy_history(&self, crdt_dir: &Path, book_id: &str, rows: &serde_json::Value) -> Result<(), String> {
+        let src = crdt_dir.join("_history").join(book_id);
+        let dst = self.dest.join("crdt").join("_history").join(book_id);
+        let (files, bytes) = copy_tree(&src, &dst)?;
+        check_copy(&src, &dst, files, bytes)?;
+        let encoded = serde_json::to_vec_pretty(rows).map_err(|e| format!("encode checkpoints: {e}"))?;
+        write_synced(&self.dest.join("checkpoints.json"), &encoded)
+    }
+
+    /// Flush everything written into the archive to disk.
+    pub fn sync(&self) -> Result<(), String> {
+        sync_tree(&self.dest)
+    }
+
+    /// Put things back as they were: the directory returns to `DATA_DIR`, the copies go.
+    pub fn undo(self) {
+        let crdt = self.dest.join("crdt");
+        let _ = std::fs::remove_dir_all(&crdt);
+        let _ = std::fs::remove_file(self.dest.join("checkpoints.json"));
+        match &self.moved_from {
+            Some(dir) => {
+                if let Err(e) = std::fs::rename(&self.dest, dir) {
+                    eprintln!(
+                        "[books] could not move {} back to {}: {e} — move it by hand",
+                        self.dest.display(),
+                        dir.display()
+                    );
+                }
+            }
+            None => {
+                let _ = std::fs::remove_dir(&self.dest);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +1118,19 @@ mod tests {
         let url = format!("sqlite:{}?mode=rwc", db.display());
         assert_eq!(sqlite_files(&url).len(), 2);
         assert!(sqlite_files("sqlite::memory:").is_empty());
+    }
+
+    #[test]
+    fn sync_tree_reaches_every_file_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), b"x").unwrap();
+        std::fs::write(dir.path().join("g"), b"y").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/nonexistent", dir.path().join("dangling")).unwrap();
+        sync_tree(dir.path()).unwrap();
+        sync_tree(&dir.path().join("missing")).unwrap();
     }
 
     #[test]

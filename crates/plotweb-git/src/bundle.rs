@@ -259,6 +259,23 @@ pub fn tag_head(repo_dir: &Path, name: &str) -> Result<String> {
     Ok(head.id().to_string())
 }
 
+/// Whether the repository at `repo_dir` has a tag called `name`.
+pub fn has_tag(repo_dir: &Path, name: &str) -> bool {
+    Repository::open(repo_dir)
+        .map(|r| r.find_reference(&format!("refs/tags/{name}")).is_ok())
+        .unwrap_or(false)
+}
+
+/// Remove the tag `name`, if present.
+pub fn delete_tag(repo_dir: &Path, name: &str) -> Result<()> {
+    let repo = Repository::open(repo_dir)?;
+    match repo.tag_delete(name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Whether `dir` is the working directory of a git repository.
 pub fn is_repo(dir: &Path) -> bool {
     dir.join(".git").exists()

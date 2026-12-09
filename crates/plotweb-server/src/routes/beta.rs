@@ -369,10 +369,16 @@ pub async fn reader_view(
     let pinned_commit = link.string("pinned_commit");
 
     // The frozen copy for a pinned link, the canonical book for a live one (F4).
-    let Some(book) =
-        crate::beta_frozen::reader_book(&state, &book_id, &link_id, pinned_commit.as_deref()).await
-    else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+    let book = match crate::beta_frozen::reader_book(&state, &book_id, &link_id, pinned_commit.as_deref()).await {
+        Ok(Some(book)) => book,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
+        Err(e) => {
+            eprintln!("[beta] book:{book_id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "a chapter of this book could not be read" })),
+            );
+        }
     };
     let summaries: Vec<BetaChapterSummary> = book
         .accessible(max_chapter_index)
@@ -440,6 +446,16 @@ pub async fn reader_chapter(
         &chapter_id,
     )
     .await;
+    let ch_result = match ch_result {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[beta] {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "this chapter could not be read" })),
+            );
+        }
+    };
 
     match ch_result {
         Some(ch) => {
@@ -492,8 +508,8 @@ async fn reader_can_access_chapter(
     )
     .await;
     match ch {
-        Some(ch) => max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true),
-        None => false,
+        Ok(Some(ch)) => max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true),
+        _ => false,
     }
 }
 
@@ -516,7 +532,7 @@ async fn read_progress_for_link(
     let pinned_commit = link.string("pinned_commit");
     let link_id = link.string("uuid").unwrap_or_default();
 
-    let Some(book) =
+    let Ok(Some(book)) =
         crate::beta_frozen::reader_book(state, book_id, &link_id, pinned_commit.as_deref()).await
     else {
         return (None, None);
@@ -708,8 +724,12 @@ pub async fn reader_create_feedback(
     )
     .await;
     let chapter = match ch_result {
-        Some(ch) => ch,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
+        Ok(Some(ch)) => ch,
+        Err(e) => {
+            eprintln!("[beta] {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "this chapter could not be read" })));
+        }
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     };
     if let Some(max) = max_chapter_index {
         if chapter.sort_order > max {

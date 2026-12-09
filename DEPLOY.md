@@ -112,8 +112,15 @@ A single persistent volume named `data` is mounted at `/data`:
 The first boot of an F6 build stops writing git, after backing everything up once. It
 logs `[f6] backup /data/backups/pre-f6-<UTC> ok: …` and then, on every later boot,
 `[f6] backup already taken (…); skipping`. If it logs a `NOT STOPPING GIT WRITES` banner
-instead, the backup failed (reason on the `Why:` line): the server is running in F5 mode
-(git still written, mirror on), safe, and retries on the next boot.
+instead, the backup failed or was refused (reason on the `Why:` line): the server is running
+in F5 mode (git still written, mirror on), safe, and retries on the next boot. It is refused
+unless `PLOTWEB_CUTOVER_BOOKS=*`, and while any document differs between git and the
+canonical store (they are listed; a lagging mirror catches up by itself).
+
+The port answers from the first second: while the backup runs, `/health` is 200 and every
+other request 503 ("starting"), so the health check cannot restart the container mid-backup.
+For scale, the smoke backup of a small data set took well under a second; production's
+(9 books, ~200 documents) is expected to take seconds, but nothing depends on that.
 
 - **Location:** `/data/backups/pre-f6-<UTC>/` (same volume as the data; copy it off-box if
   you want an off-site copy). Contents: `git/<book>/{manuscript,notes}.bundle` (verified
@@ -121,12 +128,20 @@ instead, the backup failed (reason on the `Why:` line): the server is running in
   (`plotweb.db` and side files), `MANIFEST.json`. Images under `books/<id>/images/` are not
   copied (F6 does not touch them). Every repo is also tagged `pre-f6` at its last write.
 - **Marker:** `/data/backups/pre-f6.json` (counts, sizes, backfilled documents, tagged HEADs).
-  Its existence is what puts the server in F6 mode. Do not delete it on a running F6 server:
-  the next boot would take a second backup and keep going in F6, harmless but wasteful.
+  Its existence is what puts the server in F6 mode, and the backup is fsynced before it is
+  written. Do not delete it: the next boot sees the `pre-f6` tags, takes a second backup and
+  stays in F6 (a "refreeze"), harmless but wasteful. If it becomes unreadable the server
+  stays in F6 and logs a banner every boot; copy the backup's `MANIFEST.json` over it. A
+  banner also appears if the backup directory it names is gone.
 - **Space:** it needs roughly the size of `books/*/.git` + `crdt/` + `rhypedb/` + `plotweb.db`,
   plus 20% and 64 MiB free on the volume, or it stays in F5 and says so.
-- **Deleted books:** their directories (repos and images) are moved to
-  `/data/backups/deleted-books/<id>-<UTC>/`, never removed. Prune by hand if ever needed.
+- **Deleted books:** archived to `/data/backups/deleted-books/<id>-<UTC>/` before anything is
+  deleted: the book's directory (repos and images) moved there, plus `crdt/` (copies of its
+  canonical documents and `_history/<id>/` checkpoint history, in the store's layout) and
+  `checkpoints.json`. If the archive cannot be made the delete fails and nothing is lost.
+  To recover (server stopped): `cp -a <archive>/crdt/. /data/crdt/`, move the directory back
+  to `/data/books/<id>` (minus `crdt/` and `checkpoints.json`), then re-create the `Book`
+  row. Prune by hand if ever needed.
 - **Opt out for a boot:** `PLOTWEB_F6=off` skips the transition (stays F5). Has no effect once
   the marker exists.
 
@@ -145,11 +160,25 @@ cp -a "$B/sqlite/plotweb.db" /data/plotweb.db
 Restoring the stores takes the server back to the moment before F6 (anything written since is
 in the `.bad` copies). To rerun the transition afterwards, delete the marker.
 
-**Rolling back to an F5 build** after F6 ran loses nothing, provided `PLOTWEB_CUTOVER_BOOKS=*`
-stays set: the canonical store remains authoritative and the F5 mirror catches git up per
-document as each next changes. Books created under F6 have no repo (the mirror logs errors
-for them; they keep working). Keep `PLOTWEB_BACKFILL_ON_BOOT` unset during a rollback. See
-`docs/phase-f-retire-git.md` (F6) for the details.
+**If anything looks wrong after F6, restore from the backup (above) rather than rolling
+back.** Rolling back to an F5 build is for escaping a bug in the F6 build itself, briefly,
+and it is safe only with exactly this environment:
+
+- `PLOTWEB_CUTOVER_BOOKS=*`
+- `PLOTWEB_BACKFILL_ON_BOOT`, `PLOTWEB_SHADOW_ON_BOOT`, `PLOTWEB_AUDIT_ON_BOOT`,
+  `PLOTWEB_RECONCILE_ON_BOOT` all unset
+- never `plotweb-server reconcile --prefer git` (git is stale at `pre-f6`; that rebuilds
+  every document from it and discards everything written since)
+
+Then the canonical store stays authoritative and the F5 mirror catches git up per document
+as each next changes; books created under F6 have no repo (the mirror logs errors for them;
+they keep working). **Residual risk:** on the F5 build a transient canonical error during a
+structure edit falls back to git's structure and writes it over the canonical one, which
+during a rollback can revert a book's chapter list, titles and notes tree to the freeze
+(bodies untouched; recover the structure from a checkpoint). Rolling forward again needs
+no new backup, and the F6 build gives any body F5 wrote only to git a canonical copy on
+boot; check the F5 logs for `canonical edit failed, writing git first`. See
+`docs/phase-f-retire-git.md` (F6, Rollback).
 
 ## Keep the two lockfiles' wasm-bindgen in step
 
