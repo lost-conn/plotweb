@@ -603,11 +603,26 @@ pub struct UpdateNoteTreeRequest {
 
 // ── History ──
 
+/// One entry in a book's version history.
+///
+/// Since phase F (F5) a cut-over book's history is **checkpoints** of its canonical
+/// documents, whose `oid` is `cp-<uuid>` (never a 40-hex git id). The book's git log
+/// from before checkpoints began is listed after them with `archived` set: the history
+/// panel draws a "before <date>" divider above the first archived entry. Older servers
+/// do not send the field, which reads as `false`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CommitInfo {
     pub oid: String,
     pub message: String,
     pub created_at: String,
+    /// A git-era entry listed below the checkpoints (read-only archive).
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// Whether a history id names a checkpoint (`cp-…`) rather than a git commit.
+pub fn is_checkpoint_id(id: &str) -> bool {
+    id.starts_with("cp-")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

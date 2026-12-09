@@ -1,8 +1,9 @@
 // PlotWeb metadata schema for rhypedb.
 //
-// Migrated from the SQLite schema (migrations/001..006). Only ownership / auth /
-// beta-reader metadata lives here — manuscript content, chapters, notes and
-// version history stay in git (see crates/plotweb-git).
+// Migrated from the SQLite schema (migrations/001..006). Ownership / auth /
+// beta-reader metadata lives here, plus the index of version-history checkpoints
+// (phase F, F5). Manuscript content lives in the canonical store (PLOTWEB_CRDT_DIR),
+// with git as its mirror until F6 and a read-only archive after.
 //
 // Design notes (see the deep-dive in the rhypedb track):
 //   * rhypedb assigns its own auto-increment u64 object id and the caller CANNOT
@@ -151,4 +152,25 @@ type ApiToken {
     book_ids_json: String
     created_at: String
     last_used_at: String
+}
+
+// checkpoints (phase F, F5) — the version history of a cut-over book's manuscript.
+//
+// One row per checkpoint: what the history panel lists. Recorded when a book has
+// been quiet for the debounce window after a change from any path (device sync or
+// REST), at boot for a book whose content moved since its last checkpoint, and
+// around a restore. `snapshot` is the SHA-256 of a JSON snapshot (book title, every
+// chapter's id, title, document heads and content hash, in order) stored with the
+// content it points at under `{PLOTWEB_CRDT_DIR}/_history/{book_id}/`. `kind` is
+// "edit", "baseline" (the first checkpoint of a book that already had content) or
+// "restore". `at` is the app's "%Y-%m-%d %H:%M:%S" UTC string; ties within a second
+// are broken by the engine's insertion id. Deleting a book deletes its rows and the
+// directory.
+type Checkpoint {
+    uuid: String @unique
+    book_id: String @indexed
+    at: String
+    label: String
+    kind: String
+    snapshot: String
 }

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use plotweb_common::{
-    BetaFeedback, BetaReaderLink, Chapter, CommitDiff, CommitInfo, FontSettings,
+    BetaFeedback, BetaReaderLink, Chapter, CommitDiff, FontSettings,
     ImportChapter, ImportPreviewChapter,
 };
 use rinch_core::Signal;
@@ -327,7 +327,8 @@ pub(super) struct BookState {
     pub ribbon_refusal: Signal<Option<String>>,
 
     // ── History state ─────────────────────────────────────────────
-    pub history_commits: Signal<Vec<CommitInfo>>,
+    /// The history list: recent versions and the archive, each paged on its own.
+    pub history: super::panes::history::HistoryLists,
     pub history_preview_commit: Signal<Option<String>>,
     pub history_preview_chapters: Signal<Vec<Chapter>>,
     pub history_preview_content: Signal<Option<Chapter>>,
@@ -468,7 +469,7 @@ impl BookState {
             ghost_label: Signal::new(String::new()),
             ghost_color: Signal::new("teal".to_string()),
 
-            history_commits: Signal::new(Vec::new()),
+            history: super::panes::history::HistoryLists::new(),
             history_preview_commit: Signal::new(None),
             history_preview_chapters: Signal::new(Vec::new()),
             history_preview_content: Signal::new(None),

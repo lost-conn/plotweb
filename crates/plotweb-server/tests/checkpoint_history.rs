@@ -1,0 +1,827 @@
+//! Version history from checkpoints of the canonical store (phase F, slice F5).
+//!
+//! History used to be the git log. Now a cut-over book's history is checkpoints,
+//! recorded once the book goes quiet after a change from any path, with the git log
+//! from before they began listed below a divider. Preview, diff and restore read the
+//! checkpoints; a restore writes the old manuscript forward.
+
+mod common;
+
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use common::TestApp;
+use plotweb_crdt::BodyKind;
+use plotweb_server::checkpoint;
+use serde_json::{json, Value};
+
+const NOW: Duration = Duration::ZERO;
+const NEVER: Duration = Duration::from_secs(86_400);
+
+fn doc_json(text: &str) -> String {
+    format!(
+        r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"{text}"}}]}}]}}"#
+    )
+}
+
+fn doc_json_paras(paras: &[&str]) -> String {
+    let blocks: Vec<String> = paras
+        .iter()
+        .map(|t| format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"{t}"}}]}}"#))
+        .collect();
+    format!(r#"{{"type":"doc","content":[{}]}}"#, blocks.join(","))
+}
+
+/// The update a device pushes after editing a document it shares with the server.
+fn edit_as_update(held: &[u8], new_content: &str) -> Vec<u8> {
+    use yrs::updates::decoder::Decode;
+    use yrs::{ReadTxn, Transact};
+
+    let edited = plotweb_crdt::apply_content(held, new_content, BodyKind::Chapter).expect("edit");
+    let server = yrs::Doc::new();
+    server
+        .transact_mut()
+        .apply_update(yrs::Update::decode_v1(held).expect("decodable"))
+        .expect("apply");
+    let server_sv = server.transact().state_vector();
+    let peer = yrs::Doc::new();
+    peer.transact_mut()
+        .apply_update(yrs::Update::decode_v1(&edited).expect("decodable"))
+        .expect("apply");
+    peer.transact().encode_diff_v1(&server_sv)
+}
+
+fn canonical_bytes(app: &TestApp, chapter: &str) -> Vec<u8> {
+    plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &format!("chapter:{chapter}"))
+        .expect("store")
+        .expect("canonical body")
+}
+
+/// A device's edit of a chapter, through the real sync endpoint. Returns the bytes the
+/// device holds afterwards.
+async fn device_edit(app: &mut TestApp, book: &str, chapter: &str, text: &str) -> Vec<u8> {
+    let held = canonical_bytes(app, chapter);
+    let (status, _) = app
+        .post_bytes(
+            &format!("/api/books/{book}/sync/chapter:{chapter}/update"),
+            &edit_as_update(&held, &doc_json(text)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "device update");
+    canonical_bytes(app, chapter)
+}
+
+/// A cut-over book with one chapter holding `text`, claimed by a device, the way a
+/// book is once someone writes in it on a synced client.
+async fn book_with_chapter(app: &mut TestApp, text: &str) -> (String, String) {
+    app.register("author", "password123").await;
+    let book = app.create_book("History Book").await;
+    app.cut_over(&book).await;
+    let chapter = app.create_chapter(&book, "One").await;
+    let r = app
+        .put(
+            &format!("/api/books/{book}/chapters/{chapter}"),
+            &json!({ "content": doc_json(text) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let held = canonical_bytes(app, &chapter);
+    let (status, _) = app
+        .post_bytes(&format!("/api/books/{book}/sync/chapter:{chapter}/adopt"), &held)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    (book, chapter)
+}
+
+async fn history(app: &mut TestApp, book: &str) -> Vec<Value> {
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json.as_array().unwrap().clone()
+}
+
+fn checkpoints(entries: &[Value]) -> Vec<Value> {
+    entries
+        .iter()
+        .filter(|e| e["oid"].as_str().unwrap().starts_with("cp-"))
+        .cloned()
+        .collect()
+}
+
+fn oid(entry: &Value) -> String {
+    entry["oid"].as_str().unwrap().to_string()
+}
+
+async fn content_at(app: &mut TestApp, book: &str, version: &str, chapter: &str) -> String {
+    let r = app
+        .get(&format!("/api/books/{book}/history/{version}/chapters/{chapter}"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json["content"].as_str().unwrap().to_string()
+}
+
+async fn flush(app: &TestApp) -> usize {
+    checkpoint::flush(app.state(), NOW, NOW).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_edit_becomes_a_checkpoint_with_its_text() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    assert_eq!(flush(&app).await, 1, "the first write is a checkpoint");
+
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    assert_eq!(app.state().checkpoints.len(), 1, "the sync write marked the book");
+    assert_eq!(flush(&app).await, 1);
+
+    let entries = history(&mut app, &book).await;
+    let cps = checkpoints(&entries);
+    assert_eq!(cps.len(), 2, "{entries:?}");
+    assert_eq!(cps[0]["message"], "Edited “One”", "{:?}", cps[0]);
+    assert_eq!(cps[1]["message"], "Added “One”", "{:?}", cps[1]);
+    assert!(cps.iter().all(|c| c["archived"] == false));
+    // Checkpoints come first, newest first.
+    assert_eq!(oid(&entries[0]), oid(&cps[0]));
+
+    let newer = content_at(&mut app, &book, &oid(&cps[0]), &ch).await;
+    let older = content_at(&mut app, &book, &oid(&cps[1]), &ch).await;
+    assert!(newer.contains("second draft"), "{newer}");
+    assert!(older.contains("first draft") && !older.contains("second"), "{older}");
+
+    let r = app.get(&format!("/api/books/{book}/history/{}/chapters", oid(&cps[1]))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json[0]["title"], "One");
+    assert_eq!(r.json[0]["word_count"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diffs_compare_checkpoints_as_prose() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    flush(&app).await;
+    // Then a rename and a new chapter, in one quiet period.
+    app.put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "title": "Opening" }))
+        .await;
+    let two = app.create_chapter(&book, "Two").await;
+    assert_eq!(flush(&app).await, 1);
+
+    let cps = checkpoints(&history(&mut app, &book).await);
+    assert_eq!(cps.len(), 3);
+    assert_eq!(cps[0]["message"], "Renamed “One” to “Opening”; Added “Two”");
+
+    // The edit, against the checkpoint before it.
+    let r = app.get(&format!("/api/books/{book}/history/{}/diff", oid(&cps[1]))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let changed = r.json["changed_chapters"].as_array().unwrap();
+    assert_eq!(changed.len(), 1, "{}", r.json);
+    assert_eq!(changed[0]["change_type"], "modified");
+    let lines: Vec<String> = changed[0]["hunks"][0]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| format!("{}{}", l["origin"].as_str().unwrap(), l["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(lines, vec!["-first draft", "+second draft"], "prose lines, not JSON");
+
+    // The first checkpoint has nothing before it: everything was added.
+    let r = app.get(&format!("/api/books/{book}/history/{}/diff", oid(&cps[2]))).await;
+    assert_eq!(r.json["changed_chapters"][0]["change_type"], "added");
+
+    // Between any two checkpoints.
+    let r = app
+        .get(&format!(
+            "/api/books/{book}/history/{}/diff?against={}",
+            oid(&cps[0]),
+            oid(&cps[2])
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let changed = r.json["changed_chapters"].as_array().unwrap();
+    let kinds: Vec<(&str, &str)> = changed
+        .iter()
+        .map(|c| (c["chapter_id"].as_str().unwrap(), c["change_type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(kinds, vec![(ch.as_str(), "modified"), (two.as_str(), "added")]);
+    assert_eq!(changed[0]["chapter_title"], "Opening");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_writes_forward_and_keeps_history() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    flush(&app).await;
+    let two = app.create_chapter(&book, "Two").await;
+    flush(&app).await;
+    // The device keeps writing; this edit is not yet a checkpoint when the restore
+    // happens, and must not be lost from history.
+    let device_held = device_edit(&mut app, &book, &ch, "unsaved third draft").await;
+
+    let before = checkpoints(&history(&mut app, &book).await);
+    assert_eq!(before.len(), 3);
+    let first = oid(&before[2]);
+
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let identity = |store: &rinch_storage::FsStore| {
+        let m = plotweb_server::sync::read_manifest(store, &format!("chapter:{ch}"))
+            .unwrap()
+            .unwrap();
+        (m.lineage, m.epoch)
+    };
+    let identity_before = identity(&store);
+
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    // The book reads as it did then: one chapter, the first draft.
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    let chapters = r.json.as_array().unwrap();
+    assert_eq!(chapters.len(), 1, "{}", r.json);
+    assert_eq!(chapters[0]["id"], ch.as_str());
+    assert!(chapters[0]["content"].as_str().unwrap().contains("first draft"));
+
+    // Forward, not rewound: the same document identity, and a device holding the
+    // pre-restore history still syncs into it (no "unrelated history" 409).
+    assert_eq!(identity(&store), identity_before);
+    let (status, _) = app
+        .post_bytes(
+            &format!("/api/books/{book}/sync/chapter:{ch}/update"),
+            &edit_as_update(&device_held, &doc_json("unsaved third draft")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // History kept everything: the unsaved edit (recorded before the restore), the
+    // restore itself, and every older checkpoint.
+    let after = checkpoints(&history(&mut app, &book).await);
+    assert_eq!(after.len(), 5, "{after:?}");
+    assert!(
+        after[0]["message"].as_str().unwrap().starts_with("Restored to: Added “One”"),
+        "{:?}",
+        after[0]
+    );
+    let kept = content_at(&mut app, &book, &oid(&after[1]), &ch).await;
+    assert!(kept.contains("unsaved third draft"), "{kept}");
+    assert_eq!(oid(&after[4]), first);
+    assert!(app.get(&format!("/api/books/{book}/history/{}/chapters/{two}", oid(&after[1]))).await.status == StatusCode::OK);
+
+    // The mirror carries the restore into git.
+    plotweb_server::mirror::flush(app.state(), NOW, NOW).await;
+    let git = app.state().books.list_chapters(&book).await.unwrap();
+    assert_eq!(git.len(), 1, "{git:?}");
+    assert!(git[0].content.contains("first draft"), "{}", git[0].content);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_brings_back_a_deleted_chapter() {
+    let mut app = TestApp::new().await;
+    let (book, _ch) = book_with_chapter(&mut app, "kept").await;
+    let two = app.create_chapter(&book, "Two").await;
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{two}"), &json!({ "content": doc_json("doomed text") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    flush(&app).await;
+    let with_two = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+
+    assert_eq!(app.delete(&format!("/api/books/{book}/chapters/{two}")).await.status, StatusCode::OK);
+    assert_eq!(flush(&app).await, 1);
+    assert_eq!(checkpoints(&history(&mut app, &book).await)[0]["message"], "Deleted “Two”");
+
+    let r = app.post(&format!("/api/books/{book}/history/{with_two}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/chapters/{two}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["title"], "Two");
+    assert!(r.json["content"].as_str().unwrap().contains("doomed text"), "{}", r.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_git_log_is_listed_below_the_divider_and_still_readable() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "from the git era").await;
+    // History begins with the first checkpoint. Later git commits (the mirror keeps
+    // writing until F6) are duplicates of checkpoints, not archive.
+    flush(&app).await;
+    let started = checkpoints(&history(&mut app, &book).await)[0]["created_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "title": "Renamed later" }))
+        .await;
+    flush(&app).await;
+    device_edit(&mut app, &book, &ch, "checkpoint era").await;
+    flush(&app).await;
+
+    let entries = history(&mut app, &book).await;
+    let cps = checkpoints(&entries);
+    assert_eq!(cps.len(), 3);
+    let archived: Vec<&Value> = entries.iter().filter(|e| e["archived"] == true).collect();
+    assert!(!archived.is_empty(), "the git log is listed: {entries:?}");
+    // Archived entries come after every checkpoint, are git commits, and predate F5.
+    let first_archived = entries.iter().position(|e| e["archived"] == true).unwrap();
+    assert_eq!(first_archived, cps.len());
+    for e in &archived {
+        let id = oid(e);
+        assert!(id.len() == 40 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert!(e["created_at"].as_str().unwrap() <= started.as_str(), "{e:?} after {started}");
+    }
+
+    // Still readable from git.
+    let git_oid = oid(archived[0]);
+    let r = app.get(&format!("/api/books/{book}/history/{git_oid}/chapters")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json[0]["title"], "One");
+    let text = content_at(&mut app, &book, &git_oid, &ch).await;
+    assert!(text.contains("from the git era"), "{text}");
+    let r = app.get(&format!("/api/books/{book}/history/{git_oid}/diff")).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Paging runs across the divider.
+    let r = app.get(&format!("/api/books/{book}/history?limit=1&offset={}", cps.len())).await;
+    assert_eq!(r.json.as_array().unwrap().len(), 1);
+    assert_eq!(oid(&r.json[0]), git_oid);
+
+    // Restoring a git-era version is a forward write too.
+    let r = app.post(&format!("/api/books/{book}/history/{git_oid}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/chapters/{ch}")).await;
+    assert!(r.json["content"].as_str().unwrap().contains("from the git era"), "{}", r.json);
+    assert_eq!(r.json["title"], "One");
+    let top = &checkpoints(&history(&mut app, &book).await)[0];
+    assert!(top["message"].as_str().unwrap().starts_with("Restored to: "), "{top:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_survives_a_rebuild_of_its_document() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    flush(&app).await;
+    let second = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+
+    // Reconcile rebuilds the chapter from git (which still says "first draft"): a fresh
+    // projection with a new epoch, sharing no history with the document the
+    // checkpoint's heads came from.
+    let git = app.state().books.get_chapter(&book, &ch).await.unwrap().content;
+    let rebuilt = plotweb_crdt::project_body(&git, BodyKind::Chapter).unwrap();
+    plotweb_server::sync::replace_canonical_from_git(app.crdt_dir(), &format!("chapter:{ch}"), "chapter", &rebuilt)
+        .unwrap();
+
+    // The old checkpoint still shows what it recorded.
+    let text = content_at(&mut app, &book, &second, &ch).await;
+    assert!(text.contains("second draft"), "{text}");
+
+    // The next checkpoint sees the rebuilt document's text, not stale heads.
+    app.state().checkpoints.mark(&book);
+    assert_eq!(flush(&app).await, 1);
+    let cps = checkpoints(&history(&mut app, &book).await);
+    let now = content_at(&mut app, &book, &oid(&cps[0]), &ch).await;
+    assert!(now.contains("first draft") && !now.contains("second"), "{now}");
+
+    // And the pre-rebuild version can be restored, into the rebuilt document.
+    let r = app.post(&format!("/api/books/{book}/history/{second}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/chapters/{ch}")).await;
+    assert!(r.json["content"].as_str().unwrap().contains("second draft"), "{}", r.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_whose_snapshot_is_gone_is_listed_as_unavailable() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    let cps = checkpoints(&history(&mut app, &book).await);
+    let id = oid(&cps[0]);
+
+    // Lose every history blob (a damaged store, a partial backup).
+    let dir = app.crdt_dir().join("_history").join(&book);
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+
+    assert_eq!(checkpoints(&history(&mut app, &book).await).len(), 1, "still listed");
+    for uri in [
+        format!("/api/books/{book}/history/{id}/chapters"),
+        format!("/api/books/{book}/history/{id}/chapters/{ch}"),
+        format!("/api/books/{book}/history/{id}/diff"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(r.json["error"], "this version is no longer available");
+    }
+    let r = app.post(&format!("/api/books/{book}/history/{id}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // The book itself is untouched.
+    let r = app.get(&format!("/api/books/{book}/chapters/{ch}")).await;
+    assert!(r.json["content"].as_str().unwrap().contains("first draft"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_edits_is_one_checkpoint() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "start").await;
+    flush(&app).await;
+
+    // A writing session: many sync writes, and a rename from the web in the middle.
+    for i in 0..8 {
+        let paras: Vec<String> = (0..=i).map(|n| format!("paragraph {n}")).collect();
+        let paras: Vec<&str> = paras.iter().map(String::as_str).collect();
+        let held = canonical_bytes(&app, &ch);
+        let (status, _) = app
+            .post_bytes(
+                &format!("/api/books/{book}/sync/chapter:{ch}/update"),
+                &edit_as_update(&held, &doc_json_paras(&paras)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        if i == 3 {
+            app.put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "title": "Session" }))
+                .await;
+        }
+    }
+
+    // Still being written in: nothing is due.
+    assert_eq!(checkpoint::flush(app.state(), NEVER, NEVER).await, 0);
+    assert_eq!(app.state().checkpoints.len(), 1, "one pending book, not one per write");
+    // Quiet now: one checkpoint for the whole burst.
+    assert_eq!(checkpoint::flush(app.state(), NOW, NEVER).await, 1);
+    assert_eq!(flush(&app).await, 0, "nothing left");
+    let cps = checkpoints(&history(&mut app, &book).await);
+    assert_eq!(cps.len(), 2);
+    assert_eq!(cps[0]["message"], "Renamed “One” to “Session”; Edited “Session”");
+
+    // A long session is checkpointed anyway once it passes the maximum wait.
+    device_edit(&mut app, &book, &ch, "still going").await;
+    assert_eq!(checkpoint::flush(app.state(), NEVER, NOW).await, 1);
+
+    // A change outside the manuscript (a note) is no new version.
+    let r = app
+        .post(&format!("/api/books/{book}/notes"), &json!({ "title": "Cast", "parent_id": null, "color": null }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(flush(&app).await, 0);
+    assert_eq!(checkpoints(&history(&mut app, &book).await).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_boot_pass_sets_a_baseline_once() {
+    let mut app = TestApp::new().await;
+    let (book, _ch) = book_with_chapter(&mut app, "written before F5").await;
+    // A book that is not cut over keeps plain git history.
+    let legacy = app.create_book("Legacy").await;
+    app.create_chapter(&legacy, "Old").await;
+    // `cut_over` names one book; the queue from the writes above is what a restart
+    // loses.
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.books, s.baselines, s.recorded, s.errors), (1, 1, 0, 0), "{s:?}");
+    let cps = checkpoints(&history(&mut app, &book).await);
+    assert_eq!(cps.len(), 1);
+    assert_eq!(cps[0]["message"], checkpoint::BASELINE_LABEL);
+    // The book as it stood when history began is not a change: no diff.
+    let r = app.get(&format!("/api/books/{book}/history/{}/diff", oid(&cps[0]))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["changed_chapters"], json!([]), "{}", r.json);
+
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.baselines, s.recorded, s.unchanged), (0, 0, 1), "idempotent: {s:?}");
+
+    let entries = history(&mut app, &legacy).await;
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|e| e["archived"] == false && !oid(e).starts_with("cp-")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_book_deletes_its_history() {
+    let mut app = TestApp::new().await;
+    let (book, _ch) = book_with_chapter(&mut app, "short-lived").await;
+    flush(&app).await;
+    let dir = app.crdt_dir().join("_history").join(&book);
+    assert!(dir.is_dir());
+    assert_eq!(app.delete(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+    assert!(!dir.exists());
+    assert!(checkpoint::list(app.state(), &book).await.is_empty());
+}
+
+// ── Review fixes ────────────────────────────────────────────────────────────
+
+/// Replace a chapter's live canonical snapshot with bytes that are not a document.
+fn corrupt_body(app: &TestApp, chapter: &str) {
+    let doc = format!("chapter:{chapter}");
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let m = plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap();
+    let key = match m.generation {
+        Some(g) => format!("{doc}/{g}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not a document").unwrap();
+}
+
+/// Make a chapter's manifest unreadable (an I/O error, not a missing file): its key's
+/// file becomes a directory. `FsStore` names a key's file by percent-encoding every
+/// byte outside `[A-Za-z0-9_-]`.
+fn break_manifest(app: &TestApp, chapter: &str) {
+    let path = app.crdt_dir().join(format!("chapter%3A{chapter}%2Fmanifest"));
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir(&path).unwrap();
+}
+
+/// Every text any checkpoint of `book` holds for `chapter`.
+async fn all_texts(app: &mut TestApp, book: &str, chapter: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for cp in checkpoints(&history(app, book).await) {
+        let r = app
+            .get(&format!("/api/books/{book}/history/{}/chapters/{chapter}", oid(&cp)))
+            .await;
+        if r.status == StatusCode::OK {
+            out.push(r.json["content"].as_str().unwrap().to_string());
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_book_with_a_pending_checkpoint_leaves_no_history() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    // An edit, then the book is deleted before the quiet period ends.
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    assert_eq!(app.state().checkpoints.len(), 1);
+    assert_eq!(app.delete(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+
+    // The canonical documents outlive the book; its history must not come back.
+    assert_eq!(flush(&app).await, 0);
+    assert!(app.state().checkpoints.is_empty(), "the pending entry went with the book");
+    assert!(!app.crdt_dir().join("_history").join(&book).exists());
+    assert!(checkpoint::list(app.state(), &book).await.is_empty());
+    // Even if something marks it again (a late sync round), nothing is recorded.
+    app.state().checkpoints.mark(&book);
+    assert_eq!(flush(&app).await, 0);
+    assert!(checkpoint::list(app.state(), &book).await.is_empty());
+    assert!(!app.crdt_dir().join("_history").join(&book).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_edit_waiting_on_a_restore_is_never_lost() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    let first = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+    let first_text = content_at(&mut app, &book, &first, &ch).await;
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    flush(&app).await;
+
+    // A device's sync round holds the chapter's lock (as the endpoint does) while a
+    // restore of the first version starts.
+    let state = app.state().clone();
+    let doc = format!("chapter:{ch}");
+    let device_round = state.doc_locks.for_doc(&doc).lock_owned().await;
+    let restore = tokio::spawn({
+        let state = state.clone();
+        let (book, ch) = (book.clone(), ch.clone());
+        async move {
+            let target = vec![checkpoint::RestoreChapter {
+                id: ch,
+                title: "One".into(),
+                content: first_text,
+            }];
+            checkpoint::restore(&state, &book, target, "first").await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The device's write lands, then its round ends.
+    let held = canonical_bytes(&app, &ch);
+    let update = edit_as_update(&held, &doc_json("written on a device mid-restore"));
+    plotweb_server::sync::body_apply(app.crdt_dir(), &doc, "chapter", &update).unwrap();
+    drop(device_round);
+    restore.await.unwrap().expect("restore");
+
+    // Whichever order they ran in, the device's text is in a checkpoint (the version
+    // the restore replaced) or still in the chapter — never silently overwritten.
+    let now = plotweb_crdt::materialize_body(&canonical_bytes(&app, &ch)).unwrap();
+    let texts = all_texts(&mut app, &book, &ch).await;
+    assert!(
+        now.contains("mid-restore") || texts.iter().any(|t| t.contains("mid-restore")),
+        "lost: now {now}, checkpoints {texts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_added_during_a_restore_is_not_dropped() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    let first = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+    let first_text = content_at(&mut app, &book, &first, &ch).await;
+    // An edit not yet checkpointed, so the restore has to read this chapter.
+    device_edit(&mut app, &book, &ch, "second draft").await;
+
+    let state = app.state().clone();
+    let doc = format!("chapter:{ch}");
+    let device_round = state.doc_locks.for_doc(&doc).lock_owned().await;
+    let restore = tokio::spawn({
+        let state = state.clone();
+        let (book, ch) = (book.clone(), ch.clone());
+        async move {
+            let target = vec![checkpoint::RestoreChapter {
+                id: ch,
+                title: "One".into(),
+                content: first_text,
+            }];
+            checkpoint::restore(&state, &book, target, "first").await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Meanwhile another device syncs a new chapter into the book's structure.
+    let added = uuid::Uuid::new_v4().to_string();
+    let add = tokio::spawn({
+        let state = state.clone();
+        let (book, added) = (book.clone(), added.clone());
+        async move {
+            let _ = plotweb_server::routes::edit_cutover_structure(&state, &book, move |s| {
+                s.chapters.push((added, "Added on a device".into()));
+                Ok(Vec::new())
+            })
+            .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(device_round);
+    restore.await.unwrap().expect("restore");
+    add.await.unwrap();
+
+    let structure = plotweb_server::routes::cutover_structure(&state, &book).await.unwrap();
+    let in_book = structure.chapters.iter().any(|(id, _)| id == &added);
+    let mut in_history = false;
+    for cp in checkpoints(&history(&mut app, &book).await) {
+        let r = app.get(&format!("/api/books/{book}/history/{}/chapters", oid(&cp))).await;
+        in_history |= r.json.as_array().unwrap().iter().any(|c| c["id"] == added.as_str());
+    }
+    assert!(in_book || in_history, "the device's chapter was dropped: {structure:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_chapter_fails_the_checkpoint_and_keeps_the_git_log() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    // Git says "first draft"; the device has moved on, then the canonical copy breaks.
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    corrupt_body(&app, &ch);
+
+    // No checkpoint holding git's stale text (or nothing) as if it were the chapter;
+    // the book stays queued to be tried again.
+    assert_eq!(flush(&app).await, 0);
+    assert_eq!(app.state().checkpoints.len(), 1, "re-queued after the failure");
+    assert!(checkpoint::list(app.state(), &book).await.is_empty());
+
+    // With no checkpoints, the whole git log is still the book's history.
+    let entries = history(&mut app, &book).await;
+    assert!(!entries.is_empty());
+    assert!(
+        entries.iter().all(|e| e["archived"] == false && !oid(e).starts_with("cp-")),
+        "{entries:?}"
+    );
+    let r = app.get(&format!("/api/books/{book}/history?archived=true")).await;
+    assert_eq!(r.json, json!([]));
+    let r = app.get(&format!("/api/books/{book}/history-start")).await;
+    assert_eq!(r.json["started_at"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_goes_ahead_when_the_current_version_cannot_be_read() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    flush(&app).await;
+    let first = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    // A chapter added since, whose canonical copy cannot be read.
+    let two = app.create_chapter(&book, "Two").await;
+    app.put(&format!("/api/books/{book}/chapters/{two}"), &json!({ "content": doc_json("two") }))
+        .await;
+    break_manifest(&app, &two);
+
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = plotweb_crdt::materialize_body(&canonical_bytes(&app, &ch)).unwrap();
+    assert!(now.contains("first draft") && !now.contains("second"), "{now}");
+    // Its text is kept nowhere, so the restore did not remove it.
+    let structure = plotweb_server::routes::cutover_structure(app.state(), &book).await.unwrap();
+    let ids: Vec<&str> = structure.chapters.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, vec![ch.as_str(), two.as_str()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_fails_partway_is_not_recorded_as_the_restore() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    let two = app.create_chapter(&book, "Two").await;
+    app.put(&format!("/api/books/{book}/chapters/{two}"), &json!({ "content": doc_json("two then") }))
+        .await;
+    flush(&app).await;
+    let first = oid(&checkpoints(&history(&mut app, &book).await)[0]);
+    app.put(&format!("/api/books/{book}/chapters/{two}"), &json!({ "content": doc_json("two now") }))
+        .await;
+    flush(&app).await;
+    let before = checkpoints(&history(&mut app, &book).await);
+    // Chapter one's canonical copy breaks after an edit, so it cannot be written.
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    corrupt_body(&app, &ch);
+
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    assert!(r.json["error"].as_str().unwrap().contains("One"), "{}", r.json);
+    let after = checkpoints(&history(&mut app, &book).await);
+    assert!(
+        after.iter().all(|c| !c["message"].as_str().unwrap().starts_with("Restored to")),
+        "{after:?}"
+    );
+    assert_eq!(after.len(), before.len(), "{after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoints_and_the_archive_page_separately() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "git era").await;
+    flush(&app).await;
+    for text in ["two", "three"] {
+        device_edit(&mut app, &book, &ch, text).await;
+        flush(&app).await;
+    }
+    let all = history(&mut app, &book).await;
+    let cps = checkpoints(&all);
+    assert_eq!(cps.len(), 3);
+    let archive: Vec<&Value> = all.iter().filter(|e| e["archived"] == true).collect();
+    assert!(archive.len() >= 2, "{all:?}");
+
+    let page = |q: &str| format!("/api/books/{book}/history?{q}");
+    let r = app.get(&page("archived=false&limit=2")).await;
+    let got: Vec<String> = r.json.as_array().unwrap().iter().map(oid).collect();
+    assert_eq!(got, vec![oid(&cps[0]), oid(&cps[1])]);
+    let r = app.get(&page("archived=false&limit=2&offset=2")).await;
+    let got: Vec<String> = r.json.as_array().unwrap().iter().map(oid).collect();
+    assert_eq!(got, vec![oid(&cps[2])]);
+
+    // The archive is reachable directly, however many checkpoints there are.
+    let r = app.get(&page("archived=true&limit=1")).await;
+    assert_eq!(r.json.as_array().unwrap().len(), 1);
+    assert_eq!(oid(&r.json[0]), oid(archive[0]));
+    assert_eq!(r.json[0]["archived"], true);
+    let r = app.get(&page("archived=true&limit=50&offset=1")).await;
+    let rest: Vec<String> = r.json.as_array().unwrap().iter().map(oid).collect();
+    let want: Vec<String> = archive[1..].iter().map(|e| oid(e)).collect();
+    assert_eq!(rest, want);
+
+    let r = app.get(&format!("/api/books/{book}/history-start")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json["started_at"], cps[2]["created_at"]);
+}
+
+/// Not an assertion so much as a measurement for the record: what one checkpoint of a
+/// typical chapter costs on disk. Run with `--nocapture` to see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn measure_checkpoint_size_for_a_typical_chapter() {
+    let mut app = TestApp::new().await;
+    // ~3,000 words in ~60 paragraphs of varied prose.
+    let words = [
+        "the", "keeper", "climbed", "stairs", "lamp", "salt", "wind", "glass", "and", "slowly",
+        "rain", "against", "she", "said", "nothing", "harbour", "boats", "rope", "her", "brother",
+        "light", "turned", "north", "under", "a", "grey", "sky", "while", "gulls", "cried",
+    ];
+    let mut seed: u64 = 7;
+    let mut paras = Vec::new();
+    for _ in 0..60 {
+        let mut p = Vec::new();
+        for _ in 0..50 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            p.push(words[(seed >> 33) as usize % words.len()]);
+        }
+        paras.push(p.join(" "));
+    }
+    let refs: Vec<&str> = paras.iter().map(String::as_str).collect();
+    app.register("author", "password123").await;
+    let book = app.create_book("Sized").await;
+    app.cut_over(&book).await;
+    let ch = app.create_chapter(&book, "One").await;
+    let content = doc_json_paras(&refs);
+    app.put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "content": content }))
+        .await;
+    assert_eq!(flush(&app).await, 1);
+
+    let dir = app.crdt_dir().join("_history").join(&book);
+    let mut sizes: Vec<u64> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .collect();
+    sizes.sort();
+    let total: u64 = sizes.iter().sum();
+    println!(
+        "[measure] chapter JSON {} bytes; checkpoint blobs on disk {sizes:?} = {total} bytes",
+        content.len()
+    );
+    assert!(total < content.len() as u64 / 2, "compressed: {total} vs {}", content.len());
+}

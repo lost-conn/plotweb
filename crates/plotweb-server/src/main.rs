@@ -87,6 +87,8 @@ async fn main() {
     let mirror_state = state.clone();
     let times_state = state.clone();
     let beta_state = state.clone();
+    let history_state = state.clone();
+    let history_boot_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
     let dist_path = std::env::var("DIST_DIR").unwrap_or_else(|_| "../plotweb-web/dist".into());
@@ -124,6 +126,13 @@ async fn main() {
     // F4: give every link pinned to a git commit a frozen copy of it, while git still
     // holds the commit. Idempotent; pinned reads fall back to git until it has run.
     tokio::spawn(plotweb_server::beta_frozen::run_boot(beta_state));
+
+    // F5: version history is checkpoints of the canonical store. The pass records one
+    // per book once it goes quiet after a change; the boot hook sets the history epoch
+    // and checkpoints any book that moved while the in-memory queue was down (or sets a
+    // baseline for one with no checkpoint yet). Idempotent.
+    tokio::spawn(plotweb_server::checkpoint::run(history_state));
+    tokio::spawn(plotweb_server::checkpoint::run_boot(history_boot_state));
 
     let addr = "0.0.0.0:3000";
     println!("PlotWeb server running on http://{}", addr);

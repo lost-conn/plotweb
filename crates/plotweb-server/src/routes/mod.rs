@@ -300,7 +300,12 @@ pub async fn apply_cutover_body(
     .await;
 
     match applied {
-        Ok(Ok(_)) => true,
+        Ok(Ok(changed)) => {
+            if changed {
+                state.checkpoints.mark(book_id);
+            }
+            true
+        }
         Ok(Err(e)) => {
             eprintln!("[cutover] {doc_id}: could not apply the write: {e}");
             false
@@ -418,6 +423,9 @@ pub async fn edit_cutover_structure(
             if changed && let Some(target) = crate::mirror::target_of_doc(&doc_id) {
                 state.mirror.mark(book_id, &doc_id, target);
             }
+            if changed {
+                state.checkpoints.mark(book_id);
+            }
             CanonicalWrite::Applied
         }
         Ok(Ok(crate::sync::StructureEdit::Refused(e))) => CanonicalWrite::Refused(e),
@@ -525,13 +533,21 @@ async fn apply_cutover_structure_with(
     .await;
 
     match applied {
-        Ok(Ok(_)) => {}
+        Ok(Ok(changed)) => {
+            if changed {
+                state.checkpoints.mark(book_id);
+            }
+        }
         Ok(Err(e)) => eprintln!("[cutover] {doc_id}: could not apply the structure change: {e}"),
         Err(e) => eprintln!("[cutover] {doc_id}: structure apply worker panicked: {e}"),
     }
 }
 
 /// Carry a version-history restore into the canonical documents of a cut-over book.
+///
+/// Since F5 this serves only a git restore of a book that has no canonical structure
+/// yet; every other restore of a cut-over book is a forward write from
+/// [`crate::checkpoint::restore`], and git is never rewound.
 ///
 /// Without this, Restore is decorative: `restore_to_commit` rewrites git and nothing
 /// else, while reads come from the canonical copy — so the book would look unchanged,

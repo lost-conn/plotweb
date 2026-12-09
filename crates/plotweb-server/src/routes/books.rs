@@ -306,6 +306,9 @@ pub async fn delete(
         .rhype
         .exec(format!("Book.filter(.uuid == {}).delete()", quote(&id)))
         .await;
+    // After the row: a checkpoint that was pending or being recorded must find the
+    // book gone, or it would recreate the history just deleted.
+    crate::checkpoint::delete_book_history(&state, &id).await;
 
     // Delete git repo
     if let Err(e) = state.books.delete_book(&id).await {

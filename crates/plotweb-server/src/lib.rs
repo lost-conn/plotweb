@@ -8,10 +8,12 @@ pub mod audit;
 pub mod auth;
 pub mod backfill;
 pub mod beta_frozen;
+pub mod checkpoint;
 pub mod cutover;
 pub mod db;
 pub mod doc_times;
 pub mod email;
+pub mod line_diff;
 pub mod mcp;
 pub mod mirror;
 pub mod quarantine;
@@ -64,6 +66,9 @@ pub struct AppState {
     pub cutover: cutover::Cutover,
     /// Documents whose canonical copy has moved and owe git a mirror write.
     pub mirror: mirror::MirrorQueue,
+    /// Cut-over books whose canonical documents moved since their last version-history
+    /// checkpoint (phase F, F5; see [`checkpoint`]).
+    pub checkpoints: checkpoint::CheckpointQueue,
 }
 
 /// Build `AppState` from explicit paths. Used by `main` (via env) and by tests
@@ -108,6 +113,7 @@ pub async fn build_state(
         doc_locks: sync::DocLocks::new(),
         cutover: cutover::Cutover::from_env(),
         mirror: mirror::MirrorQueue::new(),
+        checkpoints: checkpoint::CheckpointQueue::new(),
     }
 }
 
@@ -234,6 +240,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{book_id}/notes/{id}", put(routes::notes::update))
         .route("/api/books/{book_id}/notes/{id}", delete(routes::notes::delete))
         .route("/api/books/{book_id}/history", get(routes::history::list))
+        .route("/api/books/{book_id}/history-start", get(routes::history::start))
         .route(
             "/api/books/{book_id}/history/{commit}/chapters",
             get(routes::history::list_chapters),
