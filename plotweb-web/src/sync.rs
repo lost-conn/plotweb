@@ -746,7 +746,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                 if let Err(e) = crate::local_store::mark_body_shares_server_history(&doc_id).await {
                     log::warn!("sync {doc_id}: {e}");
                 }
-                start_cycle(&label);
+                rerun(&label);
             });
         }
         Ok(canonical) => {
@@ -780,7 +780,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                         {
                             log::warn!("sync {doc_id}: {e}");
                         }
-                        start_cycle(&label);
+                        rerun(&label);
                     }
                     // The body closed, or the server's document is outside the collab
                     // scope. Leave it unsynced rather than risk a duplicate merge.
@@ -849,11 +849,40 @@ fn start_cycle(label: &str) {
         }
     });
     if ready {
-        match doc_of(label) {
+        detached(|| match doc_of(label) {
             Some(doc @ Doc::Body { .. }) => exchange_body(label.to_string(), doc),
             _ => round(label.to_string(), Rc::new(RefCell::new(SyncState::new())), 0),
-        }
+        });
     }
+}
+
+/// Start the exchange again from the top, as part of the cycle already running.
+///
+/// For a step *inside* a cycle that has just replaced our document with the canonical
+/// copy and now has to sync it. [`start_cycle`] is the wrong call there: this cycle is
+/// still `Running`, so it would only flag a re-run for when the cycle ends — and
+/// nothing ends it. The document then never synced again for the rest of the session
+/// (every poll and nudge just re-set the flag), which is what a fresh device saw after
+/// its first `409`: its own changes stayed local and no other device's arrived.
+fn rerun(label: &str) {
+    ENGINE.with(|e| {
+        if let Some(entry) = e.borrow_mut().get_mut(label) {
+            entry.again = true;
+        }
+    });
+    finish(label, true);
+}
+
+/// Run `f` with no ambient owner, so the requests it issues belong to the engine.
+///
+/// Natively, a request's callback is tied to whichever scope was rendering when it
+/// was issued, and dropped unrun if that scope goes first (rinch #141 /
+/// `park_main_callback`). An exchange begun while the book page or dashboard was
+/// rendering would then lose its reply when the author navigated, leaving the entry
+/// `Running` with nothing left to finish it — the same stranding as [`rerun`]
+/// describes. The engine is app-lifetime state, and so are its callbacks.
+fn detached(f: impl FnOnce()) {
+    rinch_core::reactive::unowned(f)
 }
 
 /// Entry point for a freshly-registered document: a body must settle provenance
@@ -863,12 +892,14 @@ fn begin(label: &str) {
         Some(doc @ Doc::Body { .. }) => {
             let doc_id = doc.label();
             let label = label.to_string();
-            crate::local_store::spawn(async move {
-                match crate::local_store::body_shares_server_history(&doc_id).await {
-                    Ok(true) => start_cycle(&label),
-                    Ok(false) => establish_body_provenance(label, doc),
-                    Err(e) => log::warn!("sync {doc_id}: provenance read failed: {e}"),
-                }
+            detached(|| {
+                crate::local_store::spawn(async move {
+                    match crate::local_store::body_shares_server_history(&doc_id).await {
+                        Ok(true) => start_cycle(&label),
+                        Ok(false) => establish_body_provenance(label, doc),
+                        Err(e) => log::warn!("sync {doc_id}: provenance read failed: {e}"),
+                    }
+                })
             });
         }
         Some(_) => start_cycle(label),
@@ -1003,7 +1034,7 @@ fn take_server_structure(label: String) {
                             doc.persist_and_project(store);
                         }
                     });
-                    start_cycle(&label);
+                    rerun(&label);
                 } else {
                     // A different book is open now, or the copy did not load. Leave it
                     // rather than risk merging two unrelated documents.
@@ -1157,6 +1188,56 @@ mod tests {
             "a canonical copy from before identities existed is not a conflict"
         );
         assert!(identities_agree(None, None));
+    }
+
+    fn running_entry(label: &str, book_id: &str) {
+        ENGINE.with(|e| {
+            e.borrow_mut().insert(
+                label.to_string(),
+                Entry {
+                    doc: Doc::Book(book_id.to_string()),
+                    phase: Phase::Running,
+                    failures: 2,
+                    again: false,
+                    armed: false,
+                    armed_delay_ms: 0,
+                    timer: None,
+                },
+            );
+        });
+    }
+
+    fn phase_and_again(label: &str) -> (Phase, bool) {
+        ENGINE.with(|e| {
+            let map = e.borrow();
+            let entry = map.get(label).expect("still registered");
+            (entry.phase, entry.again)
+        })
+    }
+
+    /// After a `409` the cycle installs the canonical copy and has to sync it — from
+    /// *inside* the cycle, which is still `Running`. `start_cycle` there only flags a
+    /// re-run for a cycle end that never comes, and the document stopped syncing for
+    /// the rest of the session: a fresh device's first open of a book went quiet, so
+    /// neither its own chapter changes nor anybody else's moved again.
+    #[test]
+    fn replacing_our_document_does_not_strand_the_cycle() {
+        // The trap: from inside a running cycle, `start_cycle` is a no-op.
+        running_entry("book:strand", "strand");
+        start_cycle("book:strand");
+        assert!(
+            phase_and_again("book:strand") == (Phase::Running, true),
+            "start_cycle cannot restart the cycle it is called from"
+        );
+
+        // `rerun` ends this cycle and starts the next. No book is open here, so that
+        // next exchange stops at once — what matters is that it ran and ended.
+        running_entry("book:rerun", "rerun");
+        rerun("book:rerun");
+        assert!(
+            phase_and_again("book:rerun") == (Phase::Idle, false),
+            "the cycle must end, or every later poll and nudge only re-sets the flag"
+        );
     }
 }
 

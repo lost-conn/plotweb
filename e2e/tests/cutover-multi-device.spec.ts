@@ -235,3 +235,39 @@ test("a device whose document was seeded independently replaces it, once", async
     `concatenated histories would show it twice: ${text}`,
   ).toBe(1);
 });
+
+// Regression guard for a book that went quiet on every device but the one that made it.
+//
+// A device opening a book for the first time seeds its `book:` document from REST, so
+// it shares no history with the canonical copy: its first exchange is answered 409 and
+// it installs the canonical copy instead. That cycle then had to sync what it installed
+// — but it asked to start a cycle while still inside one, which only flags a re-run for
+// a cycle end that never came. The book's structure stopped syncing on that device for
+// the rest of the session: chapters added or renamed elsewhere appeared only after the
+// book was closed and reopened.
+test("a chapter added on one device appears on another without reopening the book", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+
+  const a = await openDevice(browser, baseURL!);
+  const { username, password } = await registerNewUser(a.page);
+  const bookId = await createBook(a.page, "Structure Novel");
+  await addChapter(a.page, "Chapter One");
+
+  const b = await openDevice(browser, baseURL!);
+  await signIn(b.page, username, password);
+  await b.page.goto(`/book/${bookId}`);
+  await expect(b.page.locator(".sidebar-chapter-item", { hasText: "Chapter One" })).toBeVisible();
+  // B's first exchange: the 409 and the replacement.
+  await b.page.waitForTimeout(5000);
+
+  await addChapter(a.page, "Chapter Two");
+
+  // One poll interval (20s) plus slack. Before the fix this never arrived.
+  await expect(
+    b.page.locator(".sidebar-chapter-item", { hasText: "Chapter Two" }),
+    "B must hear about a chapter added on A while it has the book open",
+  ).toBeVisible({ timeout: 45_000 });
+});
