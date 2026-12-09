@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PlotWeb Projects Mockup</title>
+<meta name="claude:search" content="An interactive mockup of a fiction-writing app where projects hold several manuscripts, each an arbitrary tree of parts, chapters and scenes, alongside worldbuilding notes in one binder. Open scenes and notes side by side in a split grid of up to three columns and three rows, drag scenes between manuscripts and notes, and see scenes placed on a story timeline. Also includes a project dashboard, a phone layout and design notes on the restructure. Similar to a Scrivener-style binder with split editors.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Macondo+Swash+Caps&family=Playwrite+DE+Grund:wght@200..400&family=Source+Sans+3:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<style>
+/* VOICE  quiet studio: the app's own chrome, nothing louder than the prose
+   IDEA   the binder on a writing desk: one tree, manuscripts and notes side by side
+   PICTURE the working workspace itself: binder + a split grid of live panes (max 3×3)
+   COLOUR+TYPE PlotWeb's warm palette + teal; Macondo titles, Playwrite prose, Source Sans chrome
+   LAYOUT full-bleed app frame; panes become tabs under 1000px, binder stacks under 760px */
+:root{color-scheme:light dark;
+  --body:light-dark(#FAF8F5,#1C1917);--surface:light-dark(#FFFFFF,#262220);--text:light-dark(#2C2520,#E7E0D8);
+  --dim:light-dark(#7d736a,#9C9489);--border:light-dark(#E0D8CF,#3D3733);--deep:light-dark(#F3F0EC,#1A1714);
+  --deepest:light-dark(#EDE9E3,#14120F);--hair:light-dark(rgba(44,37,32,.09),rgba(231,224,216,.09));
+  --teal:light-dark(#0ca678,#20c997);--teal-ink:light-dark(#087f5b,#38d9a9);--wash:light-dark(rgba(18,184,134,.11),rgba(32,201,151,.13));
+  --ms1:light-dark(#0ca678,#38d9a9);--ms2:light-dark(#6741d9,#9775fa);--amber:light-dark(#c2410c,#ffa94d);
+  --ui:'Source Sans 3',system-ui,sans-serif;--display:'Macondo Swash Caps',Georgia,serif;--prose:'Playwrite DE Grund',Georgia,serif;
+  --sh:light-dark(0 6px 24px -6px rgba(60,45,30,.18),0 8px 28px -6px rgba(0,0,0,.6))}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--body);color:var(--text);font:16px/1.5 var(--ui);overflow-x:clip;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+svg.i{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
+
+.top{display:flex;align-items:center;gap:20px;padding:8px max(2vw,16px);background:var(--deep);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+.brand{font-family:var(--display);font-size:21px;white-space:nowrap}
+.views{display:flex;gap:4px;overflow-x:auto}
+.views a{flex:none;padding:7px 13px;border-radius:999px;color:var(--dim);text-decoration:none;font-size:15px}
+.views a:hover{color:var(--text)}.views a.on{background:var(--wash);color:var(--teal-ink)}
+.sample{margin-left:auto;font-size:13px;color:var(--dim);white-space:nowrap}
+.view[hidden]{display:none}
+
+/* ── workspace ── */
+.ws{display:grid;grid-template-columns:276px minmax(0,1fr);height:calc(100vh - 51px);min-height:640px}
+.binder{background:var(--deep);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0}
+.proj{display:flex;align-items:center;gap:8px;padding:14px 16px 10px;border-bottom:1px solid var(--hair)}
+.proj b{font-family:var(--display);font-weight:400;font-size:20px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.proj small{color:var(--dim);font-size:13px}
+.tree{flex:1;overflow:auto;padding:4px 0 20px}
+.sec{display:flex;align-items:center;justify-content:space-between;padding:14px 16px 4px;font-size:13px;color:var(--dim);font-weight:600}
+.sec.drop{color:var(--teal-ink)}
+.add{border:0;background:none;color:var(--dim);font-size:13px;cursor:pointer;padding:2px 6px;border-radius:4px}.add:hover{color:var(--teal-ink);background:var(--hair)}
+.row{display:flex;align-items:center;gap:6px;height:30px;margin:0 6px;padding:0 8px 0 var(--ind);font-size:14.5px;border-radius:4px;cursor:pointer;position:relative;user-select:none}
+.row:hover{background:var(--hair)}.row.sel{background:var(--wash);color:var(--teal-ink)}
+.row .tw{width:14px;flex:none;color:var(--dim);font-size:10px;text-align:center}
+.row .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .n{color:var(--dim);font-size:12.5px;font-variant-numeric:tabular-nums}
+.row .w{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.row.ms{font-weight:600;height:32px}.row.ms svg.i{color:var(--c)}
+.row.ex{opacity:.55;font-style:italic}
+.row.db::before,.row.da::after{content:"";position:absolute;left:var(--ind);right:4px;height:2px;background:var(--teal);border-radius:2px}
+.row.db::before{top:-1px}.row.da::after{bottom:-1px}.row.di{box-shadow:inset 0 0 0 1.5px var(--teal)}
+.fx{width:7px;height:7px;border-radius:50%;flex:none;background:var(--teal)}.fx.ev{border-radius:2px;width:10px;height:5px;background:var(--amber)}
+.tools{display:flex;gap:2px;padding:8px;border-top:1px solid var(--hair)}
+.tools button{flex:1;border:0;background:none;color:var(--dim);font-size:13px;padding:7px 4px;border-radius:4px;cursor:pointer;display:flex;gap:5px;align-items:center;justify-content:center}
+.tools button:hover{background:var(--hair);color:var(--text)}
+
+.stage{display:flex;flex-direction:column;min-height:0}
+.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:7px 14px;border-bottom:1px solid var(--border);background:var(--deep);font-size:14px}
+.seg{display:flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.seg button{border:0;background:var(--surface);padding:5px 8px;cursor:pointer;color:var(--dim);display:flex;align-items:center;gap:5px}
+.seg button+button{border-left:1px solid var(--border)}.seg button.on{background:var(--wash);color:var(--teal-ink)}
+.tog{display:flex;align-items:center;gap:6px;color:var(--dim);cursor:pointer}.tog input{accent-color:var(--teal);width:16px;height:16px}
+.ghost{border:1px solid var(--border);background:var(--surface);border-radius:6px;padding:5px 11px;cursor:pointer;color:var(--dim)}.ghost:hover{color:var(--text)}
+.hint{color:var(--dim);font-size:13px;margin-left:auto}
+.tabs{display:none;gap:2px;padding:6px 8px 0;background:var(--deep);border-bottom:1px solid var(--border);overflow-x:auto}
+.tabs button{border:0;background:none;padding:7px 12px;border-radius:6px 6px 0 0;color:var(--dim);cursor:pointer;white-space:nowrap;font-size:14px}
+.tabs button.on{background:var(--body);color:var(--text);box-shadow:inset 0 2px 0 var(--teal)}
+.panes{flex:1;display:flex;min-height:0}
+.col{flex:1 1 0;display:flex;flex-direction:column;min-height:0;border-left:1px solid var(--border)}.col:first-child{border-left:0}
+.pane{flex:1 1 0;display:flex;flex-direction:column;min-height:0;border-top:1px solid var(--border);background:var(--body);position:relative}
+.pane:first-child{border-top:0}.pane.dropping{box-shadow:inset 0 0 0 2px var(--teal)}
+.pane.dz-r::after,.pane.dz-b::after{content:"";position:absolute;right:0;bottom:0;background:var(--wash);border:2px solid var(--teal);border-radius:6px;pointer-events:none}
+.pane.dz-r::after{top:0;width:45%}.pane.dz-b::after{left:0;height:45%}
+.ph{display:flex;align-items:center;gap:6px;height:38px;padding:0 6px 0 14px;border-bottom:1px solid var(--hair);font-size:13px;color:var(--dim);flex:none}
+.pane.on .ph{box-shadow:inset 0 2px 0 var(--teal);color:var(--text)}
+.pane:not(.on) .pb{opacity:.82}
+.crumb{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.crumb b{font-weight:600}
+.fol{font-size:11.5px;color:var(--teal-ink);border:1px solid currentColor;border-radius:999px;padding:0 7px;white-space:nowrap}
+.ib{width:28px;height:28px;border:0;background:none;border-radius:4px;color:var(--dim);cursor:pointer;display:grid;place-items:center}.ib:hover{background:var(--hair);color:var(--text)}
+.pb{flex:1;overflow:auto;padding:30px clamp(16px,5%,52px) 90px;transition:opacity .15s}
+.doc{max-width:34em;margin:0 auto}
+.kick{font-size:13px;color:var(--dim);margin-bottom:2px}
+h1.dt{font-family:var(--display);font-weight:400;font-size:clamp(26px,3vw,34px);line-height:1.1;margin:2px 0 14px;text-wrap:balance}
+h1.st{font-weight:600;font-size:23px;line-height:1.2;margin:2px 0 12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 24px}
+.chip{font-size:13px;border:1px solid var(--border);border-radius:999px;padding:3px 10px;background:var(--surface);white-space:nowrap}
+.chip em{font-style:normal;color:var(--dim);margin-right:4px}
+.chip[data-open]{cursor:pointer}.chip[data-open]:hover{border-color:var(--teal);color:var(--teal-ink)}
+.pill{font-size:12px;border-radius:999px;padding:1px 8px;white-space:nowrap;border:1px solid currentColor}
+.s-idea{color:var(--dim)}.s-draft{color:var(--amber)}.s-revised{color:var(--teal-ink)}
+.prose p{font-family:var(--prose);font-weight:300;font-size:15.5px;line-height:2.05;margin:0 0 1.05em}
+.prose:focus{outline:none}.prose .syn{font-family:var(--ui);font-style:italic;color:var(--dim);font-size:15px}
+.epi p{font-style:italic;color:var(--dim);text-align:center;font-family:var(--ui);font-size:16px}
+.banner{border:1px dashed var(--border);border-radius:8px;padding:10px 12px;font-size:14px;color:var(--dim);margin:0 0 20px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.banner button{margin-left:auto}
+.lnk{border:0;background:none;color:var(--teal-ink);cursor:pointer;padding:0;font-size:14px}
+.stats{display:flex;flex-wrap:wrap;gap:18px;font-size:14px;color:var(--dim);margin:0 0 8px}.stats b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.partH{font-family:var(--display);font-size:21px;margin:30px 0 4px;padding-bottom:4px;border-bottom:1px solid var(--hair);cursor:pointer}
+.chH{display:flex;gap:8px;align-items:baseline;margin:18px 0 8px;cursor:pointer;font-weight:600}.chH span{color:var(--dim);font-weight:400;font-size:13px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
+.sc{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;cursor:pointer;font-size:13.5px;display:flex;flex-direction:column;gap:4px}
+.sc:hover{border-color:var(--teal)}.sc h4{margin:0;font-size:14.5px;font-weight:600}.sc p{margin:0;color:var(--dim);flex:1}
+.sc .m{display:flex;justify-content:space-between;gap:6px;font-size:12px;color:var(--dim);margin-top:4px;align-items:center}
+.sc.ex{opacity:.55;border-style:dashed}
+.wide{max-width:none}
+.ap{margin-top:30px;border-top:1px solid var(--hair);padding-top:16px}
+.ap h3{font-size:14px;margin:0 0 8px;color:var(--dim);font-weight:600}
+.ap .g{margin:0 0 12px}.ap .g b{display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:4px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--c)}
+.ap a{display:flex;gap:8px;padding:5px 8px;border-radius:4px;cursor:pointer;font-size:14px}.ap a:hover{background:var(--hair)}.ap a span{color:var(--dim);margin-left:auto;font-size:12.5px}
+/* timeline */
+.tl{margin-top:10px;container-type:inline-size}
+.tr{display:grid;grid-template-columns:104px minmax(0,1fr);align-items:center;min-height:34px;border-bottom:1px solid var(--hair)}
+.tr .l{font-size:12.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:8px}
+.tr.h .l{font-weight:600;color:var(--text)}.tr.h{min-height:26px;border:0;margin-top:10px}
+.trk{position:relative;height:34px}
+.axis .trk{height:24px}.axis span{position:absolute;top:4px;font-size:11px;color:var(--dim);transform:translateX(-50%);white-space:nowrap}
+.bx{position:absolute;top:9px;height:16px;border-radius:4px;cursor:pointer;background:var(--c);opacity:.32}
+.bx.solid{opacity:.9}.bx.open{border-radius:4px 0 0 4px;-webkit-mask:linear-gradient(90deg,#000 80%,transparent);mask:linear-gradient(90deg,#000 80%,transparent)}
+.tk{position:absolute;top:5px;width:3px;height:24px;margin-left:-1px;border-radius:2px;background:var(--c);cursor:pointer}
+.tk:hover,.tk.on{width:5px;margin-left:-2px;outline:2px solid var(--body)}
+@container (max-width:420px){.tr{grid-template-columns:76px minmax(0,1fr)}.axis span.mi{display:none}}
+.tlnote{font-size:14px;color:var(--dim);margin-top:18px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,20px);background:var(--surface);border:1px solid var(--border);box-shadow:var(--sh);border-radius:10px;padding:12px 16px;font-size:14.5px;max-width:min(560px,calc(100vw - 32px));opacity:0;pointer-events:none;transition:.25s;z-index:50}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+
+/* ── dashboard ── */
+.wrap{max-width:1180px;margin:0 auto;padding:clamp(28px,4vw,56px) max(4vw,16px) 90px}
+.wrap h2{font-family:var(--display);font-weight:400;font-size:clamp(30px,4vw,44px);line-height:1.05;margin:0 0 6px}
+.lede{color:var(--dim);max-width:62ch;margin:0 0 28px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:18px}
+.pc{background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
+.cov{height:104px;padding:14px 18px;display:flex;align-items:flex-end;font-family:var(--display);font-size:27px;color:#F4EEE6;border-bottom:1px solid var(--border);line-height:1.05}
+.mss{padding:12px 18px;display:flex;flex-direction:column;gap:9px;flex:1}
+.mr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;font-size:14.5px}
+.mr .wb{grid-column:1/-1;height:4px;border-radius:2px;background:var(--hair);overflow:hidden}.mr .wb i{display:block;height:100%;background:var(--c)}
+.mr span{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+.empty{color:var(--dim);font-size:14px;font-style:italic}
+.pf{display:flex;justify-content:space-between;padding:10px 18px;border-top:1px solid var(--hair);font-size:13px;color:var(--dim)}
+.why{font-size:13.5px;color:var(--dim);padding:0 18px 14px;margin:0}
+
+/* ── phone ── */
+.phones{display:flex;gap:40px;justify-content:center;flex-wrap:wrap}
+.phone{width:min(340px,100%);height:690px;border-radius:38px;border:9px solid var(--deepest);background:var(--body);box-shadow:var(--sh);overflow:hidden;display:flex;flex-direction:column;position:relative}
+.pt{display:flex;align-items:center;gap:8px;padding:14px 14px 10px;border-bottom:1px solid var(--hair);font-size:14px}
+.pt b{flex:1;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pbd{flex:1;overflow:hidden;padding:18px 20px}
+.psw{display:flex;gap:6px;padding:10px 12px 18px;border-top:1px solid var(--hair);background:var(--deep)}
+.psw span{flex:1;text-align:center;font-size:13px;padding:8px 4px;border-radius:8px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.psw span.on{background:var(--wash);color:var(--teal-ink)}
+.sheet{position:absolute;inset:auto 0 0 0;height:72%;background:var(--surface);border-top:1px solid var(--border);border-radius:18px 18px 0 0;box-shadow:var(--sh);padding:10px 4px}
+.sheet .grab{width:40px;height:4px;border-radius:2px;background:var(--border);margin:0 auto 6px}
+.phone .row{height:38px;font-size:15px}
+.cap{text-align:center;color:var(--dim);font-size:14px;max-width:340px;margin:12px auto 0}
+
+/* ── design notes ── */
+.essay{max-width:780px;margin:0 auto;padding:clamp(28px,4vw,56px) 16px 120px}
+.essay h2{font-family:var(--display);font-weight:400;font-size:clamp(30px,4vw,42px);line-height:1.08;margin:0 0 10px;text-wrap:balance}
+.essay h3{font-size:21px;font-weight:600;margin:46px 0 10px;text-wrap:balance}
+.essay h4{font-size:16.5px;margin:24px 0 6px}
+.essay p,.essay li{font-size:16.5px;line-height:1.62}.essay li{margin-bottom:6px}
+.essay code{font-size:.9em;background:var(--hair);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.essay pre{background:var(--deep);border:1px solid var(--border);border-radius:8px;padding:14px 16px;font-size:13.5px;line-height:1.5;overflow-x:auto}
+.essay pre code{background:none;padding:0}
+.toc{display:flex;gap:6px 16px;flex-wrap:wrap;font-size:14px;margin:18px 0 8px;padding:10px 0;border-block:1px solid var(--hair)}
+.toc a{color:var(--teal-ink);text-decoration:none}
+.rec{border-left:3px solid var(--teal);background:var(--wash);padding:10px 14px;border-radius:0 8px 8px 0;margin:12px 0}
+.rec p{margin:0}.rec p+p{margin-top:6px}
+.risk{border-left-color:var(--amber);background:light-dark(rgba(194,65,12,.07),rgba(255,169,77,.08))}
+.model{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:22px 0}
+.mc{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px}
+.mc h5{margin:0 0 2px;font-size:15px}.mc small{color:var(--dim);font-size:13px;display:block;margin-bottom:10px}
+.mc ul{list-style:none;padding:0;margin:0;font-size:14px}.mc li{font-size:14px;margin:0;padding:2px 0 2px calc(var(--d,0)*14px)}
+.mc li.k{color:var(--dim)}.mc li i{font-style:normal;color:var(--c,var(--teal-ink))}
+table.t{width:100%;border-collapse:collapse;font-size:15px;margin:12px 0}
+.t th,.t td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--hair);vertical-align:top}.t th{font-weight:600;color:var(--dim);font-size:13.5px}
+ol.q li{margin-bottom:12px}
+
+@media(max-width:1000px){.panes{display:block;position:relative}.col{display:contents}.pane{display:none;height:100%;border:0}.pane.on{display:flex}.tabs{display:flex}.hint{display:none}}
+@media(max-width:760px){.ws{grid-template-columns:minmax(0,1fr);height:auto}.binder{max-height:320px;border-right:0;border-bottom:1px solid var(--border)}.panes{height:640px}.sample{display:none}.model{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--dim)}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:reduce){.toast,.pb{transition:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="top">
+  <span class="brand">PlotWeb</span>
+  <nav class="views" aria-label="Mockup views">
+    <a href="#workspace" data-v="workspace">Workspace</a>
+    <a href="#dashboard" data-v="dashboard">Projects</a>
+    <a href="#phone" data-v="phone">Phone</a>
+    <a href="#design-notes" data-v="design-notes">Design notes</a>
+  </nav>
+  <span class="sample">Mockup · sample story invented</span>
+</header>
+
+<!-- ═════════ WORKSPACE ═════════ -->
+<section class="view" id="v-workspace">
+  <div class="ws">
+    <aside class="binder">
+      <div class="proj"><b>The Salt Road</b><small>project ▾</small></div>
+      <div class="tree" id="tree"></div>
+      <div class="tools">
+        <button data-open="timeline" data-beside="1"><svg class="i" viewBox="0 0 16 16"><path d="M2 8h12M4 5v6M9 4v8M12 6v4"/></svg>Timeline</button>
+        <button><svg class="i" viewBox="0 0 16 16"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="6" r="2"/><circle cx="6" cy="12" r="2"/><path d="M5.6 5.2 10.2 5.6M5 6 5.7 10"/></svg>Graph</button>
+        <button><svg class="i" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></svg>Search</button>
+        <button><svg class="i" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg></button>
+      </div>
+    </aside>
+    <div class="stage">
+      <div class="bar">
+        <div class="seg" id="seg" role="group" aria-label="Layout presets"></div>
+        <label class="tog"><input type="checkbox" id="follow" checked> Side pane follows the scene’s POV</label>
+        <button class="ghost" data-open="timeline" data-beside="1">Timeline beside</button>
+        <span class="hint">Shift-click splits right · Alt-click splits down · drop a row on a pane’s right or bottom edge to split</span>
+      </div>
+      <div class="tabs" id="tabs"></div>
+      <div class="panes" id="panes"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ═════════ PROJECTS ═════════ -->
+<section class="view" id="v-dashboard" hidden>
+  <div class="wrap">
+    <h2>Projects, not books</h2>
+    <p class="lede">A project is a world: its notes, its calendar, and any number of manuscripts. A project with one manuscript reads exactly like today’s book card; the others show what the old model couldn’t hold.</p>
+    <div class="grid">
+      <article class="pc">
+        <div class="cov" style="background:linear-gradient(135deg,#0b5c47,#1f3a33 70%)">The Salt Road</div>
+        <div class="mss">
+          <div class="mr" style="--c:var(--ms1)">The Salt Road<span>18,840 words</span><div class="wb"><i style="width:85%"></i></div></div>
+          <div class="mr" style="--c:var(--ms2)">Tidewater<span>6,910</span><div class="wb"><i style="width:31%"></i></div></div>
+        </div>
+        <p class="why">Novel and prequel novella sharing one cast, one map, one timeline.</p>
+        <div class="pf"><span>2 manuscripts · 8 notes</span><span>edited today</span></div>
+      </article>
+      <article class="pc">
+        <div class="cov" style="background:linear-gradient(135deg,#5a3d8a,#2b2140 70%)">Short fiction</div>
+        <div class="mss">
+          <div class="mr" style="--c:var(--ms2)">Lantern Moths<span>5,840</span><div class="wb"><i style="width:58%"></i></div></div>
+          <div class="mr" style="--c:var(--ms2)">The Ninth Tenant<span>7,210</span><div class="wb"><i style="width:72%"></i></div></div>
+          <div class="mr" style="--c:var(--ms2)">Small Hours<span>3,100</span><div class="wb"><i style="width:31%"></i></div></div>
+          <div class="mr" style="--c:var(--ms2)">Glass Weather<span>900</span><div class="wb"><i style="width:9%"></i></div></div>
+        </div>
+        <p class="why">Each story is its own manuscript, with its own beta link and export. A collection is just another manuscript.</p>
+        <div class="pf"><span>4 manuscripts · 12 notes</span><span>3 days ago</span></div>
+      </article>
+      <article class="pc">
+        <div class="cov" style="background:linear-gradient(135deg,#7a4a1c,#3a2716 70%)">Moonmarket</div>
+        <div class="mss"><p class="empty">No manuscript yet. 34 notes, a calendar and a timeline.</p></div>
+        <p class="why">Worldbuilding comes first; the first scene is added when it’s ready.</p>
+        <div class="pf"><span>0 manuscripts · 34 notes</span><span>last week</span></div>
+      </article>
+      <article class="pc">
+        <div class="cov" style="background:linear-gradient(135deg,#3b4a5a,#1f262e 70%)">Ashfall</div>
+        <div class="mss">
+          <div class="mr" style="--c:var(--ms1)">Ashfall<span>88,400</span><div class="wb"><i style="width:100%"></i></div></div>
+        </div>
+        <p class="why">One manuscript. Opens straight into it, exactly like a book does today.</p>
+        <div class="pf"><span>1 manuscript · 61 notes</span><span>in October</span></div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ═════════ PHONE ═════════ -->
+<section class="view" id="v-phone" hidden>
+  <div class="wrap">
+    <h2>One pane on a phone</h2>
+    <p class="lede">Panes don’t shrink to fit a phone. The layout survives as a switcher: each pane is a stop along the bottom, and the binder is a sheet that opens over whichever pane is in front.</p>
+    <div class="phones">
+      <div>
+        <div class="phone">
+          <div class="pt"><svg class="i" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><b>Dawn at the marker stones</b><small style="color:var(--dim)">2,410</small></div>
+          <div class="pbd">
+            <div class="kick">The Salt Road · Chapter 1 · Scene 1</div>
+            <div class="chips" style="margin-bottom:14px"><span class="chip"><em>POV</em>Ines Varga</span><span class="chip"><em>When</em>Y.T. 14</span></div>
+            <div class="prose"><p>The marker stones came up out of the flats like the knuckles of something buried, and Ines counted them the way her father had taught her: shadow first, then stone.</p><p>Seventeen. The Crown’s survey said nineteen. She wrote seventeen anyway, in the small hard hand the clerks in Brackwater hated, and underlined it twice.</p></div>
+          </div>
+          <div class="psw"><span class="on">Scene</span><span>Ines Varga</span><span>Timeline</span></div>
+        </div>
+        <p class="cap">The desktop panes become stops, in reading order. A tap on the POV chip jumps to the “Ines Varga” stop.</p>
+      </div>
+      <div>
+        <div class="phone">
+          <div class="pt"><svg class="i" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><b>Ines Varga</b></div>
+          <div class="pbd" style="opacity:.4"><h1 class="dt" style="font-size:26px">Ines Varga</h1><div class="prose"><p>Cartographer, thirty-one when the novel opens.</p></div></div>
+          <div class="sheet" id="phoneSheet"><div class="grab"></div></div>
+        </div>
+        <p class="cap">The binder as a sheet: manuscripts first, notes below. Moving rows between them is a long-press and drag, same as desktop.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═════════ DESIGN NOTES ═════════ -->
+<section class="view" id="v-design-notes" hidden>
+<article class="essay">
+  <h2>One tree per project: what changes when chapters are just notes</h2>
+  <p>The proposal: books become <b>projects</b>. Everything inside a project is one kind of thing, a node with a title, a body, and the facets notes already have. A <b>manuscript</b> is a top-level node whose subtree <i>is</i> the book, in reading order. Everything outside a manuscript is notes. A project can hold any number of manuscripts. Separately, the workspace splits into panes: <b>up to three columns, each up to three panes tall</b>.</p>
+  <p>Short version: the model is a real simplification (two body types become one, and a cut scene stops being a special case). But it touches every surface that currently says “book” or “chapter”: beta links, export, the MCP write ban, stats, routing, sync. And it should come <b>after phase F</b>, not before.</p>
+  <nav class="toc"><a href="#n-model">The model</a><a href="#n-decide">Decisions</a><a href="#n-data">Data layer</a><a href="#n-surfaces">Surfaces that change</a><a href="#n-panes">Panes</a><a href="#n-open">Decision log</a><a href="#n-order">Build order</a></nav>
+
+  <h3 id="n-model">The model: one node, three hierarchies</h3>
+  <p>The notes rebuild already decided that where a note is filed and what contains it in time are different trees (<code>tree_parent</code> vs <code>event_parent</code>). This proposal adds no new hierarchy. Instead, a node’s position in the filing tree becomes its reading order whenever it sits under a manuscript.</p>
+  <div class="model">
+    <div class="mc"><h5>Where it lives</h5><small>The project tree. Under a manuscript it also sets reading order.</small>
+      <ul><li><i style="--c:var(--ms1)">▣</i> The Salt Road</li><li style="--d:1">Part One</li><li style="--d:2">Ch 1 · The Survey</li><li style="--d:3">Dawn at the marker stones</li><li><i style="--c:var(--ms2)">▣</i> Tidewater</li><li class="k">Characters</li><li class="k" style="--d:1">Ines Varga</li></ul></div>
+    <div class="mc"><h5>When it happens</h5><small><code>event_parent</code> + span. Scenes with a “when” join in.</small>
+      <ul><li>Royal Survey (Y.T. 14–15½)</li><li style="--d:1">Dawn at the marker stones</li><li style="--d:1">Crossing</li><li>The Great Flood (Y.T. 3)</li><li style="--d:1">Flood night <span style="color:var(--dim)">(Tidewater)</span></li></ul></div>
+    <div class="mc"><h5>What it touches</h5><small>Links: POV, setting, cast, <code>$ref</code>s. Mirrored into the project doc.</small>
+      <ul><li>Dawn at the marker stones</li><li style="--d:1">POV → Ines Varga</li><li style="--d:1">where → The Salt Flats</li><li style="--d:1">cast → Tamsin Holt</li></ul></div>
+  </div>
+
+  <h3 id="n-decide">Decisions</h3>
+  <p>All six questions were settled on 2026-12-09; the <a href="#n-open">decision log</a> lists them. Five went as recommended, and panes became capped free splits.</p>
+  <h4>1. Every node has exactly one home</h4>
+  <div class="rec"><p><b>Decided:</b> one tree per project; manuscripts are root nodes and can’t nest. A scene lives in one manuscript. To reuse it, duplicate it (e.g. “start draft 2 from this manuscript” forks every body).</p>
+  <p><b>Rejected:</b> shared scenes (one node in two manuscripts). They sound good for drafts and omnibus editions, but once a writer edits a shared scene, every question gets hard: which manuscript’s beta snapshot pins it, what deleting it means, whose word count it is. Transclusion can come later as an explicit “include” node that points at another node.</p></div>
+
+  <h4>2. “Included” replaces “is this a chapter or a note?”</h4>
+  <p>A node counts as manuscript text when it sits under a manuscript and nothing on its ancestor chain is excluded. That gives three behaviours writers already want, all from one rule:</p>
+  <ul>
+    <li><b>Cutting a scene means dragging it out.</b> It lands in notes with its body, history and feedback intact, and drag it back to restore it. Nothing is deleted.</li>
+    <li><b>Parking a scene in place:</b> toggle <i>exclude</i>. It stays where it was but doesn’t count, export or reach beta readers (the dashed “Alt opening” row in the mockup).</li>
+    <li><b>Chapter-local notes:</b> an excluded child of a chapter is a note filed right beside the prose it’s about.</li>
+  </ul>
+  <p>Containers can have bodies. A part or chapter with its own text (an epigraph, a short intro) exports its title, then its body, then its children.</p>
+
+  <h4>3. Roles are explicit, defaulted from the manuscript’s level stack</h4>
+  <p>Each manuscript declares level names by depth: <i>Part › Chapter › Scene</i> for the novel, <i>Chapter › Scene</i> for the novella, just <i>Story</i> for a short. That works like the calendar’s divisor stack. A new node gets the role for its depth, then <b>keeps</b> it. Moving a chapter into a part doesn’t demote it to a scene. Numbering follows role in reading order (“Chapter 7” counts across parts unless the manuscript restarts per part), and any node can be unnumbered (prologue, interlude).</p>
+
+  <h4>4. Scene metadata is structured, not sigils in prose</h4>
+  <p>Notes earned <code>#</code>, <code>@</code> and <code>$</code> because note bodies are working text. Manuscript prose is the product, and a <code>$Ines</code> in it would have to be stripped from every export and beta view. So scenes get a <b>scene card</b>: POV, setting, cast, when, status, synopsis. The fields are ordinary facets mirrored into the project doc, which buys two things for free:</p>
+  <ul><li>A scene with a “when” <b>is an event</b>, so it lands on the existing timeline next to the notes. The notes rebuild flagged “which chapter covers which event” as an unasked-for win; this is it.</li>
+  <li>A character note’s <b>“Appears in”</b> is a backlink across every manuscript in the project, computed from the structure doc alone.</li></ul>
+
+  <h4>5. What belongs to the project vs. the manuscript</h4>
+  <table class="t stack"><thead><tr><th>Project-wide</th><th>Per manuscript</th></tr></thead><tbody>
+    <tr><td>Notes, tags, entity lanes</td><td>Level stack, numbering, front/back matter</td></tr>
+    <tr><td>Calendar and span rule (today per book)</td><td>Typography (<code>font_settings</code>, today per book)</td></tr>
+    <tr><td>Ownership, AI-agent token scope</td><td>Beta links, frozen snapshots, export, word targets, stats</td></tr>
+  </tbody></table>
+
+  <h3 id="n-data">What it does to the data layer</h3>
+  <p>Today the <code>book:</code> doc holds two structures (a flat <code>chapters</code> list and a <code>notes</code> tree), and bodies are <code>chapter:</code> or <code>note:</code> docs. Those are already the same body CRDT. The new structure doc:</p>
+<pre><code>project:{id}
+  meta:        { title, calendar, span_rule, created_at, … }
+  roots:       List&lt;node_id&gt;                    // display order of top-level nodes
+  parent:      Map&lt;node_id, node_id | null&gt;     // AUTHORITATIVE — one home, LWW
+  order:       Map&lt;parent_id, List&lt;node_id&gt;&gt;   // sibling order, reconciled against parent
+  nodes:       Map&lt;node_id, {
+                 title, color, kind: manuscript | node,
+                 role?, numbered?, excluded?, status?,
+                 span?, relative?, is_entity?, event_parent?, pinned?,   // facets, as today
+                 pov?, setting?, cast?, synopsis?, links                // scene card, mirrored
+               }&gt;
+  manuscripts: Map&lt;node_id, { levels, numbering, font_settings, … }&gt;
+
+node bodies:   chapter:{id} · note:{id} (migrated, ids kept) · node:{id} (new)</code></pre>
+
+  <div class="rec risk"><p><b>Concurrent moves are the real trap.</b> Today a move removes an id from one list and inserts it in another. Two devices moving the same scene to different chapters while offline merge into the scene sitting in <i>both</i>. That was tolerable in the notes tree, but in a manuscript it means duplicated prose in the export. Making <code>parent</code> the single authoritative field (last writer wins) and treating <code>order</code> lists as hints fixes duplicates. Cycles (A moved under B while B moved under A) still need a deterministic break on read, the classic CRDT tree-move problem. Worth a proptest before any UI.</p></div>
+
+  <h4>Doc-id prefixes stop meaning anything</h4>
+  <p>A note dragged into a manuscript is still <code>note:{id}</code>; a cut scene is still <code>chapter:{id}</code>. Kind has to come from the project doc, never the prefix. Audit everything that branches on the prefix, starting with <code>sync.rs::doc_type_in_book</code>. Bodies are <b>never rewritten</b> by the migration: same doc-ids, same heads.</p>
+
+  <h4>Migration: book → project with one manuscript</h4>
+  <p>Each book becomes a project (same id) with one manuscript root holding its chapters as role-<i>chapter</i> nodes, and the notes tree as the other roots. It is a structure-only rewrite of one index doc per book. The lesson from the 2026-08-29 loss applies directly: the cutover gate has to include <i>a device holding unsent work, meeting the migrated structure doc, still has its work afterwards</i>, not only server-side shadow comparisons. Old clients that only understand <code>book:</code> must be refused cleanly (bump the schema version and make the client stop on mismatch), not left to write a book doc nobody reads.</p>
+
+  <div class="rec risk"><p><b>Do phase F (retire git) first.</b> Git still mirrors <code>book.json</code> with a flat chapter order, and four surfaces still read it: version history, export, the whole beta surface including pinned commits, and <code>doc_type_in_book</code>. Restructuring first means teaching all four about trees, then throwing that away. After phase F they all read the canonical store, which is the only place the tree needs to exist.</p></div>
+  <p>On the server: <code>books</code> → <code>projects</code> for ownership; beta links gain a <code>manuscript_id</code>; agent tokens scope to projects.</p>
+
+  <h3 id="n-surfaces">Surfaces that change</h3>
+  <table class="t stack"><thead><tr><th>Surface</th><th>Change</th></tr></thead><tbody>
+    <tr><td>Beta readers</td><td>A link points at a manuscript, not a project. The snapshot pins the project doc’s heads plus the bodies of <i>included</i> nodes in that subtree. Notes, excluded nodes and other manuscripts never leave. Feedback anchors on node ids, so it survives moves; feedback on a scene that is later cut shows in the rail as “on a cut scene”, not lost.</td></tr>
+    <tr><td>MCP agent</td><td>The write ban generalises from “chapters” to “anything inside a manuscript”: no body or title write on an included node, and <b>no move across the manuscript boundary in either direction</b>. Moving a note in writes prose into the book; moving a scene out deletes it from the book. <code>create_note</code> only outside manuscripts. Tools rename (<code>list_projects</code>, <code>manuscript_outline</code>) and <code>tests/mcp.rs</code> changes with them.</td></tr>
+    <tr><td>Export / import</td><td>Per manuscript, walking roles for heading levels. Import creates a new manuscript in a chosen project.</td></tr>
+    <tr><td>Stats / search</td><td>A scope switch: this manuscript · whole project · notes only. Word counts roll up included nodes only.</td></tr>
+    <tr><td>Routing &amp; dashboard</td><td><code>Route::Book</code> → <code>Route::Project</code> with a layout. A single-manuscript project opens straight into its manuscript, so the simple case looks the same as today.</td></tr>
+    <tr><td>Version history</td><td>Still per body doc, so unchanged in principle. Structural history (“when did this scene move?”) is new and comes from the project doc’s history.</td></tr>
+  </tbody></table>
+
+  <h3 id="n-panes">Panes: free splits, capped at three by three</h3>
+  <ul>
+    <li><b>The rule.</b> Any pane splits right or down. There are at most three columns across, and at most three panes stacked in any column, so nine at most. The width cap matters most: two editors at a 34em measure plus the binder still need about 1300px, and a fourth column would always be too narrow to write in. Stacking down costs height, not measure, so it is cheaper.</li>
+    <li><b>The model is a column list, not a binary split tree.</b> <code>columns: [{ width, panes: [{ node, height, follow? }] }]</code>. Capping at 3×3 makes a full VS Code-style split tree unnecessary. Every layout the cap allows is a set of columns, each a stack. That keeps resize handles, keyboard focus moves (<code>Ctrl+Alt+←↑→↓</code>) and the phone fallback simple.</li>
+    <li><b>Ways to split.</b> The split-right and split-down buttons in each pane header, Shift-click (right) and Alt-click (down), dropping a binder row on a pane’s right or bottom edge, and presets in the toolbar. When the grid is full, “open beside” reuses the follow pane, then another pane, and says so.</li>
+    <li><b>One focused pane.</b> Only its chrome collapses while typing; the others dim slightly. The feedback rail belongs to the focused manuscript pane. In a short stacked pane the scene card folds to one line.</li>
+    <li><b>Follow mode.</b> A pane bound to the focused scene’s POV (or setting, or the timeline scrolled to its “when”). This is the context rail grown up. With nine panes it needs a visible badge, so you can tell which pane follows and which stays put.</li>
+    <li><b>Narrow screens.</b> Under ~1000px the panes become tabs in reading order (column by column, top to bottom). On a phone they are stops on a bottom switcher, which scrolls once there are more than four.</li>
+    <li><b>Layout is device-local.</b> It isn’t shared state, so it stays out of the project doc (unlike <code>collapsed</code>, which syncs today). A desktop 3×3 shouldn’t follow you to your phone.</li>
+  </ul>
+  <div class="rec risk"><p><b>Two spikes before promising this.</b> (1) Can rinch bind two <code>EditorHandle</code>s to one body CRDT, i.e. the same scene in two panes? If not, the second copy is a live read-only view. (2) Every pane is an editor, so closing or replacing a pane is a new exit for <code>flush_pending_edits</code>, the same class as the 13 exits that were losing a note’s last 800ms. Nine live editors also need a cost check: unfocused panes may have to drop to a lighter read view until they are focused.</p></div>
+
+  <h3 id="n-open">Decision log (2026-12-09)</h3>
+  <table class="t stack"><thead><tr><th>Question</th><th>Decided</th></tr></thead><tbody>
+    <tr><td>One home, or shared scenes?</td><td>One home. Reuse is “duplicate as draft”; an explicit include node can come later.</td></tr>
+    <tr><td>Can a chapter hold its own prose and child scenes?</td><td>Yes, any node. Export prints title, then body, then children.</td></tr>
+    <tr><td>Roles: explicit or from depth?</td><td>Explicit, defaulted from the manuscript’s level stack when the node is created. Moves never re-role.</td></tr>
+    <tr><td>Where do notes live?</td><td>Project-wide. Chapter-local notes are excluded children of the chapter.</td></tr>
+    <tr><td>Sigils in prose?</td><td>No. A structured scene card (POV, setting, cast, when, status, synopsis) instead.</td></tr>
+    <tr><td>Panes?</td><td>Free splits, capped at three columns and three panes per column.</td></tr>
+  </tbody></table>
+  <p>Still open, and not blocking the early steps: the cycle-breaking rule for concurrent tree moves; whether duplicate-as-draft keeps a link back to its source; and how a full 3×3 grid behaves on a 1440px laptop (probably by collapsing the binder).</p>
+
+  <h3 id="n-order">Suggested build order</h3>
+  <ol>
+    <li><b>Phase F</b>: retire git.</li>
+    <li><b>Model + migration</b>: <code>project:</code> doc, authoritative parent, a proptest for concurrent moves and cycles, and the unsent-work gate. The UI is unchanged except the word “project”; every book is a one-manuscript project.</li>
+    <li><b>Unified binder</b>: manuscripts and notes in one tree, the excluded flag, roles and numbering. Retires the separate chapter list and notes pane.</li>
+    <li><b>Scene card</b>: scenes on the timeline, “Appears in”.</li>
+    <li><b>Many manuscripts</b>: new, duplicate as draft, move between. Beta, export, stats and MCP become manuscript-scoped (they must keep working 1:1 from step 2).</li>
+    <li><b>Panes</b>: after the two spikes. Columns first (1–3, with follow mode), then stacking within a column, then edge-drop splitting and presets, then the phone switcher.</li>
+  </ol>
+</article>
+</section>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+{
+const N={
+ m1:{t:"The Salt Road",k:"ms",sub:"Novel · draft 2",levels:["Part","Chapter","Scene"],c:"var(--ms1)"},
+ p1:{t:"The Flats",r:"part"},
+ c1:{t:"The Survey",r:"chapter",epi:["“A map is a promise made by someone who has already left.” — survey proverb"]},
+ s1:{t:"Dawn at the marker stones",r:"scene",w:2410,st:"revised",pov:"ines",cast:["tamsin"],where:"flats",when:14.2,wl:"Y.T. 14, early spring",syn:"Ines recounts the marker stones and finds two missing.",body:["The marker stones came up out of the flats like the knuckles of something buried, and Ines counted them the way her father had taught her: shadow first, then stone.","Seventeen. The Crown’s survey said nineteen. She wrote seventeen anyway, in the small hard hand the clerks in Brackwater hated, and underlined it twice.","Behind her the cart groaned and Tamsin swore at the mule in three languages, none of them one the mule had ever been taught. “Well?” Tamsin called. “Are we lost, or only poor?”","“Neither,” Ines said, and closed the book before the wind could read it. “Someone’s moved the edge of the world.”"]},
+ s2:{t:"Tamsin’s offer",r:"scene",w:1980,st:"draft",pov:"tamsin",cast:["ines"],where:"flats",when:14.25,wl:"Y.T. 14, same evening",syn:"Tamsin proposes they sell the true survey to Brackwater.",body:["Tamsin’s offers always came with the price folded inside them, like a letter baked into a loaf.","“Two stones,” she said, warming her hands at a fire that was mostly smoke. “Two stones is a mile of shoreline. A mile of shoreline is a harbour toll. Brackwater would pay us to forget we counted.”"]},
+ c2:{t:"Low Water",r:"chapter"},
+ s3:{t:"Crossing",r:"scene",w:3120,st:"draft",pov:"ines",cast:["tamsin"],where:"flats",when:14.4,wl:"Y.T. 14, spring",syn:"The cart crosses the flats on the one tide that allows it."},
+ s4:{t:"The drowned bell",r:"scene",w:2260,st:"draft",pov:"ines",where:"flats",when:14.45,wl:"Y.T. 14, spring",syn:"A church bell under the salt, still ringing at low water."},
+ c3:{t:"What the Map Forgot",r:"chapter"},
+ s5:{t:"Ink and salt",r:"scene",w:1740,st:"idea",pov:"ines",where:"flats",when:14.6,wl:"Y.T. 14, late spring",syn:"Ines redraws the coast and realises who moved the stones."},
+ x1:{t:"Alt opening: the bell first",r:"scene",w:1310,st:"draft",ex:true,pov:"ines",where:"flats",syn:"An earlier take that opened the book on the drowned bell."},
+ p2:{t:"Brackwater",r:"part"},
+ c4:{t:"Brackwater",r:"chapter"},
+ s6:{t:"Harbour toll",r:"scene",w:2050,st:"draft",pov:"ines",cast:["tamsin"],where:"brack",when:15.0,wl:"Y.T. 15, midsummer",syn:"The toll-house clerk already knows their names."},
+ s7:{t:"A room above the chandlery",r:"scene",w:2380,st:"idea",pov:"tamsin",where:"brack",when:15.05,wl:"Y.T. 15, midsummer",syn:"Tamsin meets her buyer and doesn’t tell Ines."},
+ c5:{t:"The Archivist",r:"chapter"},
+ s8:{t:"Stacks",r:"scene",w:2900,st:"draft",pov:"archivist",cast:["ines"],where:"brack",when:15.3,wl:"Y.T. 15, late summer",syn:"The Archivist shows Ines the survey that came before hers."},
+ m2:{t:"Tidewater",k:"ms",sub:"Prequel novella · draft 1",levels:["Chapter","Scene"],c:"var(--ms2)"},
+ t1:{t:"The Year the Sea Came In",r:"chapter"},
+ ts1:{t:"Flood night",r:"scene",w:2640,st:"revised",pov:"ines",where:"brack",when:3.1,wl:"Y.T. 3, the flood",syn:"Nine-year-old Ines on the night the lower city drowned.",body:["The sea came in at night, which Ines would later think was the only courtesy it showed them.","She was nine. She remembered the sound before the water: every bell in Brackwater ringing at once, and none of them in time."]},
+ ts2:{t:"Ines, age nine",r:"scene",w:1820,st:"draft",pov:"ines",where:"brack",when:3.3,wl:"Y.T. 3, after",syn:"Her father starts teaching her to count stones."},
+ t2:{t:"Apprentice",r:"chapter"},
+ ts3:{t:"First chain-line",r:"scene",w:2450,st:"draft",pov:"ines",cast:["archivist"],where:"flats",when:7.2,wl:"Y.T. 7",syn:"Ines’s first survey, and her first meeting with the Archivist."},
+ fC:{t:"Characters",k:"f"},
+ ines:{t:"Ines Varga",fac:{ent:"Person",life:"Y.T. −6 → open"},from:-6,body:["Cartographer, thirty-one when the novel opens. Trained under the Royal Survey; quietly dismissed after the Brackwater affair.","Counts things when frightened. Never rounds."]},
+ tamsin:{t:"Tamsin Holt",fac:{ent:"Person",life:"Y.T. −2 → open"},from:-2,body:["Carter, smuggler, occasional liar. Speaks five languages badly and one perfectly, and won’t say which."]},
+ archivist:{t:"The Archivist",fac:{ent:"Person",life:"undated"},body:["Keeper of the Brackwater stacks. Age, name and allegiance deliberately undated."]},
+ fP:{t:"Places",k:"f"},
+ flats:{t:"The Salt Flats",fac:{ent:"Place"},body:["Forty miles of salt between the hills and the harbour. Crossable on three tides a month."]},
+ brack:{t:"Brackwater",fac:{ent:"Place"},body:["Harbour city, rebuilt after the Great Flood on top of its own drowned streets."]},
+ fH:{t:"History",k:"f"},
+ flood:{t:"The Great Flood",fac:{ev:"Y.T. 3"},from:3,to:3.5,body:["The night the sea took the lower city. Every bell rang at once."]},
+ survey:{t:"Royal Survey of the Flats",fac:{ev:"Y.T. 14 → 15½"},from:14,to:15.5,body:["The Crown’s re-mapping of the flats. Ines’s commission, and the reason the novel starts."]},
+ fX:{t:"Cut & parked",k:"f"},
+ cs1:{t:"Tamsin’s smuggling monologue",w:1240,pov:"tamsin",was:"Cut from The Salt Road, chapter 2. Drag it back into a chapter to restore it.",body:["“You want to know how a cart gets past three toll-houses without paying? You make the toll-houses want you to.”"]}
+};
+for(const n of Object.values(N)){n.k=n.k||"d"}
+const C={m1:["p1","p2"],p1:["c1","c2","c3"],c1:["s1","s2"],c2:["s3","s4"],c3:["s5","x1"],p2:["c4","c5"],c4:["s6","s7"],c5:["s8"],
+ m2:["t1","t2"],t1:["ts1","ts2"],t2:["ts3"],fC:["ines","tamsin","archivist"],fP:["flats","brack"],fH:["flood","survey"],fX:["cs1"]};
+const roots=["m1","m2","fC","fP","fH","fX"];
+let P={};const reparent=()=>{P={};for(const[p,l] of Object.entries(C))for(const c of l)P[c]=p};reparent();
+const collapsed=new Set(["fP","fH"]);
+let panes=[{id:"s1",col:0},{id:"ines",follow:true,col:1}],active=0,follow=true,dragId=null;
+
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=n=>n.toLocaleString("en-US");
+const root=id=>{while(P[id])id=P[id];return id};
+const isMs=id=>N[root(id)].k==="ms";
+const inc=id=>{if(!isMs(id))return false;for(let x=id;x;x=P[x])if(N[x].ex)return false;return true};
+const words=id=>inc(id)?(N[id].w||0)+(C[id]||[]).reduce((a,c)=>a+words(c),0):0;
+const raw=id=>(N[id].w||0)+(C[id]||[]).reduce((a,c)=>a+raw(c),0);
+const walk=(id,f)=>{f(id);(C[id]||[]).forEach(c=>walk(c,f))};
+const under=(a,b)=>{for(let x=a;x;x=P[x])if(x===b)return true;return false};
+const roman=n=>["","I","II","III","IV","V","VI"][n]||n;
+function num(id){const n=N[id];if(!inc(id)||!n.r)return 0;let k=0,out=0;const r=n.r;
+  const scope=r==="scene"?P[id]:root(id);
+  (r==="scene"?(C[scope]||[]):[]).forEach(c=>{if(inc(c)&&N[c].r==="scene"){k++;if(c===id)out=k}});
+  if(r!=="scene")walk(scope,x=>{if(inc(x)&&N[x].r===r){k++;if(x===id)out=k}});return out}
+function label(id){const n=N[id];if(!n||!n.r)return "";const k=num(id);if(!k)return n.r[0].toUpperCase()+n.r.slice(1);
+  return n.r==="part"?"Part "+roman(k):n.r==="chapter"?"Chapter "+k:"Scene "+k}
+const IC={
+ ms:'<svg class="i" viewBox="0 0 16 16"><path d="M3.5 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9.5H5A1.5 1.5 0 0 1 3.5 12zM3.5 12A1.5 1.5 0 0 1 5 10.5h8"/></svg>',
+ f:'<svg class="i" viewBox="0 0 16 16"><path d="M2 4h4l1.5 1.5H14V13H2z"/></svg>',
+ d:'<svg class="i" viewBox="0 0 16 16"><path d="M4 2h5.5L12 4.5V14H4zM6 7.5h4M6 10h4"/></svg>',
+ dx:'<svg class="i" viewBox="0 0 16 16" style="stroke-dasharray:2 1.6"><path d="M4 2h5.5L12 4.5V14H4z"/></svg>',
+ right:'<svg class="i" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M8 3v10"/></svg>',
+ down:'<svg class="i" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 8h12"/></svg>',
+ x:'<svg class="i" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></svg>'};
+
+/* ── binder ── */
+function row(id,d){const n=N[id],kids=C[id]||[],open=!collapsed.has(id),sel=panes[active]&&panes[active].id===id;
+  const ms=isMs(id),ex=ms&&!inc(id),icon=n.k==="ms"?IC.ms:n.k==="f"?IC.f:ex?IC.dx:IC.d;
+  const k=n.r==="chapter"?num(id):0,w=ms?words(id):0;
+  let marks="";if(n.fac&&n.fac.ent)marks+='<i class="fx"></i>';if(n.fac&&n.fac.ev)marks+='<i class="fx ev"></i>';
+  let h=`<div class="row${n.k==="ms"?" ms":""}${ex?" ex":""}${sel?" sel":""}" style="--ind:${8+d*14}px;--c:${n.c||"inherit"}" data-id="${id}" data-open="${id}" draggable="true">
+   <span class="tw" data-tw="${kids.length?id:""}">${kids.length?(open?"▾":"▸"):""}</span>${icon}${k?`<span class="n">${k}</span>`:""}<span class="t">${esc(n.t)}</span>${marks}${w?`<span class="w">${fmt(w)}</span>`:""}</div>`;
+  if(open)h+=kids.map(c=>row(c,d+1)).join("");return h}
+function renderTree(){document.getElementById("tree").innerHTML=
+  `<div class="sec">Manuscripts<button class="add">+ New</button></div>`+roots.filter(r=>N[r].k==="ms").map(r=>row(r,0)).join("")+
+  `<div class="sec" data-droproot="1">Notes<button class="add">+ New</button></div>`+roots.filter(r=>N[r].k!=="ms").map(r=>row(r,0)).join("")}
+
+/* ── panes ── */
+function crumb(id){if(id==="timeline")return "<b>Timeline</b> · whole project";const ch=[];for(let x=id;x;x=P[x])ch.unshift(x);
+  return ch.map((x,i)=>i===ch.length-1?`<b>${esc(N[x].t)}</b>`:esc(N[x].t)).join(" › ")}
+const pill=st=>st?`<span class="pill s-${st}">${st}</span>`:"";
+function card(id){const n=N[id],ex=!inc(id)&&isMs(id),k=n.r==="scene"?num(id):0;
+  return `<div class="sc${ex?" ex":""}" data-open="${id}"><h4>${k?k+". ":""}${esc(n.t)}</h4><p>${esc(n.syn||(C[id]?(C[id].length+" "+(C[id].length===1?"item":"items")):""))}</p>
+  <div class="m"><span>${n.pov?esc(N[n.pov].t):ex?"excluded":""}</span>${n.w?`<span>${fmt(n.w)}</span>`:""}${pill(n.st)}</div></div>`}
+function outline(ms){const m=N[ms];let sc=0,ch=0;walk(ms,x=>{if(inc(x)){if(N[x].r==="scene")sc++;if(N[x].r==="chapter")ch++}});
+  const sec=id=>{const n=N[id];
+    if(n.r==="part")return `<div class="partH" data-open="${id}">${label(id)} · ${esc(n.t)}</div>`+(C[id]||[]).map(sec).join("");
+    if(n.r==="chapter")return `<div class="chH" data-open="${id}">${label(id)} · ${esc(n.t)} <span>${fmt(words(id))} words</span></div><div class="cards">${(C[id]||[]).map(card).join("")}</div>`;
+    return `<div class="cards" style="margin-top:8px">${card(id)}</div>`};
+  return `<div class="doc wide"><div class="kick">${esc(m.sub)}</div><h1 class="dt">${esc(m.t)}</h1>
+  <div class="stats"><span><b>${fmt(words(ms))}</b> words</span><span><b>${ch}</b> chapters</span><span><b>${sc}</b> scenes</span><span>Levels: ${m.levels.join(" › ")}</span></div>
+  ${(C[ms]||[]).map(sec).join("")}</div>`}
+function scene(id){const n=N[id],ms=N[root(id)],ex=!inc(id);
+  const body=n.body?n.body.map(p=>`<p>${esc(p)}</p>`).join(""):`<p class="syn">No prose in the mockup for this scene. Synopsis: ${esc(n.syn||"")}</p>`;
+  return `<div class="doc"><div class="kick">${esc(ms.t)} · ${label(P[id])} · ${ex?"excluded":label(id)}</div>
+  ${ex?`<div class="banner">Excluded: kept in place, but not counted, exported or shown to beta readers.<button class="lnk" data-act="inc" data-id="${id}">Include it</button></div>`:""}
+  <h1 class="st">${esc(n.t)}</h1>
+  <div class="chips">${n.pov?`<span class="chip" data-open="${n.pov}" data-beside="1"><em>POV</em>${esc(N[n.pov].t)}</span>`:""}
+   ${n.where?`<span class="chip" data-open="${n.where}" data-beside="1"><em>Where</em>${esc(N[n.where].t)}</span>`:""}
+   ${n.when!=null?`<span class="chip" data-open="timeline" data-beside="1"><em>When</em>${esc(n.wl||"Y.T. "+n.when)}</span>`:""}
+   ${(n.cast||[]).map(c=>`<span class="chip" data-open="${c}" data-beside="1"><em>With</em>${esc(N[c].t)}</span>`).join("")}
+   ${n.st?`<span class="chip">${pill(n.st)}</span>`:""}${n.w?`<span class="chip"><em>Words</em>${fmt(n.w)}</span>`:""}
+   ${ex?"":`<button class="chip lnk" data-act="exc" data-id="${id}">Exclude</button>`}</div>
+  <div class="prose" contenteditable="true" spellcheck="false">${body}</div></div>`}
+function container(id){const n=N[id];
+  return `<div class="doc wide"><div class="kick">${esc(N[root(id)].t)} · ${label(id)} · ${fmt(words(id))} words</div><h1 class="dt">${esc(n.t)}</h1>
+  ${n.epi?`<div class="epi prose" contenteditable="true">${n.epi.map(p=>`<p>${esc(p)}</p>`).join("")}</div>`:""}
+  <div class="cards">${(C[id]||[]).map(card).join("")}</div></div>`}
+function folder(id){return `<div class="doc wide"><div class="kick">Notes</div><h1 class="dt">${esc(N[id].t)}</h1><div class="cards">${(C[id]||[]).map(card).join("")}</div></div>`}
+function note(id){const n=N[id],f=n.fac||{};const groups={};
+  for(const s of Object.keys(N)){const x=N[s];if(!isMs(s)||!x.r||x.r!=="scene")continue;
+    const hit=x.pov===id?"POV":x.where===id?"setting":(x.cast||[]).includes(id)?"appears":(n.from!=null&&n.to!=null&&x.when>=n.from&&x.when<=n.to&&inc(s))?"during":"";
+    if(hit){const r=root(s);(groups[r]=groups[r]||[]).push([s,hit])}}
+  const ap=Object.entries(groups).map(([r,l])=>`<div class="g"><b style="--c:${N[r].c}"><span class="dot"></span>${esc(N[r].t)}</b>${l.map(([s,h])=>`<a data-open="${s}" data-beside="1">${esc(N[s].t)}<span>${label(P[s])} · ${h}${inc(s)?"":" · excluded"}</span></a>`).join("")}</div>`).join("");
+  return `<div class="doc"><div class="kick">Note · ${esc(N[root(id)].t)}</div>
+  ${n.was?`<div class="banner">${esc(n.was)}</div>`:""}<h1 class="dt">${esc(n.t)}</h1>
+  <div class="chips">${f.ent?`<span class="chip"><em>Entity</em>${esc(f.ent)}</span>`:""}${f.life?`<span class="chip"><em>Lifespan</em>${esc(f.life)}</span>`:""}${f.ev?`<span class="chip"><em>Event</em>${esc(f.ev)}</span>`:""}${n.w?`<span class="chip"><em>Words</em>${fmt(n.w)} · not counted</span>`:""}</div>
+  <div class="prose" contenteditable="true" spellcheck="false">${(n.body||[]).map(p=>`<p>${esc(p)}</p>`).join("")}</div>
+  ${ap?`<div class="ap"><h3>${n.from!=null&&n.to!=null?"Scenes during this event":"Appears in"}, across every manuscript</h3>${ap}</div>`:""}</div>`}
+function timeline(){const lo=-8,hi=16,pc=v=>((v-lo)/(hi-lo)*100).toFixed(2)+"%",wd=(a,b)=>(Math.max(b-a,.25)/(hi-lo)*100).toFixed(2)+"%";
+  const cur=N[panes[active].id];let ax="";for(let y=-8;y<=16;y+=4)ax+=`<span class="${y%8?"mi":""}" style="left:${pc(y)}">${y}</span>`;
+  const msRow=ms=>{const sc=[];walk(ms,x=>{if(inc(x)&&N[x].when!=null)sc.push(x)});if(!sc.length)return "";
+    const a=Math.min(...sc.map(x=>N[x].when)),b=Math.max(...sc.map(x=>N[x].when));
+    return `<div class="tr" style="--c:${N[ms].c}"><div class="l">${esc(N[ms].t)}</div><div class="trk"><div class="bx" data-open="${ms}" style="left:${pc(a-.3)};width:${wd(a-.3,b+.3)}" title="${esc(N[ms].t)}"></div>
+     ${sc.map(x=>`<div class="tk${cur===N[x]?" on":""}" data-open="${x}" title="${esc(N[x].t)}" style="left:${pc(N[x].when)}"></div>`).join("")}</div></div>`};
+  const ev=["flood","survey"].map(e=>`<div class="bx solid" data-open="${e}" title="${esc(N[e].t)}" style="--c:var(--amber);left:${pc(N[e].from)};width:${wd(N[e].from,N[e].to)}"></div>`).join("");
+  const ent=e=>`<div class="tr" style="--c:var(--teal)"><div class="l">${esc(N[e].t)}</div><div class="trk">${N[e].from!=null?`<div class="bx open" data-open="${e}" style="left:${pc(N[e].from)};width:${wd(N[e].from,hi)}"></div>`:`<span style="position:absolute;top:8px;font-size:12px;color:var(--dim)">undated</span>`}</div></div>`;
+  return `<div class="doc wide"><div class="kick">Project timeline · Year of the Tide</div><h1 class="dt">Timeline</h1><div class="tl">
+   <div class="tr axis"><div class="l"></div><div class="trk">${ax}</div></div>
+   <div class="tr h"><div class="l">Events</div><div></div></div><div class="tr"><div class="l">Ribbon</div><div class="trk">${ev}</div></div>
+   <div class="tr h"><div class="l">Manuscripts</div><div></div></div>${msRow("m1")}${msRow("m2")}
+   <div class="tr h"><div class="l">Entities</div><div></div></div>${ent("ines")}${ent("tamsin")}${ent("archivist")}</div>
+   <p class="tlnote">Scenes with a <i>when</i> are events, so they share the notes timeline’s axis. Each tick is a scene; click one to open it. The novel covers eighteen months; Tidewater sits a decade earlier.</p></div>`}
+function body(id){if(id==="timeline")return timeline();const n=N[id];if(!n)return `<div class="doc"><p class="kick">Pick something from the binder, or drop a row here.</p></div>`;
+  if(n.k==="ms")return outline(id);if(n.k==="f")return folder(id);
+  if(isMs(id))return n.r==="scene"?scene(id):container(id);return note(id)}
+/* split grid: up to 3 columns, each column up to 3 stacked panes. panes[] is kept column-major. */
+const MAX=3;
+const cols=()=>[...new Set(panes.map(p=>p.col))].sort((a,b)=>a-b);
+const inCol=c=>panes.filter(p=>p.col===c);
+const spec=()=>cols().map(c=>inCol(c).length).join(",");
+function tidy(keep){const cs=cols();panes.forEach(p=>p.col=cs.indexOf(p.col));
+  panes=panes.map((p,i)=>[p,i]).sort((x,y)=>x[0].col-y[0].col||x[1]-y[1]).map(x=>x[0]);active=Math.max(0,panes.indexOf(keep))}
+function split(i,dir,id){const p=panes[i],q={id,col:p.col};
+  if(dir==="right"){if(cols().length>=MAX)return null;panes.forEach(x=>{if(x.col>p.col)x.col++});q.col=p.col+1;panes.push(q)}
+  else{if(inCol(p.col).length>=MAX)return null;panes.splice(i+1,0,q)}
+  tidy(q);return q}
+function paneHTML(p,i){const nc=cols().length,nr=inCol(p.col).length;
+  return `<section class="pane${i===active?" on":""}" data-pane="${i}">
+   <div class="ph"><span class="crumb">${crumb(p.id)}</span>${p.follow?'<span class="fol">following POV</span>':""}
+   ${nc<MAX?`<button class="ib" title="Split right" data-act="right" data-i="${i}">${IC.right}</button>`:""}
+   ${nr<MAX?`<button class="ib" title="Split down" data-act="down" data-i="${i}">${IC.down}</button>`:""}
+   ${panes.length>1?`<button class="ib" title="Close pane" data-act="close" data-i="${i}">${IC.x}</button>`:""}</div>
+   <div class="pb">${body(p.id)}</div></section>`}
+function renderPanes(){
+  document.getElementById("panes").innerHTML=cols().map(c=>`<div class="col">${panes.map((p,i)=>p.col===c?paneHTML(p,i):"").join("")}</div>`).join("");
+  document.getElementById("tabs").innerHTML=panes.map((p,i)=>`<button class="${i===active?"on":""}" data-tab="${i}">${esc(p.id==="timeline"?"Timeline":N[p.id].t)}</button>`).join("");
+  const s=spec();document.querySelectorAll("#seg button").forEach(b=>b.classList.toggle("on",b.dataset.lay===s))}
+const render=()=>{renderTree();renderPanes()};
+function setActive(i){if(i===active)return;active=i;document.querySelectorAll(".pane").forEach((p,j)=>p.classList.toggle("on",j===i));
+  document.querySelectorAll("#tabs button").forEach((b,j)=>b.classList.toggle("on",j===i));renderTree()}
+function applyFollow(){panes.forEach(p=>{if(p.follow&&!follow)p.follow=false});const a=N[panes[active].id];
+  if(!follow||panes.length<2||!a||!a.pov)return;
+  let t=panes.findIndex((p,i)=>i!==active&&p.follow);if(t<0)t=panes.findIndex((p,i)=>i!==active&&p.id!=="timeline");if(t<0)return;
+  panes[t]={id:a.pov,follow:true,col:panes[t].col}}
+/* mode: null = replace this pane · "right"/"down" = split · "beside" = focus it if open, else split right, else down, else reuse another pane */
+function open(id,pi,mode){if(id!=="timeline"&&!N[id])return;
+  if(mode==="beside"){const e=panes.findIndex(p=>p.id===id);if(e>=0){active=e;render();return}
+    const f=panes.findIndex((p,i)=>i!==pi&&p.follow);if(f>=0){panes[f]={id,col:panes[f].col};active=f;render();return}}
+  if(mode){const q=split(pi,mode==="down"?"down":"right",id)||(mode!=="down"&&split(pi,"down",id))||(mode==="down"&&split(pi,"right",id));
+    if(!q){let u=panes.findIndex((p,i)=>i!==pi&&p.follow);if(u<0)u=panes.findIndex((p,i)=>i!==pi);if(u<0)u=pi;
+      panes[u]={id,col:panes[u].col};active=u;toast("All nine panes are in use, so it opened in an existing pane.")}}
+  else{panes[pi]={id,col:panes[pi].col};active=pi;applyFollow()}render()}
+function closePane(i){const p=panes[i],same=panes.filter(x=>x.col===p.col&&x!==p);
+  const keep=i!==active?panes[active]:(same[0]||panes[i+1]||panes[i-1]);panes.splice(i,1);tidy(keep);render()}
+function setLayout(sp){const old=panes.slice(),keep=panes[active],a=N[keep.id];
+  const defs=[a&&a.pov,"timeline","s1","ines","flats","m1","survey","tamsin","brack","s2"].filter(Boolean),next=[];
+  sp.forEach((n,c)=>{for(let r=0;r<n;r++){const o=old.shift();if(o){o.col=c;next.push(o)}
+    else next.push({id:defs.find(x=>!next.some(p=>p.id===x)&&!old.some(p=>p.id===x))||"timeline",col:c})}});
+  panes=next;active=Math.max(0,panes.indexOf(keep));applyFollow();render()}
+
+let tt;function toast(m){const t=document.getElementById("toast");t.textContent=m;t.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>t.classList.remove("on"),5200)}
+function move(id,target,pos){const n=N[id];
+  if(target===id||(target&&under(target,id)))return;
+  if(n.k==="ms"&&(pos==="in"||(target&&P[target]))){toast("Manuscripts stay at the top level of a project.");return}
+  const wasIn=inc(id),oldRoot=root(id),rw=raw(id),depthRole=!n.r;
+  const from=P[id]?C[P[id]]:roots;from.splice(from.indexOf(id),1);if(P[id]&&!C[P[id]].length)delete C[P[id]];
+  if(pos==="root")roots.push(id);
+  else if(pos==="in"){(C[target]=C[target]||[]).push(id);collapsed.delete(target)}
+  else{const l=P[target]?C[P[target]]:roots;l.splice(l.indexOf(target)+(pos==="after"?1:0),0,id)}
+  reparent();const nowIn=inc(id),r=root(id);let msg="";
+  if(nowIn&&depthRole){let d=-1;for(let x=id;P[x];x=P[x])d++;const lv=N[r].levels;n.r=lv[Math.min(d,lv.length-1)].toLowerCase();
+    msg=` It takes the role “${lv[Math.min(d,lv.length-1)]}” from ${N[r].t}’s level stack.`}
+  if(wasIn&&!nowIn)msg=`Moved out of ${N[oldRoot].t}. ${fmt(rw)} words stop counting and beta readers won’t see it. Nothing is deleted.`;
+  else if(!wasIn&&nowIn)msg=`Now part of ${N[r].t}: counted, exported, and in the next beta snapshot.`+msg+(n.fac?" Its facets come with it.":"");
+  else if(wasIn&&nowIn&&oldRoot!==r)msg=`Moved from ${N[oldRoot].t} to ${N[r].t}, along with its ${fmt(rw)} words.`;
+  if(n.was&&nowIn)delete n.was;if(msg)toast(msg);render()}
+
+/* ── events ── */
+const ws=document.getElementById("v-workspace");
+ws.addEventListener("click",e=>{
+  const tw=e.target.closest("[data-tw]");if(tw&&tw.dataset.tw){const id=tw.dataset.tw;collapsed.has(id)?collapsed.delete(id):collapsed.add(id);renderTree();return}
+  const a=e.target.closest("[data-act]");
+  if(a){const act=a.dataset.act,i=+a.dataset.i;
+    if(act==="close")closePane(i);
+    else if(act==="right"||act==="down")open(panes[i].id,i,act);
+    else if(act==="exc"||act==="inc"){N[a.dataset.id].ex=act==="exc";toast(act==="exc"?"Excluded. It stays where it is, but stops counting and won’t be exported or shown to readers.":"Included again.");render()}
+    return}
+  const tab=e.target.closest("[data-tab]");if(tab){setActive(+tab.dataset.tab);return}
+  const n=e.target.closest(".seg button");if(n){setLayout(n.dataset.lay.split(",").map(Number));return}
+  const o=e.target.closest("[data-open]");if(!o)return;
+  const pe=o.closest("[data-pane]"),pi=pe?+pe.dataset.pane:active;
+  open(o.dataset.open,pi,e.altKey?"down":(e.shiftKey||e.metaKey||e.ctrlKey)?"right":o.dataset.beside==="1"?"beside":null)});
+ws.addEventListener("mousedown",e=>{const pe=e.target.closest("[data-pane]");if(pe&&!e.target.closest("[data-act]"))setActive(+pe.dataset.pane)});
+document.getElementById("follow").addEventListener("change",e=>{follow=e.target.checked;applyFollow();render()});
+const tree=document.getElementById("tree");
+const clr=()=>tree.querySelectorAll(".db,.da,.di,.drop").forEach(x=>x.classList.remove("db","da","di","drop"));
+tree.addEventListener("dragstart",e=>{const r=e.target.closest(".row");if(!r)return;dragId=r.dataset.id;e.dataTransfer.setData("text/plain",dragId);e.dataTransfer.effectAllowed="move"});
+tree.addEventListener("dragover",e=>{if(!dragId)return;const s=e.target.closest("[data-droproot]");clr();
+  if(s){e.preventDefault();s.classList.add("drop");return}
+  const r=e.target.closest(".row");if(!r)return;const t=r.dataset.id;if(t===dragId||under(t,dragId))return;e.preventDefault();
+  const b=r.getBoundingClientRect(),f=(e.clientY-b.top)/b.height;r.classList.add(f<.28?"db":f>.72?"da":"di")});
+tree.addEventListener("dragleave",e=>{if(!tree.contains(e.relatedTarget))clr()});
+tree.addEventListener("drop",e=>{e.preventDefault();const s=e.target.closest("[data-droproot]");const r=e.target.closest(".row");
+  const pos=s?"root":r?(r.classList.contains("db")?"before":r.classList.contains("da")?"after":"in"):null;clr();
+  if(pos&&dragId)move(dragId,r?r.dataset.id:null,pos);dragId=null});
+tree.addEventListener("dragend",()=>{clr();dragId=null});
+const pel=document.getElementById("panes");
+const dz=["dropping","dz-r","dz-b"],dclr=()=>pel.querySelectorAll(".pane").forEach(x=>x.classList.remove(...dz));
+function zone(e,p){const i=+p.dataset.pane,b=p.getBoundingClientRect(),fx=(e.clientX-b.left)/b.width,fy=(e.clientY-b.top)/b.height;
+  return fx>.7&&cols().length<MAX?"right":fy>.7&&inCol(panes[i].col).length<MAX?"down":"here"}
+pel.addEventListener("dragover",e=>{const p=e.target.closest(".pane");if(!p||!dragId)return;e.preventDefault();dclr();
+  p.classList.add({right:"dz-r",down:"dz-b",here:"dropping"}[zone(e,p)])});
+pel.addEventListener("dragleave",e=>{if(!pel.contains(e.relatedTarget))dclr()});
+pel.addEventListener("drop",e=>{const p=e.target.closest(".pane");if(!p||!dragId)return;e.preventDefault();const z=zone(e,p),id=dragId;dragId=null;dclr();
+  open(id,+p.dataset.pane,z==="here"?null:z)});
+const PRE=[[1],[1,1],[1,1,1],[1,2],[2,2],[1,3],[3,3,3]];
+document.getElementById("seg").innerHTML=PRE.map(sp=>{const w=22,h=14,cw=w/sp.length;
+  const r=sp.map((n,c)=>Array.from({length:n},(_,k)=>`<rect x="${(c*cw+.75).toFixed(2)}" y="${(k*h/n+.75).toFixed(2)}" width="${(cw-1.5).toFixed(2)}" height="${(h/n-1.5).toFixed(2)}" rx="1"/>`).join("")).join("");
+  return `<button data-lay="${sp.join(",")}" title="${sp.join(" · ")} pane${sp.length>1||sp[0]>1?"s":""}" aria-label="Layout ${sp.join(" by ")}"><svg viewBox="0 0 22 14" width="22" height="14" style="fill:none;stroke:currentColor;stroke-width:1.2">${r}</svg></button>`}).join("");
+render();
+
+/* phone binder sheet: a static excerpt of the same tree */
+document.getElementById("phoneSheet").insertAdjacentHTML("beforeend",
+  `<div class="sec">Manuscripts</div>`+["m1","p1","c1","s1","s2","c2","m2"].map(id=>{let d=0;for(let x=id;P[x];x=P[x])d++;
+   const n=N[id];return `<div class="row${n.k==="ms"?" ms":""}${id==="s1"?" sel":""}" style="--ind:${8+d*14}px;--c:${n.c||"inherit"}"><span class="tw"></span>${n.k==="ms"?IC.ms:IC.d}<span class="t">${esc(n.t)}</span>${isMs(id)?`<span class="w">${fmt(words(id))}</span>`:""}</div>`}).join("")+
+  `<div class="sec">Notes</div>`+["fC","ines","tamsin"].map(id=>`<div class="row" style="--ind:${id==="fC"?8:22}px">${N[id].k==="f"?IC.f:IC.d}<span class="t">${esc(N[id].t)}</span>${N[id].fac?'<i class="fx"></i>':""}</div>`).join(""));
+
+/* views */
+const V=["workspace","dashboard","phone","design-notes"];
+function show(){const h=location.hash.slice(1);const v=V.includes(h)?h:h.startsWith("n-")?"design-notes":"workspace";
+  V.forEach(x=>{document.getElementById("v-"+x).hidden=x!==v});
+  document.querySelectorAll(".views a").forEach(a=>a.classList.toggle("on",a.dataset.v===v));
+  if(h.startsWith("n-")){const t=document.getElementById(h);if(t)t.scrollIntoView()}}
+addEventListener("hashchange",show);show();
+}
+</script>
+</body>
+</html>
