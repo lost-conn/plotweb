@@ -61,16 +61,15 @@ enum BookPane {
 
 /// Whether the caret is in one of the find panel's own fields.
 ///
-/// The panel's query and replace boxes are raw `<input>`s — rsx gives a raw
-/// element no `onkeydown` prop (see `panes::chapters::focus_inline_input` for
-/// the full list of what it does give one) — so Enter and Shift+Enter are read
-/// off the window listener instead. This is what stops that read taking Enter
+/// The panel's query and replace boxes are raw `<input>`s whose Enter and
+/// Shift+Enter are read off the window listener, written before rinch had an
+/// `onkeydown` element prop (`panes::chapters::inline_title_input` shows the
+/// cross-backend way). This is what stops that read taking Enter
 /// away from the prose editor: the panel only gets the key when it is the thing
 /// being typed into.
 ///
-/// Always `false` on native, where there is no document to ask. That is the same
-/// documented gap the inline chapter-title input has, and it fails safe — Enter
-/// goes to the editor, and the Prev/Next buttons still work.
+/// Always `false` on native, where there is no document to ask. It fails safe —
+/// Enter goes to the editor, and the Prev/Next buttons still work.
 fn find_field_focused() -> bool {
     crate::platform::document()
         .and_then(|d| d.active_element())
@@ -505,10 +504,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 && find_field_focused()
             {
                 // Enter / Shift+Enter cycle the hits, but only from inside the
-                // panel's own fields: a raw `input` gets no `onkeydown` prop
-                // from rsx (see `panes::chapters::focus_inline_input` on why),
-                // and an unscoped Enter here would fire while the author is
-                // typing a paragraph.
+                // panel's own fields — an unscoped Enter here would fire while
+                // the author is typing a paragraph. (rinch's `onkeydown` element
+                // prop would now do this on both backends, as
+                // `panes::chapters::inline_title_input` does; not migrated yet.)
                 event.prevent_default();
                 panes::find::step(state, store, if event.shift_key() { -1 } else { 1 });
             } else if event.key() == "Escape" {

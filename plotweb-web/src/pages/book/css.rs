@@ -2234,6 +2234,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 }
 
 .editor-title-input input {
+    width: 100%;
     border: none !important;
     background: transparent !important;
     box-shadow: none !important;
