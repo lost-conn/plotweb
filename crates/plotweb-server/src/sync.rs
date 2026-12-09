@@ -396,6 +396,30 @@ pub fn canonical_snapshot(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<u8
     load_snapshot(&store, doc_id, manifest.as_ref())
 }
 
+/// A document's heads as its manifest records them (Automerge change hashes for a
+/// `book:` document, [`body_fingerprint`] for a body), or `None` when the store holds
+/// no manifest for it. Read-only, and no document is loaded: what a checkpoint compares
+/// to decide whether a document moved since the last one (phase F, F5).
+pub fn doc_heads(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<String>>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    Ok(read_manifest(&store, doc_id)?.map(|m| m.heads))
+}
+
+/// A document's snapshot bytes together with the heads of that same generation, read
+/// from one manifest so the two cannot disagree. `None` when the store has no copy.
+/// The caller holds the document's lock, so no save sweeps the generation mid-read.
+pub fn snapshot_with_heads(
+    crdt_dir: &Path,
+    doc_id: &str,
+) -> Result<Option<(Vec<u8>, Vec<String>)>, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let manifest = read_manifest(&store, doc_id)?;
+    let heads = manifest.as_ref().map(|m| m.heads.clone()).unwrap_or_default();
+    Ok(load_snapshot(&store, doc_id, manifest.as_ref())?.map(|bytes| (bytes, heads)))
+}
+
 /// Raw key/value access to the canonical store, for data that is not a sync document
 /// (F4's frozen beta copies). Keys under `_`-prefixed roots are never doc ids, so no
 /// sync, sweep or backfill path touches them.

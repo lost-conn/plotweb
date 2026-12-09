@@ -302,6 +302,7 @@ pub async fn delete(
     // Cascade: beta links/feedback/replies, then the book row (was ON DELETE
     // CASCADE in SQLite).
     delete_book_beta_metadata(&state, &id).await;
+    crate::checkpoint::delete_book_history(&state, &id).await;
     let _ = state
         .rhype
         .exec(format!("Book.filter(.uuid == {}).delete()", quote(&id)))

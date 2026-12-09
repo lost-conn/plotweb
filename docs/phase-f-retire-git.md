@@ -19,7 +19,7 @@ four kinds of dependency:
 |---|---|---|
 | **Structure writes go through git** | `routes/{books,chapters,notes,import}.rs` → `apply_cutover_structure` → `structure::read_structure_input` | A REST route writes git, then *re-reads git* to work out the canonical delta. Canonical is downstream of git for every REST structure change. Device (sync) writes go the other way, canonical → git, through `mirror.rs`. |
 | **Metadata reads** | `routes/books.rs` (get/list, `book_word_count`), chapter and note lists (timestamps, word counts), `mcp.rs` (`list_notes` tree, `get_book`), `routes/mod.rs:411` | Titles and order come from canonical; timestamps, word counts and a few fields still come from git. |
-| **Whole surfaces that read git** | `routes/history.rs` (4 of 5 endpoints), `routes/export.rs`, `routes/beta.rs` (the whole reader surface plus pinned commits; canonical since F4), `routes/sync.rs::doc_type_in_book` | No cutover branch at all. These work only because git is current. |
+| **Whole surfaces that read git** | `routes/history.rs` (4 of 5 endpoints; checkpoints since F5), `routes/export.rs`, `routes/beta.rs` (the whole reader surface plus pinned commits; canonical since F4), `routes/sync.rs::doc_type_in_book` | No cutover branch at all. These work only because git is current. |
 | **Git as a path** | `routes/images.rs` (`base_dir()/{book}/images`) | Images are files under the repo directory. Not a git dependency, only a location; it survives as a plain directory. |
 
 ## Decisions (2026-12-09)
@@ -67,7 +67,7 @@ Each slice must leave the system correct whether or not git is still running.
     without reading any bodies. Before, this came from re-extracting git's lagging
     bodies.
   - What's left of the old path: `apply_cutover_structure` (books with no canonical
-    copy yet) and `apply_cutover_restore` (history restore, F5's territory).
+    copy yet) and `apply_cutover_restore` (since F5 only a git restore of a book with no canonical copy yet).
     `read_structure_input` still feeds the mirror, the shadow pass and the reconciler.
 
 - **F3 — Metadata and export reads.** Book get/list, chapter and note lists and gets, the
@@ -105,9 +105,57 @@ Each slice must leave the system correct whether or not git is still running.
     commit but no copy, from git at that commit, and keeps the commit in `pinned_commit`.
     Idempotent, logs `[beta] N pinned link(s): …`. Until it has run for a link, reads fall
     back to git at the commit. **F6 must not start until production logs 0 failed.**
-- **F5 — Checkpoint history.** Record checkpoints where `mirror` commits today, serve the
-  history list, preview, diff and restore from them, and append the frozen git log below the
-  divider.
+- **F5 — Checkpoint history.** A cut-over book's version history is checkpoints of the
+  canonical store (`crate::checkpoint`); `routes/history.rs` reads git only for the archive
+  below the divider.
+  - **A checkpoint** is a rhypedb row `Checkpoint {uuid, book_id, at, label, kind,
+    snapshot}` (the list) pointing at a **snapshot**: the book title and every chapter's
+    id, title, document heads and content hash, in order. Snapshots and contents are
+    content-addressed blobs under `{PLOTWEB_CRDT_DIR}/_history/{book_id}/` (a subdirectory,
+    so the store's flat directory, listed on every save's sweep, does not grow with
+    history). An unchanged chapter costs nothing in the next checkpoint. Ids are
+    `cp-<uuid>`, never confusable with a 40-hex git oid in `{commit}`.
+  - **Deviation: content, not heads alone.** Heads rebuild a `book:` document (Automerge
+    keeps every change) but not a body: bodies are yrs since rinch #190, opened with
+    garbage collection on (`skip_gc` is never set), so deleted text is gone from the
+    document once integrated, and a rebuild (`replace_canonical_from_git`) drops the old
+    history outright. So each checkpoint stores the materialized content of the chapters
+    that changed, beside their heads. Heads stay as the cheap "moved since the last
+    checkpoint?" test (manifest only, no load); after a rebuild the next checkpoint just
+    re-reads that chapter, and older checkpoints are unaffected. A checkpoint whose blobs
+    are missing stays listed and answers 404 "this version is no longer available".
+  - **When:** every canonical write to a cut-over book marks it in `CheckpointQueue` (sync
+    writes in `routes::sync`, and `apply_cutover_body`, `edit_cutover_structure`,
+    `apply_cutover_structure`). `checkpoint::run` records one after 30 s quiet or 5 min of
+    continuous change (the mirror's debounce, but per book, so a burst from any path is
+    one version), skipping one that changes nothing in the manuscript (a note edit).
+    `checkpoint::run_boot` sets the server-wide history epoch, then records a catch-up
+    checkpoint for any book that moved while the in-memory queue was down, or a
+    **baseline** ("Version history begins") for a book with none. Idempotent.
+  - **Labels** are derived from the change ("Edited “One”", "Renamed “A” to “B”; Added
+    “C”", "Deleted …", "Reordered chapters"). **Diffs** compare prose (one line per text
+    block, `line_diff`), against the previous checkpoint or `?against=<cp-id>`; a title-only
+    change is `renamed`. The preview's chapter list carries titles and counts but no
+    bodies (each body is fetched when opened).
+  - **Restore is a forward write**, for checkpoints and git-era commits alike: a checkpoint
+    of the current state first (so undebounced edits survive), then one canonical structure
+    edit setting the chapter list (removed ids returned, deleted chapters come back with
+    their ids), each body through `apply_cutover_body`, the mirror marked, then a "Restored
+    to: …" checkpoint. Document identity (lineage, epoch) is unchanged, so devices merge it.
+    Book settings are not restored. `restore_to_commit` is used only for a book that is not
+    cut over (or has no canonical copy). The mirror now flushes structures before bodies,
+    so a re-added chapter has a git file before its body is written.
+  - **The divider:** the list is checkpoints, newest first, then the git log up to the
+    earlier of the epoch and the book's first checkpoint (`list_commits_until`, now
+    topologically sorted so same-second commits keep their order), with `archived: true`.
+    Later git commits are mirror duplicates and are not listed. Git-era entries preview and
+    diff from git as before. The panel draws "Before <date>" above the first archived
+    entry and hides `cp-` ids.
+  - Deleting a book deletes its checkpoints and `_history/{book_id}/`.
+  - **For F6:** the archive reads (`list_commits_until`, `list_chapters_at_commit`,
+    `get_chapter_at_commit`, `diff_commit`) are what must survive in `plotweb-git`. A book
+    with no repo simply lists no archive. History blobs are uncompressed (git compressed);
+    growth is about one copy of each changed chapter per quiet period.
 - **F6 — Stop writing git.** Back up and tag every repo, disable the mirror, drop the
   `BookStore` writes, and keep `plotweb-git` only as the read-only archive reader for F4's
   conversion (finished by then) and F5's divider. **Irreversible: explicit go-ahead only.**

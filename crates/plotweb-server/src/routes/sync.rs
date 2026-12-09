@@ -351,6 +351,8 @@ fn note_canonical_change(state: &AppState, book_id: &str, doc_id: &str) {
     }
     if let Some(target) = crate::mirror::target_of_doc(doc_id) {
         state.mirror.mark(book_id, doc_id, target);
+        // And version history: one checkpoint once the book goes quiet (F5).
+        state.checkpoints.mark(book_id);
     }
 }
 

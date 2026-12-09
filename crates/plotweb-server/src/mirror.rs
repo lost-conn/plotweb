@@ -131,7 +131,11 @@ impl MirrorQueue {
 /// dropped from the queue rather than retried forever: the shadow pass reports the
 /// resulting difference, which is a better signal than a queue silently growing.
 pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usize {
-    let due = state.mirror.take_due(idle, max_wait);
+    let mut due = state.mirror.take_due(idle, max_wait);
+    // Structures first: a body can only be written into a chapter file git has, and a
+    // chapter brought back by a restore (or created on a device) gets its file from
+    // the structure pass.
+    due.sort_by_key(|(_, _, target)| !matches!(target, Target::Structure));
     let mut written = 0;
 
     for (book_id, doc_id, target) in due {

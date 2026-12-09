@@ -2,7 +2,8 @@
 
 PlotWeb is migrating its **metadata** store (ownership/auth/beta-reader rows)
 from SQLite to [rhypedb](https://github.com/joeleaver/rhypedb). Manuscript
-content, chapters, notes and version history stay in **git** (`crates/plotweb-git`).
+content lives in the canonical store (git is its mirror until phase F6); since F5
+the index of version-history checkpoints is here too (`Checkpoint`).
 
 - [`schema.rhype`](./schema.rhype) — the object schema (5 types: `User`, `Book`,
   `BetaLink`, `BetaFeedback`, `BetaReply`).

@@ -304,13 +304,23 @@ pub fn diff_commit(repo: &Repository, commit_oid: Oid) -> Result<Vec<(String, St
 
 /// Walk commit history from HEAD, returning (oid_hex, message, unix_timestamp).
 pub fn list_commits(repo: &Repository, limit: usize, offset: usize) -> Result<Vec<(String, String, i64)>> {
+    list_commits_until(repo, None, limit, offset)
+}
+
+/// [`list_commits`], keeping only commits made at or before `until` (unix seconds).
+pub fn list_commits_until(
+    repo: &Repository,
+    until: Option<i64>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<(String, String, i64)>> {
     let mut revwalk = repo.revwalk()?;
     revwalk.push_head()?;
-    revwalk.set_sorting(git2::Sort::TIME)?;
+    // Topological as well as by time: commits made within one second (a book and
+    // its first chapter, say) otherwise come out in arbitrary order.
+    revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)?;
 
     let commits: Vec<_> = revwalk
-        .skip(offset)
-        .take(limit)
         .filter_map(|oid| oid.ok())
         .filter_map(|oid| {
             let commit = repo.find_commit(oid).ok()?;
@@ -320,6 +330,9 @@ pub fn list_commits(repo: &Repository, limit: usize, offset: usize) -> Result<Ve
                 commit.time().seconds(),
             ))
         })
+        .filter(|(_, _, at)| until.is_none_or(|until| *at <= until))
+        .skip(offset)
+        .take(limit)
         .collect();
     Ok(commits)
 }

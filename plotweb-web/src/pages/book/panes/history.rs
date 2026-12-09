@@ -8,9 +8,37 @@ use crate::api;
 use super::super::BookPane;
 use super::super::state::BookState;
 
+/// Pair each history entry with the divider to draw above it: "Before <date>" over
+/// the first archived (git-era) entry that follows a checkpoint, dated by the oldest
+/// checkpoint above it. A list with no checkpoints (a book that is not cut over) has
+/// no divider.
+pub(in crate::pages::book) fn with_dividers(
+    commits: Vec<CommitInfo>,
+) -> Vec<(CommitInfo, Option<String>)> {
+    let mut out = Vec::with_capacity(commits.len());
+    let mut oldest_checkpoint: Option<String> = None;
+    let mut drawn = false;
+    for commit in commits {
+        let divider = if commit.archived && !drawn {
+            oldest_checkpoint.as_ref().map(|at| {
+                drawn = true;
+                format!("Before {}", at.get(..10).unwrap_or(at))
+            })
+        } else {
+            None
+        };
+        if !commit.archived {
+            oldest_checkpoint = Some(commit.created_at.clone());
+        }
+        out.push((commit, divider));
+    }
+    out
+}
+
 fn render_history_commit(
     __scope: &mut RenderScope,
     commit: CommitInfo,
+    divider: Option<String>,
     preview_commit: Signal<Option<String>>,
     preview_chapters: Signal<Vec<Chapter>>,
     preview_content: Signal<Option<Chapter>>,
@@ -19,10 +47,16 @@ fn render_history_commit(
     history_diff: Signal<Option<CommitDiff>>,
 ) -> NodeHandle {
     let oid_signal = Signal::new(commit.oid.clone());
-    let short_oid = commit.oid[..7.min(commit.oid.len())].to_string();
+    // A checkpoint's id (`cp-…`) means nothing to an author; a git hash is how the
+    // archive has always been labelled.
+    let short_oid = if plotweb_common::is_checkpoint_id(&commit.oid) {
+        String::new()
+    } else {
+        commit.oid[..7.min(commit.oid.len())].to_string()
+    };
     let is_expanded = move || preview_commit.get().as_deref() == Some(&oid_signal.get());
 
-    rsx! {
+    let card = rsx! {
         div {
             style: "border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm); padding: 12px; margin-bottom: 8px;",
 
@@ -113,6 +147,28 @@ fn render_history_commit(
                 }
             }
         }
+    };
+
+    match divider {
+        None => card,
+        Some(label) => rsx! {
+            div {
+                div {
+                    class: "history-divider",
+                    style: "display: flex; align-items: center; gap: 8px; margin: 16px 0 4px;",
+                    div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
+                    Text { size: "xs", color: "dimmed", {label} }
+                    div { style: "flex: 1; border-top: 1px solid var(--rinch-color-border);" }
+                }
+                Text {
+                    size: "xs",
+                    color: "dimmed",
+                    style: "margin-bottom: 8px;",
+                    "Earlier versions, from the book's archive."
+                }
+                {card}
+            }
+        },
     }
 }
 
@@ -120,10 +176,9 @@ fn render_chapter_diff(
     __scope: &mut RenderScope,
     ch_diff: plotweb_common::ChapterDiff,
 ) -> NodeHandle {
-    // NOTE: this renders the server's raw git line-diff of the stored content
-    // string. Now that content is DocNode JSON, that diff is a JSON line-diff
-    // (functional but not prose-friendly). A prose-aware / CRDT-native diff is
-    // owned by the Phase-3 "CRDT-native history / diff / restore" card.
+    // A checkpoint's diff (phase F, F5) is a prose diff, one line per paragraph. A
+    // git-era entry's is still libgit2's line diff of the stored content, which for
+    // DocNode JSON is a JSON line diff (functional but not prose-friendly).
     // Pre-render all diff lines as HTML
     let mut diff_html = String::new();
     for hunk in &ch_diff.hunks {
@@ -291,10 +346,11 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     Text { color: "dimmed", "No history available." }
                 }
 
-                for commit in history_commits.get() {
+                for (commit, divider) in with_dividers(history_commits.get()) {
                     {render_history_commit(
                         __scope,
                         commit.clone(),
+                        divider.clone(),
                         history_preview_commit,
                         history_preview_chapters,
                         history_preview_content,
@@ -331,5 +387,51 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(oid: &str, at: &str, archived: bool) -> CommitInfo {
+        CommitInfo {
+            oid: oid.into(),
+            message: String::new(),
+            created_at: at.into(),
+            archived,
+        }
+    }
+
+    #[test]
+    fn the_divider_sits_above_the_first_archived_entry() {
+        let list = vec![
+            entry("cp-b", "2026-12-11 10:00:00", false),
+            entry("cp-a", "2026-12-10 09:00:00", false),
+            entry("abc", "2026-12-01 08:00:00", true),
+            entry("def", "2026-11-30 08:00:00", true),
+        ];
+        let dividers: Vec<Option<String>> =
+            with_dividers(list).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(
+            dividers,
+            vec![None, None, Some("Before 2026-12-10".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn no_divider_without_checkpoints() {
+        // A book that is not cut over: plain git log, nothing archived.
+        let legacy = vec![
+            entry("abc", "2026-12-01 08:00:00", false),
+            entry("def", "2026-11-30 08:00:00", false),
+        ];
+        assert!(with_dividers(legacy).iter().all(|(_, d)| d.is_none()));
+        // Only archive entries (no checkpoint above them): nothing to divide.
+        let archive_only = vec![
+            entry("abc", "2026-12-01 08:00:00", true),
+            entry("def", "2026-11-30 08:00:00", true),
+        ];
+        assert!(with_dividers(archive_only).iter().all(|(_, d)| d.is_none()));
     }
 }

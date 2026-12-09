@@ -270,12 +270,25 @@ impl BookStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<plotweb_common::CommitInfo>> {
+        self.list_commits_until(book_id, None, limit, offset).await
+    }
+
+    /// [`Self::list_commits`], counting only commits made at or before `until` (unix
+    /// seconds): the git log listed below a checkpoint history's "before <date>"
+    /// divider (phase F, F5). `offset` and `limit` apply after the cut.
+    pub async fn list_commits_until(
+        &self,
+        book_id: &str,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<plotweb_common::CommitInfo>> {
         let base = self.base_dir.clone();
         let book_id = book_id.to_string();
         tokio::task::spawn_blocking(move || {
             let ms_dir = book::manuscript_dir(&base, &book_id);
             let git_repo = git2::Repository::open(&ms_dir)?;
-            let raw = repo::list_commits(&git_repo, limit, offset)?;
+            let raw = repo::list_commits_until(&git_repo, until, limit, offset)?;
             Ok(raw
                 .into_iter()
                 .map(|(oid, message, timestamp)| {
@@ -285,6 +298,7 @@ impl BookStore {
                         oid,
                         message,
                         created_at: dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+                        archived: false,
                     }
                 })
                 .collect())
