@@ -456,6 +456,11 @@ pub const EDITOR_CSS: &str = r#"
     display: flex;
     align-items: center;
     gap: 12px;
+    /* Grow into the row so the inline title input below can take the width;
+       shrink-wrapped, the input sat at its intrinsic ~20ch and clipped any
+       longer chapter title. */
+    flex: 1;
+    min-width: 0;
 }
 
 .toolbar {
