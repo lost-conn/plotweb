@@ -90,6 +90,46 @@ export async function addChapter(page: Page, title: string) {
 }
 
 /**
+ * Chapter titles as the chapters pane lists them, in order.
+ *
+ * `span.t` rather than `.t`: a row being renamed — and the draft row "Add
+ * chapter" appends — swaps its title for the `#chapter-inline-title` input,
+ * which also carries the `t` class.
+ */
+export async function chapterPaneTitles(page: Page): Promise<string[]> {
+  const titles = await page.locator(".chapter-rows .crow span.t").allTextContents();
+  return titles.map((t) => t.trim());
+}
+
+/**
+ * The chapters-pane row whose title is exactly `title`. Exact on purpose: specs
+ * that count rows are looking for a title drawn twice, and a substring match
+ * would also count "Chapter One" in "Chapter One Revisited".
+ */
+export function chapterRow(page: Page, title: string) {
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return page.locator(".chapter-rows .crow", {
+    has: page.locator("span.t", { hasText: new RegExp(`^\\s*${escaped}\\s*$`) }),
+  });
+}
+
+/**
+ * Delete a chapter from the chapters pane: the row's red trash action, then
+ * the "Delete" button of the confirm dialog it opens. The row's actions are
+ * [rename, delete] and only fade in on hover, so hover the row first.
+ */
+export async function deleteChapterFromPane(page: Page, title: string) {
+  const row = chapterRow(page, title);
+  await row.hover();
+  await row.locator(".acts .rinch-action-icon").last().click();
+  // `.rinch-modal`, not `__body`: the "Delete "…"?" title sits in the header.
+  const dialog = page.locator(".rinch-modal:visible", { hasText: `Delete "${title}"?` });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(row).toHaveCount(0);
+}
+
+/**
  * Open the Notes pane from the book sidebar.
  *
  * The sidebar "Notes" section header (`.pw-section-header`, renamed from
