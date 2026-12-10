@@ -6,8 +6,10 @@
 //!   move out of the deleted subtree or a move into it), sync in random partial pairs,
 //!   then merge everything in random orders. Every replica materialises the identical
 //!   tree, every node ever created appears exactly once (nothing is ever lost: deleted
-//!   nodes are in the trash), there are no cycles, and no node moved into a subtree
-//!   that was concurrently deleted ends up deleted. Every local move `validate_move`
+//!   nodes are in the trash), there are no cycles, and every node moved or created into
+//!   a subtree concurrently with its deletion is rescued to the notes root, whichever
+//!   side had made more writes (rescue reads the delete's recorded `took`, never
+//!   counters). Every local move `validate_move`
 //!   accepts lands exactly as made — parent and index — in the writer's own tree, with
 //!   nothing else moving (`checked_move`), however many undone moves the replicas have
 //!   piled up.
@@ -799,14 +801,18 @@ enum Step {
         child: Index,
     },
     /// One replica deletes a node while another, having the same view, moves some
-    /// node from outside its subtree into it: the moved node must not end up deleted
-    /// (it reappears at the notes root, recovered, with its own subtree).
+    /// node from outside its subtree into it (or creates one there): the moved node
+    /// must not end up deleted (it reappears at the notes root, recovered, with its own
+    /// subtree) — whichever side made more writes first.
     DeleteVsMoveInto {
         first: Index,
         second: Index,
         node: Index,
         mover: Index,
         target: Index,
+        create: bool,
+        deleter_extra: usize,
+        mover_extra: usize,
     },
     /// Two replicas each move one of a pair under the other — the classic concurrent
     /// cycle, made common rather than left to chance.
@@ -834,7 +840,11 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (i(), i()).prop_map(|(from, to)| Step::Sync { from, to }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, a, b)| Step::Cross { first, second, a, b }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, node, child)| Step::DeleteVsMove { first, second, node, child }),
-        1 => (i(), i(), i(), i(), i()).prop_map(|(first, second, node, mover, target)| Step::DeleteVsMoveInto { first, second, node, mover, target }),
+        1 => ((i(), i(), i(), i(), i()), (prop::bool::weighted(0.3), 0usize..6, 0usize..6)).prop_map(
+            |((first, second, node, mover, target), (create, deleter_extra, mover_extra))| Step::DeleteVsMoveInto {
+                first, second, node, mover, target, create, deleter_extra, mover_extra,
+            }
+        ),
     ]
 }
 
@@ -1063,6 +1073,12 @@ fn check_tree(p: &Project, tree: &Tree) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Whether a new leaf fits under `parent` without going past the depth limit.
+fn validate_depth_ok(tree: &Tree, parent: &NodeId) -> bool {
+    tree.level(parent.as_str())
+        .is_some_and(|l| l < plotweb_common::tree::MAX_DEPTH)
+}
+
 /// A small deterministic shuffle, so merge orders come from the generated seed.
 fn shuffled(n: usize, mut seed: u64) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
@@ -1133,7 +1149,7 @@ proptest! {
                         }
                     }
                 }
-                Step::DeleteVsMoveInto { first, second, node, mover, target } => {
+                Step::DeleteVsMoveInto { first, second, node, mover, target, create, deleter_extra, mover_extra } => {
                     let (r1, r2) = (first.index(n), second.index(n));
                     if r1 == r2 {
                         continue;
@@ -1156,13 +1172,34 @@ proptest! {
                         .map(|p| p.record.id.clone())
                         .filter(|m| !inside.contains(m) && !tree.subtree(m.as_str()).contains(&into))
                         .collect();
-                    if outside.is_empty() {
-                        continue;
+                    // Unrelated writes first, so either side's counters can be far ahead.
+                    for (r, extra) in [(r1, *deleter_extra), (r2, *mover_extra)] {
+                        for e in 0..extra {
+                            let fresh = format!("r{r}s{k}x{e}");
+                            let mut rec = NodeRecord::new(fresh.as_str(), Kind::Node);
+                            rec.title = fresh.clone();
+                            replicas[r].create_at(rec, &NodeId::notes_root(), usize::MAX).unwrap();
+                        }
                     }
-                    let moved = mover.get(&outside).clone();
-                    if !checked_move(&mut replicas[r2], &moved, &into, 0)? {
-                        continue;
-                    }
+                    let moved = if *create || outside.is_empty() {
+                        // Created inside instead (refused only if it would be too deep).
+                        let fresh = NodeId::from(format!("r{r2}s{k}in"));
+                        let mut rec = NodeRecord::new(fresh.as_str(), Kind::Node);
+                        rec.title = fresh.to_string();
+                        if !validate_depth_ok(&replicas[r2].tree(), &into) {
+                            continue;
+                        }
+                        if let Err(e) = replicas[r2].create_at(rec, &into, 0) {
+                            return Err(TestCaseError::fail(format!("creating {fresh} in {into}: {e}")));
+                        }
+                        fresh
+                    } else {
+                        let moved = mover.get(&outside).clone();
+                        if !checked_move(&mut replicas[r2], &moved, &into, 0)? {
+                            continue;
+                        }
+                        moved
+                    };
                     let carried: Vec<NodeId> = replicas[r2].tree().subtree(moved.as_str());
                     replicas[r1].delete_subtree(&doomed).unwrap();
                     let mut copy = Project::load(&replicas[r2].save()).unwrap();

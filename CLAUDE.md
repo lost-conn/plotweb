@@ -24,19 +24,25 @@ tree queries, `validate_move`) and `plotweb-crdt::project` (the `project:{id}` A
 `project_from_book`, `legacy_view`, `apply_legacy_edit`) exist for phase P
 (`docs/phase-p-projects.md`) but **nothing calls them yet**: no route, sync path, MCP tool or UI.
 Rules that hold for any future caller: no key under `nodes` is ever deleted (deleting moves the
-node to the `~trash` virtual root; descendants follow in the materialised tree only, except a
-node whose own `loc` counter is ≥ the delete's: it was moved in concurrently, so it reappears at
-the notes root flagged `Recovery::ParentDeleted`, and restoring the deleted node takes it back
-there, never shown twice; writers must keep refusing moves into the trash's subtrees); every
+node to the `~trash` virtual root and records its `took`, the ids of its materialised subtree at
+that moment; descendants follow in the materialised tree only, except a node under a trashed node
+that is not in its `took`: it was moved or created in concurrently, so it reappears at the notes
+root flagged `Recovery::ParentDeleted` (exact, never decided by counters), and restoring the
+deleted node takes it back there, never shown twice; `took` is written only by a delete and kept
+through every other write; writers must keep refusing moves into the trash's subtrees); every
 structural write first *settles* undone moves (re-writes each undone or `NoFallback` node's
-`loc` to where it is shown, same change), because the tree keeps only winning locs and a later
-write could otherwise revive an undone move; `move_to`/`create_at` refuse with `DidNotLand` if
-the result is not exactly what was asked; every
-written `pos` key is salted with the writer's actor, so a write never re-keys a neighbour; the
-key grammar, `MAX_KEY_LEN`, `MAX_DEPTH` and `MAX_COUNTER` are frozen format; an unreadable
-winning `loc` is flagged (`Recovery::UnreadableLocation`) and never written over;
-`project_from_book` repairs a damaged book (`normalize_book`, every fix reported) and writes a
-deterministic seed (actor from the book id, time 0), but P2 must still create a project once
+`loc` to where it is shown, same change, **reusing the undone move's stamp** so a settle never
+outranks a later real move), because the tree keeps only winning locs and a later write could
+otherwise revive an undone move; `move_to`/`create_at`/`restore` refuse with `DidNotLand` and
+`apply_legacy_edit` with `LegacyRefusal::DidNotLand` if the result is not exactly what was asked
+(rolled back); every written `pos` key is salted with the writer's actor, so a write never
+re-keys a neighbour; the loc JSON, the key grammar, `MAX_KEY_LEN`, `MAX_DEPTH`, `MAX_COUNTER` and
+the `took` field (JSON id array, read as the union of conflicting values) are frozen format
+(client schema 2); an unreadable winning `loc` is flagged (`Recovery::UnreadableLocation`) and
+never written over implicitly, though a user move or delete of that node replaces it; counter
+saturation is a hostile-peer-only degradation (still convergent); `project_from_book` repairs a
+damaged book (`normalize_book`, every fix reported) and writes a deterministic seed (actor from
+the book id, time 0), but P2 must still create a project once
 and never re-project over an existing one. Property tests in `crates/plotweb-common/tests/tree_props.rs` and
 `crates/plotweb-crdt/tests/project_props.rs` (`PROPTEST_CASES=N` for more cases).
 

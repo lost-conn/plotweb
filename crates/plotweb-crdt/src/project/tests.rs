@@ -722,37 +722,40 @@ fn concurrent_inserts_at_one_spot_never_tie() {
 }
 
 #[test]
-fn an_unreadable_winning_loc_is_flagged_and_never_overwritten() {
+fn an_unreadable_winning_loc_is_flagged_left_alone_and_replaced_only_by_the_user() {
     let mut p = project();
     // A newer build moves n3 with a loc this build cannot read, and a stamp above
     // everything here.
     let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
     let n3 = get_obj(p.doc(), &nodes, "n3").unwrap();
-    p.doc_mut()
-        .put(
-            &n3,
-            "loc",
-            r#"{"parent":"n1","pos":{"v2":"V"},"stamp":{"counter":40,"actor":"ff"}}"#,
-        )
-        .unwrap();
+    let newer = r#"{"parent":"n1","pos":{"v2":"V"},"stamp":{"counter":40,"actor":"ff"}}"#;
+    p.doc_mut().put(&n3, "loc", newer).unwrap();
     let tree = p.tree();
     assert_eq!(
         tree.recovered().get("n3"),
         Some(&Recovery::UnreadableLocation)
     );
     assert_eq!(p.next_stamp().counter, 41, "its counter still counts");
-    assert_eq!(
-        p.move_to(&id("n3"), &id(NOTES_ROOT), 0),
-        Err(ProjectError::Move(MoveRefusal::UnreadableLocation))
-    );
-    assert_eq!(
-        p.delete_subtree(&id("n3")),
-        Err(ProjectError::Move(MoveRefusal::UnreadableLocation))
-    );
     assert!(matches!(check_legacy(&p), Err(LegacyRefusal::Unreadable(n)) if n == "n3"));
 
+    // Nothing rewrites it implicitly: other writes (which settle) leave it alone.
+    p.move_to(&id("n4"), &id(NOTES_ROOT), 0).unwrap();
+    assert_eq!(raw_locs(p.doc(), &n3), [newer]);
+
+    // But the user may move it — or delete it — and that writes a fresh loc over it.
+    let mut moved = reload(&mut p);
+    moved.move_to(&id("n3"), &id("n1"), 0).unwrap();
+    let tree = moved.tree();
+    assert_eq!(tree.parent("n3"), Some(&id("n1")));
+    assert!(!tree.record("n3").unwrap().loc_unreadable);
+    assert!(tree.recovered().is_empty());
+    let mut deleted = reload(&mut p);
+    deleted.delete_subtree(&id("n3")).unwrap();
+    assert!(deleted.tree().is_deleted("n3"));
+
     // A counter past the safe range is unreadable too, and does not poison the next
-    // stamp.
+    // stamp. (A hostile peer can keep writing such values; they rank above every real
+    // stamp, so its concurrent writes win — convergent, but only that peer's way.)
     let mut p = project();
     let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
     let n4 = get_obj(p.doc(), &nodes, "n4").unwrap();
@@ -766,6 +769,17 @@ fn an_unreadable_winning_loc_is_flagged_and_never_overwritten() {
     p.doc_mut().put(&n4, "loc", huge.to_json()).unwrap();
     assert!(p.tree().record("n4").unwrap().loc_unreadable);
     assert_eq!(p.next_stamp().counter, 2);
+    // A float counter likewise; and the user can still delete the node.
+    p.doc_mut()
+        .put(
+            &n4,
+            "loc",
+            r#"{"parent":"n1","pos":"W","stamp":{"counter":1.5,"actor":"ff"}}"#,
+        )
+        .unwrap();
+    assert!(p.tree().record("n4").unwrap().loc_unreadable);
+    p.delete_subtree(&id("n4")).unwrap();
+    assert!(p.tree().is_deleted("n4"));
 }
 
 #[test]
@@ -1183,36 +1197,47 @@ fn deleting_the_node_an_undone_move_named_does_not_take_that_node_with_it() {
 }
 
 #[test]
-fn a_settle_racing_a_real_move_of_the_node_converges() {
-    // Both replicas see n1's move undone. a settles it (creating a note does); b, at
-    // the same time, moves n1 into the manuscript for real (settling it too, then
-    // moving it). The two values of n1's loc are ranked by stamp like any two moves.
-    let (mut a, mut b) = with_an_undone_move();
-    let mut x = NodeRecord::new("x", Kind::Node);
-    x.title = "X".into();
-    a.create_at(x, &id(NOTES_ROOT), 0).unwrap();
-    assert_eq!(
-        a.tree()
-            .record("n1")
-            .unwrap()
-            .loc
-            .as_ref()
-            .unwrap()
-            .parent
-            .as_str(),
-        NOTES_ROOT
-    );
-    b.move_to(&id("n1"), &id(BOOK), 0).unwrap();
-    let settle = a.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
-    let real = b.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
-    converge(&mut a, &mut b);
+fn a_settle_never_outranks_a_later_real_move() {
+    // Both replicas see n1's move (under n3, stamp M) undone. b then deliberately moves
+    // n1 into the manuscript (a stamp above M); a, at the same time, makes an unrelated
+    // write whose settle rewrites n1 where it is shown. b's move wins, whichever of the
+    // two actors sorts higher.
+    for a_sorts_higher in [false, true] {
+        let (mut a, mut b) = with_an_undone_move();
+        let (lo, hi) = (
+            ActorId::from(&[0x01; 16][..]),
+            ActorId::from(&[0xfe; 16][..]),
+        );
+        let (actor_a, actor_b) = if a_sorts_higher { (hi, lo) } else { (lo, hi) };
+        a.doc_mut().set_actor(actor_a);
+        b.doc_mut().set_actor(actor_b);
+        let undone = a.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
 
-    let tree = a.tree();
-    let expected = if real > settle { BOOK } else { NOTES_ROOT };
-    assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(expected));
-    assert!(tree.undone().is_empty() && tree.recovered().is_empty());
-    assert_eq!(tree.len(), a.node_ids().len(), "every node once");
-    assert_eq!(tree.parent("n3"), Some(&id("n2")));
+        b.move_to(&id("n1"), &id(BOOK), 0).unwrap();
+        let mut x = NodeRecord::new("x", Kind::Node);
+        x.title = "X".into();
+        a.create_at(x, &id(NOTES_ROOT), 0).unwrap();
+        let settled = a.tree().record("n1").unwrap().loc.clone().unwrap();
+        assert_eq!(
+            settled.parent.as_str(),
+            NOTES_ROOT,
+            "settled where it is shown"
+        );
+        assert_eq!(settled.stamp, undone, "with the undone move's stamp");
+        let real = b.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
+        assert!(real.counter > undone.counter);
+        converge(&mut a, &mut b);
+
+        let tree = a.tree();
+        assert_eq!(
+            tree.parent("n1").map(NodeId::as_str),
+            Some(BOOK),
+            "the real move wins (a sorts higher: {a_sorts_higher})"
+        );
+        assert!(tree.undone().is_empty() && tree.recovered().is_empty());
+        assert_eq!(tree.len(), a.node_ids().len(), "every node once");
+        assert_eq!(tree.parent("n3"), Some(&id("n2")));
+    }
 }
 
 #[test]
@@ -1284,8 +1309,8 @@ fn a_legacy_edit_settles_undone_moves_without_going_stale() {
 fn settling_a_node_undone_back_into_the_trash_keeps_what_was_rescued_from_it() {
     // The third shape proptest found, written directly: n3's winning loc is a move
     // under n1 (counter 5) that is undone — n1 sits under n3 (counter 4) — so n3 is
-    // back in the trash, its prev, with n1 and n1's children under it. n2 was moved
-    // under n4 at counter 7, after that: rescued to the notes root.
+    // back in the trash, its prev, with n1 and n1's children under it. Its delete took
+    // n3, n1 and n4; n2 was moved under n4 concurrently: rescued to the notes root.
     let mut p = project();
     let at = |parent: &str, counter: u64, prev: &str| Loc {
         parent: id(parent),
@@ -1302,23 +1327,166 @@ fn settling_a_node_undone_back_into_the_trash_keeps_what_was_rescued_from_it() {
     p.write_loc(&id("n1"), &at("n3", 4, NOTES_ROOT)).unwrap();
     p.write_loc(&id("n3"), &at("n1", 5, TRASH_ROOT)).unwrap();
     p.write_loc(&id("n2"), &at("n4", 7, "n1")).unwrap();
+    let n3 = p.node_obj(&id("n3")).unwrap();
+    write_took(p.doc_mut(), &n3, &[id("n1"), id("n3"), id("n4")].into()).unwrap();
     let before = p.tree();
     assert_eq!(ids(before.trash()), ["n3"]);
     assert_eq!(before.undone().len(), 1);
     assert_eq!(before.recovered().get("n2"), Some(&Recovery::ParentDeleted));
     let none = BTreeSet::new();
 
-    // Settling n3 keeps its stamp (it is the delete's counter n2's rescue is decided
-    // against), so n2 stays rescued and nothing visible changes.
+    // Settling n3 rewrites only its loc, with the undone move's stamp; its `took` is a
+    // field of its own, so n2 stays rescued and nothing visible changes.
     let mut x = NodeRecord::new("x", Kind::Node);
     x.title = "X".into();
     p.create_at(x, &id(NOTES_ROOT), 0).unwrap();
     let after = p.tree();
     let settled = after.record("n3").unwrap().loc.clone().unwrap();
     assert_eq!(settled.parent.as_str(), TRASH_ROOT);
-    assert_eq!(settled.stamp.counter, 5);
+    assert_eq!(settled.stamp, at("n1", 5, TRASH_ROOT).stamp);
+    assert_eq!(
+        after.record("n3").unwrap().took,
+        before.record("n3").unwrap().took
+    );
     assert!(after.undone().is_empty());
     assert_eq!(after.recovered().get("n2"), Some(&Recovery::ParentDeleted));
     let skip: BTreeSet<NodeId> = [id("x")].into();
     assert_eq!(layout(&before, &none), layout(&after, &skip));
+}
+
+fn three_replicas() -> [Project; 3] {
+    let bytes = project().save();
+    [(); 3].map(|_| Project::load(&bytes).unwrap())
+}
+
+#[test]
+fn a_delete_records_what_it_took() {
+    let mut p = project();
+    let took = p.delete_subtree(&id("n1")).unwrap();
+    let want: BTreeSet<NodeId> = [id("n1"), id("n2"), id("n4")].into();
+    assert_eq!(took.iter().cloned().collect::<BTreeSet<_>>(), want);
+    assert_eq!(p.tree().record("n1").unwrap().took.as_ref(), Some(&want));
+    // A restore, and any later write, keep it; a re-delete replaces it.
+    p.restore(&id("n1")).unwrap();
+    p.move_to(&id("n4"), &id(NOTES_ROOT), 0).unwrap();
+    assert_eq!(p.tree().record("n1").unwrap().took.as_ref(), Some(&want));
+    p.delete_subtree(&id("n1")).unwrap();
+    let again: BTreeSet<NodeId> = [id("n1"), id("n2")].into();
+    assert_eq!(p.tree().record("n1").unwrap().took.as_ref(), Some(&again));
+}
+
+#[test]
+fn concurrent_deletes_of_one_node_take_the_union_of_what_each_saw() {
+    // a deletes n1 after moving n3 into it; b deletes n1 after moving n4 out of it.
+    // Every node either deleter saw in n1 goes to the trash with it; nothing rescued.
+    let (mut a, mut b) = replicas();
+    a.move_to(&id("n3"), &id("n1"), 0).unwrap();
+    a.delete_subtree(&id("n1")).unwrap();
+    b.move_to(&id("n4"), &id(NOTES_ROOT), 0).unwrap();
+    b.delete_subtree(&id("n1")).unwrap();
+    converge(&mut a, &mut b);
+    let tree = a.tree();
+    let took = tree.record("n1").unwrap().took.clone().unwrap();
+    assert_eq!(took, [id("n1"), id("n2"), id("n3"), id("n4")].into());
+    assert!(tree.is_deleted("n3") && tree.is_deleted("n2"));
+    assert!(tree.is_live("n4"), "moved out by b");
+    assert!(tree.recovered().is_empty());
+}
+
+#[test]
+fn a_move_into_a_deleted_subtree_is_rescued_even_when_the_deleter_wrote_more() {
+    // a makes many offline writes before deleting n1, so its delete's counter is far
+    // above b's one move of n3 under n2 (inside n1). Counters do not decide: n3 was not
+    // in n1 when a deleted it, so it is rescued.
+    let (mut a, mut b) = replicas();
+    for i in 0..12 {
+        a.move_to(&id("c1"), &id(BOOK), if i % 2 == 0 { 2 } else { 0 })
+            .unwrap();
+    }
+    a.delete_subtree(&id("n1")).unwrap();
+    b.move_to(&id("n3"), &id("n2"), 0).unwrap();
+    let deleted = a.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
+    let moved = b.tree().record("n3").unwrap().loc.clone().unwrap().stamp;
+    assert!(deleted.counter > moved.counter + 5);
+    converge(&mut a, &mut b);
+
+    let tree = a.tree();
+    assert!(tree.is_deleted("n1") && tree.is_deleted("n2") && tree.is_deleted("n4"));
+    assert_eq!(tree.parent("n3").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.recovered().get("n3"), Some(&Recovery::ParentDeleted));
+    assert!(tree.is_live("n3") && !tree.included("n3"));
+}
+
+#[test]
+fn a_restore_undone_back_into_the_trash_still_rescues_what_moved_in() {
+    // c deletes n1 (taking n1, n2, n4). a, not having seen that, moves n3 under n4. b,
+    // having seen the delete, restores n1 under n3. Merged, n1's restore is the later
+    // move and would close a cycle (n1 > n4 > n3 > n1), so it is undone: n1 is shown
+    // in the trash again. n3 was never in what n1's delete took, so it is still rescued.
+    let [mut a, mut b, mut c] = three_replicas();
+    c.delete_subtree(&id("n1")).unwrap();
+    a.move_to(&id("n3"), &id("n4"), 0).unwrap();
+    b.merge(&mut c).unwrap();
+    b.move_to(&id("n1"), &id("n3"), 0).unwrap();
+    assert_eq!(b.tree().parent("n1"), Some(&id("n3")), "b restored it");
+    let mut merged: Vec<Project> = Vec::new();
+    for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let mut sources = [reload(&mut a), reload(&mut b), reload(&mut c)];
+        let mut m = Project::load(&sources[order[0]].save()).unwrap();
+        for &i in &order[1..] {
+            m.merge(&mut sources[i]).unwrap();
+        }
+        merged.push(m);
+    }
+    let tree = merged[0].tree();
+    for m in &merged[1..] {
+        assert_eq!(m.tree(), tree, "every merge order agrees");
+    }
+    assert_eq!(ids(tree.trash()), ["n1"]);
+    assert_eq!(
+        tree.undone()
+            .iter()
+            .map(|u| u.node.as_str())
+            .collect::<Vec<_>>(),
+        ["n1"],
+        "the restore is undone"
+    );
+    assert!(tree.is_deleted("n2") && tree.is_deleted("n4"));
+    assert_eq!(tree.parent("n3").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.recovered().get("n3"), Some(&Recovery::ParentDeleted));
+
+    // A later write settles n1 back into the trash (its `took` untouched): n3 stays
+    // rescued, and nothing visible changes.
+    let mut p = Project::load(&merged[0].save()).unwrap();
+    let mut x = NodeRecord::new("x", Kind::Node);
+    x.title = "X".into();
+    p.create_at(x, &id(NOTES_ROOT), 0).unwrap();
+    let after = p.tree();
+    assert!(after.undone().is_empty());
+    assert_eq!(
+        after
+            .record("n1")
+            .unwrap()
+            .loc
+            .as_ref()
+            .unwrap()
+            .parent
+            .as_str(),
+        TRASH_ROOT
+    );
+    assert_eq!(
+        after.record("n1").unwrap().took,
+        tree.record("n1").unwrap().took
+    );
+    assert_eq!(after.recovered().get("n3"), Some(&Recovery::ParentDeleted));
+    let skip: BTreeSet<NodeId> = [id("x")].into();
+    assert_eq!(layout(&tree, &BTreeSet::new()), layout(&after, &skip));
+
+    // Restoring n1 now puts it back where it was deleted from; n3's loc still names
+    // n4, so it goes back under n4 inside n1, unflagged.
+    p.restore(&id("n1")).unwrap();
+    let tree = p.tree();
+    assert!(tree.recovered().is_empty() && tree.undone().is_empty());
+    assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.parent("n3"), Some(&id("n4")));
 }

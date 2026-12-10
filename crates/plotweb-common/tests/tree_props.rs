@@ -174,18 +174,39 @@ fn loc_strategy(n_nodes: usize) -> impl Strategy<Value = Option<Loc>> {
     )
 }
 
+/// What a delete took: absent, or any subset of the possible ids (rescue reads it only
+/// for nodes the trash holds directly, but every record may carry one).
+fn took_strategy(n_nodes: usize) -> impl Strategy<Value = Option<BTreeSet<NodeId>>> {
+    prop::option::of(prop::collection::btree_set(
+        prop_oneof![
+            4 => (0..n_nodes).prop_map(|i| NodeId::from(format!("n{i}"))),
+            1 => (0..2usize).prop_map(|i| NodeId::from(format!("m{i}"))),
+        ],
+        0..=n_nodes,
+    ))
+}
+
 /// Random record sets: up to 14 nodes and two manuscripts, with parents that may be
 /// missing, invalid, or form cycles, and plenty of tied stamps and keys.
 fn records_strategy() -> impl Strategy<Value = Vec<NodeRecord>> {
     (1usize..14).prop_flat_map(|n| {
         let nodes = prop::collection::vec(
-            (loc_strategy(n), any::<bool>(), any::<bool>(), prop::bool::weighted(0.05)),
+            (
+                loc_strategy(n),
+                any::<bool>(),
+                any::<bool>(),
+                prop::bool::weighted(0.05),
+                took_strategy(n),
+            ),
             n,
         );
-        let manuscripts = prop::collection::vec((any::<bool>(), prop::bool::weighted(0.2)), 2);
+        let manuscripts = prop::collection::vec(
+            (any::<bool>(), prop::bool::weighted(0.2), took_strategy(n)),
+            2,
+        );
         (nodes, manuscripts).prop_map(|(nodes, manuscripts)| {
             let mut out = Vec::new();
-            for (i, (present, trashed)) in manuscripts.into_iter().enumerate() {
+            for (i, (present, trashed, took)) in manuscripts.into_iter().enumerate() {
                 if present {
                     let mut m = NodeRecord::new(format!("m{i}"), Kind::Manuscript);
                     m.loc = Some(Loc {
@@ -197,16 +218,18 @@ fn records_strategy() -> impl Strategy<Value = Vec<NodeRecord>> {
                         },
                         prev: None,
                     });
+                    m.took = took;
                     out.push(m);
                 }
             }
-            for (i, (loc, excluded, body, unreadable)) in nodes.into_iter().enumerate() {
+            for (i, (loc, excluded, body, unreadable, took)) in nodes.into_iter().enumerate() {
                 let mut r = NodeRecord::new(format!("n{i}"), Kind::Node);
                 // An unreadable loc reads as no loc plus the flag.
                 r.loc_unreadable = unreadable;
                 r.loc = if unreadable { None } else { loc };
                 r.excluded = excluded;
                 r.body = body.then(|| format!("node:n{i}"));
+                r.took = took;
                 out.push(r);
             }
             out
@@ -265,6 +288,19 @@ fn check_invariants(records: &[NodeRecord], tree: &Tree) -> Result<(), TestCaseE
         if tree.included(id) {
             prop_assert!(tree.root_of(id).is_some_and(|r| !r.is_reserved()));
             prop_assert!(!tree.is_deleted(id));
+        }
+    }
+    // Exact rescue: under a node the trash holds directly, only what its delete took
+    // stays (everything else was rescued to the notes root).
+    for top in tree.trash() {
+        let Some(took) = tree.record(top.as_str()).and_then(|r| r.took.as_ref()) else {
+            continue;
+        };
+        for id in tree.subtree(top.as_str()) {
+            prop_assert!(
+                &id == top || took.contains(&id),
+                "{id} stayed under {top} though not taken"
+            );
         }
     }
     Ok(())

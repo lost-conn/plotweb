@@ -17,10 +17,18 @@
 //!   nodes:       Map<node id, Map {
 //!     title, kind ("manuscript" | "node"), role?, numbered (bool), excluded (bool),
 //!     body? (body document id), loc (Loc JSON — see below),
+//!     took? (JSON array of node ids: what the node's last delete took),
 //!     color?, collapsed?, span? (JSON), relative? (JSON), entity?, pinned?,
 //!     event_parent?, links? (JSON)
 //!   }>
 //! ```
+//!
+//! **Frozen format (client schema 2, once P3 ships):** the `loc` JSON shape, the
+//! position-key grammar ([`tree::pos`]), [`tree::MAX_KEY_LEN`], [`tree::MAX_DEPTH`],
+//! [`tree::MAX_COUNTER`], and `took`: a JSON array of id strings, written by a delete
+//! together with its trash `loc`, read as the union of all its conflicting values,
+//! never written otherwise ([`tree::NodeRecord::took`]). Every replica must read them
+//! identically, so none may change without a schema bump.
 //!
 //! The project document has the **same id as its book**, and a migrated book's one
 //! manuscript root has that id too.
@@ -62,22 +70,29 @@
 //! another node's `loc` changes, the replay can apply the old move after all — and the
 //! new move may be the one undone instead. So every structural write here (create,
 //! move, delete, restore, [`apply_legacy_edit`]) first **settles**, in the same change:
-//! each node whose move is undone, and each [`Recovery::NoFallback`] node, gets a fresh
-//! `loc` naming where it is shown now (its `prev` is the same place). A fresh stamp
-//! replays it last, where nothing can undo it; a node shown directly under the trash
-//! keeps its old stamp instead, because that counter is the delete's, which decides
-//! what is rescued from it (and a placement under a virtual root cannot cycle anyway).
-//! Nothing visible changes, and no later write can revive the old move. Two replicas
-//! settling one node write the same placement; a settle racing a real move of that
-//! node loses or wins by stamp like any two moves. Nodes recovered for other reasons
+//! each node whose move is undone, and each [`Recovery::NoFallback`] node, gets a new
+//! `loc` naming where it is shown now (its `prev` is the same place). The undone value
+//! is overwritten, so nothing can revive it; nothing visible changes. The settle
+//! **reuses the stamp of the move it undoes**, counter and actor, so it takes exactly
+//! that move's place in the replay — where the node was already being put back to
+//! exactly this placement (its `prev`, or the notes root), which nothing earlier in the
+//! replay can make a cycle — and it never outranks a move anyone makes after seeing
+//! the conflict: a deliberate later move of the node always wins over a settle, on
+//! every actor ordering. (Nothing reads a stamp's actor as an identity; it only breaks
+//! ties.) Two replicas settling one node usually write the identical value; if they saw
+//! different trees, the tie between equal stamps is broken by the raw value, the same on
+//! every replica. A node whose `loc` already names where it is shown is not rewritten.
+//! Nodes recovered for other reasons
 //! are not settled: an orphan's `loc` must keep naming its missing or deleted parent,
 //! so that restoring the parent brings it back. The one exception: a move (or
 //! restore) that puts a deleted node below a node rescued from it would close a cycle
 //! with the rescued node's stored placement, so that rescued node is settled where it
-//! is shown first, giving up its link back. As a safety net, [`Project::move_to`] and
-//! [`Project::create_at`] check the tree they produced and refuse
-//! ([`ProjectError::DidNotLand`]) if the node is not where it was asked to go or
-//! anything else moved.
+//! is shown first, giving up its link back. As a safety net, [`Project::move_to`],
+//! [`Project::create_at`] and [`Project::restore`] check the tree they produced and
+//! refuse ([`ProjectError::DidNotLand`]) if the node is not where it was asked to go or
+//! anything else moved, and [`apply_legacy_edit`] refuses unless the result reads back
+//! as exactly the edited book. A delete always lands: a move to the trash root can
+//! never close a cycle.
 //!
 //! # Facets need no tombstones here
 //!
@@ -549,11 +564,11 @@ impl Project {
 
     /// Settle every undone move (and every [`Recovery::NoFallback`] node), plus the
     /// rescued nodes in `also` (see [`rescued_in_the_way`]): write each such node a
-    /// fresh `loc` naming where it is shown now, `prev` the same place, so that no
-    /// later write can revive the move that was undone. See the module docs. Writes
-    /// nothing when no move is undone and `also` is empty; changes nothing visible. Not
-    /// atomic by itself: callers run it inside their own change. Returns the nodes
-    /// written.
+    /// `loc` naming where it is shown now, `prev` the same place, with the stamp of the
+    /// loc it replaces, so that no later write can revive the move that was undone. See
+    /// the module docs. Writes nothing when no move is undone and `also` is empty;
+    /// changes nothing visible. Not atomic by itself: callers run it inside their own
+    /// change. Returns the nodes written.
     fn settle(&mut self, also: &[NodeId]) -> Result<Vec<NodeId>, ProjectError> {
         let tree = self.tree();
         let mut ids: BTreeSet<NodeId> = tree
@@ -586,21 +601,18 @@ impl Project {
             let (Some(here), Some(old)) = (prev_of(placed), placed.record.loc.as_ref()) else {
                 continue;
             };
-            // A fresh stamp replays the settled placement last, where nothing can undo
-            // it. Except directly under the trash: there the node's counter is the
-            // delete's, which decides which nodes moved in concurrently are rescued, so
-            // it keeps its stamp — and with it its place in the replay. A placement
-            // under a virtual root can never take part in a cycle, so it still cannot
-            // be undone.
-            let stamp = if here.parent.as_str() == TRASH_ROOT {
-                old.stamp.clone()
-            } else {
-                self.next_stamp()
-            };
+            if old.parent == here.parent && old.pos == here.pos {
+                // Already names where it is shown: nothing to revive.
+                continue;
+            }
+            // The stamp of the loc being replaced (the undone move's, or a rescued
+            // node's own), not a fresh one: the settle takes that loc's exact place in
+            // the replay, where the node was already being put back here, and any move
+            // made after seeing the conflict outranks it. See the module docs.
             let loc = Loc {
                 parent: here.parent.clone(),
                 pos: here.pos.clone(),
-                stamp,
+                stamp: old.stamp.clone(),
                 prev: Some(here),
             };
             self.write_loc(&id, &loc)?;
@@ -608,6 +620,7 @@ impl Project {
         }
         Ok(written)
     }
+
     /// After a create or move of `id` to `parent`: refuse unless `id` is shown under
     /// `parent`, neither undone nor recovered, and every other node is where it was in
     /// `before`. A node that comes back into `id`'s subtree because it was rescued from
@@ -656,17 +669,22 @@ impl Project {
         if want.loc != have.loc || want.loc_unreadable != have.loc_unreadable {
             return Err(ProjectError::FixedField("loc"));
         }
+        if want.took != have.took {
+            return Err(ProjectError::FixedField("took"));
+        }
         write_fields(&mut self.doc, &obj, Some(&have), &want)
     }
 
     /// Delete a node and, with it, everything under it — by moving **only this node**
-    /// to the trash, as one change. Nothing else is written and nothing is removed from
+    /// to the trash and recording what it takes (its `took`: the subtree here, itself
+    /// included), as one change. Nothing else is written and nothing is removed from
     /// the document: whatever was under it here is deleted with it, a descendant
     /// another device moved elsewhere meanwhile is not, and a node another device moved
-    /// *into* it meanwhile reappears at the notes root, recovered
-    /// ([`Recovery::ParentDeleted`](plotweb_common::tree::Recovery::ParentDeleted)).
+    /// or created *into* it meanwhile (so not in `took`) reappears at the notes root,
+    /// recovered ([`Recovery::ParentDeleted`](plotweb_common::tree::Recovery::ParentDeleted)).
+    /// A node whose loc this build cannot read can be deleted: that overwrites it.
     /// Returns the ids that disappear here and now (the subtree in this replica's
-    /// tree). Restore with [`Project::restore`].
+    /// tree, the same as `took`). Restore with [`Project::restore`].
     pub fn delete_subtree(&mut self, id: &NodeId) -> Result<Vec<NodeId>, ProjectError> {
         self.atomically(|p| {
             p.settle(&[])?;
@@ -677,18 +695,30 @@ impl Project {
             if tree.is_deleted(id.as_str()) {
                 return Err(ProjectError::Deleted(id.clone()));
             }
-            if placed.record.loc_unreadable {
-                return Err(ProjectError::Move(MoveRefusal::UnreadableLocation));
-            }
-            let loc = Loc {
-                parent: NodeId::trash_root(),
-                pos: PosKey::first(),
-                stamp: p.next_stamp(),
-                prev: prev_of(placed),
-            };
-            p.write_loc(id, &loc)?;
-            Ok(tree.subtree(id.as_str()))
+            // An unreadable loc is overwritten: deleting it is the user's own act.
+            let took = tree.subtree(id.as_str());
+            p.write_delete(placed, &took)?;
+            // No landing check needed: a move to the trash root can never close a
+            // cycle, and only the node itself is written.
+            Ok(took)
         })
+    }
+
+    /// Delete `placed`: its trash loc and, with it, what it takes (`took`, its
+    /// materialised subtree, itself included). See [`tree::NodeRecord::took`].
+    fn write_delete(&mut self, placed: &tree::Placed, took: &[NodeId]) -> Result<(), ProjectError> {
+        let id = &placed.record.id;
+        let loc = Loc {
+            parent: NodeId::trash_root(),
+            pos: PosKey::first(),
+            stamp: self.next_stamp(),
+            prev: prev_of(placed),
+        };
+        self.write_loc(id, &loc)?;
+        let obj = self
+            .node_obj(id)
+            .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
+        write_took(&mut self.doc, &obj, &took.iter().cloned().collect())
     }
 
     /// Take a node the trash holds directly back out, with its subtree, as one change:
@@ -741,6 +771,7 @@ impl Project {
                 prev: prev_of(placed),
             };
             p.write_loc(id, &loc)?;
+            p.check_landed(&tree, id, &parent)?;
             Ok(parent)
         })
     }
@@ -778,6 +809,9 @@ impl Project {
         write_fields(&mut self.doc, &obj, None, record)?;
         if let Some(loc) = &record.loc {
             self.doc.put(&obj, "loc", loc.to_json())?;
+        }
+        if let Some(took) = &record.took {
+            write_took(&mut self.doc, &obj, took)?;
         }
         Ok(())
     }
@@ -909,10 +943,43 @@ fn read_record(doc: &AutoCommit, id: &str, obj: &ObjId) -> NodeRecord {
         },
         loc: None,
         loc_unreadable: false,
+        took: None,
     };
     let raw = raw_locs(doc, obj);
     record.set_loc(Loc::read(raw.iter().map(String::as_str)));
+    record.took = read_took(doc, obj);
     record
+}
+
+/// A node's `took`: the union of every conflicting stored value (concurrent deletes of
+/// one node each took what they saw; a node any of them saw was in it). Values that do
+/// not parse are skipped; `None` if none parses.
+fn read_took(doc: &AutoCommit, obj: &ObjId) -> Option<BTreeSet<NodeId>> {
+    let values = doc.get_all(obj, "took").ok()?;
+    let mut out: Option<BTreeSet<NodeId>> = None;
+    for (value, _) in values {
+        let Some(ids) = value
+            .to_str()
+            .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+        else {
+            continue;
+        };
+        out.get_or_insert_with(BTreeSet::new)
+            .extend(ids.into_iter().map(NodeId::from));
+    }
+    out
+}
+
+/// Write a node's `took` (a delete does, with its trash loc).
+fn write_took(
+    doc: &mut AutoCommit,
+    obj: &ObjId,
+    took: &BTreeSet<NodeId>,
+) -> Result<(), ProjectError> {
+    let ids: Vec<&str> = took.iter().map(NodeId::as_str).collect();
+    let json = serde_json::to_string(&ids).unwrap_or_default();
+    doc.put(obj, "took", json)?;
+    Ok(())
 }
 
 /// Write the fields of `want` that differ from `have` (`None`: a new node, so write
@@ -1865,6 +1932,9 @@ pub enum LegacyRefusal {
     IdInUse(String),
     /// An id that turns from a chapter into a note or back.
     ChangesKind(String),
+    /// The edit, written, would not have read back as `after` (a conflict in the
+    /// document); it was rolled back.
+    DidNotLand,
     /// The write itself failed and was rolled back.
     Write(String),
 }
@@ -1892,6 +1962,12 @@ impl fmt::Display for LegacyRefusal {
             LegacyRefusal::IdInUse(id) => write!(f, "{id} is already a node of this project"),
             LegacyRefusal::ChangesKind(id) => {
                 write!(f, "{id} cannot change between chapter and note")
+            }
+            LegacyRefusal::DidNotLand => {
+                write!(
+                    f,
+                    "the edit conflicts with the project's current placements"
+                )
             }
             LegacyRefusal::Write(e) => write!(f, "{e}"),
         }
@@ -1970,8 +2046,10 @@ fn check_legacy_tree(meta: &ProjectMeta, tree: &Tree) -> Result<NodeId, LegacyRe
 ///
 /// Valid **only while the primary manuscript is flat** ([`check_legacy`]). Otherwise —
 /// or when `before` is stale, `after` is malformed, a new id is a live node elsewhere,
-/// an id switches between chapter and note, or restoring a chapter would bring back
-/// nested or excluded nodes — it refuses rather than guess, and writes nothing.
+/// an id switches between chapter and note, restoring a chapter would bring back
+/// nested or excluded nodes, or the written result would not read back as exactly
+/// `after` ([`LegacyRefusal::DidNotLand`]: checked at run time, then rolled back) — it
+/// refuses rather than guess, and writes nothing.
 ///
 /// Harmless anomalies in `after` (a colour for an id that is not a note, say — see
 /// [`LegacyAnomaly::is_structural`]) are not written; no reader could see them.
@@ -2217,17 +2295,23 @@ pub fn apply_legacy_edit(
             let Some(placed) = now.get(id.as_str()) else {
                 continue;
             };
-            let loc = Loc {
-                parent: NodeId::trash_root(),
-                pos: PosKey::first(),
-                stamp: stamp(),
-                prev: prev_of(placed),
-            };
-            p.write_loc(&id, &loc)?;
+            p.write_delete(placed, &now.subtree(id.as_str()))?;
+        }
+
+        // The landing check: the project must now read back as exactly the edited
+        // book (less the harmless metadata a project cannot hold).
+        let expected = normalize_book(after, primary.as_str())
+            .map(|(book, _)| book)
+            .unwrap_or_else(|_| after.clone());
+        if legacy_view(p) != expected {
+            return Err(ProjectError::DidNotLand(primary.clone()));
         }
         Ok(())
     });
-    result.map_err(|e| LegacyRefusal::Write(e.to_string()))?;
+    result.map_err(|e| match e {
+        ProjectError::DidNotLand(_) => LegacyRefusal::DidNotLand,
+        e => LegacyRefusal::Write(e.to_string()),
+    })?;
     Ok(project.doc.get_heads() != heads_before)
 }
 

@@ -212,44 +212,54 @@ fn a_child_moved_out_while_its_parent_was_deleted_survives() {
     assert_eq!(ids(tree.top_notes()), ["n2"]);
 }
 
+/// Delete `id` (move it to the trash at `counter`), recording what the delete `took`.
+fn delete(records: &mut [NodeRecord], id: &str, counter: u64, actor: &str, took: &[&str]) {
+    let r = records.iter_mut().find(|r| r.id.as_str() == id).unwrap();
+    r.loc = Some(loc(TRASH_ROOT, "V", counter, actor));
+    r.took = Some(took.iter().map(|t| NodeId::from(*t)).collect());
+}
+
 #[test]
 fn a_move_into_a_concurrently_deleted_subtree_is_rescued_to_notes() {
     // n2 (with a child n3) moved under s1 while another device deleted c2, s1's
-    // parent. Equal counters are always concurrent, so the actors do not matter.
+    // parent: the delete took c2 and s1 only. Counters and actors do not matter.
     for (deleter, mover) in [("x", "y"), ("y", "x")] {
-        let mut records = sample();
-        records.push(node("n3", loc("n2", "V", 1, "seed")));
-        set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, deleter));
-        set_loc(&mut records, "n2", loc("s1", "V", 3, mover));
-        let tree = materialize(records.clone());
-        assert!(
-            tree.is_live("n2") && tree.is_live("n3"),
-            "never lost from view"
-        );
-        assert_eq!(tree.parent("n2").map(NodeId::as_str), Some(NOTES_ROOT));
-        assert_eq!(
-            tree.parent("n3").map(NodeId::as_str),
-            Some("n2"),
-            "its subtree comes with it"
-        );
-        assert_eq!(tree.recovered().get("n2"), Some(&Recovery::ParentDeleted));
-        assert_eq!(tree.recovered().len(), 1);
-        assert!(!tree.included("n2"));
-        assert!(
-            tree.is_deleted("c2") && tree.is_deleted("s1"),
-            "s1 was in c2 when it was deleted"
-        );
-        records.reverse();
-        assert_eq!(materialize(records), tree);
+        for (deleted_at, moved_at) in [(3, 3), (9, 2), (2, 9)] {
+            let mut records = sample();
+            records.push(node("n3", loc("n2", "V", 1, "seed")));
+            delete(&mut records, "c2", deleted_at, deleter, &["c2", "s1"]);
+            set_loc(&mut records, "n2", loc("s1", "V", moved_at, mover));
+            let tree = materialize(records.clone());
+            assert!(
+                tree.is_live("n2") && tree.is_live("n3"),
+                "never lost from view"
+            );
+            assert_eq!(tree.parent("n2").map(NodeId::as_str), Some(NOTES_ROOT));
+            assert_eq!(
+                tree.parent("n3").map(NodeId::as_str),
+                Some("n2"),
+                "its subtree comes with it"
+            );
+            assert_eq!(tree.recovered().get("n2"), Some(&Recovery::ParentDeleted));
+            assert_eq!(tree.recovered().len(), 1);
+            assert!(!tree.included("n2"));
+            assert!(
+                tree.is_deleted("c2") && tree.is_deleted("s1"),
+                "s1 was in c2 when it was deleted"
+            );
+            records.reverse();
+            assert_eq!(materialize(records), tree);
+        }
     }
 }
 
 #[test]
-fn a_node_already_in_the_deleted_subtree_goes_with_it() {
-    // n2 was moved under s1 (counter 2) before the delete of c2 (counter 3) was made.
+fn a_node_the_delete_took_goes_with_it_whatever_its_counter() {
+    // n2 was under s1 when c2 was deleted (the delete took it), even though its own
+    // loc has a higher counter than the delete's.
     let mut records = sample();
-    set_loc(&mut records, "n2", loc("s1", "V", 2, "y"));
-    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, "x"));
+    set_loc(&mut records, "n2", loc("s1", "V", 7, "y"));
+    delete(&mut records, "c2", 3, "x", &["c2", "s1", "n2"]);
     let tree = materialize(records);
     assert!(tree.is_deleted("n2"), "in the trash with s1, not lost");
     assert_eq!(tree.parent("n2").map(NodeId::as_str), Some("s1"));
@@ -257,9 +267,18 @@ fn a_node_already_in_the_deleted_subtree_goes_with_it() {
 }
 
 #[test]
-fn only_a_move_to_a_new_parent_is_rescued_not_a_loc_that_kept_its_parent() {
-    // c2 deleted at 3. Concurrently (counter 3): s1 reordered under c2 (its `prev` is
-    // c2: it was already there) and s2 created under s1 (no `prev`: placed there new).
+fn a_delete_with_no_record_of_what_it_took_rescues_nothing() {
+    // A damaged or hostile document: c2 in the trash with no readable `took`.
+    let mut records = sample();
+    set_loc(&mut records, "n2", loc("s1", "V", 7, "y"));
+    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, "x"));
+    let tree = materialize(records);
+    assert!(tree.is_deleted("n2") && tree.recovered().is_empty());
+}
+
+#[test]
+fn a_node_created_inside_a_concurrently_deleted_subtree_is_rescued() {
+    // c2 deleted (took c2, s1); concurrently s2 was created under s1, and s1 reordered.
     let mut records = sample();
     let mut stay = loc("c2", "X", 3, "y");
     stay.prev = Some(Prev {
@@ -268,29 +287,27 @@ fn only_a_move_to_a_new_parent_is_rescued_not_a_loc_that_kept_its_parent() {
     });
     set_loc(&mut records, "s1", stay);
     records.push(node("s2", loc("s1", "V", 3, "y")));
-    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, "x"));
+    delete(&mut records, "c2", 3, "x", &["c2", "s1"]);
     let tree = materialize(records);
-    assert!(
-        tree.is_deleted("s1"),
-        "a reorder (or a settle) stays deleted"
-    );
+    assert!(tree.is_deleted("s1"), "a reorder stays deleted");
     assert_eq!(tree.parent("s2").map(NodeId::as_str), Some(NOTES_ROOT));
     assert_eq!(tree.recovered().get("s2"), Some(&Recovery::ParentDeleted));
 }
 
 #[test]
-fn rescue_is_decided_per_node_against_the_topmost_trashed_ancestor() {
-    // c2 deleted at 5. Under it: s1 (old), s2 placed under s1 at 6 (rescued), s3 under
-    // s2 at 2 (comes with s2), s4 under s1 at 4 (deleted with c2).
+fn rescue_stops_at_the_first_node_the_delete_did_not_take() {
+    // c2 deleted, taking c2, s1, s4. Under it: s2 placed under s1 concurrently
+    // (rescued), s3 under s2 (comes with s2, though the delete never saw it).
     let mut records = sample();
     records.push(node("s2", loc("s1", "V", 6, "y")));
     records.push(node("s3", loc("s2", "V", 2, "y")));
     records.push(node("s4", loc("s1", "W", 4, "y")));
-    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 5, "x"));
+    delete(&mut records, "c2", 5, "x", &["c2", "s1", "s4"]);
     let tree = materialize(records);
     assert_eq!(ids(tree.trash()), ["c2"]);
     assert!(tree.is_deleted("s1") && tree.is_deleted("s4"));
     assert_eq!(tree.parent("s2").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.parent("s3").map(NodeId::as_str), Some("s2"));
     assert!(tree.is_live("s3"));
     assert_eq!(
         tree.recovered()
@@ -302,9 +319,22 @@ fn rescue_is_decided_per_node_against_the_topmost_trashed_ancestor() {
 }
 
 #[test]
+fn took_is_read_only_while_the_node_is_in_the_trash() {
+    // c2 was deleted once (took c2, s1) and restored; its stale `took` changes
+    // nothing while it is live: n2 moved under s1 later is simply there.
+    let mut records = sample();
+    delete(&mut records, "c2", 3, "x", &["c2", "s1"]);
+    set_loc(&mut records, "c2", loc("m", "W", 4, "x"));
+    set_loc(&mut records, "n2", loc("s1", "V", 5, "y"));
+    let tree = materialize(records);
+    assert_eq!(tree.parent("n2").map(NodeId::as_str), Some("s1"));
+    assert!(tree.recovered().is_empty() && tree.trash().is_empty());
+}
+
+#[test]
 fn restoring_the_deleted_node_takes_a_rescued_node_back_without_duplicating_it() {
     let mut records = sample();
-    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, "x"));
+    delete(&mut records, "c2", 3, "x", &["c2", "s1"]);
     set_loc(&mut records, "n2", loc("s1", "V", 3, "y"));
     assert!(materialize(records.clone()).is_recovered("n2"));
     // c2 restored (counter 4): n2's loc still names s1, so it is back there, once.
@@ -325,7 +355,7 @@ fn restoring_the_deleted_node_takes_a_rescued_node_back_without_duplicating_it()
 fn a_chapter_moved_into_a_concurrently_deleted_manuscript_is_rescued() {
     let mut records = sample();
     records.push(manuscript("m2"));
-    set_loc(&mut records, "m2", loc(TRASH_ROOT, "V", 3, "x"));
+    delete(&mut records, "m2", 3, "x", &["m2"]);
     set_loc(&mut records, "c1", loc("m2", "V", 3, "y"));
     let tree = materialize(records);
     assert_eq!(tree.parent("c1").map(NodeId::as_str), Some(NOTES_ROOT));
@@ -360,10 +390,8 @@ fn an_unreadable_winning_loc_is_flagged_not_replaced() {
         Some(&Recovery::UnreadableLocation)
     );
     assert_eq!(tree.parent("n9").map(NodeId::as_str), Some(NOTES_ROOT));
-    assert_eq!(
-        validate_move(&tree, "n9", "n1"),
-        Err(MoveRefusal::UnreadableLocation)
-    );
+    // The user may still place it: that writes a fresh, readable loc over it.
+    assert_eq!(validate_move(&tree, "n9", "n1"), Ok(()));
     // The same values with the readable one on top read normally.
     let newer_low = newer.replace("\"counter\":9", "\"counter\":1");
     assert_eq!(
