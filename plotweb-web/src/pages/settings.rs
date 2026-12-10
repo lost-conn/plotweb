@@ -89,7 +89,8 @@ const SETTINGS_CSS: &str = r#"
     background: var(--pw-hairline);
 }
 
-.token-list {
+.token-list,
+.device-list {
     display: flex;
     flex-direction: column;
     border: 1px solid var(--rinch-color-border);
@@ -97,7 +98,8 @@ const SETTINGS_CSS: &str = r#"
     background: var(--rinch-color-surface);
 }
 
-.token-row {
+.token-row,
+.device-row {
     display: flex;
     align-items: center;
     gap: var(--pw-space-md);
@@ -105,7 +107,8 @@ const SETTINGS_CSS: &str = r#"
     border-top: 1px solid var(--pw-hairline);
 }
 
-.token-row:first-child {
+.token-row:first-child,
+.device-row:first-child {
     border-top: none;
 }
 
@@ -302,7 +305,8 @@ const SETTINGS_CSS: &str = r#"
     .settings-body {
         padding: var(--pw-space-lg) var(--pw-space-md);
     }
-    .token-row {
+    .token-row,
+    .device-row {
         flex-wrap: wrap;
     }
 }
@@ -751,11 +755,11 @@ pub fn settings_page() -> NodeHandle {
                                 div { class: "token-meta", style: "margin-bottom: var(--pw-space-xs);",
                                     {devices_summary(&list.devices)}
                                 }
-                                div { class: "token-list device-list",
+                                div { class: "device-list",
                                     for row in device_rows(&list.devices, crate::platform::now_epoch_secs()) {
                                         div {
                                             key: row.id.clone(),
-                                            class: "token-row device-row",
+                                            class: "device-row",
                                             div { class: "token-main",
                                                 div { class: "token-label",
                                                     {row.title.clone()}
