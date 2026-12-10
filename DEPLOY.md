@@ -114,8 +114,11 @@ logs `[f6] backup /data/backups/pre-f6-<UTC> ok: …` and then, on every later b
 `[f6] backup already taken (…); skipping`. If it logs a `NOT STOPPING GIT WRITES` banner
 instead, the backup failed or was refused (reason on the `Why:` line): the server is running
 in F5 mode (git still written, mirror on), safe, and retries on the next boot. It is refused
-unless `PLOTWEB_CUTOVER_BOOKS=*`, and while any document differs between git and the
-canonical store (they are listed; a lagging mirror catches up by itself).
+unless `PLOTWEB_CUTOVER_BOOKS=*`. Where git and the canonical store differ (typically an
+edit made within the mirror's 30 s debounce before the restart), git is first brought up to
+date from the canonical copy and the boot logs each document with the commit that held
+git's old version; that old state is tagged `pre-f6-catchup` and is in the bundle. Only a
+document that still differs afterwards keeps F5 (listed in the banner).
 
 The port answers from the first second: while the backup runs, `/health` is 200 and every
 other request 503 ("starting"), so the health check cannot restart the container mid-backup.

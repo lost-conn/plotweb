@@ -202,13 +202,22 @@ Each slice must leave the system correct whether or not git is still running.
        so nothing newer is overwritten). A canonical document that exists but cannot be
        read, or a book git cannot read either, stops the transition. A body neither has (a
        device chapter not synced yet) is counted, not a failure.
-       Then **git and canonical must agree** (`f6::diverged_documents`, the shadow pass's
-       comparison over every document both hold, one read each). Git can be ahead of a
-       cut-over book (a git write whose canonical write then failed) or behind it (a mirror
-       write still queued at shutdown); any difference keeps F5 and logs the documents. A
-       lagging mirror catches up and the next boot proceeds; anything else is settled by
-       hand (`shadow-report`, then `reconcile` per document). Production had 0 diverged of
-       198 compared when F6 was written, so this does not block it.
+       Then **git is caught up** (`f6::diverged_documents`, the shadow pass's comparison
+       over every document both hold, one read each, then `catch_up_git`). Git is usually
+       *behind* a cut-over book: the mirror queue is in memory, so a restart inside its 30 s
+       debounce loses the pending write, and nothing re-mirrors that document until it is
+       edited again (any edit just before a deploy). Rarely it is *ahead* (a git write whose
+       canonical write then failed). Under cutover `*` the canonical copy is what every
+       reader has been served, so for each differing document git is written from it
+       through the mirror's own write path (structures first, then bodies). Before that,
+       each affected repository's HEAD is tagged `pre-f6-catchup` (annotated, naming the
+       transition) so git's previous version stays reachable even if a write amends the
+       last commit, and it goes into the bundle; afterwards a commit
+       "PlotWeb F6: brought up to date with the canonical store…" records it. Each document
+       is logged with the commit that held git's old version. The comparison then runs
+       again: only a document that still differs (the mirror refused, e.g. a canonical
+       structure that lost every chapter, or a write failed) keeps F5, listed, to be
+       settled by hand (`shadow-report`, then `reconcile` per document).
     2. **Disk check**: the size of every repo's `.git`, the canonical store, rhypedb and SQLite,
        plus 20% and a 64 MiB reserve, against `fs2::available_space` of the backup root.
     3. **Backup** into `{backups}/pre-f6-<UTC>.partial/`: a `git bundle` of each repository
@@ -330,8 +339,10 @@ Each slice must leave the system correct whether or not git is still running.
     the mirror carrying writes into git; a git-only book is backfilled before freezing; an
     unreadable canonical copy keeps F5; delete moves repos aside; the archive stays
     readable and a git-era restore writes forward without moving HEAD; review fixes: every
-    F6 boot backfills a git-only body, the transition waits for cutover `*` and for git and
-    canonical to agree, a deleted book is recoverable from its archive, an unreadable body
+    F6 boot backfills a git-only body, the transition waits for cutover `*`, git behind
+    canonical (a body and a rename lost with the mirror queue) or ahead of it is caught up
+    and frozen with its old version tagged, a divergence the catch-up cannot settle keeps
+    F5, a deleted book is recoverable from its archive, an unreadable body
     is a 500/tool error and never blank, an unreadable marker stays frozen and finds the
     backup, a failed marker write leaves no copy or tag behind, a lost marker refreezes,
     and `/health` answers while booting). `TestApp::new()` is

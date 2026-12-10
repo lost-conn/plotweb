@@ -40,8 +40,10 @@
 //! store as the only copy. With the marker present the backup is skipped.
 //!
 //! The transition is also refused unless every book is cut over
-//! (`PLOTWEB_CUTOVER_BOOKS=*`), and unless git and the canonical store agree on every
-//! document both hold ([`diverged_documents`]).
+//! (`PLOTWEB_CUTOVER_BOOKS=*`). Before the backup, git is brought up to date from the
+//! canonical store for any document where they differ ([`diverged_documents`]; see
+//! `catch_up_git`), with git's previous state tagged `pre-f6-catchup`; only a document
+//! that still differs afterwards keeps F5.
 //!
 //! Every F6 boot (marker present) still runs step 1's backfill: an F5 build run during
 //! a rollback may have written documents to git only, and they must not come back
@@ -278,22 +280,22 @@ pub async fn prepare(
         coverage.absent_everywhere
     );
 
-    // Git can be ahead of a cut-over book's canonical copy (a git write whose canonical
-    // write then failed), or behind it (a mirror write still queued when the server
-    // stopped). Freezing either way would lose or fork something, so the transition
-    // waits until git and canonical agree on every document both hold.
-    let diverged = if refreeze { Vec::new() } else { diverged_documents(data_dir, crdt_dir).await };
-    if !diverged.is_empty() {
-        for (doc, detail) in &diverged {
-            eprintln!("[f6] {doc}: git and the canonical copy differ: {detail}");
+    // Git and canonical can disagree on a cut-over book: usually git is behind (a
+    // mirror write still in the in-memory queue when the F5 server restarted is lost,
+    // and nothing re-mirrors it until that document changes again), rarely ahead (a git
+    // write whose canonical write then failed). Under cutover `*` the canonical copy is
+    // what every reader has been served, so git is brought up to date from it — through
+    // the mirror's own write path — before it is frozen. Git's previous version stays
+    // in its history, tagged `pre-f6-catchup` so no amend can drop it, and goes into the
+    // bundle with everything else. Only a document that still differs afterwards (or
+    // could not be written) keeps F5.
+    if !refreeze {
+        let diverged = diverged_by_book(data_dir, crdt_dir).await;
+        if !diverged.is_empty()
+            && let Err(reason) = catch_up_git(data_dir, crdt_dir, &diverged).await
+        {
+            return Decision::Mirror(reason);
         }
-        return Decision::Mirror(format!(
-            "{} document(s) differ between git and the canonical store: {}. If the mirror \
-             is behind it catches up and the next boot proceeds; otherwise inspect them with \
-             `plotweb-server shadow-report` and settle each one before restarting.",
-            diverged.len(),
-            diverged.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", ")
-        ));
     }
     if !refreeze {
         println!("[f6] git and the canonical store agree on every document both hold");
@@ -436,13 +438,22 @@ fn newest_manifest(backup_root: &Path) -> Option<(PathBuf, Marker)> {
 /// `compare_body`). One read of each repository and each document: cheap at this
 /// size (prod: 9 books, ~200 documents). An unreadable copy counts too.
 pub async fn diverged_documents(data_dir: &Path, crdt_dir: &Path) -> Vec<(String, String)> {
+    diverged_by_book(data_dir, crdt_dir)
+        .await
+        .into_iter()
+        .map(|(_, doc, detail)| (doc, detail))
+        .collect()
+}
+
+/// [`diverged_documents`], as `(book_id, doc_id, detail)`.
+async fn diverged_by_book(data_dir: &Path, crdt_dir: &Path) -> Vec<(String, String, String)> {
     use plotweb_crdt::Shadow;
     let books = BookStore::new(data_dir.to_path_buf());
     let mut out = Vec::new();
-    let mut note = |doc: String, outcome: Shadow| match outcome {
+    let mut note = |book: &str, doc: String, outcome: Shadow| match outcome {
         Shadow::Match => {}
-        Shadow::Diverged { detail } => out.push((doc, detail)),
-        Shadow::Unreadable { reason } => out.push((doc, format!("unreadable: {reason}"))),
+        Shadow::Diverged { detail } => out.push((book.to_string(), doc, detail)),
+        Shadow::Unreadable { reason } => out.push((book.to_string(), doc, format!("unreadable: {reason}"))),
     };
     for book_id in repo_book_ids(data_dir) {
         let Ok(book) = books.get_book(&book_id).await else { continue };
@@ -451,7 +462,7 @@ pub async fn diverged_documents(data_dir: &Path, crdt_dir: &Path) -> Vec<(String
         let book_doc = format!("book:{book_id}");
         if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &book_doc) {
             let input = crate::structure::structure_input(&book, &chapters, &notes, &tree);
-            note(book_doc, plotweb_crdt::compare_book_structure(&input, &bytes));
+            note(&book_id, book_doc, plotweb_crdt::compare_book_structure(&input, &bytes));
         }
         let bodies = chapters
             .iter()
@@ -459,11 +470,129 @@ pub async fn diverged_documents(data_dir: &Path, crdt_dir: &Path) -> Vec<(String
             .chain(notes.iter().map(|n| (format!("note:{}", n.id), &n.content, BodyKind::Note)));
         for (doc, content, kind) in bodies {
             if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &doc) {
-                note(doc, plotweb_crdt::compare_body(content, &bytes, kind));
+                note(&book_id, doc, plotweb_crdt::compare_body(content, &bytes, kind));
             }
         }
     }
     out
+}
+
+/// The tag that keeps git's pre-catch-up state reachable (see [`catch_up_git`]).
+pub const CATCHUP_TAG: &str = "pre-f6-catchup";
+
+/// Bring git up to date with the canonical store for each diverged document, through
+/// the mirror's write path (structures first, so a chapter exists before its body),
+/// then compare again. `Ok` when everything now agrees; `Err` (stay in F5) naming what
+/// still differs. Each affected repository's previous HEAD is tagged
+/// [`CATCHUP_TAG`] (annotated, naming the transition) before anything is written, and
+/// a commit carrying the same explanation goes on top of the catch-up.
+async fn catch_up_git(
+    data_dir: &Path,
+    crdt_dir: &Path,
+    diverged: &[(String, String, String)],
+) -> Result<(), String> {
+    let books = BookStore::new(data_dir.to_path_buf());
+    let docs: Vec<&str> = diverged.iter().map(|(_, d, _)| d.as_str()).collect();
+    println!(
+        "[f6] {} document(s) differ between git and the canonical store; bringing git up to \
+         date from the canonical copy (what every reader has been served) before freezing",
+        diverged.len()
+    );
+
+    // Old HEADs first, tagged, so git's previous version can always be found.
+    let mut book_ids: Vec<&str> = diverged.iter().map(|(b, _, _)| b.as_str()).collect();
+    book_ids.sort();
+    book_ids.dedup();
+    let mut old_heads: std::collections::BTreeMap<PathBuf, String> = Default::default();
+    for book in &book_ids {
+        for sub in ["manuscript", "notes"] {
+            let repo = data_dir.join(book).join(sub);
+            if let Some(head) = plotweb_git::bundle::head_commit(&repo) {
+                let message = format!(
+                    "PlotWeb F6: git as it was before being brought up to date with the \
+                     canonical store, just before git was frozen ({})",
+                    docs.join(", ")
+                );
+                plotweb_git::bundle::tag_commit(&repo, CATCHUP_TAG, &head, &message)
+                    .map_err(|e| format!("could not tag {} before the catch-up: {e}", repo.display()))?;
+                old_heads.insert(repo, head);
+            }
+        }
+    }
+    for (book, doc, detail) in diverged {
+        let repo = if doc.starts_with("note:") { "notes" } else { "manuscript" };
+        let head = old_heads
+            .get(&data_dir.join(book).join(repo))
+            .map(String::as_str)
+            .unwrap_or("(none)");
+        println!(
+            "[f6] {doc}: catching git up ({detail}); git's previous version is commit {head} \
+             of {book}/{repo} (tag {CATCHUP_TAG})"
+        );
+    }
+
+    let ordered = diverged
+        .iter()
+        .filter(|(_, d, _)| d.starts_with("book:"))
+        .chain(diverged.iter().filter(|(_, d, _)| !d.starts_with("book:")));
+    let mut unwritable: Vec<String> = Vec::new();
+    for (book, doc, _) in ordered {
+        let bytes = match crate::sync::canonical_snapshot(crdt_dir, doc) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                unwritable.push(format!("{doc}: store read failed: {e}"));
+                continue;
+            }
+        };
+        match crate::mirror::target_of_doc(doc) {
+            Some(crate::mirror::Target::Structure) => {
+                crate::mirror::mirror_structure(&books, book, &bytes, false).await;
+            }
+            Some(crate::mirror::Target::Body(kind)) => {
+                crate::mirror::mirror_body(&books, book, doc, &bytes, kind).await;
+            }
+            None => {}
+        }
+    }
+
+    // A note in each repository the catch-up moved.
+    for (repo, old) in &old_heads {
+        if plotweb_git::bundle::head_commit(repo).as_deref() != Some(old.as_str()) {
+            let message = format!(
+                "PlotWeb F6: brought up to date with the canonical store before git was frozen \
+                 ({}). The previous state is tagged {CATCHUP_TAG}.",
+                docs.join(", ")
+            );
+            if let Err(e) = plotweb_git::bundle::commit_note(repo, &message) {
+                eprintln!("[f6] could not record the catch-up note in {}: {e}", repo.display());
+            }
+        }
+    }
+
+    let still = diverged_by_book(data_dir, crdt_dir).await;
+    if still.is_empty() && unwritable.is_empty() {
+        println!("[f6] git caught up: it now agrees with the canonical store on every document");
+        return Ok(());
+    }
+    for (_, doc, detail) in &still {
+        eprintln!("[f6] {doc}: still differs after the catch-up: {detail}");
+    }
+    for u in &unwritable {
+        eprintln!("[f6] {u}");
+    }
+    Err(format!(
+        "{} document(s) still differ between git and the canonical store after bringing git up \
+         to date (the mirror refused or failed the write): {}. Inspect them with \
+         `plotweb-server shadow-report` and settle each one deliberately before restarting.",
+        still.len() + unwritable.len(),
+        still
+            .iter()
+            .map(|(_, d, _)| d.clone())
+            .chain(unwritable.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 /// The loud half of staying in F5 mode. Printed on every boot that stays there.

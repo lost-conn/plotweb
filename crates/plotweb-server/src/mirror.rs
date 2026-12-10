@@ -176,7 +176,7 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
         };
 
         let mirrored = match target {
-            Target::Body(kind) => mirror_body(state, &book_id, &doc_id, &bytes, kind).await,
+            Target::Body(kind) => mirror_body(&state.books, &book_id, &doc_id, &bytes, kind).await,
             // `false`: the mirror never empties a manuscript on its own. Reconcile is
             // where that decision is made deliberately.
             Target::Structure => mirror_structure(&state.books, &book_id, &bytes, false).await,
@@ -190,8 +190,8 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
 }
 
 /// Write one body document's canonical content into its git file.
-async fn mirror_body(
-    state: &AppState,
+pub(crate) async fn mirror_body(
+    books: &BookStore,
     book_id: &str,
     doc_id: &str,
     bytes: &[u8],
@@ -212,11 +212,11 @@ async fn mirror_body(
     let current = match kind {
         BodyKind::Chapter => {
             let id = doc_id.trim_start_matches("chapter:");
-            state.books.get_chapter(book_id, id).await.map(|c| c.content)
+            books.get_chapter(book_id, id).await.map(|c| c.content)
         }
         BodyKind::Note => {
             let id = doc_id.trim_start_matches("note:");
-            state.books.get_note(book_id, id).await.map(|n| n.content)
+            books.get_note(book_id, id).await.map(|n| n.content)
         }
     };
     if current.as_deref().ok() == Some(content.as_str()) {
@@ -226,8 +226,7 @@ async fn mirror_body(
     let result = match kind {
         BodyKind::Chapter => {
             let id = doc_id.trim_start_matches("chapter:").to_string();
-            state
-                .books
+            books
                 .update_chapter(
                     book_id,
                     &id,
@@ -240,8 +239,7 @@ async fn mirror_body(
         }
         BodyKind::Note => {
             let id = doc_id.trim_start_matches("note:").to_string();
-            state
-                .books
+            books
                 .update_note(book_id, &id, None, Some(&content), None, Default::default())
                 .await
         }

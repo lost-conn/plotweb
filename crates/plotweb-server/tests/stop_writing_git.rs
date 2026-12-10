@@ -716,13 +716,142 @@ async fn the_transition_waits_until_every_book_is_cut_over() {
     assert!(backup_dirs(&app).is_empty());
 }
 
+/// A device editing the book's structure through the sync endpoint: `edit` runs once
+/// the device holds the document, then the change is synced up.
+async fn device_edits_structure(app: &mut TestApp, book: &str, edit: impl Fn(&mut AutoCommit)) {
+    let uri = format!("/api/books/{book}/sync/book:{book}");
+    let mut doc = AutoCommit::new();
+    let mut state = SyncState::new();
+    let mut edited = false;
+    for _ in 0..40 {
+        if !edited && doc.get(ROOT, "chapters").unwrap().is_some() {
+            edit(&mut doc);
+            edited = true;
+        }
+        let Some(msg) = doc.sync().generate_sync_message(&mut state) else {
+            if edited {
+                return;
+            }
+            continue;
+        };
+        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+        assert_eq!(status, StatusCode::OK, "structure sync round");
+        if !reply.is_empty() {
+            let reply = SyncMessage::decode(&reply).expect("decodable reply");
+            doc.sync().receive_sync_message(&mut state, reply).expect("integrate");
+        }
+    }
+    assert!(edited, "the device never received the book document");
+}
+
+fn git_chapter_file_text(app: &TestApp, book: &str) -> String {
+    let dir = app.book_dir().join(book).join("manuscript");
+    let mut out = String::new();
+    for e in walk_files(&dir) {
+        if !e.components().any(|c| c.as_os_str() == ".git") {
+            out.push_str(&String::from_utf8_lossy(&std::fs::read(&e).unwrap()));
+        }
+    }
+    out
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() {
+            out.extend(walk_files(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// The text of every blob reachable from `rev` in `repo`.
+fn text_at(repo: &Path, rev: &str) -> String {
+    let r = git2::Repository::open(repo).unwrap();
+    let tree = r.revparse_single(rev).unwrap().peel_to_commit().unwrap().tree().unwrap();
+    let mut out = String::new();
+    tree.walk(git2::TreeWalkMode::PreOrder, |_, entry| {
+        if let Ok(blob) = entry.to_object(&r).and_then(|o| o.peel_to_blob()) {
+            out.push_str(&String::from_utf8_lossy(blob.content()));
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .unwrap();
+    out
+}
+
+fn tag_target(repo: &Path, tag: &str) -> String {
+    let r = git2::Repository::open(repo).unwrap();
+    r.revparse_single(&format!("refs/tags/{tag}")).unwrap().peel_to_commit().unwrap().id().to_string()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_transition_waits_while_git_and_canonical_disagree() {
+async fn the_first_freeze_catches_git_up_when_a_restart_lost_mirror_writes() {
+    // An F5 server restarted inside the mirror's debounce: a device's body edit and a
+    // chapter rename reached the canonical store, and their queued mirror writes died
+    // with the process. Git is behind and nothing would ever re-mirror them.
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, ch, _note) = f5_book(&mut app, "Harbour", "The first draft of the harbour scene.").await;
+    device_body_edit(
+        &mut app,
+        &book,
+        &format!("chapter:{ch}"),
+        "The first draft of the harbour scene. Then the gulls came back.",
+        BodyKind::Chapter,
+    )
+    .await;
+    let id = ch.clone();
+    device_edits_structure(&mut app, &book, move |doc| {
+        let titles = doc.get(ROOT, "chapter_titles").unwrap().unwrap().1;
+        doc.put(&titles, id.as_str(), "The Gulls").unwrap();
+    })
+    .await;
+    let manuscript = app.book_dir().join(&book).join("manuscript");
+    let old_head = head(&manuscript);
+    let mut diverged: Vec<String> =
+        f6::diverged_documents(app.book_dir(), app.crdt_dir()).await.into_iter().map(|(d, _)| d).collect();
+    diverged.sort();
+    let mut expected = vec![format!("book:{book}"), format!("chapter:{ch}")];
+    expected.sort();
+    assert_eq!(diverged, expected, "git is behind on the body and the structure");
+
+    app.boot(None).await;
+    assert!(!app.state().git_is_live(), "the catch-up lets the first freeze go ahead");
+    assert!(f6::diverged_documents(app.book_dir(), app.crdt_dir()).await.is_empty());
+    let new_head = head(&manuscript);
+    assert_ne!(new_head, old_head);
+    assert_eq!(tag_target(&manuscript, "pre-f6"), new_head, "pre-f6 tags the caught-up HEAD");
+    let text = text_at(&manuscript, "HEAD");
+    assert!(text.contains("gulls came back"), "the body reached git");
+    assert!(text.contains("The Gulls"), "the rename reached git");
+    assert!(git_chapter_file_text(&app, &book).contains("gulls came back"));
+    // Git's previous version is still there, tagged.
+    assert_eq!(tag_target(&manuscript, f6::CATCHUP_TAG), old_head);
+    assert!(!text_at(&manuscript, f6::CATCHUP_TAG).contains("gulls"));
+    let msg = git2::Repository::open(&manuscript)
+        .unwrap()
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .message()
+        .unwrap()
+        .to_string();
+    assert!(msg.contains("PlotWeb F6"), "the catch-up is named in git's history: {msg}");
+    // And the bundle carries the caught-up history.
+    assert_eq!(marker(&app)["tagged"][format!("{book}/manuscript")], new_head.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_git_is_ahead_the_catch_up_keeps_its_version_in_history() {
+    // The rare direction: a git write whose canonical write failed. The canonical copy
+    // is what readers were served, so it wins; git's text stays recoverable.
     let mut app = TestApp::new().await;
     app.register("author", "password123").await;
     let (book, ch, _note) = f5_book(&mut app, "Forked", "the canonical text").await;
-
-    // A git write whose canonical write failed: git is ahead.
     app.state()
         .books
         .update_chapter(
@@ -732,11 +861,34 @@ async fn the_transition_waits_while_git_and_canonical_disagree() {
         )
         .await
         .unwrap();
-    let diverged = f6::diverged_documents(app.book_dir(), app.crdt_dir()).await;
-    assert_eq!(diverged.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>(), vec![format!("chapter:{ch}")]);
+    let manuscript = app.book_dir().join(&book).join("manuscript");
+    let git_ahead = head(&manuscript);
 
     app.boot(None).await;
-    assert!(app.state().git_is_live(), "a divergence must keep F5");
+    assert!(!app.state().git_is_live());
+    assert!(text_at(&manuscript, "HEAD").contains("the canonical text"));
+    assert_eq!(tag_target(&manuscript, f6::CATCHUP_TAG), git_ahead);
+    assert!(text_at(&manuscript, f6::CATCHUP_TAG).contains("only git has this"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_divergence_the_catch_up_cannot_settle_keeps_f5() {
+    // A canonical structure that lost every chapter while git still has them: the
+    // mirror refuses to empty a manuscript, so this one is left for a human.
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let (book, _ch, _note) = f5_book(&mut app, "Emptied", "text").await;
+    device_edits_structure(&mut app, &book, |doc| {
+        let list = doc.get(ROOT, "chapters").unwrap().unwrap().1;
+        while doc.length(&list) > 0 {
+            doc.delete(&list, 0).unwrap();
+        }
+    })
+    .await;
+    assert!(!f6::diverged_documents(app.book_dir(), app.crdt_dir()).await.is_empty());
+
+    app.boot(None).await;
+    assert!(app.state().git_is_live(), "an unsettled divergence keeps F5");
     assert!(!f6::marker_path(app.backup_root()).exists());
     assert!(backup_dirs(&app).is_empty());
 }

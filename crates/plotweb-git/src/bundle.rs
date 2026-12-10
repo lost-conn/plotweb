@@ -259,6 +259,35 @@ pub fn tag_head(repo_dir: &Path, name: &str) -> Result<String> {
     Ok(head.id().to_string())
 }
 
+/// The commit HEAD points at, if the repository has one.
+pub fn head_commit(repo_dir: &Path) -> Option<String> {
+    let repo = Repository::open(repo_dir).ok()?;
+    let head = repo.head().ok()?.peel(ObjectType::Commit).ok()?;
+    Some(head.id().to_string())
+}
+
+/// Tag `commit` as `name` (annotated, with `message`), replacing any tag of that name,
+/// so the commit stays reachable — and inside any bundle made afterwards — whatever
+/// later commits do (an amend included).
+pub fn tag_commit(repo_dir: &Path, name: &str, commit: &str, message: &str) -> Result<()> {
+    let repo = Repository::open(repo_dir)?;
+    let target = repo.find_object(Oid::from_str(commit)?, Some(ObjectType::Commit))?;
+    let sig = git2::Signature::now("PlotWeb", "plotweb@local")?;
+    repo.tag(name, &target, &sig, message, true)?;
+    Ok(())
+}
+
+/// Record a commit with no file changes on top of HEAD, carrying `message`: a note in
+/// the history that something happened here.
+pub fn commit_note(repo_dir: &Path, message: &str) -> Result<String> {
+    let repo = Repository::open(repo_dir)?;
+    let parent = repo.head()?.peel_to_commit()?;
+    let tree = parent.tree()?;
+    let sig = git2::Signature::now("PlotWeb", "plotweb@local")?;
+    let oid = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[&parent])?;
+    Ok(oid.to_string())
+}
+
 /// Whether the repository at `repo_dir` has a tag called `name`.
 pub fn has_tag(repo_dir: &Path, name: &str) -> bool {
     Repository::open(repo_dir)
