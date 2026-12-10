@@ -19,6 +19,25 @@ pub struct ApiError {
     pub message: String,
 }
 
+/// What a REST call reports when the server answered 426 for its book: this build is
+/// too old for that book, which is now held exactly as a sync 426 holds it (phase P;
+/// the banner says so). An edit is in this device's store meanwhile, so an autosave
+/// counts it as saved on this device rather than failed.
+pub const HELD_MESSAGE: &str = "This book needs a newer PlotWeb. Update to keep syncing.";
+
+impl ApiError {
+    /// Whether this is the 426 hold ([`HELD_MESSAGE`]).
+    pub fn is_held(&self) -> bool {
+        self.message == HELD_MESSAGE
+    }
+}
+
+/// The book a REST path is about (`/api/books/{id}[/…]`).
+pub fn book_of(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("/api/books/")?.split(['/', '?']).next()?;
+    (!id.is_empty()).then_some(id)
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message)
@@ -78,12 +97,17 @@ fn ours(req: Request) -> Request {
 ///
 /// Runs inside the fetch callback (on the UI thread). A 4xx/5xx response carries
 /// its body, so we surface the server's `{ "error": ... }` message when present.
-fn parse<T: DeserializeOwned>(result: Result<Response, HttpError>) -> Result<T, ApiError> {
+fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) -> Result<T, ApiError> {
     let resp = result.map_err(|e| ApiError {
         message: e.to_string(),
     })?;
     let status = resp.status;
     let text = resp.text();
+
+    if status == 426 && let Some(book_id) = book_of(url) {
+        crate::sync::hold_book_for_rest(book_id, &text);
+        return Err(ApiError { message: HELD_MESSAGE.to_string() });
+    }
 
     if status >= 400 {
         if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
@@ -106,7 +130,8 @@ fn parse<T: DeserializeOwned>(result: Result<Response, HttpError>) -> Result<T, 
 /// `GET url`, deserializing the JSON body into `T`.
 pub fn get<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
     let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
-    fetch(req, move |res| on_done(parse::<T>(res)));
+    let url = url.to_string();
+    fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
 /// `POST url` with a JSON `body`, deserializing the JSON response into `T`.
@@ -119,7 +144,8 @@ pub fn post<B: Serialize, T: DeserializeOwned + 'static>(
     let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
-    fetch(req, move |res| on_done(parse::<T>(res)));
+    let url = url.to_string();
+    fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
 /// `PUT url` with a JSON `body`, deserializing the JSON response into `T`.
@@ -132,7 +158,8 @@ pub fn put<B: Serialize, T: DeserializeOwned + 'static>(
     let req = ours(Request::put(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
-    fetch(req, move |res| on_done(parse::<T>(res)));
+    let url = url.to_string();
+    fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
 // ── Custom dictionary ────────────────────────────────────────────────────────
@@ -268,7 +295,8 @@ pub fn post_bytes(
 /// `DELETE url`, deserializing the JSON response into `T`.
 pub fn delete_req<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
     let req = ours(Request::delete(&full_url(url))).header("Content-Type", "application/json");
-    fetch(req, move |res| on_done(parse::<T>(res)));
+    let url = url.to_string();
+    fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
 // ── Web-only file transfer ───────────────────────────────────────────────────
