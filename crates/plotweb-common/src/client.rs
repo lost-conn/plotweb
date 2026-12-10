@@ -21,9 +21,15 @@ use serde::{Deserialize, Serialize};
 
 /// The document schema this build of the client understands.
 ///
-/// **The one place it changes.** Phase P bumps it to 2 in P3, when the client learns
-/// to speak project documents; the server then requires 2 for migrated books (P2/P4).
-pub const CLIENT_SCHEMA: u32 = 1;
+/// **The one place it changes.** Phase P bumped it to 2 in P3, when the client learned
+/// to speak project documents (`project:{id}`, the frozen schema-2 tree format of
+/// `plotweb_common::tree`); the server requires 2 for project-backed books (P2/P4).
+/// A device below this shows "needs update" in Settings → Devices.
+pub const CLIENT_SCHEMA: u32 = 2;
+
+/// The first schema that speaks project documents. A client below it must never see
+/// one: the server answers 426 for a project-backed book.
+pub const PROJECT_SCHEMA: u32 = 2;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

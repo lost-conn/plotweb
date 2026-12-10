@@ -161,7 +161,37 @@ async fn a_book_document_naming_another_books_body_gets_nothing_of_it() {
 async fn a_project_naming_another_books_body_gets_nothing_of_it() {
     let (mut app, victim, attacker, chapter) = victim_and_attacker(true).await;
     assert!(app.state().is_project_book(&attacker));
-    name_victims_chapter(&mut app, &attacker, &chapter).await;
+    // Since P3 the structure write itself is refused (409, nothing stored), not only
+    // the body behind it.
+    use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
+    use plotweb_crdt::project::{apply_legacy_edit, legacy_view, Project};
+    let uri = format!("/api/books/{attacker}/sync/project:{attacker}");
+    let (status, bytes) = app.get_bytes(&uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut project = Project::load(&bytes).expect("a project");
+    let before = legacy_view(&project);
+    let mut after = before.clone();
+    after.chapters.push((chapter.clone(), "Stolen".into()));
+    assert!(apply_legacy_edit(&mut project, &before, &after).unwrap());
+    let mut state = SyncState::new();
+    let mut refused = false;
+    for _ in 0..20 {
+        let Some(msg) = project.doc_mut().sync().generate_sync_message(&mut state) else { break };
+        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+        if status == StatusCode::CONFLICT {
+            refused = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+        if reply.is_empty() {
+            break;
+        }
+        let reply = SyncMessage::decode(&reply).unwrap();
+        project.doc_mut().sync().receive_sync_message(&mut state, reply).unwrap();
+    }
+    assert!(refused, "a project naming another book's body is refused");
+    let structure = common::canonical_structure(&app, &attacker);
+    assert!(!structure.chapters.iter().any(|(id, _)| id == &chapter), "nothing of it stored");
     assert_victim_untouched(&mut app, &victim, &attacker, &chapter).await;
 }
 

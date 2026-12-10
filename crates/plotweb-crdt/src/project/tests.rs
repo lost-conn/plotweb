@@ -1490,3 +1490,231 @@ fn a_restore_undone_back_into_the_trash_still_rescues_what_moved_in() {
     assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(NOTES_ROOT));
     assert_eq!(tree.parent("n3"), Some(&id("n4")));
 }
+
+// ── What a device may push (P3) ─────────────────────────────────────────────
+
+/// `edit` applied to a device's copy of `project()`, checked as the server checks a
+/// push: the stored document before, and the device's (which descends from it) after.
+fn pushed(edit: impl FnOnce(&mut Project)) -> Result<(), Vec<PushRefusal>> {
+    pushed_with(edit, |_| false)
+}
+
+fn pushed_with(
+    edit: impl FnOnce(&mut Project),
+    foreign: impl Fn(&str) -> bool,
+) -> Result<(), Vec<PushRefusal>> {
+    let mut stored = project();
+    let before = stored.doc().clone();
+    let mut device = Project::load(&stored.save()).unwrap();
+    edit(&mut device);
+    check_push(&before, device.doc(), foreign)
+}
+
+fn node_obj_of(p: &Project, id: &str) -> ObjId {
+    let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+    get_obj(p.doc(), &nodes, id).unwrap()
+}
+
+#[test]
+fn every_write_a_correct_client_makes_is_accepted() {
+    // Creates, moves, renames, deletes, restores and legacy edits — and nothing at all.
+    pushed(|_| {}).unwrap();
+    pushed(|p| {
+        let mut r = NodeRecord::new("n9", Kind::Node);
+        r.body = Some("note:n9".into());
+        p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    })
+    .unwrap();
+    pushed(|p| p.move_to(&id("n4"), &NodeId::notes_root(), 0).unwrap()).unwrap();
+    pushed(|p| {
+        p.delete_subtree(&id("n1")).unwrap();
+    })
+    .unwrap();
+    pushed(|p| {
+        p.delete_subtree(&id("c2")).unwrap();
+        p.restore(&id("c2")).unwrap();
+    })
+    .unwrap();
+    pushed(|p| {
+        let before = legacy_view(p);
+        let mut after = before.clone();
+        after.chapters.reverse();
+        after.chapters.push(("c9".into(), "New".into()));
+        after.chapters.retain(|(c, _)| c != "c1");
+        after.note_titles.insert("n2".into(), "Alicia".into());
+        apply_legacy_edit(p, &before, &after).unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_deleted_or_replaced_node_is_refused() {
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        p.doc_mut().delete(&nodes, "c2").unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::NodeDeleted("c2".into())]));
+
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        let fresh = p.doc_mut().put_object(&nodes, "c2", ObjType::Map).unwrap();
+        p.doc_mut().put(&fresh, "title", "Imposter").unwrap();
+    });
+    let refusals = r.unwrap_err();
+    assert!(refusals.contains(&PushRefusal::NodeReplaced("c2".into())), "{refusals:?}");
+}
+
+#[test]
+fn the_skeleton_cannot_be_replaced() {
+    let r = pushed(|p| {
+        p.doc_mut().put_object(ROOT, "nodes", ObjType::Map).unwrap();
+    });
+    let refusals = r.unwrap_err();
+    assert!(refusals.contains(&PushRefusal::Skeleton("nodes".into())), "{refusals:?}");
+    // Every node went with the old map.
+    assert!(refusals.contains(&PushRefusal::NodeDeleted("c1".into())), "{refusals:?}");
+
+    let r = pushed(|p| {
+        p.doc_mut().put(ROOT, "schema", 99_u64).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::Skeleton("schema".into())]));
+}
+
+#[test]
+fn a_fresh_loc_that_does_not_read_is_refused() {
+    let write = |raw: String| {
+        move |p: &mut Project| {
+            let obj = node_obj_of(p, "c2");
+            p.doc_mut().put(&obj, "loc", raw).unwrap();
+        }
+    };
+    let base = project().tree().get("c2").unwrap().record.loc.clone().unwrap();
+
+    // Not JSON.
+    let r = pushed(write("{not json".into()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A counter past the cap.
+    let mut over = serde_json::to_value(&base).unwrap();
+    over["stamp"]["counter"] = serde_json::json!(tree::MAX_COUNTER + 1);
+    let r = pushed(write(over.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A position key past the length cap.
+    let mut long = serde_json::to_value(&base).unwrap();
+    long["pos"] = serde_json::json!("V".repeat(tree::MAX_KEY_LEN + 1));
+    let r = pushed(write(long.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A position key outside the grammar.
+    let mut bad = serde_json::to_value(&base).unwrap();
+    bad["pos"] = serde_json::json!("not a key!");
+    let r = pushed(write(bad.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A parent nobody ever wrote.
+    let mut lost = base.clone();
+    lost.parent = id("never-written");
+    lost.stamp.counter += 100;
+    let r = pushed(write(lost.to_json()));
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::MissingParent {
+            node: "c2".into(),
+            parent: "never-written".into()
+        }])
+    );
+}
+
+#[test]
+fn an_old_unreadable_loc_is_not_held_against_a_later_push() {
+    // Damage from before the checks existed: the server stores it, and pushes that do
+    // not touch it go through.
+    let mut stored = project();
+    let obj = node_obj_of(&stored, "c3");
+    stored.doc_mut().put(&obj, "loc", "{damaged").unwrap();
+    stored.doc_mut().commit();
+    let before = stored.doc().clone();
+    let mut device = Project::load(&stored.save()).unwrap();
+    device.doc_mut().put(&ROOT, "touched", true).unwrap();
+    check_push(&before, device.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_delete_must_record_what_it_took() {
+    let bare_trash = |p: &mut Project| {
+        let loc = Loc {
+            parent: NodeId::trash_root(),
+            pos: tree::PosKey::first(),
+            stamp: p.next_stamp(),
+            prev: None,
+        };
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "loc", loc.to_json()).unwrap();
+    };
+    assert_eq!(
+        pushed(bare_trash),
+        Err(vec![PushRefusal::TrashWithoutTook("n1".into())])
+    );
+    // With a `took` that does not name the node itself, still refused.
+    let r = pushed(|p| {
+        bare_trash(p);
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "took", r#"["n2"]"#).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::TrashWithoutTook("n1".into())]));
+    // `delete_subtree` writes both: accepted.
+    pushed(|p| {
+        p.delete_subtree(&id("n1")).unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_node_may_not_name_another_books_body_or_a_non_body() {
+    let named = |body: &'static str| {
+        move |p: &mut Project| {
+            let mut r = NodeRecord::new("n9", Kind::Node);
+            r.body = Some(body.into());
+            p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+        }
+    };
+    let theirs = |b: &str| b == "chapter:victim";
+    assert_eq!(
+        pushed_with(named("chapter:victim"), theirs),
+        Err(vec![PushRefusal::ForeignBody {
+            node: "n9".into(),
+            body: "chapter:victim".into()
+        }])
+    );
+    pushed_with(named("note:n9"), theirs).unwrap();
+    assert_eq!(
+        pushed(named("project:other-book")),
+        Err(vec![PushRefusal::NotABody {
+            node: "n9".into(),
+            body: "project:other-book".into()
+        }])
+    );
+    // Re-pointing an existing node is checked the same way.
+    let r = pushed_with(
+        |p| {
+            let obj = node_obj_of(p, "c2");
+            p.doc_mut().put(&obj, "body", "chapter:victim").unwrap();
+        },
+        theirs,
+    );
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::ForeignBody {
+            node: "c2".into(),
+            body: "chapter:victim".into()
+        }])
+    );
+    // A body the node already named before is not re-litigated.
+    pushed_with(|p| p.move_to(&id("c2"), &id(BOOK), 0).unwrap(), |_| true).unwrap();
+}
+
+#[test]
+fn a_reserved_id_is_not_a_node() {
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        p.doc_mut().put_object(&nodes, "~trash", ObjType::Map).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::BadId("~trash".into())]));
+}

@@ -1,0 +1,326 @@
+//! What a schema-2 client may push into a project document, how REST announces a
+//! project-backed book, and the frozen `book:` the legacy replay reads (phase P, P3).
+//!
+//! Every refused push answers `409 {"error":"invalid_project_write"}` and leaves the
+//! stored project byte-for-byte as it was.
+
+mod common;
+
+use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
+use automerge::transaction::Transactable;
+use automerge::{ObjType, ReadDoc, ROOT};
+use axum::http::StatusCode;
+use common::{TestApp, SCHEMA_2_CLIENT};
+use plotweb_common::tree::{self, Kind, Loc, NodeId, NodeRecord, PosKey};
+use plotweb_crdt::project::{legacy_view, Project};
+use plotweb_server::{owners, projects, sync};
+use serde_json::{json, Value};
+
+const SCHEMA_1_CLIENT: &str = "schema=1; version=0.1.0; platform=web; device=dev-old-1";
+
+fn doc_json(text: &str) -> String {
+    format!(
+        r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"{text}"}}]}}]}}"#
+    )
+}
+
+/// A frozen server, a schema-2 author, and a book with two chapters and a note, created
+/// before it is flagged (as every production book is), then flagged and booted.
+async fn project_book() -> (TestApp, String, Vec<String>, String) {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Project Book").await;
+    let one = app.create_chapter(&book, "One").await;
+    let two = app.create_chapter(&book, "Two").await;
+    let r = app
+        .post(
+            &format!("/api/books/{book}/notes"),
+            &json!({ "title": "Cast", "parent_id": null, "color": null }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let note = r.id();
+    app.flag_projects(&book);
+    app.boot_projects().await;
+    (app, book, vec![one, two], note)
+}
+
+/// The stored project's bytes (to show a refusal changed nothing).
+fn stored(app: &TestApp, book: &str) -> Vec<u8> {
+    sync::canonical_snapshot(app.crdt_dir(), &projects::doc_id(book))
+        .expect("store")
+        .expect("a project")
+}
+
+/// The device's copy: the canonical project, fetched as a client does.
+async fn fetch(app: &mut TestApp, book: &str) -> Project {
+    let doc = projects::doc_id(book);
+    let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/sync/{doc}")).await;
+    assert_eq!(status, StatusCode::OK);
+    Project::load(&bytes).expect("a project document")
+}
+
+/// Sync `device` with the server until done or refused: the last status and reply.
+async fn push(app: &mut TestApp, book: &str, device: &mut Project) -> (StatusCode, Vec<u8>) {
+    let uri = format!("/api/books/{book}/sync/{}", projects::doc_id(book));
+    let mut state = SyncState::new();
+    let mut last = (StatusCode::OK, Vec::new());
+    for _ in 0..20 {
+        let Some(msg) = device.doc_mut().sync().generate_sync_message(&mut state) else {
+            return last;
+        };
+        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+        if status != StatusCode::OK {
+            return (status, reply);
+        }
+        if reply.is_empty() {
+            return (status, reply);
+        }
+        device
+            .doc_mut()
+            .sync()
+            .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
+            .unwrap();
+        last = (status, reply);
+    }
+    panic!("sync did not converge");
+}
+
+/// Push `edit` made on a fresh copy and assert it is refused whole.
+async fn assert_refused(app: &mut TestApp, book: &str, what: &str, edit: impl FnOnce(&mut Project)) {
+    let before = stored(app, book);
+    let mut device = fetch(app, book).await;
+    edit(&mut device);
+    device.doc_mut().commit();
+    let (status, reply) = push(app, book, &mut device).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{what}: {}", String::from_utf8_lossy(&reply));
+    let json: Value = serde_json::from_slice(&reply).expect("a JSON refusal");
+    assert_eq!(json["error"], "invalid_project_write", "{what}");
+    assert!(json["reason"].as_str().is_some_and(|r| !r.is_empty()), "{what}: {json}");
+    assert!(stored(app, book) == before, "{what}: the stored project must not change");
+}
+
+fn node_obj(p: &Project, id: &str) -> automerge::ObjId {
+    let nodes = match p.doc().get(ROOT, "nodes").unwrap() {
+        Some((_, obj)) => obj,
+        None => panic!("no nodes"),
+    };
+    match p.doc().get(&nodes, id).unwrap() {
+        Some((_, obj)) => obj,
+        None => panic!("no node {id}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_correct_clients_structure_edits_are_accepted() {
+    let (mut app, book, chapters, note) = project_book().await;
+    let mut device = fetch(&mut app, &book).await;
+    // A legacy edit (what P3's flat UI makes): reorder, rename, add, delete.
+    let before = legacy_view(&device);
+    let mut after = before.clone();
+    after.chapters.reverse();
+    after.chapters[0].1 = "Renamed".into();
+    after.chapters.push(("c-new".into(), "Added".into()));
+    after.chapters.retain(|(c, _)| c != &chapters[0]);
+    after.remove_note_subtree(&note);
+    assert!(plotweb_crdt::project::apply_legacy_edit(&mut device, &before, &after).unwrap());
+    let (status, reply) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(legacy_view(&project), after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_deletes_a_node_key_is_refused() {
+    let (mut app, book, chapters, _) = project_book().await;
+    let gone = chapters[1].clone();
+    assert_refused(&mut app, &book, "a deleted node", |p| {
+        let nodes = match p.doc().get(ROOT, "nodes").unwrap() {
+            Some((_, obj)) => obj,
+            None => panic!(),
+        };
+        p.doc_mut().delete(&nodes, gone.as_str()).unwrap();
+    })
+    .await;
+    // Replacing the node's map drops its history just the same.
+    let replaced = chapters[0].clone();
+    assert_refused(&mut app, &book, "a replaced node", |p| {
+        let nodes = match p.doc().get(ROOT, "nodes").unwrap() {
+            Some((_, obj)) => obj,
+            None => panic!(),
+        };
+        let fresh = p.doc_mut().put_object(&nodes, replaced.as_str(), ObjType::Map).unwrap();
+        p.doc_mut().put(&fresh, "title", "Imposter").unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trash_location_without_took_is_refused() {
+    let (mut app, book, _, note) = project_book().await;
+    assert_refused(&mut app, &book, "trash without took", |p| {
+        let loc = Loc {
+            parent: NodeId::trash_root(),
+            pos: PosKey::first(),
+            stamp: p.next_stamp(),
+            prev: None,
+        };
+        let obj = node_obj(p, &note);
+        p.doc_mut().put(&obj, "loc", loc.to_json()).unwrap();
+    })
+    .await;
+    // The real delete writes `took`, and is accepted.
+    let mut device = fetch(&mut app, &book).await;
+    device.delete_subtree(&NodeId::from(note.as_str())).unwrap();
+    let (status, _) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_naming_another_books_body_is_refused() {
+    let (mut app, book, _, _) = project_book().await;
+    // Another book of the same author, whose chapter has an owner record.
+    let other = app.create_book("Other").await;
+    let victim = app.create_chapter(&other, "Theirs").await;
+    let r = app
+        .put(
+            &format!("/api/books/{other}/chapters/{victim}"),
+            &json!({ "content": doc_json("their words") }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let body = format!("chapter:{victim}");
+    assert_eq!(
+        owners::ownership(app.crdt_dir(), &body, &book),
+        owners::Ownership::Foreign,
+        "the test needs an owned body"
+    );
+    let named = body.clone();
+    assert_refused(&mut app, &book, "a foreign body", move |p| {
+        let mut r = NodeRecord::new("n-thief", Kind::Node);
+        r.body = Some(named);
+        p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    })
+    .await;
+    // Not a body document at all.
+    assert_refused(&mut app, &book, "not a body", |p| {
+        let mut r = NodeRecord::new("n-odd", Kind::Node);
+        r.body = Some(format!("user:someone"));
+        p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    })
+    .await;
+    // And the body stays the other book's: syncing it from this book is no membership.
+    let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/{body}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_or_over_cap_location_is_refused() {
+    let (mut app, book, chapters, _) = project_book().await;
+    let target = chapters[0].clone();
+    let base = {
+        let device = fetch(&mut app, &book).await;
+        device.tree().get(&target).unwrap().record.loc.clone().unwrap()
+    };
+    let cases: Vec<(&str, String)> = vec![
+        ("not JSON", "{oops".to_string()),
+        ("over-cap counter", {
+            let mut v = serde_json::to_value(&base).unwrap();
+            v["stamp"]["counter"] = json!(tree::MAX_COUNTER + 1);
+            v.to_string()
+        }),
+        ("over-long key", {
+            let mut v = serde_json::to_value(&base).unwrap();
+            v["pos"] = json!("V".repeat(tree::MAX_KEY_LEN + 1));
+            v.to_string()
+        }),
+        ("a parent nobody wrote", {
+            let mut loc = base.clone();
+            loc.parent = NodeId::from("never-written");
+            loc.stamp.counter += 1000;
+            loc.to_json()
+        }),
+    ];
+    for (what, raw) in cases {
+        let t = target.clone();
+        assert_refused(&mut app, &book, what, move |p| {
+            let obj = node_obj(p, &t);
+            p.doc_mut().put(&obj, "loc", raw).unwrap();
+        })
+        .await;
+    }
+}
+
+// ── How REST announces it ───────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_says_which_document_carries_the_structure() {
+    let (mut app, book, _, _) = project_book().await;
+    let plain = app.create_book("Plain").await;
+    app.flag_projects(&book); // creating `plain` while flagged-off; keep only `book`
+
+    let r = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json["model"], "project", "{}", r.json);
+    let r = app.get(&format!("/api/books/{plain}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json.get("model").is_none(), "absent for a book book: {}", r.json);
+
+    let r = app.get("/api/books").await;
+    let list = r.json.as_array().unwrap();
+    let model = |id: &str| {
+        list.iter()
+            .find(|b| b["id"] == id)
+            .map(|b| b.get("model").cloned())
+            .unwrap()
+    };
+    assert_eq!(model(&book), Some(json!("project")));
+    assert_eq!(model(&plain), None);
+
+    // An older client parses it as an unknown field (serde ignores it); one built
+    // before the field existed reads a book without it as `book`.
+    let parsed: plotweb_common::Book = serde_json::from_value(json!({
+        "id": "x", "title": "t", "description": "", "created_at": "", "updated_at": "",
+        "chapter_count": null,
+    }))
+    .unwrap();
+    assert!(parsed.model.is_book());
+}
+
+// ── The frozen book: ─────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_frozen_book_is_served_read_only_and_only_for_a_project_book() {
+    let (mut app, book, _, _) = project_book().await;
+    let frozen = sync::canonical_snapshot(app.crdt_dir(), &format!("book:{book}"))
+        .unwrap()
+        .unwrap();
+    let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/sync/frozen-book")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, frozen, "exactly the stored book: document");
+    // POST is no route (read-only).
+    let (status, _) = app.post_bytes(&format!("/api/books/{book}/sync/frozen-book"), b"x").await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(
+        sync::canonical_snapshot(app.crdt_dir(), &format!("book:{book}")).unwrap().unwrap(),
+        frozen
+    );
+
+    // A book on book: has no frozen copy: its document is live.
+    let plain = app.create_book("Plain").await;
+    app.flag_projects(&book);
+    let (status, _) = app.get_bytes(&format!("/api/books/{plain}/sync/frozen-book")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Someone else's book: not found. An older client: held, like every sync route.
+    app.set_client(Some(SCHEMA_1_CLIENT));
+    let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/frozen-book")).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.post("/api/auth/logout", &json!({})).await;
+    app.register("intruder", "password123").await;
+    let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/frozen-book")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

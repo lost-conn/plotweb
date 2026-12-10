@@ -148,6 +148,9 @@ pub enum SyncError {
     /// The client's document shares no origin with the canonical one, so merging would
     /// concatenate rather than converge (§D8). Nothing was written.
     UnrelatedHistory,
+    /// The merge did something a correct client never does (phase P, P3: a pushed
+    /// `project:` write — see `plotweb_crdt::project::check_push`). Nothing was written.
+    Refused(String),
 }
 
 impl std::fmt::Display for SyncError {
@@ -159,6 +162,7 @@ impl std::fmt::Display for SyncError {
             SyncError::UnrelatedHistory => {
                 write!(f, "document shares no history with the canonical one")
             }
+            SyncError::Refused(why) => write!(f, "write refused: {why}"),
         }
     }
 }
@@ -740,6 +744,20 @@ pub fn sync_round(
     doc_type: &str,
     incoming: &[u8],
 ) -> Result<SyncRoundResult, SyncError> {
+    sync_round_checked(crdt_dir, doc_id, doc_type, incoming, |_, _| Ok(()))
+}
+
+/// [`sync_round`], with `check` asked about the merge before anything is saved: it gets
+/// the stored document and the merged one (in memory), and an `Err` refuses the whole
+/// round ([`SyncError::Refused`]) with nothing written — the canonical copy stays
+/// exactly as it was. Phase P, P3: how a pushed `project:` write is validated.
+pub fn sync_round_checked(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    incoming: &[u8],
+    check: impl FnOnce(&AutoCommit, &AutoCommit) -> Result<(), String>,
+) -> Result<SyncRoundResult, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
 
@@ -753,6 +771,7 @@ pub fn sync_round(
 
     let before = doc.get_heads();
     let roots_before = root_changes(&mut doc);
+    let stored = doc.clone();
 
     let message =
         SyncMessage::decode(incoming).map_err(|e| SyncError::BadMessage(e.to_string()))?;
@@ -766,6 +785,9 @@ pub fn sync_round(
     // is saved.
     if merge_adds_an_origin(&roots_before, &root_changes(&mut doc)) {
         return Err(SyncError::UnrelatedHistory);
+    }
+    if doc.get_heads() != before {
+        check(&stored, &doc).map_err(SyncError::Refused)?;
     }
 
     let reply = doc

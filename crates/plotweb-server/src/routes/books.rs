@@ -62,6 +62,7 @@ pub async fn list(
                 cutover: cut_over,
                     calendar: data.calendar,
                     span_rule: data.span_rule,
+                    model: StructureModel::Book,
                 });
             }
             Err(_) => {
@@ -80,6 +81,7 @@ pub async fn list(
                 cutover: cut_over,
                     calendar: None,
                     span_rule: None,
+                    model: StructureModel::Book,
                 });
             }
         }
@@ -150,6 +152,7 @@ pub async fn create(
     }
 
     let cut_over = state.cutover.is_cut_over(&id);
+    let model = crate::projects::model_of(&state, &id);
     let book = Book {
         id,
         title: req.title,
@@ -163,6 +166,7 @@ pub async fn create(
     cutover: cut_over,
         calendar: None,
         span_rule: None,
+        model,
     };
     (StatusCode::CREATED, Json(serde_json::to_value(book).unwrap()))
 }
@@ -215,6 +219,7 @@ pub async fn get(
                 cutover: state.cutover.is_cut_over(&id),
                 calendar: data.calendar,
                 span_rule: data.span_rule,
+                model: StructureModel::Book,
             };
             (StatusCode::OK, Json(serde_json::to_value(book).unwrap()))
         }
@@ -646,6 +651,9 @@ pub(crate) async fn canonical_book(
             .and_then(|json| serde_json::from_str(json).ok()),
         // An unrecognised word reads as None (auto SpanRule::Fit), never an error.
         span_rule: structure.span_rule.as_deref().and_then(SpanRule::parse),
+        // Read after `cutover_structure` served this structure, so a project-backed
+        // book has been ensured (and verified) by then.
+        model: crate::projects::model_of(state, &id),
         id,
     }
 }

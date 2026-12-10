@@ -483,6 +483,18 @@ pub fn load_blocking(crdt_dir: &Path, book_id: &str) -> Result<Option<(Project, 
     }
 }
 
+/// Which document carries `book_id`'s structure, as REST tells a client (`Book::model`,
+/// phase P, P3): `Project` only for a project-backed book whose project was checked this
+/// process, so a book that turns out refused or stale is never announced as a project.
+/// Callers that just served the book's structure have ensured it by then.
+pub fn model_of(state: &AppState, book_id: &str) -> plotweb_common::StructureModel {
+    if state.is_project_book(book_id) && state.projects.is_verified(book_id) {
+        plotweb_common::StructureModel::Project
+    } else {
+        plotweb_common::StructureModel::Book
+    }
+}
+
 /// What reading a flagged book's structure found.
 pub enum Read {
     /// The project, as today's code sees a book.

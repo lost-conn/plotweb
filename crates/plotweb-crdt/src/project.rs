@@ -2315,5 +2315,8 @@ pub fn apply_legacy_edit(
     Ok(project.doc.get_heads() != heads_before)
 }
 
+mod push;
+pub use push::{PushRefusal, check_push, is_body_name};
+
 #[cfg(test)]
 mod tests;
