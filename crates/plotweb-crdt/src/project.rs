@@ -2317,6 +2317,8 @@ pub fn apply_legacy_edit(
 
 mod push;
 pub use push::{PushRefusal, check_push, is_body_name};
+mod replay;
+pub use replay::{ReplayPlan, local_work, replay_plan};
 
 #[cfg(test)]
 mod tests;

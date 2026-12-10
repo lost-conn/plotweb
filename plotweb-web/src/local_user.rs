@@ -419,6 +419,8 @@ pub fn project_books(store: AppStore) {
                     cutover: cut_over,
                     calendar: None,
                     span_rule: None,
+                    // Same: corrected when the book itself is fetched.
+                    model: Default::default(),
                 });
             }
         }
@@ -520,6 +522,7 @@ mod tests {
             cutover: false,
             calendar: None,
             span_rule: None,
+            model: Default::default(),
         }
     }
 

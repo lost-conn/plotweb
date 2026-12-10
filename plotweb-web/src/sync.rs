@@ -44,7 +44,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
-use plotweb_common::client::{UpgradeRequired, CLIENT_SCHEMA};
+use plotweb_common::client::UpgradeRequired;
 
 use crate::api::{BinError, CanonicalDoc};
 use crate::store::{AppStore, SyncHold};
@@ -67,6 +67,9 @@ enum Doc {
     User(String),
     /// A book's structure (`book:{id}`).
     Book(String),
+    /// A project-backed book's structure (`project:{id}`, phase P, P3): synced exactly
+    /// like `book:`, through `local_book`'s project mode.
+    Project(String),
     /// A chapter or note **body** (`chapter:{id}` / `note:{id}`). Its CRDT lives
     /// inside the editor session rather than in a doc we hold directly, so it is
     /// driven through the `EditorHandle` seam and only while that body is open.
@@ -78,6 +81,7 @@ impl Doc {
         match self {
             Doc::User(_) => "/api/sync/user".to_string(),
             Doc::Book(id) => format!("/api/books/{id}/sync/book:{id}"),
+            Doc::Project(id) => format!("/api/books/{id}/sync/project:{id}"),
             Doc::Body { doc_id, book_id } => format!("/api/books/{book_id}/sync/{doc_id}"),
         }
     }
@@ -87,7 +91,7 @@ impl Doc {
     fn book_id(&self) -> Option<&str> {
         match self {
             Doc::User(_) => None,
-            Doc::Book(id) => Some(id),
+            Doc::Book(id) | Doc::Project(id) => Some(id),
             Doc::Body { book_id, .. } => Some(book_id),
         }
     }
@@ -96,6 +100,7 @@ impl Doc {
         match self {
             Doc::User(id) => format!("user:{id}"),
             Doc::Book(id) => format!("book:{id}"),
+            Doc::Project(id) => format!("project:{id}"),
             Doc::Body { doc_id, .. } => doc_id.clone(),
         }
     }
@@ -109,6 +114,10 @@ impl Doc {
             })
             .flatten(),
             Doc::Book(id) => crate::local_book::with_book_doc(id, |d| {
+                d.sync().generate_sync_message(state).map(|m| m.encode())
+            })
+            .flatten(),
+            Doc::Project(id) => crate::local_book::with_project_doc(id, |d| {
                 d.sync().generate_sync_message(state).map(|m| m.encode())
             })
             .flatten(),
@@ -128,6 +137,10 @@ impl Doc {
                 d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
             }),
             Doc::Book(id) => crate::local_book::with_book_doc(id, |d| {
+                let before = d.get_heads();
+                d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
+            }),
+            Doc::Project(id) => crate::local_book::with_project_doc(id, |d| {
                 let before = d.get_heads();
                 d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
             }),
@@ -151,6 +164,10 @@ impl Doc {
             }
             Doc::Book(id) => {
                 crate::local_book::persist_book(id);
+                crate::local_book::project(store.clone());
+            }
+            Doc::Project(id) => {
+                crate::local_book::persist_project(id);
                 crate::local_book::project(store.clone());
             }
             // A body needs no projection — the session updated the editor itself — but
@@ -177,7 +194,8 @@ impl Doc {
     fn still_open(&self) -> bool {
         match self {
             Doc::User(id) => crate::local_user::open_user_id().as_deref() == Some(id),
-            Doc::Book(id) => crate::local_book::open_book_id().as_deref() == Some(id),
+            Doc::Book(id) => crate::local_book::open_book_doc_id().as_deref() == Some(id),
+            Doc::Project(id) => crate::local_book::open_project_id().as_deref() == Some(id),
             Doc::Body { doc_id, .. } => crate::local_store::body_is_open(doc_id),
         }
     }
@@ -439,7 +457,19 @@ pub fn register_book(book_id: &str, store: AppStore) {
     if !enabled_for_book(book_id) {
         return;
     }
-    register(Doc::Book(book_id.to_string()), store.clone());
+    // The structure document the open book is on (phase P): its project, its `book:`,
+    // or neither while a project-backed book waits for its project (bodies still sync).
+    match crate::local_book::structure_of(book_id) {
+        Some(crate::local_book::Structure::Project) => {
+            // A `book:` registration from before the switch must not run again.
+            drop_entry(&format!("book:{book_id}"));
+            register(Doc::Project(book_id.to_string()), store.clone());
+        }
+        Some(crate::local_book::Structure::Waiting) => {
+            drop_entry(&format!("book:{book_id}"));
+        }
+        _ => register(Doc::Book(book_id.to_string()), store.clone()),
+    }
     arm_sweep(book_id);
     // Bodies edited in an earlier session (or while held) and closed since have nothing
     // else to carry them; send them now rather than at the first sweep. Before the
@@ -515,7 +545,7 @@ pub fn body_is_syncing(doc_id: &str) -> bool {
 fn register(doc: Doc, store: AppStore) {
     let allowed = match &doc {
         Doc::User(_) => enabled_for_user(),
-        Doc::Book(book_id) => enabled_for_book(book_id),
+        Doc::Book(book_id) | Doc::Project(book_id) => enabled_for_book(book_id),
         Doc::Body { book_id, .. } => enabled_for_book(book_id),
     };
     if !allowed {
@@ -557,7 +587,7 @@ pub fn nudge_body(doc_id: &str) {
 
 pub fn nudge(label_owner: &str, is_book: bool) {
     let label = if is_book {
-        format!("book:{label_owner}")
+        structure_label(label_owner)
     } else {
         format!("user:{label_owner}")
     };
@@ -565,6 +595,50 @@ pub fn nudge(label_owner: &str, is_book: bool) {
         note_local_edit(&label);
     }
     arm_timer(&label, NUDGE_DEBOUNCE_MS);
+}
+
+/// The label of `book_id`'s structure document: `project:{id}` while the open book is
+/// on its project (phase P), else `book:{id}`.
+fn structure_label(book_id: &str) -> String {
+    match crate::local_book::structure_of(book_id) {
+        Some(crate::local_book::Structure::Project) => format!("project:{book_id}"),
+        _ => format!("book:{book_id}"),
+    }
+}
+
+/// Stop and forget one registration (its pending timer included).
+fn drop_entry(label: &str) {
+    ENGINE.with(|e| {
+        if let Some(old) = e.borrow_mut().remove(label)
+            && let Some(timer) = old.timer
+        {
+            rinch_core::clear_timeout(timer);
+        }
+    });
+}
+
+/// The open book's `book:` document turned out to be frozen: the server serves the book
+/// from its project (a `410 moved_to_project`, or `project:{id}` in its heads). Stop
+/// syncing `book:` and reopen the book as a project; the local `book:` document is kept
+/// (with its unsent marker) for the legacy replay.
+fn moved_to_project(book_id: &str) {
+    drop_entry(&format!("book:{book_id}"));
+    crate::local_book::switch_to_project(book_id);
+}
+
+/// Whether `label` holds edits the server has not confirmed (its unsent marker).
+pub fn label_has_unsent(label: &str) -> bool {
+    has_unsent(label)
+}
+
+/// `label`'s edits reached the server by another route (the legacy replay carried an old
+/// `book:` document's work into the project): forget its unsent marker.
+pub fn forget_unsent_label(label: &str) {
+    let removed = PENDING.with(|p| p.borrow_mut().remove(label));
+    persist_unsent(label, None);
+    if removed.is_some() {
+        publish_holds();
+    }
 }
 
 // ── Bodies: the yrs exchange (slices 4 and 5) ────────────────────────────────
@@ -801,6 +875,11 @@ fn sweep_action(doc_id: &str, open: bool, unsent: bool) -> SweepAction {
 fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
     if book_is_held(book_id) {
         return;
+    }
+    if server.contains_key(&format!("project:{book_id}"))
+        && crate::local_book::structure_of(book_id) == Some(crate::local_book::Structure::Book)
+    {
+        moved_to_project(book_id);
     }
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
@@ -1060,6 +1139,23 @@ fn park_unauthed(label: &str) {
 /// agree with, and the registration is what keeps REST off the document and its edits
 /// counted.
 fn unregister(label: &str, status: u16) {
+    // Phase P: a body the open project names but the server does not know yet (made on
+    // this device; the project push that introduces it has not landed). Not a stranger:
+    // keep it registered and try again once the project has synced.
+    if status == 404 {
+        let body_of = ENGINE.with(|e| match e.borrow().get(label).map(|entry| &entry.doc) {
+            Some(Doc::Body { doc_id, book_id }) => Some((doc_id.clone(), book_id.clone())),
+            _ => None,
+        });
+        if let Some((doc_id, book_id)) = body_of
+            && crate::local_book::project_names_body(&book_id, &doc_id)
+        {
+            log::info!("sync {label}: not on the server until the project is pushed; waiting for it");
+            AWAITING_STRUCTURE.with(|a| a.borrow_mut().insert(doc_id, book_id));
+            finish(label, false);
+            return;
+        }
+    }
     ENGINE.with(|eng| {
         let mut map = eng.borrow_mut();
         if map.get(label).is_some_and(|e| e.phase == Phase::Upgrade) {
@@ -1153,8 +1249,8 @@ fn react(e: &BinError) -> Reaction {
 fn required_schema_of(body: &str) -> u32 {
     serde_json::from_str::<UpgradeRequired>(body)
         .map(|u| u.required_schema)
-        .unwrap_or(CLIENT_SCHEMA + 1)
-        .max(CLIENT_SCHEMA + 1)
+        .unwrap_or(crate::client_id::schema() + 1)
+        .max(crate::client_id::schema() + 1)
 }
 
 /// Act on a failed request for `label` (409 included, as a plain retry — the two
@@ -1205,8 +1301,9 @@ fn hold_book(book_id: &str, required_schema: u32) {
     if fresh {
         log::warn!(
             "sync book:{book_id}: the server needs client schema {required_schema} for this book \
-             and this build speaks {CLIENT_SCHEMA}; holding all of its sync, edits stay on this \
-             device"
+             and this build speaks {}; holding all of its sync, edits stay on this \
+             device",
+            crate::client_id::schema()
         );
     }
     ENGINE.with(|e| {
@@ -1604,7 +1701,10 @@ fn retry_after_structure(book_id: &str) {
         docs
     });
     for doc_id in docs {
-        if has_unsent(&doc_id) {
+        // An open body waiting for its project push (see `unregister`): run it now.
+        if ENGINE.with(|e| e.borrow().contains_key(&doc_id)) {
+            arm_timer(&doc_id, 0);
+        } else if has_unsent(&doc_id) {
             deliver_body(&doc_id, book_id);
         }
     }
@@ -2023,8 +2123,15 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
             // with every chapter twice (§D8). Replace ours with the canonical copy; the
             // same answer the body path gives, for the same reason.
             Err(e) if react(&e) == Reaction::Conflict => {
-                log::info!("sync {label}: unrelated to the canonical document; replacing ours");
+                log::info!("sync {label}: refused or unrelated to the canonical document; replacing ours");
                 take_server_structure(label);
+            }
+            // Phase P: this book is served from its project now; `book:` is frozen.
+            Err(e) if e.status == 410 && label.starts_with("book:") => {
+                if let Some(book_id) = label.strip_prefix("book:") {
+                    log::info!("sync {label}: moved to its project");
+                    moved_to_project(book_id);
+                }
             }
             // 426 hold, 401 park, 403/404 unregister, anything else back off: see `react`.
             Err(e) => fail(&label, &e),
@@ -2078,6 +2185,7 @@ fn take_server_structure(label: String) {
                     let bytes = canonical.bytes.unwrap_or_default();
                     let installed = match &doc {
                         Doc::Book(id) => crate::local_book::install_server_book(id, &bytes),
+                        Doc::Project(id) => crate::local_book::install_server_project(id, &bytes),
                         Doc::User(id) => crate::local_user::install_server_user(id, &bytes),
                         // Bodies take `take_server_body` instead; they never reach this path.
                         Doc::Body { .. } => false,
@@ -2112,7 +2220,11 @@ fn take_server_structure(label: String) {
 
 /// End an exchange: reset or advance the backoff, then arm the next attempt.
 fn finish(label: &str, success: bool) {
-    if success && let Some(book_id) = label.strip_prefix("book:") {
+    if success
+        && let Some(book_id) = label
+            .strip_prefix("book:")
+            .or_else(|| label.strip_prefix("project:"))
+    {
         retry_after_structure(book_id);
     }
     let next = ENGINE.with(|e| {
@@ -2221,6 +2333,27 @@ fn doc_of(label: &str) -> Option<Doc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_syncs_at_its_own_url_under_its_own_label() {
+        let d = Doc::Project("b1".into());
+        assert_eq!(d.url(), "/api/books/b1/sync/project:b1");
+        assert_eq!(d.label(), "project:b1");
+        assert_eq!(d.book_id(), Some("b1"));
+        // A book not open as a project keeps its `book:` label.
+        assert_eq!(structure_label("nope"), "book:nope");
+    }
+
+    #[test]
+    fn forgetting_a_replayed_book_document_clears_its_unsent_marker() {
+        PENDING.with(|p| {
+            p.borrow_mut()
+                .insert("book:rp".into(), Pending { book_id: "rp".into(), seq: 3 })
+        });
+        assert!(label_has_unsent("book:rp"));
+        forget_unsent_label("book:rp");
+        assert!(!label_has_unsent("book:rp"));
+    }
 
     #[test]
     fn backoff_grows_then_caps() {
@@ -2358,6 +2491,7 @@ mod gate_tests {
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
+    use plotweb_common::client::CLIENT_SCHEMA;
 
     fn upgrade(required: u32) -> BinError {
         BinError {
@@ -2416,7 +2550,7 @@ mod upgrade_tests {
 
     #[test]
     fn statuses_map_to_reactions_and_426_is_a_hold() {
-        assert_eq!(react(&upgrade(2)), Reaction::Hold(2));
+        assert_eq!(react(&upgrade(3)), Reaction::Hold(3));
         assert_eq!(react(&status(401)), Reaction::Park);
         assert_eq!(react(&status(403)), Reaction::Unregister);
         assert_eq!(react(&status(404)), Reaction::Unregister);

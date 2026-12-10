@@ -59,6 +59,10 @@ pub struct AppStore {
     /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
     /// reload. Drives the "needs a newer PlotWeb" banner. See `sync`'s upgrade hold.
     pub sync_holds: Signal<Vec<SyncHold>>,
+    /// One line about the open book's structure the author must hear (phase P, P3): a
+    /// structure edit that was refused (a sync conflict), or what the legacy replay
+    /// could not carry over. Dismissable; cleared when a book is entered.
+    pub structure_notice: Signal<Option<String>>,
 }
 
 /// One book held for an upgrade (`AppStore::sync_holds`).
@@ -94,6 +98,7 @@ impl AppStore {
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
             sync_holds: Signal::new(Vec::new()),
+            structure_notice: Signal::new(None),
         }
     }
 }

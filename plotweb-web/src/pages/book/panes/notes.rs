@@ -62,6 +62,14 @@ fn perform_note_move(
     if let Some(target) = drop_target.get() {
         if let Some(drag_id) = dragging_note_id.get() {
             let bid = bid_signal.get();
+            // Project-backed (phase P): moved here, synced by the project.
+            if crate::local_book::is_project(&bid) {
+                crate::local_book::edit_structure(&bid, |s| {
+                    s.move_note(&drag_id, target.0.as_deref(), target.1)
+                        .map_err(|e| format!("{e:?}"))
+                });
+                return;
+            }
             let req = MoveNoteRequest {
                 note_id: drag_id,
                 new_parent_id: target.0,
@@ -240,6 +248,10 @@ fn toggle_collapsed(store: AppStore, bid_signal: Signal<String>, id: String) {
     store.note_tree.set(Some(new_tree.clone()));
     let bid = bid_signal.get();
     crate::local_book::sync_notes(&bid, &store.notes.get(), &new_tree);
+    // A project-backed book's collapse set travels with its project only.
+    if crate::local_book::is_project(&bid) {
+        return;
+    }
     let tree_req = UpdateNoteTreeRequest {
         tree: NoteTree {
             root_order: new_tree.root_order,
@@ -267,9 +279,18 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
     // A load is now in flight: until it lands the model still holds the *outgoing*
     // note, so no save may name the incoming one.
     state.loaded_note_id.set(None);
+    let bid_open = bid.clone();
     api::get::<Note>(
         &format!("/api/books/{}/notes/{}", bid, note_id),
         move |result| {
+            // A note made on this device (its project not pushed yet), or the server out
+            // of reach: open it from what this device has (phase P, P3).
+            let result = match result {
+                Err(_) if crate::local_book::is_project(&bid_open) => {
+                    store.notes.get().into_iter().find(|n| n.id == note_id).ok_or(())
+                }
+                other => other.map_err(|_| ()),
+            };
             if let Ok(note) = result {
                 state.note_editor_title.set(note.title);
                 state.note_editor_color.set(note.color);
@@ -505,6 +526,13 @@ fn render_row(
                             let n = nid.get();
                             let bid = bid_signal.get();
                             let bid_refresh = bid.clone();
+                            if crate::local_book::is_project(&bid) {
+                                crate::local_book::edit_structure(&bid, |s| {
+                                    s.remove_note_subtree(&n);
+                                    Ok(())
+                                });
+                                return;
+                            }
                             api::delete_req::<serde_json::Value>(
                                 &format!("/api/books/{}/notes/{}", bid, n),
                                 move |result| {

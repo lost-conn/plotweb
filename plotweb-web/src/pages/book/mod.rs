@@ -624,6 +624,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
+        // Project-backed (phase P): made here, synced by the project, offline or not.
+        if crate::local_book::is_project(&bid) {
+            let chapter = crate::local_book::new_local_chapter(&bid, &title, store.chapters.get().len());
+            store.chapters.update(|ch| ch.push(chapter));
+            crate::local_book::sync_chapters(&bid, &store.chapters.get());
+            return;
+        }
         let req = CreateChapterRequest { title };
         // `unowned`: see `detach_from_row` — the draft row this was committed from
         // is already gone, and with it the scope the reply would otherwise be tied to.
@@ -693,6 +700,20 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
+        if crate::local_book::is_project(&bid) {
+            store.chapters.update(|chapters| {
+                if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
+                    ch.title = title.clone();
+                }
+            });
+            crate::local_book::sync_chapters(&bid, &store.chapters.get());
+            if let BookPane::Editor(ref open_cid) = active_pane.get()
+                && *open_cid == cid
+            {
+                chapter_title.set(title);
+            }
+            return;
+        }
         let req = UpdateChapterRequest {
             title: Some(title.clone()),
             content: None,
@@ -744,6 +765,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
             let cid = captured_cid;
             let title = new_title.clone();
             let bid_sync = captured_bid.clone();
+            if crate::local_book::is_project(&captured_bid) {
+                store.chapters.update(|chapters| {
+                    if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
+                        ch.title = title;
+                    }
+                });
+                crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
+                return;
+            }
             let req = UpdateChapterRequest {
                 title: Some(title.clone()),
                 content: None,
@@ -802,6 +832,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     chapters.insert(target_index, chapter);
                 }
             });
+            if crate::local_book::is_project(&bid_put) {
+                return;
+            }
             let req = ReorderChaptersRequest { chapter_ids: ids };
             api::put::<_, serde_json::Value>(&format!("/api/books/{}/chapters/reorder", bid_put), &req, move |_result| {});
         });
@@ -825,6 +858,18 @@ pub fn book_page(book_id: String) -> NodeHandle {
         delete_chapter_target.set(None);
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
+        if crate::local_book::is_project(&bid) {
+            if active_pane.get() == BookPane::Editor(cid.clone()) {
+                active_pane.set(BookPane::Chapters);
+            }
+            let mut chapters = store.chapters.get();
+            chapters.retain(|c| c.id != cid);
+            crate::local_book::sync_chapters(&bid, &chapters);
+            crate::local_book::on_settled(&bid, move || {
+                store.chapters.update(|ch| ch.retain(|c| c.id != cid));
+            });
+            return;
+        }
         api::delete_req::<serde_json::Value>(
             &format!("/api/books/{}/chapters/{}", bid, cid),
             move |result| {
@@ -1221,6 +1266,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
         flush_pending_edits();
         // Switch to Notes pane so the new note is visible
         active_pane.set(BookPane::Notes);
+        // Project-backed (phase P): made here, synced by the project.
+        if crate::local_book::is_project(&bid) {
+            let id = crate::local_book::new_local_note_id();
+            crate::local_book::edit_structure(&bid, |s| {
+                s.add_note(&id, &title, parent_id.as_deref(), Some(&color));
+                Ok(())
+            });
+            return;
+        }
         let req = CreateNoteRequest {
             title,
             parent_id: parent_id.clone(),

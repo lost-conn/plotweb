@@ -1718,3 +1718,156 @@ fn a_reserved_id_is_not_a_node() {
     });
     assert_eq!(r, Err(vec![PushRefusal::BadId("~trash".into())]));
 }
+
+// ── The legacy replay (P3) ──────────────────────────────────────────────────
+
+/// The frozen `book:` document as the server holds it (with history).
+fn frozen_book() -> Vec<u8> {
+    project_book_structure(&input()).unwrap()
+}
+
+/// A device's copy: the frozen document plus `edit`, as an edit with history.
+fn device_copy(frozen: &[u8], edit: impl FnOnce(&mut BookStructure)) -> Vec<u8> {
+    crate::book::edit_book_structure(frozen, |s| {
+        let before = note_ids_of(s);
+        edit(s);
+        let after = note_ids_of(s);
+        let mut removable: Vec<String> = before.difference(&after).cloned().collect();
+        removable.extend(
+            book().chapters.iter().map(|(c, _)| c.clone()).filter(|c| !s.chapters.iter().any(|(x, _)| x == c)),
+        );
+        Ok::<_, ()>(removable)
+    })
+    .unwrap()
+    .unwrap()
+}
+
+fn note_ids_of(s: &BookStructure) -> std::collections::BTreeSet<String> {
+    let mut ids: std::collections::BTreeSet<String> = s.note_titles.keys().cloned().collect();
+    ids.extend(s.root_order.iter().cloned());
+    ids
+}
+
+fn doc(bytes: &[u8]) -> AutoCommit {
+    AutoCommit::load(bytes).unwrap()
+}
+
+/// Replay `local` (against `frozen`) into `project`, returning the conflicts.
+fn replay_into(project: &mut Project, local: &[u8], frozen: &[u8]) -> Vec<String> {
+    let (base, ours) = local_work(&doc(local), &doc(frozen), None).unwrap().expect("local work");
+    let theirs = legacy_view(project);
+    let plan = replay_plan(&base, &ours, &theirs);
+    apply_legacy_edit(project, &theirs, &plan.after).expect("a replay is a valid legacy edit");
+    plan.conflicts
+}
+
+#[test]
+fn a_device_with_nothing_beyond_the_frozen_book_has_no_work() {
+    let frozen = frozen_book();
+    assert_eq!(local_work(&doc(&frozen), &doc(&frozen), None).unwrap(), None);
+    // Behind the frozen copy (it never pulled the last edits): still nothing of its own.
+    let older = doc(&frozen).fork_at(&[]).unwrap();
+    assert_eq!(local_work(&older, &doc(&frozen), None).unwrap(), None);
+}
+
+#[test]
+fn a_copy_built_on_this_device_from_rest_is_not_replayed() {
+    let frozen = frozen_book();
+    // Same content, built here: its own history.
+    let unrelated = doc(&crate::book::book_doc_from_structure(&book()).unwrap());
+    assert!(local_work(&unrelated, &doc(&frozen), None).is_err());
+}
+
+#[test]
+fn offline_work_lands_in_the_project_and_only_once() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters.push(("c-off".into(), "Written offline".into()));
+        s.chapters.swap(0, 1);
+        s.chapters[2].1 = "Aftermath, revised".into();
+        s.add_note("n-off", "Offline note", Some("n1"), Some("blue"));
+        s.note_titles.insert("n3".into(), "Locations".into());
+        s.remove_note_subtree("n4");
+    });
+    let mut p = project();
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let view = legacy_view(&p);
+    let ours = materialize_book_structure(&local).unwrap();
+    assert_eq!(view.chapters, ours.chapters);
+    assert_eq!(view.children.get("n1"), ours.children.get("n1"));
+    assert_eq!(view.note_titles.get("n3").map(String::as_str), Some("Locations"));
+    assert_eq!(view.note_colors.get("n-off").map(String::as_str), Some("blue"));
+    assert!(!view.note_titles.contains_key("n4"));
+    // The new chapter's body is a chapter: document, like every legacy chapter.
+    assert_eq!(p.tree().record("c-off").unwrap().body.as_deref(), Some("chapter:c-off"));
+
+    // Replayed once: with the marker (the device copy's heads), nothing is left.
+    let heads = doc(&local).get_heads();
+    assert_eq!(local_work(&doc(&local), &doc(&frozen), Some(&heads)).unwrap(), None);
+    // Work done after the replay (still in book:) is replayed on its own.
+    let later = crate::book::edit_book_structure(&local, |s| {
+        s.chapters.push(("c-later".into(), "Later".into()));
+        Ok::<_, ()>(Vec::new())
+    })
+    .unwrap()
+    .unwrap();
+    let (base, ours) = local_work(&doc(&later), &doc(&frozen), Some(&heads)).unwrap().unwrap();
+    let theirs = legacy_view(&p);
+    let plan = replay_plan(&base, &ours, &theirs);
+    assert!(plan.conflicts.is_empty());
+    let added: Vec<&str> = plan.after.chapters.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(added.iter().filter(|c| **c == "c-off").count(), 1, "never twice: {added:?}");
+    assert!(added.contains(&"c-later"));
+}
+
+#[test]
+fn a_change_made_elsewhere_too_keeps_theirs_and_is_reported() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters[0].1 = "Opening (mine)".into();
+        s.chapters.reverse();
+        s.note_titles.insert("n2".into(), "Alicia".into());
+        s.move_note("n4", None, 0).unwrap();
+        // Untouched elsewhere: lands.
+        s.chapters.push(("c-new".into(), "New".into()));
+    });
+    // Meanwhile the project moved on: a rename, a reorder, a note rename and move.
+    let mut p = project();
+    let before = legacy_view(&p);
+    let mut theirs = before.clone();
+    theirs.chapters[0].1 = "Opening (theirs)".into();
+    theirs.chapters.swap(1, 2);
+    theirs.note_titles.insert("n2".into(), "Alys".into());
+    theirs.move_note("n4", Some("n3"), 0).unwrap();
+    apply_legacy_edit(&mut p, &before, &theirs).unwrap();
+
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert_eq!(conflicts.len(), 4, "{conflicts:?}");
+    let view = legacy_view(&p);
+    assert_eq!(view.chapters[0].1, "Opening (theirs)");
+    assert_eq!(view.note_titles.get("n2").map(String::as_str), Some("Alys"));
+    assert_eq!(view.children.get("n3").map(|k| k[0].as_str()), Some("n4"));
+    assert!(view.chapters.iter().any(|(c, _)| c == "c-new"), "the rest still lands");
+}
+
+#[test]
+fn deleting_a_note_never_takes_a_child_added_elsewhere() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.remove_note_subtree("n1"); // and with it n2, n4
+    });
+    let mut p = project();
+    let before = legacy_view(&p);
+    let mut theirs = before.clone();
+    theirs.add_note("n-theirs", "Added elsewhere", Some("n1"), None);
+    apply_legacy_edit(&mut p, &before, &theirs).unwrap();
+
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let view = legacy_view(&p);
+    for gone in ["n1", "n2", "n4"] {
+        assert!(!view.note_titles.contains_key(gone), "{gone}");
+    }
+    assert!(view.root_order.contains(&"n-theirs".to_string()), "{:?}", view.root_order);
+}

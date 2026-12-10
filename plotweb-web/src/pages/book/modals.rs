@@ -234,6 +234,7 @@ where
                                                 crate::local_book::rest_chapters(&bid_rest, |ch| {
                                                     *ch = chapters.clone()
                                                 });
+                                                crate::local_book::pull_soon(&bid_rest);
                                                 store.chapters.set(chapters);
                                             }
                                             // Refresh history
@@ -625,6 +626,9 @@ where
                                             crate::local_book::rest_chapters(&bid, |ch| {
                                                 ch.extend(new_chapters.clone())
                                             });
+                                            // A project-backed book learns them through
+                                            // its project: fetch that now.
+                                            crate::local_book::pull_soon(&bid);
                                             store.chapters.update(|ch| ch.extend(new_chapters));
                                             show_import_modal.set(false);
                                             import_preview.set(Vec::new());

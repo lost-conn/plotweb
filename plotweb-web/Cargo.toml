@@ -6,6 +6,11 @@ publish = false
 
 [dependencies]
 plotweb-common = { path = "../crates/plotweb-common" }
+# Phase P, P3: the project document (`project:{id}`) and the tree rules every writer
+# follows (`plotweb_crdt::project`: legacy view, `apply_legacy_edit`, salted keys,
+# settle-on-write) — the exact code the server and its property tests run, so the
+# client cannot drift from them. Same automerge / rinch pins as everything else here.
+plotweb-crdt = { path = "../crates/plotweb-crdt" }
 
 # rinch as GIT deps (pinned) so the trunk buildpack's sealed build VM — which
 # can't see the sibling `../../rinch` path — fetches it from github in the fetch

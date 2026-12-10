@@ -38,7 +38,9 @@ pub(in crate::pages::book) fn save_note_body(
         color: color.clone(),
         ..Default::default()
     };
-    if api::book_of(&url).is_some_and(crate::sync::book_is_held) {
+    // Held (a 426), or project-backed (phase P: the title is in the project, the body
+    // syncs): nothing goes over REST; the edit is in this device's store.
+    if api::book_of(&url).is_some_and(|b| crate::sync::book_is_held(b) || crate::local_book::is_project(b)) {
         note_save_status.set("saved");
         return;
     }
@@ -173,6 +175,17 @@ fn create_linked_note(store: AppStore, book_id: &str, title: &str, entity: bool)
         color: None,
     };
     let bid = book_id.to_string();
+    if crate::local_book::is_project(&bid) {
+        let id = crate::local_book::new_local_note_id();
+        crate::local_book::edit_structure(&bid, |s| {
+            s.add_note(&id, title, None, None);
+            if entity {
+                s.note_entities.insert(id.clone());
+            }
+            Ok(())
+        });
+        return;
+    }
     api::post::<_, Note>(&format!("/api/books/{}/notes", bid), &req, move |result| {
         let Ok(note) = result else { return };
         let id = note.id.clone();
@@ -306,6 +319,10 @@ fn toggle_entity(state: BookState, store: AppStore, book_id: String, note_id: St
         n.is_entity = on;
     }
     store.notes.set(notes);
+    // Project-backed (phase P): the facet is in the project, which syncs it.
+    if crate::local_book::is_project(&book_id) {
+        return;
+    }
     let req = UpdateNoteRequest {
         is_entity: Some(on),
         ..Default::default()
@@ -327,6 +344,10 @@ fn toggle_pinned(state: BookState, store: AppStore, book_id: String, note_id: St
         n.pinned = on;
     }
     store.notes.set(notes);
+    // Project-backed (phase P): the facet is in the project, which syncs it.
+    if crate::local_book::is_project(&book_id) {
+        return;
+    }
     let req = UpdateNoteRequest {
         pinned: Some(on),
         ..Default::default()
@@ -357,6 +378,10 @@ pub(in crate::pages::book) fn write_event_parent(
         n.event_parent = parent.clone();
     }
     store.notes.set(notes);
+    // Project-backed (phase P): the facet is in the project, which syncs it.
+    if crate::local_book::is_project(&book_id) {
+        return;
+    }
     let req = UpdateNoteRequest {
         event_parent: Some(parent),
         ..Default::default()
@@ -455,6 +480,10 @@ pub(in crate::pages::book) fn write_note_time(
         }
     }
     store.notes.set(notes);
+    // Project-backed (phase P): the facet is in the project, which syncs it.
+    if crate::local_book::is_project(&book_id) {
+        return;
+    }
     let req = UpdateNoteRequest {
         span,
         relative,
@@ -739,7 +768,15 @@ pub(in crate::pages::book) fn open_note_by_id(
     super::super::flush::flush_pending_edits(state, store);
     // A load is in flight; the model still holds the outgoing note until it lands.
     state.loaded_note_id.set(None);
+    let bid_open = book_id.clone();
+    let wanted = note_id.clone();
     api::get::<Note>(&url, move |result| {
+        let result = match result {
+            Err(_) if crate::local_book::is_project(&bid_open) => {
+                store.notes.get().into_iter().find(|n| n.id == wanted).ok_or(())
+            }
+            other => other.map_err(|_| ()),
+        };
         let Ok(note) = result else { return };
         state.note_editor_title.set(note.title.clone());
         state.note_editor_color.set(note.color.clone());

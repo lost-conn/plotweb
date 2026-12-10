@@ -503,7 +503,7 @@ fn this_app_section(__scope: &mut RenderScope) -> NodeHandle {
                 {format!(
                     "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your books stay on this computer and sync again once you sign in.",
                     crate::client_id::VERSION,
-                    plotweb_common::client::CLIENT_SCHEMA,
+                    crate::client_id::schema(),
                 )}
             }
             div { class: "device-url", {format!("{RELEASES_URL}/latest")} }
@@ -1026,13 +1026,13 @@ mod tests {
     fn device_rows_say_what_each_device_is_and_runs() {
         let rows = device_rows(
             &[
-                device("d1", "linux", "0.1.0", 1, false),
+                device("d1", "linux", "0.1.0", 2, false),
                 device("legacy:ab", "web", "", 0, true),
             ],
             0,
         );
         assert_eq!(rows[0].title, "Linux app");
-        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 1"), "{}", rows[0].meta);
+        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 2"), "{}", rows[0].meta);
         assert!(!rows[0].needs_update);
         assert_eq!(rows[1].title, "Web browser");
         assert!(rows[1].meta.contains("does not report its version"), "{}", rows[1].meta);
@@ -1042,7 +1042,7 @@ mod tests {
 
     #[test]
     fn the_summary_counts_devices_that_need_updating() {
-        let current = device("d1", "web", "0.1.0", 1, false);
+        let current = device("d1", "web", "0.1.0", 2, false);
         let old = device("legacy:ab", "web", "", 0, true);
         assert_eq!(devices_summary(&[current.clone()]), "Every device is on the current version.");
         assert_eq!(devices_summary(&[current, old.clone()]), "1 device needs updating.");

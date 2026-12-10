@@ -623,8 +623,32 @@ fn origin_key(doc_id: &str) -> String {
 
 /// Whether this body doc shares history with the server's canonical copy.
 pub(crate) async fn body_shares_server_history(doc_id: &str) -> StorageResult<bool> {
+    if BORN_HERE.with(|b| b.borrow().contains(doc_id)) {
+        return Ok(true);
+    }
     let backend = backend().await?;
     Ok(backend.get(&origin_key(doc_id)).await?.as_deref() == Some(b"synced"))
+}
+
+thread_local! {
+    /// Bodies whose ids were minted on this device this session ([`mark_body_born_here`]).
+    static BORN_HERE: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// A body whose id was just minted on this device (a chapter or note made locally in a
+/// project-backed book, phase P): no copy exists anywhere else, so the server's copy,
+/// whenever there is one, is built from this device's pushes and shares its history by
+/// construction. Recorded in memory at once and in the store once the one-time body
+/// recovery sweep has run (that sweep deletes every `chapter:`/`note:` key, this marker
+/// included, so writing it earlier would not survive the session's first body open).
+pub(crate) async fn mark_body_born_here(doc_id: &str) -> StorageResult<()> {
+    BORN_HERE.with(|b| b.borrow_mut().insert(doc_id.to_string()));
+    let backend = backend().await?;
+    if body_docs_adoptable(&backend).await? {
+        backend.put(&origin_key(doc_id), b"synced").await?;
+    }
+    Ok(())
 }
 
 /// Record that this body doc now shares history with the server's.
@@ -1158,6 +1182,48 @@ pub(crate) async fn unsent_docs_in(backend: &Rc<dyn Store>) -> StorageResult<Vec
     }
     found.sort();
     Ok(found)
+}
+
+// The legacy replay marker (phase P, P3): which state of a book's old `book:` document
+// this device has already replayed into the book's project, as the document's heads.
+// Outside any doc prefix, like the markers above. The `book:` document itself is never
+// deleted: it stays as this device's record of what it wrote before the update.
+
+const REPLAYED_PREFIX: &str = "_replayed/";
+
+fn replayed_key(book_id: &str) -> String {
+    format!("{REPLAYED_PREFIX}book:{book_id}")
+}
+
+/// The heads of `book:{book_id}` this device last replayed, if it ever did.
+pub async fn replayed_heads(book_id: &str) -> StorageResult<Option<Vec<String>>> {
+    let backend = backend().await?;
+    replayed_heads_in(&backend, book_id).await
+}
+
+pub(crate) async fn replayed_heads_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+) -> StorageResult<Option<Vec<String>>> {
+    Ok(backend
+        .get(&replayed_key(book_id))
+        .await?
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()))
+}
+
+/// Record that `book:{book_id}` at `heads` has been replayed (never again).
+pub async fn remember_replayed(book_id: &str, heads: &[String]) -> StorageResult<()> {
+    let backend = backend().await?;
+    remember_replayed_in(&backend, book_id, heads).await
+}
+
+pub(crate) async fn remember_replayed_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+    heads: &[String],
+) -> StorageResult<()> {
+    let json = serde_json::to_vec(heads).unwrap_or_default();
+    backend.put(&replayed_key(book_id), &json).await
 }
 
 /// The body documents the two editor surfaces currently hold.

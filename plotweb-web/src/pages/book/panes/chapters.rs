@@ -79,8 +79,9 @@ pub(in crate::pages::book) fn save_chapter_body(
     save_status: Signal<&'static str>,
     save_alert: Signal<Option<String>>,
 ) {
-    // Held (a 426 for this book): the edit is in this device's store and goes no further.
-    if api::book_of(&url).is_some_and(crate::sync::book_is_held) {
+    // Held (a 426 for this book), or project-backed (phase P: the body syncs, titles are
+    // in the project): the edit is in this device's store and goes no further over REST.
+    if api::book_of(&url).is_some_and(|b| crate::sync::book_is_held(b) || crate::local_book::is_project(b)) {
         save_status.set("saved");
         return;
     }
@@ -190,15 +191,18 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             });
             let bid = bid.to_string();
             crate::local_book::sync_chapters(&bid, &store.chapters.get());
-            let req = UpdateChapterRequest {
-                title: Some(title),
-                content: None,
-            };
-            api::put::<_, serde_json::Value>(
-                &format!("/api/books/{}/chapters/{}", bid, leaving_cid),
-                &req,
-                move |_result| {},
-            );
+            // A project-backed book's title travels with its project only (phase P).
+            if !crate::local_book::is_project(&bid) {
+                let req = UpdateChapterRequest {
+                    title: Some(title),
+                    content: None,
+                };
+                api::put::<_, serde_json::Value>(
+                    &format!("/api/books/{}/chapters/{}", bid, leaving_cid),
+                    &req,
+                    move |_result| {},
+                );
+            }
         }
     }
 
@@ -256,6 +260,19 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
     api::get::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
         move |result| {
+        // A project-backed book's chapter can exist only on this device so far (made
+        // here, its project not yet pushed: 404), or the server be out of reach: open
+        // it from what this device has — the chapter row, and the body's local copy,
+        // which `attach_chapter` adopts (phase P, P3: structure edits are offline-first).
+        let result = match result {
+            Err(_) if crate::local_book::is_project(&bid) => store
+                .chapters
+                .get()
+                .into_iter()
+                .find(|c| c.id == new_cid)
+                .ok_or(()),
+            other => other.map_err(|_| ()),
+        };
         if let Ok(chapter) = result {
             // Bail if the user switched away while this fetch was in flight, so a
             // slow stale response can't clobber the now-current chapter's editor.

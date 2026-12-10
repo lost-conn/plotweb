@@ -116,7 +116,8 @@ fn nodes_of(doc: &AutoCommit) -> BTreeMap<String, NodeState> {
 
 /// Check what merging a device's changes did to a project document: `before` is the
 /// stored document, `after` the same after the merge (nothing saved yet). `foreign`
-/// answers whether a body document belongs to another book.
+/// answers whether a body document may not be named here: it belongs to another book,
+/// or its owner record cannot be read (the server refuses rather than guess).
 ///
 /// Every refusal found is returned, so the log says everything that was wrong.
 pub fn check_push(
