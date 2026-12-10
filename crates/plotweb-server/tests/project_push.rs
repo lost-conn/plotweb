@@ -345,16 +345,19 @@ async fn the_frozen_book_is_served_read_only_and_only_for_a_project_book() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-/// Rollback awareness (P3): a book whose project holds changes `book:` never saw, and
-/// that is no longer flagged, is named loudly at boot; a project that is only its seed
-/// is not.
+/// Rollback (P4; P3 only warned): a book whose project holds changes `book:` never saw,
+/// and that is no longer flagged, has them folded back into `book:` at boot; a project
+/// that is only its seed owes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unflagged_book_with_project_only_changes_is_warned_about_at_boot() {
+async fn an_unflagged_book_with_project_only_changes_is_folded_back_at_boot() {
     let (mut app, book, _, _) = project_book().await;
-    // Just the seed: unflagging hides nothing.
+    // Just the seed: unflagging owes nothing.
     app.flag_projects("");
-    assert!(!projects::project_moved_past_seed(app.crdt_dir(), &book).unwrap());
-    assert!(projects::rollback_warnings(app.state()).await.is_empty());
+    assert!(!projects::project_moved_past_in_step(app.crdt_dir(), &book).unwrap());
+    let before = sync::doc_heads(app.crdt_dir(), &format!("book:{book}")).unwrap();
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.folded_back, boot.fold_refused), (0, 0), "{boot:?}");
+    assert_eq!(sync::doc_heads(app.crdt_dir(), &format!("book:{book}")).unwrap(), before, "nothing written");
 
     // Flagged again, a device writes through the project; then unflagged.
     app.flag_projects(&book);
@@ -365,8 +368,16 @@ async fn an_unflagged_book_with_project_only_changes_is_warned_about_at_boot() {
     let (status, _) = push(&mut app, &book, &mut device).await;
     assert_eq!(status, StatusCode::OK);
     app.flag_projects("");
-    assert!(projects::project_moved_past_seed(app.crdt_dir(), &book).unwrap());
-    assert_eq!(projects::rollback_warnings(app.state()).await, vec![book.clone()]);
+    assert!(projects::project_moved_past_in_step(app.crdt_dir(), &book).unwrap());
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.folded_back, boot.fold_refused), (1, 0), "{boot:?}");
+    assert!(!projects::project_moved_past_in_step(app.crdt_dir(), &book).unwrap(), "in step again");
+    let bytes = sync::canonical_snapshot(app.crdt_dir(), &format!("book:{book}")).unwrap().unwrap();
+    let folded = plotweb_crdt::materialize_book_structure(&bytes).unwrap();
+    assert_eq!(folded.note_titles.get("n-after-seed").map(String::as_str), Some("Only in the project"));
+    // A second boot owes nothing.
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.folded_back, boot.fold_refused), (0, 0), "{boot:?}");
 }
 
 /// A flagged book whose project cannot be checked (here: its `book:` document does not

@@ -508,8 +508,14 @@ async fn a_failing_backup_stays_in_f5_with_the_mirror_running() {
     app.boot(Some(opts)).await;
     assert!(app.state().git_is_live(), "insufficient space must keep F5");
     assert!(backup_dirs(&app).is_empty());
+    // (Under `PLOTWEB_TEST_PROJECTS=1` the pre-projects backup, phase P, lives here too.)
     let leftovers: Vec<_> = std::fs::read_dir(app.backup_root())
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with("pre-projects"))
+                .collect()
+        })
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 

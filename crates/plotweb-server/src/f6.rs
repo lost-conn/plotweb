@@ -60,6 +60,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use plotweb_crdt::BodyKind;
+
+use crate::backup::{check_copy, copy_tree, sync_dir, write_synced, Staging};
+pub use crate::backup::{human, sqlite_files, sync_tree, tree_size};
 use plotweb_git::BookStore;
 use serde::{Deserialize, Serialize};
 
@@ -778,28 +781,6 @@ struct BackupJob {
     new_tags: std::cell::RefCell<Vec<PathBuf>>,
 }
 
-/// The SQLite database file(s) behind `db_url` that exist: the database and its WAL /
-/// shared-memory / journal side files. Empty for an in-memory database.
-pub fn sqlite_files(db_url: &str) -> Vec<PathBuf> {
-    let rest = db_url
-        .strip_prefix("sqlite://")
-        .or_else(|| db_url.strip_prefix("sqlite:"))
-        .unwrap_or(db_url);
-    let path = rest.split('?').next().unwrap_or(rest);
-    if path.is_empty() || path.starts_with(":memory:") {
-        return Vec::new();
-    }
-    let base = PathBuf::from(path);
-    let mut out = Vec::new();
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let p = PathBuf::from(format!("{}{suffix}", base.display()));
-        if p.is_file() {
-            out.push(p);
-        }
-    }
-    out
-}
-
 /// Every git repository under `DATA_DIR`, as `(path relative to DATA_DIR, absolute path)`:
 /// a book's `manuscript/` and `notes/`, or a book directory that is itself one.
 fn repositories(data_dir: &Path) -> Vec<(String, PathBuf)> {
@@ -829,50 +810,17 @@ impl BackupJob {
             format!("cannot create the backup directory {}: {e}", self.backup_root.display())
         })?;
         // Leftovers of an attempt that died half way are our own incomplete copies.
-        if let Ok(rd) = std::fs::read_dir(&self.backup_root) {
-            for entry in rd.filter_map(|e| e.ok()) {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("pre-f6-") && name.ends_with(".partial") {
-                    println!("[f6] removing an incomplete earlier attempt: {name}");
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
+        Staging::remove_leftovers(&self.backup_root, "pre-f6-", "[f6]");
 
         let repos = repositories(&self.data_dir);
         let git_bytes: u64 = repos.iter().map(|(_, p)| tree_size(&p.join(".git")).1).sum();
-        let (_, crdt_est) = tree_size(&self.crdt_dir);
-        let (_, rhype_est) = tree_size(&self.rhype_dir);
-        let sqlite_est: u64 = self.sqlite.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
-        let estimate = git_bytes + crdt_est + rhype_est + sqlite_est;
-        let need = estimate.saturating_add(estimate / 5).saturating_add(self.reserve);
-        let available = fs2::available_space(&self.backup_root)
-            .map_err(|e| format!("cannot read free space on {}: {e}", self.backup_root.display()))?;
-        if available < need {
-            return Err(format!(
-                "not enough free space for the backup on {}: it needs about {} (estimate {} + 20% + \
-                 {} reserve) and {} is free",
-                self.backup_root.display(),
-                human(need),
-                human(estimate),
-                human(self.reserve),
-                human(available)
-            ));
-        }
+        let estimate = git_bytes + crate::backup::stores_size(&self.crdt_dir, &self.rhype_dir, &self.sqlite);
+        crate::backup::check_space(&self.backup_root, estimate, self.reserve)?;
 
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let mut name = format!("pre-f6-{stamp}");
-        let mut n = 1;
-        while self.backup_root.join(&name).exists() {
-            n += 1;
-            name = format!("pre-f6-{stamp}-{n}");
-        }
-        let final_dir = self.backup_root.join(&name);
-        let partial = self.backup_root.join(format!("{name}.partial"));
-        std::fs::create_dir_all(&partial)
-            .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
+        let staging = Staging::begin(&self.backup_root, "pre-f6-", "[f6]")?;
+        let partial = staging.partial.clone();
 
-        match self.fill(&partial, &final_dir, &repos) {
+        match self.fill(&staging, &repos) {
             Ok(marker) => Ok(marker),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&partial);
@@ -888,7 +836,8 @@ impl BackupJob {
         }
     }
 
-    fn fill(&self, partial: &Path, final_dir: &Path, repos: &[(String, PathBuf)]) -> Result<Marker, String> {
+    fn fill(&self, staging: &Staging, repos: &[(String, PathBuf)]) -> Result<Marker, String> {
+        let (partial, final_dir) = (staging.partial.as_path(), staging.final_dir.as_path());
         let git_cli = git_binary();
         let mut marker = Marker {
             books: self.books,
@@ -949,27 +898,13 @@ impl BackupJob {
         }
 
         // Copies of the stores, checked file-for-file afterwards.
-        let (files, bytes) = copy_tree(&self.crdt_dir, &partial.join("crdt"))?;
-        check_copy(&self.crdt_dir, &partial.join("crdt"), files, bytes)?;
-        marker.crdt_files = files;
-        marker.crdt_bytes = bytes;
-        let (files, bytes) = copy_tree(&self.rhype_dir, &partial.join("rhypedb"))?;
-        check_copy(&self.rhype_dir, &partial.join("rhypedb"), files, bytes)?;
-        marker.rhypedb_files = files;
-        marker.rhypedb_bytes = bytes;
-        if !self.sqlite.is_empty() {
-            let dir = partial.join("sqlite");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for src in &self.sqlite {
-                let name = src.file_name().ok_or_else(|| format!("{}: no file name", src.display()))?;
-                let n = std::fs::copy(src, dir.join(name)).map_err(|e| format!("copy {}: {e}", src.display()))?;
-                if n != src.metadata().map(|m| m.len()).unwrap_or(u64::MAX) {
-                    return Err(format!("copy of {} is short", src.display()));
-                }
-                marker.sqlite_bytes += n;
-            }
-        }
-        marker.total_bytes = marker.bundle_bytes + marker.crdt_bytes + marker.rhypedb_bytes + marker.sqlite_bytes;
+        let copies = crate::backup::copy_stores(&self.crdt_dir, &self.rhype_dir, &self.sqlite, partial)?;
+        marker.crdt_files = copies.crdt_files;
+        marker.crdt_bytes = copies.crdt_bytes;
+        marker.rhypedb_files = copies.rhypedb_files;
+        marker.rhypedb_bytes = copies.rhypedb_bytes;
+        marker.sqlite_bytes = copies.sqlite_bytes;
+        marker.total_bytes = marker.bundle_bytes + copies.total_bytes();
 
         // The tag: the last write git ever gets. Each must name the commit just bundled.
         for (rel, repo, head) in &heads {
@@ -991,148 +926,11 @@ impl BackupJob {
         marker.seconds = self.started.elapsed().as_secs_f64();
         let summary = serde_json::to_vec_pretty(&marker).map_err(|e| format!("encode summary: {e}"))?;
 
-        // Durable before it counts: every bundle and copied file, and every directory
-        // entry naming them, reaches the disk before the manifest and the marker that
-        // vouch for them. Otherwise a power cut could leave a marker (git frozen) over
-        // a backup that was only ever in the page cache.
-        sync_tree(partial)?;
-        write_synced(&partial.join("MANIFEST.json"), &summary)?;
-        sync_dir(partial)?;
-        std::fs::rename(partial, final_dir)
-            .map_err(|e| format!("rename {} → {}: {e}", partial.display(), final_dir.display()))?;
-
-        // The marker last, atomically: it is what switches git off. If it cannot be
-        // written the completed copy goes too — the transition is retried next boot,
-        // and retries must not stack full copies until the disk fills.
-        if let Err(e) = self.write_marker(&summary) {
-            let _ = std::fs::remove_file(self.backup_root.join(format!(".{MARKER_FILE}.tmp")));
-            let _ = std::fs::remove_dir_all(final_dir);
-            let _ = sync_dir(&self.backup_root);
-            return Err(e);
-        }
+        // Durable before it counts, the marker last: see `Staging::finish`. The marker
+        // is what switches git off.
+        staging.finish(&summary, Some(MARKER_FILE))?;
         Ok(marker)
     }
-
-    fn write_marker(&self, summary: &[u8]) -> Result<(), String> {
-        sync_dir(&self.backup_root)?;
-        let marker_file = marker_path(&self.backup_root);
-        let tmp = self.backup_root.join(format!(".{MARKER_FILE}.tmp"));
-        write_synced(&tmp, summary)?;
-        std::fs::rename(&tmp, &marker_file).map_err(|e| format!("write {}: {e}", marker_file.display()))?;
-        sync_dir(&self.backup_root)
-    }
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.sync_all().map_err(|e| format!("{}: {e}", path.display()))
-}
-
-/// fsync a directory, so the entries created or renamed in it survive a crash.
-fn sync_dir(dir: &Path) -> Result<(), String> {
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| format!("fsync {}: {e}", dir.display()))
-}
-
-/// fsync every regular file and directory under `root` (and `root` itself): the
-/// backup must be on disk before the marker that relies on it is (phase F, F6).
-/// Symlinks are not followed. A missing `root` is nothing to sync.
-pub fn sync_tree(root: &Path) -> Result<(), String> {
-    if !root.exists() {
-        return Ok(());
-    }
-    let mut dirs = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        for entry in rd {
-            let entry = entry.map_err(|e| format!("{}: {e}", d.display()))?;
-            let path = entry.path();
-            let meta = path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-            if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() {
-                std::fs::File::open(&path)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| format!("fsync {}: {e}", path.display()))?;
-            }
-        }
-        dirs.push(d);
-    }
-    // Deepest first, so each directory is synced after the entries in it.
-    for d in dirs.iter().rev() {
-        sync_dir(d)?;
-    }
-    Ok(())
-}
-
-/// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`.
-pub fn tree_size(dir: &Path) -> (usize, u64) {
-    let mut files = 0;
-    let mut bytes = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.filter_map(|e| e.ok()) {
-            let Ok(meta) = entry.path().symlink_metadata() else { continue };
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else if meta.is_file() {
-                files += 1;
-                bytes += meta.len();
-            }
-        }
-    }
-    (files, bytes)
-}
-
-/// Copy `src` into `dst` recursively (regular files and directories; a symlink is
-/// recreated as one). A missing `src` copies nothing.
-fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
-    if !src.exists() {
-        return Ok((0, 0));
-    }
-    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    let mut files = 0;
-    let mut bytes = 0;
-    let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let meta = from.symlink_metadata().map_err(|e| format!("{}: {e}", from.display()))?;
-        if meta.is_dir() {
-            let (f, b) = copy_tree(&from, &to)?;
-            files += f;
-            bytes += b;
-        } else if meta.is_file() {
-            let n = std::fs::copy(&from, &to).map_err(|e| format!("copy {}: {e}", from.display()))?;
-            files += 1;
-            bytes += n;
-        } else if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = std::fs::read_link(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-                std::os::unix::fs::symlink(target, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-            }
-        }
-    }
-    Ok((files, bytes))
-}
-
-fn check_copy(src: &Path, dst: &Path, files: usize, bytes: u64) -> Result<(), String> {
-    let (sf, sb) = tree_size(src);
-    let (df, db) = tree_size(dst);
-    if (sf, sb) != (df, db) || (df, db) != (files, bytes) {
-        return Err(format!(
-            "copy of {} is incomplete: {sf} file(s) / {sb} bytes there, {df} / {db} in the copy",
-            src.display()
-        ));
-    }
-    Ok(())
 }
 
 /// A `git` executable, if one is installed. The runtime clears `PATH`, so the usual
@@ -1143,22 +941,6 @@ fn git_binary() -> Option<PathBuf> {
         .unwrap_or_default();
     candidates.extend(["/usr/bin/git", "/usr/local/bin/git", "/bin/git"].map(PathBuf::from));
     candidates.into_iter().find(|p| p.is_file())
-}
-
-/// `12.3 MB`.
-pub fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes as f64;
-    let mut unit = 0;
-    while v >= 1000.0 && unit < UNITS.len() - 1 {
-        v /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
-    }
 }
 
 // ── Deleting a book without destroying its repository ────────────────────────────────

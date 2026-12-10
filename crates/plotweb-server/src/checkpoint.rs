@@ -519,19 +519,11 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
-/// The document holding a book's structure, whose lock a capture or restore takes:
-/// `project:{id}` for a project-backed book (phase P, P2), else `book:{id}`.
-fn structure_doc(state: &AppState, book_id: &str) -> String {
-    if state.is_project_book(book_id) {
-        crate::projects::doc_id(book_id)
-    } else {
-        format!("book:{book_id}")
-    }
-}
-
 /// The canonical structure of a book, with the heads of the generation it was read
-/// from; `None` when the store holds no structure for it. The caller holds the lock of
-/// [`structure_doc`].
+/// from; `None` when the store holds no structure for it. **The caller holds the
+/// `project:{id}` lock**, under which which structure document is live is decided
+/// ([`crate::projects::resolve_held`], phase P, P4); `book_lock_held` says whether it
+/// holds the `book:{id}` lock too (taken here, after it, for a `book:` read otherwise).
 ///
 /// For a project-backed book (phase P, P2) this is the project's legacy view and the
 /// project's heads (recorded as `book_heads`; the snapshot format is unchanged, version
@@ -539,17 +531,20 @@ fn structure_doc(state: &AppState, book_id: &str) -> String {
 async fn read_structure(
     state: &AppState,
     book_id: &str,
+    book_lock_held: bool,
 ) -> Result<Option<(plotweb_crdt::BookStructure, Vec<String>)>, String> {
-    if state.is_project_book(book_id) {
-        match crate::projects::read_held(state, book_id).await? {
-            crate::projects::HeldRead::Project(structure, heads) => {
-                return Ok(Some((structure, heads)));
-            }
-            crate::projects::HeldRead::NotProject => {}
+    match crate::projects::read_held(state, book_id).await? {
+        crate::projects::HeldRead::Project(structure, heads) => {
+            return Ok(Some((structure, heads)));
         }
+        crate::projects::HeldRead::NotProject => {}
     }
-    let crdt_dir = state.crdt_dir.clone();
     let doc = format!("book:{book_id}");
+    let _book = match book_lock_held {
+        true => None,
+        false => Some(state.doc_locks.for_doc(&doc).lock_owned().await),
+    };
+    let crdt_dir = state.crdt_dir.clone();
     tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
         Ok(Some((bytes, heads))) => plotweb_crdt::materialize_book_structure(&bytes)
             .map(|s| Some((s, heads)))
@@ -571,11 +566,11 @@ async fn capture(
     locks: Locks,
 ) -> Result<Option<Snapshot>, String> {
     let structure = match locks {
-        Locks::Held => read_structure(state, book_id).await?,
+        Locks::Held => read_structure(state, book_id, true).await?,
         Locks::Take => {
-            let lock = state.doc_locks.for_doc(&structure_doc(state, book_id));
+            let lock = state.doc_locks.for_doc(&crate::projects::doc_id(book_id));
             let _guard = lock.lock().await;
-            read_structure(state, book_id).await?
+            read_structure(state, book_id, false).await?
         }
     };
     let Some((structure, book_heads)) = structure else {
@@ -867,10 +862,11 @@ impl std::fmt::Display for RestoreError {
 /// Bring `chapters` back as the book's manuscript, written forward (see the module
 /// docs). `label` names the version, for the checkpoint recorded afterwards.
 ///
-/// Holds the `book:` lock and the lock of every chapter in the current structure or
-/// the target for the whole run. Every other path takes at most one document lock at a
-/// time, so taking several here cannot deadlock with them; two restores of one book
-/// are serialized by the history lock, taken first.
+/// Holds the `project:{id}` lock (and the `book:` lock, for a book served from it) and
+/// the lock of every chapter in the current structure or the target for the whole run.
+/// Every other path takes at most those two structure locks, in that order, and never a
+/// chapter lock while holding one, so taking several here cannot deadlock with them;
+/// two restores of one book are serialized by the history lock, taken first.
 pub async fn restore(
     state: &AppState,
     book_id: &str,
@@ -880,12 +876,26 @@ pub async fn restore(
     let history = history_lock(state, book_id);
     let _history = history.lock().await;
 
-    // `project:{id}` for a project-backed book (phase P, P2), whose restore is written
-    // through the legacy adapter like any other structure edit.
-    let book_doc = structure_doc(state, book_id);
-    let is_project = book_doc.starts_with("project:");
-    let _book = state.doc_locks.for_doc(&book_doc).lock_owned().await;
-    let current = match read_structure(state, book_id).await {
+    // Which structure is live, decided under the project's lock held for the whole run
+    // (phase P, P4): a project-backed book's restore is written through the legacy
+    // adapter like any other structure edit (P2); any other book's goes to `book:`, under
+    // its lock too.
+    let _project = state.doc_locks.for_doc(&crate::projects::doc_id(book_id)).lock_owned().await;
+    let is_project = match crate::projects::resolve_held(state, book_id).await {
+        crate::projects::Mode::Project => true,
+        crate::projects::Mode::Book => false,
+        crate::projects::Mode::Unavailable(e) => return Err(RestoreError::Failed(e)),
+    };
+    let book_doc = if is_project {
+        crate::projects::doc_id(book_id)
+    } else {
+        format!("book:{book_id}")
+    };
+    let _book = match is_project {
+        true => None,
+        false => Some(state.doc_locks.for_doc(&book_doc).lock_owned().await),
+    };
+    let current = match read_structure(state, book_id, true).await {
         Ok(Some((structure, _))) => structure,
         Ok(None) => return Err(RestoreError::NoCanonical),
         Err(e) => return Err(RestoreError::Failed(e)),
