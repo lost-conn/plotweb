@@ -12,11 +12,11 @@ PlotWeb is a fiction writing web application with a Rust backend (Axum) and a Ru
 
 - `crates/plotweb-common` — Shared types (User, Book, Chapter, API request/response structs) used by both server and web client.
 - `crates/plotweb-server` — Axum REST API server. SQLite via sqlx, session auth via tower-sessions (in-memory store). Runs on port 3000. Serves the built frontend as a static SPA fallback from `plotweb-web/dist/`.
-- `crates/plotweb-git` — Git-backed storage engine for book/chapter content and notes. Per-book locking via `HashMap<String, Arc<Mutex<()>>>`. All git/disk operations wrapped in `tokio::task::spawn_blocking`.
+- `crates/plotweb-git` — The git storage engine from before phase F; since F6 a read-only archive reader (writes refuse once `freeze()`d) plus `bundle` (bundle create/verify, tagging) for the F6 backup. All git/disk operations wrapped in `tokio::task::spawn_blocking`.
 - `crates/plotweb-import` — Document import supporting Markdown and DOCX. Auto-detects chapter boundaries.
 - `plotweb-web` — WASM frontend built with **Trunk**. Uses the rinch UI framework (signals, `rsx!` macro, components). Proxies `/api/` to `localhost:3000` in dev via Trunk config.
 
-**Storage** — After migration 003, chapters live only in git repositories (one repo per book under `DATA_DIR`). SQLite tracks ownership (user→book mapping) but not content. Chapters are stored as JSON files with a `book.json` containing chapter order. Notes are also stored in git with a hierarchical tree structure (`notes.json` for tree, individual note JSON files).
+**Storage** — Book content lives in the **canonical store** (`PLOTWEB_CRDT_DIR`): one Automerge `book:{id}` document per book (title, description, settings, chapter order, notes tree) and one yrs document per chapter/note body (`chapter:{id}`, `note:{id}`), with version history as checkpoints under `_history/`. rhypedb/SQLite track ownership and metadata, not content. Since phase F slice F6 (`docs/phase-f-retire-git.md`, `crates/plotweb-server/src/f6.rs`) the per-book git repositories under `DATA_DIR` are a **frozen, read-only archive**: nothing writes them (`BookStore::freeze`), no mirror runs, new books get no repo, and they are read only for pre-checkpoint history, git-era restore, F4 pin conversion and F3 timestamps. A deleted book is archived to `{backups}/deleted-books/<id>-<UTC>/` (its directory, plus copies of its canonical documents and checkpoint history) before anything is deleted. The first F6 boot (only with `PLOTWEB_CUTOVER_BOOKS=*`; it first brings git up to date from the canonical store where they differ, old state tagged `pre-f6-catchup`) backs everything up to `{backups}/pre-f6-<UTC>/` and writes the marker `{backups}/pre-f6.json`; if that is refused or fails the server stays in F5 mode (git a live mirror) and says why. Once frozen it stays frozen (an unreadable or lost marker does not unfreeze). The server binds :3000 first and answers only `/health` (503 elsewhere) until boot, backup included, is done. `images/` under each book directory is plain files, still in use.
 
 **Database** — SQLite (`plotweb.db`), WAL mode, foreign keys enabled at connection time. Migrations applied at startup from `migrations/*.sql` via `include_str!` in `crates/plotweb-server/src/db.rs`. Migrations are run manually in order (not using sqlx migrate). Five migrations: initial schema → font_settings → git migration → beta readers → pinned commits.
 
@@ -163,7 +163,10 @@ points the metadata store at a directory.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `DATABASE_URL` | `sqlite:plotweb.db` | SQLite database path |
-| `DATA_DIR` | `data/books` | Root directory for git-backed book repositories |
+| `DATA_DIR` | `data/books` | Per-book directories: frozen git archive (since F6) and images |
+| `PLOTWEB_CRDT_DIR` | `sync::DEFAULT_CRDT_DIR` | Canonical store: the live copy of every book |
+| `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories |
+| `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |
 

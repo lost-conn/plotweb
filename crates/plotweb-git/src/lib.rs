@@ -1,4 +1,5 @@
 pub mod book;
+pub mod bundle;
 pub mod chapter;
 pub mod error;
 pub mod migrate;
@@ -7,6 +8,7 @@ pub mod repo;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use error::Result;
@@ -20,6 +22,11 @@ pub use note::NoteData;
 pub struct BookStore {
     base_dir: PathBuf,
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Set once git is a frozen archive (phase F, F6). Every write method refuses with
+    /// [`error::GitStoreError::ReadOnly`] before touching disk; reads are unaffected.
+    /// The server also stops *calling* the writes in that mode — this is the backstop
+    /// that makes a missed call site an error in the log rather than a commit.
+    read_only: AtomicBool,
 }
 
 impl BookStore {
@@ -32,7 +39,33 @@ impl BookStore {
         Self {
             base_dir,
             locks: std::sync::Mutex::new(HashMap::new()),
+            read_only: AtomicBool::new(false),
         }
+    }
+
+    /// Make this store a read-only archive: from now on every write refuses. There is
+    /// deliberately no way back — a frozen store stays frozen for the process's life.
+    pub fn freeze(&self) {
+        self.read_only.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::freeze`] has been called.
+    pub fn is_frozen(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.is_frozen() {
+            Err(error::GitStoreError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether this book has a manuscript repository at all. A book created after git
+    /// was frozen (phase F, F6) has none, and so has no archive.
+    pub fn has_repo(&self, book_id: &str) -> bool {
+        bundle::is_repo(&book::manuscript_dir(&self.base_dir, book_id))
     }
 
     /// Get or create a lock by key.
@@ -63,6 +96,7 @@ impl BookStore {
         description: &str,
         created_at: &str,
     ) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -94,6 +128,7 @@ impl BookStore {
     }
 
     pub async fn update_book(&self, book_id: &str, update: &UpdateBookRequest) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -121,6 +156,7 @@ impl BookStore {
     }
 
     pub async fn delete_book(&self, book_id: &str) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let original_book_id = book_id.to_string();
@@ -166,6 +202,7 @@ impl BookStore {
         title: &str,
         created_at: &str,
     ) -> Result<ChapterData> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -186,6 +223,7 @@ impl BookStore {
         chapter_id: &str,
         update: &UpdateChapterRequest,
     ) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -201,6 +239,7 @@ impl BookStore {
     }
 
     pub async fn delete_chapter(&self, book_id: &str, chapter_id: &str) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -308,6 +347,7 @@ impl BookStore {
     }
 
     pub async fn restore_to_commit(&self, book_id: &str, commit_hex: &str) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -388,6 +428,7 @@ impl BookStore {
         book_id: &str,
         chapters: &[ImportChapter],
     ) -> Result<Vec<ChapterData>> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -401,6 +442,7 @@ impl BookStore {
     }
 
     pub async fn reorder_chapters(&self, book_id: &str, chapter_ids: &[String]) -> Result<()> {
+        self.writable()?;
         let lock = self.manuscript_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -442,6 +484,7 @@ impl BookStore {
         color: Option<&str>,
         created_at: &str,
     ) -> Result<note::NoteData> {
+        self.writable()?;
         let lock = self.notes_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -475,6 +518,7 @@ impl BookStore {
         color: Option<Option<&str>>,
         facets: note::NoteFacetPatch,
     ) -> Result<()> {
+        self.writable()?;
         let lock = self.notes_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -499,6 +543,7 @@ impl BookStore {
     }
 
     pub async fn delete_note(&self, book_id: &str, note_id: &str) -> Result<()> {
+        self.writable()?;
         let lock = self.notes_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -516,6 +561,7 @@ impl BookStore {
         new_parent_id: Option<&str>,
         index: usize,
     ) -> Result<()> {
+        self.writable()?;
         let lock = self.notes_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();
@@ -535,6 +581,7 @@ impl BookStore {
         book_id: &str,
         tree: &note::NotesTreeJson,
     ) -> Result<()> {
+        self.writable()?;
         let lock = self.notes_lock(book_id);
         let _guard = lock.lock().await;
         let base = self.base_dir.clone();

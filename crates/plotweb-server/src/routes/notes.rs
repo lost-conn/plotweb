@@ -43,13 +43,11 @@ fn canonical_note(
     id: &str,
     structure: &plotweb_crdt::BookStructure,
     git: Option<plotweb_git::note::NoteData>,
-) -> Note {
+) -> Result<Note, String> {
     let doc_id = format!("note:{id}");
     let (created_at, updated_at) = super::canonical_times(state, book_id, &doc_id);
-    let content = super::canonical_body_content(state, book_id, &doc_id)
-        .or_else(|| git.as_ref().map(|n| n.content.clone()))
-        .unwrap_or_default();
-    Note {
+    let content = super::body_for_api(state, book_id, &doc_id, git.as_ref().map(|n| n.content.as_str()))?;
+    Ok(Note {
         id: id.to_string(),
         book_id: book_id.to_string(),
         title: structure.note_titles.get(id).cloned().unwrap_or_default(),
@@ -67,7 +65,7 @@ fn canonical_note(
         event_parent: structure.note_event_parents.get(id).cloned(),
         pinned: structure.note_pinned.contains(id),
         links: structure.note_links.get(id).cloned().unwrap_or_default(),
-    }
+    })
 }
 
 pub async fn list(
@@ -82,34 +80,80 @@ pub async fn list(
         );
     }
 
-    let resp = list_notes_inner(&state, &book_id).await;
-    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()))
+    match list_notes_checked(&state, &book_id).await {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())),
+        Err(e) => {
+            eprintln!("[notes] book:{book_id}: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "a note could not be read", "detail": e })),
+            )
+        }
+    }
 }
 
-/// A book's notes and tree, as `GET /api/books/{id}/notes` serves them (and the MCP
-/// tools read them). A git read failure answers an empty list, as the route always has.
+/// A book's notes and tree for callers that only need ids, titles and the tree: a note
+/// whose body cannot be read is listed with an empty body rather than failing the list.
+/// Anything that serves bodies uses [`list_notes_checked`].
 pub(crate) async fn list_notes_inner(state: &AppState, book_id: &str) -> NotesResponse {
+    list_notes_impl(state, book_id, false).await.unwrap_or_else(|_| unreachable_notes())
+}
+
+/// A book's notes and tree, as `GET /api/books/{id}/notes` serves them. `Err` when a
+/// note's canonical body is unreadable and there is nothing to serve instead — never a
+/// blank body (phase F, F6).
+pub(crate) async fn list_notes_checked(state: &AppState, book_id: &str) -> Result<NotesResponse, String> {
+    list_notes_impl(state, book_id, true).await
+}
+
+fn unreachable_notes() -> NotesResponse {
+    NotesResponse {
+        notes: Vec::new(),
+        tree: NoteTree {
+            root_order: Vec::new(),
+            children: std::collections::HashMap::new(),
+            collapsed: Vec::new(),
+        },
+    }
+}
+
+/// A git read failure answers an empty list, as the route always has.
+async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Result<NotesResponse, String> {
     let book_id = book_id.to_string();
     // Cut over: notes, tree, bodies and timestamps all from the canonical store
     // (phase F, F3), git consulted only for a value the store lacks.
     if let Some(structure) = super::cutover_structure(state, &book_id).await {
-        let git = state.books.list_notes(&book_id).await.map(|(n, _)| n).unwrap_or_default();
-        let notes = structure
-            .note_titles
-            .keys()
-            .map(|id| {
-                let git = git.iter().find(|n| &n.id == id).cloned();
-                canonical_note(state, &book_id, id, &structure, git)
-            })
-            .collect();
+        let git = match state.live_git() {
+            Some(git) => git.list_notes(&book_id).await.map(|(n, _)| n).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut notes = Vec::with_capacity(structure.note_titles.len());
+        for id in structure.note_titles.keys() {
+            let g = git.iter().find(|n| &n.id == id).cloned();
+            match canonical_note(state, &book_id, id, &structure, g) {
+                Ok(n) => notes.push(n),
+                Err(e) if strict => return Err(e),
+                Err(_) => {
+                    let mut n = canonical_note_shell(&book_id, id, &structure);
+                    n.content = String::new();
+                    notes.push(n);
+                }
+            }
+        }
         let tree = NoteTree {
             root_order: structure.root_order.clone(),
             children: structure.children.clone().into_iter().collect(),
             collapsed: structure.collapsed.iter().cloned().collect(),
         };
-        return NotesResponse { notes, tree };
+        return Ok(NotesResponse { notes, tree });
     }
-    match state.books.list_notes(&book_id).await {
+    // Frozen git (F6) is no copy of the book: without a canonical structure there is
+    // nothing current to list.
+    let listed = match state.live_git() {
+        Some(git) => git.list_notes(&book_id).await.map_err(|e| e.to_string()),
+        None => Err("git is a frozen archive".to_string()),
+    };
+    match listed {
         Ok((notes, tree)) => {
             // No canonical structure: git's notes and tree, with edges resolved here.
             let index = crate::structure::read_link_index(&state.books, &book_id).await;
@@ -119,16 +163,28 @@ pub(crate) async fn list_notes_inner(state: &AppState, book_id: &str) -> NotesRe
                 children: tree.children,
                 collapsed: tree.collapsed,
             };
-            NotesResponse { notes, tree }
+            Ok(NotesResponse { notes, tree })
         }
-        Err(_) => NotesResponse {
-            notes: Vec::new(),
-            tree: NoteTree {
-                root_order: Vec::new(),
-                children: std::collections::HashMap::new(),
-                collapsed: Vec::new(),
-            },
-        },
+        Err(_) => Ok(unreachable_notes()),
+    }
+}
+
+/// A note's structure-side fields with no body, for an id/tree listing.
+fn canonical_note_shell(book_id: &str, id: &str, structure: &plotweb_crdt::BookStructure) -> Note {
+    Note {
+        id: id.to_string(),
+        book_id: book_id.to_string(),
+        title: structure.note_titles.get(id).cloned().unwrap_or_default(),
+        content: String::new(),
+        color: structure.note_colors.get(id).cloned(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        span: structure.note_spans.get(id).cloned(),
+        relative: structure.note_relatives.get(id).cloned(),
+        is_entity: structure.note_entities.contains(id),
+        event_parent: structure.note_event_parents.get(id).cloned(),
+        pinned: structure.note_pinned.contains(id),
+        links: structure.note_links.get(id).cloned().unwrap_or_default(),
     }
 }
 
@@ -145,27 +201,39 @@ pub async fn get(
     }
 
     match get_note_inner(&state, &book_id, &note_id).await {
-        Some(note) => (StatusCode::OK, Json(serde_json::to_value(note).unwrap())),
-        None => (
+        Ok(Some(note)) => (StatusCode::OK, Json(serde_json::to_value(note).unwrap())),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "note not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "this note could not be read", "detail": e })),
         ),
     }
 }
 
-/// One note as `GET /api/books/{id}/notes/{nid}` serves it (and the MCP tools read it),
-/// or `None` when it does not exist.
-pub(crate) async fn get_note_inner(state: &AppState, book_id: &str, note_id: &str) -> Option<Note> {
+/// One note as `GET /api/books/{id}/notes/{nid}` serves it (and the MCP tools read it):
+/// `Ok(None)` when it does not exist, `Err` when its body exists but cannot be read.
+pub(crate) async fn get_note_inner(
+    state: &AppState,
+    book_id: &str,
+    note_id: &str,
+) -> Result<Option<Note>, String> {
     // Cut over: the canonical structure decides whether the note exists, so one filed
     // on a device is readable before git has it (F3).
     if let Some(structure) = super::cutover_structure(state, book_id).await {
         if !structure.note_titles.contains_key(note_id) {
-            return None;
+            return Ok(None);
         }
-        let git = state.books.get_note(book_id, note_id).await.ok();
-        return Some(canonical_note(state, book_id, note_id, &structure, git));
+        let git = match state.live_git() {
+            Some(git) => git.get_note(book_id, note_id).await.ok(),
+            None => None,
+        };
+        return canonical_note(state, book_id, note_id, &structure, git).map(Some);
     }
-    let n = state.books.get_note(book_id, note_id).await.ok()?;
+    let Some(git) = state.live_git() else { return Ok(None) };
+    let Ok(n) = git.get_note(book_id, note_id).await else { return Ok(None) };
     // Cut over: the body comes from the canonical document, with git as the
     // fallback when there is no canonical copy (see routes::cutover_body).
     let content = match super::cutover_body(
@@ -181,7 +249,7 @@ pub(crate) async fn get_note_inner(state: &AppState, book_id: &str, note_id: &st
     let index = crate::structure::read_link_index(&state.books, book_id).await;
     let mut note = git_note(book_id, n, &index);
     note.content = content;
-    Some(note)
+    Ok(Some(note))
 }
 
 pub async fn create(
@@ -280,7 +348,13 @@ pub(crate) async fn create_note_inner(
         if let super::CanonicalWrite::Refused(e) = canonical {
             return Err(e);
         }
-        let created = state.books.create_note(book_id, &id, title, parent_id, color, &now).await;
+        if let super::CanonicalWrite::Failed(e) = canonical {
+            return Err(e);
+        }
+        let created = match state.live_git() {
+            Some(git) => git.create_note(book_id, &id, title, parent_id, color, &now).await,
+            None => Err(plotweb_git::error::GitStoreError::ReadOnly),
+        };
         if canonical.is_legacy() {
             let n = created.map_err(|e| e.to_string())?;
             super::apply_cutover_structure(state, book_id, &[]).await;
@@ -291,7 +365,9 @@ pub(crate) async fn create_note_inner(
         // The note exists — the canonical document is the book — whether or not git
         // took it (a parent filed on a device has not reached git yet, say).
         let n = created.unwrap_or_else(|e| {
-            eprintln!("[cutover] book:{book_id}: note {id} is canonical, git will catch up: {e}");
+            if state.git_is_live() {
+                eprintln!("[cutover] book:{book_id}: note {id} is canonical, git will catch up: {e}");
+            }
             plotweb_git::note::NoteData {
                 id: id.clone(),
                 title: title.to_string(),
@@ -309,19 +385,15 @@ pub(crate) async fn create_note_inner(
         return Ok(git_note(book_id, n, &LinkIndex::new()));
     };
 
-    // With a body, git goes first: the body has to be stored (and projected) before
-    // the note is published into the structure, which is how a syncing client learns
-    // the id — see above.
-    state
-        .books
-        .create_note(book_id, &id, title, parent_id, color, &now)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Git first: it is the store every read falls back to.
-    state
-        .books
-        .update_note(
+    // With a body, the body is stored (and projected) before the note is published into
+    // the structure, which is how a syncing client learns the id — see above.
+    //
+    // While git is live it goes first: it is the store every read falls back to.
+    if let Some(git) = state.live_git() {
+        git.create_note(book_id, &id, title, parent_id, color, &now)
+            .await
+            .map_err(|e| e.to_string())?;
+        git.update_note(
             book_id,
             &id,
             None,
@@ -331,11 +403,14 @@ pub(crate) async fn create_note_inner(
         )
         .await
         .map_err(|e| format!("note created, but its body could not be saved: {e}"))?;
+    }
     // Then the canonical document, for a cut-over book. There is none yet, so this is
-    // a fresh projection rather than an edit (see `sync::apply_body_content`). A
-    // failure is logged there and git still holds the body, which the read path falls
-    // back to — the same degradation every REST write accepts.
-    super::apply_cutover_body(
+    // a fresh projection rather than an edit (see `sync::apply_body_content`). While git
+    // is live a failure is logged there and git still holds the body, which the read
+    // path falls back to — the same degradation every REST write accepts. Once git is
+    // frozen (F6) this is the only copy, so a failure fails the create before the note
+    // is published anywhere.
+    let stored = super::apply_cutover_body(
         state,
         book_id,
         &format!("note:{id}"),
@@ -344,6 +419,9 @@ pub(crate) async fn create_note_inner(
         plotweb_crdt::BodyKind::Note,
     )
     .await;
+    if !stored && !state.git_is_live() {
+        return Err(format!("note {id}: its body could not be stored"));
+    }
     // Only now publish the note into the book's structure, with its link index derived
     // from the body just written — as one edit to the canonical document.
     let canonical = {
@@ -356,12 +434,15 @@ pub(crate) async fn create_note_inner(
         })
         .await
     };
+    if let super::CanonicalWrite::Failed(e) = canonical {
+        return Err(e);
+    }
     if canonical.is_legacy() {
         super::apply_cutover_structure_with_note_body(state, book_id, &id, body).await;
     }
 
     get_note_inner(state, book_id, &id)
-        .await
+        .await?
         .ok_or_else(|| "note created, but could not be read back".to_string())
 }
 
@@ -405,7 +486,7 @@ pub(crate) async fn update_note_inner(
     let doc_id = format!("note:{note_id}");
     let cut_over = state.cutover.is_cut_over(book_id);
     let sync_owns_body = cut_over && super::canonical_is_authoritative(state, book_id, &doc_id);
-    let degraded = cut_over && !sync_owns_body && req.content.is_some();
+    let degraded = cut_over && !sync_owns_body && req.content.is_some() && state.git_is_live();
 
     let carries_content = req.content.is_some();
     let content = if sync_owns_body { None } else { req.content.clone() };
@@ -419,8 +500,8 @@ pub(crate) async fn update_note_inner(
         event_parent: req.event_parent.clone(),
         pinned: req.pinned,
     };
-    let wrote_to_git =
-        content.is_some() || req.title.is_some() || req.color.is_some() || !facets.is_empty();
+    let wrote_to_git = state.git_is_live()
+        && (content.is_some() || req.title.is_some() || req.color.is_some() || !facets.is_empty());
 
     // Title, colour, facets and — when a body came with the request — the link index
     // derived from it are structure: canonical first (phase F, F2), as an edit to this
@@ -455,24 +536,30 @@ pub(crate) async fn update_note_inner(
     if let super::CanonicalWrite::Refused(e) = canonical {
         return Err(e);
     }
+    if let super::CanonicalWrite::Failed(e) = canonical {
+        return Err(e);
+    }
     let structure_is_canonical = matches!(canonical, super::CanonicalWrite::Applied);
 
     // For color, if it's present in the request we pass Some(value), otherwise None (don't update)
     let color = req.color.as_ref().map(|c| Some(c.as_str()));
 
     let mut wrote_to_git = wrote_to_git;
-    if let Err(e) = state
-        .books
-        .update_note(
-            book_id,
-            note_id,
-            req.title.as_deref(),
-            content.as_deref(),
-            color,
-            facets.clone(),
-        )
-        .await
-    {
+    let mirrored = match state.live_git() {
+        Some(git) => {
+            git.update_note(
+                book_id,
+                note_id,
+                req.title.as_deref(),
+                content.as_deref(),
+                color,
+                facets.clone(),
+            )
+            .await
+        }
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         // Structure the canonical document has already taken is saved; git is the
         // mirror and will catch up. A body git was meant to hold is still a failure.
         if structure_is_canonical && content.is_none() {
@@ -560,8 +647,15 @@ pub async fn delete(
         super::edit_cutover_structure(&state, &book_id, move |s| Ok(s.remove_note_subtree(&nid)))
             .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    if let Err(e) = state.books.delete_note(&book_id, &note_id).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.delete_note(&book_id, &note_id).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         if canonical.is_legacy() {
             eprintln!("Failed to delete note: {}", e);
             return (
@@ -644,10 +738,16 @@ pub(crate) async fn move_note_inner(
         super::CanonicalWrite::Refused(_) => {
             return Err(GitStoreError::NoteNotFound(note_id.to_string()));
         }
+        super::CanonicalWrite::Failed(e) => {
+            return Err(GitStoreError::Task(e.clone()));
+        }
         _ => {}
     }
 
-    let moved = state.books.move_note(book_id, note_id, new_parent_id, index).await;
+    let moved = match state.live_git() {
+        Some(git) => git.move_note(book_id, note_id, new_parent_id, index).await,
+        None => Ok(()),
+    };
     if canonical.is_legacy() {
         moved?;
         super::apply_cutover_structure(state, book_id, &[]).await;
@@ -753,8 +853,15 @@ pub async fn update_tree(
         })
         .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    if let Err(e) = state.books.update_note_tree(&book_id, &tree).await {
+    let mirrored = match state.live_git() {
+        Some(git) => git.update_note_tree(&book_id, &tree).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         if canonical.is_legacy() {
             eprintln!("Failed to update note tree: {}", e);
             return (

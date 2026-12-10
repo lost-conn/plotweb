@@ -227,6 +227,55 @@ fn backfill_doc(
     DocOutcome::Written
 }
 
+/// Give `doc_id` its first canonical copy from git, **only if the store holds none**
+/// (phase F, F6: every book must have a canonical copy before git is frozen).
+///
+/// Narrower than [`backfill_doc`] on purpose. That one refreshes a never-synced
+/// document whenever git's source moved — right while git was the source of truth,
+/// wrong now: a document the REST path has been editing canonically would be
+/// overwritten with git's older text. This writes nothing at all over an existing
+/// snapshot. `Ok(true)` when a copy was written, `Ok(false)` when one already existed.
+/// A manifest that claims a client copy whose snapshot is missing is refused rather
+/// than papered over: that document needs a human, not a projection from git.
+pub fn backfill_absent(
+    crdt_dir: &std::path::Path,
+    doc_id: &str,
+    doc_type: &str,
+    src: &str,
+    project: Result<Vec<u8>, String>,
+) -> Result<bool, String> {
+    if crate::sync::canonical_snapshot(crdt_dir, doc_id)
+        .map_err(|e| format!("{doc_id}: store read failed: {e}"))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let store = FsStore::open(crdt_dir.to_path_buf())
+        .map_err(|e| format!("failed to open CRDT store at {}: {e}", crdt_dir.display()))?;
+    if let Some(m) = crate::sync::read_manifest(&store, doc_id).map_err(|e| e.to_string())?
+        && m.synced_at.is_some()
+    {
+        return Err(format!(
+            "{doc_id}: the manifest says a client owns it but there is no snapshot"
+        ));
+    }
+    // No snapshot: a stale `src-sha` must not make the gate below skip the write.
+    let _ = block_on(store.delete(&format!("{doc_id}/src-sha")));
+    match backfill_doc(&store, doc_id, doc_type, src, project) {
+        DocOutcome::Written => Ok(true),
+        DocOutcome::SkippedFlagged(reason) => Err(format!("{doc_id}: git copy cannot be projected: {reason}")),
+        DocOutcome::SkippedSynced => Err(format!("{doc_id}: client-owned but missing")),
+        DocOutcome::SkippedUnchanged => Err(format!("{doc_id}: backfill skipped it")),
+        DocOutcome::Error(e) => Err(e),
+    }
+}
+
+/// The source fingerprint and projection of a book's `book:` document, from git —
+/// [`backfill_absent`]'s inputs for a structure.
+pub fn book_source(input: &BookStructureInput) -> (String, Result<Vec<u8>, String>) {
+    (book_fingerprint(input), project_book_structure(input))
+}
+
 /// Fold one document's outcome into the running summary.
 fn record(summary: &mut BackfillSummary, doc_id: &str, outcome: DocOutcome) {
     summary.docs_seen += 1;

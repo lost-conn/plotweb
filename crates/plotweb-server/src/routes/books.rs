@@ -31,12 +31,20 @@ pub async fn list(
         let created_at = row.string("created_at").unwrap_or_default();
         // Cut over: the dashboard card is the canonical store's (phase F, F3).
         if let Some(structure) = super::cutover_structure(&state, &id).await {
-            let git = state.books.get_book(&id).await.ok();
+            let git = match state.live_git() {
+                Some(git) => git.get_book(&id).await.ok(),
+                None => None,
+            };
             books.push(canonical_book(&state, id, &structure, git).await);
             continue;
         }
-        // Read extra data from git
-        match state.books.get_book(&id).await {
+        // Read extra data from git — while it is live. Once it is frozen (F6) a book
+        // with no canonical structure has nothing current to show but its row.
+        let git = match state.live_git() {
+            Some(git) => git.get_book(&id).await.map_err(|e| e.to_string()),
+            None => Err("git is a frozen archive".to_string()),
+        };
+        match git {
             Ok(data) => {
                 let chapter_count = data.chapter_order.len() as i64;
                 let word_count = state.books.book_word_count(&id).await;
@@ -110,14 +118,19 @@ pub async fn create(
         );
     }
 
-    // Create git repo. On failure, roll back the metadata row so we don't leave
-    // a phantom book that has no backing repo.
-    if let Err(e) = state
-        .books
-        .create_book(&id, &req.title, &req.description, &now)
-        .await
-    {
-        eprintln!("Failed to create book git repo: {}", e);
+    // Create the book's store: a git repo while git is live, and once it is frozen
+    // (F6) the canonical structure document alone — no repository is ever made. On
+    // failure, roll back the metadata row so we don't leave a phantom book with nothing
+    // behind it.
+    let created = match state.live_git() {
+        Some(git) => git
+            .create_book(&id, &req.title, &req.description, &now)
+            .await
+            .map_err(|e| format!("git repo: {e}")),
+        None => create_canonical_book(&state, &id, &req.title, &req.description, &now).await,
+    };
+    if let Err(e) = created {
+        eprintln!("Failed to create book {id}: {e}");
         let _ = state
             .rhype
             .exec(format!("Book.filter(.uuid == {}).delete()", quote(&id)))
@@ -161,12 +174,23 @@ pub async fn get(
     // Cut over: everything about the book from the canonical store (phase F, F3) —
     // and still answered when git has no copy of it at all.
     if let Some(structure) = super::cutover_structure(&state, &id).await {
-        let git = state.books.get_book(&id).await.ok();
+        let git = match state.live_git() {
+            Some(git) => git.get_book(&id).await.ok(),
+            None => None,
+        };
         let book = canonical_book(&state, id, &structure, git).await;
         return (StatusCode::OK, Json(serde_json::to_value(book).unwrap()));
     }
 
-    match state.books.get_book(&id).await {
+    // Frozen git (F6) is not a copy of anything current.
+    let Some(git) = state.live_git() else {
+        eprintln!("[f6] book:{id}: no readable canonical structure");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "book not found" })),
+        );
+    };
+    match git.get_book(&id).await {
         Ok(data) => {
             let word_count = state.books.book_word_count(&id).await;
             // No canonical structure (not cut over, or none written yet): git's.
@@ -254,10 +278,18 @@ pub async fn update(
         })
         .await
     };
+    if let Some(reply) = canonical.failed_reply() {
+        return reply;
+    }
 
-    // Then git, as the mirror. Before cutover it is the book, so a failure is a 500 and
-    // the metadata row below is left alone rather than drifting ahead of it.
-    if let Err(e) = state.books.update_book(&id, &req).await {
+    // Then git, as the mirror, while it is live. Before cutover it is the book, so a
+    // failure is a 500 and the metadata row below is left alone rather than drifting
+    // ahead of it.
+    let mirrored = match state.live_git() {
+        Some(git) => git.update_book(&id, &req).await,
+        None => Ok(()),
+    };
+    if let Err(e) = mirrored {
         if canonical.is_legacy() {
             eprintln!("Failed to update book in git: {}", e);
             return (
@@ -299,6 +331,24 @@ pub async fn delete(
         );
     }
 
+    // Archive first, delete second: the book's directory (repositories and images)
+    // moves out of DATA_DIR, and copies of its canonical documents and checkpoint
+    // history go beside it, so a deletion can be undone (phase F, F6). If the archive
+    // cannot be made, nothing is deleted.
+    let archive = match archive_book(&state, &id).await {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[books] book:{id}: not deleted, the archive could not be made: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "the book could not be archived, so it was not deleted",
+                    "detail": e,
+                })),
+            );
+        }
+    };
+
     // Cascade: beta links/feedback/replies, then the book row (was ON DELETE
     // CASCADE in SQLite).
     delete_book_beta_metadata(&state, &id).await;
@@ -310,12 +360,136 @@ pub async fn delete(
     // book gone, or it would recreate the history just deleted.
     crate::checkpoint::delete_book_history(&state, &id).await;
 
-    // Delete git repo
-    if let Err(e) = state.books.delete_book(&id).await {
-        eprintln!("Failed to delete book git repo: {}", e);
+    // Once git is frozen the canonical documents are the book, so they go with it
+    // (their copies are in the archive).
+    if !state.git_is_live() {
+        delete_canonical_book(&state, &id).await;
     }
+    println!(
+        "[books] book:{id} deleted; archived at {}{}",
+        archive.dest.display(),
+        if archive.moved_repository() { " (with its repository)" } else { "" }
+    );
 
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+/// A new book's canonical `book:` document, with no git repository behind it — how a
+/// book is created once git is frozen (phase F, F6). Every field the API serves about a
+/// book lives in it (title, description, typography, cover, calendar, span rule,
+/// created date, chapter order, notes tree); `updated_at` comes from the documents'
+/// manifests.
+async fn create_canonical_book(
+    state: &AppState,
+    id: &str,
+    title: &str,
+    description: &str,
+    now: &str,
+) -> Result<(), String> {
+    let input = plotweb_crdt::BookStructureInput {
+        title: title.to_string(),
+        description: description.to_string(),
+        font_settings: None,
+        cover_ref: None,
+        created_at: now.to_string(),
+        calendar: None,
+        span_rule: None,
+        chapters: Vec::new(),
+        root_order: Vec::new(),
+        children: std::collections::HashMap::new(),
+        collapsed: Vec::new(),
+        notes: Vec::new(),
+    };
+    let doc_id = format!("book:{id}");
+    let lock = state.doc_locks.for_doc(&doc_id);
+    let _guard = lock.lock().await;
+    let crdt_dir = state.crdt_dir.clone();
+    let book = id.to_string();
+    tokio::task::spawn_blocking(move || crate::sync::apply_structure(&crdt_dir, &book, &input, &[]))
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map(|_| ())
+        .map_err(|e| format!("canonical structure: {e}"))
+}
+
+/// Remove a deleted book's canonical documents: its structure and every chapter and
+/// note body it lists (phase F, F6). Bodies of chapters deleted earlier are orphans no
+/// path reads and are left, as before.
+/// The canonical documents that make up a book: its chapters and notes (as its
+/// structure lists them) and the `book:` document itself, last.
+fn canonical_book_docs(state: &AppState, id: &str) -> Vec<String> {
+    let book_doc = format!("book:{id}");
+    let mut docs: Vec<String> = Vec::new();
+    if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(&state.crdt_dir, &book_doc)
+        && let Ok(structure) = plotweb_crdt::materialize_book_structure(&bytes)
+    {
+        docs.extend(structure.chapters.iter().map(|(c, _)| format!("chapter:{c}")));
+        docs.extend(structure.note_titles.keys().map(|n| format!("note:{n}")));
+    }
+    docs.push(book_doc);
+    docs
+}
+
+/// Make a deleted book's archive (see [`crate::f6::BookArchive`]): move its directory,
+/// copy its canonical documents (each under its lock) and checkpoint history. On any
+/// failure everything is put back and nothing has been deleted.
+async fn archive_book(state: &AppState, id: &str) -> Result<crate::f6::BookArchive, String> {
+    let data_dir = state.books.base_dir().clone();
+    let root = state.storage.archive_root().to_path_buf();
+    let book = id.to_string();
+    let archive = tokio::task::spawn_blocking(move || crate::f6::BookArchive::begin(&data_dir, &root, &book))
+        .await
+        .map_err(|e| format!("archive worker failed: {e}"))??;
+    let archive = std::sync::Arc::new(archive);
+    let result: Result<(), String> = async {
+        for doc in canonical_book_docs(state, id) {
+            let lock = state.doc_locks.for_doc(&doc);
+            let _guard = lock.lock().await;
+            let a = archive.clone();
+            let crdt_dir = state.crdt_dir.clone();
+            tokio::task::spawn_blocking(move || a.copy_doc(&crdt_dir, &doc))
+                .await
+                .map_err(|e| format!("archive worker failed: {e}"))??;
+        }
+        let rows: Vec<serde_json::Value> = crate::checkpoint::list(state, id)
+            .await
+            .into_iter()
+            .map(|c| json!({ "id": c.id, "at": c.at, "label": c.label, "kind": c.kind, "snapshot": c.snapshot }))
+            .collect();
+        let rows = json!({ "book_id": id, "checkpoints": rows });
+        let a = archive.clone();
+        let crdt_dir = state.crdt_dir.clone();
+        let book = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            a.copy_history(&crdt_dir, &book, &rows)?;
+            a.sync()
+        })
+        .await
+        .map_err(|e| format!("archive worker failed: {e}"))?
+    }
+    .await;
+    let archive = std::sync::Arc::try_unwrap(archive).map_err(|_| "archive still in use".to_string())?;
+    match result {
+        Ok(()) => Ok(archive),
+        Err(e) => {
+            tokio::task::spawn_blocking(move || archive.undo()).await.ok();
+            Err(e)
+        }
+    }
+}
+
+async fn delete_canonical_book(state: &AppState, id: &str) {
+    for doc in canonical_book_docs(state, id) {
+        let lock = state.doc_locks.for_doc(&doc);
+        let _guard = lock.lock().await;
+        let crdt_dir = state.crdt_dir.clone();
+        let d = doc.clone();
+        match tokio::task::spawn_blocking(move || crate::sync::delete_doc(&crdt_dir, &d)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("[books] {doc}: could not remove the canonical copy: {e}"),
+            Err(e) => eprintln!("[books] {doc}: remove worker failed: {e}"),
+        }
+    }
 }
 
 /// A cut-over book as the API serves it, from its canonical structure and the
@@ -344,7 +518,10 @@ pub(crate) async fn canonical_book(
             Some(count) => count,
             None => {
                 if git_chapters.is_none() {
-                    git_chapters = Some(state.books.list_chapters(&id).await.unwrap_or_default());
+                    git_chapters = Some(match state.live_git() {
+                        Some(git) => git.list_chapters(&id).await.unwrap_or_default(),
+                        None => Vec::new(),
+                    });
                 }
                 git_chapters
                     .as_ref()

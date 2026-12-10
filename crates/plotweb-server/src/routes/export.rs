@@ -65,9 +65,19 @@ pub async fn export_book(
     // thirty seconds behind a book someone is writing in.
     let (title, description) = match super::cutover_structure(&state, &book_id).await {
         Some(structure) => (structure.title, structure.description),
-        None => match state.books.get_book(&book_id).await {
-            Ok(b) => (b.title, b.description),
-            Err(_) => {
+        None => match state.live_git().map(|git| git.get_book(&book_id)) {
+            Some(read) => match read.await {
+                Ok(b) => (b.title, b.description),
+                Err(_) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": "book not found" })),
+                    )
+                        .into_response();
+                }
+            },
+            // Frozen git (F6) is not a copy of the book.
+            None => {
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": "book not found" })),

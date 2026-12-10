@@ -2089,6 +2089,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "flate2",
+ "fs2",
+ "git2",
  "hex",
  "password-hash",
  "plotweb-common",

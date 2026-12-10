@@ -67,20 +67,30 @@ fn frozen_key(link_id: &str) -> String {
     format!("_frozen/beta/{link_id}")
 }
 
-/// The book as it is now, for a live link or a new pin.
-pub async fn live_book(state: &AppState, book_id: &str) -> Option<ReaderBook> {
-    let chapters = crate::routes::chapters::list_chapters_inner(state, book_id).await.ok()?;
+/// The book as it is now, for a live link or a new pin: `Ok(None)` when there is no
+/// such book, `Err` when a chapter cannot be read.
+pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderBook>, String> {
+    // A chapter that cannot be read fails the view (and refuses a pin) rather than
+    // showing the reader, or freezing, a blank chapter (phase F, F6).
+    let chapters = crate::routes::chapters::list_chapters_inner(state, book_id).await?;
+    Ok(live_book_with(state, book_id, chapters).await)
+}
+
+async fn live_book_with(state: &AppState, book_id: &str, chapters: Vec<Chapter>) -> Option<ReaderBook> {
     let (title, description, font_settings, cover_image) =
         match crate::routes::cutover_structure(state, book_id).await {
             Some(s) => {
                 let fonts = match serde_json::from_str(&s.font_settings_json) {
                     Ok(f) => Some(f),
-                    Err(_) => state.books.get_book(book_id).await.ok().and_then(|b| b.font_settings),
+                    Err(_) => match state.live_git() {
+                        Some(git) => git.get_book(book_id).await.ok().and_then(|b| b.font_settings),
+                        None => None,
+                    },
                 };
                 (s.title, s.description, fonts, s.cover_ref)
             }
             None => {
-                let b = state.books.get_book(book_id).await.ok()?;
+                let b = state.live_git()?.get_book(book_id).await.ok()?;
                 (b.title, b.description, b.font_settings, b.cover_image)
             }
         };
@@ -183,7 +193,7 @@ pub async fn delete_frozen(state: &AppState, link_id: &str) {
 /// Pin a link to the book as it is now. Returns the `pinned_commit` value.
 pub async fn pin_now(state: &AppState, book_id: &str, link_id: &str) -> Result<String, String> {
     let book = live_book(state, book_id)
-        .await
+        .await?
         .ok_or_else(|| "the book could not be read".to_string())?;
     write_frozen(state, link_id, book, None).await
 }
@@ -209,13 +219,13 @@ pub async fn reader_book(
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
-) -> Option<ReaderBook> {
+) -> Result<Option<ReaderBook>, String> {
     match pinned.filter(|p| !p.is_empty()) {
         None => live_book(state, book_id).await,
-        Some(commit) => match read_frozen(state, link_id).await {
+        Some(commit) => Ok(match read_frozen(state, link_id).await {
             Some(book) => Some(book),
             None => book_at_commit(state, book_id, commit).await,
-        },
+        }),
     }
 }
 
@@ -227,15 +237,13 @@ pub async fn reader_chapter(
     link_id: &str,
     pinned: Option<&str>,
     chapter_id: &str,
-) -> Option<Chapter> {
+) -> Result<Option<Chapter>, String> {
     if pinned.is_none_or(|p| p.is_empty()) {
         return crate::routes::chapters::get_chapter_inner(state, book_id, chapter_id).await;
     }
-    reader_book(state, book_id, link_id, pinned)
+    Ok(reader_book(state, book_id, link_id, pinned)
         .await?
-        .chapters
-        .into_iter()
-        .find(|c| c.id == chapter_id)
+        .and_then(|b| b.chapters.into_iter().find(|c| c.id == chapter_id)))
 }
 
 /// Counts from one conversion pass, for the boot log and tests.

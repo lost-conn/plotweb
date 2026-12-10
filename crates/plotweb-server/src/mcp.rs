@@ -583,10 +583,16 @@ impl PlotwebMcp {
             let (title, chapter_count) =
                 match crate::routes::cutover_structure(&self.state, &id).await {
                     Some(structure) => (structure.title, structure.chapters.len()),
-                    None => match self.state.books.get_book(&id).await.ok() {
-                        Some(git) => (git.title, git.chapter_order.len()),
-                        None => (row.string("title").unwrap_or_default(), 0),
-                    },
+                    None => {
+                        let git = match self.state.live_git() {
+                            Some(git) => git.get_book(&id).await.ok(),
+                            None => None,
+                        };
+                        match git {
+                            Some(git) => (git.title, git.chapter_order.len()),
+                            None => (row.string("title").unwrap_or_default(), 0),
+                        }
+                    }
                 };
             books.push(json!({ "id": id, "title": title, "chapter_count": chapter_count }));
         }
@@ -616,7 +622,13 @@ impl PlotwebMcp {
             .map(|(i, c)| json!({ "id": c.id, "title": c.title, "position": i, "word_count": c.word_count }))
             .collect();
 
-        let notes = notes::list_notes_inner(&self.state, &p.book_id).await;
+        let notes = match notes::list_notes_checked(&self.state, &p.book_id).await {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("[mcp] book_outline: {e}");
+                return Ok(tool_error("a note's stored text could not be read"));
+            }
+        };
         let by_id: HashMap<&str, &Note> = notes.notes.iter().map(|n| (n.id.as_str(), n)).collect();
         fn node(
             id: &str,
@@ -671,9 +683,13 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let Some(ch) = chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await
-        else {
-            return Ok(tool_error("chapter not found"));
+        let ch = match chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await {
+            Ok(Some(ch)) => ch,
+            Ok(None) => return Ok(tool_error("chapter not found")),
+            Err(e) => {
+                eprintln!("[mcp] read_chapter: {e}");
+                return Ok(tool_error("this chapter's stored text could not be read"));
+            }
         };
         let body = text::readable_text(&ch.content, Legacy::Markdown);
         let meta = json!({
@@ -783,7 +799,13 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let resp = notes::list_notes_inner(&self.state, &p.book_id).await;
+        let resp = match notes::list_notes_checked(&self.state, &p.book_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[mcp] list_notes: {e}");
+                return Ok(tool_error("a note's stored text could not be read"));
+            }
+        };
         let parent_of: HashMap<&str, &str> = resp
             .tree
             .children
@@ -811,8 +833,13 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let Some(n) = notes::get_note_inner(&self.state, &p.book_id, &p.note_id).await else {
-            return Ok(tool_error("note not found"));
+        let n = match notes::get_note_inner(&self.state, &p.book_id, &p.note_id).await {
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok(tool_error("note not found")),
+            Err(e) => {
+                eprintln!("[mcp] read_note: {e}");
+                return Ok(tool_error("this note's stored text could not be read"));
+            }
         };
         let parent = self
             .tree_position(&p.book_id, &p.note_id)
@@ -905,6 +932,8 @@ impl PlotwebMcp {
 
         let note = notes::get_note_inner(&self.state, &p.book_id, &created.id)
             .await
+            .ok()
+            .flatten()
             .unwrap_or(created);
         Ok(json_result(json!({
             "created": Self::note_summary(&note, p.parent_id.as_deref()),
@@ -1022,8 +1051,13 @@ impl PlotwebMcp {
             }
         }
 
-        let Some(note) = notes::get_note_inner(&self.state, &p.book_id, &p.note_id).await else {
-            return Ok(tool_error("note not found"));
+        let note = match notes::get_note_inner(&self.state, &p.book_id, &p.note_id).await {
+            Ok(Some(n)) => n,
+            Ok(None) => return Ok(tool_error("note not found")),
+            Err(e) => {
+                eprintln!("[mcp] update_note: {e}");
+                return Ok(tool_error("this note's stored text could not be read"));
+            }
         };
         let parent = self
             .tree_position(&p.book_id, &p.note_id)
@@ -1059,9 +1093,13 @@ impl PlotwebMcp {
         if let Err(e) = check_len("quote", &quote_text, MAX_QUOTE_CHARS) {
             return Ok(e);
         }
-        let Some(ch) = chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await
-        else {
-            return Ok(tool_error("chapter not found"));
+        let ch = match chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await {
+            Ok(Some(ch)) => ch,
+            Ok(None) => return Ok(tool_error("chapter not found")),
+            Err(e) => {
+                eprintln!("[mcp] add_review_comment: {e}");
+                return Ok(tool_error("this chapter's stored text could not be read"));
+            }
         };
 
         // Find the passage: inside one block first (the usual case), then across block

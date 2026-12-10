@@ -13,6 +13,7 @@ pub mod cutover;
 pub mod db;
 pub mod doc_times;
 pub mod email;
+pub mod f6;
 pub mod line_diff;
 pub mod mcp;
 pub mod mirror;
@@ -69,6 +70,38 @@ pub struct AppState {
     /// Cut-over books whose canonical documents moved since their last version-history
     /// checkpoint (phase F, F5; see [`checkpoint`]).
     pub checkpoints: checkpoint::CheckpointQueue,
+    /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
+    /// boot — see [`f6`].
+    pub storage: f6::Storage,
+}
+
+impl AppState {
+    /// Whether git is still written and read as a live copy (F5). `false` once it is a
+    /// frozen archive (F6).
+    pub fn git_is_live(&self) -> bool {
+        !self.storage.is_frozen()
+    }
+
+    /// Git as a **live** store — the mirror routes write and the fallback reads consult —
+    /// or `None` once it is a frozen archive (F6). Every write and every fallback read of
+    /// live content goes through this; archive reads (history before the divider, pins
+    /// made before F4) use `books` directly.
+    pub fn live_git(&self) -> Option<&BookStore> {
+        if self.storage.is_frozen() {
+            None
+        } else {
+            Some(&self.books)
+        }
+    }
+}
+
+/// Which mode to build the state in.
+#[derive(Clone, Debug)]
+pub enum Mode {
+    /// F5: git is a live mirror. Cutover comes from `PLOTWEB_CUTOVER_BOOKS`.
+    Mirror,
+    /// F6: git is a frozen archive and every book is cut over.
+    Frozen,
 }
 
 /// Build `AppState` from explicit paths. Used by `main` (via env) and by tests
@@ -81,8 +114,59 @@ pub async fn build_state(
     crdt_dir: PathBuf,
     email: Option<Arc<EmailService>>,
 ) -> AppState {
+    build_state_with(db_url, book_dir, rhype_dir, crdt_dir, email, Mode::Mirror, None).await
+}
+
+/// The production boot: decide F5 or F6 (doing the one-time F6 backup if it is due —
+/// see [`f6::prepare`]) **before** any store is opened, then build the state in that
+/// mode. `main` uses this; tests that exercise the transition do too.
+pub async fn boot_state(
+    db_url: &str,
+    book_dir: PathBuf,
+    rhype_dir: impl AsRef<Path>,
+    crdt_dir: PathBuf,
+    email: Option<Arc<EmailService>>,
+    opts: &f6::Options,
+) -> AppState {
+    let decision = f6::prepare(db_url, &book_dir, rhype_dir.as_ref(), &crdt_dir, opts).await;
+    let mode = match decision {
+        f6::Decision::Frozen(_) => Mode::Frozen,
+        f6::Decision::Mirror(reason) => {
+            f6::log_staying_in_f5(&reason);
+            Mode::Mirror
+        }
+    };
+    build_state_with(
+        db_url,
+        book_dir,
+        rhype_dir,
+        crdt_dir,
+        email,
+        mode,
+        Some(opts.backup_root.clone()),
+    )
+    .await
+}
+
+/// [`build_state`] in an explicit [`Mode`], without the F6 transition (tests build a
+/// frozen app directly this way). `archive_root` is where deleted books' directories are
+/// moved; `None` means the default beside `book_dir`.
+pub async fn build_state_with(
+    db_url: &str,
+    book_dir: PathBuf,
+    rhype_dir: impl AsRef<Path>,
+    crdt_dir: PathBuf,
+    email: Option<Arc<EmailService>>,
+    mode: Mode,
+    archive_root: Option<PathBuf>,
+) -> AppState {
+    let frozen = matches!(mode, Mode::Frozen);
+    let archive_root = archive_root.unwrap_or_else(|| f6::default_backup_root(&book_dir));
     let pool = db::init_db_with(db_url).await;
     let books = Arc::new(BookStore::new(book_dir.clone()));
+    if frozen {
+        books.freeze();
+    }
 
     // One-time data migrations. The SQLite→git pass reads the *pre-003* `books`
     // schema, so it is only meaningful before 003 has slimmed that table down —
@@ -90,12 +174,15 @@ pub async fn build_state(
     // reported `data migration failed: no such column: description` on every boot of
     // every deployment that had already migrated. Nothing was wrong, which is the
     // problem: a real failure of this pass looked exactly the same.
-    if db::has_legacy_books_schema(&pool).await {
+    //
+    // Both write git, so neither runs once git is frozen (F6): by then every
+    // deployment has long since been through them.
+    if !frozen && db::has_legacy_books_schema(&pool).await {
         if let Err(e) = plotweb_git::migrate::migrate_sqlite_to_git(&pool, &book_dir).await {
             eprintln!("Warning: data migration failed: {e}");
         }
     }
-    if let Err(e) = plotweb_git::migrate::migrate_to_split_repos(&book_dir) {
+    if !frozen && let Err(e) = plotweb_git::migrate::migrate_to_split_repos(&book_dir) {
         eprintln!("Warning: split repos migration failed: {e}");
     }
     db::run_migration_003(&pool).await;
@@ -111,9 +198,24 @@ pub async fn build_state(
         email,
         crdt_dir,
         doc_locks: sync::DocLocks::new(),
-        cutover: cutover::Cutover::from_env(),
-        mirror: mirror::MirrorQueue::new(),
+        // Frozen git leaves nothing to fall back to, so every book reads and writes the
+        // canonical store whatever the variable says.
+        cutover: if frozen {
+            cutover::Cutover::every_book()
+        } else {
+            cutover::Cutover::from_env()
+        },
+        mirror: if frozen {
+            mirror::MirrorQueue::disabled()
+        } else {
+            mirror::MirrorQueue::new()
+        },
         checkpoints: checkpoint::CheckpointQueue::new(),
+        storage: if frozen {
+            f6::Storage::frozen(archive_root)
+        } else {
+            f6::Storage::mirror(archive_root)
+        },
     }
 }
 
@@ -361,6 +463,61 @@ pub async fn test_router(state: AppState) -> Router {
 /// Liveness probe — returns 200 OK. Used by the jkbase health check.
 pub async fn health() -> StatusCode {
     StatusCode::OK
+}
+
+/// The listener's router while the server boots.
+///
+/// The F6 transition (see [`f6::prepare`]) backs everything up before any store opens,
+/// and the backup takes as long as the data is big. jkbase health-checks `/health`
+/// every 10 s with a 5 s timeout and restarts a container that keeps failing — so a
+/// server that did not listen until the backup finished could be restarted mid-backup,
+/// on every boot, forever. Instead `main` binds the port first and serves this: `/health`
+/// answers 200 straight away and every other request 503 ("starting"), until
+/// [`BootGate::open`] hands over to the real app, which from then on serves everything
+/// (its own `/health` included).
+#[derive(Clone, Default)]
+pub struct BootGate {
+    app: Arc<std::sync::OnceLock<Router>>,
+}
+
+impl BootGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The router to serve: the boot responses until [`Self::open`], the app after.
+    pub fn router(&self) -> Router {
+        let app = self.app.clone();
+        Router::new().fallback(move |req: axum::extract::Request| {
+            let app = app.get().cloned();
+            async move {
+                use tower::ServiceExt;
+                match app {
+                    Some(app) => match app.oneshot(req).await {
+                        Ok(resp) => resp.into_response(),
+                        Err(never) => match never {},
+                    },
+                    None if req.uri().path() == "/health" => StatusCode::OK.into_response(),
+                    None => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::RETRY_AFTER, "5")],
+                        "PlotWeb is starting up (taking the one-time backup can take a while); \
+                         try again shortly",
+                    )
+                        .into_response(),
+                }
+            }
+        })
+    }
+
+    /// Start serving `app`. Later calls are ignored.
+    pub fn open(&self, app: Router) {
+        let _ = self.app.set(app);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.app.get().is_some()
+    }
 }
 
 /// WebSocket endpoint for author feedback (authenticated via session).

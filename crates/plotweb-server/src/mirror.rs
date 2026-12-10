@@ -59,6 +59,9 @@ struct Pending {
 #[derive(Clone, Default)]
 pub struct MirrorQueue {
     pending: Arc<StdMutex<HashMap<(String, String), Pending>>>,
+    /// Once git is frozen (phase F, F6) nothing is mirrored: `mark` records nothing and
+    /// `flush` writes nothing, whoever calls them.
+    disabled: bool,
 }
 
 /// What a document id owes git, or `None` for one git has no representation of
@@ -80,8 +83,23 @@ impl MirrorQueue {
         Self::default()
     }
 
+    /// A queue that never holds anything: git is a frozen archive (F6).
+    pub fn disabled() -> Self {
+        MirrorQueue {
+            disabled: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     /// Note that `doc_id` (in `book_id`) has changed and owes git a write.
     pub fn mark(&self, book_id: &str, doc_id: &str, target: Target) {
+        if self.disabled {
+            return;
+        }
         let now = Instant::now();
         let mut pending = self.pending.lock().unwrap();
         pending
@@ -131,6 +149,9 @@ impl MirrorQueue {
 /// dropped from the queue rather than retried forever: the shadow pass reports the
 /// resulting difference, which is a better signal than a queue silently growing.
 pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usize {
+    if state.mirror.is_disabled() || !state.git_is_live() {
+        return 0;
+    }
     let mut due = state.mirror.take_due(idle, max_wait);
     // Structures first: a body can only be written into a chapter file git has, and a
     // chapter brought back by a restore (or created on a device) gets its file from
@@ -155,7 +176,7 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
         };
 
         let mirrored = match target {
-            Target::Body(kind) => mirror_body(state, &book_id, &doc_id, &bytes, kind).await,
+            Target::Body(kind) => mirror_body(&state.books, &book_id, &doc_id, &bytes, kind).await,
             // `false`: the mirror never empties a manuscript on its own. Reconcile is
             // where that decision is made deliberately.
             Target::Structure => mirror_structure(&state.books, &book_id, &bytes, false).await,
@@ -169,8 +190,8 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
 }
 
 /// Write one body document's canonical content into its git file.
-async fn mirror_body(
-    state: &AppState,
+pub(crate) async fn mirror_body(
+    books: &BookStore,
     book_id: &str,
     doc_id: &str,
     bytes: &[u8],
@@ -191,11 +212,11 @@ async fn mirror_body(
     let current = match kind {
         BodyKind::Chapter => {
             let id = doc_id.trim_start_matches("chapter:");
-            state.books.get_chapter(book_id, id).await.map(|c| c.content)
+            books.get_chapter(book_id, id).await.map(|c| c.content)
         }
         BodyKind::Note => {
             let id = doc_id.trim_start_matches("note:");
-            state.books.get_note(book_id, id).await.map(|n| n.content)
+            books.get_note(book_id, id).await.map(|n| n.content)
         }
     };
     if current.as_deref().ok() == Some(content.as_str()) {
@@ -205,8 +226,7 @@ async fn mirror_body(
     let result = match kind {
         BodyKind::Chapter => {
             let id = doc_id.trim_start_matches("chapter:").to_string();
-            state
-                .books
+            books
                 .update_chapter(
                     book_id,
                     &id,
@@ -219,8 +239,7 @@ async fn mirror_body(
         }
         BodyKind::Note => {
             let id = doc_id.trim_start_matches("note:").to_string();
-            state
-                .books
+            books
                 .update_note(book_id, &id, None, Some(&content), None, Default::default())
                 .await
         }
@@ -503,6 +522,9 @@ async fn mirror_notes(
 /// The background pass. Cheap when idle: it holds no locks and touches nothing unless a
 /// sync write has marked a document.
 pub async fn run(state: AppState) {
+    if state.mirror.is_disabled() || !state.git_is_live() {
+        return;
+    }
     loop {
         tokio::time::sleep(TICK).await;
         flush(&state, IDLE, MAX_WAIT).await;
