@@ -343,7 +343,20 @@ pub async fn delete(
     // moves out of DATA_DIR, and copies of its canonical documents and checkpoint
     // history go beside it, so a deletion can be undone (phase F, F6). If the archive
     // cannot be made, nothing is deleted.
-    let archive = match archive_book(&state, &id).await {
+    let docs = match canonical_book_docs(&state, &id) {
+        Ok(docs) => docs,
+        Err(e) => {
+            eprintln!("[books] book:{id}: not deleted, its documents cannot all be listed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "the book could not be archived, so it was not deleted",
+                    "detail": e,
+                })),
+            );
+        }
+    };
+    let archive = match archive_book(&state, &id, &docs).await {
         Ok(a) => a,
         Err(e) => {
             eprintln!("[books] book:{id}: not deleted, the archive could not be made: {e}");
@@ -371,7 +384,7 @@ pub async fn delete(
     // Once git is frozen the canonical documents are the book, so they go with it
     // (their copies are in the archive).
     if !state.git_is_live() {
-        delete_canonical_book(&state, &id).await;
+        delete_canonical_book(&state, &id, &docs).await;
     }
     println!(
         "[books] book:{id} deleted; archived at {}{}",
@@ -431,38 +444,60 @@ async fn create_canonical_book(
 /// them), and the project document itself, just before `book:` — the frozen rollback
 /// copy, archived too. Keyed on the project document existing, not on the flag, so a
 /// book flagged once and unflagged since still takes its project with it.
-fn canonical_book_docs(state: &AppState, id: &str) -> Vec<String> {
+///
+/// `Err` when the list cannot be complete — a project document that exists but cannot
+/// be read, or a store error asking whether there is one: the delete is then refused
+/// rather than archiving (and deleting) part of the book.
+///
+/// Only this book's bodies (`owners`): a body its structure names but another book owns
+/// is neither archived nor deleted with it. One nobody owns yet is claimed for it first.
+fn canonical_book_docs(state: &AppState, id: &str) -> Result<Vec<String>, String> {
     let book_doc = format!("book:{id}");
-    let mut docs: Vec<String> = Vec::new();
+    let mut named: Vec<String> = Vec::new();
     if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(&state.crdt_dir, &book_doc)
         && let Ok(structure) = plotweb_crdt::materialize_book_structure(&bytes)
     {
-        docs.extend(structure.chapters.iter().map(|(c, _)| format!("chapter:{c}")));
-        docs.extend(structure.note_titles.keys().map(|n| format!("note:{n}")));
+        named.extend(crate::owners::structure_bodies(&structure));
     }
     let project_doc = crate::projects::doc_id(id);
-    if crate::sync::doc_exists(&state.crdt_dir, &project_doc).unwrap_or(false) {
+    let has_project = crate::sync::doc_exists(&state.crdt_dir, &project_doc)
+        .map_err(|e| format!("{project_doc}: could not tell whether it exists: {e}"))?;
+    if has_project {
         match crate::projects::load_blocking(&state.crdt_dir, id) {
             Ok(Some((project, _))) => {
                 for body in crate::projects::bodies(&project).into_keys() {
-                    if !docs.contains(&body) {
-                        docs.push(body);
+                    if !named.contains(&body) {
+                        named.push(body);
                     }
                 }
             }
-            Ok(None) => {}
-            Err(e) => eprintln!("[books] {project_doc}: its bodies cannot be listed: {e}"),
+            Ok(None) => return Err(format!("{project_doc}: exists but has no readable snapshot")),
+            Err(e) => return Err(format!("{project_doc}: its bodies cannot be listed: {e}")),
         }
+    }
+    let mut docs = Vec::with_capacity(named.len() + 2);
+    for body in named {
+        match crate::owners::claim(&state.crdt_dir, &body, id, "delete") {
+            Ok(true) => docs.push(body),
+            Ok(false) => eprintln!("[owners] {body}: named by book {id} but owned by another book; left alone"),
+            Err(e) => return Err(format!("{body}: {e}")),
+        }
+    }
+    if has_project {
         docs.push(project_doc);
     }
     docs.push(book_doc);
-    docs
+    Ok(docs)
 }
 
 /// Make a deleted book's archive (see [`crate::f6::BookArchive`]): move its directory,
 /// copy its canonical documents (each under its lock) and checkpoint history. On any
 /// failure everything is put back and nothing has been deleted.
-async fn archive_book(state: &AppState, id: &str) -> Result<crate::f6::BookArchive, String> {
+async fn archive_book(
+    state: &AppState,
+    id: &str,
+    docs: &[String],
+) -> Result<crate::f6::BookArchive, String> {
     let data_dir = state.books.base_dir().clone();
     let root = state.storage.archive_root().to_path_buf();
     let book = id.to_string();
@@ -471,7 +506,7 @@ async fn archive_book(state: &AppState, id: &str) -> Result<crate::f6::BookArchi
         .map_err(|e| format!("archive worker failed: {e}"))??;
     let archive = std::sync::Arc::new(archive);
     let result: Result<(), String> = async {
-        for doc in canonical_book_docs(state, id) {
+        for doc in docs.iter().cloned() {
             let lock = state.doc_locks.for_doc(&doc);
             let _guard = lock.lock().await;
             let a = archive.clone();
@@ -507,8 +542,8 @@ async fn archive_book(state: &AppState, id: &str) -> Result<crate::f6::BookArchi
     }
 }
 
-async fn delete_canonical_book(state: &AppState, id: &str) {
-    for doc in canonical_book_docs(state, id) {
+async fn delete_canonical_book(state: &AppState, id: &str, docs: &[String]) {
+    for doc in docs.iter().cloned() {
         let lock = state.doc_locks.for_doc(&doc);
         let _guard = lock.lock().await;
         let crdt_dir = state.crdt_dir.clone();
@@ -518,6 +553,19 @@ async fn delete_canonical_book(state: &AppState, id: &str) {
             Ok(Err(e)) => eprintln!("[books] {doc}: could not remove the canonical copy: {e}"),
             Err(e) => eprintln!("[books] {doc}: remove worker failed: {e}"),
         }
+    }
+    // Its owner records and project seed record go with the documents.
+    let crdt_dir = state.crdt_dir.clone();
+    let (book, docs) = (id.to_string(), docs.to_vec());
+    let released = tokio::task::spawn_blocking(move || {
+        crate::owners::release(&crdt_dir, &book, &docs)?;
+        crate::sync::store_delete(&crdt_dir, &crate::projects::seed_key(&book)).map_err(|e| e.to_string())
+    })
+    .await;
+    match released {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[books] book:{id}: owner records not all removed: {e}"),
+        Err(e) => eprintln!("[books] book:{id}: owner release worker failed: {e}"),
     }
 }
 

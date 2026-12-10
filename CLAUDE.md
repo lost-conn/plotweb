@@ -78,7 +78,7 @@ All under `/api/`:
 
 Every request from the client carries `x-plotweb-client: schema=1; version=<plotweb-web version>; platform=web|linux|windows|…; device=<uuid>` (`plotweb-web/src/client_id.rs`, sent by every helper in `api.rs`; format and the one `CLIENT_SCHEMA` constant in `plotweb-common/src/client.rs` — P3 bumps it there). The device id is generated once per install: `localStorage["plotweb_device_id"]` on web, `device-id` under `platform::native_data_dir()` on desktop. The server's `client::track` middleware parses it leniently (missing/garbage = schema 0, never a rejection) and records `(user, device)` rows in `client_devices` for session-authenticated requests, throttled to one write a minute per device unless what it reports changes. Clients from before P0 send nothing; they are recorded as `legacy:<hash of session id>` rows **only from their sync requests** (an `<img>` or WebSocket carries no header from any client), and a legacy row is retired when its session later identifies itself.
 
-Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. That is **2 for a project-backed book** (P2, below) and 0 for every other, raised (never lowered) by `PLOTWEB_REQUIRE_SCHEMA` if set (tests use `state.client_gate.set_book`). The `client_gate::rest_gate` middleware (inside `client::track`) gives the same 426 to a **session-authenticated write** (POST/PUT/PATCH/DELETE under `/api/books/{id}`, not sync) to a project-backed book the user owns (not for `PLOTWEB_REQUIRE_SCHEMA` rules, which gate sync only; a schema-1 client shows a refused REST save as "Save failed — retry", its edits kept locally); bearer/MCP requests, `/api/beta/…` routes and every read are never gated (the client needs its reads for the banner). The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
+Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. That is **2 for a project-backed book** (P2, below) and 0 for every other, raised (never lowered) by `PLOTWEB_REQUIRE_SCHEMA` if set (tests use `state.client_gate.set_book`). The `client_gate::rest_gate` middleware (inside `client::track`) gives the same 426 to a **session-authenticated write** (POST/PUT/PATCH/DELETE under `/api/books/{id}`, not sync) to a project-backed book the user owns (not for `PLOTWEB_REQUIRE_SCHEMA` rules, which gate sync only; the client's `api.rs` takes a REST 426 as the same hold, `sync::hold_book_for_rest`, so an autosave reads "Saved on this device" and a structure action reports `api::HELD_MESSAGE` under the banner); bearer/MCP requests, `/api/beta/…` routes and every read are never gated (the client needs its reads for the banner). The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
 
 ## Project-backed books (phase P, P2; off in production)
 
@@ -90,10 +90,18 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
 
 - **Created once, by the server**: `projects::ensure` runs `project_from_book` on the current
   `book:` doc under the `project:{id}` lock, only if the store has no trace of a project doc
-  (never re-seeded), and logs `[projects] book X: created, N repair(s): …`. `projects::boot`
-  does every flagged book before the server opens (after it, lazily on first touch; a new
-  flagged book at creation). A `MigrationRefusal` leaves the book on `book:`, ungated, for the
-  life of the process. Lock order: `project:{id}` then `book:{id}` (read only, at creation).
+  (any key under `project:{id}/`, so an unparseable manifest counts; never re-seeded), and logs
+  `[projects] book X: created, N repair(s): …`. It records `book:`'s heads first in a seed
+  record, `_projects/{id}/seed`. `projects::boot` does every flagged book before the server
+  opens (after it, lazily on first touch; a new flagged book at creation). A `MigrationRefusal`
+  leaves the book on `book:`, ungated, for the life of the process. Lock order: `project:{id}`
+  then `book:{id}` (read only).
+- **An existing project is served only if it loads and `book:` is still at its seed heads**
+  (checked once per process per book, re-checked whenever the flag list changes). Otherwise
+  (rollback edits on `book:`, then re-flagged; or an unreadable project) the book is refused
+  with a loud `NOT switching … needs a decision` line: it stays on `book:`, ungated, and the
+  project is neither served nor re-seeded. `projects::has_project` (the lock-free tools)
+  applies the same seed test.
 - **`book:` is the frozen rollback copy**: nothing writes it once the project exists. Emptying
   the flag rolls back to it (structure edits since are lost; bodies are shared).
 - **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
@@ -102,7 +110,9 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `apply_legacy_edit` under the project lock. Adapter refusals (`DidNotLand`, `Stale`, `NotFlat`…)
   are `CanonicalWrite::Conflict` → **409** `routes::CONFLICT_ERROR`, never 500. F5-era git-first
   writers, checkpoints (`read_structure`, `restore` via `projects::edit_held`), the mirror
-  (legacy view into git), book delete (archives the project and every body it names), and the
+  (legacy view into git), book delete (archives the project and every body it names; refused
+  with 500, nothing removed, if the project exists but cannot be read), import (a refused
+  import removes the bodies it wrote), and the
   lock-free tools (F6 catch-up, backfill, shadow, reconcile, F3 times: keyed on the project doc
   existing) all go through the project or skip `book:` with a log line.
 - **Sync**: doc type `project` (Automerge, same §D8 guard), membership = `project:{id}` plus
@@ -114,6 +124,21 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `[projects] audit: N books, R repaired, X refused`.
 - **Tests**: `tests/projects.rs`; `PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server` reruns
   the whole suite with every book flagged and a schema-2 client header (`TestApp::flag_projects`).
+
+## Body ownership (`crates/plotweb-server/src/owners.rs`)
+
+Every body document (`chapter:`/`note:`/`node:`) belongs to exactly one book, recorded in the
+canonical store as `_owners/{doc_id}` (`{"book","since","how"}`). A structure document is
+client-written, so naming a body proves nothing: a body another book owns is **not a member**
+(sync 404, as for any non-member; not in `/sync/heads`), reads as absent through
+`read_canonical_body`/`cutover_body`/word counts/times (REST, export, beta, MCP), is refused by
+`apply_cutover_body` and checkpoint restore, skipped by checkpoint capture, and is neither
+archived nor deleted with another book. Claims: first claim wins, never moved between existing
+books. Made at every boot by `owners::backfill` (every book's current structure, books oldest
+first, a body two books name logged and kept by the first, a record naming a deleted book handed
+to the book naming it now), after every server-side structure write (`routes::claim_book_bodies`),
+by `apply_cutover_body`, and by sync membership for a body nobody owns yet (a chapter made on a
+device, first pushed). A book delete releases its records. Tests: `tests/owners.rs`.
 
 ## Connecting an AI agent
 

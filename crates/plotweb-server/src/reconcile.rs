@@ -188,7 +188,8 @@ pub async fn reconcile_structure(
     if crate::projects::has_project(crdt_dir, book_id) {
         return match prefer {
             Prefer::Git => Err(format!(
-                "{}: the book is project-backed; its structure is not rebuilt from git                  (that would fork the project). Settle it by hand.",
+                "{}: the book is project-backed; its structure is not rebuilt from git \
+                 (that would fork the project). Settle it by hand.",
                 crate::projects::doc_id(book_id)
             )),
             Prefer::Crdt => {

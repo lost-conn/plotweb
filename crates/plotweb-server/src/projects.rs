@@ -26,6 +26,19 @@
 //! remembered for the life of the process, stays on its `book:` document, and is not
 //! gated (old clients keep working on it). Every boot tries again.
 //!
+//! # A project is only served while `book:` is where it was seeded
+//!
+//! Creation records the `book:` document's heads in a seed record
+//! (`_projects/{id}/seed`, beside the store's documents, never a doc id) before it
+//! writes the project. Before a book is served from an existing project, the project
+//! must load and `book:` must still be at the recorded heads. If `book:` has moved
+//! (structure edits made during a rollback, with the flag emptied, then the book
+//! flagged again) the project is stale: serving it would silently drop those edits, and
+//! re-seeding would fork its history, so the book is **refused** (stays on `book:`,
+//! ungated) with a loud log line, and someone decides. An existing project that cannot
+//! be read is refused the same way, never re-seeded. The lock-free tools ask
+//! [`has_project`], which applies the same seed test.
+//!
 //! # The `book:` document is the frozen rollback copy
 //!
 //! Once a flagged book's project exists, nothing writes its `book:` document: the seams
@@ -90,6 +103,10 @@ struct Inner {
     source: Source,
     /// Books whose project creation was refused, with why. Not flagged in effect.
     refused: HashMap<String, String>,
+    /// Books whose existing project was checked this process (it loads, and `book:` is
+    /// at its seed heads). Cleared whenever the flag list changes, since `book:` can be
+    /// written while a book is unflagged.
+    verified: std::collections::HashSet<String>,
 }
 
 /// Which books are project-backed. Shared by every clone of the app state.
@@ -130,6 +147,7 @@ impl Projects {
             inner: Arc::new(RwLock::new(Inner {
                 source,
                 refused: HashMap::new(),
+                verified: Default::default(),
             })),
         }
     }
@@ -144,6 +162,7 @@ impl Projects {
         if let Ok(mut inner) = self.inner.write() {
             inner.source = source;
             inner.refused.clear();
+            inner.verified.clear();
         }
     }
 
@@ -177,7 +196,23 @@ impl Projects {
     /// Remember that `book_id` cannot become a project (it stays on `book:`).
     pub fn mark_refused(&self, book_id: &str, why: &str) {
         if let Ok(mut inner) = self.inner.write() {
+            inner.verified.remove(book_id);
             inner.refused.insert(book_id.to_string(), why.to_string());
+        }
+    }
+
+    /// Whether `book_id`'s project was checked this process (see [`ensure`]).
+    fn is_verified(&self, book_id: &str) -> bool {
+        self.refresh();
+        self.inner
+            .read()
+            .map(|i| i.verified.contains(book_id))
+            .unwrap_or(false)
+    }
+
+    fn mark_verified(&self, book_id: &str) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.verified.insert(book_id.to_string());
         }
     }
 
@@ -215,9 +250,10 @@ impl Projects {
         let stamp = std::fs::metadata(&path)
             .ok()
             .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
-        let Ok(mut inner) = self.inner.write() else {
+        let Ok(mut guard) = self.inner.write() else {
             return;
         };
+        let inner = &mut *guard;
         if let Source::File {
             stamp: held, list, ..
         } = &mut inner.source
@@ -235,6 +271,7 @@ impl Projects {
                 .collect();
             *list = Cutover::parse(&entries.join(","));
             *held = stamp;
+            inner.verified.clear();
             eprintln!("[projects] flagged books from {}: {list:?}", path.display());
         }
     }
@@ -245,7 +282,7 @@ impl Projects {
 /// What [`ensure_blocking`] found or did.
 #[derive(Debug)]
 pub enum Ensured {
-    /// A project document already exists (readable or not); nothing was written.
+    /// A readable, current project already exists; nothing was written.
     Existing,
     /// Created now, with the repairs `normalize_book` made.
     Created(Vec<MigrationFix>),
@@ -253,6 +290,53 @@ pub enum Ensured {
     Refused(MigrationRefusal),
     /// The book has no canonical `book:` document to create one from (yet).
     NoBook,
+    /// A project exists but `book:` is no longer where it was seeded (or there is no
+    /// seed record to tell): serving it would drop whatever moved `book:`.
+    Stale(String),
+    /// A project exists but cannot be read. Never re-seeded.
+    Unreadable(String),
+}
+
+/// The seed record's key: `book:`'s heads when the project was created.
+pub fn seed_key(book_id: &str) -> String {
+    format!("_projects/{book_id}/seed")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seed {
+    book_heads: Vec<String>,
+    seeded_at: String,
+}
+
+/// `book:`'s heads, sorted, or `None` when it has no readable manifest.
+fn book_heads(crdt_dir: &Path, book_id: &str) -> Result<Option<Vec<String>>, String> {
+    let book_doc = format!("book:{book_id}");
+    let heads = crate::sync::doc_heads(crdt_dir, &book_doc).map_err(|e| format!("{book_doc}: {e}"))?;
+    Ok(heads.map(|mut h| {
+        h.sort();
+        h
+    }))
+}
+
+/// `Ok(None)` when `book:` is still at the heads the project was seeded from, else why
+/// not. Read-only.
+fn staleness(crdt_dir: &Path, book_id: &str) -> Result<Option<String>, String> {
+    let key = seed_key(book_id);
+    let Some(bytes) = crate::sync::store_get(crdt_dir, &key).map_err(|e| format!("{key}: {e}"))? else {
+        return Ok(Some("the project has no seed record, so whether book: moved since is unknown".into()));
+    };
+    let Ok(seed) = serde_json::from_slice::<Seed>(&bytes) else {
+        return Ok(Some("the project's seed record is unreadable".into()));
+    };
+    let mut seeded = seed.book_heads;
+    seeded.sort();
+    match book_heads(crdt_dir, book_id)? {
+        Some(now) if now == seeded => Ok(None),
+        Some(_) => Ok(Some(
+            "book: changed since the project was created (rollback edits?)".into(),
+        )),
+        None => Ok(Some("book: has no readable manifest to compare with the seed".into())),
+    }
 }
 
 /// Create `book_id`'s project from its `book:` document unless the store already holds
@@ -264,10 +348,20 @@ pub fn ensure_blocking(
     book_id: &str,
 ) -> Result<Ensured, String> {
     let doc = doc_id(book_id);
-    if crate::sync::doc_exists(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))? {
-        return Ok(Ensured::Existing);
-    }
     let book_doc = format!("book:{book_id}");
+    if crate::sync::doc_exists(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))? {
+        match load_blocking(crdt_dir, book_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(Ensured::Unreadable(format!("{doc}: has keys but no snapshot"))),
+            Err(e) => return Ok(Ensured::Unreadable(e)),
+        }
+        let book_lock = locks.for_doc(&book_doc);
+        let _book = book_lock.blocking_lock();
+        return Ok(match staleness(crdt_dir, book_id)? {
+            None => Ensured::Existing,
+            Some(why) => Ensured::Stale(why),
+        });
+    }
     let book_lock = locks.for_doc(&book_doc);
     let _book = book_lock.blocking_lock();
     let Some(bytes) =
@@ -282,6 +376,15 @@ pub fn ensure_blocking(
         Err(refusal) => return Ok(Ensured::Refused(refusal)),
     };
     let saved = migration.project.save();
+    // The seed record first: a project never exists without one (a crash in between
+    // leaves a record and no project, and the next attempt rewrites the record).
+    let seed = Seed {
+        book_heads: book_heads(crdt_dir, book_id)?.unwrap_or_default(),
+        seeded_at: crate::sync::now_stamp(),
+    };
+    let seed = serde_json::to_vec(&seed).map_err(|e| format!("seed record: {e}"))?;
+    crate::sync::store_put(crdt_dir, &seed_key(book_id), &seed)
+        .map_err(|e| format!("{}: {e}", seed_key(book_id)))?;
     if crate::sync::create_project_doc(crdt_dir, &doc, &saved).map_err(|e| format!("{doc}: {e}"))? {
         Ok(Ensured::Created(migration.fixes))
     } else {
@@ -292,6 +395,9 @@ pub fn ensure_blocking(
 /// Log what [`ensure_blocking`] did, and remember a refusal. Returns whether the book
 /// is project-backed now.
 fn note_ensured(state: &AppState, book_id: &str, ensured: &Ensured) -> bool {
+    if matches!(ensured, Ensured::Existing | Ensured::Created(_)) {
+        state.projects.mark_verified(book_id);
+    }
     match ensured {
         Ensured::Existing => true,
         Ensured::Created(fixes) => {
@@ -316,6 +422,15 @@ fn note_ensured(state: &AppState, book_id: &str, ensured: &Ensured) -> bool {
             false
         }
         Ensured::NoBook => false,
+        Ensured::Stale(why) | Ensured::Unreadable(why) => {
+            eprintln!(
+                "[projects] book {book_id}: {why}; NOT switching to its project: it stays on \
+                 its book: document and is not gated. This needs a decision (the project is \
+                 neither served nor re-seeded)."
+            );
+            state.projects.mark_refused(book_id, why);
+            false
+        }
     }
 }
 
@@ -323,17 +438,13 @@ fn note_ensured(state: &AppState, book_id: &str, ensured: &Ensured) -> bool {
 /// project's lock). `Ok(true)`: it has one now. `Ok(false)`: it stays on `book:` for
 /// now (refused, or no `book:` document yet). `Err`: the store failed.
 pub async fn ensure(state: &AppState, book_id: &str) -> Result<bool, String> {
-    let doc = doc_id(book_id);
-    // The common case costs one manifest read and no lock.
-    let crdt_dir = state.crdt_dir.clone();
-    let probe = doc.clone();
-    let exists = tokio::task::spawn_blocking(move || crate::sync::doc_exists(&crdt_dir, &probe))
-        .await
-        .map_err(|e| format!("worker: {e}"))?
-        .map_err(|e| format!("{doc}: {e}"))?;
-    if exists {
+    // The common case: checked already this process, no lock, no read. Nothing writes
+    // `book:` while the book is project-backed, and a change of the flag list (the only
+    // way to write it meanwhile) clears the mark.
+    if state.projects.is_verified(book_id) {
         return Ok(true);
     }
+    let doc = doc_id(book_id);
     let lock = state.doc_locks.for_doc(&doc);
     let _guard = lock.lock().await;
     let ensured = ensure_locked(state, book_id).await?;
@@ -483,7 +594,7 @@ pub fn stored_structure_blocking(
     crdt_dir: &Path,
     book_id: &str,
 ) -> Result<Option<BookStructure>, String> {
-    if crate::sync::doc_exists(crdt_dir, &doc_id(book_id)).map_err(|e| e.to_string())? {
+    if current_project(crdt_dir, book_id)? {
         return match load_blocking(crdt_dir, book_id)? {
             Some((project, _)) => Ok(Some(legacy_view(&project))),
             None => Err(format!("{}: has a manifest but no snapshot", doc_id(book_id))),
@@ -502,8 +613,19 @@ pub fn stored_structure_blocking(
 /// Whether the store holds a project document for `book_id` (the lock-free tools' test
 /// for "its `book:` document is frozen"). A store error counts as yes: those tools then
 /// skip the book, which writes nothing.
+///
+/// Only a **current** project counts: one whose seed record matches where `book:` is
+/// now. A stale one (`book:` written during a rollback) is not served by anything, so
+/// these tools treat its book as being on `book:` again.
 pub fn has_project(crdt_dir: &Path, book_id: &str) -> bool {
-    crate::sync::doc_exists(crdt_dir, &doc_id(book_id)).unwrap_or(true)
+    current_project(crdt_dir, book_id).unwrap_or(true)
+}
+
+fn current_project(crdt_dir: &Path, book_id: &str) -> Result<bool, String> {
+    if !crate::sync::doc_exists(crdt_dir, &doc_id(book_id)).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    Ok(staleness(crdt_dir, book_id)?.is_none())
 }
 
 // ── Writing ─────────────────────────────────────────────────────────────────
@@ -679,7 +801,9 @@ pub async fn boot(state: &AppState) -> BootSummary {
                             s.repaired += 1;
                         }
                     }
-                    Ensured::Refused(_) => s.refused += 1,
+                    Ensured::Refused(_) | Ensured::Stale(_) | Ensured::Unreadable(_) => {
+                        s.refused += 1
+                    }
                     Ensured::NoBook => {
                         s.no_book += 1;
                         println!("[projects] book {book_id}: no book: document yet; created on first use");

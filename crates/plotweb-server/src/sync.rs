@@ -1211,19 +1211,19 @@ pub fn edit_structure<E>(
 /// The manifest `type` of a `project:` document.
 pub const PROJECT_DOC_TYPE: &str = "project";
 
-/// Whether the store holds any trace of `doc_id`: a manifest or a flat snapshot.
+/// Whether the store holds any trace of `doc_id`: any key under it (a manifest,
+/// readable or not, a generation, a flat snapshot).
 ///
 /// The question a project's creation asks (phase P, P2): a project document is created
-/// once and never projected again over an existing one, even an unreadable one, since a
-/// second seed from a book that has changed would fork its history.
+/// once and never projected again over an existing one, **even an unreadable one**,
+/// since a second seed from a book that has changed would fork its history. Asking
+/// [`read_manifest`] would not do: it reads an unparseable manifest as no manifest.
 pub fn doc_exists(crdt_dir: &Path, doc_id: &str) -> Result<bool, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
-    let manifest = read_manifest(&store, doc_id)?;
-    if manifest.is_some() {
-        return Ok(true);
-    }
-    Ok(load_snapshot(&store, doc_id, None)?.is_some())
+    let keys = block_on(store.list(&format!("{doc_id}/")))
+        .map_err(|e| SyncError::Store(e.to_string()))?;
+    Ok(!keys.is_empty())
 }
 
 /// Store a newly built `project:` document, **only if the store holds none** (phase P,

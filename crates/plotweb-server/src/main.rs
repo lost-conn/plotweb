@@ -124,6 +124,11 @@ async fn main() {
         println!("[projects] project-backed books: {}", state.projects.describe());
         plotweb_server::projects::boot(&state).await;
     }
+    // Every body document belongs to exactly one book: record the owner of every body
+    // each book names (books oldest first; a body two books name stays with the first,
+    // logged). Idempotent; never fails the boot. See `owners`.
+    plotweb_server::owners::backfill(&state).await;
+
     // Read-only: what migrating every book would do, without writing anything.
     if plotweb_server::projects::audit_requested() {
         let audit_state = state.clone();

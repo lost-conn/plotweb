@@ -587,11 +587,18 @@ async fn capture(
         let doc_id = format!("chapter:{id}");
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
-        let heads = tokio::task::spawn_blocking(move || crate::sync::doc_heads(&crdt_dir, &doc))
-            .await
-            .map_err(|e| format!("worker: {e}"))?
-            .map_err(|e| format!("{doc_id}: {e}"))?
-            .unwrap_or_default();
+        let book = book_id.to_string();
+        // Another book's body (`owners`) is not this book's text: it reads as absent.
+        let heads = tokio::task::spawn_blocking(move || {
+            if crate::owners::is_foreign(&crdt_dir, &doc, &book) {
+                return Ok(None);
+            }
+            crate::sync::doc_heads(&crdt_dir, &doc)
+        })
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map_err(|e| format!("{doc_id}: {e}"))?
+        .unwrap_or_default();
         if !heads.is_empty()
             && let Some(was) = prev.and_then(|p| p.chapter(id))
             && was.heads == heads
@@ -630,12 +637,17 @@ async fn capture_chapter(
     let read = || {
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
-        tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+        let book = book_id.to_string();
+        tokio::task::spawn_blocking(move || match crate::owners::is_foreign(&crdt_dir, &doc, &book) {
+            // Another book's body (`owners`): this book has no canonical text for it.
+            true => Ok(None),
+            false => match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
                 .map(|content| Some((content, heads)))
                 .map_err(|e| format!("{doc}: unreadable: {e}")),
             Ok(None) => Ok(None),
             Err(e) => Err(format!("{doc}: {e}")),
+            },
         })
     };
     let canonical = match locks {
@@ -970,7 +982,16 @@ async fn finish_restore(
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let content = ch.content.clone();
+        let book = book_id.to_string();
         let applied = tokio::task::spawn_blocking(move || {
+            // Only this book's bodies (`owners`): a restore never writes another book's.
+            if !crate::owners::claim(&crdt_dir, &doc, &book, "restore")
+                .map_err(crate::sync::SyncError::Store)?
+            {
+                return Err(crate::sync::SyncError::Store(format!(
+                    "{doc} is owned by another book; not restored"
+                )));
+            }
             crate::sync::apply_body_content(
                 &crdt_dir,
                 &doc,

@@ -688,3 +688,108 @@ async fn the_audit_migrates_every_book_in_memory_and_writes_nothing() {
     assert_eq!((summary.books, summary.refused, summary.mismatched), (2, 0, 0), "{summary:?}");
     assert_eq!(snapshot_dir(app.crdt_dir()), before, "the audit wrote nothing");
 }
+
+// ── Review fixes: stale and unreadable projects, deletes and imports that refuse ──
+
+/// Every key the store holds under `prefix`, with its bytes.
+fn store_keys(app: &TestApp, prefix: &str) -> BTreeMap<String, Vec<u8>> {
+    sync::store_list(app.crdt_dir(), prefix)
+        .expect("store")
+        .into_iter()
+        .map(|k| {
+            let v = sync::store_get(app.crdt_dir(), &k).expect("store").unwrap_or_default();
+            (k, v)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_is_never_served_once_book_moved_during_a_rollback() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    assert!(app.state().is_project_book(&book));
+    let project = store_keys(&app, &format!("{}/", projects::doc_id(&book)));
+
+    // Rollback: the flag emptied, an edit lands on `book:`, and the book is flagged again.
+    app.flag_projects("");
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", chapters[0]), &json!({ "title": "Rolled back" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    app.flag_projects(&book);
+
+    // The stale project is not served (the rollback edit stays visible), nor re-seeded,
+    // nor written; the book stays on `book:`, ungated.
+    assert_eq!(chapter_titles(&mut app, &book).await, ["Rolled back", "Two"]);
+    assert!(!app.state().is_project_book(&book), "refused: it needs a decision");
+    assert!(!projects::has_project(app.crdt_dir(), &book), "the lock-free tools agree");
+    assert_eq!(store_keys(&app, &format!("{}/", projects::doc_id(&book))), project);
+    app.set_client(Some(SCHEMA_1_CLIENT));
+    let r = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    assert_eq!(r.status, StatusCode::OK, "not gated");
+    assert!(!r.json.as_object().unwrap().contains_key(&projects::doc_id(&book)), "{}", r.json);
+    app.set_client(Some(SCHEMA_2_CLIENT));
+
+    // Every boot says so again, and still writes nothing.
+    app.flag_projects(&book);
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.created, boot.existing, boot.refused), (0, 0, 1), "{boot:?}");
+    assert_eq!(store_keys(&app, &format!("{}/", projects::doc_id(&book))), project);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_project_counts_as_existing_and_is_refused_never_re_seeded() {
+    let (mut app, book, _, _) = flagged_book().await;
+    app.boot_projects().await;
+    let doc = projects::doc_id(&book);
+    sync::store_put(app.crdt_dir(), &format!("{doc}/manifest"), b"{ not a manifest").unwrap();
+    assert!(sync::doc_exists(app.crdt_dir(), &doc).unwrap(), "an unparseable manifest still exists");
+    let project = store_keys(&app, &format!("{doc}/"));
+
+    app.flag_projects(&book);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"], "served from book:");
+    assert!(!app.state().is_project_book(&book));
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.created, boot.refused), (0, 1), "{boot:?}");
+    assert_eq!(store_keys(&app, &format!("{doc}/")), project, "never re-seeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_cannot_list_the_project_removes_nothing() {
+    let (mut app, book, _, _) = flagged_book().await;
+    app.boot_projects().await;
+    let doc = projects::doc_id(&book);
+    sync::store_put(app.crdt_dir(), &format!("{doc}/manifest"), b"{ not a manifest").unwrap();
+    let store = store_keys(&app, "");
+
+    let r = app.delete(&format!("/api/books/{book}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    assert_eq!(store_keys(&app, ""), store, "nothing removed from the store");
+    let list = app.get("/api/books").await;
+    assert!(list.json.to_string().contains(&book), "still a book: {}", list.json);
+    let archived = std::fs::read_dir(app.backup_root().join("deleted-books"))
+        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with(&book)))
+        .unwrap_or(false);
+    assert!(!archived, "no partial archive");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_import_leaves_no_orphan_bodies() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    // Not flat any more, so the import's structure edit is refused (409).
+    let doc = projects::doc_id(&book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let mut scene = NodeRecord::new(NodeId::new("scene-1"), Kind::Node);
+    scene.title = "A scene".into();
+    project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).expect("nest a scene");
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+    let bodies = store_keys(&app, "chapter:");
+    let owners = store_keys(&app, "_owners/");
+
+    let md = b"# Imported\n\nSome imported prose.\n\n# Another\n\nMore.\n";
+    let r = app.post_multipart(&format!("/api/books/{book}/import/confirm"), "draft.md", md).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert_eq!(store_keys(&app, "chapter:"), bodies, "the bodies it wrote were removed");
+    assert_eq!(store_keys(&app, "_owners/"), owners, "and their owner records");
+}

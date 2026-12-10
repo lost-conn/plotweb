@@ -81,6 +81,10 @@ pub fn cutover_body(
     if !state.cutover.is_cut_over(book_id) {
         return CutoverRead::Git;
     }
+    if crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
+        eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
+        return CutoverRead::Git;
+    }
     let bytes = match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -137,6 +141,11 @@ pub fn read_canonical_body(state: &AppState, book_id: &str, doc_id: &str) -> Bod
     if !state.cutover.is_cut_over(book_id) {
         return BodyRead::Absent;
     }
+    // Another book's body, named by this book's structure: not this book's to read.
+    if crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
+        eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
+        return BodyRead::Absent;
+    }
     match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
         Ok(Some(bytes)) => match plotweb_crdt::materialize_body(&bytes) {
             Ok(content) => BodyRead::Content(content),
@@ -189,7 +198,7 @@ pub fn body_for_api(
 /// see [`crate::sync::body_word_count`]. For a list that does not otherwise need the
 /// bodies (the dashboard, the book header).
 pub fn canonical_word_count(state: &AppState, book_id: &str, doc_id: &str) -> Option<u64> {
-    if !state.cutover.is_cut_over(book_id) {
+    if !state.cutover.is_cut_over(book_id) || crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
         return None;
     }
     crate::sync::body_word_count(&state.crdt_dir, doc_id)
@@ -204,7 +213,7 @@ pub fn canonical_times(
     book_id: &str,
     doc_id: &str,
 ) -> (Option<String>, Option<String>) {
-    if !state.cutover.is_cut_over(book_id) {
+    if !state.cutover.is_cut_over(book_id) || crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
         return (None, None);
     }
     crate::sync::doc_times(&state.crdt_dir, doc_id)
@@ -342,6 +351,19 @@ pub async fn apply_cutover_body(
 ) -> bool {
     if !state.cutover.is_cut_over(book_id) {
         return false;
+    }
+    // Only this book's bodies: one another book owns is refused, and one nobody owns
+    // yet (the server creating it now) becomes this book's.
+    match crate::owners::claim(&state.crdt_dir, doc_id, book_id, "write") {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("[owners] {doc_id}: owned by another book; book {book_id}'s write refused");
+            return false;
+        }
+        Err(e) => {
+            eprintln!("[owners] {doc_id}: {e}; write refused");
+            return false;
+        }
     }
     let lock = state.doc_locks.for_doc(doc_id);
     let _guard = lock.lock().await;
@@ -525,7 +547,14 @@ pub async fn edit_cutover_structure(
     // to be project-backed (refused, or no `book:` document to create one from yet).
     let edit = if state.is_project_book(book_id) {
         match crate::projects::edit(state, book_id, edit).await {
-            Ok(outcome) => return project_write(state, book_id, outcome),
+            Ok(outcome) => {
+                let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
+                let write = project_write(state, book_id, outcome);
+                if changed {
+                    claim_book_bodies(state, book_id).await;
+                }
+                return write;
+            }
             Err(edit) => edit,
         }
     } else {
@@ -562,6 +591,7 @@ pub async fn edit_cutover_structure(
             }
             if changed {
                 state.checkpoints.mark(book_id);
+                claim_book_bodies(state, book_id).await;
             }
             CanonicalWrite::Applied
         }
@@ -575,6 +605,21 @@ pub async fn edit_cutover_structure(
             eprintln!("[cutover] {doc_id}: canonical edit worker panicked: {e}");
             unavailable(format!("worker panicked: {e}"))
         }
+    }
+}
+
+/// After the server wrote a book's structure: every body it names that no book owns yet
+/// becomes this book's (`owners`). What the server creates is claimed here, before any
+/// device could name it from another book.
+pub async fn claim_book_bodies(state: &AppState, book_id: &str) {
+    match crate::owners::named_bodies(state, book_id).await {
+        Ok(docs) => {
+            let crdt_dir = state.crdt_dir.clone();
+            let book = book_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || crate::owners::claim_named(&crdt_dir, &book, docs))
+                .await;
+        }
+        Err(e) => eprintln!("[owners] book {book_id}: could not read what it names: {e}"),
     }
 }
 
@@ -698,10 +743,14 @@ async fn apply_cutover_structure_with(
             Ok::<_, String>(removable_ids)
         };
         if let Ok(outcome) = crate::projects::edit(state, book_id, edit).await {
+            let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
             if let CanonicalWrite::Conflict(e) | CanonicalWrite::Failed(e) =
                 project_write(state, book_id, outcome)
             {
                 eprintln!("[projects] book {book_id}: git's structure not applied: {e}");
+            }
+            if changed {
+                claim_book_bodies(state, book_id).await;
             }
             return;
         }
@@ -723,6 +772,7 @@ async fn apply_cutover_structure_with(
         Ok(Ok(changed)) => {
             if changed {
                 state.checkpoints.mark(book_id);
+                claim_book_bodies(state, book_id).await;
             }
         }
         Ok(Err(e)) => eprintln!("[cutover] {doc_id}: could not apply the structure change: {e}"),

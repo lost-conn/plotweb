@@ -256,8 +256,10 @@ pub async fn get_book_heads(
     // of its live nodes instead, and never its frozen `book:` document.
     if let Some(project_docs) = project_heads_docs(&state, &book_id).await {
         let crdt_dir = state.crdt_dir.clone();
+        let book = book_id.clone();
         return match tokio::task::spawn_blocking(move || {
-            sync::canonical_heads(&crdt_dir, &project_docs)
+            let mine = only_this_books(&crdt_dir, &book, project_docs);
+            sync::canonical_heads(&crdt_dir, &mine)
         })
         .await
         {
@@ -286,8 +288,12 @@ pub async fn get_book_heads(
     }
 
     let crdt_dir = state.crdt_dir.clone();
-    let result =
-        tokio::task::spawn_blocking(move || sync::canonical_heads(&crdt_dir, &doc_ids)).await;
+    let book = book_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mine = only_this_books(&crdt_dir, &book, doc_ids);
+        sync::canonical_heads(&crdt_dir, &mine)
+    })
+    .await;
 
     match result {
         Ok(Ok(heads)) => axum::Json(heads).into_response(),
@@ -546,6 +552,14 @@ async fn run_round(
     }
 }
 
+/// `docs` without the bodies another book owns (`owners`): a structure naming them does
+/// not make them this book's, so their heads are not listed either.
+fn only_this_books(crdt_dir: &std::path::Path, book_id: &str, docs: Vec<String>) -> Vec<String> {
+    docs.into_iter()
+        .filter(|d| !sync::is_body_doc(d) || !crate::owners::is_foreign(crdt_dir, d, book_id))
+        .collect()
+}
+
 /// For a project-backed book (phase P, P2): its `project:` document and every body its
 /// live nodes name — what `/sync/heads` lists. `None` for any other book (and for a
 /// flagged book whose project is refused or not creatable yet, which is still served
@@ -601,6 +615,38 @@ async fn moved_to_project(state: &AppState, book_id: &str, doc_id: &str) -> Opti
 /// 30s–5min later. Git answers only for a book that is not cut over or has no readable
 /// canonical copy yet — absence is not evidence (see `cutover_body`).
 async fn doc_type_in_book(
+    state: &AppState,
+    book_id: &str,
+    doc_id: &str,
+) -> Option<&'static str> {
+    let doc_type = named_by_book(state, book_id, doc_id).await?;
+    if !sync::is_body_doc(doc_id) {
+        return Some(doc_type);
+    }
+    // Named is not enough: the body must be this book's (`owners`). A body nobody owns
+    // yet (a chapter made on a device, first pushed now) becomes this book's; one
+    // another book owns is not a member, exactly as if it were not named.
+    let crdt_dir = state.crdt_dir.clone();
+    let (doc, book) = (doc_id.to_string(), book_id.to_string());
+    match tokio::task::spawn_blocking(move || crate::owners::claim(&crdt_dir, &doc, &book, "sync")).await {
+        Ok(Ok(true)) => Some(doc_type),
+        Ok(Ok(false)) => {
+            eprintln!("[owners] {doc_id}: named by book {book_id} but owned by another book: refused");
+            None
+        }
+        Ok(Err(e)) => {
+            eprintln!("[owners] {doc_id}: {e}: refused");
+            None
+        }
+        Err(e) => {
+            eprintln!("[owners] {doc_id}: worker failed: {e}: refused");
+            None
+        }
+    }
+}
+
+/// Whether `book_id`'s structure names `doc_id`, and as what (before ownership).
+async fn named_by_book(
     state: &AppState,
     book_id: &str,
     doc_id: &str,

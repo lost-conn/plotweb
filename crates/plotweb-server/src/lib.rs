@@ -19,6 +19,7 @@ pub mod f6;
 pub mod line_diff;
 pub mod mcp;
 pub mod mirror;
+pub mod owners;
 pub mod projects;
 pub mod quarantine;
 pub mod rhype;

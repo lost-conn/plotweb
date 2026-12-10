@@ -12,7 +12,6 @@
 
 mod common;
 
-use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ObjId, ReadDoc, ROOT};
 use axum::http::StatusCode;

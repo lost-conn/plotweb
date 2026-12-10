@@ -302,7 +302,7 @@ async fn a_synced_note_is_mirrored_too() {
 // reorder, reparent a note. Those arrive as changes to the `book:` document and, like
 // bodies, never touch git on their own.
 
-use automerge::{sync::State as SyncState, sync::SyncDoc, AutoCommit};
+use automerge::AutoCommit;
 use plotweb_crdt::BookStructureInput;
 
 struct Device {
