@@ -21,7 +21,7 @@ use crate::store::{AppStore, Route};
 
 const SETTINGS_CSS: &str = r#"
 .settings-page {
-    height: 100dvh;
+    height: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;

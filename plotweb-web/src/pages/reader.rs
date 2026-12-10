@@ -25,7 +25,7 @@ const READER_CSS: &str = r#"
 .reader-workspace {
     display: flex;
     flex-direction: column;
-    height: 100dvh;
+    height: 100%;
     overflow: hidden;
     position: relative;
     font-family: var(--pw-font-ui);
@@ -492,7 +492,7 @@ const READER_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: center;
-    height: 100dvh;
+    height: 100%;
     text-align: center;
     padding: 40px;
 }

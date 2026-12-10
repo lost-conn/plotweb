@@ -33,7 +33,7 @@ const DASHBOARD_CSS: &str = r#"
    content-tall, its `overflow-y: auto` never had anything to scroll, and the
    wrapper's `overflow: hidden` clipped the shelf instead. */
 .dash-page {
-    height: 100dvh;
+    height: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
