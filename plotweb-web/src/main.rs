@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod chrome_settings;
+pub mod client_id;
 pub mod find;
 pub mod local_book;
 pub mod local_dictionary;
@@ -87,6 +88,7 @@ fn app() -> NodeHandle {
     // server at all: a cut-over book takes body edits through sync only, and a device
     // that started offline cannot wait for a fetch to find that out.
     sync::hydrate_cutover(store);
+    sync::hydrate_unsent();
 
     // Parse the current URL to determine the initial route. On native there is no
     // browser location (and `web_sys::window()` panics off-wasm), so start at the

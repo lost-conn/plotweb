@@ -1,7 +1,9 @@
-//! Account settings (`/settings`). Two sections: **Desktop app** (web only —
-//! download links for the native builds), and **Agent access** — personal access
-//! tokens an AI assistant uses to read the author's books, organise notes and
-//! leave review comments.
+//! Account settings (`/settings`). Three sections: **Desktop app** (download links
+//! for the native builds on the web; on the desktop app, which version this is and
+//! where newer ones are), **Devices** — every device that has synced with the
+//! account and the PlotWeb version it last used (phase P, P0) — and **Agent access**:
+//! personal access tokens an AI assistant uses to read the author's books, organise
+//! notes and leave review comments.
 //!
 //! The raw token is shown exactly once, straight out of the create response, and
 //! is held only in a component-local signal until the author presses Done. It is
@@ -9,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use plotweb_common::client::{DeviceInfo, DevicesResponse};
 use plotweb_common::{ApiTokenInfo, Book, CreateApiTokenRequest, CreateApiTokenResponse};
 use rinch::prelude::*;
 use rinch_core::use_store;
@@ -264,6 +267,37 @@ const SETTINGS_CSS: &str = r#"
     margin-top: var(--pw-space-2xl);
 }
 
+.device-badge {
+    display: inline-block;
+    margin-left: var(--pw-space-xs);
+    padding: 0 var(--pw-space-2xs);
+    border-radius: var(--pw-radius-sm);
+    font-size: var(--pw-text-2xs);
+    font-weight: 600;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    vertical-align: middle;
+}
+
+.device-badge.this {
+    color: var(--rinch-color-teal-4);
+    border: 1px solid var(--rinch-color-teal-7);
+}
+
+.device-badge.update {
+    color: #F2B37B;
+    border: 1px solid #A8643A;
+}
+
+.device-url {
+    margin-top: var(--pw-space-xs);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--pw-text-sm);
+    color: var(--rinch-color-text);
+    word-break: break-all;
+    user-select: all;
+}
+
 @media (max-width: 640px) {
     .settings-body {
         padding: var(--pw-space-lg) var(--pw-space-md);
@@ -448,6 +482,92 @@ fn desktop_app_section(__scope: &mut RenderScope) -> NodeHandle {
     }
 }
 
+/// The desktop app's counterpart of the download section: which version this is and
+/// where newer ones are published. The desktop shell cannot open links, so the address
+/// is shown to be selected and copied.
+fn this_app_section(__scope: &mut RenderScope) -> NodeHandle {
+    rsx! {
+        div { class: "settings-section",
+            h2 { class: "settings-h", "Desktop app" }
+            p { class: "settings-lede",
+                {format!(
+                    "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your books stay on this computer and sync again once you sign in.",
+                    crate::client_id::VERSION,
+                    plotweb_common::client::CLIENT_SCHEMA,
+                )}
+            }
+            div { class: "device-url", {format!("{RELEASES_URL}/latest")} }
+        }
+    }
+}
+
+// ── Devices ─────────────────────────────────────────────────────────────────
+
+/// A device as one row reads it.
+#[derive(Clone, PartialEq)]
+struct DeviceRow {
+    id: String,
+    title: String,
+    meta: String,
+    this_device: bool,
+    needs_update: bool,
+}
+
+fn platform_name(platform: &str) -> &'static str {
+    match platform {
+        "web" => "Web browser",
+        "linux" => "Linux app",
+        "windows" => "Windows app",
+        "macos" => "Mac app",
+        "desktop" => "Desktop app",
+        _ => "Unknown device",
+    }
+}
+
+fn device_rows(devices: &[DeviceInfo], now: i64) -> Vec<DeviceRow> {
+    devices
+        .iter()
+        .map(|d| {
+            let seen = format!(
+                "last seen {}",
+                crate::pages::dashboard::relative_time(&d.last_seen, now)
+            );
+            let meta = if d.legacy {
+                // An older client says nothing about itself; its user agent is the
+                // only thing that tells two of them apart.
+                let ua = d
+                    .user_agent
+                    .as_deref()
+                    .map(|ua| format!(" \u{00B7} {}", ua.get(..60).unwrap_or(ua)))
+                    .unwrap_or_default();
+                format!("An older PlotWeb that does not report its version \u{00B7} {seen}{ua}")
+            } else {
+                format!(
+                    "Version {} \u{00B7} schema {} \u{00B7} {seen}",
+                    if d.client_version.is_empty() { "unknown" } else { &d.client_version },
+                    d.schema
+                )
+            };
+            DeviceRow {
+                id: d.device_id.clone(),
+                title: platform_name(&d.platform).to_string(),
+                meta,
+                this_device: d.this_device,
+                needs_update: d.needs_update,
+            }
+        })
+        .collect()
+}
+
+/// "Every device is up to date", or how many are not.
+fn devices_summary(devices: &[DeviceInfo]) -> String {
+    match devices.iter().filter(|d| d.needs_update).count() {
+        0 => "Every device is on the current version.".to_string(),
+        1 => "1 device needs updating.".to_string(),
+        n => format!("{n} devices need updating."),
+    }
+}
+
 #[component]
 pub fn settings_page() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -468,6 +588,28 @@ pub fn settings_page() -> NodeHandle {
     let copy_state: Signal<Option<bool>> = Signal::new(None);
 
     let revoke_target: Signal<Option<(String, String)>> = Signal::new(None);
+
+    let devices: Signal<Option<DevicesResponse>> = Signal::new(None);
+    let devices_error: Signal<Option<String>> = Signal::new(None);
+    api::get::<DevicesResponse>("/api/devices", move |result| match result {
+        Ok(list) => devices.set(Some(list)),
+        Err(e) => devices_error.set(Some(e.message)),
+    });
+    let forget_device = move |id: String| {
+        move || {
+            let id = id.clone();
+            api::delete_req::<serde_json::Value>(&format!("/api/devices/{id}"), move |result| {
+                match result {
+                    Ok(_) => devices.update(|d| {
+                        if let Some(d) = d {
+                            d.devices.retain(|x| x.device_id != id);
+                        }
+                    }),
+                    Err(e) => devices_error.set(Some(e.message)),
+                }
+            });
+        }
+    };
 
     // Books first, so a scoped token's titles are known when its row renders.
     api::get::<Vec<Book>>("/api/books", move |books_result| {
@@ -579,6 +721,66 @@ pub fn settings_page() -> NodeHandle {
                 div { class: "settings-col",
                     if crate::platform::is_web() {
                         {desktop_app_section(__scope)}
+                    }
+                    if !crate::platform::is_web() {
+                        {this_app_section(__scope)}
+                    }
+
+                    div { class: "settings-section devices-section",
+                        h2 { class: "settings-h", "Devices" }
+                        p { class: "settings-lede",
+                            "Every device that has synced with this account, and the version of PlotWeb it last used. Some updates change how books are stored and need every device on the new version first; this is where you check. Forget a device you no longer use; one still in use reappears the next time it syncs."
+                        }
+
+                        div { class: "settings-rule",
+                            span { class: "settings-rule-label", "Your devices" }
+                            span { class: "settings-rule-line" }
+                        }
+
+                        if let Some(err) = devices_error.get() {
+                            Text { size: "sm", color: "red", {err} }
+                            Space { h: "xs" }
+                        }
+
+                        if devices.get().is_some_and(|d| d.devices.is_empty()) {
+                            div { class: "token-empty", "No devices have synced yet." }
+                        }
+
+                        if let Some(list) = devices.get() {
+                            if !list.devices.is_empty() {
+                                div { class: "token-meta", style: "margin-bottom: var(--pw-space-xs);",
+                                    {devices_summary(&list.devices)}
+                                }
+                                div { class: "token-list device-list",
+                                    for row in device_rows(&list.devices, crate::platform::now_epoch_secs()) {
+                                        div {
+                                            key: row.id.clone(),
+                                            class: "token-row device-row",
+                                            div { class: "token-main",
+                                                div { class: "token-label",
+                                                    {row.title.clone()}
+                                                    if row.this_device {
+                                                        span { class: "device-badge this", "This device" }
+                                                    }
+                                                    if row.needs_update {
+                                                        span { class: "device-badge update", "Needs update" }
+                                                    }
+                                                }
+                                                div { class: "token-meta", {row.meta.clone()} }
+                                            }
+                                            if !row.this_device {
+                                                Button {
+                                                    size: "xs",
+                                                    variant: "subtle",
+                                                    onclick: forget_device(row.id.clone()),
+                                                    "Forget"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     div { class: "settings-section",
@@ -790,6 +992,48 @@ mod tests {
         assert_eq!(detect_desktop_os(cros), None);
         assert_eq!(detect_desktop_os(mac), None);
         assert_eq!(detect_desktop_os(iphone), None);
+    }
+
+    fn device(id: &str, platform: &str, version: &str, schema: u32, legacy: bool) -> DeviceInfo {
+        DeviceInfo {
+            device_id: id.into(),
+            platform: platform.into(),
+            client_version: version.into(),
+            schema,
+            user_agent: legacy.then(|| "Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0".into()),
+            first_seen: "2026-12-09 10:00:00".into(),
+            last_seen: "2026-12-09 10:00:00".into(),
+            legacy,
+            this_device: false,
+            needs_update: schema < plotweb_common::client::CLIENT_SCHEMA,
+        }
+    }
+
+    #[test]
+    fn device_rows_say_what_each_device_is_and_runs() {
+        let rows = device_rows(
+            &[
+                device("d1", "linux", "0.1.0", 1, false),
+                device("legacy:ab", "web", "", 0, true),
+            ],
+            0,
+        );
+        assert_eq!(rows[0].title, "Linux app");
+        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 1"), "{}", rows[0].meta);
+        assert!(!rows[0].needs_update);
+        assert_eq!(rows[1].title, "Web browser");
+        assert!(rows[1].meta.contains("does not report its version"), "{}", rows[1].meta);
+        assert!(rows[1].meta.contains("Firefox"), "the user agent tells legacy rows apart");
+        assert!(rows[1].needs_update);
+    }
+
+    #[test]
+    fn the_summary_counts_devices_that_need_updating() {
+        let current = device("d1", "web", "0.1.0", 1, false);
+        let old = device("legacy:ab", "web", "", 0, true);
+        assert_eq!(devices_summary(&[current.clone()]), "Every device is on the current version.");
+        assert_eq!(devices_summary(&[current, old.clone()]), "1 device needs updating.");
+        assert_eq!(devices_summary(&[old.clone(), old]), "2 devices need updating.");
     }
 
     #[test]

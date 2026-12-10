@@ -73,6 +73,11 @@ web-sys = { version = "0.3", features = [
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# This install's device id (`src/client_id.rs`), sent with every request so Settings can
+# list the account's devices (phase P, P0). Already in the tree via automerge; on wasm
+# the target section below adds the `js` randomness feature.
+uuid = { version = "1", features = ["v4"] }
 serde-wasm-bindgen = "0.6"
 
 console_error_panic_hook = "0.1"

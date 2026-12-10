@@ -41,6 +41,15 @@ pub async fn init_db_with(db_url: &str) -> SqlitePool {
     let migration_006 = include_str!("../../../migrations/006_beta_link_user.sql");
     sqlx::raw_sql(migration_006).execute(&pool).await.ok();
 
+    // Unlike the ALTERs above, 007 cannot fail on a second run (`IF NOT EXISTS`), so a
+    // failure here is real and is reported: the devices list would otherwise be
+    // silently empty, which P4's "every device updated" check must not mistake for
+    // "nothing to update".
+    let migration_007 = include_str!("../../../migrations/007_client_devices.sql");
+    if let Err(e) = sqlx::raw_sql(migration_007).execute(&pool).await {
+        eprintln!("Warning: migration 007 (client_devices) failed: {e}");
+    }
+
     pool
 }
 

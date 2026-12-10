@@ -1075,6 +1075,62 @@ pub(crate) async fn cut_over_books_in(backend: &Rc<dyn Store>) -> StorageResult<
     Ok(found)
 }
 
+// The unsent set (phase P, P0): which documents hold local edits the server has not
+// confirmed, each mapped to its book. Kept by the sync engine (`sync::PENDING`) so a
+// book held for an upgrade can say how much this device is keeping for it — and kept
+// here so that count survives a restart. One key per document, outside any doc prefix
+// like the cutover flags, so a compaction cannot collect it and no write has to read
+// another's first.
+
+const UNSENT_PREFIX: &str = "_unsent/";
+
+fn unsent_key(label: &str) -> String {
+    format!("{UNSENT_PREFIX}{label}")
+}
+
+/// Record that `label` (`book:…` / `chapter:…` / `note:…`) holds unsent edits.
+pub async fn remember_unsent(label: &str, book_id: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    remember_unsent_in(&backend, label, book_id).await
+}
+
+pub(crate) async fn remember_unsent_in(
+    backend: &Rc<dyn Store>,
+    label: &str,
+    book_id: &str,
+) -> StorageResult<()> {
+    backend.put(&unsent_key(label), book_id.as_bytes()).await
+}
+
+/// Record that the server has confirmed everything `label` holds.
+pub async fn forget_unsent(label: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    backend.delete(&unsent_key(label)).await
+}
+
+/// Every document this device last knew to hold unsent edits, as `(label, book_id)`.
+pub async fn unsent_docs() -> StorageResult<Vec<(String, String)>> {
+    let backend = backend().await?;
+    unsent_docs_in(&backend).await
+}
+
+pub(crate) async fn unsent_docs_in(backend: &Rc<dyn Store>) -> StorageResult<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    for key in backend.list(UNSENT_PREFIX).await? {
+        let Some(label) = key.strip_prefix(UNSENT_PREFIX) else {
+            continue;
+        };
+        let book_id = backend
+            .get(&key)
+            .await?
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        found.push((label.to_string(), book_id));
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// The body documents the two editor surfaces currently hold.
 ///
 /// For the case where a book turns out to be cut over *after* its chapter was already
@@ -1430,6 +1486,29 @@ mod tests {
     /// git-backed, takes the REST path, and reports an ordinary "Saved" for text that
     /// is going nowhere — so the answer has to survive a restart, and a chapter's
     /// compaction, which is what took the metadata beside a document before.
+    /// A book held for an upgrade must still say how much it is keeping after the app
+    /// restarts — and opening a chapter (which compacts it) must not forget that.
+    #[test]
+    fn the_unsent_set_survives_a_restart_and_a_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(remember_unsent_in(&backend, "chapter:c1", "book-a")).unwrap();
+        block_on(remember_unsent_in(&backend, "book:book-a", "book-a")).unwrap();
+
+        let store = DocStore::with_backend(backend.clone(), "chapter:c1");
+        block_on(store.publish_snapshot(b"one")).unwrap();
+        block_on(store.publish_snapshot(b"two")).unwrap();
+
+        let reopened: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        assert_eq!(
+            block_on(unsent_docs_in(&reopened)).unwrap(),
+            vec![
+                ("book:book-a".to_string(), "book-a".to_string()),
+                ("chapter:c1".to_string(), "book-a".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn the_cutover_answer_survives_a_restart_and_a_compaction() {
         let dir = tempfile::tempdir().expect("tempdir");

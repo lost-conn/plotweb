@@ -44,8 +44,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
+use plotweb_common::client::{UpgradeRequired, CLIENT_SCHEMA};
 
-use crate::store::AppStore;
+use crate::api::{BinError, CanonicalDoc};
+use crate::store::{AppStore, SyncHold};
 
 /// How long after a local change before pushing it (coalesces a burst of edits).
 const NUDGE_DEBOUNCE_MS: u32 = 1_500;
@@ -77,6 +79,16 @@ impl Doc {
             Doc::User(_) => "/api/sync/user".to_string(),
             Doc::Book(id) => format!("/api/books/{id}/sync/book:{id}"),
             Doc::Body { doc_id, book_id } => format!("/api/books/{book_id}/sync/{doc_id}"),
+        }
+    }
+
+    /// The book this document belongs to; `None` for the account's `user:` index,
+    /// which belongs to none (and is never held for an upgrade with a book).
+    fn book_id(&self) -> Option<&str> {
+        match self {
+            Doc::User(_) => None,
+            Doc::Book(id) => Some(id),
+            Doc::Body { book_id, .. } => Some(book_id),
         }
     }
 
@@ -174,11 +186,18 @@ impl Doc {
 /// Per-document engine state. `Unauthed` is terminal until the next
 /// [`register_user`] (i.e. the next sign-in) — a background loop must never
 /// retry-storm a 401.
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// `Upgrade` is terminal for the rest of the session: the server answered `426` for
+/// this document's book, so this build is too old to sync it (see "The upgrade hold"
+/// below). It is entered for **every** document of the book at once and nothing leaves
+/// it — not a late success, not a 401, not a 404, not a 409. Only a reload (a newer
+/// build, or the gate lifted) syncs that book again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Idle,
     Running,
     Unauthed,
+    Upgrade,
 }
 
 struct Entry {
@@ -196,6 +215,25 @@ struct Entry {
     /// cycle ends by arming the next poll.
     armed_delay_ms: u32,
     timer: Option<rinch_core::TimeoutHandle>,
+    /// This document's local-edit count ([`PENDING`]) when the running cycle began. A
+    /// cycle that ends with the server holding everything clears the document from
+    /// the unsent set only if no edit has landed since — see [`confirm_sent`].
+    sent_seq: u64,
+}
+
+impl Entry {
+    fn new(doc: Doc, phase: Phase) -> Self {
+        Entry {
+            doc,
+            phase,
+            failures: 0,
+            again: false,
+            armed: false,
+            armed_delay_ms: 0,
+            timer: None,
+            sent_seq: 0,
+        }
+    }
 }
 
 thread_local! {
@@ -415,6 +453,8 @@ pub fn register_body(doc_id: &str, book_id: &str) {
 /// Dropping the REST write drops a duplicate, not a save: the edit is already in the
 /// local store (which is durable) and already on its way up as a change. A document
 /// parked for sign-in is *not* syncing — REST is the only writer then, and must stay on.
+/// A document held for an upgrade still counts as syncing: sync remains its only
+/// writer, it is merely waiting for a newer build, and its edits wait on this device.
 pub fn body_is_syncing(doc_id: &str) -> bool {
     // No separate gate: a body is in the engine only if its book's gate let it in.
     ENGINE.with(|e| {
@@ -435,21 +475,20 @@ fn register(doc: Doc, store: AppStore) {
     }
     STORE.with(|s| *s.borrow_mut() = Some(store));
     let label = doc.label();
+    // A document of a book already held for an upgrade joins the hold: registered (so
+    // its edits are counted, and REST stays off it), but never started.
+    let held = doc.book_id().is_some_and(book_is_held);
+    let phase = if held { Phase::Upgrade } else { Phase::Idle };
     ENGINE.with(|e| {
-        e.borrow_mut().insert(
-            label.clone(),
-            Entry {
-                doc,
-                phase: Phase::Idle,
-                failures: 0,
-                again: false,
-                armed: false,
-                armed_delay_ms: 0,
-                timer: None,
-            },
-        );
+        if let Some(old) = e.borrow_mut().insert(label.clone(), Entry::new(doc, phase))
+            && let Some(timer) = old.timer
+        {
+            rinch_core::clear_timeout(timer);
+        }
     });
-    begin(&label);
+    if !held {
+        begin(&label);
+    }
 }
 
 /// A local change landed — push it soon (debounced, so a burst of edits is one push).
@@ -464,6 +503,7 @@ fn register(doc: Doc, store: AppStore) {
 pub fn nudge_body(doc_id: &str) {
     // No gate of its own: `arm_timer` no-ops for a label the engine does not hold, and
     // registration is what the gate decides.
+    note_local_edit(doc_id);
     arm_timer(doc_id, NUDGE_DEBOUNCE_MS);
 }
 
@@ -473,6 +513,9 @@ pub fn nudge(label_owner: &str, is_book: bool) {
     } else {
         format!("user:{label_owner}")
     };
+    if is_book {
+        note_local_edit(&label);
+    }
     arm_timer(&label, NUDGE_DEBOUNCE_MS);
 }
 
@@ -514,7 +557,7 @@ fn exchange_body(label: String, doc: Doc) {
 
     let update_url = format!("{}/update", doc.url());
     let exchange_url = doc.url();
-    crate::api::post_bytes(&exchange_url, state_vector, move |result| match result {
+    send_post(&exchange_url, state_vector, move |result| match result {
         Ok(framed) => {
             let Some((diff, server_state_vector)) = unframe(&framed) else {
                 log::warn!("sync {label}: malformed exchange reply");
@@ -544,17 +587,24 @@ fn exchange_body(label: String, doc: Doc) {
                 s.handle.collab_sync_diff(&server_state_vector)
             });
             match ours {
+                // The book was held while the exchange was in flight: send nothing more.
+                _ if is_held_label(&label) => {}
                 Some(Some(update)) if !update.is_empty() => {
-                    crate::api::post_bytes(&update_url, update, move |result| match result {
-                        Ok(_) => finish(&label, true),
-                        Err(e) if e.status == 401 => park_unauthed(&label),
-                        Err(e) if e.status == 403 || e.status == 404 => {
-                            unregister(&label, e.status)
+                    send_post(&update_url, update, move |result| match result {
+                        Ok(_) => {
+                            confirm_sent(&label);
+                            finish(&label, true);
                         }
-                        Err(_) => finish(&label, false),
+                        Err(e) => fail(&label, &e),
                     });
                 }
-                // Nothing to send, or the body closed under us.
+                // The server already holds everything we have.
+                Some(Some(_)) => {
+                    confirm_sent(&label);
+                    finish(&label, true);
+                }
+                // The diff could not be computed, or the body closed under us: nothing
+                // was confirmed, so whatever is unsent stays counted.
                 _ => finish(&label, true),
             }
         }
@@ -563,13 +613,11 @@ fn exchange_body(label: String, doc: Doc) {
         // ours with the canonical copy. This is authoritative where the local
         // provenance flag is only a memory: after a reconcile resolves a document in
         // git's favour, our flag still says "synced" and would be wrong.
-        Err(e) if e.status == 409 => {
+        Err(e) if react(&e) == Reaction::Conflict => {
             log::info!("sync {label}: unrelated to the canonical document; replacing ours");
             take_server_body(label, doc, doc_id);
         }
-        Err(e) if e.status == 401 => park_unauthed(&label),
-        Err(e) if e.status == 403 || e.status == 404 => unregister(&label, e.status),
-        Err(_) => finish(&label, false),
+        Err(e) => fail(&label, &e),
     });
 }
 
@@ -599,8 +647,11 @@ fn schedule_sweep(book_id: String) {
     // a render dies with that scope (rinch #141), and the sync loop must outlive any
     // component that happened to be rendering when a nudge armed it.
     rinch_core::reactive::unowned(|| rinch_core::set_timeout(SWEEP_INTERVAL_MS, move || {
-        // Stop sweeping a book the author has left; the next open re-arms it.
-        if crate::local_book::open_book_id().as_deref() != Some(book_id.as_str()) {
+        // Stop sweeping a book the author has left (the next open re-arms it), or one
+        // this build is too old to sync.
+        if crate::local_book::open_book_id().as_deref() != Some(book_id.as_str())
+            || book_is_held(&book_id)
+        {
             SWEEPING.with(|s| {
                 s.borrow_mut().remove(&book_id);
             });
@@ -618,9 +669,30 @@ fn schedule_sweep(book_id: String) {
 /// a fetch rather than a merge: no protocol, no CRDT library on this side, and no way
 /// for a background pass to disturb what an editor is showing.
 fn sweep_book(book_id: String) {
+    if book_is_held(&book_id) {
+        return;
+    }
     let url = format!("/api/books/{book_id}/sync/heads");
-    crate::api::get::<HashMap<String, Vec<String>>>(&url, move |result| {
-        let Ok(server) = result else { return };
+    send_get_bytes(&url, move |result| {
+        let server: HashMap<String, Vec<String>> = match result {
+            Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(map) => map,
+                Err(e) => {
+                    log::warn!("sync sweep {book_id}: unreadable heads: {e}");
+                    return;
+                }
+            },
+            Ok(None) => return,
+            Err(e) => {
+                if let Reaction::Hold(required) = react(&e) {
+                    hold_book(&book_id, required);
+                }
+                return;
+            }
+        };
+        if book_is_held(&book_id) {
+            return;
+        }
         for (doc_id, fingerprint) in server {
             if !doc_id.starts_with("chapter:") && !doc_id.starts_with("note:") {
                 continue;
@@ -648,9 +720,21 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
                 return;
             }
         }
+        if book_is_held(&book_id) {
+            return;
+        }
         let url = format!("/api/books/{book_id}/sync/{doc_id}");
-        crate::api::get_bytes(&url, move |result| {
-            let Ok(Some(bytes)) = result else { return };
+        send_get_bytes(&url, move |result| {
+            let bytes = match result {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return,
+                Err(e) => {
+                    if let Reaction::Hold(required) = react(&e) {
+                        hold_book(&book_id, required);
+                    }
+                    return;
+                }
+            };
             crate::local_store::spawn(async move {
                 if let Err(e) =
                     crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint).await
@@ -692,8 +776,11 @@ fn establish_body_provenance(label: String, doc: Doc) {
         return;
     };
 
+    if is_held_label(&label) {
+        return;
+    }
     let claim_url = format!("{}/adopt", doc.url());
-    crate::api::post_bytes(&claim_url, snapshot, move |result| match result {
+    send_post(&claim_url, snapshot, move |result| match result {
         // The reply says whether ours was adopted; both answers lead to the same
         // action, so it is not read. See below.
         Ok(_) => {
@@ -718,9 +805,7 @@ fn establish_body_provenance(label: String, doc: Doc) {
                 start_cycle(&label);
             });
         }
-        Err(e) if e.status == 401 => park_unauthed(&label),
-        Err(e) if e.status == 403 || e.status == 404 => unregister(&label, e.status),
-        Err(_) => finish(&label, false),
+        Err(e) => fail(&label, &e),
     });
 }
 
@@ -737,7 +822,12 @@ fn establish_body_provenance(label: String, doc: Doc) {
 ///   ours would destroy one document to install another, so we keep ours and stop. A
 ///   person has to look.
 fn take_server_body(label: String, doc: Doc, doc_id: String) {
-    crate::api::get_canonical(&doc.url(), move |result| match result {
+    // Held: the replacement path must never run. The canonical copy may be one this
+    // build cannot read, and ours holds the author's unsent work.
+    if is_held_label(&label) {
+        return;
+    }
+    send_get_canonical(&doc.url(), move |result| match result {
         Ok(canonical) if canonical.bytes.is_none() => {
             // No canonical copy at all: nothing to reconcile, our document stands and
             // the first exchange will establish it server-side.
@@ -769,6 +859,10 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                     unregister(&label, 409);
                     return;
                 }
+                // Checked again after the await: a hold that landed meanwhile wins.
+                if is_held_label(&label) {
+                    return;
+                }
                 match crate::local_store::install_server_body(&doc_id, &bytes).await {
                     Ok(true) => {
                         if let Err(e) = crate::local_store::record_identity(
@@ -789,9 +883,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                 }
             });
         }
-        Err(e) if e.status == 401 => park_unauthed(&label),
-        Err(e) if e.status == 403 || e.status == 404 => unregister(&label, e.status),
-        Err(_) => finish(&label, false),
+        Err(e) => fail(&label, &e),
     });
 }
 
@@ -809,9 +901,13 @@ pub(crate) fn identities_agree(ours: Option<&str>, theirs: Option<&str>) -> bool
 
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
 fn park_unauthed(label: &str) {
-    log::info!("sync {label}: not signed in; pausing sync");
     ENGINE.with(|eng| {
         if let Some(entry) = eng.borrow_mut().get_mut(label) {
+            // An upgrade hold outranks a sign-out: signing in again cannot fix it.
+            if entry.phase == Phase::Upgrade {
+                return;
+            }
+            log::info!("sync {label}: not signed in; pausing sync");
             entry.phase = Phase::Unauthed;
             entry.again = false;
         }
@@ -819,11 +915,365 @@ fn park_unauthed(label: &str) {
 }
 
 /// Drop a document that isn't ours or no longer exists — retrying cannot help.
+///
+/// Not while held: a 404 answered before the hold says nothing a newer build would
+/// agree with, and the registration is what keeps REST off the document and its edits
+/// counted.
 fn unregister(label: &str, status: u16) {
-    log::warn!("sync {label}: rejected ({status}); unregistering");
     ENGINE.with(|eng| {
-        eng.borrow_mut().remove(label);
+        let mut map = eng.borrow_mut();
+        if map.get(label).is_some_and(|e| e.phase == Phase::Upgrade) {
+            return;
+        }
+        log::warn!("sync {label}: rejected ({status}); unregistering");
+        if let Some(entry) = map.remove(label)
+            && let Some(timer) = entry.timer
+        {
+            rinch_core::clear_timeout(timer);
+        }
     });
+}
+
+// ── The upgrade hold (phase P, P0) ───────────────────────────────────────────
+//
+// A sync endpoint answers `426 Upgrade Required` when a book needs a newer client
+// schema than this build speaks (the server's `client_gate`; after P4, every migrated
+// book for a build below schema 2). Retrying cannot help, and neither can anything the
+// older status codes mean:
+//
+// - not **409**'s replace: the canonical copy may be one this build cannot read, and
+//   ours holds the author's unsent work, so nothing is preserved-and-replaced;
+// - not **404**'s unregister: the registration is what keeps REST off a body and its
+//   edits counted;
+// - not **401**'s park: signing in again changes nothing;
+// - not the backoff of everything else: a request a minute for the rest of the session
+//   achieves nothing but load.
+//
+// So a 426 **holds the whole book**: every registered document of it goes to
+// `Phase::Upgrade` at once (structure and bodies, whichever met it first), the sweep
+// stops, timers are cancelled, and no further request is made for that book this
+// session. Editing carries on exactly as before — the local store records every
+// keystroke whatever the engine is doing — and the edits made since the last confirmed
+// exchange are counted per document ([`PENDING`]) so the banner can say how much is
+// waiting. A reload (a newer build, or the gate lifted) starts over and syncs it all.
+//
+// Other books, and the account's `user:` index, are untouched.
+
+/// A book this build is too old to sync, and the schema the server asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    required_schema: u32,
+}
+
+/// A document with local edits the server has not confirmed.
+#[derive(Clone, Debug)]
+struct Pending {
+    book_id: String,
+    /// Bumped on every local edit; compared with [`Entry::sent_seq`] when an exchange
+    /// confirms, so an edit that landed mid-exchange is not cleared by it.
+    seq: u64,
+}
+
+thread_local! {
+    static HELD: RefCell<HashMap<String, Held>> = RefCell::new(HashMap::new());
+    /// Keyed by document label. Mirrored in local storage (`_unsent/…`) so the count
+    /// survives a restart — a banner reading "nothing unsent" after a relaunch, for a
+    /// book whose edits never left, would be this project's worst bug class again.
+    static PENDING: RefCell<HashMap<String, Pending>> = RefCell::new(HashMap::new());
+}
+
+/// What a failed sync request means for the document that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reaction {
+    /// 426: this build is too old for the book. Hold the whole book.
+    Hold(u32),
+    /// 401: signed out. Park until the next sign-in.
+    Park,
+    /// 403/404: not ours, or gone. Drop the registration (the local copy stays).
+    Unregister,
+    /// 409: shares no history with the canonical copy. Only the exchange and the round
+    /// act on it (replace, after preserving ours); elsewhere it is retried.
+    Conflict,
+    /// Offline (0) or anything else: back off and try again.
+    Retry,
+}
+
+fn react(e: &BinError) -> Reaction {
+    match e.status {
+        426 => Reaction::Hold(required_schema_of(&e.message)),
+        401 => Reaction::Park,
+        403 | 404 => Reaction::Unregister,
+        409 => Reaction::Conflict,
+        _ => Reaction::Retry,
+    }
+}
+
+/// The schema a 426 body asks for. A body we cannot read still means "newer than
+/// this", so it is never taken as permission to carry on.
+fn required_schema_of(body: &str) -> u32 {
+    serde_json::from_str::<UpgradeRequired>(body)
+        .map(|u| u.required_schema)
+        .unwrap_or(CLIENT_SCHEMA + 1)
+        .max(CLIENT_SCHEMA + 1)
+}
+
+/// Act on a failed request for `label` (409 included, as a plain retry — the two
+/// callers that replace on 409 match it before calling this).
+fn fail(label: &str, e: &BinError) {
+    match react(e) {
+        Reaction::Hold(required) => hold_for_upgrade(label, required),
+        Reaction::Park => park_unauthed(label),
+        Reaction::Unregister => unregister(label, e.status),
+        Reaction::Conflict | Reaction::Retry => {
+            log::debug!("sync {label}: {} {}", e.status, e.message);
+            finish(label, false);
+        }
+    }
+}
+
+/// Hold `label`'s book — or, for the `user:` index (which has no book), just `label`.
+fn hold_for_upgrade(label: &str, required_schema: u32) {
+    let book = ENGINE.with(|e| {
+        e.borrow()
+            .get(label)
+            .map(|entry| entry.doc.book_id().map(str::to_string))
+    });
+    match book {
+        Some(Some(book_id)) => hold_book(&book_id, required_schema),
+        Some(None) => {
+            log::warn!("sync {label}: this version of PlotWeb is too old to sync it; holding");
+            ENGINE.with(|e| {
+                if let Some(entry) = e.borrow_mut().get_mut(label) {
+                    stop_entry(entry);
+                }
+            });
+        }
+        // Not registered (any more): nothing is running for it to stop.
+        None => {}
+    }
+}
+
+/// Hold every document of `book_id`: no request for it leaves this device again this
+/// session, and nothing it holds is replaced or dropped.
+fn hold_book(book_id: &str, required_schema: u32) {
+    let fresh = HELD.with(|h| {
+        h.borrow_mut()
+            .insert(book_id.to_string(), Held { required_schema })
+            .is_none()
+    });
+    if fresh {
+        log::warn!(
+            "sync book:{book_id}: the server needs client schema {required_schema} for this book \
+             and this build speaks {CLIENT_SCHEMA}; holding all of its sync, edits stay on this \
+             device"
+        );
+    }
+    ENGINE.with(|e| {
+        for entry in e.borrow_mut().values_mut() {
+            if entry.doc.book_id() == Some(book_id) {
+                stop_entry(entry);
+            }
+        }
+    });
+    SWEEPING.with(|s| {
+        s.borrow_mut().remove(book_id);
+    });
+    publish_holds();
+}
+
+fn stop_entry(entry: &mut Entry) {
+    entry.phase = Phase::Upgrade;
+    entry.again = false;
+    entry.armed = false;
+    if let Some(timer) = entry.timer.take() {
+        rinch_core::clear_timeout(timer);
+    }
+}
+
+/// Whether this build is too old to sync `book_id` (it met a 426 this session).
+pub fn book_is_held(book_id: &str) -> bool {
+    HELD.with(|h| h.borrow().contains_key(book_id))
+}
+
+/// Whether `label` is held — its book is, or (the `user:` index) it is itself.
+fn is_held_label(label: &str) -> bool {
+    ENGINE.with(|e| {
+        e.borrow().get(label).is_some_and(|entry| {
+            entry.phase == Phase::Upgrade || entry.doc.book_id().is_some_and(book_is_held)
+        })
+    })
+}
+
+/// A local edit landed on `label`: count it until an exchange confirms it.
+///
+/// Only for documents the engine carries (registered, held or not). A book that does
+/// not sync on this device has nothing for the server to confirm.
+fn note_local_edit(label: &str) {
+    let book = ENGINE.with(|e| {
+        e.borrow()
+            .get(label)
+            .and_then(|entry| entry.doc.book_id().map(str::to_string))
+    });
+    let Some(book_id) = book else { return };
+    let first = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        match map.get_mut(label) {
+            Some(pending) => {
+                pending.seq += 1;
+                false
+            }
+            None => {
+                map.insert(
+                    label.to_string(),
+                    Pending {
+                        book_id: book_id.clone(),
+                        seq: 1,
+                    },
+                );
+                true
+            }
+        }
+    });
+    if first {
+        persist_unsent(label, Some(&book_id));
+        if book_is_held(&book_id) {
+            publish_holds();
+        }
+    }
+}
+
+fn pending_seq(label: &str) -> u64 {
+    PENDING.with(|p| p.borrow().get(label).map_or(0, |pending| pending.seq))
+}
+
+/// The running exchange for `label` ended with the server holding everything we sent:
+/// clear it from the unsent set, unless an edit landed after the exchange began.
+fn confirm_sent(label: &str) {
+    let Some(sent) = ENGINE.with(|e| e.borrow().get(label).map(|entry| entry.sent_seq)) else {
+        return;
+    };
+    let cleared = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        match map.get(label) {
+            Some(pending) if pending.seq <= sent => map.remove(label).map(|p| p.book_id),
+            _ => None,
+        }
+    });
+    if let Some(book_id) = cleared {
+        persist_unsent(label, None);
+        if book_is_held(&book_id) {
+            publish_holds();
+        }
+    }
+}
+
+/// How many documents of `book_id` hold edits the server has not confirmed.
+fn unsent_in(book_id: &str) -> usize {
+    PENDING.with(|p| p.borrow().values().filter(|x| x.book_id == book_id).count())
+}
+
+/// Tell the UI which books are held, and how much each is keeping.
+fn publish_holds() {
+    let mut holds: Vec<SyncHold> = HELD.with(|h| {
+        h.borrow()
+            .iter()
+            .map(|(book_id, held)| SyncHold {
+                book_id: book_id.clone(),
+                required_schema: held.required_schema,
+                unsent: unsent_in(book_id),
+            })
+            .collect()
+    });
+    holds.sort_by(|a, b| a.book_id.cmp(&b.book_id));
+    // Copied out first: setting a signal runs effects, which may call back in here.
+    let store = STORE.with(|s| *s.borrow());
+    if let Some(store) = store
+        && store.sync_holds.get() != holds
+    {
+        store.sync_holds.set(holds);
+    }
+}
+
+/// Mirror one document's membership of the unsent set into local storage.
+fn persist_unsent(label: &str, book_id: Option<&str>) {
+    // Unit tests drive the engine without a store; the native backend would otherwise
+    // open this machine's real data directory.
+    #[cfg(not(test))]
+    {
+        let label = label.to_string();
+        let book_id = book_id.map(str::to_string);
+        crate::local_store::spawn(async move {
+            let result = match &book_id {
+                Some(book) => crate::local_store::remember_unsent(&label, book).await,
+                None => crate::local_store::forget_unsent(&label).await,
+            };
+            if let Err(e) = result {
+                log::warn!("sync {label}: could not record its unsent state: {e}");
+            }
+        });
+    }
+    #[cfg(test)]
+    let _ = (label, book_id);
+}
+
+/// Load the unsent set this device kept from previous sessions, so a book held again
+/// after a restart still counts what it is keeping.
+pub fn hydrate_unsent() {
+    crate::local_store::spawn(async move {
+        match crate::local_store::unsent_docs().await {
+            Ok(docs) => {
+                PENDING.with(|p| {
+                    let mut map = p.borrow_mut();
+                    for (label, book_id) in docs {
+                        map.entry(label).or_insert(Pending { book_id, seq: 1 });
+                    }
+                });
+                publish_holds();
+            }
+            Err(e) => log::warn!("sync: could not read the unsent set: {e}"),
+        }
+    });
+}
+
+// ── Requests ─────────────────────────────────────────────────────────────────
+//
+// Every request the engine makes goes through these three, so the unit tests can see
+// exactly which URLs it tried — and that a held book's never appear. Under test
+// nothing is sent and no callback runs.
+
+#[cfg(not(test))]
+fn send_post(url: &str, body: Vec<u8>, on_done: impl FnOnce(Result<Vec<u8>, BinError>) + 'static) {
+    crate::api::post_bytes(url, body, on_done);
+}
+
+#[cfg(not(test))]
+fn send_get_bytes(url: &str, on_done: impl FnOnce(Result<Option<Vec<u8>>, BinError>) + 'static) {
+    crate::api::get_bytes(url, on_done);
+}
+
+#[cfg(not(test))]
+fn send_get_canonical(url: &str, on_done: impl FnOnce(Result<CanonicalDoc, BinError>) + 'static) {
+    crate::api::get_canonical(url, on_done);
+}
+
+#[cfg(test)]
+thread_local! {
+    static SENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn send_post(url: &str, _body: Vec<u8>, _on_done: impl FnOnce(Result<Vec<u8>, BinError>) + 'static) {
+    SENT.with(|s| s.borrow_mut().push(format!("POST {url}")));
+}
+
+#[cfg(test)]
+fn send_get_bytes(url: &str, _on_done: impl FnOnce(Result<Option<Vec<u8>>, BinError>) + 'static) {
+    SENT.with(|s| s.borrow_mut().push(format!("GET {url}")));
+}
+
+#[cfg(test)]
+fn send_get_canonical(url: &str, _on_done: impl FnOnce(Result<CanonicalDoc, BinError>) + 'static) {
+    SENT.with(|s| s.borrow_mut().push(format!("GET {url}")));
 }
 
 // ── The cycle ────────────────────────────────────────────────────────────────
@@ -837,13 +1287,14 @@ fn start_cycle(label: &str) {
             return false;
         };
         match entry.phase {
-            Phase::Unauthed => false,
+            Phase::Unauthed | Phase::Upgrade => false,
             Phase::Running => {
                 entry.again = true;
                 false
             }
             Phase::Idle => {
                 entry.phase = Phase::Running;
+                entry.sent_seq = pending_seq(label);
                 true
             }
         }
@@ -910,6 +1361,11 @@ fn begin(label: &str) {
 /// One request/response of an exchange, recursing until we have nothing left to send.
 fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
     let Some(doc) = doc_of(&label) else { return };
+    // Held mid-exchange (another document of this book met the 426): stop here, and
+    // leave the phase alone.
+    if is_held_label(&label) {
+        return;
+    }
     if !doc.still_open() {
         finish(&label, true);
         return;
@@ -920,16 +1376,19 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
         return;
     }
 
-    // Termination is ours: the server is stateless and always replies.
+    // Termination is ours: the server is stateless and always replies. Nothing left to
+    // send means the server holds everything we have.
     let Some(msg) = doc.generate(&mut state.borrow_mut()) else {
+        confirm_sent(&label);
         finish(&label, true);
         return;
     };
 
     let url = doc.url();
-    crate::api::post_bytes(&url, msg, move |result| match result {
+    send_post(&url, msg, move |result| match result {
         Ok(reply) => {
             if reply.is_empty() {
+                confirm_sent(&label);
                 finish(&label, true);
                 return;
             }
@@ -966,27 +1425,24 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
         // nothing it holds. Merging would concatenate the two — the book coming back
         // with every chapter twice (§D8). Replace ours with the canonical copy; the
         // same answer the body path gives, for the same reason.
-        Err(e) if e.status == 409 => {
+        Err(e) if react(&e) == Reaction::Conflict => {
             log::info!("sync {label}: unrelated to the canonical document; replacing ours");
             take_server_structure(label);
         }
-        // Signed out: stop, quietly, until the next sign-in re-registers us.
-        Err(e) if e.status == 401 => park_unauthed(&label),
-        // 403/404 — not ours, or gone. Retrying can't help; drop the registration.
-        Err(e) if e.status == 403 || e.status == 404 => unregister(&label, e.status),
-        // Offline (status 0) or a server error: back off and try later.
-        Err(e) => {
-            log::debug!("sync {label}: {} {}", e.status, e.message);
-            finish(&label, false);
-        }
+        // 426 hold, 401 park, 403/404 unregister, anything else back off: see `react`.
+        Err(e) => fail(&label, &e),
     });
 }
 
 /// Install the server's canonical structure document over ours, then sync again.
 fn take_server_structure(label: String) {
     let Some(doc) = doc_of(&label) else { return };
+    // Same rule as bodies: a held document is never replaced.
+    if is_held_label(&label) {
+        return;
+    }
     let doc_id = doc.label();
-    crate::api::get_canonical(&doc.url(), move |result| match result {
+    send_get_canonical(&doc.url(), move |result| match result {
         // No canonical copy at all: nothing to reconcile, ours stands.
         Ok(canonical) if canonical.bytes.is_none() => finish(&label, true),
         Ok(canonical) => {
@@ -1009,6 +1465,9 @@ fn take_server_structure(label: String) {
                         canonical.lineage
                     );
                     unregister(&label, 409);
+                    return;
+                }
+                if is_held_label(&label) {
                     return;
                 }
 
@@ -1042,9 +1501,7 @@ fn take_server_structure(label: String) {
                 }
             });
         }
-        Err(e) if e.status == 401 => park_unauthed(&label),
-        Err(e) if e.status == 403 || e.status == 404 => unregister(&label, e.status),
-        Err(_) => finish(&label, false),
+        Err(e) => fail(&label, &e),
     });
 }
 
@@ -1055,6 +1512,12 @@ fn finish(label: &str, success: bool) {
         let Some(entry) = map.get_mut(label) else {
             return None;
         };
+        // Held: a cycle that was in flight when the hold landed ends here, without
+        // un-holding the document or arming another attempt.
+        if entry.phase == Phase::Upgrade {
+            entry.again = false;
+            return None;
+        }
         entry.phase = Phase::Idle;
         if success {
             entry.failures = 0;
@@ -1105,6 +1568,10 @@ fn arm_timer(label: &str, delay_ms: u32) {
         let Some(entry) = map.get_mut(label) else {
             return None;
         };
+        // A held document is never retried; its edits wait on this device.
+        if entry.phase == Phase::Upgrade {
+            return None;
+        }
         if entry.armed && delay_ms >= entry.armed_delay_ms {
             return None;
         }
@@ -1192,18 +1659,9 @@ mod tests {
 
     fn running_entry(label: &str, book_id: &str) {
         ENGINE.with(|e| {
-            e.borrow_mut().insert(
-                label.to_string(),
-                Entry {
-                    doc: Doc::Book(book_id.to_string()),
-                    phase: Phase::Running,
-                    failures: 2,
-                    again: false,
-                    armed: false,
-                    armed_delay_ms: 0,
-                    timer: None,
-                },
-            );
+            let mut entry = Entry::new(Doc::Book(book_id.to_string()), Phase::Running);
+            entry.failures = 2;
+            e.borrow_mut().insert(label.to_string(), entry);
         });
     }
 
@@ -1283,5 +1741,212 @@ mod gate_tests {
             "the kill switch must beat cutover, or a device where sync is the problem \
              has nowhere to stand"
         );
+    }
+}
+
+/// The upgrade hold as a state machine: `426` → `Upgrade` for every document of that
+/// book, and nothing — no late reply, no 401/404/409, no nudge, no sweep — moves a held
+/// document again or sends a request for it. Other books carry on.
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    fn upgrade(required: u32) -> BinError {
+        BinError {
+            status: 426,
+            message: format!(r#"{{"error":"upgrade_required","required_schema":{required},"client_schema":1}}"#),
+        }
+    }
+
+    fn status(code: u16) -> BinError {
+        BinError {
+            status: code,
+            message: String::new(),
+        }
+    }
+
+    fn add(doc: Doc, phase: Phase) -> String {
+        let label = doc.label();
+        ENGINE.with(|e| e.borrow_mut().insert(label.clone(), Entry::new(doc, phase)));
+        label
+    }
+
+    fn body(doc_id: &str, book_id: &str) -> Doc {
+        Doc::Body {
+            doc_id: doc_id.to_string(),
+            book_id: book_id.to_string(),
+        }
+    }
+
+    fn phase(label: &str) -> Option<Phase> {
+        ENGINE.with(|e| e.borrow().get(label).map(|entry| entry.phase))
+    }
+
+    fn armed(label: &str) -> bool {
+        ENGINE.with(|e| e.borrow().get(label).is_some_and(|entry| entry.armed || entry.timer.is_some()))
+    }
+
+    fn sent() -> Vec<String> {
+        SENT.with(|s| s.borrow().clone())
+    }
+
+    fn sent_for(book_id: &str) -> Vec<String> {
+        sent()
+            .into_iter()
+            .filter(|url| url.contains(&format!("/api/books/{book_id}/")))
+            .collect()
+    }
+
+    /// Two books with a structure and a body each, b1's body mid-exchange.
+    fn two_books() -> (String, String, String, String) {
+        let b1 = add(Doc::Book("b1".into()), Phase::Idle);
+        let c1 = add(body("chapter:c1", "b1"), Phase::Running);
+        let b2 = add(Doc::Book("b2".into()), Phase::Idle);
+        let c2 = add(body("chapter:c2", "b2"), Phase::Idle);
+        (b1, c1, b2, c2)
+    }
+
+    #[test]
+    fn statuses_map_to_reactions_and_426_is_a_hold() {
+        assert_eq!(react(&upgrade(2)), Reaction::Hold(2));
+        assert_eq!(react(&status(401)), Reaction::Park);
+        assert_eq!(react(&status(403)), Reaction::Unregister);
+        assert_eq!(react(&status(404)), Reaction::Unregister);
+        assert_eq!(react(&status(409)), Reaction::Conflict);
+        assert_eq!(react(&status(500)), Reaction::Retry);
+        assert_eq!(react(&status(0)), Reaction::Retry, "offline");
+        // A 426 we cannot read still means "newer than this build".
+        assert_eq!(react(&status(426)), Reaction::Hold(CLIENT_SCHEMA + 1));
+        let odd = BinError {
+            status: 426,
+            message: r#"{"error":"upgrade_required","required_schema":0}"#.into(),
+        };
+        assert_eq!(react(&odd), Reaction::Hold(CLIENT_SCHEMA + 1), "never permission to go on");
+    }
+
+    #[test]
+    fn a_426_holds_every_document_of_that_book_and_nothing_else() {
+        let (b1, c1, b2, c2) = two_books();
+        fail(&c1, &upgrade(2));
+
+        assert!(book_is_held("b1"));
+        assert_eq!(phase(&b1), Some(Phase::Upgrade), "structure held with the body");
+        assert_eq!(phase(&c1), Some(Phase::Upgrade));
+        assert!(!book_is_held("b2"));
+        assert_eq!(phase(&b2), Some(Phase::Idle), "another book is untouched");
+        assert_eq!(phase(&c2), Some(Phase::Idle));
+        // Not unregistered: the registration keeps REST off the body.
+        assert!(body_is_syncing("chapter:c1"), "a held body must not fall back to REST");
+    }
+
+    #[test]
+    fn a_held_book_makes_no_further_requests() {
+        let (b1, c1, _b2, _c2) = two_books();
+        fail(&b1, &upgrade(2));
+        SENT.with(|s| s.borrow_mut().clear());
+
+        // Everything that would normally start or schedule an exchange.
+        start_cycle(&b1);
+        start_cycle(&c1);
+        nudge_body("chapter:c1");
+        nudge("b1", true);
+        arm_timer(&b1, 0);
+        sweep_book("b1".into());
+        rerun(&c1);
+        finish(&c1, true);
+        finish(&b1, false);
+        // The 409 replacement paths, and provenance.
+        take_server_body(c1.clone(), body("chapter:c1", "b1"), "chapter:c1".into());
+        take_server_structure(b1.clone());
+
+        assert!(sent_for("b1").is_empty(), "a held book sent {:?}", sent_for("b1"));
+        assert_eq!(phase(&b1), Some(Phase::Upgrade));
+        assert_eq!(phase(&c1), Some(Phase::Upgrade));
+        assert!(!armed(&b1) && !armed(&c1), "no retry is ever scheduled for a held book");
+
+        // The other book still syncs.
+        sweep_book("b2".into());
+        assert_eq!(sent_for("b2"), vec!["GET /api/books/b2/sync/heads".to_string()]);
+    }
+
+    #[test]
+    fn nothing_un_holds_a_held_document() {
+        let (b1, c1, _b2, _c2) = two_books();
+        fail(&c1, &upgrade(2));
+
+        // Replies that were in flight when the hold landed.
+        fail(&b1, &status(401));
+        assert_eq!(phase(&b1), Some(Phase::Upgrade), "a 401 does not turn a hold into a park");
+        fail(&c1, &status(404));
+        assert_eq!(phase(&c1), Some(Phase::Upgrade), "a 404 does not unregister a held body");
+        fail(&b1, &status(409));
+        fail(&b1, &status(500));
+        finish(&b1, true);
+        assert_eq!(phase(&b1), Some(Phase::Upgrade), "a late success does not resume it");
+        assert!(!armed(&b1));
+    }
+
+    #[test]
+    fn a_document_registered_into_a_held_book_starts_held() {
+        let (_b1, c1, _b2, _c2) = two_books();
+        fail(&c1, &upgrade(2));
+        SENT.with(|s| s.borrow_mut().clear());
+
+        // Opening another chapter of the held book.
+        CUTOVER.with(|c| c.borrow_mut().insert("b1".to_string()));
+        register(body("chapter:c9", "b1"), AppStore::new());
+        assert_eq!(phase("chapter:c9"), Some(Phase::Upgrade));
+        assert!(sent_for("b1").is_empty(), "no provenance claim, no exchange: {:?}", sent());
+    }
+
+    #[test]
+    fn local_edits_while_held_are_counted_not_dropped() {
+        let (b1, c1, _b2, c2) = two_books();
+        nudge_body(&c1); // typed just before the push that met the 426
+        fail(&c1, &upgrade(2));
+
+        nudge_body(&c1);
+        nudge_body(&c1);
+        nudge("b1", true);
+        nudge_body(&c2); // another book's edit is not this book's
+        assert_eq!(unsent_in("b1"), 2, "the body and the structure, each counted once");
+        assert_eq!(unsent_in("b2"), 1);
+        assert!(pending_seq(&c1) >= 3, "every edit is recorded");
+
+        // Nothing confirms them while held: no exchange runs to do it.
+        finish(&c1, true);
+        finish(&b1, true);
+        assert_eq!(unsent_in("b1"), 2);
+    }
+
+    #[test]
+    fn a_confirmed_exchange_clears_only_what_it_carried() {
+        let label = add(body("chapter:x", "bx"), Phase::Idle);
+        nudge_body(&label);
+        // A cycle begins, carrying edit 1; edit 2 lands while it is in flight.
+        ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().sent_seq = pending_seq(&label));
+        nudge_body(&label);
+        confirm_sent(&label);
+        assert_eq!(unsent_in("bx"), 1, "the edit made mid-exchange is still unsent");
+
+        ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().sent_seq = pending_seq(&label));
+        confirm_sent(&label);
+        assert_eq!(unsent_in("bx"), 0);
+    }
+
+    #[test]
+    fn a_book_that_does_not_sync_here_counts_nothing() {
+        nudge_body("chapter:unregistered");
+        nudge("never-synced", true);
+        assert_eq!(unsent_in("never-synced"), 0);
+        PENDING.with(|p| assert!(p.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_sweep_that_meets_426_holds_the_book() {
+        add(Doc::Book("bs".into()), Phase::Idle);
+        hold_book("bs", 2);
+        assert_eq!(phase("book:bs"), Some(Phase::Upgrade));
+        assert!(SWEEPING.with(|s| !s.borrow().contains("bs")), "the sweep stops");
     }
 }
