@@ -66,9 +66,10 @@ fn book() -> BookStructure {
 }
 
 fn project() -> Project {
-    let (project, dropped) = project_from_book(BOOK, &book()).unwrap();
-    assert!(dropped.is_empty());
-    project
+    let m = project_from_book(BOOK, &book()).unwrap();
+    assert!(m.fixes.is_empty());
+    assert_eq!(m.book, book());
+    m.project
 }
 
 fn id(s: &str) -> NodeId {
@@ -124,9 +125,9 @@ fn the_migrated_layout_is_one_manuscript_with_the_book_id() {
 #[test]
 fn an_empty_book_round_trips() {
     let b = BookStructure::default();
-    let (p, dropped) = project_from_book(BOOK, &b).unwrap();
-    assert!(dropped.is_empty());
-    assert_eq!(legacy_view(&p), b);
+    let m = project_from_book(BOOK, &b).unwrap();
+    assert!(m.fixes.is_empty());
+    assert_eq!(legacy_view(&m.project), b);
 }
 
 #[test]
@@ -144,14 +145,14 @@ fn chapters_only_and_notes_only_round_trip() {
     chapters_only.note_event_parents.clear();
     chapters_only.note_links.clear();
     assert_eq!(
-        legacy_view(&project_from_book(BOOK, &chapters_only).unwrap().0),
+        legacy_view(&project_from_book(BOOK, &chapters_only).unwrap().project),
         chapters_only
     );
 
     let mut notes_only = book();
     notes_only.chapters.clear();
     assert_eq!(
-        legacy_view(&project_from_book(BOOK, &notes_only).unwrap().0),
+        legacy_view(&project_from_book(BOOK, &notes_only).unwrap().project),
         notes_only
     );
 }
@@ -161,44 +162,126 @@ fn stray_metadata_is_dropped_and_reported() {
     let mut b = book();
     b.note_colors.insert("ghost".into(), "blue".into());
     b.collapsed.insert("c1".into());
-    let (p, dropped) = project_from_book(BOOK, &b).unwrap();
-    assert_eq!(dropped.len(), 2);
-    assert!(dropped.iter().all(|a| !a.is_structural()));
-    assert_eq!(legacy_view(&p), book());
+    let m = project_from_book(BOOK, &b).unwrap();
+    assert_eq!(
+        m.fixes,
+        vec![
+            MigrationFix::DroppedStrayMetadata {
+                field: "collapsed",
+                id: "c1".into()
+            },
+            MigrationFix::DroppedStrayMetadata {
+                field: "colors",
+                id: "ghost".into()
+            },
+        ]
+    );
+    assert_eq!(m.book, book());
+    assert_eq!(legacy_view(&m.project), book());
+}
+
+fn entry(parent: Option<&str>, id: &str, why: DropReason) -> MigrationFix {
+    MigrationFix::DroppedEntry {
+        parent: parent.map(str::to_string),
+        id: id.into(),
+        why,
+    }
+}
+
+#[test]
+fn a_damaged_book_is_repaired_and_every_repair_reported() {
+    let mut b = book();
+    // Unfiled: n9 is a titled note filed nowhere.
+    b.note_titles.insert("n9".into(), "Lost".into());
+    // A ghost reference, and a chapter's id filed as a note.
+    b.root_order.push("ghost".into());
+    b.children.get_mut("n1").unwrap().push("c2".into());
+    // Filed twice: n2 again at the root, after its first filing under n1.
+    b.root_order.push("n2".into());
+    // A chapter listed twice.
+    b.chapters.push(("c1".into(), "Opening (again)".into()));
+    // A child list under a chapter, holding a note that is filed nowhere else.
+    b.note_titles.insert("n8".into(), "Under a chapter".into());
+    b.children.insert("c3".into(), vec!["n8".into()]);
+    // A loop nobody reaches: n6 > n7 > n6.
+    b.note_titles.insert("n6".into(), "Loop A".into());
+    b.note_titles.insert("n7".into(), "Loop B".into());
+    b.children.insert("n6".into(), vec!["n7".into()]);
+    b.children.insert("n7".into(), vec!["n6".into()]);
+    // An empty list.
+    b.children.insert("n4".into(), vec![]);
+
+    let m = project_from_book(BOOK, &b).unwrap();
+    assert_eq!(
+        m.fixes,
+        vec![
+            MigrationFix::DroppedDuplicateChapter("c1".into()),
+            MigrationFix::DroppedEmptyChildList("n4".into()),
+            entry(Some("n1"), "c2", DropReason::NotANote),
+            entry(None, "ghost", DropReason::NotANote),
+            entry(None, "n2", DropReason::AlreadyFiled),
+            entry(Some("c3"), "n8", DropReason::ParentNotANote),
+            MigrationFix::Refiled("n8".into()),
+            MigrationFix::Refiled("n6".into()),
+            entry(Some("n7"), "n6", DropReason::AlreadyFiled),
+            MigrationFix::Refiled("n9".into()),
+        ]
+    );
+    let fixed = &m.book;
+    assert_eq!(fixed.chapters, book().chapters, "the first listing stays");
+    assert_eq!(fixed.root_order, ["n1", "n3", "n8", "n6", "n9"]);
+    assert_eq!(fixed.children["n1"], ["n2", "n4"]);
+    assert_eq!(fixed.children["n6"], ["n7"]);
+    assert!(!fixed.children.contains_key("n7") && !fixed.children.contains_key("c3"));
+    assert_eq!(fixed.note_titles, b.note_titles, "every titled note survives");
+    assert!(legacy_anomalies(fixed, BOOK).is_empty());
+    assert_eq!(legacy_view(&m.project), m.book);
+    assert_eq!(check_legacy(&m.project), Ok(()));
+}
+
+#[test]
+fn notes_nested_too_deep_are_refiled_at_the_root() {
+    let mut b = BookStructure::default();
+    let mut parent: Option<String> = None;
+    for i in 0..(MAX_DEPTH + 3) {
+        let id = format!("d{i}");
+        b.note_titles.insert(id.clone(), id.clone());
+        match &parent {
+            None => b.root_order.push(id.clone()),
+            Some(p) => {
+                b.children.insert(p.clone(), vec![id.clone()]);
+            }
+        }
+        parent = Some(id);
+    }
+    let m = project_from_book(BOOK, &b).unwrap();
+    let cut = format!("d{MAX_DEPTH}");
+    assert_eq!(
+        m.fixes,
+        vec![
+            entry(
+                Some(&format!("d{}", MAX_DEPTH - 1)),
+                &cut,
+                DropReason::TooDeep
+            ),
+            MigrationFix::Refiled(cut.clone()),
+        ]
+    );
+    assert_eq!(m.book.root_order, ["d0".to_string(), cut]);
+    assert_eq!(legacy_view(&m.project), m.book);
+    assert!(m.project.tree().recovered().is_empty());
 }
 
 /// A named way to damage a book, and the anomaly it must be refused for.
 type Damage = (&'static str, Box<dyn Fn(&mut BookStructure)>, LegacyAnomaly);
 
 #[test]
-fn a_book_a_tree_cannot_hold_is_refused() {
+fn a_book_no_repair_can_keep_whole_is_refused() {
     let cases: Vec<Damage> = vec![
-        (
-            "unfiled",
-            Box::new(|b| {
-                b.note_titles.insert("n9".into(), "Lost".into());
-            }),
-            LegacyAnomaly::UnfiledNote("n9".into()),
-        ),
-        (
-            "ghost",
-            Box::new(|b| b.root_order.push("n9".into())),
-            LegacyAnomaly::GhostNote("n9".into()),
-        ),
-        (
-            "twice",
-            Box::new(|b| b.root_order.push("n2".into())),
-            LegacyAnomaly::FiledTwice("n2".into()),
-        ),
         (
             "both",
             Box::new(|b| b.chapters.push(("n3".into(), "x".into()))),
             LegacyAnomaly::ChapterIsAlsoNote("n3".into()),
-        ),
-        (
-            "dup",
-            Box::new(|b| b.chapters.push(("c1".into(), "x".into()))),
-            LegacyAnomaly::DuplicateChapter("c1".into()),
         ),
         (
             "root id",
@@ -211,12 +294,11 @@ fn a_book_a_tree_cannot_hold_is_refused() {
             LegacyAnomaly::BadId("~notes".into()),
         ),
         (
-            "chapter parent",
+            "reserved note",
             Box::new(|b| {
-                b.children.insert("c1".into(), vec!["n3".into()]);
-                b.root_order.retain(|n| n != "n3");
+                b.note_titles.insert("~trash".into(), "x".into());
             }),
-            LegacyAnomaly::ParentNotANote("c1".into()),
+            LegacyAnomaly::BadId("~trash".into()),
         ),
     ];
     for (name, damage, expected) in cases {
@@ -231,6 +313,43 @@ fn a_book_a_tree_cannot_hold_is_refused() {
             refused.anomalies
         );
     }
+}
+
+#[test]
+fn migrating_one_book_twice_writes_the_identical_change() {
+    let mut a = project();
+    let mut b = project();
+    assert_eq!(a.save(), b.save(), "byte-identical seeds");
+    let seed = seed_actor(BOOK).to_hex_string();
+    assert_ne!(a.actor(), seed, "later writes are a fresh actor's");
+    assert_ne!(a.actor(), b.actor());
+    {
+        let changes = a.doc_mut().get_changes(&[]);
+        assert_eq!(changes.len(), 1, "one change");
+        assert_eq!(changes[0].actor_id().to_hex_string(), seed);
+        assert_eq!(changes[0].timestamp(), 0);
+        assert_eq!(changes[0].message().map(String::as_str), Some(SEED_MESSAGE));
+    }
+
+    // Two servers migrate the same book and each takes an edit; merging them is a
+    // plain merge, not two concatenated projects (D8).
+    edit(&mut a, |s| s.chapters[0].1 = "Edited on A".into()).unwrap();
+    edit(&mut b, |s| s.add_note("n5", "Added on B", None, None)).unwrap();
+    converge(&mut a, &mut b);
+    let view = legacy_view(&a);
+    assert_eq!(view.chapters.len(), 3, "not six");
+    assert_eq!(view.chapters[0].1, "Edited on A");
+    assert_eq!(
+        view.note_titles.get("n5").map(String::as_str),
+        Some("Added on B")
+    );
+    assert_eq!(view.note_titles.len(), 5);
+    assert_eq!(
+        a.doc_mut().get_changes(&[]).len(),
+        3,
+        "the seed once, and one edit from each"
+    );
+    assert_ne!(reload(&mut a).actor(), seed, "a loaded copy is another actor");
 }
 
 // ── Concurrency ──────────────────────────────────────────────────────────────
@@ -284,8 +403,155 @@ fn crossed_moves_undo_the_later_one_on_every_replica() {
     assert_eq!(tree.len(), a.node_ids().len());
 }
 
+/// Every node's loc, by id.
+fn locs(p: &Project) -> BTreeMap<String, Option<Loc>> {
+    p.records()
+        .into_iter()
+        .map(|r| (r.id.0.clone(), r.loc))
+        .collect()
+}
+
+/// The ids whose loc differs between two snapshots.
+fn moved(before: &BTreeMap<String, Option<Loc>>, p: &Project) -> Vec<String> {
+    locs(p)
+        .into_iter()
+        .filter(|(id, l)| before.get(id) != Some(l))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 #[test]
-fn a_move_into_a_concurrently_deleted_subtree_is_recovered() {
+fn deleting_writes_only_the_deleted_node_and_keeps_everything() {
+    let mut p = project();
+    let before = locs(&p);
+    let changes = p.doc_mut().get_changes(&[]).len();
+    let gone = p.delete_subtree(&id("n1")).unwrap();
+    assert_eq!(ids(&gone), ["n1", "n2", "n4"]);
+    assert_eq!(moved(&before, &p), ["n1"], "one loc written");
+    assert_eq!(p.doc_mut().get_changes(&[]).len(), changes + 1, "one change");
+    assert_eq!(p.node_ids().len(), 8, "no key removed");
+    let tree = p.tree();
+    assert!(tree.is_deleted("n2") && tree.is_deleted("n4"));
+    assert_eq!(ids(tree.trash()), ["n1"]);
+    let view = legacy_view(&p);
+    assert_eq!(view.root_order, ["n3"]);
+    assert!(!view.note_titles.contains_key("n2"));
+    assert_eq!(
+        p.delete_subtree(&id("n2")),
+        Err(ProjectError::Deleted(id("n2")))
+    );
+
+    // Restoring puts it back where it was, subtree and all.
+    assert_eq!(p.restore(&id("n1")), Ok(id(NOTES_ROOT)));
+    assert_eq!(legacy_view(&p), book());
+    assert_eq!(
+        p.restore(&id("n1")),
+        Err(ProjectError::NotInTrash(id("n1")))
+    );
+}
+
+fn ids(list: &[NodeId]) -> Vec<&str> {
+    list.iter().map(NodeId::as_str).collect()
+}
+
+#[test]
+fn alice_survives_a_concurrent_delete_of_her_folder() {
+    // A deletes "Characters" (n1: Alice n2, Bob n4) while B drags Alice to the notes
+    // root. Alice was moved out on B, so she must survive; Bob goes with the folder.
+    let (mut a, mut b) = replicas();
+    a.delete_subtree(&id("n1")).unwrap();
+    b.move_to(&id("n2"), &id(NOTES_ROOT), 0).unwrap();
+    converge(&mut a, &mut b);
+
+    let tree = a.tree();
+    assert!(tree.is_live("n2"), "Alice survives");
+    assert_eq!(tree.parent("n2").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(a.tree().record("n2").unwrap().title, "Alice");
+    assert!(tree.is_deleted("n1") && tree.is_deleted("n4"));
+    assert!(tree.recovered().is_empty() && tree.undone().is_empty());
+    let view = legacy_view(&a);
+    assert_eq!(view.root_order, ["n2", "n3"]);
+    assert!(!view.note_titles.contains_key("n4"));
+    assert_eq!(check_legacy(&a), Ok(()));
+}
+
+#[test]
+fn alice_survives_it_through_the_legacy_adapter_too() {
+    // The same race, as P2 would see it: two legacy edits, a subtree removal and a
+    // re-filing, made against the same view on two replicas.
+    let (mut a, mut b) = replicas();
+    edit(&mut a, |s| {
+        s.remove_note_subtree("n1");
+    })
+    .unwrap();
+    edit(&mut b, |s| s.move_note("n2", None, 0).unwrap()).unwrap();
+    converge(&mut a, &mut b);
+    let view = legacy_view(&a);
+    assert_eq!(view.root_order, ["n2", "n3"]);
+    assert_eq!(view.note_titles.get("n2").map(String::as_str), Some("Alice"));
+    assert!(!view.note_titles.contains_key("n1") && !view.note_titles.contains_key("n4"));
+}
+
+#[test]
+fn a_legacy_removal_trashes_only_the_removed_roots() {
+    let mut p = project();
+    let before = locs(&p);
+    edit(&mut p, |s| {
+        s.remove_note_subtree("n1");
+        s.chapters.retain(|(c, _)| c != "c2");
+    })
+    .unwrap();
+    assert_eq!(moved(&before, &p), ["c2", "n1"], "not n2 or n4");
+    assert!(p.tree().is_deleted("n4"));
+}
+
+#[test]
+fn a_restore_from_history_brings_trashed_nodes_back() {
+    let mut p = project();
+    let snapshot = legacy_view(&p);
+    edit(&mut p, |s| {
+        s.remove_note_subtree("n1");
+        s.chapters.remove(0);
+        s.note_titles.insert("n3".into(), "Places, renamed".into());
+    })
+    .unwrap();
+    // Restoring the old version is an edit whose `after` is the snapshot: n1, n2, n4
+    // and c1 come back out of the trash (same ids), not as new nodes.
+    let nodes = p.node_ids().len();
+    let before = legacy_view(&p);
+    assert_eq!(apply_legacy_edit(&mut p, &before, &snapshot), Ok(true));
+    assert_eq!(legacy_view(&p), snapshot);
+    assert_eq!(p.node_ids().len(), nodes, "nothing re-created");
+    assert!(p.tree().trash().is_empty());
+
+    // A node only partly restored: n1 back without Bob, who stays in the trash.
+    edit(&mut p, |s| {
+        s.remove_note_subtree("n1");
+    })
+    .unwrap();
+    let mut partial = snapshot.clone();
+    partial.remove_note_subtree("n4");
+    let before = legacy_view(&p);
+    assert_eq!(apply_legacy_edit(&mut p, &before, &partial), Ok(true));
+    assert_eq!(legacy_view(&p), partial);
+    assert!(p.tree().is_deleted("n4"));
+}
+
+#[test]
+fn a_trashed_node_cannot_come_back_as_the_other_kind() {
+    let mut p = project();
+    edit(&mut p, |s| {
+        s.remove_note_subtree("n3");
+    })
+    .unwrap();
+    assert_eq!(
+        edit(&mut p, |s| s.chapters.push(("n3".into(), "Was a note".into()))),
+        Err(LegacyRefusal::ChangesKind("n3".into()))
+    );
+}
+
+#[test]
+fn a_move_into_a_concurrently_deleted_subtree_goes_with_it() {
     let (mut a, mut b) = replicas();
     let gone = a.delete_subtree(&id("n1")).unwrap();
     assert_eq!(gone.len(), 3, "n1, n2, n4");
@@ -293,9 +559,12 @@ fn a_move_into_a_concurrently_deleted_subtree_is_recovered() {
     converge(&mut a, &mut b);
 
     let tree = a.tree();
-    assert_eq!(tree.parent("n3").map(NodeId::as_str), Some(NOTES_ROOT));
-    assert_eq!(tree.recovered().get("n3"), Some(&Recovery::ParentMissing));
-    assert!(!tree.contains("n1") && !tree.contains("n4"));
+    assert!(tree.is_deleted("n3"), "in the trash with n4: deleted, not lost");
+    assert_eq!(tree.parent("n3"), Some(&id("n4")));
+    assert!(tree.recovered().is_empty());
+    // And it comes back with the folder.
+    a.restore(&id("n1")).unwrap();
+    assert!(a.tree().is_live("n3"));
 }
 
 #[test]
@@ -305,12 +574,106 @@ fn a_chapter_moved_into_a_deleted_note_never_counts() {
     b.move_to(&id("c2"), &id("n3"), 0).unwrap();
     converge(&mut a, &mut b);
     let tree = a.tree();
-    assert!(tree.is_recovered("c2"));
+    assert!(tree.is_deleted("c2"));
     assert!(!tree.included("c2"));
-    assert!(
-        matches!(check_legacy(&a), Err(LegacyRefusal::NotFlat(_))),
-        "a chapter body in notes is not legacy-safe"
+    let chapters: Vec<String> = legacy_view(&a).chapters.into_iter().map(|c| c.0).collect();
+    assert_eq!(chapters, ["c1", "c3"]);
+}
+
+#[test]
+fn a_delete_and_a_move_of_one_node_take_the_higher_stamp() {
+    let (mut a, mut b) = replicas();
+    a.delete_subtree(&id("n3")).unwrap();
+    // b moves n3 twice, so its stamp is the higher one.
+    b.move_to(&id("n3"), &id("n1"), 0).unwrap();
+    b.move_to(&id("n3"), &id("n1"), 1).unwrap();
+    converge(&mut a, &mut b);
+    assert!(a.tree().is_live("n3"));
+    assert_eq!(a.tree().parent("n3"), Some(&id("n1")));
+}
+
+#[test]
+fn composite_writes_are_one_change_each() {
+    let mut p = project();
+    let count = |p: &mut Project| p.doc_mut().get_changes(&[]).len();
+    let start = count(&mut p);
+    p.create_at(NodeRecord::new("x", Kind::Node), &id("n1"), 0)
+        .unwrap();
+    p.move_to(&id("x"), &id(NOTES_ROOT), 0).unwrap();
+    p.delete_subtree(&id("x")).unwrap();
+    p.restore(&id("x")).unwrap();
+    assert_eq!(count(&mut p), start + 4);
+    // A refused one writes nothing at all.
+    let bytes = p.save();
+    assert!(p.move_to(&id("n1"), &id("n2"), 0).is_err());
+    assert!(p.create_at(NodeRecord::new("x", Kind::Node), &id("n1"), 0).is_err());
+    assert_eq!(p.save(), bytes);
+}
+
+#[test]
+fn concurrent_inserts_at_one_spot_never_tie() {
+    let (mut a, mut b) = replicas();
+    a.create_at(NodeRecord::new("from-a", Kind::Node), &id(BOOK), 1)
+        .unwrap();
+    b.create_at(NodeRecord::new("from-b", Kind::Node), &id(BOOK), 1)
+        .unwrap();
+    converge(&mut a, &mut b);
+    let tree = a.tree();
+    let (ka, kb) = (
+        tree.get("from-a").unwrap().pos.clone(),
+        tree.get("from-b").unwrap().pos.clone(),
     );
+    assert_ne!(ka, kb);
+    let order: Vec<&str> = tree.children(BOOK).iter().map(NodeId::as_str).collect();
+    assert_eq!(order[0], "c1");
+    assert_eq!(order[3], "c2", "both land between c1 and c2");
+}
+
+#[test]
+fn an_unreadable_winning_loc_is_flagged_and_never_overwritten() {
+    let mut p = project();
+    // A newer build moves n3 with a loc this build cannot read, and a stamp above
+    // everything here.
+    let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+    let n3 = get_obj(p.doc(), &nodes, "n3").unwrap();
+    p.doc_mut()
+        .put(
+            &n3,
+            "loc",
+            r#"{"parent":"n1","pos":{"v2":"V"},"stamp":{"counter":40,"actor":"ff"}}"#,
+        )
+        .unwrap();
+    let tree = p.tree();
+    assert_eq!(
+        tree.recovered().get("n3"),
+        Some(&Recovery::UnreadableLocation)
+    );
+    assert_eq!(p.next_stamp().counter, 41, "its counter still counts");
+    assert_eq!(
+        p.move_to(&id("n3"), &id(NOTES_ROOT), 0),
+        Err(ProjectError::Move(MoveRefusal::UnreadableLocation))
+    );
+    assert_eq!(
+        p.delete_subtree(&id("n3")),
+        Err(ProjectError::Move(MoveRefusal::UnreadableLocation))
+    );
+    assert!(matches!(check_legacy(&p), Err(LegacyRefusal::Unreadable(n)) if n == "n3"));
+
+    // A counter past the safe range is unreadable too, and does not poison the next
+    // stamp.
+    let mut p = project();
+    let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+    let n4 = get_obj(p.doc(), &nodes, "n4").unwrap();
+    let huge = Loc {
+        stamp: Stamp {
+            counter: u64::MAX,
+            actor: "ff".into(),
+        },
+        ..p.tree().record("n4").unwrap().loc.clone().unwrap()
+    };
+    p.doc_mut().put(&n4, "loc", huge.to_json()).unwrap();
+    assert!(p.tree().record("n4").unwrap().loc_unreadable);
+    assert_eq!(p.next_stamp().counter, 2);
 }
 
 #[test]
@@ -341,7 +704,7 @@ fn concurrent_moves_of_one_node_take_the_highest_stamp_not_automerges_pick() {
         "the test needs Automerge to prefer the other value"
     );
     assert_eq!(
-        all_locs(a.doc(), &n4).len(),
+        raw_locs(a.doc(), &n4).len(),
         2,
         "both values are still there"
     );

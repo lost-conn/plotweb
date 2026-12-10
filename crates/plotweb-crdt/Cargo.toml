@@ -16,6 +16,9 @@ rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "f9e73
 plotweb-common = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Phase P1: a migrated project's seed actor is derived from the book id, so two
+# migrations of one book write the identical change (see project::project_from_book).
+sha2 = "0.10"
 
 [dev-dependencies]
 rusty-leveldb = "4.0.1"

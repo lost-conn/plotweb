@@ -9,15 +9,17 @@
 //! # The model
 //!
 //! A project holds **nodes**. Every node has one home (a parent and a position among
-//! its siblings), a title, and optionally a body document of its own. There are two
+//! its siblings), a title, and optionally a body document of its own. There are three
 //! virtual roots, which are ids rather than nodes and are never stored:
 //!
 //! - [`MANUSCRIPTS_ROOT`] holds the **manuscript roots**: nodes of kind
 //!   [`Kind::Manuscript`], one per manuscript, ordered by position. A manuscript root is
 //!   the book: its subtree, depth first, is the reading order. Manuscripts never nest
-//!   and never move anywhere else; nothing but a manuscript may sit here.
+//!   and never move anywhere else (except to the trash); nothing but a manuscript may
+//!   sit here.
 //! - [`NOTES_ROOT`] holds the project-wide notes. Anything outside every manuscript is a
 //!   note, and a node whose home is lost (see below) lands here.
+//! - [`TRASH_ROOT`] holds what was deleted. See *Deleting* below.
 //!
 //! A migrated book becomes a project whose one manuscript root has the **book's id**
 //! (so project id = book id = primary manuscript id), its chapters as that root's
@@ -38,17 +40,36 @@
 //! has seen ([`Stamp::next`]). `prev` is where the node was before the write, so a move
 //! that has to be undone has somewhere to go back to.
 //!
+//! # Deleting: the trash
+//!
+//! Deleting a node is a **move to [`TRASH_ROOT`]**, written only on the node the user
+//! deleted: nothing under it is touched and no stored node is ever removed. A node is
+//! deleted exactly when its *materialised* ancestry reaches the trash
+//! ([`Tree::is_deleted`]). So a child that another device moved out of the subtree
+//! while this one deleted it survives where it was moved, and a node moved *into* a
+//! subtree that was concurrently deleted goes to the trash with it — still there,
+//! still restorable. A delete and a move of the same node are two writes of one loc:
+//! the higher stamp wins, as for any two moves. Emptying the trash (garbage collection)
+//! is later work.
+//!
 //! # Concurrent moves: [`materialize`]
 //!
 //! Kleppmann et al.'s move semantics. Every node's loc is replayed in stamp order into
 //! an initially empty forest:
 //!
-//! - A loc whose parent **does not exist** (deleted concurrently, or never written)
-//!   makes the node an **orphan**: it goes to the notes root and is flagged
-//!   [`Recovery`]. It never counts as included. Its own subtree comes with it.
+//! - A loc whose parent **does not exist** (never written, or a reserved id) makes the
+//!   node an **orphan**: it goes to the notes root and is flagged [`Recovery`]. It never
+//!   counts as included. Its own subtree comes with it.
 //! - A loc that would make the node **its own ancestor** is **skipped**: that later move
 //!   is undone and the node goes back to `prev`. If `prev` is gone or would also make a
 //!   cycle, the node goes to the notes root, flagged [`Recovery::NoFallback`].
+//! - A node whose winning loc **cannot be read** (a newer build's format, say) is not
+//!   given an older loc in its place: it goes to the notes root flagged
+//!   [`Recovery::UnreadableLocation`], and writers here refuse to move it.
+//! - Nothing may sit more than [`MAX_DEPTH`] levels down. A replay step that would have
+//!   to look further up than that is treated like a cycle, and a node that still ends
+//!   up too deep is cut loose to its branch's top ([`Recovery::TooDeep`]). Writers here
+//!   never produce such a tree; this only bounds the work a hostile document causes.
 //!
 //! The result never contains a cycle, contains every node exactly once, and depends only
 //! on the set of records — not their order. Undone moves and recovered nodes are
@@ -56,7 +77,7 @@
 //! another device conflicted with this one".
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -65,12 +86,27 @@ use crate::{NoteLinks, RelativeTime, TimeSpan};
 
 pub mod pos;
 
-pub use pos::{PosKey, after, before, between, keys_between, plan_order};
+pub use pos::{
+    MAX_KEY_LEN, PosKey, Salt, after, before, between, between_unique, keys_between,
+    keys_between_unique, plan_order,
+};
 
 /// The virtual root every manuscript root hangs from. Never a stored node.
 pub const MANUSCRIPTS_ROOT: &str = "~manuscripts";
 /// The virtual root of the project-wide notes, and where orphans are recovered to.
 pub const NOTES_ROOT: &str = "~notes";
+/// The virtual root deleted nodes are moved to. See the module docs.
+pub const TRASH_ROOT: &str = "~trash";
+
+/// The deepest a node may sit, counting the virtual roots' children as level 1 (a
+/// manuscript root, a top-level note). Manuscripts need three or four levels and notes
+/// rarely ten; the cap exists to bound the work a hostile document can cause.
+pub const MAX_DEPTH: usize = 64;
+
+/// The highest stamp counter anyone may write or read: the largest integer a
+/// JavaScript number holds exactly, so every reader agrees on it. A loc with a higher
+/// counter is unreadable. Ordinary use gains one per write.
+pub const MAX_COUNTER: u64 = (1 << 53) - 1;
 
 // ── Identity ─────────────────────────────────────────────────────────────────
 
@@ -91,6 +127,10 @@ impl NodeId {
 
     pub fn manuscripts_root() -> Self {
         NodeId(MANUSCRIPTS_ROOT.to_string())
+    }
+
+    pub fn trash_root() -> Self {
+        NodeId(TRASH_ROOT.to_string())
     }
 
     pub fn as_str(&self) -> &str {
@@ -236,14 +276,20 @@ pub struct Stamp {
 impl Stamp {
     /// The stamp for a new write by `actor`: one more than the highest counter seen.
     /// "Seen" must include every stamp in the writer's document, so a write made after
-    /// seeing another always outranks it.
+    /// seeing another always outranks it. Saturates at [`MAX_COUNTER`] (unreachable in
+    /// practice: a write a second for 285 million years).
     pub fn next<'a>(seen: impl IntoIterator<Item = &'a Stamp>, actor: &str) -> Stamp {
         let max = seen.into_iter().map(|s| s.counter).max().unwrap_or(0);
         Stamp {
-            counter: max + 1,
+            counter: next_counter(max),
             actor: actor.to_string(),
         }
     }
+}
+
+/// One more than `seen`, saturating at [`MAX_COUNTER`].
+pub fn next_counter(seen: u64) -> u64 {
+    seen.saturating_add(1).min(MAX_COUNTER)
 }
 
 /// Where a node was before a write moved it: its fallback if the move is undone.
@@ -276,22 +322,74 @@ impl Loc {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// A stored loc, or `None` if it is not one (a malformed position key included).
-    /// Unknown fields are ignored, so a later build can add some.
+    /// A stored loc, or `None` if it is not one: malformed JSON, a malformed position
+    /// key, or a counter above [`MAX_COUNTER`]. Unknown fields are ignored, so a later
+    /// build can add some.
     pub fn from_json(json: &str) -> Option<Loc> {
-        serde_json::from_str(json).ok()
+        serde_json::from_str::<Loc>(json)
+            .ok()
+            .filter(|loc| loc.stamp.counter <= MAX_COUNTER)
     }
 
-    /// The winner among concurrently written locs: the highest stamp. Two writes with
-    /// equal stamps (which no writer here produces) fall back to their JSON, so the
-    /// choice is still the same on every replica.
-    pub fn latest(values: impl IntoIterator<Item = Loc>) -> Option<Loc> {
-        values.into_iter().max_by(|a, b| {
-            a.stamp
-                .cmp(&b.stamp)
-                .then_with(|| a.to_json().cmp(&b.to_json()))
-        })
+    /// The loc a node uses, from every raw value stored for it (Automerge keeps all of
+    /// a conflict's values). The winner is chosen by stamp **before** anything else is
+    /// parsed, so a value this build cannot read still wins if its stamp is highest —
+    /// and then the result is [`LocRead::Unreadable`], never the best value this build
+    /// happens to understand. Falling back silently would show a node where a newer
+    /// device no longer has it, and let this build's next write clobber that move.
+    ///
+    /// Ranking: the stamp's counter (any size) and actor, read leniently; a value with
+    /// no readable stamp ranks below every value with one. Ties fall back to the raw
+    /// text, so the choice is the same everywhere.
+    pub fn read<'a>(raw: impl IntoIterator<Item = &'a str>) -> LocRead {
+        let winner = raw
+            .into_iter()
+            .max_by(|a, b| raw_rank(a).cmp(&raw_rank(b)).then_with(|| a.cmp(b)));
+        match winner {
+            None => LocRead::Missing,
+            Some(raw) => match Loc::from_json(raw) {
+                Some(loc) => LocRead::Readable(loc),
+                None => LocRead::Unreadable,
+            },
+        }
     }
+
+    /// The counter of a raw stored value, if it has a readable one no higher than
+    /// [`MAX_COUNTER`] — even when the rest of the value is unreadable. A writer's next
+    /// counter must outrank these too.
+    pub fn raw_counter(raw: &str) -> Option<u64> {
+        raw_rank(raw)
+            .map(|(counter, _)| counter)
+            .filter(|c| *c <= MAX_COUNTER)
+    }
+
+}
+
+/// What [`Loc::read`] made of a node's stored values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocRead {
+    /// Nothing stored.
+    Missing,
+    /// The winning value cannot be read.
+    Unreadable,
+    Readable(Loc),
+}
+
+/// `(counter, actor)` read leniently from a raw loc value: as much of the stamp as can
+/// be made out, whatever the rest says. A counter beyond `u64` ranks as `u64::MAX`.
+fn raw_rank(raw: &str) -> Option<(u64, String)> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let stamp = value.get("stamp")?;
+    let counter = stamp.get("counter")?;
+    let counter = counter
+        .as_u64()
+        .or_else(|| counter.as_f64().filter(|f| *f >= 0.0).map(|_| u64::MAX))?;
+    let actor = stamp
+        .get("actor")
+        .and_then(|a| a.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Some((counter, actor))
 }
 
 // ── Records ──────────────────────────────────────────────────────────────────
@@ -331,6 +429,10 @@ pub struct NodeRecord {
     pub facets: Facets,
     /// `None` when the stored loc is missing or unreadable: the node is then an orphan.
     pub loc: Option<Loc>,
+    /// The winning stored loc exists but cannot be read ([`LocRead::Unreadable`]):
+    /// `loc` is `None`, and the node is recovered as
+    /// [`Recovery::UnreadableLocation`] rather than [`Recovery::NoLocation`].
+    pub loc_unreadable: bool,
 }
 
 impl NodeRecord {
@@ -346,7 +448,17 @@ impl NodeRecord {
             body: None,
             facets: Facets::default(),
             loc: None,
+            loc_unreadable: false,
         }
+    }
+
+    /// Set the loc from what [`Loc::read`] made of the stored values.
+    pub fn set_loc(&mut self, read: LocRead) {
+        (self.loc, self.loc_unreadable) = match read {
+            LocRead::Missing => (None, false),
+            LocRead::Unreadable => (None, true),
+            LocRead::Readable(loc) => (Some(loc), false),
+        };
     }
 }
 
@@ -384,6 +496,13 @@ pub enum Recovery {
     InvalidParent,
     /// Its move was undone and `prev` was gone or would also have made a cycle.
     NoFallback,
+    /// Its winning loc cannot be read by this build (a newer format, or damage). It is
+    /// shown at the notes root, and this build refuses to move or delete it so that it
+    /// cannot overwrite a placement it does not understand.
+    UnreadableLocation,
+    /// It would have sat deeper than [`MAX_DEPTH`]; it was cut loose to its branch's
+    /// top (the notes root, or the trash for a deleted subtree).
+    TooDeep,
 }
 
 /// The materialised project tree. Build it with [`materialize`].
@@ -393,6 +512,8 @@ pub struct Tree {
     children: BTreeMap<NodeId, Vec<NodeId>>,
     undone: Vec<UndoneMove>,
     recovered: BTreeMap<NodeId, Recovery>,
+    /// Everything whose ancestry reaches [`TRASH_ROOT`].
+    deleted: BTreeSet<NodeId>,
 }
 
 /// One step of reading order: a node's title, then (if it has one) its body.
@@ -415,6 +536,14 @@ pub enum MoveRefusal {
     IntoItself,
     /// A node cannot move under its own descendant.
     IntoOwnSubtree,
+    /// The new parent is deleted (in the trash).
+    ParentDeleted,
+    /// The trash is reached by deleting, not by moving.
+    IntoTrash,
+    /// The node's stored loc is unreadable here ([`Recovery::UnreadableLocation`]).
+    UnreadableLocation,
+    /// The node, or its subtree, would sit deeper than [`MAX_DEPTH`].
+    TooDeep,
 }
 
 impl fmt::Display for MoveRefusal {
@@ -426,16 +555,30 @@ impl fmt::Display for MoveRefusal {
             MoveRefusal::NotAManuscript => "only manuscripts sit at the top",
             MoveRefusal::IntoItself => "a node cannot be its own parent",
             MoveRefusal::IntoOwnSubtree => "a node cannot move into its own subtree",
+            MoveRefusal::ParentDeleted => "the new parent is deleted",
+            MoveRefusal::IntoTrash => "the trash is reached by deleting",
+            MoveRefusal::UnreadableLocation => {
+                "the node's location was written by a newer version and cannot be changed here"
+            }
+            MoveRefusal::TooDeep => "the tree would be too deep",
         })
     }
 }
 
 impl Tree {
-    /// Every placed node, by id.
+    /// Every placed node, by id — deleted ones included (see [`Tree::is_deleted`]).
     pub fn nodes(&self) -> impl Iterator<Item = &Placed> {
         self.nodes.values()
     }
 
+    /// Every node that is not deleted.
+    pub fn live_nodes(&self) -> impl Iterator<Item = &Placed> {
+        self.nodes
+            .values()
+            .filter(|p| !self.deleted.contains(&p.record.id))
+    }
+
+    /// Every node, deleted ones included.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -452,8 +595,19 @@ impl Tree {
         self.nodes.get(id).map(|p| &p.record)
     }
 
+    /// Whether `id` is a node at all, deleted or not.
     pub fn contains(&self, id: &str) -> bool {
         self.nodes.contains_key(id)
+    }
+
+    /// Whether `id` is a node that is not deleted.
+    pub fn is_live(&self, id: &str) -> bool {
+        self.nodes.contains_key(id) && !self.deleted.contains(id)
+    }
+
+    /// Whether `id` is deleted: its materialised ancestry reaches [`TRASH_ROOT`].
+    pub fn is_deleted(&self, id: &str) -> bool {
+        self.deleted.contains(id)
     }
 
     /// `parent`'s children in order. `parent` may be a node or a virtual root.
@@ -461,7 +615,7 @@ impl Tree {
         self.children.get(parent).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// The manuscript roots, in order.
+    /// The manuscript roots, in order (deleted ones are in the trash, not here).
     pub fn manuscripts(&self) -> &[NodeId] {
         self.children(MANUSCRIPTS_ROOT)
     }
@@ -469,6 +623,11 @@ impl Tree {
     /// The top-level notes, in order.
     pub fn top_notes(&self) -> &[NodeId] {
         self.children(NOTES_ROOT)
+    }
+
+    /// The deleted nodes the trash holds directly (each with its subtree), in order.
+    pub fn trash(&self) -> &[NodeId] {
+        self.children(TRASH_ROOT)
     }
 
     pub fn parent(&self, id: &str) -> Option<&NodeId> {
@@ -490,18 +649,25 @@ impl Tree {
         out
     }
 
-    /// The manuscript root `id` belongs to (itself, for a root), or [`NOTES_ROOT`].
+    /// The virtual root `id`'s branch hangs from.
+    fn top(&self, id: &str) -> Option<&NodeId> {
+        let mut at = self.parent(id)?;
+        while !at.is_reserved() {
+            at = self.parent(at.as_str())?;
+        }
+        Some(at)
+    }
+
+    /// The manuscript root `id` belongs to (itself, for a root), [`NOTES_ROOT`] for a
+    /// note, [`TRASH_ROOT`] for a deleted node.
     pub fn root_of(&self, id: &str) -> Option<NodeId> {
         let placed = self.nodes.get(id)?;
         if placed.parent.as_str() == MANUSCRIPTS_ROOT {
             return Some(placed.record.id.clone());
         }
-        match self.ancestry(id).last() {
-            Some(top)
-                if self.parent(top.as_str()).map(NodeId::as_str) == Some(MANUSCRIPTS_ROOT) =>
-            {
-                Some(top.clone())
-            }
+        match self.top(id).map(NodeId::as_str) {
+            Some(TRASH_ROOT) => Some(NodeId::trash_root()),
+            Some(MANUSCRIPTS_ROOT) => self.ancestry(id).last().cloned(),
             _ => Some(NodeId::notes_root()),
         }
     }
@@ -514,14 +680,32 @@ impl Tree {
             return Some(0);
         }
         let ancestry = self.ancestry(id);
-        let in_manuscript = ancestry.last().is_some_and(|top| {
-            self.parent(top.as_str()).map(NodeId::as_str) == Some(MANUSCRIPTS_ROOT)
-        });
+        let in_manuscript = self.top(id).map(NodeId::as_str) == Some(MANUSCRIPTS_ROOT);
         Some(if in_manuscript {
             ancestry.len()
         } else {
             ancestry.len() + 1
         })
+    }
+
+    /// Levels below the virtual roots: 1 for a manuscript root or a top-level note.
+    /// What [`MAX_DEPTH`] caps.
+    pub fn level(&self, id: &str) -> Option<usize> {
+        self.nodes.get(id).map(|_| self.ancestry(id).len() + 1)
+    }
+
+    /// Levels in `id`'s subtree, itself included (1 for a leaf).
+    pub fn height(&self, id: &str) -> usize {
+        let mut deepest = 0;
+        let mut stack: Vec<(&NodeId, usize)> = match self.nodes.get(id) {
+            Some(p) => vec![(&p.record.id, 1)],
+            None => return 0,
+        };
+        while let Some((at, h)) = stack.pop() {
+            deepest = deepest.max(h);
+            stack.extend(self.children(at.as_str()).iter().map(|c| (c, h + 1)));
+        }
+        deepest
     }
 
     /// Whether `node` lies strictly below `of`.
@@ -539,21 +723,20 @@ impl Tree {
     /// `id` and everything below it, depth first in sibling order.
     pub fn subtree(&self, id: &str) -> Vec<NodeId> {
         let mut out = Vec::new();
-        if let Some(p) = self.nodes.get(id) {
-            self.preorder(&p.record.id, &mut out);
+        let mut stack: Vec<&NodeId> = match self.nodes.get(id) {
+            Some(p) => vec![&p.record.id],
+            None => return out,
+        };
+        while let Some(at) = stack.pop() {
+            out.push(at.clone());
+            stack.extend(self.children(at.as_str()).iter().rev());
         }
         out
     }
 
-    fn preorder(&self, id: &NodeId, out: &mut Vec<NodeId>) {
-        out.push(id.clone());
-        for child in self.children(id.as_str()) {
-            self.preorder(child, out);
-        }
-    }
-
     /// Whether `id` counts as manuscript text: it is a manuscript root or under one,
-    /// nothing from it up to that root is excluded, and it was not recovered.
+    /// nothing from it up to that root is excluded, and it was not recovered. A deleted
+    /// node never counts (its branch ends in the trash).
     pub fn included(&self, id: &str) -> bool {
         let Some(placed) = self.nodes.get(id) else {
             return false;
@@ -617,7 +800,8 @@ impl Tree {
         &self.undone
     }
 
-    /// Nodes recovered to the notes root, and why.
+    /// Nodes recovered to the notes root (or, for [`Recovery::TooDeep`] in a deleted
+    /// subtree, the trash), and why.
     pub fn recovered(&self) -> &BTreeMap<NodeId, Recovery> {
         &self.recovered
     }
@@ -633,39 +817,57 @@ impl Tree {
             .filter_map(|p| p.record.loc.as_ref().map(|l| &l.stamp))
     }
 
-    /// Keys that put `node` at `index` among `parent`'s children (counted without
-    /// `node` itself), re-keying neighbours only when a tie leaves no room. Returns
-    /// `(node id, key)` pairs to write; `node`'s own entry is always among them.
-    pub fn plan_insert(&self, parent: &str, index: usize, node: &NodeId) -> Vec<(NodeId, PosKey)> {
-        let mut items: Vec<(NodeId, Option<PosKey>)> = self
+    /// The key that puts `node` at `index` among `parent`'s children (counted without
+    /// `node` itself), salted so that no other writer can produce it. Only `node` is
+    /// written: neighbours are never re-keyed.
+    ///
+    /// If the two neighbours at `index` share a key (only a hand-edited document or a
+    /// salt collision makes one), there is no room between them and `node` goes just
+    /// after every sibling holding that key. `None` only when the key would pass
+    /// [`MAX_KEY_LEN`].
+    pub fn plan_insert(
+        &self,
+        parent: &str,
+        index: usize,
+        node: &NodeId,
+        salt: &Salt,
+    ) -> Option<PosKey> {
+        let siblings: Vec<Option<&PosKey>> = self
             .children(parent)
             .iter()
             .filter(|c| *c != node)
-            .map(|c| {
-                (
-                    c.clone(),
-                    self.nodes.get(c.as_str()).and_then(|p| p.pos.clone()),
-                )
-            })
+            .map(|c| self.nodes.get(c.as_str()).and_then(|p| p.pos.as_ref()))
             .collect();
-        let at = index.min(items.len());
-        items.insert(at, (node.clone(), None));
-        plan_order(&items)
-            .into_iter()
-            .map(|(i, key)| (items[i].0.clone(), key))
-            .collect()
+        let at = index.min(siblings.len());
+        let lo = siblings[..at].iter().rev().find_map(|k| *k);
+        let mut hi = siblings[at..].iter().find_map(|k| *k);
+        if let (Some(l), Some(h)) = (lo, hi)
+            && l >= h
+        {
+            hi = siblings[at..].iter().flatten().find(|k| **k > l).copied();
+        }
+        between_unique(lo, hi, salt)
     }
 }
 
 /// Check a move before anything is written. Refuses cycles, moving a manuscript root,
-/// putting a non-manuscript at the top, and unknown nodes or parents.
+/// putting a non-manuscript at the top, moving into the trash or a deleted node,
+/// moving a node whose loc this build cannot read, a tree deeper than [`MAX_DEPTH`],
+/// and unknown nodes or parents. Moving a deleted node to a live parent is allowed:
+/// that restores it there.
 pub fn validate_move(tree: &Tree, node: &str, new_parent: &str) -> Result<(), MoveRefusal> {
     let placed = tree.get(node).ok_or(MoveRefusal::NoSuchNode)?;
+    if placed.record.loc_unreadable {
+        return Err(MoveRefusal::UnreadableLocation);
+    }
     if placed.record.kind == Kind::Manuscript {
         return Err(MoveRefusal::ManuscriptRootsDoNotMove);
     }
     if new_parent == MANUSCRIPTS_ROOT {
         return Err(MoveRefusal::NotAManuscript);
+    }
+    if new_parent == TRASH_ROOT {
+        return Err(MoveRefusal::IntoTrash);
     }
     if new_parent != NOTES_ROOT && !tree.contains(new_parent) {
         return Err(MoveRefusal::NoSuchParent);
@@ -675,6 +877,13 @@ pub fn validate_move(tree: &Tree, node: &str, new_parent: &str) -> Result<(), Mo
     }
     if tree.is_descendant(new_parent, node) {
         return Err(MoveRefusal::IntoOwnSubtree);
+    }
+    if tree.is_deleted(new_parent) {
+        return Err(MoveRefusal::ParentDeleted);
+    }
+    let parent_level = tree.level(new_parent).unwrap_or(0);
+    if parent_level + tree.height(node) > MAX_DEPTH {
+        return Err(MoveRefusal::TooDeep);
     }
     Ok(())
 }
@@ -694,6 +903,23 @@ enum Target {
     Ok,
     Missing,
     Invalid,
+}
+
+/// Would hanging `node` under `under` close a loop, given what is attached so far? Also
+/// `true` when finding out would mean walking more than [`MAX_DEPTH`] levels up: such a
+/// placement is refused like a cycle, which bounds the replay at `O(n · MAX_DEPTH)`.
+fn cycles(parent: &HashMap<NodeId, NodeId>, node: &NodeId, under: &NodeId) -> bool {
+    let mut at = under;
+    for _ in 0..=MAX_DEPTH {
+        if at == node {
+            return true;
+        }
+        match parent.get(at) {
+            Some(p) => at = p,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Build the tree from a set of records. Deterministic and independent of input order;
@@ -722,7 +948,7 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
     let mut recovered: BTreeMap<NodeId, Recovery> = BTreeMap::new();
 
     let target = |id: &NodeId| -> Target {
-        if id.as_str() == NOTES_ROOT {
+        if id.as_str() == NOTES_ROOT || id.as_str() == TRASH_ROOT {
             Target::Ok
         } else if id.is_reserved() || id.0.is_empty() {
             Target::Invalid
@@ -732,23 +958,23 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
             Target::Missing
         }
     };
-    // Would hanging `node` under `under` close a loop, given what is attached so far?
-    fn cycles(parent: &HashMap<NodeId, NodeId>, node: &NodeId, under: &NodeId) -> bool {
-        let mut at = under;
-        loop {
-            if at == node {
-                return true;
-            }
-            match parent.get(at) {
-                Some(p) => at = p,
-                None => return false,
-            }
-        }
-    }
 
-    // Manuscript roots first: they are fixed at the top whatever their loc says.
+    // Manuscript roots first: they are fixed at the top (or in the trash) whatever
+    // else their loc says.
     for record in live.values().filter(|r| r.kind == Kind::Manuscript) {
-        parent.insert(record.id.clone(), NodeId::manuscripts_root());
+        let trashed = record
+            .loc
+            .as_ref()
+            .is_some_and(|l| l.parent.as_str() == TRASH_ROOT);
+        let top = if trashed {
+            NodeId::trash_root()
+        } else {
+            NodeId::manuscripts_root()
+        };
+        parent.insert(record.id.clone(), top);
+        // A manuscript root whose loc is unreadable stays at the top (its only other
+        // home is the trash, and nothing here can tell); `loc_unreadable` on its record
+        // is the flag, and writers refuse to move or delete it.
         pos.insert(
             record.id.clone(),
             record.loc.as_ref().map(|l| l.pos.clone()),
@@ -771,7 +997,12 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
         let Some(loc) = &record.loc else {
             parent.insert(id.clone(), NodeId::notes_root());
             pos.insert(id.clone(), None);
-            recovered.insert(id.clone(), Recovery::NoLocation);
+            let why = if record.loc_unreadable {
+                Recovery::UnreadableLocation
+            } else {
+                Recovery::NoLocation
+            };
+            recovered.insert(id.clone(), why);
             continue;
         };
         let lost = match target(&loc.parent) {
@@ -780,8 +1011,8 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
             Target::Ok => None,
         };
         if let Some(why) = lost {
-            // An orphan: its parent is gone. Recovered to the notes root, not to
-            // `prev` — the place it was moved *to* no longer exists, so it is shown as
+            // An orphan: its parent does not exist. Recovered to the notes root, not to
+            // `prev` — the place it was moved *to* is not there, so it is shown as
             // recovered rather than quietly put back somewhere.
             parent.insert(id.clone(), NodeId::notes_root());
             pos.insert(id.clone(), Some(loc.pos.clone()));
@@ -839,12 +1070,73 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
     }
     undone.sort_by(|a, b| a.node.cmp(&b.node));
 
+    let sort_key = |id: &NodeId, pos: &HashMap<NodeId, Option<PosKey>>| {
+        (pos.get(id).cloned().flatten(), id.clone())
+    };
     let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for id in live.keys() {
+        let under = parent.get(id).cloned().unwrap_or_else(NodeId::notes_root);
+        children.entry(under).or_default().push(id.clone());
+    }
+    for kids in children.values_mut() {
+        kids.sort_by_cached_key(|id| sort_key(id, &pos));
+    }
+
+    // Depth: walk down from the virtual roots, cutting anything below MAX_DEPTH loose to
+    // its branch's top. The replay is acyclic, so every node is reached exactly once.
+    let mut cut: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut deleted: BTreeSet<NodeId> = BTreeSet::new();
+    for top in [MANUSCRIPTS_ROOT, NOTES_ROOT, TRASH_ROOT] {
+        let home = if top == TRASH_ROOT {
+            NodeId::trash_root()
+        } else {
+            NodeId::notes_root()
+        };
+        let mut queue: VecDeque<(NodeId, usize)> = children
+            .get(top)
+            .into_iter()
+            .flatten()
+            .map(|c| (c.clone(), 1))
+            .collect();
+        while let Some((id, level)) = queue.pop_front() {
+            let level = if level > MAX_DEPTH {
+                cut.push((id.clone(), home.clone()));
+                1
+            } else {
+                level
+            };
+            if top == TRASH_ROOT {
+                deleted.insert(id.clone());
+            }
+            queue.extend(
+                children
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (c.clone(), level + 1)),
+            );
+        }
+    }
+    for (id, home) in cut {
+        if let Some(old) = parent.insert(id.clone(), home.clone())
+            && let Some(kids) = children.get_mut(&old)
+        {
+            kids.retain(|k| *k != id);
+        }
+        children.entry(home).or_default().push(id.clone());
+        recovered.insert(id, Recovery::TooDeep);
+    }
+    for top in [NOTES_ROOT, TRASH_ROOT] {
+        if let Some(kids) = children.get_mut(top) {
+            kids.sort_by_cached_key(|id| sort_key(id, &pos));
+        }
+    }
+    children.retain(|_, kids| !kids.is_empty());
+
     let mut nodes: BTreeMap<NodeId, Placed> = BTreeMap::new();
     for (id, record) in live {
         let under = parent.remove(&id).unwrap_or_else(NodeId::notes_root);
         let at = pos.remove(&id).flatten();
-        children.entry(under.clone()).or_default().push(id.clone());
         nodes.insert(
             id,
             Placed {
@@ -854,18 +1146,13 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
             },
         );
     }
-    for kids in children.values_mut() {
-        kids.sort_by(|a, b| {
-            let (pa, pb) = (&nodes[a].pos, &nodes[b].pos);
-            pa.cmp(pb).then_with(|| a.cmp(b))
-        });
-    }
 
     Tree {
         nodes,
         children,
         undone,
         recovered,
+        deleted,
     }
 }
 

@@ -2,21 +2,28 @@
 //! Automerge documents.
 //!
 //! - **Convergence:** 3–5 replicas apply random interleaved concurrent operations
-//!   (create, move, rename, delete, exclude), sync in random partial pairs, then merge
+//!   (create, move, rename, delete, restore, exclude, crossed moves, a delete racing a
+//!   move out of the deleted subtree), sync in random partial pairs, then merge
 //!   everything in random orders. Every replica materialises the identical tree, every
-//!   live node appears exactly once, and there are no cycles.
+//!   node ever created appears exactly once (nothing is ever lost: deleted nodes are in
+//!   the trash), and there are no cycles.
 //! - **Round trip:** `legacy_view(project_from_book(b)) == b` for generated books of
-//!   every shape today's code produces.
-//! - **Adapter equivalence:** random sequences of today's edits on a flat book give the
-//!   same book whether applied directly or through `apply_legacy_edit`.
+//!   every shape today's code produces; damaged books are repaired with every titled
+//!   chapter and note kept and exactly the changes made reported.
+//! - **Adapter equivalence:** random sequences of today's edits on a flat book
+//!   (including restoring an earlier version) give the same book whether applied
+//!   directly or through `apply_legacy_edit`.
 //!
 //! Case counts are modest so `cargo test` stays quick; `PROPTEST_CASES=N` overrides
 //! every one of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use plotweb_crdt::project::{DropReason, MigrationFix, legacy_anomalies};
+
 use plotweb_common::tree::{
-    Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, Tree,
+    Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, TRASH_ROOT,
+    Tree,
 };
 use plotweb_common::{
     LinkTarget, NoteLink, NoteLinks, RelativeTime, TimePoint, TimeRelation, TimeSpan,
@@ -264,8 +271,10 @@ proptest! {
 
     #[test]
     fn every_book_round_trips(b in book()) {
-        let (mut project, dropped) = project_from_book(BOOK, &b).expect("a well-formed book migrates");
-        prop_assert!(dropped.is_empty(), "{dropped:?}");
+        let m = project_from_book(BOOK, &b).expect("a well-formed book migrates");
+        prop_assert!(m.fixes.is_empty(), "{:?}", m.fixes);
+        prop_assert_eq!(&m.book, &b);
+        let mut project = m.project;
         prop_assert_eq!(&legacy_view(&project), &b);
         prop_assert_eq!(check_legacy(&project), Ok(()));
         let reloaded = Project::load(&project.save()).unwrap();
@@ -279,6 +288,224 @@ proptest! {
         for id in b.note_titles.keys() {
             prop_assert!(!tree.included(id));
         }
+    }
+}
+
+// ── Damaged books ────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+enum Damage {
+    /// Repeat a chapter's listing somewhere.
+    DuplicateChapter(Index, Index),
+    /// File a ghost id in some list.
+    Ghost(Index, Index),
+    /// File a chapter's id in some list.
+    ChapterAsNote(Index, Index, Index),
+    /// File an existing note a second time in some list.
+    FileTwice(Index, Index, Index),
+    /// Remove a note from its list (it is then filed nowhere, its children with it).
+    Unfile(Index),
+    /// Give a ghost parent a child list holding a note.
+    UnderGhost(Index),
+    /// Give a chapter a child list holding a note.
+    UnderChapter(Index, Index),
+    /// Close a loop: a note's list gets one of its ancestors (or itself).
+    Loop(Index, Index),
+    /// An empty child list.
+    EmptyList(Index),
+    /// Stray metadata for an id that is not a note.
+    Stray(Index),
+}
+
+fn damage() -> impl Strategy<Value = Damage> {
+    let i = any::<Index>;
+    prop_oneof![
+        (i(), i()).prop_map(|(a, b)| Damage::DuplicateChapter(a, b)),
+        (i(), i()).prop_map(|(a, b)| Damage::Ghost(a, b)),
+        (i(), i(), i()).prop_map(|(a, b, c)| Damage::ChapterAsNote(a, b, c)),
+        (i(), i(), i()).prop_map(|(a, b, c)| Damage::FileTwice(a, b, c)),
+        i().prop_map(Damage::Unfile),
+        i().prop_map(Damage::UnderGhost),
+        (i(), i()).prop_map(|(a, b)| Damage::UnderChapter(a, b)),
+        (i(), i()).prop_map(|(a, b)| Damage::Loop(a, b)),
+        i().prop_map(Damage::EmptyList),
+        i().prop_map(Damage::Stray),
+    ]
+}
+
+/// Every child list of `b`, keyed `None` for the root.
+fn lists(b: &BookStructure) -> BTreeMap<Option<String>, Vec<String>> {
+    let mut out: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    out.insert(None, b.root_order.clone());
+    for (p, kids) in &b.children {
+        out.insert(Some(p.clone()), kids.clone());
+    }
+    out
+}
+
+fn list_of<'a>(b: &'a mut BookStructure, parent: &Option<String>) -> &'a mut Vec<String> {
+    match parent {
+        None => &mut b.root_order,
+        Some(p) => b.children.entry(p.clone()).or_default(),
+    }
+}
+
+fn insert(b: &mut BookStructure, parent: &Option<String>, at: &Index, id: String) {
+    let list = list_of(b, parent);
+    let at = at.index(list.len() + 1);
+    list.insert(at, id);
+}
+
+fn apply_damage(b: &mut BookStructure, d: &Damage, k: usize) {
+    let notes: Vec<String> = b.note_titles.keys().cloned().collect();
+    let chapters: Vec<String> = b.chapters.iter().map(|(c, _)| c.clone()).collect();
+    let parents: Vec<Option<String>> = lists(b).into_keys().collect();
+    match d {
+        Damage::DuplicateChapter(c, at) if !chapters.is_empty() => {
+            let c = c.get(&b.chapters).clone();
+            let at = at.index(b.chapters.len() + 1);
+            b.chapters.insert(at, (c.0, format!("{} (dup)", c.1)));
+        }
+        Damage::Ghost(p, at) => insert(b, p.get(&parents), at, format!("ghost{k}")),
+        Damage::ChapterAsNote(c, p, at) if !chapters.is_empty() => {
+            insert(b, p.get(&parents), at, c.get(&chapters).clone())
+        }
+        Damage::FileTwice(n, p, at) if !notes.is_empty() => {
+            insert(b, p.get(&parents), at, n.get(&notes).clone())
+        }
+        Damage::Unfile(n) if !notes.is_empty() => {
+            let n = n.get(&notes);
+            b.root_order.retain(|x| x != n);
+            for kids in b.children.values_mut() {
+                kids.retain(|x| x != n);
+            }
+        }
+        Damage::UnderGhost(n) if !notes.is_empty() => {
+            b.children.insert(format!("ghostparent{k}"), vec![n.get(&notes).clone()]);
+        }
+        Damage::UnderChapter(c, n) if !chapters.is_empty() && !notes.is_empty() => {
+            let c = c.get(&chapters).clone();
+            b.children.entry(c).or_default().push(n.get(&notes).clone());
+        }
+        Damage::Loop(n, up) if !notes.is_empty() => {
+            // A note's list gets the note itself or one of its ancestors.
+            let n = n.get(&notes).clone();
+            let mut chain = vec![n.clone()];
+            let mut at = n.clone();
+            while let Some((p, _)) = b.children.iter().find(|(_, kids)| kids.contains(&at)) {
+                if chain.contains(p) {
+                    break;
+                }
+                chain.push(p.clone());
+                at = p.clone();
+            }
+            let target = up.get(&chain).clone();
+            b.children.entry(n).or_default().push(target);
+        }
+        Damage::EmptyList(n) if !notes.is_empty() => {
+            b.children.entry(n.get(&notes).clone()).or_default();
+        }
+        Damage::Stray(n) => {
+            let id = if chapters.is_empty() {
+                format!("stray{k}")
+            } else {
+                n.get(&chapters).clone()
+            };
+            b.note_colors.insert(id, "red".into());
+        }
+        _ => {}
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(128)))]
+
+    /// Damaged books (every repairable anomaly, combined at random) migrate with every
+    /// titled chapter and note kept, and the report accounts for exactly the
+    /// difference between what went in and what came out.
+    #[test]
+    fn damaged_books_are_repaired_without_losing_anything(
+        start in book(),
+        damages in prop::collection::vec(damage(), 1..8),
+    ) {
+        let mut b = start;
+        for (k, d) in damages.iter().enumerate() {
+            apply_damage(&mut b, d, k);
+        }
+        let m = project_from_book(BOOK, &b).expect("repairable");
+        let fixed = &m.book;
+        prop_assert_eq!(&legacy_view(&m.project), fixed);
+        prop_assert!(legacy_anomalies(fixed, BOOK).is_empty(), "{:?}", legacy_anomalies(fixed, BOOK));
+        prop_assert!(m.project.tree().recovered().is_empty());
+
+        // Nothing titled is lost.
+        prop_assert_eq!(&fixed.note_titles, &b.note_titles);
+        let mut first: Vec<(String, String)> = Vec::new();
+        for c in &b.chapters {
+            if !first.iter().any(|f| f.0 == c.0) {
+                first.push(c.clone());
+            }
+        }
+        prop_assert_eq!(&fixed.chapters, &first, "each chapter once, first listing");
+
+        // The report is exactly the difference.
+        let dup_chapters = b.chapters.len() - first.len();
+        let reported_dups = m.fixes.iter().filter(|f| matches!(f, MigrationFix::DroppedDuplicateChapter(_))).count();
+        prop_assert_eq!(reported_dups, dup_chapters);
+        let refiled: Vec<String> = m.fixes.iter().filter_map(|f| match f {
+            MigrationFix::Refiled(id) => Some(id.clone()),
+            _ => None,
+        }).collect();
+        let before = lists(&b);
+        let after = lists(fixed);
+        let mut dropped: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+        for f in &m.fixes {
+            if let MigrationFix::DroppedEntry { parent, id, why } = f {
+                dropped.entry(parent.clone()).or_default().push(id.clone());
+                if *why == DropReason::ParentNotANote {
+                    prop_assert!(parent.as_ref().is_some_and(|p| !b.note_titles.contains_key(p)));
+                }
+            }
+        }
+        for (parent, list) in &before {
+            // Each list's survivors, in order, plus its reported drops, is the list.
+            let kept: Vec<String> = after.get(parent).cloned().unwrap_or_default();
+            let kept: Vec<String> = if parent.is_none() {
+                kept[..kept.len() - refiled.len()].to_vec()
+            } else {
+                kept
+            };
+            let mut rebuilt_drops: Vec<String> = Vec::new();
+            let mut survivors = kept.iter().peekable();
+            for id in list {
+                if survivors.peek() == Some(&id) {
+                    survivors.next();
+                } else {
+                    rebuilt_drops.push(id.clone());
+                }
+            }
+            prop_assert!(survivors.next().is_none(), "{parent:?}: survivors are a subsequence");
+            let mut reported = dropped.remove(parent).unwrap_or_default();
+            reported.sort();
+            rebuilt_drops.sort();
+            prop_assert_eq!(reported, rebuilt_drops, "drops from {:?}", parent);
+        }
+        prop_assert!(dropped.is_empty(), "drops reported for lists that do not exist: {dropped:?}");
+        // The root's tail is exactly the re-filed notes, in report order.
+        let root = &fixed.root_order;
+        prop_assert_eq!(&root[root.len() - refiled.len()..], refiled.as_slice());
+        let empties = b.children.values().filter(|k| k.is_empty()).count();
+        prop_assert_eq!(
+            m.fixes.iter().filter(|f| matches!(f, MigrationFix::DroppedEmptyChildList(_))).count(),
+            empties
+        );
+        let strays = m.fixes.iter().filter(|f| matches!(f, MigrationFix::DroppedStrayMetadata { .. })).count();
+        let stray_now = b.note_colors.keys().filter(|id| !b.note_titles.contains_key(*id)).count()
+            + b.collapsed.iter().filter(|id| !b.note_titles.contains_key(*id)).count();
+        prop_assert_eq!(strays, stray_now);
+        // Re-migrating the repaired book changes nothing more.
+        let again = project_from_book(BOOK, fixed).unwrap();
+        prop_assert!(again.fixes.is_empty());
     }
 }
 
@@ -309,6 +536,8 @@ enum LegacyOp {
     SetCalendar(Option<String>),
     SetSpanRule(Option<String>),
     SetCover(Option<String>),
+    /// Restore an earlier version of the whole book (what a history restore writes).
+    RestoreVersion(Index),
     Reload,
 }
 
@@ -338,13 +567,19 @@ fn legacy_op() -> impl Strategy<Value = LegacyOp> {
         1 => prop::option::of(text()).prop_map(LegacyOp::SetCalendar),
         1 => prop::option::of(prop::sample::select(vec!["fit".to_string(), "clamp".to_string()])).prop_map(LegacyOp::SetSpanRule),
         1 => prop::option::of(text()).prop_map(LegacyOp::SetCover),
+        2 => i().prop_map(LegacyOp::RestoreVersion),
         1 => Just(LegacyOp::Reload),
     ]
 }
 
 /// Apply one of today's edits to a book the way today's code does (the `BookStructure`
 /// methods the REST routes use), followed by the relink `edit_book_structure` runs.
-fn apply_directly(b: &mut BookStructure, op: &LegacyOp, fresh: &mut usize) {
+fn apply_directly(
+    b: &mut BookStructure,
+    op: &LegacyOp,
+    fresh: &mut usize,
+    history: &[BookStructure],
+) {
     let notes: Vec<String> = b.note_titles.keys().cloned().collect();
     let note = |i: &Index| (!notes.is_empty()).then(|| i.get(&notes).clone());
     let mut new_id = |prefix: &str| {
@@ -461,6 +696,7 @@ fn apply_directly(b: &mut BookStructure, op: &LegacyOp, fresh: &mut usize) {
         LegacyOp::SetCalendar(c) => b.calendar_json = c.clone(),
         LegacyOp::SetSpanRule(r) => b.span_rule = r.clone(),
         LegacyOp::SetCover(c) => b.cover_ref = c.clone(),
+        LegacyOp::RestoreVersion(v) if !history.is_empty() => *b = v.get(history).clone(),
         _ => {}
     }
     b.relink_notes();
@@ -474,17 +710,19 @@ proptest! {
         start in book(),
         ops in prop::collection::vec(legacy_op(), 1..30),
     ) {
-        let (mut project, _) = project_from_book(BOOK, &start).unwrap();
+        let mut project = project_from_book(BOOK, &start).unwrap().project;
         let seed = project.save();
         let mut book = start;
         let mut fresh = 0usize;
+        let mut history: Vec<BookStructure> = vec![book.clone()];
         for op in &ops {
             if matches!(op, LegacyOp::Reload) {
                 project = Project::load(&project.save()).unwrap();
                 continue;
             }
             let before = book.clone();
-            apply_directly(&mut book, op, &mut fresh);
+            apply_directly(&mut book, op, &mut fresh, &history);
+            history.push(book.clone());
             let wrote = apply_legacy_edit(&mut project, &before, &book);
             prop_assert!(wrote.is_ok(), "{op:?} refused: {wrote:?}");
             prop_assert_eq!(wrote.unwrap(), before != book, "writes exactly when something changed");
@@ -493,6 +731,14 @@ proptest! {
         let tree = project.tree();
         prop_assert!(tree.undone().is_empty(), "one writer never conflicts with itself: {:?}", tree.undone());
         prop_assert!(tree.recovered().is_empty());
+        // Nothing was ever removed from the document: every id any version had is a
+        // node, live or in the trash.
+        let ids = project.node_ids();
+        for v in &history {
+            for id in v.chapters.iter().map(|(c, _)| c).chain(v.note_titles.keys()) {
+                prop_assert!(ids.contains(id), "{id} was lost");
+            }
+        }
         // A device that only holds the migrated seed catches up by merging.
         let mut device = Project::load(&seed).unwrap();
         device.merge(&mut project).unwrap();
@@ -521,6 +767,9 @@ enum TreeOp {
     Delete {
         node: Index,
     },
+    Restore {
+        node: Index,
+    },
     ToggleExclude {
         node: Index,
     },
@@ -535,6 +784,14 @@ enum Step {
     Sync {
         from: Index,
         to: Index,
+    },
+    /// One replica deletes a node while another, having the same view, moves one of
+    /// its descendants out to the notes root: the descendant must survive.
+    DeleteVsMove {
+        first: Index,
+        second: Index,
+        node: Index,
+        child: Index,
     },
     /// Two replicas each move one of a pair under the other — the classic concurrent
     /// cycle, made common rather than left to chance.
@@ -554,12 +811,14 @@ fn step() -> impl Strategy<Value = Step> {
         6 => (i(), i(), 0usize..5).prop_map(|(node, parent, index)| TreeOp::Move { node, parent, index }),
         2 => (i(), "[a-z]{1,6}").prop_map(|(node, title)| TreeOp::Rename { node, title }),
         2 => i().prop_map(|node| TreeOp::Delete { node }),
+        1 => i().prop_map(|node| TreeOp::Restore { node }),
         2 => i().prop_map(|node| TreeOp::ToggleExclude { node }),
     ];
     prop_oneof![
         4 => (i(), op).prop_map(|(replica, op)| Step::Op { replica, op }),
         1 => (i(), i()).prop_map(|(from, to)| Step::Sync { from, to }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, a, b)| Step::Cross { first, second, a, b }),
+        1 => (i(), i(), i(), i()).prop_map(|(first, second, node, child)| Step::DeleteVsMove { first, second, node, child }),
     ]
 }
 
@@ -578,18 +837,19 @@ fn seed() -> Vec<u8> {
     for i in 0..4 {
         b.note_titles.insert(format!("n{i}"), format!("Note {i}"));
     }
-    project_from_book(BOOK, &b).unwrap().0.save()
+    project_from_book(BOOK, &b).unwrap().project.save()
 }
 
 fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
     let tree = p.tree();
     let nodes: Vec<NodeId> = tree
-        .nodes()
+        .live_nodes()
         .filter(|n| n.record.kind == Kind::Node)
         .map(|n| n.record.id.clone())
         .collect();
     let mut parents: Vec<NodeId> = vec![NodeId::notes_root()];
-    parents.extend(tree.nodes().map(|n| n.record.id.clone()));
+    parents.extend(tree.live_nodes().map(|n| n.record.id.clone()));
+    let trashed: Vec<NodeId> = tree.trash().to_vec();
     let node = |i: &Index| (!nodes.is_empty()).then(|| i.get(&nodes).clone());
     // Refusals (a cycle, say) are the local validation doing its job: skip.
     let _ = match op {
@@ -621,8 +881,16 @@ fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
             Some(n) => p.set_fields(&n, |r| r.title = title.clone()),
             None => Ok(()),
         },
-        TreeOp::Delete { node: n } => match node(n) {
-            Some(n) => p.delete_subtree(&n).map(|_| ()),
+        TreeOp::Delete { node: n } => {
+            // Manuscript roots can be deleted too.
+            let all: Vec<NodeId> = tree.live_nodes().map(|n| n.record.id.clone()).collect();
+            match (!all.is_empty()).then(|| n.get(&all)) {
+                Some(n) => p.delete_subtree(n).map(|_| ()),
+                None => Ok(()),
+            }
+        }
+        TreeOp::Restore { node: n } => match (!trashed.is_empty()).then(|| n.get(&trashed)) {
+            Some(n) => p.restore(n).map(|_| ()),
             None => Ok(()),
         },
         TreeOp::ToggleExclude { node: n } => match node(n) {
@@ -632,34 +900,50 @@ fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
     };
 }
 
-/// Every live node exactly once, reachable from a virtual root (so no cycles).
+/// Every node the document holds — and since no key is ever removed, every node ever
+/// created — appears exactly once, reachable from a virtual root (so no cycles); the
+/// deleted ones are exactly those reached from the trash.
 fn check_tree(p: &Project, tree: &Tree) -> Result<(), TestCaseError> {
-    let live: BTreeSet<String> = p.node_ids();
-    prop_assert_eq!(tree.len(), live.len());
+    let all: BTreeSet<String> = p.node_ids();
+    prop_assert_eq!(tree.len(), all.len());
     let mut seen: Vec<String> = Vec::new();
-    let mut stack = vec![NodeId::notes_root(), NodeId::manuscripts_root()];
-    while let Some(at) = stack.pop() {
+    let mut in_trash: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![
+        (NodeId::notes_root(), false),
+        (NodeId::manuscripts_root(), false),
+        (NodeId::trash_root(), true),
+    ];
+    while let Some((at, trashed)) = stack.pop() {
         for child in tree.children(at.as_str()) {
             seen.push(child.0.clone());
-            stack.push(child.clone());
+            if trashed {
+                in_trash.insert(child.0.clone());
+            }
+            stack.push((child.clone(), trashed));
         }
         prop_assert!(
-            seen.len() <= live.len(),
+            seen.len() <= all.len(),
             "reached a node twice: a cycle or a duplicate"
         );
     }
     let unique: BTreeSet<String> = seen.iter().cloned().collect();
     prop_assert_eq!(unique.len(), seen.len(), "no node appears twice");
-    prop_assert_eq!(unique, live, "every live node appears");
+    prop_assert_eq!(unique, all, "every node appears");
     for placed in tree.nodes() {
         let id = placed.record.id.as_str();
-        prop_assert_eq!(
-            placed.parent.as_str() == MANUSCRIPTS_ROOT,
-            placed.record.kind == Kind::Manuscript
-        );
+        let parent = placed.parent.as_str();
+        if placed.record.kind == Kind::Manuscript {
+            prop_assert!(parent == MANUSCRIPTS_ROOT || parent == TRASH_ROOT);
+        } else {
+            prop_assert_ne!(parent, MANUSCRIPTS_ROOT);
+        }
+        prop_assert_eq!(tree.is_deleted(id), in_trash.contains(id));
         if tree.is_recovered(id) {
-            prop_assert_eq!(placed.parent.as_str(), NOTES_ROOT);
+            prop_assert_eq!(parent, NOTES_ROOT);
             prop_assert!(!tree.included(id));
+        }
+        if tree.included(id) {
+            prop_assert!(!tree.is_deleted(id));
         }
     }
     Ok(())
@@ -696,11 +980,50 @@ proptest! {
                     let tree = replicas[r].tree();
                     check_tree(&replicas[r], &tree)?;
                 }
+                Step::DeleteVsMove { first, second, node, child } => {
+                    let (r1, r2) = (first.index(n), second.index(n));
+                    if r1 == r2 {
+                        continue;
+                    }
+                    // Same view on both first, so only these two writes race.
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    let tree = replicas[r1].tree();
+                    let parents: Vec<NodeId> = tree
+                        .live_nodes()
+                        .filter(|p| !tree.children(p.record.id.as_str()).is_empty())
+                        .map(|p| p.record.id.clone())
+                        .collect();
+                    if parents.is_empty() {
+                        continue;
+                    }
+                    let doomed = node.get(&parents).clone();
+                    let below: Vec<NodeId> = tree.subtree(doomed.as_str()).into_iter().skip(1).collect();
+                    let saved = child.get(&below).clone();
+                    replicas[r1].delete_subtree(&doomed).unwrap();
+                    replicas[r2].move_to(&saved, &NodeId::notes_root(), 0).unwrap();
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    for r in [r1, r2] {
+                        let tree = replicas[r].tree();
+                        check_tree(&replicas[r], &tree)?;
+                        prop_assert!(tree.is_deleted(doomed.as_str()));
+                        prop_assert!(tree.is_live(saved.as_str()), "{saved} was moved out of {doomed} and must survive");
+                        prop_assert_eq!(tree.parent(saved.as_str()).map(NodeId::as_str), Some(NOTES_ROOT));
+                        for gone in tree.subtree(doomed.as_str()) {
+                            prop_assert!(tree.is_deleted(gone.as_str()));
+                        }
+                    }
+                }
                 Step::Cross { first, second, a, b } => {
                     let (r1, r2) = (first.index(n), second.index(n));
                     let nodes: Vec<NodeId> = replicas[r1]
                         .tree()
-                        .nodes()
+                        .live_nodes()
                         .filter(|p| p.record.kind == Kind::Node)
                         .map(|p| p.record.id.clone())
                         .collect();
@@ -722,6 +1045,8 @@ proptest! {
             }
         }
 
+        // Everything any replica ever created, to check nothing is lost.
+        let created: BTreeSet<String> = replicas.iter().flat_map(Project::node_ids).collect();
         // Everyone merges everyone else, each in its own order.
         let snapshots: Vec<Vec<u8>> = replicas.iter_mut().map(Project::save).collect();
         let mut finals: Vec<Project> = Vec::new();
@@ -736,6 +1061,7 @@ proptest! {
         }
         let first = finals[0].tree();
         check_tree(&finals[0], &first)?;
+        prop_assert_eq!(&finals[0].node_ids(), &created, "no node is ever lost");
         prop_assert_eq!(first.undone().len(), first.undone().iter().map(|u| &u.node).collect::<BTreeSet<_>>().len());
         for p in &finals[1..] {
             prop_assert_eq!(&p.tree(), &first, "replicas disagree");

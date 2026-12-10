@@ -23,7 +23,14 @@ PlotWeb is a fiction writing web application with a Rust backend (Axum) and a Ru
 tree queries, `validate_move`) and `plotweb-crdt::project` (the `project:{id}` Automerge document,
 `project_from_book`, `legacy_view`, `apply_legacy_edit`) exist for phase P
 (`docs/phase-p-projects.md`) but **nothing calls them yet**: no route, sync path, MCP tool or UI.
-Property tests in `crates/plotweb-common/tests/tree_props.rs` and
+Rules that hold for any future caller: no key under `nodes` is ever deleted (deleting moves the
+node to the `~trash` virtual root; descendants follow in the materialised tree only); every
+written `pos` key is salted with the writer's actor, so a write never re-keys a neighbour; the
+key grammar, `MAX_KEY_LEN`, `MAX_DEPTH` and `MAX_COUNTER` are frozen format; an unreadable
+winning `loc` is flagged (`Recovery::UnreadableLocation`) and never written over;
+`project_from_book` repairs a damaged book (`normalize_book`, every fix reported) and writes a
+deterministic seed (actor from the book id, time 0), but P2 must still create a project once
+and never re-project over an existing one. Property tests in `crates/plotweb-common/tests/tree_props.rs` and
 `crates/plotweb-crdt/tests/project_props.rs` (`PROPTEST_CASES=N` for more cases).
 
 **Database** — SQLite (`plotweb.db`), WAL mode, foreign keys enabled at connection time. Migrations applied at startup from `migrations/*.sql` via `include_str!` in `crates/plotweb-server/src/db.rs`. Migrations are run manually in order (not using sqlx migrate). Five migrations: initial schema → font_settings → git migration → beta readers → pinned commits.

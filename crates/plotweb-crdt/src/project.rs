@@ -25,6 +25,13 @@
 //! The project document has the **same id as its book**, and a migrated book's one
 //! manuscript root has that id too.
 //!
+//! **No key under `nodes` is ever deleted.** Deleting a node moves it to the trash
+//! ([`tree::TRASH_ROOT`]); see [`Project::delete_subtree`]. A deleted key would take
+//! with it every descendant some other device had not yet moved out — Automerge's
+//! delete beats concurrent writes inside the deleted object — so the only way to keep
+//! "descendants that were moved away survive" is to never delete the object. Emptying
+//! the trash is later work (it needs to know every device has caught up).
+//!
 //! # `loc` is one value, and its conflicts are read in full
 //!
 //! A node's parent, position, stamp and previous placement are one JSON string
@@ -33,9 +40,19 @@
 //! leave two conflicting values behind, and Automerge's own pick between them follows
 //! its internal op ids, not our stamps. The tree is replayed in **stamp** order, so the
 //! value a node uses has to be the highest-stamped one: [`Project::records`] reads every
-//! conflicting value (`get_all`) and takes [`Loc::latest`]. The other fields are plain
-//! last-writer-wins registers; Automerge's winner for them is already the same on every
-//! replica and nothing else depends on which one it is, so they are read normally.
+//! conflicting value (`get_all`) and picks with [`Loc::read`], which ranks by stamp
+//! *before* parsing the rest, so a newer build's value this one cannot read is flagged
+//! ([`tree::Recovery::UnreadableLocation`]) instead of quietly replaced by an older one.
+//! The other fields are plain last-writer-wins registers; Automerge's winner for them is
+//! already the same on every replica and nothing else depends on which one it is, so
+//! they are read normally.
+//!
+//! # Positions a replica writes are unique
+//!
+//! Every position key this module writes on a device's behalf ends in that device's
+//! [`Salt`] (from its actor id), so two devices inserting into the same gap offline
+//! never produce equal keys, and no write ever re-keys a neighbour: a node's `loc` is
+//! written only when that node is moved, created or deleted. See [`tree::pos`].
 //!
 //! # Facets need no tombstones here
 //!
@@ -53,12 +70,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use automerge::transaction::Transactable;
-use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc};
+use automerge::transaction::{CommitOptions, Transactable};
+use automerge::{ActorId, AutoCommit, ObjId, ObjType, ROOT, ReadDoc};
+use sha2::{Digest, Sha256};
 
 use plotweb_common::tree::{
-    self, Facets, Kind, Loc, MANUSCRIPTS_ROOT, ManuscriptMeta, MoveRefusal, NOTES_ROOT, NodeId,
-    NodeRecord, Numbering, PosKey, Prev, Role, Stamp, Tree,
+    self, Facets, Kind, Loc, MANUSCRIPTS_ROOT, MAX_DEPTH, ManuscriptMeta, MoveRefusal, NOTES_ROOT,
+    NodeId, NodeRecord, Numbering, PosKey, Prev, Role, Salt, Stamp, TRASH_ROOT, Tree,
 };
 use plotweb_common::{NoteLinks, RelativeTime, TimeSpan};
 
@@ -103,6 +121,13 @@ pub enum ProjectError {
     Move(MoveRefusal),
     /// [`Project::set_fields`] may not change a node's id, kind or loc.
     FixedField(&'static str),
+    /// The node is deleted (in the trash); restore it first.
+    Deleted(NodeId),
+    /// [`Project::restore`]: the node is not one the trash holds directly.
+    NotInTrash(NodeId),
+    /// No position key fits there without passing `MAX_KEY_LEN` (thousands of inserts
+    /// at exactly one spot). A later slice can add an explicit respacing write.
+    NoRoom,
 }
 
 impl fmt::Display for ProjectError {
@@ -115,6 +140,9 @@ impl fmt::Display for ProjectError {
             ProjectError::IdInUse(id) => write!(f, "{id} is already a node"),
             ProjectError::Move(why) => write!(f, "{why}"),
             ProjectError::FixedField(field) => write!(f, "a node's {field} cannot be edited"),
+            ProjectError::Deleted(id) => write!(f, "{id} is deleted"),
+            ProjectError::NotInTrash(id) => write!(f, "{id} is not in the trash"),
+            ProjectError::NoRoom => write!(f, "no room for a position there"),
         }
     }
 }
@@ -133,11 +161,15 @@ pub struct Project {
 }
 
 impl Project {
-    /// An empty project: metadata, no manuscripts, no nodes.
+    /// An empty project: metadata, no manuscripts, no nodes. Writes as a fresh random
+    /// actor.
     pub fn new(meta: &ProjectMeta) -> Project {
-        let mut project = Project {
-            doc: AutoCommit::new(),
-        };
+        Project::with_doc(AutoCommit::new(), meta)
+    }
+
+    /// `doc` (fresh) with the skeleton every project has, and `meta`.
+    fn with_doc(doc: AutoCommit, meta: &ProjectMeta) -> Project {
+        let mut project = Project { doc };
         // Fresh maps on a fresh document cannot fail.
         let _ = project.doc.put(ROOT, "schema", PROJECT_SCHEMA);
         for (section, kind) in [
@@ -181,6 +213,11 @@ impl Project {
         self.doc.get_actor().to_hex_string()
     }
 
+    /// The tail of every position key this replica writes.
+    pub fn salt(&self) -> Salt {
+        Salt::from_actor(&self.actor())
+    }
+
     // ── Reading ──────────────────────────────────────────────────────────────
 
     pub fn meta(&self) -> ProjectMeta {
@@ -199,7 +236,7 @@ impl Project {
         }
     }
 
-    /// Every manuscript's settings, by root id.
+    /// Every manuscript's settings, by root id (a deleted manuscript's are kept).
     pub fn manuscripts(&self) -> BTreeMap<NodeId, ManuscriptMeta> {
         let mut out = BTreeMap::new();
         let Some(all) = get_obj(&self.doc, &ROOT, "manuscripts") else {
@@ -234,14 +271,17 @@ impl Project {
         tree::materialize(self.records())
     }
 
-    /// Every id the `nodes` map holds.
+    /// Every id the `nodes` map holds — deleted nodes included, since no key is ever
+    /// removed.
     pub fn node_ids(&self) -> BTreeSet<String> {
         get_obj(&self.doc, &ROOT, "nodes")
             .map(|nodes| self.doc.keys(&nodes).collect())
             .unwrap_or_default()
     }
 
-    /// The highest stamp counter anywhere in the document, conflicting values included.
+    /// The highest stamp counter anywhere in the document: every conflicting value, and
+    /// the counter of a value whose other parts are unreadable. Counters past
+    /// [`tree::MAX_COUNTER`] are not counted (they are unreadable).
     fn max_counter(&self) -> u64 {
         let Some(nodes) = get_obj(&self.doc, &ROOT, "nodes") else {
             return 0;
@@ -249,8 +289,8 @@ impl Project {
         self.doc
             .keys(&nodes)
             .filter_map(|key| get_obj(&self.doc, &nodes, &key))
-            .flat_map(|obj| all_locs(&self.doc, &obj))
-            .map(|loc| loc.stamp.counter)
+            .flat_map(|obj| raw_locs(&self.doc, &obj))
+            .filter_map(|raw| Loc::raw_counter(&raw))
             .max()
             .unwrap_or(0)
     }
@@ -258,7 +298,7 @@ impl Project {
     /// The stamp this replica's next placement write gets.
     pub fn next_stamp(&self) -> Stamp {
         Stamp {
-            counter: self.max_counter() + 1,
+            counter: tree::next_counter(self.max_counter()),
             actor: self.actor(),
         }
     }
@@ -345,7 +385,7 @@ impl Project {
 
     /// Create a node under `parent` at `pos`. Its `loc` is ignored and written fresh.
     /// A manuscript root must go under [`MANUSCRIPTS_ROOT`]; anything else under the
-    /// notes root or an existing node.
+    /// notes root or a live (not deleted) node, no deeper than [`MAX_DEPTH`].
     pub fn create_node(
         &mut self,
         mut record: NodeRecord,
@@ -353,16 +393,24 @@ impl Project {
         pos: PosKey,
     ) -> Result<Loc, ProjectError> {
         self.check_new_id(&record.id)?;
-        let placement_ok = match record.kind {
-            Kind::Manuscript => parent.as_str() == MANUSCRIPTS_ROOT,
-            Kind::Node => parent.as_str() == NOTES_ROOT || self.tree().contains(parent.as_str()),
+        let tree = self.tree();
+        let refusal = match record.kind {
+            Kind::Manuscript if parent.as_str() != MANUSCRIPTS_ROOT => {
+                Some(MoveRefusal::ManuscriptRootsDoNotMove)
+            }
+            Kind::Manuscript => None,
+            Kind::Node if parent.as_str() == MANUSCRIPTS_ROOT => Some(MoveRefusal::NotAManuscript),
+            Kind::Node if parent.as_str() == TRASH_ROOT => Some(MoveRefusal::IntoTrash),
+            Kind::Node if parent.as_str() == NOTES_ROOT => None,
+            Kind::Node if !tree.contains(parent.as_str()) => Some(MoveRefusal::NoSuchParent),
+            Kind::Node if tree.is_deleted(parent.as_str()) => Some(MoveRefusal::ParentDeleted),
+            Kind::Node if tree.level(parent.as_str()).unwrap_or(0) >= MAX_DEPTH => {
+                Some(MoveRefusal::TooDeep)
+            }
+            Kind::Node => None,
         };
-        if !placement_ok {
-            return Err(ProjectError::Move(match record.kind {
-                Kind::Manuscript => MoveRefusal::ManuscriptRootsDoNotMove,
-                Kind::Node if parent.as_str() == MANUSCRIPTS_ROOT => MoveRefusal::NotAManuscript,
-                Kind::Node => MoveRefusal::NoSuchParent,
-            }));
+        if let Some(why) = refusal {
+            return Err(ProjectError::Move(why));
         }
         let loc = Loc {
             parent: parent.clone(),
@@ -371,30 +419,27 @@ impl Project {
             prev: None,
         };
         record.loc = Some(loc.clone());
+        record.loc_unreadable = false;
         self.write_new(&record)?;
         Ok(loc)
     }
 
-    /// Create a node at `index` among `parent`'s children, re-keying neighbours only if
-    /// a tie leaves no room.
+    /// Create a node at `index` among `parent`'s children, as one change. Only the new
+    /// node is written; its key is salted, so no neighbour is ever re-keyed.
     pub fn create_at(
         &mut self,
         record: NodeRecord,
         parent: &NodeId,
         index: usize,
     ) -> Result<(), ProjectError> {
-        let plan = self.tree().plan_insert(parent.as_str(), index, &record.id);
-        let own = plan
-            .iter()
-            .find(|(id, _)| *id == record.id)
-            .map(|(_, k)| k.clone());
-        let own = own.unwrap_or_else(PosKey::first);
-        self.check_new_id(&record.id)?;
-        self.create_node(record.clone(), parent, own)?;
-        for (id, key) in plan.into_iter().filter(|(id, _)| *id != record.id) {
-            self.move_node(&id, parent, key)?;
-        }
-        Ok(())
+        self.atomically(|p| {
+            p.check_new_id(&record.id)?;
+            let pos = p
+                .tree()
+                .plan_insert(parent.as_str(), index, &record.id, &p.salt())
+                .ok_or(ProjectError::NoRoom)?;
+            p.create_node(record, parent, pos).map(|_| ())
+        })
     }
 
     /// Create a manuscript root and its settings.
@@ -405,14 +450,17 @@ impl Project {
         meta: &ManuscriptMeta,
         pos: PosKey,
     ) -> Result<(), ProjectError> {
-        let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
-        record.title = title.to_string();
-        self.create_node(record, &NodeId::manuscripts_root(), pos)?;
-        self.set_manuscript_meta(id, meta)
+        self.atomically(|p| {
+            let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
+            record.title = title.to_string();
+            p.create_node(record, &NodeId::manuscripts_root(), pos)?;
+            p.set_manuscript_meta(id, meta)
+        })
     }
 
     /// Move a node: a new loc with a fresh stamp, `prev` = where it is now. Refuses a
-    /// cycle (or any move [`tree::validate_move`] refuses) before writing.
+    /// cycle (or any move [`tree::validate_move`] refuses) before writing. Moving a
+    /// deleted node to a live parent restores it there.
     pub fn move_node(
         &mut self,
         id: &NodeId,
@@ -428,34 +476,29 @@ impl Project {
             parent: new_parent.clone(),
             pos,
             stamp: self.next_stamp(),
-            prev: placed.pos.clone().map(|pos| Prev {
-                parent: placed.parent.clone(),
-                pos,
-            }),
+            prev: prev_of(placed),
         };
-        let obj = self
-            .node_obj(id)
-            .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
-        self.doc.put(&obj, "loc", loc.to_json())?;
+        self.write_loc(id, &loc)?;
         Ok(loc)
     }
 
-    /// Move a node to `index` among `new_parent`'s children (counted without it).
+    /// Move a node to `index` among `new_parent`'s children (counted without it), as
+    /// one change. Only the moving node is written.
     pub fn move_to(
         &mut self,
         id: &NodeId,
         new_parent: &NodeId,
         index: usize,
     ) -> Result<(), ProjectError> {
-        let tree = self.tree();
-        tree::validate_move(&tree, id.as_str(), new_parent.as_str()).map_err(ProjectError::Move)?;
-        let plan = tree.plan_insert(new_parent.as_str(), index, id);
-        // The moving node first, then any neighbour a tie forced to re-key.
-        let (own, others): (Vec<_>, Vec<_>) = plan.into_iter().partition(|(n, _)| n == id);
-        for (node, key) in own.into_iter().chain(others) {
-            self.move_node(&node, new_parent, key)?;
-        }
-        Ok(())
+        self.atomically(|p| {
+            let tree = p.tree();
+            tree::validate_move(&tree, id.as_str(), new_parent.as_str())
+                .map_err(ProjectError::Move)?;
+            let pos = tree
+                .plan_insert(new_parent.as_str(), index, id, &p.salt())
+                .ok_or(ProjectError::NoRoom)?;
+            p.move_node(id, new_parent, pos).map(|_| ())
+        })
     }
 
     /// Edit a node's fields; only what changed is written. The id, kind and loc are
@@ -477,40 +520,86 @@ impl Project {
         if want.kind != have.kind {
             return Err(ProjectError::FixedField("kind"));
         }
-        if want.loc != have.loc {
+        if want.loc != have.loc || want.loc_unreadable != have.loc_unreadable {
             return Err(ProjectError::FixedField("loc"));
         }
         write_fields(&mut self.doc, &obj, Some(&have), &want)
     }
 
-    /// Delete one node. Anything filed under it becomes an orphan (recovered to the
-    /// notes root by the tree) — use [`Project::delete_subtree`] to take it all.
-    pub fn delete_node(&mut self, id: &NodeId) -> Result<(), ProjectError> {
-        let nodes = get_obj(&self.doc, &ROOT, "nodes")
-            .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
-        if get_obj(&self.doc, &nodes, id.as_str()).is_none() {
-            return Err(ProjectError::NoSuchNode(id.clone()));
-        }
-        self.doc.delete(&nodes, id.as_str())?;
-        if let Some(all) = get_obj(&self.doc, &ROOT, "manuscripts")
-            && get_obj(&self.doc, &all, id.as_str()).is_some()
-        {
-            self.doc.delete(&all, id.as_str())?;
-        }
-        Ok(())
+    /// Delete a node and, with it, everything under it — by moving **only this node**
+    /// to the trash, as one change. Nothing else is written and nothing is removed from
+    /// the document: whatever is under it in the tree (as every replica materialises
+    /// it, after merging) is deleted with it, and a descendant another device moved
+    /// elsewhere meanwhile is not. Returns the ids that disappear here and now (the
+    /// subtree in this replica's tree). Restore with [`Project::restore`].
+    pub fn delete_subtree(&mut self, id: &NodeId) -> Result<Vec<NodeId>, ProjectError> {
+        self.atomically(|p| {
+            let tree = p.tree();
+            let placed = tree
+                .get(id.as_str())
+                .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
+            if tree.is_deleted(id.as_str()) {
+                return Err(ProjectError::Deleted(id.clone()));
+            }
+            if placed.record.loc_unreadable {
+                return Err(ProjectError::Move(MoveRefusal::UnreadableLocation));
+            }
+            let loc = Loc {
+                parent: NodeId::trash_root(),
+                pos: PosKey::first(),
+                stamp: p.next_stamp(),
+                prev: prev_of(placed),
+            };
+            p.write_loc(id, &loc)?;
+            Ok(tree.subtree(id.as_str()))
+        })
     }
 
-    /// Delete a node and everything under it (as the tree shows it now). Returns the ids
-    /// deleted.
-    pub fn delete_subtree(&mut self, id: &NodeId) -> Result<Vec<NodeId>, ProjectError> {
-        let gone = self.tree().subtree(id.as_str());
-        if gone.is_empty() {
-            return Err(ProjectError::NoSuchNode(id.clone()));
-        }
-        for node in &gone {
-            self.delete_node(node)?;
-        }
-        Ok(gone)
+    /// Take a node the trash holds directly back out, with its subtree, as one change:
+    /// to where it was deleted from if that place is still live (at its old position),
+    /// else to the end of the notes root (a manuscript root: back to the top). Returns
+    /// where it went.
+    pub fn restore(&mut self, id: &NodeId) -> Result<NodeId, ProjectError> {
+        self.atomically(|p| {
+            let tree = p.tree();
+            if !tree.trash().contains(id) {
+                return Err(ProjectError::NotInTrash(id.clone()));
+            }
+            let placed = tree
+                .get(id.as_str())
+                .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
+            let prev = placed.record.loc.as_ref().and_then(|l| l.prev.clone());
+            let (parent, pos) = match (placed.record.kind, prev) {
+                (Kind::Manuscript, prev) => {
+                    let pos = match prev {
+                        Some(prev) if prev.parent.as_str() == MANUSCRIPTS_ROOT => prev.pos,
+                        _ => tree
+                            .plan_insert(MANUSCRIPTS_ROOT, usize::MAX, id, &p.salt())
+                            .ok_or(ProjectError::NoRoom)?,
+                    };
+                    (NodeId::manuscripts_root(), pos)
+                }
+                (Kind::Node, Some(prev))
+                    if tree::validate_move(&tree, id.as_str(), prev.parent.as_str()).is_ok() =>
+                {
+                    (prev.parent, prev.pos)
+                }
+                (Kind::Node, _) => {
+                    let pos = tree
+                        .plan_insert(NOTES_ROOT, usize::MAX, id, &p.salt())
+                        .ok_or(ProjectError::NoRoom)?;
+                    (NodeId::notes_root(), pos)
+                }
+            };
+            let loc = Loc {
+                parent: parent.clone(),
+                pos,
+                stamp: p.next_stamp(),
+                prev: prev_of(placed),
+            };
+            p.write_loc(id, &loc)?;
+            Ok(parent)
+        })
     }
 
     fn node_obj(&self, id: &NodeId) -> Option<ObjId> {
@@ -528,6 +617,15 @@ impl Project {
         Ok(())
     }
 
+    /// Write a node's `loc` (the node must exist). No validation: callers check.
+    fn write_loc(&mut self, id: &NodeId, loc: &Loc) -> Result<(), ProjectError> {
+        let obj = self
+            .node_obj(id)
+            .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
+        self.doc.put(&obj, "loc", loc.to_json())?;
+        Ok(())
+    }
+
     /// Write a brand-new node object with every field of `record`, loc included.
     fn write_new(&mut self, record: &NodeRecord) -> Result<(), ProjectError> {
         let nodes = ensure_obj(&mut self.doc, &ROOT, "nodes", ObjType::Map)?;
@@ -541,7 +639,12 @@ impl Project {
         Ok(())
     }
 
-    /// Run `f` as one all-or-nothing write: on error, everything it wrote is discarded.
+    /// Run `f` as one all-or-nothing change: on error, everything it wrote is
+    /// discarded. Not re-entrant: `f` must not call another `atomically` method (the
+    /// inner commit would make the outer rollback partial), which is why the public
+    /// single-step writes (`move_node`, `set_fields`, …) do not commit and the
+    /// composite ones (`create_at`, `move_to`, `delete_subtree`, `restore`,
+    /// [`apply_legacy_edit`]) do.
     fn atomically<T>(
         &mut self,
         f: impl FnOnce(&mut Project) -> Result<T, ProjectError>,
@@ -560,6 +663,14 @@ impl Project {
     }
 }
 
+/// Where `placed` is now, as the `prev` of a write that moves it.
+fn prev_of(placed: &tree::Placed) -> Option<Prev> {
+    placed.pos.clone().map(|pos| Prev {
+        parent: placed.parent.clone(),
+        pos,
+    })
+}
+
 // ── Record ⇄ Automerge ───────────────────────────────────────────────────────
 
 fn read_manuscript(doc: &AutoCommit, obj: &ObjId) -> ManuscriptMeta {
@@ -574,19 +685,21 @@ fn read_manuscript(doc: &AutoCommit, obj: &ObjId) -> ManuscriptMeta {
     }
 }
 
-/// Every readable loc value at `obj.loc`, conflicts included.
-fn all_locs(doc: &AutoCommit, obj: &ObjId) -> Vec<Loc> {
+/// Every raw value at `obj.loc`, conflicts included.
+fn raw_locs(doc: &AutoCommit, obj: &ObjId) -> Vec<String> {
+    // A value that is not a string at all is kept (as text nothing can parse), so a
+    // node whose only loc is one reads as unreadable rather than missing.
     doc.get_all(obj, "loc")
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(v, _)| v.to_str().and_then(Loc::from_json))
+        .map(|(v, _)| v.to_str().map(str::to_string).unwrap_or_default())
         .collect()
 }
 
 fn read_record(doc: &AutoCommit, id: &str, obj: &ObjId) -> NodeRecord {
     let s = |key: &str| get_str(doc, obj, key);
     let b = |key: &str| get_bool(doc, obj, key);
-    NodeRecord {
+    let mut record = NodeRecord {
         id: NodeId::from(id),
         title: s("title").unwrap_or_default(),
         kind: s("kind").map(|k| Kind::parse(&k)).unwrap_or_default(),
@@ -607,8 +720,12 @@ fn read_record(doc: &AutoCommit, id: &str, obj: &ObjId) -> NodeRecord {
             event_parent: s("event_parent"),
             links: s("links").and_then(|j| serde_json::from_str::<NoteLinks>(&j).ok()),
         },
-        loc: Loc::latest(all_locs(doc, obj)),
-    }
+        loc: None,
+        loc_unreadable: false,
+    };
+    let raw = raw_locs(doc, obj);
+    record.set_loc(Loc::read(raw.iter().map(String::as_str)));
+    record
 }
 
 /// Write the fields of `want` that differ from `have` (`None`: a new node, so write
@@ -797,17 +914,19 @@ fn ensure_obj(
 
 /// Something about a [`BookStructure`] that a tree cannot hold exactly.
 ///
-/// [`structural`](LegacyAnomaly::is_structural) ones would change what a reader sees, so
-/// [`project_from_book`] and [`apply_legacy_edit`] refuse them. The rest are entries no
-/// reader can see (a colour for a note that does not exist, say); they are dropped and
-/// reported.
+/// [`apply_legacy_edit`] refuses an edited book with a
+/// [`structural`](LegacyAnomaly::is_structural) one, since it would change what a reader
+/// sees; the rest are entries no reader can see (a colour for a note that does not
+/// exist, say), dropped. [`project_from_book`] instead repairs what it can
+/// ([`normalize_book`]) and refuses only what cannot be repaired without losing a
+/// document.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LegacyAnomaly {
     /// An id that is empty or begins with `~` (reserved for the tree's virtual roots).
     BadId(String),
     /// A chapter listed twice.
     DuplicateChapter(String),
-    /// An id that is both a chapter and a note.
+    /// An id that is both a chapter and a note (in the note list, or filed as one).
     ChapterIsAlsoNote(String),
     /// A chapter or note with the manuscript root's (the book's) id.
     ClashesWithManuscript(String),
@@ -819,6 +938,8 @@ pub enum LegacyAnomaly {
     FiledTwice(String),
     /// A child list under something that is not a note.
     ParentNotANote(String),
+    /// A note nested deeper than [`MAX_DEPTH`].
+    TooDeep(String),
     /// Harmless: a facet, colour or collapse mark for an id that is not a note.
     StrayMetadata { field: &'static str, id: String },
     /// Harmless: an empty child list (a read never produces one).
@@ -851,6 +972,7 @@ impl fmt::Display for LegacyAnomaly {
             }
             LegacyAnomaly::FiledTwice(id) => write!(f, "note {id} is filed more than once"),
             LegacyAnomaly::ParentNotANote(id) => write!(f, "{id} has children but is not a note"),
+            LegacyAnomaly::TooDeep(id) => write!(f, "note {id} is nested too deep"),
             LegacyAnomaly::StrayMetadata { field, id } => {
                 write!(f, "{field} entry for {id}, which is not a note")
             }
@@ -912,19 +1034,22 @@ pub fn legacy_anomalies(book: &BookStructure, manuscript_id: &str) -> Vec<Legacy
             out.insert(LegacyAnomaly::EmptyChildList(parent.clone()));
         }
     }
-    // Reachability from the root.
+    // Reachability (and depth) from the root.
     let mut reached: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&str> = book.root_order.iter().map(String::as_str).collect();
-    while let Some(at) = stack.pop() {
+    let mut stack: Vec<(&str, usize)> = book.root_order.iter().map(|id| (id.as_str(), 1)).collect();
+    while let Some((at, level)) = stack.pop() {
         if !reached.insert(at) {
             continue;
+        }
+        if level > MAX_DEPTH {
+            out.insert(LegacyAnomaly::TooDeep(at.to_string()));
         }
         stack.extend(
             book.children
                 .get(at)
                 .into_iter()
                 .flatten()
-                .map(String::as_str),
+                .map(|k| (k.as_str(), level + 1)),
         );
     }
     for id in &notes {
@@ -933,13 +1058,19 @@ pub fn legacy_anomalies(book: &BookStructure, manuscript_id: &str) -> Vec<Legacy
         }
     }
 
+    for (field, id) in stray_metadata(book, &notes) {
+        out.insert(LegacyAnomaly::StrayMetadata { field, id });
+    }
+    out.into_iter().collect()
+}
+
+/// Facet, colour and collapse entries for ids that are not notes, field by field.
+fn stray_metadata(book: &BookStructure, notes: &BTreeSet<&str>) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
     let mut stray = |field: &'static str, ids: &mut dyn Iterator<Item = &String>| {
         for id in ids {
             if !notes.contains(id.as_str()) {
-                out.insert(LegacyAnomaly::StrayMetadata {
-                    field,
-                    id: id.clone(),
-                });
+                out.push((field, id.clone()));
             }
         }
     };
@@ -951,29 +1082,284 @@ pub fn legacy_anomalies(book: &BookStructure, manuscript_id: &str) -> Vec<Legacy
     stray("pinned", &mut book.note_pinned.iter());
     stray("event_parents", &mut book.note_event_parents.keys());
     stray("links", &mut book.note_links.keys());
+    out
+}
 
-    out.into_iter().collect()
+/// Why an entry in a notes child list was dropped by [`normalize_book`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DropReason {
+    /// The entry is not a note (a ghost reference, or a chapter's id).
+    NotANote,
+    /// The note was already filed earlier in depth-first order.
+    AlreadyFiled,
+    /// The list belongs to something that is not a note.
+    ParentNotANote,
+    /// Filing it there would nest it deeper than [`MAX_DEPTH`]; it is re-filed at the
+    /// notes root instead (a [`MigrationFix::Refiled`] follows).
+    TooDeep,
+}
+
+/// One change [`normalize_book`] made so that a tree can hold a book. None of them
+/// loses a titled chapter or note: they drop references and entries no reader can see,
+/// or re-file a note at the notes root.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MigrationFix {
+    /// A later listing of a chapter already listed; the first stays.
+    DroppedDuplicateChapter(String),
+    /// The entry `id` in `parent`'s child list (`None`: the notes root) was dropped.
+    DroppedEntry {
+        parent: Option<String>,
+        id: String,
+        why: DropReason,
+    },
+    /// The note was appended to the notes root: it was filed nowhere reachable, only
+    /// under a non-note, only inside a loop, or too deep.
+    Refiled(String),
+    /// An empty child list was dropped (a read never produces one).
+    DroppedEmptyChildList(String),
+    /// A facet, colour or collapse mark for an id that is not a note was dropped.
+    DroppedStrayMetadata { field: &'static str, id: String },
+}
+
+impl fmt::Display for MigrationFix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MigrationFix::DroppedDuplicateChapter(id) => {
+                write!(f, "dropped a repeated listing of chapter {id}")
+            }
+            MigrationFix::DroppedEntry { parent, id, why } => write!(
+                f,
+                "dropped {id} from {}'s children ({why:?})",
+                parent.as_deref().unwrap_or("the notes root")
+            ),
+            MigrationFix::Refiled(id) => write!(f, "re-filed note {id} at the notes root"),
+            MigrationFix::DroppedEmptyChildList(id) => {
+                write!(f, "dropped {id}'s empty child list")
+            }
+            MigrationFix::DroppedStrayMetadata { field, id } => {
+                write!(f, "dropped the {field} entry for {id}, which is not a note")
+            }
+        }
+    }
 }
 
 /// Why a book could not become a project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MigrationRefusal {
-    /// The structural anomalies; see [`legacy_anomalies`].
+    /// What cannot be repaired without losing a document: a chapter or note id that
+    /// cannot be stored ([`LegacyAnomaly::BadId`], [`LegacyAnomaly::ClashesWithManuscript`])
+    /// or an id that is both a chapter and a note ([`LegacyAnomaly::ChapterIsAlsoNote`]:
+    /// two documents, one id).
     pub anomalies: Vec<LegacyAnomaly>,
+    /// Writing the seed failed (a bug, not a property of the book).
+    pub write_failed: Option<String>,
 }
 
 impl fmt::Display for MigrationRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(e) = &self.write_failed {
+            return write!(f, "writing the project failed: {e}");
+        }
         let reasons: Vec<String> = self.anomalies.iter().map(ToString::to_string).collect();
         write!(
             f,
-            "book cannot become a project losslessly: {}",
+            "book cannot become a project without losing a document: {}",
             reasons.join("; ")
         )
     }
 }
 
 impl std::error::Error for MigrationRefusal {}
+
+/// Repair `book` into a shape a tree holds exactly, reporting every change. Rules:
+///
+/// - a chapter listed twice keeps its first listing;
+/// - in the notes tree, walked depth first from the root, an entry that is not a note
+///   is dropped, a note already filed keeps its first filing, and a note that would
+///   sit deeper than [`MAX_DEPTH`] is re-filed at the root;
+/// - every child list under something that is not a note is dropped entry by entry,
+///   and its notes are re-filed at the root (in that list's order, lists by parent id);
+/// - every titled note still filed nowhere — a loop, say — is re-filed at the root (by
+///   id), bringing its own children;
+/// - empty child lists and stray metadata (for ids that are not notes) are dropped.
+///
+/// Every chapter and every note in `note_titles` survives. Each entry of each child
+/// list either survives (in order) or has exactly one [`MigrationFix::DroppedEntry`];
+/// the root's list is the survivors followed by the [`MigrationFix::Refiled`] notes in
+/// report order. A well-formed book comes back unchanged with no fixes.
+///
+/// Refused, because no repair keeps every document: a chapter or note id that is
+/// empty, reserved or the book's own, and an id in both the chapter and note lists.
+pub fn normalize_book(
+    book: &BookStructure,
+    manuscript_id: &str,
+) -> Result<(BookStructure, Vec<MigrationFix>), MigrationRefusal> {
+    let notes: BTreeSet<&str> = book.note_titles.keys().map(String::as_str).collect();
+    let bad = |id: &str| !NodeId::from(id).is_node_id();
+    let mut refused: BTreeSet<LegacyAnomaly> = BTreeSet::new();
+    if bad(manuscript_id) {
+        refused.insert(LegacyAnomaly::BadId(manuscript_id.to_string()));
+    }
+    for id in book.chapters.iter().map(|(id, _)| id.as_str()).chain(notes.iter().copied()) {
+        if bad(id) {
+            refused.insert(LegacyAnomaly::BadId(id.to_string()));
+        }
+        if id == manuscript_id {
+            refused.insert(LegacyAnomaly::ClashesWithManuscript(id.to_string()));
+        }
+    }
+    for (id, _) in &book.chapters {
+        if notes.contains(id.as_str()) {
+            refused.insert(LegacyAnomaly::ChapterIsAlsoNote(id.clone()));
+        }
+    }
+    if !refused.is_empty() {
+        return Err(MigrationRefusal {
+            anomalies: refused.into_iter().collect(),
+            write_failed: None,
+        });
+    }
+
+    let mut fixes: Vec<MigrationFix> = Vec::new();
+    let mut out = BookStructure {
+        chapters: Vec::new(),
+        root_order: Vec::new(),
+        children: BTreeMap::new(),
+        ..book.clone()
+    };
+
+    let mut listed: BTreeSet<&str> = BTreeSet::new();
+    for (id, title) in &book.chapters {
+        if listed.insert(id.as_str()) {
+            out.chapters.push((id.clone(), title.clone()));
+        } else {
+            fixes.push(MigrationFix::DroppedDuplicateChapter(id.clone()));
+        }
+    }
+
+    for (parent, kids) in &book.children {
+        if kids.is_empty() {
+            fixes.push(MigrationFix::DroppedEmptyChildList(parent.clone()));
+        }
+    }
+
+    // The notes tree, depth first. `kept[None]` is the root's list.
+    let mut kept: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    let mut filed: BTreeSet<String> = BTreeSet::new();
+    let no_kids: Vec<String> = Vec::new();
+    let walk = |parent: Option<String>,
+                level: usize,
+                list: &[String],
+                kept: &mut BTreeMap<Option<String>, Vec<String>>,
+                filed: &mut BTreeSet<String>,
+                fixes: &mut Vec<MigrationFix>| {
+        walk_notes(book, &notes, parent, level, list, kept, filed, fixes)
+    };
+    walk(None, 1, &book.root_order, &mut kept, &mut filed, &mut fixes);
+
+    // Lists under things that are not notes: every entry goes; their notes are
+    // re-filed at the root if nothing has filed them yet.
+    for (parent, kids) in &book.children {
+        if notes.contains(parent.as_str()) {
+            continue;
+        }
+        for id in kids {
+            fixes.push(MigrationFix::DroppedEntry {
+                parent: Some(parent.clone()),
+                id: id.clone(),
+                why: DropReason::ParentNotANote,
+            });
+        }
+        for id in kids {
+            if notes.contains(id.as_str()) && !filed.contains(id) {
+                fixes.push(MigrationFix::Refiled(id.clone()));
+                filed.insert(id.clone());
+                kept.entry(None).or_default().push(id.clone());
+                let own = book.children.get(id).unwrap_or(&no_kids);
+                walk(Some(id.clone()), 2, own, &mut kept, &mut filed, &mut fixes);
+            }
+        }
+    }
+    // Anything still filed nowhere (a loop, say), by id.
+    for id in &notes {
+        if !filed.contains(*id) {
+            fixes.push(MigrationFix::Refiled(id.to_string()));
+            filed.insert(id.to_string());
+            kept.entry(None).or_default().push(id.to_string());
+            let own = book.children.get(*id).unwrap_or(&no_kids);
+            walk(Some(id.to_string()), 2, own, &mut kept, &mut filed, &mut fixes);
+        }
+    }
+    for (parent, list) in kept {
+        match parent {
+            None => out.root_order = list,
+            Some(p) => {
+                out.children.insert(p, list);
+            }
+        }
+    }
+
+    for (field, id) in stray_metadata(book, &notes) {
+        match field {
+            "collapsed" => out.collapsed.remove(&id),
+            "colors" => out.note_colors.remove(&id).is_some(),
+            "spans" => out.note_spans.remove(&id).is_some(),
+            "relatives" => out.note_relatives.remove(&id).is_some(),
+            "entities" => out.note_entities.remove(&id),
+            "pinned" => out.note_pinned.remove(&id),
+            "event_parents" => out.note_event_parents.remove(&id).is_some(),
+            _ => out.note_links.remove(&id).is_some(),
+        };
+        fixes.push(MigrationFix::DroppedStrayMetadata { field, id });
+    }
+    Ok((out, fixes))
+}
+
+/// [`normalize_book`]'s depth-first filing of one list and, as each note is kept, its
+/// own list (iteratively).
+#[allow(clippy::too_many_arguments)]
+fn walk_notes(
+    book: &BookStructure,
+    notes: &BTreeSet<&str>,
+    parent: Option<String>,
+    level: usize,
+    list: &[String],
+    kept: &mut BTreeMap<Option<String>, Vec<String>>,
+    filed: &mut BTreeSet<String>,
+    fixes: &mut Vec<MigrationFix>,
+) {
+    let no_kids: Vec<String> = Vec::new();
+    let mut stack: Vec<(Option<String>, usize, &[String], usize)> = vec![(parent, level, list, 0)];
+    while let Some((parent, level, list, i)) = stack.pop() {
+        let Some(id) = list.get(i) else { continue };
+        stack.push((parent.clone(), level, list, i + 1));
+        let drop = |why| MigrationFix::DroppedEntry {
+            parent: parent.clone(),
+            id: id.clone(),
+            why,
+        };
+        if !notes.contains(id.as_str()) {
+            fixes.push(drop(DropReason::NotANote));
+            continue;
+        }
+        if filed.contains(id) {
+            fixes.push(drop(DropReason::AlreadyFiled));
+            continue;
+        }
+        filed.insert(id.clone());
+        let level = if level > MAX_DEPTH {
+            fixes.push(drop(DropReason::TooDeep));
+            fixes.push(MigrationFix::Refiled(id.clone()));
+            kept.entry(None).or_default().push(id.clone());
+            1
+        } else {
+            kept.entry(parent.clone()).or_default().push(id.clone());
+            level
+        };
+        let kids = book.children.get(id).unwrap_or(&no_kids);
+        stack.push((Some(id.clone()), level + 1, kids.as_slice(), 0));
+    }
+}
 
 fn facets_of(book: &BookStructure, id: &str) -> Facets {
     Facets {
@@ -1004,6 +1390,29 @@ fn note_record(book: &BookStructure, id: &str) -> NodeRecord {
     r
 }
 
+/// The commit message of a migrated project's seed change.
+pub const SEED_MESSAGE: &str = "plotweb: project seeded from book";
+
+/// The actor a migrated project's seed change is written as: derived from the book id
+/// alone (SHA-256 of a tagged string, first 16 bytes), so every migration of one book
+/// writes as the same actor.
+pub fn seed_actor(book_id: &str) -> ActorId {
+    let digest = Sha256::digest(format!("plotweb/project-seed/v1\0{book_id}").as_bytes());
+    ActorId::from(&digest[..16])
+}
+
+/// A book turned into a project.
+pub struct Migration {
+    /// The project, writing as a fresh random actor (the seed change itself is the
+    /// book's [`seed_actor`]'s).
+    pub project: Project,
+    /// The book as migrated: `book` after [`normalize_book`]. `legacy_view(&project) ==
+    /// book` exactly.
+    pub book: BookStructure,
+    /// Every change [`normalize_book`] made, in order. Empty for a well-formed book.
+    pub fixes: Vec<MigrationFix>,
+}
+
 /// Build the `project:{book_id}` document for a book (P1: built, never stored).
 ///
 /// - Project `meta` takes the book's title, description, cover, creation time, calendar
@@ -1015,40 +1424,43 @@ fn note_record(book: &BookStructure, id: &str) -> NodeRecord {
 /// - The notes tree goes under the notes root as it is, order, nesting, collapse, colours
 ///   and facets included; body `note:{id}`.
 ///
-/// Every loc is written with stamp counter 1: a migrated tree has no history to replay.
+/// The book is first repaired by [`normalize_book`] (refused only where a repair would
+/// lose a document); `legacy_view(&m.project) == m.book` for the result `m`, and
+/// `m.book == book` with no fixes for every well-formed book.
 ///
-/// Lossless for every well-formed book: `legacy_view(&project_from_book(id, b)?.0) == b`.
-/// A book with a structural anomaly is refused; harmless ones (entries no reader can see)
-/// are dropped and returned beside the project.
-pub fn project_from_book(
-    book_id: &str,
-    book: &BookStructure,
-) -> Result<(Project, Vec<LegacyAnomaly>), MigrationRefusal> {
-    let anomalies = legacy_anomalies(book, book_id);
-    let (structural, dropped): (Vec<_>, Vec<_>) = anomalies
-        .into_iter()
-        .partition(LegacyAnomaly::is_structural);
+/// # The seed is deterministic, so a repeated migration is harmless
+///
+/// Everything is written as **one change** by [`seed_actor`]`(book_id)`, at time 0,
+/// with message [`SEED_MESSAGE`], in a fixed order, with unsalted keys and stamp
+/// counter 1 throughout. Two migrations of the same book on two machines therefore
+/// produce byte-identical changes with the same hash, and merging them is a no-op:
+/// a race between two servers (or a retry after a crash) cannot fork the project into
+/// two concatenated histories (the D8 problem). The returned project then switches to a
+/// random actor, so every later write is its own.
+///
+/// **P2 must still create a project exactly once and never re-project over an existing
+/// document.** The guarantee holds only for the *same* input: migrating a book that has
+/// changed since gives a *different* first change by the same actor with the same
+/// sequence number, which Automerge cannot merge with the first and which would wreck
+/// the document. Create once (under the `project:{id}` lock), and if a project document
+/// exists, use it.
+pub fn project_from_book(book_id: &str, book: &BookStructure) -> Result<Migration, MigrationRefusal> {
+    let (book, fixes) = normalize_book(book, book_id)?;
     let manuscript_id = NodeId::from(book_id);
-    if !manuscript_id.is_node_id() {
-        return Err(MigrationRefusal {
-            anomalies: vec![LegacyAnomaly::BadId(book_id.to_string())],
-        });
-    }
-    if !structural.is_empty() {
-        return Err(MigrationRefusal {
-            anomalies: structural,
-        });
-    }
 
-    let mut project = Project::new(&ProjectMeta {
-        title: book.title.clone(),
-        description: book.description.clone(),
-        cover_ref: book.cover_ref.clone(),
-        created_at: book.created_at.clone(),
-        calendar_json: book.calendar_json.clone(),
-        span_rule: book.span_rule.clone(),
-        primary: Some(manuscript_id.clone()),
-    });
+    let doc = AutoCommit::new().with_actor(seed_actor(book_id));
+    let mut project = Project::with_doc(
+        doc,
+        &ProjectMeta {
+            title: book.title.clone(),
+            description: book.description.clone(),
+            cover_ref: book.cover_ref.clone(),
+            created_at: book.created_at.clone(),
+            calendar_json: book.calendar_json.clone(),
+            span_rule: book.span_rule.clone(),
+            primary: Some(manuscript_id.clone()),
+        },
+    );
     let levels: Vec<String> = MIGRATED_LEVELS.iter().map(|s| s.to_string()).collect();
     let stamp = Stamp {
         counter: 1,
@@ -1074,6 +1486,7 @@ pub fn project_from_book(
         records.push(r);
     }
 
+    // `children` is a BTreeMap, so this order — and with it the seed's bytes — is fixed.
     let mut lists: Vec<(NodeId, &Vec<String>)> = vec![(NodeId::notes_root(), &book.root_order)];
     lists.extend(
         book.children
@@ -1083,16 +1496,14 @@ pub fn project_from_book(
     for (parent, kids) in lists {
         let keys = tree::keys_between(None, None, kids.len());
         for (id, key) in kids.iter().zip(keys) {
-            let mut r = note_record(book, id);
+            let mut r = note_record(&book, id);
             r.loc = Some(placed(&parent, key));
             records.push(r);
         }
     }
 
-    // Writing into a fresh document cannot fail; a failure here would be a bug, and
-    // is reported as one rather than as a half-built project.
-    let written = project.atomically(|p| {
-        p.set_manuscript_meta(
+    let written: Result<(), ProjectError> = (|| {
+        project.set_manuscript_meta(
             &manuscript_id,
             &ManuscriptMeta {
                 levels: levels.clone(),
@@ -1101,26 +1512,41 @@ pub fn project_from_book(
             },
         )?;
         for r in &records {
-            p.write_new(r)?;
+            project.write_new(r)?;
         }
         Ok(())
-    });
+    })();
+    // Writing into a fresh document cannot fail; a failure would be a bug, reported as
+    // one rather than as a half-built project.
     if let Err(e) = written {
         return Err(MigrationRefusal {
-            anomalies: vec![LegacyAnomaly::BadId(format!("write failed: {e}"))],
+            anomalies: Vec::new(),
+            write_failed: Some(e.to_string()),
         });
     }
-    Ok((project, dropped))
+    project.doc.commit_with(
+        CommitOptions::default()
+            .with_message(SEED_MESSAGE.to_string())
+            .with_time(0),
+    );
+    project.doc.set_actor(ActorId::random());
+    Ok(Migration {
+        project,
+        book,
+        fixes,
+    })
 }
 
-/// The manuscript a legacy reader sees: `meta.primary` if it is still a manuscript, else
-/// the first one.
+/// The manuscript a legacy reader sees: `meta.primary` if it is still a live
+/// manuscript, else the first one.
 pub fn primary_manuscript(meta: &ProjectMeta, tree: &Tree) -> Option<NodeId> {
     meta.primary
         .as_ref()
         .filter(|id| {
-            tree.record(id.as_str())
-                .is_some_and(|r| r.kind == Kind::Manuscript)
+            tree.is_live(id.as_str())
+                && tree
+                    .record(id.as_str())
+                    .is_some_and(|r| r.kind == Kind::Manuscript)
         })
         .cloned()
         .or_else(|| tree.manuscripts().first().cloned())
@@ -1128,6 +1554,7 @@ pub fn primary_manuscript(meta: &ProjectMeta, tree: &Tree) -> Option<NodeId> {
 
 /// The project as today's code sees a book: the primary manuscript's chapters (its
 /// direct children, in order) and the notes tree, with the book-level metadata.
+/// Nothing in the trash is in it.
 ///
 /// Exact while [`check_legacy`] passes. When it does not, this is still a best effort —
 /// deeper nodes and other manuscripts are simply not in it — and the adapter refuses to
@@ -1223,12 +1650,16 @@ pub enum LegacyRefusal {
     /// The primary manuscript (or the notes tree) holds something a flat book cannot
     /// express; the reason says what.
     NotFlat(String),
+    /// A node's location was written in a form this build cannot read (a newer
+    /// version's); writing through the legacy shape could overwrite it.
+    Unreadable(String),
     /// `before` is not the project's current legacy view, so the edit was computed
     /// against something else.
     Stale,
     /// `after` is not a shape today's code produces.
     Malformed(Vec<LegacyAnomaly>),
-    /// A new chapter or note reuses the id of a node the legacy view does not show.
+    /// A new chapter or note reuses the id of a live node the legacy view does not
+    /// show.
     IdInUse(String),
     /// An id that turns from a chapter into a note or back.
     ChangesKind(String),
@@ -1242,6 +1673,9 @@ impl fmt::Display for LegacyRefusal {
             LegacyRefusal::NoManuscript => write!(f, "the project has no manuscript"),
             LegacyRefusal::NotFlat(why) => {
                 write!(f, "the manuscript is not a flat chapter list: {why}")
+            }
+            LegacyRefusal::Unreadable(id) => {
+                write!(f, "{id} was placed by a newer version and cannot be edited here")
             }
             LegacyRefusal::Stale => {
                 write!(f, "the edit was made against a stale view of the project")
@@ -1263,15 +1697,19 @@ impl std::error::Error for LegacyRefusal {}
 
 /// Whether the project can be read and written as today's book: there is a primary
 /// manuscript, every node in it is a direct child that is neither excluded nor carrying
-/// a body other than its own `chapter:{id}`, and every node in the notes tree carries
-/// `note:{id}`. (Legacy readers derive a body's id from the chapter/note list it is in,
-/// so a node whose body name disagrees cannot be shown to them.)
+/// a body other than its own `chapter:{id}`, every node in the notes tree carries
+/// `note:{id}`, and no node's location is unreadable here. (Legacy readers derive a
+/// body's id from the chapter/note list it is in, so a node whose body name disagrees
+/// cannot be shown to them.)
 pub fn check_legacy(project: &Project) -> Result<(), LegacyRefusal> {
     let tree = project.tree();
     check_legacy_tree(&project.meta(), &tree).map(|_| ())
 }
 
 fn check_legacy_tree(meta: &ProjectMeta, tree: &Tree) -> Result<NodeId, LegacyRefusal> {
+    if let Some(p) = tree.nodes().find(|p| p.record.loc_unreadable) {
+        return Err(LegacyRefusal::Unreadable(p.record.id.0.clone()));
+    }
     let primary = primary_manuscript(meta, tree).ok_or(LegacyRefusal::NoManuscript)?;
     for chapter in tree.children(primary.as_str()) {
         let Some(r) = tree.record(chapter.as_str()) else {
@@ -1308,25 +1746,32 @@ fn check_legacy_tree(meta: &ProjectMeta, tree: &Tree) -> Result<NodeId, LegacyRe
 /// `before` must be the project's current [`legacy_view`] (computed in the same lock,
 /// say) and `after` that view with the edit applied — chapters added, removed, renamed
 /// or reordered; notes created, moved, re-filed, updated or deleted; facets and
-/// metadata changed. Each difference becomes the matching tree operation: an added
-/// chapter or note is a created node, a removed one a deleted node, a reorder or a
-/// re-filing a new `loc` for exactly the nodes that moved (with `prev` set, and stamps
-/// issued parents-first so the moves replay as written), a change of title, facet or
-/// metadata a field write.
+/// metadata changed. Each difference becomes the matching tree operation:
+///
+/// - an added chapter or note is a created node — or, if its id is a node in the
+///   trash with the matching body (a restore from history, say), that node moved back
+///   out of the trash;
+/// - a reorder or re-filing is a new `loc` for exactly the nodes that moved (with
+///   `prev` set, salted keys, and stamps issued parents-first so the moves replay as
+///   written); a neighbour is never re-keyed and never sent anywhere else;
+/// - a removed chapter or note is a move to the trash of **only the removed nodes
+///   whose parent stays**: a removed note's removed descendants go with it unwritten,
+///   so a descendant another device moved elsewhere meanwhile survives;
+/// - a change of title, facet or metadata is a field write.
 ///
 /// `after` is taken literally: a chapter or note absent from it is deleted. A caller
 /// that cannot tell "deleted" from "not heard of yet" must put the latter back first
 /// (as `book.rs`'s `keeping_unmirrored` does for `book:`).
 ///
 /// Valid **only while the primary manuscript is flat** ([`check_legacy`]). Otherwise —
-/// or when `before` is stale, `after` is malformed, a new id is taken, or an id switches
-/// between chapter and note — it refuses rather than guess, and writes nothing.
+/// or when `before` is stale, `after` is malformed, a new id is a live node elsewhere,
+/// an id switches between chapter and note, or restoring a chapter would bring back
+/// nested or excluded nodes — it refuses rather than guess, and writes nothing.
 ///
 /// Harmless anomalies in `after` (a colour for an id that is not a note, say — see
-/// [`LegacyAnomaly::is_structural`]) are not written, exactly as [`project_from_book`]
-/// drops them; no reader could see them.
+/// [`LegacyAnomaly::is_structural`]) are not written; no reader could see them.
 ///
-/// Returns whether anything was written.
+/// Returns whether anything was written. Everything is one change.
 pub fn apply_legacy_edit(
     project: &mut Project,
     before: &BookStructure,
@@ -1361,19 +1806,44 @@ pub fn apply_legacy_edit(
     {
         return Err(LegacyRefusal::ChangesKind(id.to_string()));
     }
-    let existing = project.node_ids();
+    // New ids: brand new, or restored from the trash.
+    let mut restored: BTreeSet<&str> = BTreeSet::new();
     for id in after_chapters
         .difference(&before_chapters)
         .chain(after_notes.difference(&before_notes))
     {
-        if existing.contains(*id) {
+        let Some(placed) = tree.get(id) else {
+            continue;
+        };
+        if !tree.is_deleted(id) || placed.record.kind != Kind::Node {
             return Err(LegacyRefusal::IdInUse(id.to_string()));
         }
+        let chapter = after_chapters.contains(id);
+        let body = if chapter {
+            format!("chapter:{id}")
+        } else {
+            format!("note:{id}")
+        };
+        if placed.record.body.as_deref() != Some(body.as_str()) {
+            return Err(LegacyRefusal::ChangesKind(id.to_string()));
+        }
+        if chapter && (placed.record.excluded || !tree.children(id).is_empty()) {
+            return Err(LegacyRefusal::NotFlat(format!(
+                "restoring chapter {id} would bring back nested or excluded nodes"
+            )));
+        }
+        restored.insert(id);
     }
 
-    // Every placement to write: (node, parent, key). Parents-first by depth in `after`.
+    // Every placement to write: (depth, node, parent, key). Parents-first by depth in
+    // `after`. A node whose parent stays and whose key is still in order is not in it.
+    let salt = project.salt();
     let mut placements: Vec<(usize, NodeId, NodeId, PosKey)> = Vec::new();
-    let plan_list = |parent: &NodeId, depth: usize, kids: &[String], placements: &mut Vec<_>| {
+    let plan_list = |parent: &NodeId,
+                     depth: usize,
+                     kids: &[String],
+                     placements: &mut Vec<_>|
+     -> Result<(), LegacyRefusal> {
         let items: Vec<(NodeId, Option<PosKey>)> = kids
             .iter()
             .map(|k| {
@@ -1384,12 +1854,15 @@ pub fn apply_legacy_edit(
                 (NodeId::from(k.as_str()), current)
             })
             .collect();
-        for (i, key) in tree::plan_order(&items) {
+        let plan = tree::plan_order(&items, &salt)
+            .ok_or_else(|| LegacyRefusal::Write(ProjectError::NoRoom.to_string()))?;
+        for (i, key) in plan {
             placements.push((depth, items[i].0.clone(), parent.clone(), key));
         }
+        Ok(())
     };
     let chapter_ids: Vec<String> = after.chapters.iter().map(|(id, _)| id.clone()).collect();
-    plan_list(&primary, 1, &chapter_ids, &mut placements);
+    plan_list(&primary, 1, &chapter_ids, &mut placements)?;
     let mut note_depth: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stack: Vec<(&str, usize)> =
         after.root_order.iter().map(|id| (id.as_str(), 1)).collect();
@@ -1404,13 +1877,13 @@ pub fn apply_legacy_edit(
                 .map(|k| (k.as_str(), depth + 1)),
         );
     }
-    plan_list(&NodeId::notes_root(), 1, &after.root_order, &mut placements);
+    plan_list(&NodeId::notes_root(), 1, &after.root_order, &mut placements)?;
     for (parent, kids) in &after.children {
         if kids.is_empty() {
             continue;
         }
         let depth = note_depth.get(parent.as_str()).copied().unwrap_or(1) + 1;
-        plan_list(&NodeId::from(parent.as_str()), depth, kids, &mut placements);
+        plan_list(&NodeId::from(parent.as_str()), depth, kids, &mut placements)?;
     }
     placements.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -1441,29 +1914,28 @@ pub fn apply_legacy_edit(
             p.set_manuscript_meta(&primary, &m)?;
         }
 
-        // Placements: creates and moves, parents first, each with the next stamp.
+        // Each placement write gets the next stamp, in order.
         let actor = p.actor();
-        let base = p.max_counter();
-        for (n, (_, id, parent, key)) in placements.iter().enumerate() {
-            let stamp = Stamp {
-                counter: base + n as u64 + 1,
+        let mut counter = p.max_counter();
+        let mut stamp = || {
+            counter = tree::next_counter(counter);
+            Stamp {
+                counter,
                 actor: actor.clone(),
-            };
+            }
+        };
+
+        // Placements: creates, restores and moves, parents first.
+        for (_, id, parent, key) in &placements {
             match tree.get(id.as_str()) {
                 Some(placed) => {
                     let loc = Loc {
                         parent: parent.clone(),
                         pos: key.clone(),
-                        stamp,
-                        prev: placed.pos.clone().map(|pos| Prev {
-                            parent: placed.parent.clone(),
-                            pos,
-                        }),
+                        stamp: stamp(),
+                        prev: prev_of(placed),
                     };
-                    let obj = p
-                        .node_obj(id)
-                        .ok_or_else(|| ProjectError::NoSuchNode(id.clone()))?;
-                    p.doc.put(&obj, "loc", loc.to_json())?;
+                    p.write_loc(id, &loc)?;
                 }
                 None => {
                     let mut r = if after_chapters.contains(id.as_str()) {
@@ -1480,7 +1952,7 @@ pub fn apply_legacy_edit(
                     r.loc = Some(Loc {
                         parent: parent.clone(),
                         pos: key.clone(),
-                        stamp,
+                        stamp: stamp(),
                         prev: None,
                     });
                     p.write_new(&r)?;
@@ -1488,14 +1960,14 @@ pub fn apply_legacy_edit(
             }
         }
 
-        // Field changes on nodes that stay.
+        // Field changes on nodes that stay (or come back).
+        let stays = |id: &str, old: &BTreeSet<&str>| old.contains(id) || restored.contains(id);
         for (id, title) in &after.chapters {
-            if before_chapters.contains(id.as_str()) {
-                let id = NodeId::from(id.as_str());
-                p.set_fields(&id, |r| r.title = title.clone())?;
+            if stays(id, &before_chapters) {
+                p.set_fields(&NodeId::from(id.as_str()), |r| r.title = title.clone())?;
             }
         }
-        for id in after_notes.intersection(&before_notes) {
+        for id in after_notes.iter().filter(|id| stays(id, &before_notes)) {
             let title = after.note_titles.get(*id).cloned().unwrap_or_default();
             let facets = facets_of(after, id);
             p.set_fields(&NodeId::from(*id), |r| {
@@ -1504,12 +1976,37 @@ pub fn apply_legacy_edit(
             })?;
         }
 
-        // Deletions last, once everything that stays has its new home.
-        for id in before_chapters
-            .difference(&after_chapters)
-            .chain(before_notes.difference(&after_notes))
-        {
-            p.delete_node(&NodeId::from(*id))?;
+        // Deletions last, against the tree as it now stands: whatever the legacy view
+        // would show that `after` does not have goes to the trash — only the topmost
+        // such node of each branch; the rest go with it, unwritten.
+        let now = p.tree();
+        let wanted = |id: &NodeId| {
+            after_chapters.contains(id.as_str()) || after_notes.contains(id.as_str())
+        };
+        let mut trash: Vec<NodeId> = Vec::new();
+        let mut walk: Vec<&NodeId> = now.children(primary.as_str()).iter().collect();
+        walk.extend(now.top_notes());
+        while let Some(id) = walk.pop() {
+            if !wanted(id) {
+                trash.push(id.clone());
+                continue;
+            }
+            if now.root_of(id.as_str()).as_ref().map(NodeId::as_str) == Some(NOTES_ROOT) {
+                walk.extend(now.children(id.as_str()));
+            }
+        }
+        trash.sort();
+        for id in trash {
+            let Some(placed) = now.get(id.as_str()) else {
+                continue;
+            };
+            let loc = Loc {
+                parent: NodeId::trash_root(),
+                pos: PosKey::first(),
+                stamp: stamp(),
+                prev: prev_of(placed),
+            };
+            p.write_loc(&id, &loc)?;
         }
         Ok(())
     });

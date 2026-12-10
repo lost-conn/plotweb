@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 
 use plotweb_common::tree::{
-    self, Kind, Loc, MANUSCRIPTS_ROOT, NOTES_ROOT, NodeId, NodeRecord, PosKey, Prev, Stamp, Tree,
+    self, Kind, Loc, MANUSCRIPTS_ROOT, NOTES_ROOT, NodeId, NodeRecord, PosKey, Prev, Salt, Stamp,
+    TRASH_ROOT, Tree,
 };
 use proptest::prelude::*;
 
@@ -68,6 +69,39 @@ proptest! {
         prop_assert!(edge.as_str().len() <= 1 + n / 4 + 3);
     }
 
+    /// Salted keys, as devices write them: several writers inserting into random gaps
+    /// keep every key ordered, inside its bounds, readable, and never equal to another
+    /// — even when two writers fill the very same gap.
+    #[test]
+    fn salted_keys_from_many_writers_never_tie(
+        bounds in prop::sample::select(vec![(None, None), (Some("V"), None), (None, Some("V")), (Some("V"), Some("W")), (Some("V"), Some("V1"))]),
+        picks in prop::collection::vec((any::<u16>(), 0usize..3, any::<bool>()), 1..200),
+    ) {
+        let salts = [Salt::from_actor("1a2b3c4d5e6f7a8b"), Salt::from_actor("9f8e7d6c5b4a3928"), Salt::from_actor("00000000000000ff")];
+        let lo = bounds.0.map(|s| PosKey::parse(s).unwrap());
+        let hi = bounds.1.map(|s| PosKey::parse(s).unwrap());
+        let mut keys: Vec<PosKey> = Vec::new();
+        for (pick, writer, race) in &picks {
+            let gap = *pick as usize % (keys.len() + 1);
+            let left = if gap == 0 { lo.clone() } else { Some(keys[gap - 1].clone()) };
+            let right = if gap == keys.len() { hi.clone() } else { Some(keys[gap].clone()) };
+            let k = tree::between_unique(left.as_ref(), right.as_ref(), &salts[*writer]).expect("room in a gap");
+            if *race {
+                // Another writer, not having seen `k`, fills the same gap.
+                let other = tree::between_unique(left.as_ref(), right.as_ref(), &salts[(writer + 1) % 3]).unwrap();
+                prop_assert_ne!(&other, &k);
+                prop_assert!(left.as_ref().is_none_or(|l| *l < other) && right.as_ref().is_none_or(|r| other < *r));
+            }
+            keys.insert(gap, k);
+        }
+        prop_assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+        if let Some(lo) = &lo { prop_assert!(keys.iter().all(|k| k > lo)); }
+        if let Some(hi) = &hi { prop_assert!(keys.iter().all(|k| k < hi)); }
+        for k in &keys {
+            prop_assert_eq!(PosKey::parse(k.as_str()), Some(k.clone()));
+        }
+    }
+
     /// `plan_order` produces keys that sort into exactly the requested order.
     #[test]
     fn plan_order_realises_any_order(
@@ -80,7 +114,7 @@ proptest! {
             .enumerate()
             .map(|(i, k)| (i, k.map(|k| pool[k as usize].clone())))
             .collect();
-        let plan = tree::plan_order(&items);
+        let plan = tree::plan_order(&items, &Salt::from_actor("abcdef")).expect("room");
         let mut keys: Vec<Option<PosKey>> = items.iter().map(|(_, k)| k.clone()).collect();
         for (i, k) in &plan {
             keys[*i] = Some(k.clone());
@@ -104,6 +138,7 @@ fn parent_choice(n_nodes: usize) -> impl Strategy<Value = String> {
         1 => Just(NOTES_ROOT.to_string()),
         1 => Just("ghost".to_string()),
         1 => Just(MANUSCRIPTS_ROOT.to_string()),
+        1 => Just(TRASH_ROOT.to_string()),
     ]
 }
 
@@ -143,15 +178,18 @@ fn loc_strategy(n_nodes: usize) -> impl Strategy<Value = Option<Loc>> {
 /// missing, invalid, or form cycles, and plenty of tied stamps and keys.
 fn records_strategy() -> impl Strategy<Value = Vec<NodeRecord>> {
     (1usize..14).prop_flat_map(|n| {
-        let nodes = prop::collection::vec((loc_strategy(n), any::<bool>(), any::<bool>()), n);
-        let manuscripts = prop::collection::vec(any::<bool>(), 2);
+        let nodes = prop::collection::vec(
+            (loc_strategy(n), any::<bool>(), any::<bool>(), prop::bool::weighted(0.05)),
+            n,
+        );
+        let manuscripts = prop::collection::vec((any::<bool>(), prop::bool::weighted(0.2)), 2);
         (nodes, manuscripts).prop_map(|(nodes, manuscripts)| {
             let mut out = Vec::new();
-            for (i, present) in manuscripts.into_iter().enumerate() {
+            for (i, (present, trashed)) in manuscripts.into_iter().enumerate() {
                 if present {
                     let mut m = NodeRecord::new(format!("m{i}"), Kind::Manuscript);
                     m.loc = Some(Loc {
-                        parent: MANUSCRIPTS_ROOT.into(),
+                        parent: if trashed { TRASH_ROOT } else { MANUSCRIPTS_ROOT }.into(),
                         pos: tree::keys_between(None, None, 2)[i].clone(),
                         stamp: Stamp {
                             counter: 0,
@@ -162,9 +200,11 @@ fn records_strategy() -> impl Strategy<Value = Vec<NodeRecord>> {
                     out.push(m);
                 }
             }
-            for (i, (loc, excluded, body)) in nodes.into_iter().enumerate() {
+            for (i, (loc, excluded, body, unreadable)) in nodes.into_iter().enumerate() {
                 let mut r = NodeRecord::new(format!("n{i}"), Kind::Node);
-                r.loc = loc;
+                // An unreadable loc reads as no loc plus the flag.
+                r.loc_unreadable = unreadable;
+                r.loc = if unreadable { None } else { loc };
                 r.excluded = excluded;
                 r.body = body.then(|| format!("node:n{i}"));
                 out.push(r);
@@ -179,14 +219,22 @@ fn check_invariants(records: &[NodeRecord], tree: &Tree) -> Result<(), TestCaseE
     let live: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
     prop_assert_eq!(tree.len(), live.len(), "every node is placed");
 
-    // Walking down from the two virtual roots reaches every node exactly once, which
+    // Walking down from the three virtual roots reaches every node exactly once, which
     // also proves there is no cycle (a node in a cycle is unreachable from a root).
     let mut seen: Vec<String> = Vec::new();
-    let mut stack: Vec<NodeId> = vec![NodeId::notes_root(), NodeId::manuscripts_root()];
-    while let Some(at) = stack.pop() {
+    let mut in_trash: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(NodeId, bool)> = vec![
+        (NodeId::notes_root(), false),
+        (NodeId::manuscripts_root(), false),
+        (NodeId::trash_root(), true),
+    ];
+    while let Some((at, trashed)) = stack.pop() {
         for child in tree.children(at.as_str()) {
             seen.push(child.0.clone());
-            stack.push(child.clone());
+            if trashed {
+                in_trash.insert(child.0.clone());
+            }
+            stack.push((child.clone(), trashed));
         }
         prop_assert!(seen.len() <= live.len(), "a node was reached twice");
     }
@@ -196,22 +244,27 @@ fn check_invariants(records: &[NodeRecord], tree: &Tree) -> Result<(), TestCaseE
 
     for placed in tree.nodes() {
         let id = placed.record.id.as_str();
-        let under_top = placed.parent.as_str() == MANUSCRIPTS_ROOT;
-        prop_assert_eq!(
-            under_top,
-            placed.record.kind == Kind::Manuscript,
-            "only manuscripts at the top"
-        );
+        let parent = placed.parent.as_str();
+        if placed.record.kind == Kind::Manuscript {
+            prop_assert!(parent == MANUSCRIPTS_ROOT || parent == TRASH_ROOT, "a manuscript at {parent}");
+        } else {
+            prop_assert_ne!(parent, MANUSCRIPTS_ROOT, "only manuscripts at the top");
+        }
+        prop_assert_eq!(tree.is_deleted(id), in_trash.contains(id), "deleted = reached from the trash");
+        prop_assert!(tree.level(id).unwrap() <= tree::MAX_DEPTH);
         if tree.is_recovered(id) {
-            prop_assert_eq!(
-                placed.parent.as_str(),
-                NOTES_ROOT,
-                "recovered nodes sit in notes"
+            prop_assert!(
+                parent == NOTES_ROOT || parent == TRASH_ROOT,
+                "recovered nodes sit at a branch top, not under {parent}"
             );
             prop_assert!(!tree.included(id));
         }
+        if placed.record.loc_unreadable && placed.record.kind == Kind::Node {
+            prop_assert_eq!(tree.recovered().get(id), Some(&tree::Recovery::UnreadableLocation));
+        }
         if tree.included(id) {
-            prop_assert!(tree.root_of(id).is_some_and(|r| r.as_str() != NOTES_ROOT));
+            prop_assert!(tree.root_of(id).is_some_and(|r| !r.is_reserved()));
+            prop_assert!(!tree.is_deleted(id));
         }
     }
     Ok(())
