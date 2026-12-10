@@ -3,10 +3,11 @@
 //!
 //! - **Convergence:** 3–5 replicas apply random interleaved concurrent operations
 //!   (create, move, rename, delete, restore, exclude, crossed moves, a delete racing a
-//!   move out of the deleted subtree), sync in random partial pairs, then merge
-//!   everything in random orders. Every replica materialises the identical tree, every
-//!   node ever created appears exactly once (nothing is ever lost: deleted nodes are in
-//!   the trash), and there are no cycles.
+//!   move out of the deleted subtree or a move into it), sync in random partial pairs,
+//!   then merge everything in random orders. Every replica materialises the identical
+//!   tree, every node ever created appears exactly once (nothing is ever lost: deleted
+//!   nodes are in the trash), there are no cycles, and no node moved into a subtree
+//!   that was concurrently deleted ends up deleted.
 //! - **Round trip:** `legacy_view(project_from_book(b)) == b` for generated books of
 //!   every shape today's code produces; damaged books are repaired with every titled
 //!   chapter and note kept and exactly the changes made reported.
@@ -22,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use plotweb_crdt::project::{DropReason, MigrationFix, legacy_anomalies};
 
 use plotweb_common::tree::{
-    Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, TRASH_ROOT,
-    Tree,
+    Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, Recovery,
+    TRASH_ROOT, Tree,
 };
 use plotweb_common::{
     LinkTarget, NoteLink, NoteLinks, RelativeTime, TimePoint, TimeRelation, TimeSpan,
@@ -381,7 +382,8 @@ fn apply_damage(b: &mut BookStructure, d: &Damage, k: usize) {
             }
         }
         Damage::UnderGhost(n) if !notes.is_empty() => {
-            b.children.insert(format!("ghostparent{k}"), vec![n.get(&notes).clone()]);
+            b.children
+                .insert(format!("ghostparent{k}"), vec![n.get(&notes).clone()]);
         }
         Damage::UnderChapter(c, n) if !chapters.is_empty() && !notes.is_empty() => {
             let c = c.get(&chapters).clone();
@@ -793,6 +795,16 @@ enum Step {
         node: Index,
         child: Index,
     },
+    /// One replica deletes a node while another, having the same view, moves some
+    /// node from outside its subtree into it: the moved node must not end up deleted
+    /// (it reappears at the notes root, recovered, with its own subtree).
+    DeleteVsMoveInto {
+        first: Index,
+        second: Index,
+        node: Index,
+        mover: Index,
+        target: Index,
+    },
     /// Two replicas each move one of a pair under the other — the classic concurrent
     /// cycle, made common rather than left to chance.
     Cross {
@@ -819,6 +831,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (i(), i()).prop_map(|(from, to)| Step::Sync { from, to }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, a, b)| Step::Cross { first, second, a, b }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, node, child)| Step::DeleteVsMove { first, second, node, child }),
+        1 => (i(), i(), i(), i(), i()).prop_map(|(first, second, node, mover, target)| Step::DeleteVsMoveInto { first, second, node, mover, target }),
     ]
 }
 
@@ -1016,6 +1029,70 @@ proptest! {
                         prop_assert_eq!(tree.parent(saved.as_str()).map(NodeId::as_str), Some(NOTES_ROOT));
                         for gone in tree.subtree(doomed.as_str()) {
                             prop_assert!(tree.is_deleted(gone.as_str()));
+                        }
+                    }
+                }
+                Step::DeleteVsMoveInto { first, second, node, mover, target } => {
+                    let (r1, r2) = (first.index(n), second.index(n));
+                    if r1 == r2 {
+                        continue;
+                    }
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    let tree = replicas[r1].tree();
+                    let live: Vec<NodeId> = tree.live_nodes().map(|p| p.record.id.clone()).collect();
+                    if live.is_empty() {
+                        continue;
+                    }
+                    let doomed = node.get(&live).clone();
+                    let inside: Vec<NodeId> = tree.subtree(doomed.as_str());
+                    let into = target.get(&inside).clone();
+                    let outside: Vec<NodeId> = tree
+                        .live_nodes()
+                        .filter(|p| p.record.kind == Kind::Node)
+                        .map(|p| p.record.id.clone())
+                        .filter(|m| !inside.contains(m) && !tree.subtree(m.as_str()).contains(&into))
+                        .collect();
+                    if outside.is_empty() {
+                        continue;
+                    }
+                    let moved = mover.get(&outside).clone();
+                    if replicas[r2].move_to(&moved, &into, 0).is_err() {
+                        continue;
+                    }
+                    // Only a move that landed as made, and changed nothing else, is the
+                    // race under test. Replaying winning locs can revive a move undone
+                    // earlier (a cycle) once the other node's loc changes, so the new
+                    // move may itself be undone, or pull other nodes along; skip those.
+                    let after = replicas[r2].tree();
+                    let undone = |t: &Tree| t.undone().iter().map(|u| u.node.clone()).collect::<BTreeSet<_>>();
+                    if after.parent(moved.as_str()) != Some(&into)
+                        || undone(&after) != undone(&tree)
+                        || after.recovered() != tree.recovered()
+                    {
+                        continue;
+                    }
+                    let carried: Vec<NodeId> = after.subtree(moved.as_str());
+                    replicas[r1].delete_subtree(&doomed).unwrap();
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    for r in [r1, r2] {
+                        let tree = replicas[r].tree();
+                        check_tree(&replicas[r], &tree)?;
+                        prop_assert!(tree.is_deleted(doomed.as_str()));
+                        prop_assert!(tree.is_live(moved.as_str()), "{moved} was moved into deleted {doomed} concurrently and must not be deleted");
+                        prop_assert_eq!(tree.parent(moved.as_str()).map(NodeId::as_str), Some(NOTES_ROOT));
+                        prop_assert_eq!(tree.recovered().get(moved.as_str()), Some(&Recovery::ParentDeleted));
+                        prop_assert!(!tree.included(moved.as_str()));
+                        for kept in &carried {
+                            prop_assert!(tree.is_live(kept.as_str()), "{kept} came with {moved}");
+                        }
+                        for gone in &inside {
+                            prop_assert!(tree.is_deleted(gone.as_str()), "{gone} was in {doomed} when it was deleted");
                         }
                     }
                 }

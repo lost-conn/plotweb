@@ -233,7 +233,10 @@ fn a_damaged_book_is_repaired_and_every_repair_reported() {
     assert_eq!(fixed.children["n1"], ["n2", "n4"]);
     assert_eq!(fixed.children["n6"], ["n7"]);
     assert!(!fixed.children.contains_key("n7") && !fixed.children.contains_key("c3"));
-    assert_eq!(fixed.note_titles, b.note_titles, "every titled note survives");
+    assert_eq!(
+        fixed.note_titles, b.note_titles,
+        "every titled note survives"
+    );
     assert!(legacy_anomalies(fixed, BOOK).is_empty());
     assert_eq!(legacy_view(&m.project), m.book);
     assert_eq!(check_legacy(&m.project), Ok(()));
@@ -349,7 +352,11 @@ fn migrating_one_book_twice_writes_the_identical_change() {
         3,
         "the seed once, and one edit from each"
     );
-    assert_ne!(reload(&mut a).actor(), seed, "a loaded copy is another actor");
+    assert_ne!(
+        reload(&mut a).actor(),
+        seed,
+        "a loaded copy is another actor"
+    );
 }
 
 // ── Concurrency ──────────────────────────────────────────────────────────────
@@ -428,7 +435,11 @@ fn deleting_writes_only_the_deleted_node_and_keeps_everything() {
     let gone = p.delete_subtree(&id("n1")).unwrap();
     assert_eq!(ids(&gone), ["n1", "n2", "n4"]);
     assert_eq!(moved(&before, &p), ["n1"], "one loc written");
-    assert_eq!(p.doc_mut().get_changes(&[]).len(), changes + 1, "one change");
+    assert_eq!(
+        p.doc_mut().get_changes(&[]).len(),
+        changes + 1,
+        "one change"
+    );
     assert_eq!(p.node_ids().len(), 8, "no key removed");
     let tree = p.tree();
     assert!(tree.is_deleted("n2") && tree.is_deleted("n4"));
@@ -488,7 +499,10 @@ fn alice_survives_it_through_the_legacy_adapter_too() {
     converge(&mut a, &mut b);
     let view = legacy_view(&a);
     assert_eq!(view.root_order, ["n2", "n3"]);
-    assert_eq!(view.note_titles.get("n2").map(String::as_str), Some("Alice"));
+    assert_eq!(
+        view.note_titles.get("n2").map(String::as_str),
+        Some("Alice")
+    );
     assert!(!view.note_titles.contains_key("n1") && !view.note_titles.contains_key("n4"));
 }
 
@@ -545,13 +559,15 @@ fn a_trashed_node_cannot_come_back_as_the_other_kind() {
     })
     .unwrap();
     assert_eq!(
-        edit(&mut p, |s| s.chapters.push(("n3".into(), "Was a note".into()))),
+        edit(&mut p, |s| s
+            .chapters
+            .push(("n3".into(), "Was a note".into()))),
         Err(LegacyRefusal::ChangesKind("n3".into()))
     );
 }
 
 #[test]
-fn a_move_into_a_concurrently_deleted_subtree_goes_with_it() {
+fn a_move_into_a_concurrently_deleted_subtree_reappears_at_notes() {
     let (mut a, mut b) = replicas();
     let gone = a.delete_subtree(&id("n1")).unwrap();
     assert_eq!(gone.len(), 3, "n1, n2, n4");
@@ -559,12 +575,16 @@ fn a_move_into_a_concurrently_deleted_subtree_goes_with_it() {
     converge(&mut a, &mut b);
 
     let tree = a.tree();
-    assert!(tree.is_deleted("n3"), "in the trash with n4: deleted, not lost");
+    assert!(tree.is_live("n3"), "never lost from view");
+    assert_eq!(tree.parent("n3").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.recovered().get("n3"), Some(&Recovery::ParentDeleted));
+    assert!(tree.is_deleted("n1") && tree.is_deleted("n2") && tree.is_deleted("n4"));
+    // Restoring the folder takes n3 back to where b put it — once, unflagged.
+    a.restore(&id("n1")).unwrap();
+    let tree = a.tree();
     assert_eq!(tree.parent("n3"), Some(&id("n4")));
     assert!(tree.recovered().is_empty());
-    // And it comes back with the folder.
-    a.restore(&id("n1")).unwrap();
-    assert!(a.tree().is_live("n3"));
+    assert_eq!(ids(tree.top_notes()), ["n1"]);
 }
 
 #[test]
@@ -574,10 +594,79 @@ fn a_chapter_moved_into_a_deleted_note_never_counts() {
     b.move_to(&id("c2"), &id("n3"), 0).unwrap();
     converge(&mut a, &mut b);
     let tree = a.tree();
-    assert!(tree.is_deleted("c2"));
+    assert!(tree.is_live("c2"));
+    assert_eq!(tree.recovered().get("c2"), Some(&Recovery::ParentDeleted));
     assert!(!tree.included("c2"));
     let chapters: Vec<String> = legacy_view(&a).chapters.into_iter().map(|c| c.0).collect();
     assert_eq!(chapters, ["c1", "c3"]);
+    // A chapter in the notes tree is not a shape the legacy adapter can write through.
+    assert!(check_legacy(&a).is_err());
+}
+
+/// Three replicas of the project with two parts added to its manuscript: Part 2 (p2)
+/// holding chapter 6 and Part 3 (p3) holding chapter 7.
+fn with_parts() -> [Project; 3] {
+    let mut p = project();
+    let record = |node: &str, title: &str| {
+        let mut r = NodeRecord::new(node, Kind::Node);
+        r.title = title.into();
+        r
+    };
+    p.create_at(record("p2", "Part 2"), &id(BOOK), 3).unwrap();
+    p.create_at(record("p3", "Part 3"), &id(BOOK), 4).unwrap();
+    p.create_at(record("c6", "Chapter 6"), &id("p2"), 0)
+        .unwrap();
+    p.create_at(record("c7", "Chapter 7"), &id("p3"), 0)
+        .unwrap();
+    let bytes = p.save();
+    [(); 3].map(|_| Project::load(&bytes).unwrap())
+}
+
+#[test]
+fn a_chapter_moved_into_a_concurrently_deleted_part_reappears_at_notes() {
+    // A deletes Part 2 while B, not having seen that, moves chapter 7 from Part 3 into
+    // Part 2. C hears of both in the other order.
+    let [mut a, mut b, mut c] = with_parts();
+    a.delete_subtree(&id("p2")).unwrap();
+    b.move_to(&id("c7"), &id("p2"), 1).unwrap();
+    c.merge(&mut b).unwrap();
+    c.merge(&mut a).unwrap();
+    converge(&mut a, &mut b);
+    assert_eq!(c.tree(), a.tree(), "every replica agrees");
+
+    for p in [&a, &b, &c] {
+        let tree = p.tree();
+        assert!(tree.is_live("c7"), "chapter 7 is never lost from view");
+        assert_eq!(tree.parent("c7").map(NodeId::as_str), Some(NOTES_ROOT));
+        assert_eq!(tree.recovered().get("c7"), Some(&Recovery::ParentDeleted));
+        assert!(!tree.included("c7"), "recovered: excluded");
+        assert!(tree.is_deleted("p2") && tree.is_deleted("c6"));
+        assert!(tree.children("p3").is_empty());
+    }
+
+    // Restoring Part 2 brings chapter 7 back to where B put it, after chapter 6: once.
+    a.restore(&id("p2")).unwrap();
+    let tree = a.tree();
+    assert_eq!(ids(tree.children("p2")), ["c6", "c7"]);
+    assert!(tree.recovered().is_empty());
+    assert!(tree.included("c7"));
+    assert_eq!(tree.len(), a.node_ids().len());
+}
+
+#[test]
+fn a_chapter_already_in_the_deleted_part_goes_with_it() {
+    // Chapter 6 was in Part 2 before the delete; B renaming it meanwhile is not a move,
+    // so it is deleted with the part — renamed, and restorable.
+    let [mut a, mut b, _] = with_parts();
+    a.delete_subtree(&id("p2")).unwrap();
+    b.set_fields(&id("c6"), |r| r.title = "Chapter Six".into())
+        .unwrap();
+    converge(&mut a, &mut b);
+    let tree = a.tree();
+    assert!(tree.is_deleted("c6"));
+    assert_eq!(tree.parent("c6"), Some(&id("p2")));
+    assert!(tree.recovered().is_empty());
+    assert_eq!(tree.record("c6").unwrap().title, "Chapter Six");
 }
 
 #[test]
@@ -606,7 +695,10 @@ fn composite_writes_are_one_change_each() {
     // A refused one writes nothing at all.
     let bytes = p.save();
     assert!(p.move_to(&id("n1"), &id("n2"), 0).is_err());
-    assert!(p.create_at(NodeRecord::new("x", Kind::Node), &id("n1"), 0).is_err());
+    assert!(
+        p.create_at(NodeRecord::new("x", Kind::Node), &id("n1"), 0)
+            .is_err()
+    );
     assert_eq!(p.save(), bytes);
 }
 

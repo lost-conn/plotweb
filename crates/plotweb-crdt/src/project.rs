@@ -528,10 +528,12 @@ impl Project {
 
     /// Delete a node and, with it, everything under it — by moving **only this node**
     /// to the trash, as one change. Nothing else is written and nothing is removed from
-    /// the document: whatever is under it in the tree (as every replica materialises
-    /// it, after merging) is deleted with it, and a descendant another device moved
-    /// elsewhere meanwhile is not. Returns the ids that disappear here and now (the
-    /// subtree in this replica's tree). Restore with [`Project::restore`].
+    /// the document: whatever was under it here is deleted with it, a descendant
+    /// another device moved elsewhere meanwhile is not, and a node another device moved
+    /// *into* it meanwhile reappears at the notes root, recovered
+    /// ([`Recovery::ParentDeleted`](plotweb_common::tree::Recovery::ParentDeleted)).
+    /// Returns the ids that disappear here and now (the subtree in this replica's
+    /// tree). Restore with [`Project::restore`].
     pub fn delete_subtree(&mut self, id: &NodeId) -> Result<Vec<NodeId>, ProjectError> {
         self.atomically(|p| {
             let tree = p.tree();
@@ -558,7 +560,9 @@ impl Project {
     /// Take a node the trash holds directly back out, with its subtree, as one change:
     /// to where it was deleted from if that place is still live (at its old position),
     /// else to the end of the notes root (a manuscript root: back to the top). Returns
-    /// where it went.
+    /// where it went. A node rescued from it to the notes root because it was moved in
+    /// concurrently with the delete goes back to where that move put it (its loc still
+    /// says so), unflagged; nothing is ever shown twice.
     pub fn restore(&mut self, id: &NodeId) -> Result<NodeId, ProjectError> {
         self.atomically(|p| {
             let tree = p.tree();

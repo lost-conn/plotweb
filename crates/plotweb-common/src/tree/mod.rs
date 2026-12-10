@@ -45,12 +45,26 @@
 //! Deleting a node is a **move to [`TRASH_ROOT`]**, written only on the node the user
 //! deleted: nothing under it is touched and no stored node is ever removed. A node is
 //! deleted exactly when its *materialised* ancestry reaches the trash
-//! ([`Tree::is_deleted`]). So a child that another device moved out of the subtree
-//! while this one deleted it survives where it was moved, and a node moved *into* a
-//! subtree that was concurrently deleted goes to the trash with it — still there,
-//! still restorable. A delete and a move of the same node are two writes of one loc:
-//! the higher stamp wins, as for any two moves. Emptying the trash (garbage collection)
-//! is later work.
+//! ([`Tree::is_deleted`]), with one exception below. So a child that another device
+//! moved out of the subtree while this one deleted it survives where it was moved. A
+//! delete and a move of the same node are two writes of one loc: the higher stamp
+//! wins, as for any two moves. Emptying the trash (garbage collection) is later work.
+//!
+//! **A node placed into a subtree that was deleted concurrently is not deleted with
+//! it.** Under a node `T` the trash holds directly, a node whose own loc counter is at
+//! least `T`'s (the delete's) was written by a device that had not seen the delete —
+//! every loc the deleter had seen has a lower counter — so it was not in `T` when `T`
+//! was deleted. It reappears at the notes root, flagged [`Recovery::ParentDeleted`]
+//! (so never included), with its own subtree. Nodes with lower counters were inside
+//! `T`, as far as the deleter knew, and go to the trash with it. Writers here never
+//! move anything into the trash's subtrees ([`validate_move`]), so in practice this
+//! catches exactly the concurrent case. Its one blind spot: a concurrent write whose
+//! counter happens to be lower (the deleter had made more writes first) is deleted
+//! with `T` — still in the trash, still restorable, never lost.
+//!
+//! Restoring `T` while such a node is rescued does not move the rescued node: its loc
+//! still names its place inside `T`, so once `T` is live again it is back there,
+//! unflagged. A node is never shown twice: every node has exactly one parent.
 //!
 //! # Concurrent moves: [`materialize`]
 //!
@@ -70,6 +84,8 @@
 //!   to look further up than that is treated like a cycle, and a node that still ends
 //!   up too deep is cut loose to its branch's top ([`Recovery::TooDeep`]). Writers here
 //!   never produce such a tree; this only bounds the work a hostile document causes.
+//! - Then nodes placed into a deleted subtree after the delete are rescued to the notes
+//!   root ([`Recovery::ParentDeleted`]; see *Deleting* above).
 //!
 //! The result never contains a cycle, contains every node exactly once, and depends only
 //! on the set of records — not their order. Undone moves and recovered nodes are
@@ -362,7 +378,6 @@ impl Loc {
             .map(|(counter, _)| counter)
             .filter(|c| *c <= MAX_COUNTER)
     }
-
 }
 
 /// What [`Loc::read`] made of a node's stored values.
@@ -488,8 +503,12 @@ pub struct UndoneMove {
 /// Why a node was recovered to the notes root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// Its parent no longer exists (deleted, typically concurrently with a move into it).
+    /// Its parent does not exist: no node with that id was ever written here.
     ParentMissing,
+    /// It was placed inside a subtree that was deleted concurrently (or, from a hostile
+    /// document, after), so it is not deleted with it: it is shown at the notes root
+    /// instead, with its own subtree. See the module docs, *Deleting*.
+    ParentDeleted,
     /// It has no readable loc at all.
     NoLocation,
     /// Its loc names a parent it may not have (the manuscripts root, a reserved id).
@@ -1080,6 +1099,47 @@ pub fn materialize(records: impl IntoIterator<Item = NodeRecord>) -> Tree {
     }
     for kids in children.values_mut() {
         kids.sort_by_cached_key(|id| sort_key(id, &pos));
+    }
+
+    // Placed into a deleted subtree after it was deleted: rescued to the notes root.
+    // For each node T the trash holds directly, walk down its subtree; a node whose own
+    // loc counter is at least T's (the delete's) was written without the deleter
+    // having seen it, since every loc the deleter saw has a lower counter. So it was
+    // not inside T when T was deleted; it is shown at the notes root, flagged
+    // `ParentDeleted`, with its own subtree, and not walked further. Everything else
+    // stays deleted with T. Counters only (not full stamps, so an equal counter, which
+    // is always concurrent, rescues whatever the actors); the subtree is walked from
+    // the replay's result, so the outcome depends only on the records.
+    let counter = |id: &NodeId| {
+        live.get(id)
+            .and_then(|r| r.loc.as_ref())
+            .map(|l| l.stamp.counter)
+    };
+    let mut rescued: Vec<NodeId> = Vec::new();
+    for top in children.get(TRASH_ROOT).into_iter().flatten() {
+        let Some(deleted_at) = counter(top) else {
+            continue;
+        };
+        let mut stack: Vec<&NodeId> = children.get(top).into_iter().flatten().collect();
+        while let Some(id) = stack.pop() {
+            if counter(id).is_some_and(|c| c >= deleted_at) {
+                rescued.push(id.clone());
+            } else {
+                stack.extend(children.get(id).into_iter().flatten());
+            }
+        }
+    }
+    for id in rescued {
+        if let Some(old) = parent.insert(id.clone(), NodeId::notes_root())
+            && let Some(kids) = children.get_mut(&old)
+        {
+            kids.retain(|k| *k != id);
+        }
+        children
+            .entry(NodeId::notes_root())
+            .or_default()
+            .push(id.clone());
+        recovered.insert(id, Recovery::ParentDeleted);
     }
 
     // Depth: walk down from the virtual roots, cutting anything below MAX_DEPTH loose to

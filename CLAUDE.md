@@ -24,7 +24,10 @@ tree queries, `validate_move`) and `plotweb-crdt::project` (the `project:{id}` A
 `project_from_book`, `legacy_view`, `apply_legacy_edit`) exist for phase P
 (`docs/phase-p-projects.md`) but **nothing calls them yet**: no route, sync path, MCP tool or UI.
 Rules that hold for any future caller: no key under `nodes` is ever deleted (deleting moves the
-node to the `~trash` virtual root; descendants follow in the materialised tree only); every
+node to the `~trash` virtual root; descendants follow in the materialised tree only, except a
+node whose own `loc` counter is ≥ the delete's: it was moved in concurrently, so it reappears at
+the notes root flagged `Recovery::ParentDeleted`, and restoring the deleted node takes it back
+there, never shown twice; writers must keep refusing moves into the trash's subtrees); every
 written `pos` key is salted with the writer's actor, so a write never re-keys a neighbour; the
 key grammar, `MAX_KEY_LEN`, `MAX_DEPTH` and `MAX_COUNTER` are frozen format; an unreadable
 winning `loc` is flagged (`Recovery::UnreadableLocation`) and never written over;
