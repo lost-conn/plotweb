@@ -271,6 +271,10 @@ pub fn dashboard_page() -> NodeHandle {
     // wins the projection into `store.books`). See crate::local_user.
     api::get::<Vec<Book>>("/api/books", move |books_result| {
         if let Ok(books) = books_result {
+            // Each book's structure model, kept for a list built offline.
+            for book in &books {
+                crate::sync::note_model(&book.id, book.model.is_project());
+            }
             store.books.set(books.clone());
             if let Some(user) = store.current_user.get() {
                 crate::local_user::enter_user(user.id, books, store);

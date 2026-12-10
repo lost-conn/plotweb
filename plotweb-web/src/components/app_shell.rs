@@ -363,6 +363,9 @@ fn rescue_label(store: &AppStore, doc_id: &str) -> String {
     if let Some(id) = doc_id.strip_prefix("note:") {
         return format!("a note ({})", &id[..id.len().min(8)]);
     }
+    if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+        return "a book's chapters and notes".to_string();
+    }
     doc_id.to_string()
 }
 
@@ -568,6 +571,11 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                         let Some((doc_id, _)) = store.rescue_open.get() else {
                             return String::new();
                         };
+                        if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+                            return "This device's chapters and notes for the book, as they were \
+                                    when its changes could not be synced. Redo what is missing."
+                                .to_string();
+                        }
                         let live = live_paragraphs(&store, &doc_id);
                         if live.is_empty() {
                             return "The chapter this came from is not open, so there is \
@@ -767,6 +775,24 @@ fn upgrade_banner(store: AppStore) -> NodeHandle {
     }
 }
 
+/// A structure edit that could not be made, or what the legacy replay could not carry
+/// over (`AppStore::structure_notice`, phase P). Never silent; dismissed by hand.
+#[component]
+fn structure_notice_banner(store: AppStore) -> NodeHandle {
+    rsx! {
+        div {
+            class: "structure-notice",
+            style: "background: #5C3A3A; color: #FFF3F0; padding: 10px 16px; display: flex; align-items: center; gap: 12px; font-size: 14px; flex-wrap: wrap;",
+            span { {move || store.structure_notice.get().unwrap_or_default()} }
+            button {
+                style: "background: transparent; color: #FFF3F0; border: 1px solid #FFF3F0; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 13px;",
+                onclick: move || store.structure_notice.set(None),
+                "Dismiss"
+            }
+        }
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -798,6 +824,9 @@ pub fn app_shell() -> NodeHandle {
                     store.sync_holds.get().iter().any(|h| h.book_id == b.id)
                 }) {
                     {upgrade_banner(__scope, store)}
+                }
+                if store.structure_notice.get().is_some() {
+                    {structure_notice_banner(__scope, store)}
                 }
 
                 match store.current_route.get() {

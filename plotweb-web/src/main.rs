@@ -15,6 +15,7 @@ pub mod local_book;
 pub mod local_dictionary;
 pub mod local_store;
 pub mod local_user;
+pub mod replay;
 pub mod spell;
 pub mod store;
 pub mod sync;

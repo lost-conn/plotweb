@@ -230,6 +230,59 @@ pub async fn get_canonical_doc(
     }
 }
 
+/// `GET /api/books/{book_id}/sync/frozen-book` — a project-backed book's old `book:`
+/// document, exactly as the server froze it (phase P, P3). Read-only; `404` for a book
+/// that is not project-backed (its `book:` document is live: sync it).
+///
+/// The **legacy replay** reads it. A device that edited a book's structure in its local
+/// `book:` copy (offline, or held by the upgrade gate) and then meets the book as a
+/// project needs to know which of its local changes the server never had: the frozen
+/// document is precisely the last state of `book:` the server acknowledged, since
+/// nothing writes it once the project is seeded (the seed record pins its heads, and a
+/// project whose `book:` moved is not served). Everything in the device's copy that is
+/// not in this one is the device's own unsent work.
+pub async fn get_frozen_book(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Client(client): Client,
+    Path(book_id): Path<String>,
+) -> Response {
+    if !super::verify_book_ownership(&state, &book_id, &user_id).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
+    }
+    let book_doc = format!("book:{book_id}");
+    // Only once the book is (verifiably) served from its project: before that its
+    // `book:` document is live and this is not the acknowledged state of anything.
+    if moved_to_project(&state, &book_id, &book_doc).await.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let crdt_dir = state.crdt_dir.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        sync::canonical_snapshot(&crdt_dir, &book_doc)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(bytes))) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            eprintln!("[sync] read frozen book:{book_id}: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            eprintln!("[sync] read worker panicked: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// `GET /api/books/{book_id}/sync/heads` — the canonical heads of every document in
 /// this book, as `{ "chapter:…": ["<hash>", …], … }`.
 ///
@@ -518,8 +571,43 @@ async fn run_round(
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.to_string();
     let doc_type = doc_type.to_string();
+    let book = book_id.map(str::to_string);
     let result = tokio::task::spawn_blocking(move || {
-        sync::sync_round(&crdt_dir, &doc_id_owned, &doc_type, &body)
+        if doc_type != sync::PROJECT_DOC_TYPE {
+            return sync::sync_round(&crdt_dir, &doc_id_owned, &doc_type, &body);
+        }
+        // A pushed project write (phase P, P3) is kept only if it does nothing a correct
+        // client never does: see `plotweb_crdt::project::check_push`.
+        let book = book.unwrap_or_default();
+        let owners_dir = crdt_dir.clone();
+        sync::sync_round_checked(&crdt_dir, &doc_id_owned, &doc_type, &body, |before, after| {
+            // An owner record that cannot be read is a read error (P2's rule), never
+            // "foreign": the round answers 500 and the device retries with nothing set
+            // aside, rather than a 409 that would make it replace its copy.
+            let unreadable = std::cell::RefCell::new(None::<String>);
+            let verdict = plotweb_crdt::project::check_push(before, after, |body| {
+                match crate::owners::ownership(&owners_dir, body, &book) {
+                    crate::owners::Ownership::Mine => false,
+                    crate::owners::Ownership::Foreign => true,
+                    crate::owners::Ownership::Unreadable(e) => {
+                        unreadable.borrow_mut().get_or_insert(format!("{body}: {e}"));
+                        false
+                    }
+                }
+            });
+            if let Some(e) = unreadable.into_inner() {
+                return Err(SyncError::Store(format!("owner record unreadable: {e}")));
+            }
+            verdict.map_err(|refusals| {
+                SyncError::Refused(
+                    refusals
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            })
+        })
     })
     .await;
 
@@ -549,6 +637,20 @@ async fn run_round(
              your copy",
         )
             .into_response(),
+        // A pushed project write that breaks the document's rules (phase P, P3): refused
+        // whole, nothing stored. 409, like §D8: the device fetches the canonical copy and
+        // replaces its own, keeping it as a rescued copy.
+        Ok(Err(SyncError::Refused(why))) => {
+            eprintln!("[sync] {doc_id}: push refused: {why}");
+            (
+                StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({
+                    "error": "invalid_project_write",
+                    "reason": why,
+                })),
+            )
+                .into_response()
+        }
         Ok(Err(e)) => {
             eprintln!("[sync] {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -636,7 +738,7 @@ async fn doc_type_in_book(
     book_id: &str,
     doc_id: &str,
 ) -> Result<Option<&'static str>, ()> {
-    let Some(doc_type) = named_by_book(state, book_id, doc_id).await else {
+    let Some(doc_type) = named_by_book(state, book_id, doc_id).await? else {
         return Ok(None);
     };
     if !sync::is_body_doc(doc_id) {
@@ -665,31 +767,43 @@ async fn doc_type_in_book(
 }
 
 /// Whether `book_id`'s structure names `doc_id`, and as what (before ownership).
+///
+/// `Err(())` when a project-backed book's project cannot be checked or read (a store
+/// error): 500, never the 404 that makes a client drop the document for the session.
 async fn named_by_book(
     state: &AppState,
     book_id: &str,
     doc_id: &str,
-) -> Option<&'static str> {
+) -> Result<Option<&'static str>, ()> {
     // A project-backed book (phase P, P2): its project, and the bodies its nodes name.
     if state.is_project_book(book_id) {
         match crate::projects::ensure(state, book_id).await {
             Ok(true) => {
                 if doc_id == crate::projects::doc_id(book_id) {
-                    return Some(sync::PROJECT_DOC_TYPE);
+                    return Ok(Some(sync::PROJECT_DOC_TYPE));
                 }
                 if !sync::is_body_doc(doc_id) {
-                    return None;
+                    return Ok(None);
                 }
-                let bodies = crate::projects::body_docs(state, book_id).await?;
-                return bodies.get(doc_id).map(|b| b.doc_type);
+                // A verified project that cannot be read now is a read error too.
+                let Some(bodies) = crate::projects::body_docs(state, book_id).await else {
+                    eprintln!("[sync] {doc_id}: book {book_id}'s project cannot be read: unavailable");
+                    return Err(());
+                };
+                return Ok(bodies.get(doc_id).map(|b| b.doc_type));
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("[sync] {doc_id}: {e}");
-                return None;
+                eprintln!("[sync] {doc_id}: book {book_id}'s project cannot be checked: {e}: unavailable");
+                return Err(());
             }
         }
     }
+    Ok(named_by_structure_or_git(state, book_id, doc_id).await)
+}
+
+/// [`named_by_book`] for a book served from `book:` (or git, before F6).
+async fn named_by_structure_or_git(state: &AppState, book_id: &str, doc_id: &str) -> Option<&'static str> {
     if doc_id == format!("book:{book_id}") {
         return Some("book");
     }

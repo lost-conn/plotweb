@@ -67,11 +67,16 @@ async function chapterContent(
   return JSON.stringify((await res.json()).content ?? "");
 }
 
-async function openSyncingDevice(browser: any, baseURL: string): Promise<Page> {
+/**
+ * A syncing device. `schema1` plays a build from before phase P, slice P3 (the client's
+ * test override, `localStorage.plotweb_client_schema`, which can only lower the schema).
+ */
+async function openSyncingDevice(browser: any, baseURL: string, schema1 = false): Promise<Page> {
   const context = await browser.newContext();
-  await context.addInitScript(() => {
+  await context.addInitScript((schema1: boolean) => {
     window.localStorage.setItem("plotweb_sync", "1");
-  });
+    if (schema1) window.localStorage.setItem("plotweb_client_schema", "1");
+  }, schema1);
   const page = await context.newPage();
   await page.goto(baseURL);
   return page;
@@ -87,7 +92,7 @@ test("Settings lists this device with its version and schema", async ({ page, ba
   const row = section.locator(".device-row", { hasText: "This device" });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("Web browser");
-  await expect(row).toContainText(/Version \d+\.\d+\.\d+ · schema 1/);
+  await expect(row).toContainText(/Version \d+\.\d+\.\d+ · schema 2/);
   await expect(row.locator(".device-badge.update")).toHaveCount(0);
   await expect(section).toContainText("Every device is on the current version.");
 });
@@ -165,11 +170,12 @@ test.describe("on a cut-over server", () => {
     browser,
     baseURL,
   }) => {
-    // Phase P, P2: a project-backed book requires schema 2, which no build speaks yet.
+    // Phase P, P2: a project-backed book requires schema 2; this device plays a build
+    // from before P3 (schema 1). What a P3 build does with it is `projects.spec.ts`.
     test.setTimeout(180_000);
     projectOff();
 
-    const page = await openSyncingDevice(browser, baseURL!);
+    const page = await openSyncingDevice(browser, baseURL!, true);
     await registerNewUser(page);
     const bookId = await createBook(page, "Project Novel");
     await addChapter(page, "One");

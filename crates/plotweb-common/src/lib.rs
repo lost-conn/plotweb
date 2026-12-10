@@ -102,6 +102,34 @@ pub struct Book {
     /// so a book that never touches it serialises as it did before there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_rule: Option<SpanRule>,
+    /// Which document carries this book's structure (phase P, P3). `book` (the
+    /// default, and absent on the wire) for every book today; `project` once the server
+    /// serves the book from its `project:{id}` document. A schema-2 client switches to
+    /// the project document when it reads `project` here; an older client never gets
+    /// this far for such a book (its writes and syncs answer 426).
+    #[serde(default, skip_serializing_if = "StructureModel::is_book")]
+    pub model: StructureModel,
+}
+
+/// Where a book's structure lives — see [`Book::model`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum StructureModel {
+    /// The `book:{id}` document (every book before phase P's flip).
+    #[default]
+    Book,
+    /// The `project:{id}` document (phase P).
+    Project,
+}
+
+impl StructureModel {
+    pub fn is_book(&self) -> bool {
+        *self == StructureModel::Book
+    }
+
+    pub fn is_project(&self) -> bool {
+        *self == StructureModel::Project
+    }
 }
 
 /// The per-book rule for drawing a nested event against its parent on the ribbon.

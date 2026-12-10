@@ -148,6 +148,9 @@ pub enum SyncError {
     /// The client's document shares no origin with the canonical one, so merging would
     /// concatenate rather than converge (§D8). Nothing was written.
     UnrelatedHistory,
+    /// The merge did something a correct client never does (phase P, P3: a pushed
+    /// `project:` write — see `plotweb_crdt::project::check_push`). Nothing was written.
+    Refused(String),
 }
 
 impl std::fmt::Display for SyncError {
@@ -159,6 +162,7 @@ impl std::fmt::Display for SyncError {
             SyncError::UnrelatedHistory => {
                 write!(f, "document shares no history with the canonical one")
             }
+            SyncError::Refused(why) => write!(f, "write refused: {why}"),
         }
     }
 }
@@ -740,6 +744,40 @@ pub fn sync_round(
     doc_type: &str,
     incoming: &[u8],
 ) -> Result<SyncRoundResult, SyncError> {
+    sync_round_inner(
+        crdt_dir,
+        doc_id,
+        doc_type,
+        incoming,
+        None::<fn(&AutoCommit, &AutoCommit) -> Result<(), SyncError>>,
+    )
+}
+
+/// [`sync_round`], with `check` asked about the merge before anything is saved: it gets
+/// the stored document and the merged one (in memory), and an `Err` ends the whole
+/// round with nothing written ([`SyncError::Refused`] for a refusal, any other error
+/// for a check that could not be made) — the canonical copy stays
+/// exactly as it was. Phase P, P3: how a pushed `project:` write is validated.
+pub fn sync_round_checked(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    incoming: &[u8],
+    check: impl FnOnce(&AutoCommit, &AutoCommit) -> Result<(), SyncError>,
+) -> Result<SyncRoundResult, SyncError> {
+    sync_round_inner(crdt_dir, doc_id, doc_type, incoming, Some(check))
+}
+
+/// The round itself. `check`, when there is one, costs a fork of the stored state, and
+/// only when the round moved the heads: every other round (every `book:`/`user:`
+/// round, every pull) copies nothing.
+fn sync_round_inner(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    incoming: &[u8],
+    check: Option<impl FnOnce(&AutoCommit, &AutoCommit) -> Result<(), SyncError>>,
+) -> Result<SyncRoundResult, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
 
@@ -766,6 +804,16 @@ pub fn sync_round(
     // is saved.
     if merge_adds_an_origin(&roots_before, &root_changes(&mut doc)) {
         return Err(SyncError::UnrelatedHistory);
+    }
+    if let Some(check) = check
+        && doc.get_heads() != before
+    {
+        // The stored state, rebuilt from the merged history at the old heads (a fork,
+        // not a clone of the whole document before every round).
+        let stored = doc
+            .fork_at(&before)
+            .map_err(|e| SyncError::Automerge(format!("fork at the stored heads: {e}")))?;
+        check(&stored, &doc)?;
     }
 
     let reply = doc

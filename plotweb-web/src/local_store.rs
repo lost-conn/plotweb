@@ -623,8 +623,32 @@ fn origin_key(doc_id: &str) -> String {
 
 /// Whether this body doc shares history with the server's canonical copy.
 pub(crate) async fn body_shares_server_history(doc_id: &str) -> StorageResult<bool> {
+    if BORN_HERE.with(|b| b.borrow().contains(doc_id)) {
+        return Ok(true);
+    }
     let backend = backend().await?;
     Ok(backend.get(&origin_key(doc_id)).await?.as_deref() == Some(b"synced"))
+}
+
+thread_local! {
+    /// Bodies whose ids were minted on this device this session ([`mark_body_born_here`]).
+    static BORN_HERE: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// A body whose id was just minted on this device (a chapter or note made locally in a
+/// project-backed book, phase P): no copy exists anywhere else, so the server's copy,
+/// whenever there is one, is built from this device's pushes and shares its history by
+/// construction. Recorded in memory at once and in the store once the one-time body
+/// recovery sweep has run (that sweep deletes every `chapter:`/`note:` key, this marker
+/// included, so writing it earlier would not survive the session's first body open).
+pub(crate) async fn mark_body_born_here(doc_id: &str) -> StorageResult<()> {
+    BORN_HERE.with(|b| b.borrow_mut().insert(doc_id.to_string()));
+    let backend = backend().await?;
+    if body_docs_adoptable(&backend).await? {
+        backend.put(&origin_key(doc_id), b"synced").await?;
+    }
+    Ok(())
 }
 
 /// Record that this body doc now shares history with the server's.
@@ -853,7 +877,52 @@ pub async fn materialize_rescued_copy(doc_id: &str, slot: &str) -> StorageResult
     let Some(doc) = read_rescued_copy_in(&backend, doc_id, slot).await? else {
         return Ok(None);
     };
+    // A structure copy (a `project:` or `book:` document set aside after a refusal) is
+    // shown as the chapters and notes it held, so the author can see what to redo.
+    if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+        return Ok(structure_listing(&doc));
+    }
     Ok(project_rescue(&doc))
+}
+
+/// A rescued **structure** copy (`project:` or `book:`), as the same `DocNode` JSON a
+/// body rescue is shown as: one paragraph per line, the chapters in order, then the
+/// notes tree (depth shown by leading dashes). `None` if it does not load.
+pub(crate) fn structure_listing(doc: &PersistedDoc) -> Option<String> {
+    let mut am = automerge::AutoCommit::load(&doc.snapshot).ok()?;
+    for delta in &doc.deltas {
+        // As for bodies: a delta that will not load stops there; the rest still shows.
+        if am.load_incremental(delta).is_err() {
+            break;
+        }
+    }
+    let bytes = am.save();
+    let view = match plotweb_crdt::project::Project::load(&bytes) {
+        Ok(project) => plotweb_crdt::project::legacy_view(&project),
+        Err(_) => plotweb_crdt::materialize_book_structure(&bytes).ok()?,
+    };
+    let mut lines = vec!["Chapters, as this device had them:".to_string()];
+    for (i, (_, title)) in view.chapters.iter().enumerate() {
+        lines.push(format!("{}. {}", i + 1, if title.is_empty() { "untitled" } else { title }));
+    }
+    lines.push("Notes, as this device had them:".to_string());
+    fn walk(view: &plotweb_crdt::BookStructure, list: &[String], depth: usize, lines: &mut Vec<String>) {
+        for id in list {
+            let title = view.note_titles.get(id).map(String::as_str).filter(|t| !t.is_empty());
+            lines.push(format!("{}{}", "\u{2014} ".repeat(depth), title.unwrap_or("untitled")));
+            if let Some(kids) = view.children.get(id) {
+                walk(view, kids, depth + 1, lines);
+            }
+        }
+    }
+    walk(&view, &view.root_order, 0, &mut lines);
+    let content: Vec<serde_json::Value> = lines
+        .into_iter()
+        .map(|text| {
+            serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({"type": "doc", "content": content})).ok()
 }
 
 /// Replay a rescued generation — base snapshot, then each delta in order — and
@@ -1104,6 +1173,39 @@ pub(crate) async fn cut_over_books_in(backend: &Rc<dyn Store>) -> StorageResult<
     Ok(found)
 }
 
+// Which books the server last said are project-backed (phase P, P3), so a list built
+// offline from the user index says so too instead of defaulting to `book:`. One key per
+// book, like the cutover flags; absent = served from `book:`.
+
+const MODEL_PREFIX: &str = "_model/";
+
+/// Remember whether `book_id` is project-backed, as REST just said.
+pub async fn remember_model(book_id: &str, project: bool) -> StorageResult<()> {
+    let backend = backend().await?;
+    let key = format!("{MODEL_PREFIX}{book_id}");
+    if project { backend.put(&key, b"project").await } else { backend.delete(&key).await }
+}
+
+/// Every book this device was last told is project-backed.
+pub async fn project_books() -> StorageResult<Vec<String>> {
+    let backend = backend().await?;
+    let mut found = Vec::new();
+    for key in backend.list(MODEL_PREFIX).await? {
+        if let Some(book_id) = key.strip_prefix(MODEL_PREFIX) {
+            found.push(book_id.to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether `label` is in the persisted unsent set (read straight from storage, for a
+/// check that cannot wait for `sync::hydrate_unsent`).
+pub async fn is_unsent(label: &str) -> StorageResult<bool> {
+    let backend = backend().await?;
+    Ok(backend.get(&unsent_key(label)).await?.is_some())
+}
+
 // The unsent set (phase P, P0): which documents hold local edits the server has not
 // confirmed, each mapped to its book. Kept by the sync engine (`sync::PENDING`) so a
 // book held for an upgrade can say how much this device is keeping for it — and kept
@@ -1158,6 +1260,48 @@ pub(crate) async fn unsent_docs_in(backend: &Rc<dyn Store>) -> StorageResult<Vec
     }
     found.sort();
     Ok(found)
+}
+
+// The legacy replay marker (phase P, P3): which state of a book's old `book:` document
+// this device has already replayed into the book's project, as the document's heads.
+// Outside any doc prefix, like the markers above. The `book:` document itself is never
+// deleted: it stays as this device's record of what it wrote before the update.
+
+const REPLAYED_PREFIX: &str = "_replayed/";
+
+fn replayed_key(book_id: &str) -> String {
+    format!("{REPLAYED_PREFIX}book:{book_id}")
+}
+
+/// The heads of `book:{book_id}` this device last replayed, if it ever did.
+pub async fn replayed_heads(book_id: &str) -> StorageResult<Option<Vec<String>>> {
+    let backend = backend().await?;
+    replayed_heads_in(&backend, book_id).await
+}
+
+pub(crate) async fn replayed_heads_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+) -> StorageResult<Option<Vec<String>>> {
+    Ok(backend
+        .get(&replayed_key(book_id))
+        .await?
+        .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()))
+}
+
+/// Record that `book:{book_id}` at `heads` has been replayed (never again).
+pub async fn remember_replayed(book_id: &str, heads: &[String]) -> StorageResult<()> {
+    let backend = backend().await?;
+    remember_replayed_in(&backend, book_id, heads).await
+}
+
+pub(crate) async fn remember_replayed_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+    heads: &[String],
+) -> StorageResult<()> {
+    let json = serde_json::to_vec(heads).unwrap_or_default();
+    backend.put(&replayed_key(book_id), &json).await
 }
 
 /// The body documents the two editor surfaces currently hold.
@@ -1797,5 +1941,41 @@ mod tests {
             reconstructed, expected,
             "reconstructed chapter content must equal the edited original"
         );
+    }
+
+    /// A project copy set aside after a refusal can be read: it is shown as the chapters
+    /// and notes it held (an unrenderable copy used to show only "could not be
+    /// projected").
+    #[test]
+    fn a_set_aside_project_copy_is_shown_as_its_chapters_and_notes() {
+        let mut book = plotweb_crdt::BookStructure::default();
+        book.title = "B".into();
+        book.chapters = vec![("c1".into(), "Opening".into()), ("c2".into(), "Storm".into())];
+        book.add_note("n1", "Cast", None, None);
+        book.add_note("n2", "Alice", Some("n1"), None);
+        let mut project = plotweb_crdt::project::project_from_book("b", &book).unwrap().project;
+        let copy = PersistedDoc { snapshot: project.save(), deltas: Vec::new() };
+        let json = structure_listing(&copy).expect("a listing");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let lines: Vec<String> = v["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["content"][0]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Chapters, as this device had them:",
+                "1. Opening",
+                "2. Storm",
+                "Notes, as this device had them:",
+                "Cast",
+                "\u{2014} Alice",
+            ]
+        );
+        // Not a document at all: no listing (the viewer says the bytes are still kept).
+        let junk = PersistedDoc { snapshot: b"junk".to_vec(), deltas: Vec::new() };
+        assert!(structure_listing(&junk).is_none());
     }
 }

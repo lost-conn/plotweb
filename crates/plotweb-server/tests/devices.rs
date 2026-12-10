@@ -57,9 +57,25 @@ async fn an_identified_client_is_recorded_with_what_it_reports() {
     assert_eq!(d["schema"], 1);
     assert_eq!(d["legacy"], false);
     assert_eq!(d["this_device"], true);
-    assert_eq!(d["needs_update"], false);
+    // A P0-era client: P3 speaks schema 2, so it shows as needing an update.
+    assert_eq!(d["needs_update"], true, "schema 1 is below the current schema");
     assert!(d["first_seen"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(d["last_seen"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn a_current_client_does_not_need_an_update() {
+    // What Settings → Devices shows once every device runs a P3 build (P4's check).
+    let mut app = TestApp::new().await;
+    let current = format!("schema={CLIENT_SCHEMA}; version=0.3.0; platform=linux; device=dev-cccc-3333");
+    app.set_client(Some(&current));
+    app.register("author", "password123").await;
+    app.get("/api/books").await;
+    let list = devices(&mut app).await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["schema"], json!(CLIENT_SCHEMA));
+    assert_eq!(list[0]["needs_update"], false);
+    assert!(CLIENT_SCHEMA >= plotweb_common::client::PROJECT_SCHEMA);
 }
 
 #[tokio::test]
@@ -180,6 +196,7 @@ async fn an_accounts_list_is_capped_and_a_new_device_replaces_the_oldest() {
         let r = app.get("/api/books").await;
         assert_eq!(r.status, StatusCode::OK, "never rejected, however many devices");
     }
+    app.state().devices.settle().await;
     let list = devices(&mut app).await;
     assert_eq!(list.len(), cap, "{} rows", list.len());
     let last = format!("dev-{:04}", cap - 1);

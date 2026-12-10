@@ -1,0 +1,244 @@
+//! What a device may push into a `project:` document (phase P, slice P3).
+//!
+//! A project document is written by clients: from P3 every schema-2 device makes its
+//! structure edits on its own copy and syncs it. The server merges what a device sends
+//! and, before keeping it, checks that the merge did nothing a correct client never
+//! does — the rules every writer in [`super`] follows, enforced at the one place every
+//! write passes through. A push that breaks one is refused whole and nothing of it is
+//! stored (the server answers `409`, the device fetches the canonical copy, keeps its
+//! own as a rescued copy, and carries on from the server's).
+//!
+//! The rules, each checked against what the merge **changed** (so a document damaged
+//! before these checks existed is not refused forever for something no device can
+//! undo):
+//!
+//! - **No key under `nodes` is ever deleted**, and no existing node's map is replaced
+//!   by a new one (a replacement drops every field another device wrote meanwhile, and
+//!   the node's loc history with it). The root sections (`meta`, `manuscripts`,
+//!   `nodes`) and `schema` stay what they were.
+//! - **Every freshly written `loc` value reads** ([`Loc::from_json`]: well-formed JSON,
+//!   a position key in the frozen grammar no longer than [`tree::MAX_KEY_LEN`], a
+//!   counter no higher than [`tree::MAX_COUNTER`]) and names a parent that exists: a
+//!   virtual root, or a node key of the merged document (keys are never deleted, so a
+//!   parent a correct writer saw is always there).
+//! - **A freshly written trash `loc` comes with `took`** naming the node itself: a
+//!   delete without it would rescue nothing a concurrent device moved in (decision 1).
+//! - **`took` is written only by a delete**: a push that changes a node's `took`
+//!   without writing any fresh `loc` for it is refused (a rewritten `took`
+//!   changes which concurrently-added children are rescued).
+//! - **A node id is a node id** (non-empty, not a reserved `~` root).
+//! - **A body a node newly names is a body document** (`chapter:` / `note:` / `node:`)
+//!   **this book may name**: the caller says which bodies belong to another book (the
+//!   server's owner index). Membership already refuses to sync such a body (404), but a
+//!   structure naming it would still be a lie every reader of the project has to work
+//!   around, so the write itself is refused.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use automerge::{AutoCommit, ObjId, ROOT, ReadDoc};
+
+use plotweb_common::tree::{self, Loc, NodeId};
+
+use super::{get_obj, get_str, raw_locs, read_took};
+
+/// Why a pushed project write was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushRefusal {
+    /// `schema` or a root section was removed or replaced.
+    Skeleton(String),
+    /// A key under `nodes` was deleted.
+    NodeDeleted(String),
+    /// An existing node's map was replaced by a new object.
+    NodeReplaced(String),
+    /// A node key that is not a usable node id.
+    BadId(String),
+    /// A freshly written `loc` value does not read.
+    UnreadableLoc(String),
+    /// A freshly written `loc` names a parent that is neither a root nor a node.
+    MissingParent { node: String, parent: String },
+    /// A freshly written trash `loc` without a `took` naming the node.
+    TrashWithoutTook(String),
+    /// A node's `took` changed without a delete of it in the same push.
+    TookWithoutDelete(String),
+    /// A node newly names something that is not a body document.
+    NotABody { node: String, body: String },
+    /// A node newly names a body another book owns.
+    ForeignBody { node: String, body: String },
+}
+
+impl fmt::Display for PushRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PushRefusal::Skeleton(what) => write!(f, "the project's {what} was removed or replaced"),
+            PushRefusal::NodeDeleted(id) => write!(f, "node {id} was deleted (nodes are never deleted)"),
+            PushRefusal::NodeReplaced(id) => write!(f, "node {id}'s record was replaced"),
+            PushRefusal::BadId(id) => write!(f, "{id:?} is not a node id"),
+            PushRefusal::UnreadableLoc(id) => write!(f, "node {id}: a location that does not read"),
+            PushRefusal::MissingParent { node, parent } => {
+                write!(f, "node {node}: placed under {parent}, which does not exist")
+            }
+            PushRefusal::TrashWithoutTook(id) => {
+                write!(f, "node {id}: deleted without recording what the delete took")
+            }
+            PushRefusal::TookWithoutDelete(id) => {
+                write!(f, "node {id}: what its delete took was rewritten without a delete")
+            }
+            PushRefusal::NotABody { node, body } => {
+                write!(f, "node {node}: {body:?} is not a body document")
+            }
+            PushRefusal::ForeignBody { node, body } => {
+                write!(f, "node {node}: {body} belongs to another book")
+            }
+        }
+    }
+}
+
+/// Whether `body` names a body document (a chapter, note or node body).
+pub fn is_body_name(body: &str) -> bool {
+    ["chapter:", "note:", "node:"]
+        .iter()
+        .any(|p| body.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// What one node holds that the checks compare.
+struct NodeState {
+    obj: ObjId,
+    locs: Vec<String>,
+    body: Option<String>,
+}
+
+fn nodes_of(doc: &AutoCommit) -> BTreeMap<String, NodeState> {
+    let Some(nodes) = get_obj(doc, &ROOT, "nodes") else {
+        return BTreeMap::new();
+    };
+    doc.keys(&nodes)
+        .filter_map(|key| {
+            let obj = get_obj(doc, &nodes, &key)?;
+            let locs = raw_locs(doc, &obj);
+            let body = get_str(doc, &obj, "body");
+            Some((key, NodeState { obj, locs, body }))
+        })
+        .collect()
+}
+
+/// Check what merging a device's changes did to a project document: `before` is the
+/// stored document, `after` the same after the merge (nothing saved yet). `foreign`
+/// answers whether a body document may not be named here: it belongs to another book,
+/// or its owner record cannot be read (the server refuses rather than guess).
+///
+/// Every refusal found is returned, so the log says everything that was wrong.
+pub fn check_push(
+    before: &AutoCommit,
+    after: &AutoCommit,
+    foreign: impl Fn(&str) -> bool,
+) -> Result<(), Vec<PushRefusal>> {
+    let mut refusals = Vec::new();
+
+    // The skeleton.
+    let scalar = |doc: &AutoCommit, key: &str| {
+        doc.get(&ROOT, key)
+            .ok()
+            .flatten()
+            .map(|(v, _)| format!("{v:?}"))
+    };
+    if let Some(schema) = scalar(before, "schema")
+        && scalar(after, "schema").as_ref() != Some(&schema)
+    {
+        refusals.push(PushRefusal::Skeleton("schema".into()));
+    }
+    for section in ["meta", "manuscripts", "nodes"] {
+        if let Some(was) = get_obj(before, &ROOT, section)
+            && get_obj(after, &ROOT, section).as_ref() != Some(&was)
+        {
+            refusals.push(PushRefusal::Skeleton(section.into()));
+        }
+    }
+
+    let old = nodes_of(before);
+    let new = nodes_of(after);
+    for (id, was) in &old {
+        match new.get(id) {
+            None => refusals.push(PushRefusal::NodeDeleted(id.clone())),
+            Some(now) if now.obj != was.obj => refusals.push(PushRefusal::NodeReplaced(id.clone())),
+            Some(_) => {}
+        }
+    }
+
+    let Some(nodes_obj) = get_obj(after, &ROOT, "nodes") else {
+        return if refusals.is_empty() { Ok(()) } else { Err(refusals) };
+    };
+    for (id, now) in &new {
+        let was = old.get(id);
+        if !NodeId::from(id.as_str()).is_node_id() {
+            refusals.push(PushRefusal::BadId(id.clone()));
+            continue;
+        }
+        // Freshly written loc values: what the node holds now that it did not before.
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for raw in was.map(|w| w.locs.as_slice()).unwrap_or_default() {
+            *seen.entry(raw.as_str()).or_default() += 1;
+        }
+        let mut fresh: Vec<&str> = Vec::new();
+        for raw in &now.locs {
+            match seen.get_mut(raw.as_str()) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => fresh.push(raw.as_str()),
+            }
+        }
+        let mut trashed = false;
+        let moved = !fresh.is_empty();
+        for raw in fresh {
+            match Loc::from_json(raw) {
+                None => refusals.push(PushRefusal::UnreadableLoc(id.clone())),
+                Some(loc) => {
+                    let parent = loc.parent.as_str();
+                    let is_root = matches!(
+                        parent,
+                        tree::MANUSCRIPTS_ROOT | tree::NOTES_ROOT | tree::TRASH_ROOT
+                    );
+                    if !is_root && !new.contains_key(parent) {
+                        refusals.push(PushRefusal::MissingParent {
+                            node: id.clone(),
+                            parent: parent.to_string(),
+                        });
+                    }
+                    trashed |= parent == tree::TRASH_ROOT;
+                }
+            }
+        }
+        let took = get_obj(after, &nodes_obj, id).and_then(|obj| read_took(after, &obj));
+        if trashed {
+            if !took.as_ref().is_some_and(|t: &BTreeSet<NodeId>| t.contains(id.as_str())) {
+                refusals.push(PushRefusal::TrashWithoutTook(id.clone()));
+            }
+        } else if was.is_some() && !moved {
+            // A push that writes no location for the node did not delete it (a delete
+            // and a restore in one push writes one), so it has no business with `took`.
+            let took_before = get_obj(before, &ROOT, "nodes")
+                .and_then(|n| get_obj(before, &n, id))
+                .and_then(|obj| read_took(before, &obj));
+            if took != took_before {
+                refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
+            }
+        }
+        // A body this push newly names.
+        if let Some(body) = &now.body
+            && was.and_then(|w| w.body.as_ref()) != Some(body)
+        {
+            if !is_body_name(body) {
+                refusals.push(PushRefusal::NotABody {
+                    node: id.clone(),
+                    body: body.clone(),
+                });
+            } else if foreign(body) {
+                refusals.push(PushRefusal::ForeignBody {
+                    node: id.clone(),
+                    body: body.clone(),
+                });
+            }
+        }
+    }
+
+    if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}

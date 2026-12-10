@@ -292,6 +292,11 @@ pub fn api_router(state: AppState) -> Router {
             "/api/books/{book_id}/sync/heads",
             get(routes::sync::get_book_heads),
         )
+        // Static too: a project-backed book's frozen `book:` (phase P, P3 legacy replay).
+        .route(
+            "/api/books/{book_id}/sync/frozen-book",
+            get(routes::sync::get_frozen_book),
+        )
         // Migration-era ownership handover for a doc still holding the backfill's
         // canonical copy (see routes::sync::adopt_book_doc).
         .route(

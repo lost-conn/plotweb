@@ -1490,3 +1490,421 @@ fn a_restore_undone_back_into_the_trash_still_rescues_what_moved_in() {
     assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(NOTES_ROOT));
     assert_eq!(tree.parent("n3"), Some(&id("n4")));
 }
+
+// ── What a device may push (P3) ─────────────────────────────────────────────
+
+/// `edit` applied to a device's copy of `project()`, checked as the server checks a
+/// push: the stored document before, and the device's (which descends from it) after.
+fn pushed(edit: impl FnOnce(&mut Project)) -> Result<(), Vec<PushRefusal>> {
+    pushed_with(edit, |_| false)
+}
+
+fn pushed_with(
+    edit: impl FnOnce(&mut Project),
+    foreign: impl Fn(&str) -> bool,
+) -> Result<(), Vec<PushRefusal>> {
+    let mut stored = project();
+    let before = stored.doc().clone();
+    let mut device = Project::load(&stored.save()).unwrap();
+    edit(&mut device);
+    check_push(&before, device.doc(), foreign)
+}
+
+fn node_obj_of(p: &Project, id: &str) -> ObjId {
+    let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+    get_obj(p.doc(), &nodes, id).unwrap()
+}
+
+#[test]
+fn every_write_a_correct_client_makes_is_accepted() {
+    // Creates, moves, renames, deletes, restores and legacy edits — and nothing at all.
+    pushed(|_| {}).unwrap();
+    pushed(|p| {
+        let mut r = NodeRecord::new("n9", Kind::Node);
+        r.body = Some("note:n9".into());
+        p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    })
+    .unwrap();
+    pushed(|p| p.move_to(&id("n4"), &NodeId::notes_root(), 0).unwrap()).unwrap();
+    pushed(|p| {
+        p.delete_subtree(&id("n1")).unwrap();
+    })
+    .unwrap();
+    pushed(|p| {
+        p.delete_subtree(&id("c2")).unwrap();
+        p.restore(&id("c2")).unwrap();
+    })
+    .unwrap();
+    pushed(|p| {
+        let before = legacy_view(p);
+        let mut after = before.clone();
+        after.chapters.reverse();
+        after.chapters.push(("c9".into(), "New".into()));
+        after.chapters.retain(|(c, _)| c != "c1");
+        after.note_titles.insert("n2".into(), "Alicia".into());
+        apply_legacy_edit(p, &before, &after).unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_deleted_or_replaced_node_is_refused() {
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        p.doc_mut().delete(&nodes, "c2").unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::NodeDeleted("c2".into())]));
+
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        let fresh = p.doc_mut().put_object(&nodes, "c2", ObjType::Map).unwrap();
+        p.doc_mut().put(&fresh, "title", "Imposter").unwrap();
+    });
+    let refusals = r.unwrap_err();
+    assert!(refusals.contains(&PushRefusal::NodeReplaced("c2".into())), "{refusals:?}");
+}
+
+#[test]
+fn the_skeleton_cannot_be_replaced() {
+    let r = pushed(|p| {
+        p.doc_mut().put_object(ROOT, "nodes", ObjType::Map).unwrap();
+    });
+    let refusals = r.unwrap_err();
+    assert!(refusals.contains(&PushRefusal::Skeleton("nodes".into())), "{refusals:?}");
+    // Every node went with the old map.
+    assert!(refusals.contains(&PushRefusal::NodeDeleted("c1".into())), "{refusals:?}");
+
+    let r = pushed(|p| {
+        p.doc_mut().put(ROOT, "schema", 99_u64).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::Skeleton("schema".into())]));
+}
+
+#[test]
+fn a_fresh_loc_that_does_not_read_is_refused() {
+    let write = |raw: String| {
+        move |p: &mut Project| {
+            let obj = node_obj_of(p, "c2");
+            p.doc_mut().put(&obj, "loc", raw).unwrap();
+        }
+    };
+    let base = project().tree().get("c2").unwrap().record.loc.clone().unwrap();
+
+    // Not JSON.
+    let r = pushed(write("{not json".into()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A counter past the cap.
+    let mut over = serde_json::to_value(&base).unwrap();
+    over["stamp"]["counter"] = serde_json::json!(tree::MAX_COUNTER + 1);
+    let r = pushed(write(over.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A position key past the length cap.
+    let mut long = serde_json::to_value(&base).unwrap();
+    long["pos"] = serde_json::json!("V".repeat(tree::MAX_KEY_LEN + 1));
+    let r = pushed(write(long.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A position key outside the grammar.
+    let mut bad = serde_json::to_value(&base).unwrap();
+    bad["pos"] = serde_json::json!("not a key!");
+    let r = pushed(write(bad.to_string()));
+    assert_eq!(r, Err(vec![PushRefusal::UnreadableLoc("c2".into())]));
+    // A parent nobody ever wrote.
+    let mut lost = base.clone();
+    lost.parent = id("never-written");
+    lost.stamp.counter += 100;
+    let r = pushed(write(lost.to_json()));
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::MissingParent {
+            node: "c2".into(),
+            parent: "never-written".into()
+        }])
+    );
+}
+
+#[test]
+fn an_old_unreadable_loc_is_not_held_against_a_later_push() {
+    // Damage from before the checks existed: the server stores it, and pushes that do
+    // not touch it go through.
+    let mut stored = project();
+    let obj = node_obj_of(&stored, "c3");
+    stored.doc_mut().put(&obj, "loc", "{damaged").unwrap();
+    stored.doc_mut().commit();
+    let before = stored.doc().clone();
+    let mut device = Project::load(&stored.save()).unwrap();
+    device.doc_mut().put(&ROOT, "touched", true).unwrap();
+    check_push(&before, device.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn took_is_written_only_by_a_delete() {
+    // A took rewritten (or added) on a node this push does not delete: refused.
+    let r = pushed(|p| {
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "took", r#"["n1","n2"]"#).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::TookWithoutDelete("n1".into())]));
+}
+
+#[test]
+fn a_delete_must_record_what_it_took() {
+    let bare_trash = |p: &mut Project| {
+        let loc = Loc {
+            parent: NodeId::trash_root(),
+            pos: tree::PosKey::first(),
+            stamp: p.next_stamp(),
+            prev: None,
+        };
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "loc", loc.to_json()).unwrap();
+    };
+    assert_eq!(
+        pushed(bare_trash),
+        Err(vec![PushRefusal::TrashWithoutTook("n1".into())])
+    );
+    // With a `took` that does not name the node itself, still refused.
+    let r = pushed(|p| {
+        bare_trash(p);
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "took", r#"["n2"]"#).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::TrashWithoutTook("n1".into())]));
+    // `delete_subtree` writes both: accepted.
+    pushed(|p| {
+        p.delete_subtree(&id("n1")).unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_node_may_not_name_another_books_body_or_a_non_body() {
+    let named = |body: &'static str| {
+        move |p: &mut Project| {
+            let mut r = NodeRecord::new("n9", Kind::Node);
+            r.body = Some(body.into());
+            p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+        }
+    };
+    let theirs = |b: &str| b == "chapter:victim";
+    assert_eq!(
+        pushed_with(named("chapter:victim"), theirs),
+        Err(vec![PushRefusal::ForeignBody {
+            node: "n9".into(),
+            body: "chapter:victim".into()
+        }])
+    );
+    pushed_with(named("note:n9"), theirs).unwrap();
+    assert_eq!(
+        pushed(named("project:other-book")),
+        Err(vec![PushRefusal::NotABody {
+            node: "n9".into(),
+            body: "project:other-book".into()
+        }])
+    );
+    // Re-pointing an existing node is checked the same way.
+    let r = pushed_with(
+        |p| {
+            let obj = node_obj_of(p, "c2");
+            p.doc_mut().put(&obj, "body", "chapter:victim").unwrap();
+        },
+        theirs,
+    );
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::ForeignBody {
+            node: "c2".into(),
+            body: "chapter:victim".into()
+        }])
+    );
+    // A body the node already named before is not re-litigated.
+    pushed_with(|p| p.move_to(&id("c2"), &id(BOOK), 0).unwrap(), |_| true).unwrap();
+}
+
+#[test]
+fn a_reserved_id_is_not_a_node() {
+    let r = pushed(|p| {
+        let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();
+        p.doc_mut().put_object(&nodes, "~trash", ObjType::Map).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::BadId("~trash".into())]));
+}
+
+// ── The legacy replay (P3) ──────────────────────────────────────────────────
+
+/// The frozen `book:` document as the server holds it (with history).
+fn frozen_book() -> Vec<u8> {
+    project_book_structure(&input()).unwrap()
+}
+
+/// A device's copy: the frozen document plus `edit`, as an edit with history.
+fn device_copy(frozen: &[u8], edit: impl FnOnce(&mut BookStructure)) -> Vec<u8> {
+    crate::book::edit_book_structure(frozen, |s| {
+        let before = note_ids_of(s);
+        edit(s);
+        let after = note_ids_of(s);
+        let mut removable: Vec<String> = before.difference(&after).cloned().collect();
+        removable.extend(
+            book().chapters.iter().map(|(c, _)| c.clone()).filter(|c| !s.chapters.iter().any(|(x, _)| x == c)),
+        );
+        Ok::<_, ()>(removable)
+    })
+    .unwrap()
+    .unwrap()
+}
+
+fn note_ids_of(s: &BookStructure) -> std::collections::BTreeSet<String> {
+    let mut ids: std::collections::BTreeSet<String> = s.note_titles.keys().cloned().collect();
+    ids.extend(s.root_order.iter().cloned());
+    ids
+}
+
+fn doc(bytes: &[u8]) -> AutoCommit {
+    AutoCommit::load(bytes).unwrap()
+}
+
+/// Replay `local` (against `frozen`) into `project`, returning the conflicts.
+fn replay_into(project: &mut Project, local: &[u8], frozen: &[u8]) -> Vec<String> {
+    let (base, ours) = local_work(&doc(local), &doc(frozen), None).unwrap().expect("local work");
+    let theirs = legacy_view(project);
+    let plan = replay_plan(&base, &ours, &theirs);
+    apply_legacy_edit(project, &theirs, &plan.after).expect("a replay is a valid legacy edit");
+    plan.conflicts
+}
+
+#[test]
+fn a_device_with_nothing_beyond_the_frozen_book_has_no_work() {
+    let frozen = frozen_book();
+    assert_eq!(local_work(&doc(&frozen), &doc(&frozen), None).unwrap(), None);
+    // Behind the frozen copy (it never pulled the last edits): still nothing of its own.
+    let older = doc(&frozen).fork_at(&[]).unwrap();
+    assert_eq!(local_work(&older, &doc(&frozen), None).unwrap(), None);
+}
+
+#[test]
+fn a_copy_built_on_this_device_from_rest_is_not_replayed() {
+    let frozen = frozen_book();
+    // Same content, built here: its own history.
+    let unrelated = doc(&crate::book::book_doc_from_structure(&book()).unwrap());
+    assert!(local_work(&unrelated, &doc(&frozen), None).is_err());
+}
+
+#[test]
+fn offline_work_lands_in_the_project_and_only_once() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters.push(("c-off".into(), "Written offline".into()));
+        s.chapters.swap(0, 1);
+        s.chapters[2].1 = "Aftermath, revised".into();
+        s.add_note("n-off", "Offline note", Some("n1"), Some("blue"));
+        s.note_titles.insert("n3".into(), "Locations".into());
+        s.remove_note_subtree("n4");
+    });
+    let mut p = project();
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let view = legacy_view(&p);
+    let ours = materialize_book_structure(&local).unwrap();
+    assert_eq!(view.chapters, ours.chapters);
+    assert_eq!(view.children.get("n1"), ours.children.get("n1"));
+    assert_eq!(view.note_titles.get("n3").map(String::as_str), Some("Locations"));
+    assert_eq!(view.note_colors.get("n-off").map(String::as_str), Some("blue"));
+    assert!(!view.note_titles.contains_key("n4"));
+    // The new chapter's body is a chapter: document, like every legacy chapter.
+    assert_eq!(p.tree().record("c-off").unwrap().body.as_deref(), Some("chapter:c-off"));
+
+    // Replayed once: with the marker (the device copy's heads), nothing is left.
+    let heads = doc(&local).get_heads();
+    assert_eq!(local_work(&doc(&local), &doc(&frozen), Some(&heads)).unwrap(), None);
+    // Work done after the replay (still in book:) is replayed on its own.
+    let later = crate::book::edit_book_structure(&local, |s| {
+        s.chapters.push(("c-later".into(), "Later".into()));
+        Ok::<_, ()>(Vec::new())
+    })
+    .unwrap()
+    .unwrap();
+    let (base, ours) = local_work(&doc(&later), &doc(&frozen), Some(&heads)).unwrap().unwrap();
+    let theirs = legacy_view(&p);
+    let plan = replay_plan(&base, &ours, &theirs);
+    assert!(plan.conflicts.is_empty());
+    let added: Vec<&str> = plan.after.chapters.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(added.iter().filter(|c| **c == "c-off").count(), 1, "never twice: {added:?}");
+    assert!(added.contains(&"c-later"));
+}
+
+/// A replay that runs again over its own result (a crash before the marker, an
+/// unconfirmed session, a second tab) reports nothing: theirs already equals ours, for
+/// every kind of change, and nothing moves.
+#[test]
+fn replaying_the_same_work_twice_reports_nothing_the_second_time() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters.reverse();
+        s.chapters[0].1 = "Aftermath, first".into();
+        s.move_note("n4", None, 0).unwrap();
+        s.root_order.reverse();
+        s.children.get_mut("n1").unwrap().reverse();
+        s.note_titles.insert("n3".into(), "Locations".into());
+        s.note_colors.insert("n3".into(), "green".into());
+        s.add_note("n-new", "New", Some("n1"), None);
+    });
+    let mut p = project();
+    let first = replay_into(&mut p, &local, &frozen);
+    assert!(first.is_empty(), "{first:?}");
+    let once = legacy_view(&p);
+    // The same work again, against the project it already landed in.
+    let (base, ours) = local_work(&doc(&local), &doc(&frozen), None).unwrap().unwrap();
+    let plan = replay_plan(&base, &ours, &once);
+    assert!(plan.conflicts.is_empty(), "a second replay reported {:?}", plan.conflicts);
+    assert_eq!(plan.after, once, "and changes nothing");
+}
+
+#[test]
+fn a_change_made_elsewhere_too_keeps_theirs_and_is_reported() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters[0].1 = "Opening (mine)".into();
+        s.chapters.reverse();
+        s.note_titles.insert("n2".into(), "Alicia".into());
+        s.move_note("n4", None, 0).unwrap();
+        // Untouched elsewhere: lands.
+        s.chapters.push(("c-new".into(), "New".into()));
+    });
+    // Meanwhile the project moved on: a rename, a reorder, a note rename and move.
+    let mut p = project();
+    let before = legacy_view(&p);
+    let mut theirs = before.clone();
+    theirs.chapters[0].1 = "Opening (theirs)".into();
+    theirs.chapters.swap(1, 2);
+    theirs.note_titles.insert("n2".into(), "Alys".into());
+    theirs.move_note("n4", Some("n3"), 0).unwrap();
+    apply_legacy_edit(&mut p, &before, &theirs).unwrap();
+
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert_eq!(conflicts.len(), 4, "{conflicts:?}");
+    let view = legacy_view(&p);
+    assert_eq!(view.chapters[0].1, "Opening (theirs)");
+    assert_eq!(view.note_titles.get("n2").map(String::as_str), Some("Alys"));
+    assert_eq!(view.children.get("n3").map(|k| k[0].as_str()), Some("n4"));
+    assert!(view.chapters.iter().any(|(c, _)| c == "c-new"), "the rest still lands");
+}
+
+#[test]
+fn deleting_a_note_never_takes_a_child_added_elsewhere() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.remove_note_subtree("n1"); // and with it n2, n4
+    });
+    let mut p = project();
+    let before = legacy_view(&p);
+    let mut theirs = before.clone();
+    theirs.add_note("n-theirs", "Added elsewhere", Some("n1"), None);
+    apply_legacy_edit(&mut p, &before, &theirs).unwrap();
+
+    let conflicts = replay_into(&mut p, &local, &frozen);
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let view = legacy_view(&p);
+    for gone in ["n1", "n2", "n4"] {
+        assert!(!view.note_titles.contains_key(gone), "{gone}");
+    }
+    assert!(view.root_order.contains(&"n-theirs".to_string()), "{:?}", view.root_order);
+}

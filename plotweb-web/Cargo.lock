@@ -2836,6 +2836,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plotweb-crdt"
+version = "0.1.0"
+dependencies = [
+ "automerge",
+ "plotweb-common",
+ "rinch-editor-collab",
+ "rinch-editor-core",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "plotweb-web"
 version = "0.1.0"
 dependencies = [
@@ -2845,6 +2858,7 @@ dependencies = [
  "js-sys",
  "log",
  "plotweb-common",
+ "plotweb-crdt",
  "rinch",
  "rinch-core",
  "rinch-editor-collab",
@@ -3045,6 +3059,17 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f86ba2052aebccc42cbbb3ed234b8b13ce76f75c3551a303cb2bcffcff12bb14"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
 
 [[package]]
 name = "pxfm"
@@ -3444,6 +3469,7 @@ name = "rinch-editor-core"
 version = "0.1.0"
 source = "git+https://github.com/lost-conn/rinch?rev=f9e7389#f9e738949ca99259c895d561a6b61887163e367e"
 dependencies = [
+ "pulldown-cmark",
  "regex",
  "rinch-core",
  "rinch-words",
@@ -4757,6 +4783,12 @@ checksum = "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da"
 dependencies = [
  "arrayvec",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"

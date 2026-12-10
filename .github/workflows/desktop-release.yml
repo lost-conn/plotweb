@@ -19,6 +19,7 @@ on:
       - .github/workflows/desktop-release.yml
       - plotweb-web/Cargo.toml
       - plotweb-web/Cargo.lock
+      - crates/plotweb-crdt/Cargo.toml
       - plotweb-web/build.rs
       - plotweb-web/packaging/**
   workflow_dispatch:

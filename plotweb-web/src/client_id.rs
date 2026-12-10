@@ -16,13 +16,46 @@
 
 use std::sync::OnceLock;
 
-use plotweb_common::client::{ClientInfo, CLIENT_SCHEMA};
+use plotweb_common::client::{ClientInfo, CLIENT_SCHEMA, PROJECT_SCHEMA};
 
 /// The client build's version — what Settings shows and the server records.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(target_arch = "wasm32")]
 const STORAGE_KEY: &str = "plotweb_device_id";
+
+/// The schema this run speaks: [`CLIENT_SCHEMA`], unless a **test override** asks for an
+/// older one (`localStorage["plotweb_client_schema"]` on web, `PLOTWEB_CLIENT_SCHEMA` on
+/// desktop). An override can only go *down*, and an older schema behaves as that build
+/// did: below [`PROJECT_SCHEMA`] the client never opens a project document and the
+/// server holds it with a 426 for a project-backed book — how the e2e suite plays a P0-era
+/// device on a P3 build. Read once per run.
+pub fn schema() -> u32 {
+    static SCHEMA: OnceLock<u32> = OnceLock::new();
+    *SCHEMA.get_or_init(|| match schema_override() {
+        Some(n) if n < CLIENT_SCHEMA => {
+            log::warn!("client id: speaking schema {n} (test override), not {CLIENT_SCHEMA}");
+            n
+        }
+        _ => CLIENT_SCHEMA,
+    })
+}
+
+/// Whether this run speaks project documents (phase P, P3).
+pub fn speaks_projects() -> bool {
+    schema() >= PROJECT_SCHEMA
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schema_override() -> Option<u32> {
+    let storage = crate::platform::window().and_then(|w| w.local_storage().ok().flatten())?;
+    storage.get_item("plotweb_client_schema").ok().flatten()?.trim().parse().ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schema_override() -> Option<u32> {
+    std::env::var("PLOTWEB_CLIENT_SCHEMA").ok()?.trim().parse().ok()
+}
 
 /// `web`, or the desktop OS (`linux`, `windows`, `macos`).
 pub fn platform() -> &'static str {
@@ -47,7 +80,7 @@ pub fn header_value() -> &'static str {
 
 fn identity(device: &str) -> ClientInfo {
     ClientInfo {
-        schema: CLIENT_SCHEMA,
+        schema: schema(),
         version: Some(VERSION.to_string()),
         platform: Some(platform().to_string()),
         device: Some(device.to_string()),
