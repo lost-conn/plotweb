@@ -46,7 +46,7 @@ the book id, time 0), but P2 must still create a project once
 and never re-project over an existing one. Property tests in `crates/plotweb-common/tests/tree_props.rs` and
 `crates/plotweb-crdt/tests/project_props.rs` (`PROPTEST_CASES=N` for more cases).
 
-**Database** — SQLite (`plotweb.db`), WAL mode, foreign keys enabled at connection time. Migrations applied at startup from `migrations/*.sql` via `include_str!` in `crates/plotweb-server/src/db.rs`. Migrations are run manually in order (not using sqlx migrate). Five migrations: initial schema → font_settings → git migration → beta readers → pinned commits.
+**Database** — SQLite (`plotweb.db`), WAL mode, foreign keys enabled at connection time. Migrations applied at startup from `migrations/*.sql` via `include_str!` in `crates/plotweb-server/src/db.rs`. Migrations are run manually in order (not using sqlx migrate). Seven migrations: initial schema → font_settings → git migration → beta readers → pinned commits → beta link user → client devices (007, phase P0; `IF NOT EXISTS`, applied every boot).
 
 **Frontend state** — Single `AppStore` struct with `Signal` fields (rinch reactive primitives). Client-side routing via `Route` enum in `store.rs` — no URL-based router, routes are set by mutating `store.current_route`.
 
@@ -64,6 +64,7 @@ All under `/api/`:
 - **Notes**: `/books/{book_id}/notes` (CRUD + `/move` + `/tree`)
 - **Import**: `/books/{book_id}/import/preview`, `/books/{book_id}/import/confirm`
 - **Fonts**: `/fonts` (list Google Fonts, cached)
+- **Devices** (session auth only): `/devices` (list the account's devices: platform, client version, schema, first/last seen, `this_device`, `needs_update`), `/devices/{device_id}` (DELETE = forget). See "Client identity and the upgrade gate" below.
 - **Access tokens** (session auth only): `/tokens` (list/create — the raw `pw_…` token is returned once, only its SHA-256 is stored), `/tokens/{id}` (DELETE = revoke)
 - **Token whoami** (bearer auth, `Authorization: Bearer pw_…`): `/tokens/whoami`. Bearer tokens are accepted *only* by routes that take the `TokenAuth` extractor (`crates/plotweb-server/src/token_auth.rs`); every `AuthSession` route ignores them. Per-book access goes through `TokenAuth::can_access_book` (ownership **and** token scope).
 - **Beta Links** (auth'd): `/books/{book_id}/beta-links` (CRUD)
@@ -71,6 +72,12 @@ All under `/api/`:
 - **Public Beta** (token-based, no auth): `/beta/{token}`, `/beta/{token}/chapters/{id}`, `/beta/{token}/feedback`
 - **WebSockets**: `/books/{book_id}/feedback/ws`, `/beta/{token}/feedback/ws`. The author's socket also hears a private `author:{book_id}` channel, which carries everything involving agent feedback; readers only hear the book's shared channel.
 - **MCP** (bearer auth only): `/mcp` — the Model Context Protocol endpoint for the author's AI agent (`crates/plotweb-server/src/mcp.rs`, rmcp streamable HTTP, stateless, JSON responses). Tools: `list_books`, `book_outline`, `read_chapter`, `search_manuscript`, `manuscript_stats`, `list_notes`, `read_note`, `create_note`, `update_note`, `add_review_comment`, `list_feedback`, `reply_to_feedback`. **No tool may write chapter content or titles, reorder chapters, delete anything, or touch tokens**; `tests/mcp.rs` asserts the exact list. Agent review comments are `BetaFeedback` rows with `source = "agent"`, an empty `link_id` and their own `book_id`; the author sees them in the feedback rail with an "AI" marker, beta readers never see them (or agent replies).
+
+## Client identity and the upgrade gate (phase P, P0)
+
+Every request from the client carries `x-plotweb-client: schema=1; version=<plotweb-web version>; platform=web|linux|windows|…; device=<uuid>` (`plotweb-web/src/client_id.rs`, sent by every helper in `api.rs`; format and the one `CLIENT_SCHEMA` constant in `plotweb-common/src/client.rs` — P3 bumps it there). The device id is generated once per install: `localStorage["plotweb_device_id"]` on web, `device-id` under `platform::native_data_dir()` on desktop. The server's `client::track` middleware parses it leniently (missing/garbage = schema 0, never a rejection) and records `(user, device)` rows in `client_devices` for session-authenticated requests, throttled to one write a minute per device unless what it reports changes. Clients from before P0 send nothing; they are recorded as `legacy:<hash of session id>` rows **only from their sync requests** (an `<img>` or WebSocket carries no header from any client), and a legacy row is retired when its session later identifies itself.
+
+Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. **In P0 that is 0 for every book** unless `PLOTWEB_REQUIRE_SCHEMA` is set (tests use `state.client_gate.set_book`); P2 replaces it with the projects flag. The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
 
 ## Connecting an AI agent
 
@@ -195,6 +202,7 @@ points the metadata store at a directory.
 | `PLOTWEB_CRDT_DIR` | `sync::DEFAULT_CRDT_DIR` | Canonical store: the live copy of every book |
 | `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories |
 | `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
+| `PLOTWEB_REQUIRE_SCHEMA` | unset (off) | Upgrade gate rules: `<book id>=N` / `*=N`, comma- or space-separated, or `@/path` to a rules file re-read when it changes (missing = off). Sync for a matching book answers 426 to clients below schema N. Leave unset in production until P2/P4 |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |
 

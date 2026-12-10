@@ -713,6 +713,60 @@ fn sync_off_banner() -> NodeHandle {
     }
 }
 
+/// The banner's sentence for a held book: what happened, what to do, and — the part
+/// that matters most — that nothing written here is lost.
+pub(crate) fn upgrade_message(unsent: usize) -> String {
+    let kept = match unsent {
+        0 => "anything you write here is kept on this device until then.".to_string(),
+        1 => "unsent changes to 1 document are kept on this device.".to_string(),
+        n => format!("unsent changes to {n} documents are kept on this device."),
+    };
+    format!("This book needs a newer PlotWeb. Update to keep syncing \u{2014} {kept}")
+}
+
+/// Shown while the open book is held for an upgrade (`sync`'s upgrade hold): the
+/// server answered `426`, so this build stopped syncing the book and keeps every edit
+/// on the device until it is updated.
+#[component]
+fn upgrade_banner(store: AppStore) -> NodeHandle {
+    let unsent = move || {
+        let Some(book) = store.current_book.get() else {
+            return 0;
+        };
+        store
+            .sync_holds
+            .get()
+            .iter()
+            .find(|h| h.book_id == book.id)
+            .map_or(0, |h| h.unsent)
+    };
+    // The web app updates by reloading (the server serves the new build); the desktop
+    // app has to be downloaded again, from Settings → Desktop app.
+    let act = move || {
+        if crate::platform::is_web() {
+            if let Some(w) = crate::platform::window() {
+                let _ = w.location().reload();
+            }
+        } else {
+            crate::router::navigate(Route::Settings);
+        }
+    };
+    let action = if crate::platform::is_web() { "Reload" } else { "Get the update" };
+
+    rsx! {
+        div {
+            class: "upgrade-banner",
+            style: "background: #3F3A5C; color: #F3F0FF; padding: 10px 16px; display: flex; align-items: center; gap: 12px; font-size: 14px; flex-wrap: wrap;",
+            span { {move || upgrade_message(unsent())} }
+            button {
+                style: "background: transparent; color: #F3F0FF; border: 1px solid #F3F0FF; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 13px;",
+                onclick: act,
+                {action}
+            }
+        }
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -739,6 +793,11 @@ pub fn app_shell() -> NodeHandle {
                     .is_some_and(|b| b.cutover && !crate::sync::enabled_for_book(&b.id))
                 {
                     {sync_off_banner(__scope)}
+                }
+                if store.current_book.get().is_some_and(|b| {
+                    store.sync_holds.get().iter().any(|h| h.book_id == b.id)
+                }) {
+                    {upgrade_banner(__scope, store)}
                 }
 
                 match store.current_route.get() {
@@ -798,5 +857,20 @@ pub fn app_shell() -> NodeHandle {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod upgrade_banner_text {
+    use super::upgrade_message;
+
+    /// The banner must say both halves: update to keep syncing, and nothing is lost.
+    #[test]
+    fn it_says_update_and_that_the_work_is_kept() {
+        let one = upgrade_message(1);
+        assert!(one.starts_with("This book needs a newer PlotWeb. Update to keep syncing"));
+        assert!(one.contains("unsent changes to 1 document are kept on this device"), "{one}");
+        assert!(upgrade_message(3).contains("3 documents"));
+        assert!(upgrade_message(0).contains("kept on this device"));
     }
 }

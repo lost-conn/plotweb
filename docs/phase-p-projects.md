@@ -1,0 +1,90 @@
+# Phase P — books → projects
+
+Status: **plan agreed, open questions decided** (2026-12-09). Phase F is finished: the canonical
+Automerge store is the only live copy and git is a frozen archive.
+
+The six decisions of 2026-12-09 (see `design/06-projects-mockup.html`) are fixed: one home per
+node; any node can have a body; roles explicit, defaulted from a per-manuscript level stack and never
+re-roled by a move; notes project-wide, chapter-local notes are excluded children; no sigils in
+prose, a structured scene card instead; panes are free splits capped at 3 columns × 3 panes.
+
+## What the code tells us
+
+- **There is no client version gate.** Old clients already treat an unknown status (e.g. 426) as
+  "back off and retry" with local work intact, so a gate can hold them safely; they just can't say
+  why yet.
+- **All structure goes through two seams** in `routes/mod.rs`: `cutover_structure()` (read) and
+  `edit_cutover_structure()` (write). Chapters, notes, books, import, export, beta, MCP, sync and
+  checkpoints all sit behind them.
+- **A node's kind comes from its doc-id prefix** (`chapter:` / `note:`) in three places.
+- **Moves duplicate today**: a move is delete-from-one-list + insert-into-another, so two offline
+  moves of the same node merge into two copies.
+- **The client re-implements the structure logic by hand** (`local_book.rs` mirrors
+  `plotweb-crdt`). Tree logic must not be duplicated like that — two replicas computing different
+  trees is the worst possible bug.
+- **The editor assumes two fixed surfaces** (one chapter, one note), with one flush path keyed on
+  the single active pane.
+
+## Data model
+
+A new `project:{id}` document (same id as the book); `book:{id}` is kept, frozen, as the rollback copy.
+
+- `meta`: title, calendar, span rule.
+- `manuscripts`: per manuscript `{levels, numbering, font_settings}`.
+- `nodes`: per node `{title, kind, role, numbered, excluded, body, facets…, loc}`.
+  - `body` names the node's body document explicitly. Existing nodes keep `chapter:X` / `note:Y`;
+    new ones get `node:Z`. Prefixes become opaque names; nothing branches on them.
+  - `loc` is one last-writer-wins value `{parent, pos, stamp, prev}`, so parent and position always
+    change together. `pos` is a fractional index (ties by node id); `stamp` is a Lamport counter.
+- **Concurrent moves** follow Kleppmann et al.'s move semantics: replay in stamp order, skip a move
+  that would put a node under itself (the node stays at `prev`). Locally, a cycle-making move is
+  refused before it is written. **Orphans** (parent deleted concurrently) reappear at the notes root
+  with a "recovered" badge and never count as included. Nothing is ever duplicated or lost.
+- **One pure tree implementation** in `plotweb-common::tree` (no Automerge dependency), used by both
+  server and client.
+
+## Slices
+
+Each slice is one PR, tested (`cargo test`, e2e, native desktop smoke) and deployable on its own.
+
+| Slice | What | The author sees |
+|---|---|---|
+| **P0** Device identity + upgrade gate | Every request names its client schema/version/device. The server records last-seen per device. Clients learn a 426 "Upgrade" state: stop all sync for that book, keep recording locally, show "update PlotWeb; N unsent changes kept". | A **Devices** list in Settings. Cut a desktop release. |
+| **P1** Tree core | `plotweb-common::tree` + `plotweb-crdt::project`, unwired. Includes `project_from_book`, `legacy_view()` (project → today's flat book) and `apply_legacy_edit` (today's edits → tree ops, only while flat). Property tests: N replicas with random concurrent moves/creates/deletes always agree; every node exactly once; no cycles; round-trip for every production book shape. | Nothing. |
+| **P2** Server projects behind a flag | `PLOTWEB_PROJECTS_BOOKS` (like cutover), empty in production. For flagged books the two seams serve `legacy_view` / `apply_legacy_edit`, so every existing caller is unchanged. Sync learns a `project:` doc. Every sync request (structure **and** bodies) from a client below schema 2 answers 426 for a flagged book. Checkpoints read the project doc. A `projects-audit` dry run. The whole server suite re-runs with the flag on. | Nothing. |
+| **P3** Client speaks project docs | Dormant unless the server says `model: "project"`. Never seeds a project doc from REST (fetches the canonical one). On first open, a device's unsent structure work in its old `book:` doc is replayed through the server. Gate test: a device holding unsent body **and** structure work meets the migrated doc and still has its work. | Nothing. Cut a desktop release. |
+| **P4** Production flip | **Needs the author's go-ahead**, and the Devices list must show every device updated. First boot backs up (reusing F6's backup code, sticky marker) and creates `project:{id}` per book — idempotent, lossless (no body or `book:` doc written). Rollback until P7: redeploy P3 with the flag empty. | Nothing changes. |
+| **P5** Tree-aware surfaces | Export walks title → body → children (heading level from role). Word counts and search cover included nodes only. Checkpoint snapshots v2 record the tree (v1 still reads and restores). Beta live views use tree order (frozen pins need nothing). **MCP ban becomes "anything inside a manuscript"**: no moves that change included status, no excluded toggles, no titles of included nodes; boundary tests added. | Nothing yet. |
+| **P6** Projects in the chrome | Routes and dashboard become projects; a one-manuscript project opens straight into it. | Project cards. |
+| **P7** Unified binder | One tree replaces the chapter list and notes pane: excluded toggle, level stack and roles, numbering, bodies on containers, cut a scene = drag it to notes. Native move operations replace the adapter (old clients are already blocked since P4). **The rollback window closes here.** | The new binder. |
+| **P8** Scene card | POV, setting, cast, when, status, synopsis as facets; scenes with a "when" join the timeline; character notes get "Appears in". | Scene cards. |
+| **P9** Many manuscripts | Create, move between, duplicate-as-draft (new body docs, new lineage). Beta links per manuscript; export, stats and typography per manuscript; import into a chosen manuscript; MCP `list_projects` / `manuscript_outline`. | Several manuscripts per project. |
+| **P10** Panes | (a) 1–3 columns + follow mode, (b) stacking in a column, (c) edge-drop splits and presets, (d) narrow-screen tabs. Layout is per device. | Split panes. |
+
+## Spikes (in parallel with P1–P4, nothing shipped)
+
+1. **Two editors on one document.** Exit: 1,000 random interleaved edits converge on web and native
+   with nothing lost. Fallback: the second pane is a live read-only view.
+2. **Per-pane flush.** The flush path and editor surfaces become a registry keyed by surface. Exit:
+   closing, replacing or retargeting a pane inside the 3s debounce loses nothing, on every exit path.
+3. **Nine live editors.** Exit: with 9 × 5k-word scenes, typing in the focused pane stays under
+   16 ms (native) / 25 ms (web) at p95. Otherwise unfocused panes drop to a read view.
+
+## Decisions (the author, 2026-12-09)
+
+1. **Conflicting offline moves:** the later move is undone, with a notice; orphans are recovered to
+   notes (excluded, "recovered" badge).
+2. **Old clients after the flip: blocked entirely.** A device below schema 2 gets 426 on every sync
+   request for a migrated book (structure and bodies), keeps all unsent work locally and shows
+   "update PlotWeb; N unsent changes kept". After updating, P3's replay delivers its work.
+3. **Duplicate-as-draft** keeps a `source` link as provenance only, no behaviour.
+4. **Full 3×3 grid at 1440px:** the binder becomes a sheet once three columns are open.
+
+## Biggest risks
+
+- Client and server computing different trees → one pure `tree` module + property tests.
+- The legacy adapter expressing a move as delete + insert → valid only while flat, property-tested.
+- Lost offline structure work on old devices → the 426 hold, legacy replay and P3's gate test.
+- The rollback window closes at P7 → after that, recovery is the backup plus checkpoints.
+- Panes multiply the flush/crosstalk hazards fixed in the v17 hotfix and PR #62.
+- Desktop installs are manual, so updates lag → P0's Devices list makes that visible before P4.

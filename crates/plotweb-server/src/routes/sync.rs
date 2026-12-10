@@ -16,6 +16,11 @@
 //! global doc→owner index. The `user:` index doc, which has no book, is reached at
 //! `/api/sync/user` and is *always* the session's own — the user id is never taken
 //! from the request.
+//!
+//! Every book-scoped endpoint here also asks the upgrade gate
+//! ([`crate::client_gate::refuse`]) right after the ownership check: a client too old
+//! for the book gets `426` before anything else can tell it to unregister or replace
+//! its copy. `/api/sync/user` belongs to no book and is not gated.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -23,6 +28,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use crate::auth::AuthSession;
+use crate::client::Client;
 use crate::sync::{self, SyncError};
 use crate::AppState;
 
@@ -39,11 +45,15 @@ pub const MAX_SYNC_BODY: usize = 32 * 1024 * 1024;
 pub async fn sync_book_doc(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
+    Client(client): Client,
     Path((book_id, doc_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
     }
     let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -64,11 +74,15 @@ pub async fn sync_book_doc(
 pub async fn adopt_book_doc(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
+    Client(client): Client,
     Path((book_id, doc_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
     }
     let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -146,10 +160,14 @@ fn identity_headers(state: &AppState, doc_id: &str) -> Vec<(&'static str, String
 pub async fn get_canonical_doc(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
+    Client(client): Client,
     Path((book_id, doc_id)): Path<(String, String)>,
 ) -> Response {
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
     }
     if doc_type_in_book(&state, &book_id, &doc_id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
@@ -201,10 +219,14 @@ pub async fn get_canonical_doc(
 pub async fn get_book_heads(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
+    Client(client): Client,
     Path(book_id): Path<String>,
 ) -> Response {
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
     }
 
     // Every document this book owns — the same membership rule the sync and adopt
@@ -366,11 +388,15 @@ fn note_canonical_change(state: &AppState, book_id: &str, doc_id: &str) {
 pub async fn apply_body_update(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
+    Client(client): Client,
     Path((book_id, doc_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+        return refusal;
     }
     let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
         return StatusCode::NOT_FOUND.into_response();

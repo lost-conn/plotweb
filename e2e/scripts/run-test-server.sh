@@ -48,6 +48,12 @@ export PLOTWEB_CRDT_DIR="${E2E_STATE}/crdt"
 # wildcard is the only way to exercise the cut-over paths from e2e at all.
 export PLOTWEB_CUTOVER_BOOKS="${PLOTWEB_E2E_CUTOVER:-}"
 
+# The upgrade gate (phase P, P0) reads its rules from a file in the state dir, re-read
+# whenever it changes: absent means off, so every spec runs ungated unless it writes
+# `<book id>=<schema>` there (upgrade-gate.spec.ts), and it can lift the gate again
+# without a restart.
+export PLOTWEB_REQUIRE_SCHEMA="@${E2E_STATE}/require-schema"
+
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it
 # cannot read — has no other way to find it, and guessing `data/crdt` would quietly

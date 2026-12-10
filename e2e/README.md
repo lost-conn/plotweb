@@ -64,3 +64,12 @@ for this one before shipping anything that touches `cutover_*`, `mirror`, or
 The run-test-server script also puts `PLOTWEB_CRDT_DIR` inside the throwaway state dir,
 so canonical documents don't leak between runs; without that a "fresh device" test would
 inherit the previous run's sync history.
+
+## Upgrade gate (phase P, P0)
+
+The launch script points `PLOTWEB_REQUIRE_SCHEMA` at `<state>/require-schema`, a rules
+file the server re-reads when it changes; absent (the default) means nothing is gated.
+**upgrade-gate.spec.ts** writes `<book id>=99` there to hold one book it created, checks the
+banner and that the edit stays on the device (and off the server) across a reload, then
+deletes the file and reloads to prove the held edit reaches the server. Its Devices-list
+test runs in both modes; the hold test needs `npm run test:cutover`.

@@ -55,6 +55,20 @@ pub struct AppStore {
     /// account. The durable copy is in local storage (see
     /// [`crate::chrome_settings`]). Defaults on.
     pub chrome_fade_enabled: Signal<bool>,
+    /// Books this build is too old to sync: the server answered `426` for them, so the
+    /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
+    /// reload. Drives the "needs a newer PlotWeb" banner. See `sync`'s upgrade hold.
+    pub sync_holds: Signal<Vec<SyncHold>>,
+}
+
+/// One book held for an upgrade (`AppStore::sync_holds`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncHold {
+    pub book_id: String,
+    /// The client schema the server asked for.
+    pub required_schema: u32,
+    /// Documents of the book holding edits the server has not confirmed.
+    pub unsent: usize,
 }
 
 impl AppStore {
@@ -79,6 +93,7 @@ impl AppStore {
             user_dictionary: Signal::new(Vec::new()),
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
+            sync_holds: Signal::new(Vec::new()),
         }
     }
 }
