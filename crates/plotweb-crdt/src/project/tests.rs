@@ -1831,6 +1831,33 @@ fn offline_work_lands_in_the_project_and_only_once() {
     assert!(added.contains(&"c-later"));
 }
 
+/// A replay that runs again over its own result (a crash before the marker, an
+/// unconfirmed session, a second tab) reports nothing: theirs already equals ours, for
+/// every kind of change, and nothing moves.
+#[test]
+fn replaying_the_same_work_twice_reports_nothing_the_second_time() {
+    let frozen = frozen_book();
+    let local = device_copy(&frozen, |s| {
+        s.chapters.reverse();
+        s.chapters[0].1 = "Aftermath, first".into();
+        s.move_note("n4", None, 0).unwrap();
+        s.root_order.reverse();
+        s.children.get_mut("n1").unwrap().reverse();
+        s.note_titles.insert("n3".into(), "Locations".into());
+        s.note_colors.insert("n3".into(), "green".into());
+        s.add_note("n-new", "New", Some("n1"), None);
+    });
+    let mut p = project();
+    let first = replay_into(&mut p, &local, &frozen);
+    assert!(first.is_empty(), "{first:?}");
+    let once = legacy_view(&p);
+    // The same work again, against the project it already landed in.
+    let (base, ours) = local_work(&doc(&local), &doc(&frozen), None).unwrap().unwrap();
+    let plan = replay_plan(&base, &ours, &once);
+    assert!(plan.conflicts.is_empty(), "a second replay reported {:?}", plan.conflicts);
+    assert_eq!(plan.after, once, "and changes nothing");
+}
+
 #[test]
 fn a_change_made_elsewhere_too_keeps_theirs_and_is_reported() {
     let frozen = frozen_book();

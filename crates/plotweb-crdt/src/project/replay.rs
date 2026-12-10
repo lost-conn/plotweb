@@ -287,7 +287,9 @@ pub fn replay_plan(base: &BookStructure, ours: &BookStructure, theirs: &BookStru
         }
     }
     // Reorder: only if ours moved chapters relative to each other and theirs did not.
-    if reordered(&b_ids, &o_ids) {
+    // Theirs already in ours' order (a second replay of the same work): nothing to do,
+    // and nothing to report.
+    if reordered(&b_ids, &o_ids) && reordered(&o_ids, &t_ids) {
         if reordered(&b_ids, &t_ids) {
             conflicts.push(
                 "the chapters were reordered here and elsewhere; kept the other order".to_string(),
@@ -421,6 +423,10 @@ pub fn replay_plan(base: &BookStructure, ours: &BookStructure, theirs: &BookStru
         }
         let t = t_up.get(id).cloned().flatten();
         let name = title_of(ours, id);
+        // Already where ours put it (a second replay): not a conflict.
+        if t == o {
+            continue;
+        }
         if t != b {
             conflicts.push(format!("note \"{name}\" was moved here and elsewhere; kept the other place"));
             continue;
@@ -450,7 +456,12 @@ pub fn replay_plan(base: &BookStructure, ours: &BookStructure, theirs: &BookStru
         if parent.as_ref().is_some_and(|p| !note_ids(&after).contains(p)) {
             continue;
         }
-        if reordered(b_list, siblings(theirs, parent.as_deref())) {
+        let t_list = siblings(theirs, parent.as_deref());
+        // Already in ours' order (a second replay): nothing to do or report.
+        if !reordered(o_list, t_list) {
+            continue;
+        }
+        if reordered(b_list, t_list) {
             conflicts.push("notes were reordered here and elsewhere; kept the other order".to_string());
             continue;
         }

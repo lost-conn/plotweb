@@ -690,12 +690,13 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                     }
                 }
             });
+            // Only what this refusal named: an earlier round's nodes were left out then,
+            // and whatever the device did with them since is its own work again.
             let refused = RESCUES.with(|r| {
                 let mut map = r.borrow_mut();
-                let entry = map.entry(book_id.to_string()).or_default();
-                entry.0 += 1;
-                entry.1.extend(refused_nodes(reason));
-                (entry.0 <= MAX_RESCUES).then(|| entry.1.clone())
+                let count = map.entry(book_id.to_string()).or_default();
+                *count += 1;
+                (*count <= MAX_RESCUES).then(|| refused_nodes(reason))
             });
             let rescued = match &refused {
                 Some(refused) => Project::load(bytes)
@@ -754,9 +755,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
 const MAX_RESCUES: u32 = 3;
 
 thread_local! {
-    /// Per book: refusals so far this session, and every node the server named.
-    static RESCUES: RefCell<HashMap<String, (u32, std::collections::BTreeSet<String>)>> =
-        RefCell::new(HashMap::new());
+    /// Per book: refusals carried over so far this session.
+    static RESCUES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
 }
 
 /// The node ids a refused push's reason names (`node {id}: …`, `node {id} was …`,
@@ -864,8 +864,8 @@ fn keep_theirs_for(
         }
         match (after.note_titles.get(id).cloned(), theirs.note_titles.get(id)) {
             (Some(title), None) => {
-                drop_note(after, id);
                 dropped.push(format!("the note \"{title}\" (the server refused it)"));
+                dropped.extend(drop_note(after, id));
             }
             // A refused removal: the note stays, under its parent on the server.
             (None, Some(title)) => {
@@ -924,22 +924,41 @@ pub(crate) fn skip_existing_adds(
         .map(|(n, t)| (n.clone(), t.clone()))
         .collect();
     for (id, title) in re_added {
-        drop_note(after, &id);
         skipped.push(format!(
             "the note \"{title}\" is already in this book (or its trash), so it was not added again"
         ));
+        skipped.extend(drop_note(after, &id));
     }
     skipped
 }
 
 /// Remove one note from `structure`, lifting its children to the top level first (they
-/// may be work of their own).
-fn drop_note(structure: &mut BookStructure, id: &str) {
+/// may be work of their own). One line per child lifted. A child that cannot be lifted
+/// is never removed with its parent: the parent then stays too, and a line says so.
+pub(crate) fn drop_note(structure: &mut BookStructure, id: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let title = |s: &BookStructure, n: &str| {
+        s.note_titles.get(n).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| "untitled".into())
+    };
+    let parent_title = title(structure, id);
     for child in structure.children.get(id).cloned().unwrap_or_default() {
         let end = structure.root_order.len();
-        let _ = structure.move_note(&child, None, end);
+        let child_title = title(structure, &child);
+        match structure.move_note(&child, None, end) {
+            Ok(()) => lines.push(format!(
+                "the note \"{child_title}\" was under \"{parent_title}\", so it is now at the top level"
+            )),
+            Err(e) => {
+                lines.push(format!(
+                    "the note \"{parent_title}\" was kept: its note \"{child_title}\" could not be moved out \
+                     of it ({e:?})"
+                ));
+                return lines;
+            }
+        }
     }
     structure.remove_note_subtree(id);
+    lines
 }
 
 /// Whether the open project names the body `doc_id` (`chapter:` / `note:`) — a body the
@@ -2912,6 +2931,28 @@ mod tests {
         assert_eq!(view.chapters[0].1, "Theirs", "a conflict keeps the server's version");
         assert_eq!(view.chapters[1].1, "Two, ours", "the rest still lands");
         assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
+    fn dropping_a_note_reports_lifted_children_and_never_trashes_one_it_cannot_lift() {
+        let mut s = BookStructure::default();
+        s.add_note("p", "Parent", None, None);
+        s.add_note("k", "Kid", Some("p"), None);
+        let lines = drop_note(&mut s, "p");
+        assert!(!s.has_note("p"));
+        assert_eq!(s.root_order, vec!["k".to_string()], "the child is lifted, not removed");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Kid") && lines[0].contains("top level"), "{lines:?}");
+
+        // A child the tree lists but that cannot be moved (no record of its own): the
+        // parent is kept, so nothing is removed with it, and a line says so.
+        let mut s = BookStructure::default();
+        s.add_note("p", "Parent", None, None);
+        s.children.entry("p".into()).or_default().push("ghost".into());
+        let lines = drop_note(&mut s, "p");
+        assert!(s.has_note("p"), "kept");
+        assert_eq!(s.children.get("p"), Some(&vec!["ghost".to_string()]));
+        assert!(lines.iter().any(|l| l.contains("was kept")), "{lines:?}");
     }
 
     #[test]

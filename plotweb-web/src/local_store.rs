@@ -877,7 +877,52 @@ pub async fn materialize_rescued_copy(doc_id: &str, slot: &str) -> StorageResult
     let Some(doc) = read_rescued_copy_in(&backend, doc_id, slot).await? else {
         return Ok(None);
     };
+    // A structure copy (a `project:` or `book:` document set aside after a refusal) is
+    // shown as the chapters and notes it held, so the author can see what to redo.
+    if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+        return Ok(structure_listing(&doc));
+    }
     Ok(project_rescue(&doc))
+}
+
+/// A rescued **structure** copy (`project:` or `book:`), as the same `DocNode` JSON a
+/// body rescue is shown as: one paragraph per line, the chapters in order, then the
+/// notes tree (depth shown by leading dashes). `None` if it does not load.
+pub(crate) fn structure_listing(doc: &PersistedDoc) -> Option<String> {
+    let mut am = automerge::AutoCommit::load(&doc.snapshot).ok()?;
+    for delta in &doc.deltas {
+        // As for bodies: a delta that will not load stops there; the rest still shows.
+        if am.load_incremental(delta).is_err() {
+            break;
+        }
+    }
+    let bytes = am.save();
+    let view = match plotweb_crdt::project::Project::load(&bytes) {
+        Ok(project) => plotweb_crdt::project::legacy_view(&project),
+        Err(_) => plotweb_crdt::materialize_book_structure(&bytes).ok()?,
+    };
+    let mut lines = vec!["Chapters, as this device had them:".to_string()];
+    for (i, (_, title)) in view.chapters.iter().enumerate() {
+        lines.push(format!("{}. {}", i + 1, if title.is_empty() { "untitled" } else { title }));
+    }
+    lines.push("Notes, as this device had them:".to_string());
+    fn walk(view: &plotweb_crdt::BookStructure, list: &[String], depth: usize, lines: &mut Vec<String>) {
+        for id in list {
+            let title = view.note_titles.get(id).map(String::as_str).filter(|t| !t.is_empty());
+            lines.push(format!("{}{}", "\u{2014} ".repeat(depth), title.unwrap_or("untitled")));
+            if let Some(kids) = view.children.get(id) {
+                walk(view, kids, depth + 1, lines);
+            }
+        }
+    }
+    walk(&view, &view.root_order, 0, &mut lines);
+    let content: Vec<serde_json::Value> = lines
+        .into_iter()
+        .map(|text| {
+            serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": text}]})
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({"type": "doc", "content": content})).ok()
 }
 
 /// Replay a rescued generation — base snapshot, then each delta in order — and
@@ -1896,5 +1941,41 @@ mod tests {
             reconstructed, expected,
             "reconstructed chapter content must equal the edited original"
         );
+    }
+
+    /// A project copy set aside after a refusal can be read: it is shown as the chapters
+    /// and notes it held (an unrenderable copy used to show only "could not be
+    /// projected").
+    #[test]
+    fn a_set_aside_project_copy_is_shown_as_its_chapters_and_notes() {
+        let mut book = plotweb_crdt::BookStructure::default();
+        book.title = "B".into();
+        book.chapters = vec![("c1".into(), "Opening".into()), ("c2".into(), "Storm".into())];
+        book.add_note("n1", "Cast", None, None);
+        book.add_note("n2", "Alice", Some("n1"), None);
+        let mut project = plotweb_crdt::project::project_from_book("b", &book).unwrap().project;
+        let copy = PersistedDoc { snapshot: project.save(), deltas: Vec::new() };
+        let json = structure_listing(&copy).expect("a listing");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let lines: Vec<String> = v["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["content"][0]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Chapters, as this device had them:",
+                "1. Opening",
+                "2. Storm",
+                "Notes, as this device had them:",
+                "Cast",
+                "\u{2014} Alice",
+            ]
+        );
+        // Not a document at all: no listing (the viewer says the bytes are still kept).
+        let junk = PersistedDoc { snapshot: b"junk".to_vec(), deltas: Vec::new() };
+        assert!(structure_listing(&junk).is_none());
     }
 }

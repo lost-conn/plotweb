@@ -738,7 +738,7 @@ async fn doc_type_in_book(
     book_id: &str,
     doc_id: &str,
 ) -> Result<Option<&'static str>, ()> {
-    let Some(doc_type) = named_by_book(state, book_id, doc_id).await else {
+    let Some(doc_type) = named_by_book(state, book_id, doc_id).await? else {
         return Ok(None);
     };
     if !sync::is_body_doc(doc_id) {
@@ -767,31 +767,43 @@ async fn doc_type_in_book(
 }
 
 /// Whether `book_id`'s structure names `doc_id`, and as what (before ownership).
+///
+/// `Err(())` when a project-backed book's project cannot be checked or read (a store
+/// error): 500, never the 404 that makes a client drop the document for the session.
 async fn named_by_book(
     state: &AppState,
     book_id: &str,
     doc_id: &str,
-) -> Option<&'static str> {
+) -> Result<Option<&'static str>, ()> {
     // A project-backed book (phase P, P2): its project, and the bodies its nodes name.
     if state.is_project_book(book_id) {
         match crate::projects::ensure(state, book_id).await {
             Ok(true) => {
                 if doc_id == crate::projects::doc_id(book_id) {
-                    return Some(sync::PROJECT_DOC_TYPE);
+                    return Ok(Some(sync::PROJECT_DOC_TYPE));
                 }
                 if !sync::is_body_doc(doc_id) {
-                    return None;
+                    return Ok(None);
                 }
-                let bodies = crate::projects::body_docs(state, book_id).await?;
-                return bodies.get(doc_id).map(|b| b.doc_type);
+                // A verified project that cannot be read now is a read error too.
+                let Some(bodies) = crate::projects::body_docs(state, book_id).await else {
+                    eprintln!("[sync] {doc_id}: book {book_id}'s project cannot be read: unavailable");
+                    return Err(());
+                };
+                return Ok(bodies.get(doc_id).map(|b| b.doc_type));
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("[sync] {doc_id}: {e}");
-                return None;
+                eprintln!("[sync] {doc_id}: book {book_id}'s project cannot be checked: {e}: unavailable");
+                return Err(());
             }
         }
     }
+    Ok(named_by_structure_or_git(state, book_id, doc_id).await)
+}
+
+/// [`named_by_book`] for a book served from `book:` (or git, before F6).
+async fn named_by_structure_or_git(state: &AppState, book_id: &str, doc_id: &str) -> Option<&'static str> {
     if doc_id == format!("book:{book_id}") {
         return Some("book");
     }

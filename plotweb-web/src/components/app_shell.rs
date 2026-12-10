@@ -363,6 +363,9 @@ fn rescue_label(store: &AppStore, doc_id: &str) -> String {
     if let Some(id) = doc_id.strip_prefix("note:") {
         return format!("a note ({})", &id[..id.len().min(8)]);
     }
+    if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+        return "a book's chapters and notes".to_string();
+    }
     doc_id.to_string()
 }
 
@@ -568,6 +571,11 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                         let Some((doc_id, _)) = store.rescue_open.get() else {
                             return String::new();
                         };
+                        if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
+                            return "This device's chapters and notes for the book, as they were \
+                                    when its changes could not be synced. Redo what is missing."
+                                .to_string();
+                        }
                         let live = live_paragraphs(&store, &doc_id);
                         if live.is_empty() {
                             return "The chapter this came from is not open, so there is \

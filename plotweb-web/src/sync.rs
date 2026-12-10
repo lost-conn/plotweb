@@ -1192,11 +1192,21 @@ fn unregister(label: &str, status: u16) {
             return;
         }
     }
-    // A project the server no longer serves (the book was moved back to `book:`): never
-    // quiet. The local project, and its unsent marker, stay exactly as they are.
+    // A project the server no longer serves: if the book still exists and now reads as
+    // `book` (moved back), never quiet. A deleted book or an auth failure says nothing
+    // here. The local project, and its unsent marker, stay exactly as they are.
     let held = ENGINE.with(|e| e.borrow().get(label).is_some_and(|entry| entry.phase == Phase::Upgrade));
-    if !held && let Some(text) = rollback_notice(label, status, has_unsent(label)) {
-        crate::local_book::notice(text);
+    if !held
+        && rollback_notice(label, status, true, Some(false)).is_some()
+        && let Some(book_id) = label.strip_prefix("project:")
+    {
+        let (label, book_id) = (label.to_string(), book_id.to_string());
+        crate::api::get::<plotweb_common::Book>(&format!("/api/books/{book_id}"), move |result| {
+            let is_project = result.ok().map(|book| book.model.is_project());
+            if let Some(text) = rollback_notice(&label, status, has_unsent(&label), is_project) {
+                crate::local_book::notice(text);
+            }
+        });
     }
     ENGINE.with(|eng| {
         let mut map = eng.borrow_mut();
@@ -1213,10 +1223,18 @@ fn unregister(label: &str, status: u16) {
 }
 
 /// What to tell the author when the server stops serving `label` (`status`), if it is a
-/// project document: the book was moved back to `book:` on the server (a rollback).
-/// `unsent`: this device holds project changes the server never confirmed.
-pub(crate) fn rollback_notice(label: &str, status: u16, unsent: bool) -> Option<&'static str> {
-    if !label.starts_with("project:") || !matches!(status, 403 | 404 | 410) {
+/// project document whose book was moved back to `book:` on the server (a rollback).
+/// `unsent`: this device holds project changes the server never confirmed. `is_project`:
+/// what REST now says the book is (`None`: it could not be read: deleted, signed out,
+/// offline), and only `Some(false)`, a book that exists and reads as `book`, is a
+/// rollback.
+pub(crate) fn rollback_notice(
+    label: &str,
+    status: u16,
+    unsent: bool,
+    is_project: Option<bool>,
+) -> Option<&'static str> {
+    if !label.starts_with("project:") || !matches!(status, 403 | 404 | 410) || is_project != Some(false) {
         return None;
     }
     Some(if unsent { ROLLBACK_UNSENT_NOTICE } else { ROLLBACK_NOTICE })
@@ -2421,12 +2439,18 @@ mod tests {
 
     #[test]
     fn a_project_the_server_stops_serving_is_never_dropped_quietly() {
-        assert_eq!(rollback_notice("project:b1", 404, true), Some(ROLLBACK_UNSENT_NOTICE));
-        assert_eq!(rollback_notice("project:b1", 404, false), Some(ROLLBACK_NOTICE));
-        assert_eq!(rollback_notice("project:b1", 403, true), Some(ROLLBACK_UNSENT_NOTICE));
+        // The book exists and now reads as `book`: a rollback, said.
+        assert_eq!(rollback_notice("project:b1", 404, true, Some(false)), Some(ROLLBACK_UNSENT_NOTICE));
+        assert_eq!(rollback_notice("project:b1", 404, false, Some(false)), Some(ROLLBACK_NOTICE));
+        assert_eq!(rollback_notice("project:b1", 403, true, Some(false)), Some(ROLLBACK_UNSENT_NOTICE));
+        // A deleted book, an auth failure or no answer (`None`), or a book still on its
+        // project: not "moved back".
+        assert_eq!(rollback_notice("project:b1", 404, true, None), None);
+        assert_eq!(rollback_notice("project:b1", 403, true, None), None);
+        assert_eq!(rollback_notice("project:b1", 404, true, Some(true)), None);
         // Anything else unregisters as it always did.
-        assert_eq!(rollback_notice("book:b1", 404, true), None);
-        assert_eq!(rollback_notice("chapter:c1", 404, true), None);
+        assert_eq!(rollback_notice("book:b1", 404, true, Some(false)), None);
+        assert_eq!(rollback_notice("chapter:c1", 404, true, Some(false)), None);
     }
 
     #[test]

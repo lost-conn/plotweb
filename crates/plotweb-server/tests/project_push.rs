@@ -368,3 +368,30 @@ async fn an_unflagged_book_with_project_only_changes_is_warned_about_at_boot() {
     assert!(projects::project_moved_past_seed(app.crdt_dir(), &book).unwrap());
     assert_eq!(projects::rollback_warnings(app.state()).await, vec![book.clone()]);
 }
+
+/// A flagged book whose project cannot be checked (here: its `book:` document does not
+/// read, so the project cannot be created) answers 500 on the project's sync route, a
+/// retryable read error, never the 404 that makes a client drop the document for the
+/// session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_that_cannot_be_checked_is_a_500_never_a_404() {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Unreadable Book").await;
+    app.create_chapter(&book, "One").await;
+    // Break book:'s live snapshot, then flag the book (no boot: created on first use).
+    let doc = format!("book:{book}");
+    let manifest: Value =
+        serde_json::from_slice(&sync::store_get(app.crdt_dir(), &format!("{doc}/manifest")).unwrap().unwrap())
+            .unwrap();
+    let key = match manifest.get("generation").and_then(Value::as_str) {
+        Some(generation) => format!("{doc}/{generation}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    sync::store_put(app.crdt_dir(), &key, b"not an automerge document").unwrap();
+    app.flag_projects(&book);
+    let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/{}", projects::doc_id(&book))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a read error, retryable");
+}
