@@ -22,6 +22,9 @@ pub async fn list(
     Client(client): Client,
     session: Session,
 ) -> Response {
+    // Device writes run off the request path; let the ones in flight (this request's
+    // own, typically) land first, so the list says what was just seen.
+    state.devices.settle().await;
     let rows = sqlx::query(
         "SELECT device_id, platform, client_version, schema, user_agent, first_seen, last_seen \
          FROM client_devices WHERE user_id = ? ORDER BY last_seen DESC, device_id",
@@ -82,6 +85,8 @@ pub async fn forget(
     AuthSession(user_id): AuthSession,
     Path(device_id): Path<String>,
 ) -> Response {
+    // A write still in flight would otherwise re-add the row just after it is deleted.
+    state.devices.settle().await;
     let result = sqlx::query("DELETE FROM client_devices WHERE user_id = ? AND device_id = ?")
         .bind(&user_id)
         .bind(&device_id)

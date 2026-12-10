@@ -32,9 +32,18 @@
 //! changes, so an editing session's stream of sync requests costs one SQLite write a
 //! minute, not one per keystroke burst. The memory is in-process; a restart simply
 //! writes each device once more.
+//!
+//! # Off the request path, and bounded
+//!
+//! The write runs in its own task: a busy or locked database delays the devices list,
+//! never the request that was observed. A failed write keeps its throttle slot, so a
+//! database in trouble is asked again a minute later rather than on every request. The
+//! throttle's memory is capped ([`MAX_REMEMBERED`], oldest evicted first), and so is
+//! each account's list ([`MAX_DEVICES_PER_USER`]): a new device past the cap replaces the
+//! one seen longest ago. Nothing here ever rejects a request.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,8 +69,18 @@ pub const LEGACY_PREFIX: &str = "legacy:";
 const MAX_USER_AGENT: usize = 200;
 
 /// Above this many remembered devices the throttle forgets the ones it has not seen
-/// for a full interval (they would be written on their next request anyway).
+/// for a full interval (they would be written on their next request anyway), and if
+/// that frees nothing, the one it saw longest ago.
 const MAX_REMEMBERED: usize = 10_000;
+
+/// Most devices one account's list keeps. A new device past this replaces the one seen
+/// longest ago (a long-dead browser profile, in practice); the request is served either
+/// way.
+pub const MAX_DEVICES_PER_USER: i64 = 50;
+
+/// Longest the devices list waits for writes still in flight (see
+/// [`DeviceTracker::settle`]).
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The client's identity, from the header or (for a transport that cannot set one) the
 /// [`CLIENT_QUERY`] parameter. Anything missing or unreadable is an unknown, schema-0
@@ -182,6 +201,21 @@ struct Inner {
     seen: Mutex<HashMap<(String, String), Seen>>,
     interval: Duration,
     writes: AtomicU64,
+    /// Writes spawned and not yet finished, and a wake-up for [`DeviceTracker::settle`].
+    inflight: AtomicUsize,
+    settled: tokio::sync::Notify,
+}
+
+/// One device row to upsert, owned so it can move into the write task.
+struct Write {
+    user_id: String,
+    device_id: String,
+    platform: String,
+    version: String,
+    schema: i64,
+    user_agent: Option<String>,
+    /// A legacy row this write retires (the same session, now identified).
+    retire: Option<String>,
 }
 
 /// Records devices, at most once per [`THROTTLE`] each.
@@ -207,6 +241,8 @@ impl DeviceTracker {
                 seen: Mutex::new(HashMap::new()),
                 interval,
                 writes: AtomicU64::new(0),
+                inflight: AtomicUsize::new(0),
+                settled: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -214,6 +250,22 @@ impl DeviceTracker {
     /// How many device rows this tracker has written (for tests of the throttle).
     pub fn writes(&self) -> u64 {
         self.inner.writes.load(Ordering::Relaxed)
+    }
+
+    /// Wait (briefly) for writes still in flight, so the devices list includes the
+    /// request that asked for it. Gives up after [`SETTLE_TIMEOUT`]: a stuck database
+    /// makes the list stale, not the page hang.
+    pub async fn settle(&self) {
+        let wait = async {
+            loop {
+                let notified = self.inner.settled.notified();
+                if self.inner.inflight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(SETTLE_TIMEOUT, wait).await;
     }
 
     /// Forget a device, so its next request is written at once (after "forget" in
@@ -236,9 +288,17 @@ impl DeviceTracker {
         {
             return false;
         }
-        if seen.len() >= MAX_REMEMBERED {
+        if !seen.contains_key(&key) && seen.len() >= MAX_REMEMBERED {
             let interval = self.inner.interval;
             seen.retain(|_, s| s.at.elapsed() < interval);
+            // Everything is recent: drop the oldest, so the map stays bounded.
+            while seen.len() >= MAX_REMEMBERED {
+                let Some(oldest) = seen.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                seen.remove(&oldest);
+            }
         }
         seen.insert(
             key,
@@ -250,9 +310,15 @@ impl DeviceTracker {
         true
     }
 
-    /// Record what one request said about its client. Never fails the request: a write
-    /// error is logged, and the throttle is released so the next request tries again.
-    pub async fn observe(&self, db: &SqlitePool, obs: Observation<'_>) {
+    /// How many devices the throttle remembers (for tests of its bound).
+    pub fn remembered(&self) -> usize {
+        self.inner.seen.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Record what one request said about its client, in the background. Never fails or
+    /// delays the request: the write runs in its own task, and an error is logged with
+    /// the throttle slot kept, so the next attempt is a full interval later.
+    pub fn observe(&self, db: &SqlitePool, obs: Observation<'_>) {
         let info = obs.info;
         let (device_id, platform, version, user_agent, retire) = if let Some(device) = &info.device {
             (
@@ -299,6 +365,39 @@ impl DeviceTracker {
             return;
         }
 
+        let write = Write {
+            user_id: obs.user_id.to_string(),
+            device_id,
+            platform,
+            version,
+            schema: info.schema as i64,
+            user_agent,
+            retire,
+        };
+        let tracker = self.clone();
+        let db = db.clone();
+        self.inner.inflight.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(async move {
+            tracker.write(&db, write).await;
+            if tracker.inner.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                tracker.inner.settled.notify_waiters();
+            }
+        });
+    }
+
+    async fn write(&self, db: &SqlitePool, w: Write) {
+        let Write {
+            user_id,
+            device_id,
+            platform,
+            version,
+            schema,
+            user_agent,
+            retire,
+        } = w;
+        if let Err(e) = make_room(db, &user_id, &device_id).await {
+            eprintln!("[devices] could not make room for {device_id}: {e}");
+        }
         let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let result = sqlx::query(
             "INSERT INTO client_devices \
@@ -311,26 +410,27 @@ impl DeviceTracker {
                  user_agent = excluded.user_agent, \
                  last_seen = excluded.last_seen",
         )
-        .bind(obs.user_id)
+        .bind(&user_id)
         .bind(&device_id)
         .bind(&platform)
         .bind(&version)
-        .bind(info.schema as i64)
+        .bind(schema)
         .bind(&user_agent)
         .bind(&now)
         .bind(&now)
         .execute(db)
         .await;
         if let Err(e) = result {
+            // The throttle slot stays claimed: back off for an interval rather than
+            // retrying on every request against a database that is struggling.
             eprintln!("[devices] could not record {device_id}: {e}");
-            self.forget(obs.user_id, &device_id);
             return;
         }
         self.inner.writes.fetch_add(1, Ordering::Relaxed);
 
         if let Some(legacy) = retire
             && let Err(e) = sqlx::query("DELETE FROM client_devices WHERE user_id = ? AND device_id = ?")
-                .bind(obs.user_id)
+                .bind(&user_id)
                 .bind(&legacy)
                 .execute(db)
                 .await
@@ -338,6 +438,39 @@ impl DeviceTracker {
             eprintln!("[devices] could not retire {legacy}: {e}");
         }
     }
+}
+
+/// Keep `user_id`'s list under [`MAX_DEVICES_PER_USER`]: before a *new* device's row
+/// is added to a full list, drop the rows seen longest ago. A known device is only ever
+/// updated, so it needs no room.
+async fn make_room(db: &SqlitePool, user_id: &str, device_id: &str) -> sqlx::Result<()> {
+    let known: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM client_devices WHERE user_id = ? AND device_id = ?")
+            .bind(user_id)
+            .bind(device_id)
+            .fetch_optional(db)
+            .await?;
+    if known.is_some() {
+        return Ok(());
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_devices WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+    let excess = count - MAX_DEVICES_PER_USER + 1;
+    if excess > 0 {
+        sqlx::query(
+            "DELETE FROM client_devices WHERE user_id = ? AND device_id IN \
+                 (SELECT device_id FROM client_devices WHERE user_id = ? \
+                  ORDER BY last_seen ASC, device_id ASC LIMIT ?)",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .bind(excess)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Middleware over the `/api` router: parse the client's identity, hand it to the
@@ -352,19 +485,16 @@ pub async fn track(State(state): State<AppState>, mut req: Request, next: Next) 
             .headers()
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok());
-        state
-            .devices
-            .observe(
-                &state.db,
-                Observation {
-                    user_id: &user_id,
-                    info: &info,
-                    session_key: session_key(&session),
-                    user_agent,
-                    is_sync: is_sync_path(req.uri().path()),
-                },
-            )
-            .await;
+        state.devices.observe(
+            &state.db,
+            Observation {
+                user_id: &user_id,
+                info: &info,
+                session_key: session_key(&session),
+                user_agent,
+                is_sync: is_sync_path(req.uri().path()),
+            },
+        );
     }
     req.extensions_mut().insert(info);
     next.run(req).await
@@ -407,6 +537,18 @@ mod tests {
         let info = client_info(&headers, Some("plotweb_client=schema%3D1%3Bdevice%3Dq"));
         assert_eq!(info.schema, 3);
         assert_eq!(info.device.as_deref(), Some("hdr"));
+    }
+
+    #[test]
+    fn the_throttle_memory_stays_bounded_even_when_every_entry_is_recent() {
+        let tracker = DeviceTracker::with_interval(Duration::from_secs(3600));
+        for i in 0..MAX_REMEMBERED + 25 {
+            assert!(tracker.claim("u", &format!("d{i}"), "fp"));
+        }
+        assert!(tracker.remembered() <= MAX_REMEMBERED, "{}", tracker.remembered());
+        // The newest is still remembered (and throttled); the oldest was evicted.
+        assert!(!tracker.claim("u", &format!("d{}", MAX_REMEMBERED + 24), "fp"));
+        assert!(tracker.claim("u", "d0", "fp"), "the oldest was the one let go");
     }
 
     #[test]

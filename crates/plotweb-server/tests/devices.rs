@@ -71,7 +71,7 @@ async fn a_client_that_says_nothing_is_not_a_device_outside_sync() {
     let book_id = app.create_book("Book").await;
     app.get(&format!("/api/books/{book_id}/chapters")).await;
     assert!(devices(&mut app).await.is_empty());
-    assert_eq!(app.state().devices.writes(), 0);
+    assert_eq!({ app.state().devices.settle().await; app.state().devices.writes() }, 0);
 }
 
 #[tokio::test]
@@ -142,7 +142,7 @@ async fn writes_are_throttled_but_a_changed_report_is_written_at_once() {
         app.get("/api/books").await;
     }
     assert_eq!(
-        app.state().devices.writes(),
+        { app.state().devices.settle().await; app.state().devices.writes() },
         1,
         "one write per device per minute, however many requests"
     );
@@ -151,10 +151,40 @@ async fn writes_are_throttled_but_a_changed_report_is_written_at_once() {
     app.set_client(Some("schema=1; version=0.2.0; platform=web; device=dev-aaaa-1111"));
     app.get("/api/books").await;
     app.get("/api/books").await;
-    assert_eq!(app.state().devices.writes(), 2);
+    assert_eq!({ app.state().devices.settle().await; app.state().devices.writes() }, 2);
     let list = devices(&mut app).await;
     assert_eq!(list.len(), 1, "an upsert, not a second row: {list:?}");
     assert_eq!(list[0]["client_version"], "0.2.0");
+}
+
+#[tokio::test]
+async fn an_accounts_list_is_capped_and_a_new_device_replaces_the_oldest() {
+    let mut app = TestApp::new().await;
+    app.set_client(Some(WEB_1));
+    app.register("author", "password123").await;
+    app.get("/api/books").await;
+    app.state().devices.settle().await;
+    // Make WEB_1 the device seen longest ago (rows written within one second tie).
+    sqlx::query("UPDATE client_devices SET last_seen = '2000-01-01 00:00:00'")
+        .execute(&app.state().db)
+        .await
+        .unwrap();
+    let cap = plotweb_server::client::MAX_DEVICES_PER_USER as usize;
+    // WEB_1 plus `cap` more: one past the cap.
+    for i in 0..cap {
+        let header = format!("schema=1; version=0.1.0; platform=web; device=dev-{i:04}");
+        app.set_client(Some(&header));
+        let r = app.get("/api/books").await;
+        assert_eq!(r.status, StatusCode::OK, "never rejected, however many devices");
+    }
+    let list = devices(&mut app).await;
+    assert_eq!(list.len(), cap, "{} rows", list.len());
+    let last = format!("dev-{:04}", cap - 1);
+    assert!(device(&list, &last).is_some(), "the newest device is listed");
+    assert!(
+        device(&list, "dev-aaaa-1111").is_none(),
+        "the device seen longest ago made room"
+    );
 }
 
 #[tokio::test]
@@ -167,7 +197,7 @@ async fn unauthenticated_requests_record_nothing() {
         .bearer("GET", "/api/tokens/whoami", Some("Bearer pw_nonsense"), None)
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(app.state().devices.writes(), 0);
+    assert_eq!({ app.state().devices.settle().await; app.state().devices.writes() }, 0);
 }
 
 // ── The devices list ────────────────────────────────────────────────────────
