@@ -8,12 +8,18 @@
 //! do not know 426 and treat it like any server error — back off and retry, local work
 //! intact — so the gate holds them safely too; they just cannot say why.
 //!
-//! # P0 refuses nothing
+//! # Who is refused
 //!
-//! In P0 the required schema is 0 for every book unless `PLOTWEB_REQUIRE_SCHEMA` says
-//! otherwise, and production leaves it unset. The knob exists so tests, e2e and the
-//! desktop smoke can drive the client's upgrade state. P2 replaces the body of
-//! [`required_schema`] with the projects flag (schema 2 for a migrated book).
+//! A book flagged as a project (`PLOTWEB_PROJECTS_BOOKS`, phase P, P2; empty in
+//! production) requires schema 2: every sync request for it from an older client gets
+//! the 426, and so does every session-authenticated write to it through the REST API
+//! ([`rest_gate`]). Bearer (MCP) requests, beta-reader routes and every read are never
+//! gated: the agent and readers do not go through the client, and the client needs its
+//! reads to show the upgrade banner.
+//!
+//! Any other book requires 0 unless `PLOTWEB_REQUIRE_SCHEMA` says otherwise, and
+//! production leaves it unset. The knob exists so tests, e2e and the desktop smoke can
+//! drive the client's upgrade state; it can only raise what a book requires.
 //!
 //! `PLOTWEB_REQUIRE_SCHEMA` holds rules, comma- or whitespace-separated:
 //!
@@ -227,10 +233,16 @@ impl ClientGate {
     }
 }
 
-/// The client schema `book_id`'s sync requires. **0 for every book in P0** unless the
-/// gate is configured; P2 replaces this with the projects flag.
+/// The client schema `book_id` requires: [`crate::projects::REQUIRED_SCHEMA`] (2) for a
+/// project-backed book ([`AppState::is_project_book`], phase P, P2), else 0 — and never
+/// less than `PLOTWEB_REQUIRE_SCHEMA`'s rules ask, which stay as a test and drill knob.
 pub fn required_schema(state: &AppState, book_id: &str) -> u32 {
-    state.client_gate.required_for(book_id)
+    let rules = state.client_gate.required_for(book_id);
+    if state.is_project_book(book_id) {
+        rules.max(crate::projects::REQUIRED_SCHEMA)
+    } else {
+        rules
+    }
 }
 
 /// `Some(426 response)` when `client` is too old for `book_id`; `None` to carry on.
@@ -250,9 +262,82 @@ pub fn refuse(state: &AppState, book_id: &str, client: &ClientInfo) -> Option<Re
     })
 }
 
+/// The book a REST path is about: `/api/books/{id}` or `/api/books/{id}/…`.
+fn rest_book_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/books/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Middleware: refuse a session-authenticated **write** (POST, PUT, PATCH, DELETE) to a
+/// book-scoped REST route when the client is older than the book requires (phase P,
+/// P2: an old client is blocked from a project-backed book entirely, decision 2).
+///
+/// Sync paths are left to [`refuse`] in their handlers. Requests without a session user
+/// (bearer tokens, beta readers, which have their own `/api/beta/…` routes anyway) and
+/// books the user does not own (the handler's 404 stays a 404) pass untouched, as does
+/// every read. Layered inside [`crate::client::track`], which parses the client.
+pub async fn rest_gate(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::Method;
+    let is_write = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let path = req.uri().path();
+    let book_id = match rest_book_id(path) {
+        Some(id) if is_write && !crate::client::is_sync_path(path) => id.to_string(),
+        _ => return next.run(req).await,
+    };
+    let required = required_schema(&state, &book_id);
+    if required == 0 {
+        return next.run(req).await;
+    }
+    let client = req
+        .extensions()
+        .get::<ClientInfo>()
+        .cloned()
+        .unwrap_or_else(|| crate::client::client_info(req.headers(), req.uri().query()));
+    if client.schema >= required {
+        return next.run(req).await;
+    }
+    let session = req.extensions().get::<tower_sessions::Session>().cloned();
+    let user = match session {
+        Some(session) => session
+            .get::<String>(crate::auth::USER_ID_KEY)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let Some(user_id) = user else {
+        return next.run(req).await;
+    };
+    if !crate::routes::verify_book_ownership(&state, &book_id, &user_id).await {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        axum::Json(UpgradeRequired::new(required, client.schema)),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_paths_name_their_book() {
+        assert_eq!(rest_book_id("/api/books/b1"), Some("b1"));
+        assert_eq!(rest_book_id("/api/books/b1/chapters/c"), Some("b1"));
+        assert_eq!(rest_book_id("/api/books"), None);
+        assert_eq!(rest_book_id("/api/books/"), None);
+        assert_eq!(rest_book_id("/api/beta/t/feedback"), None);
+    }
 
     #[test]
     fn rules_parse_per_book_and_wildcard() {

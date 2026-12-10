@@ -881,8 +881,13 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 // the update the asker lacks; then send back what the answerer lacks).
 
 /// Whether `doc_id` names a body document (editor-owned, therefore yrs).
+///
+/// `node:` is the body of a node created in a project (phase P): a project names each
+/// node's body document explicitly, and new ones get that prefix. Which book a body
+/// belongs to, and whether it reads as a chapter or a note, comes from the project, not
+/// from the prefix (see `routes::sync`); this only says what format the bytes are in.
 pub fn is_body_doc(doc_id: &str) -> bool {
-    doc_id.starts_with("chapter:") || doc_id.starts_with("note:")
+    doc_id.starts_with("chapter:") || doc_id.starts_with("note:") || doc_id.starts_with("node:")
 }
 
 /// Load the canonical yrs document for `doc_id`.
@@ -1201,6 +1206,63 @@ pub fn edit_structure<E>(
         manifest.as_ref().and_then(|m| m.synced_at.clone()),
     )?;
     Ok(StructureEdit::Applied(true))
+}
+
+/// The manifest `type` of a `project:` document.
+pub const PROJECT_DOC_TYPE: &str = "project";
+
+/// Whether the store holds any trace of `doc_id`: a manifest or a flat snapshot.
+///
+/// The question a project's creation asks (phase P, P2): a project document is created
+/// once and never projected again over an existing one, even an unreadable one, since a
+/// second seed from a book that has changed would fork its history.
+pub fn doc_exists(crdt_dir: &Path, doc_id: &str) -> Result<bool, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let manifest = read_manifest(&store, doc_id)?;
+    if manifest.is_some() {
+        return Ok(true);
+    }
+    Ok(load_snapshot(&store, doc_id, None)?.is_some())
+}
+
+/// Store a newly built `project:` document, **only if the store holds none** (phase P,
+/// P2). Returns whether it was written.
+///
+/// The document is server-owned from its first moment (`synced_at` set): it is never a
+/// provisional copy a device may replace by adoption, and `/sync/heads` lists it. The
+/// caller holds the document's lock.
+pub fn create_project_doc(crdt_dir: &Path, doc_id: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+    if doc_exists(crdt_dir, doc_id)? {
+        return Ok(false);
+    }
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let heads = automerge_heads(bytes)?;
+    save_snapshot(&store, doc_id, PROJECT_DOC_TYPE, None, bytes, heads, Some(now_stamp()))?;
+    Ok(true)
+}
+
+/// Publish an edited `project:` document (the bytes descend from the stored ones). The
+/// caller holds the document's lock. Ownership stays server-owned.
+pub fn save_project_doc(crdt_dir: &Path, doc_id: &str, bytes: &[u8]) -> Result<(), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let manifest = read_manifest(&store, doc_id)?;
+    let heads = automerge_heads(bytes)?;
+    let synced_at = manifest
+        .as_ref()
+        .and_then(|m| m.synced_at.clone())
+        .or_else(|| Some(now_stamp()));
+    save_snapshot(
+        &store,
+        doc_id,
+        PROJECT_DOC_TYPE,
+        manifest.as_ref(),
+        bytes,
+        heads,
+        synced_at,
+    )
 }
 
 fn automerge_heads(bytes: &[u8]) -> Result<Vec<String>, SyncError> {

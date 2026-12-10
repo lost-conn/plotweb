@@ -129,6 +129,14 @@ pub async fn create(
             .map_err(|e| format!("git repo: {e}")),
         None => create_canonical_book(&state, &id, &req.title, &req.description, &now).await,
     };
+    // A book flagged as a project (phase P, P2) gets its project now, from the `book:`
+    // document just written, rather than on first touch: no client sees it otherwise.
+    if created.is_ok()
+        && state.is_project_book(&id)
+        && let Err(e) = crate::projects::ensure(&state, &id).await
+    {
+        eprintln!("[projects] book {id}: created, but its project could not be: {e}");
+    }
     if let Err(e) = created {
         eprintln!("Failed to create book {id}: {e}");
         let _ = state
@@ -417,6 +425,12 @@ async fn create_canonical_book(
 /// path reads and are left, as before.
 /// The canonical documents that make up a book: its chapters and notes (as its
 /// structure lists them) and the `book:` document itself, last.
+///
+/// A book with a `project:` document (phase P, P2) adds every body its project names,
+/// trashed nodes' included (a restore would bring them back, so the archive keeps
+/// them), and the project document itself, just before `book:` — the frozen rollback
+/// copy, archived too. Keyed on the project document existing, not on the flag, so a
+/// book flagged once and unflagged since still takes its project with it.
 fn canonical_book_docs(state: &AppState, id: &str) -> Vec<String> {
     let book_doc = format!("book:{id}");
     let mut docs: Vec<String> = Vec::new();
@@ -425,6 +439,21 @@ fn canonical_book_docs(state: &AppState, id: &str) -> Vec<String> {
     {
         docs.extend(structure.chapters.iter().map(|(c, _)| format!("chapter:{c}")));
         docs.extend(structure.note_titles.keys().map(|n| format!("note:{n}")));
+    }
+    let project_doc = crate::projects::doc_id(id);
+    if crate::sync::doc_exists(&state.crdt_dir, &project_doc).unwrap_or(false) {
+        match crate::projects::load_blocking(&state.crdt_dir, id) {
+            Ok(Some((project, _))) => {
+                for body in crate::projects::bodies(&project).into_keys() {
+                    if !docs.contains(&body) {
+                        docs.push(body);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[books] {project_doc}: its bodies cannot be listed: {e}"),
+        }
+        docs.push(project_doc);
     }
     docs.push(book_doc);
     docs
@@ -511,7 +540,14 @@ pub(crate) async fn canonical_book(
 ) -> Book {
     let mut git_chapters: Option<Vec<plotweb_git::ChapterData>> = None;
     let mut word_count: u64 = 0;
-    let (_, mut updated_at) = super::canonical_times(state, &id, &format!("book:{id}"));
+    // The structure's own document: the project for a project-backed book (phase P,
+    // P2), whose frozen `book:` copy stops moving once the project exists.
+    let structure_doc = if state.is_project_book(&id) {
+        crate::projects::doc_id(&id)
+    } else {
+        format!("book:{id}")
+    };
+    let (_, mut updated_at) = super::canonical_times(state, &id, &structure_doc);
     for (chapter_id, _) in &structure.chapters {
         let doc_id = format!("chapter:{chapter_id}");
         word_count += match super::canonical_word_count(state, &id, &doc_id) {

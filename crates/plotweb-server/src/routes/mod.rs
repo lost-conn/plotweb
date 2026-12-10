@@ -398,6 +398,15 @@ pub async fn cutover_structure(
     if !state.cutover.is_cut_over(book_id) {
         return None;
     }
+    // A project-backed book (phase P, P2) is read from its project, as today's shape.
+    // Its `book:` document is a frozen rollback copy and is never served for it.
+    if state.is_project_book(book_id) {
+        match crate::projects::legacy_structure(state, book_id).await {
+            crate::projects::Read::Structure(structure) => return Some(structure),
+            crate::projects::Read::Unavailable => return None,
+            crate::projects::Read::NotProject => {}
+        }
+    }
     let doc_id = format!("book:{book_id}");
     let bytes = match crate::sync::canonical_snapshot(&state.crdt_dir, &doc_id) {
         Ok(Some(bytes)) => bytes,
@@ -434,9 +443,20 @@ pub enum CanonicalWrite {
     Refused(String),
     /// Git is frozen (phase F, F6) and the canonical document could not take the edit
     /// (no canonical copy, or the store failed). There is no git to fall back to, so the
-    /// write failed and the route answers 500. Never returned while git is live.
+    /// write failed and the route answers 500. Never returned while git is live, except
+    /// for a project-backed book (phase P, P2), whose structure lives nowhere else.
     Failed(String),
+    /// A project-backed book (phase P, P2) could not take the edit as today's book
+    /// shape describes it: a change from another device got there first so the edit
+    /// would not land exactly (`DidNotLand`, `Stale`), or the project holds something
+    /// the old shape cannot express. Nothing written; the route answers 409
+    /// ([`CONFLICT_ERROR`]), never 500.
+    Conflict(String),
 }
+
+/// What a route answers (409) for a [`CanonicalWrite::Conflict`].
+pub const CONFLICT_ERROR: &str =
+    "that change conflicts with a change from another device; try again after syncing";
 
 impl CanonicalWrite {
     pub fn is_legacy(&self) -> bool {
@@ -453,8 +473,30 @@ impl CanonicalWrite {
                     axum::Json(serde_json::json!({ "error": "the change could not be saved" })),
                 ))
             }
+            CanonicalWrite::Conflict(e) => {
+                eprintln!("[projects] structure write refused: {e}");
+                Some(conflict_reply())
+            }
             _ => None,
         }
+    }
+}
+
+/// The 409 for a [`CanonicalWrite::Conflict`].
+pub fn conflict_reply() -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(serde_json::json!({ "error": CONFLICT_ERROR })),
+    )
+}
+
+/// The status for an inner route function's `Err(message)`: 409 for
+/// [`CONFLICT_ERROR`], 500 for anything else.
+pub fn error_status(message: &str) -> axum::http::StatusCode {
+    if message == CONFLICT_ERROR {
+        axum::http::StatusCode::CONFLICT
+    } else {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
@@ -478,6 +520,17 @@ pub async fn edit_cutover_structure(
     if !state.cutover.is_cut_over(book_id) {
         return CanonicalWrite::Legacy;
     }
+    // A project-backed book (phase P, P2): the edit becomes tree operations on its
+    // project, under the project's lock. Handed back only when the book turns out not
+    // to be project-backed (refused, or no `book:` document to create one from yet).
+    let edit = if state.is_project_book(book_id) {
+        match crate::projects::edit(state, book_id, edit).await {
+            Ok(outcome) => return project_write(state, book_id, outcome),
+            Err(edit) => edit,
+        }
+    } else {
+        edit
+    };
     let doc_id = format!("book:{book_id}");
     let lock = state.doc_locks.for_doc(&doc_id);
     let _guard = lock.lock().await;
@@ -521,6 +574,37 @@ pub async fn edit_cutover_structure(
         Err(e) => {
             eprintln!("[cutover] {doc_id}: canonical edit worker panicked: {e}");
             unavailable(format!("worker panicked: {e}"))
+        }
+    }
+}
+
+/// A project edit's outcome as a [`CanonicalWrite`], with the bookkeeping a changed
+/// structure owes: a checkpoint, and (F5) the mirror, which writes the project's legacy
+/// view into git.
+fn project_write(
+    state: &AppState,
+    book_id: &str,
+    outcome: crate::projects::Outcome<String>,
+) -> CanonicalWrite {
+    use crate::projects::Outcome;
+    match outcome {
+        Outcome::Applied(changed) => {
+            if changed {
+                let doc_id = crate::projects::doc_id(book_id);
+                if let Some(target) = crate::mirror::target_of_doc(&doc_id) {
+                    state.mirror.mark(book_id, &doc_id, target);
+                }
+                state.checkpoints.mark(book_id);
+            }
+            CanonicalWrite::Applied
+        }
+        Outcome::Refused(e) => CanonicalWrite::Refused(e),
+        Outcome::Conflict(e) => CanonicalWrite::Conflict(format!("project:{book_id}: {e}")),
+        Outcome::Failed(e) => {
+            eprintln!("[projects] book {book_id}: structure write failed: {e}");
+            // Never `Legacy`: the git-first path would end by writing the frozen `book:`
+            // copy, and a project-backed book's structure lives nowhere else.
+            CanonicalWrite::Failed(e)
         }
     }
 }
@@ -603,6 +687,25 @@ async fn apply_cutover_structure_with(
     input: &plotweb_crdt::BookStructureInput,
     removable: &[String],
 ) {
+    // A project-backed book takes git's structure as an edit of its project, with the
+    // same rule `apply_book_structure` follows (what git does not mention is kept unless
+    // named as removed); its `book:` document is never written (phase P, P2).
+    if state.is_project_book(book_id) {
+        let want = input.structure();
+        let removable_ids = removable.to_vec();
+        let edit = move |s: &mut plotweb_crdt::BookStructure| {
+            *s = want;
+            Ok::<_, String>(removable_ids)
+        };
+        if let Ok(outcome) = crate::projects::edit(state, book_id, edit).await {
+            if let CanonicalWrite::Conflict(e) | CanonicalWrite::Failed(e) =
+                project_write(state, book_id, outcome)
+            {
+                eprintln!("[projects] book {book_id}: git's structure not applied: {e}");
+            }
+            return;
+        }
+    }
     let doc_id = format!("book:{book_id}");
     let lock = state.doc_locks.for_doc(&doc_id);
     let _guard = lock.lock().await;
@@ -654,21 +757,19 @@ pub async fn apply_cutover_restore(state: &AppState, book_id: &str) {
         return;
     };
 
-    // Anything the canonical copy still lists and the restored tree does not.
+    // Anything the canonical copy still lists and the restored tree does not (read
+    // through the seam, so a project-backed book's project is what is compared).
     let restored: Vec<&String> = input.chapters.iter().map(|(id, _)| id).collect();
-    let doc_id = format!("book:{book_id}");
-    let removable: Vec<String> = match crate::sync::canonical_snapshot(&state.crdt_dir, &doc_id) {
-        Ok(Some(bytes)) => plotweb_crdt::materialize_book_structure(&bytes)
-            .map(|s| {
-                s.chapters
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .filter(|id| !restored.contains(&id))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let removable: Vec<String> = cutover_structure(state, book_id)
+        .await
+        .map(|s| {
+            s.chapters
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !restored.contains(&id))
+                .collect()
+        })
+        .unwrap_or_default();
 
     apply_cutover_structure_with(state, book_id, &input, &removable).await;
 

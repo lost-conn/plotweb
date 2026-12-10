@@ -19,6 +19,7 @@ pub mod f6;
 pub mod line_diff;
 pub mod mcp;
 pub mod mirror;
+pub mod projects;
 pub mod quarantine;
 pub mod rhype;
 pub mod rhype_migrate;
@@ -80,9 +81,21 @@ pub struct AppState {
     /// The client schema each book's sync requires (phase P, P0: nothing, unless
     /// `PLOTWEB_REQUIRE_SCHEMA` says otherwise) — see [`client_gate`].
     pub client_gate: client_gate::ClientGate,
+    /// Books whose live structure is a `project:` document (phase P, P2;
+    /// `PLOTWEB_PROJECTS_BOOKS`, empty by default) — see [`projects`].
+    pub projects: projects::Projects,
 }
 
 impl AppState {
+    /// Whether `book_id`'s live structure is its `project:` document: flagged, cut over,
+    /// and not refused at creation (phase P, P2). A book this is true for may still be
+    /// waiting for its project to be created (lazily, on first touch).
+    pub fn is_project_book(&self, book_id: &str) -> bool {
+        self.projects.is_flagged(book_id)
+            && self.cutover.is_cut_over(book_id)
+            && !self.projects.is_refused(book_id)
+    }
+
     /// Whether git is still written and read as a live copy (F5). `false` once it is a
     /// frozen archive (F6).
     pub fn git_is_live(&self) -> bool {
@@ -225,6 +238,7 @@ pub async fn build_state_with(
         },
         devices: client::DeviceTracker::new(),
         client_gate: client_gate::ClientGate::from_env(),
+        projects: projects::Projects::from_env(),
     }
 }
 
@@ -459,6 +473,12 @@ pub fn api_router(state: AppState) -> Router {
         )
         .route("/api/books/{book_id}/feedback/ws", get(ws_author_feedback))
         .route("/api/beta/{token}/feedback/ws", get(ws_reader_feedback))
+        // A client older than a book requires may not write to it through REST either
+        // (phase P, P2). Inside `track`, which parses the client for it.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            client_gate::rest_gate,
+        ))
         // Every route above learns which client is asking and records its device (see
         // `client`). Before the MCP merge on purpose: the agent's bearer requests have
         // no session and no device to record.

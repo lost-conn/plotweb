@@ -122,7 +122,23 @@ pub async fn run_shadow_pass(data_dir: &str, crdt_dir: &str) -> Result<ShadowSum
 
         // book: structure
         let book_doc_id = format!("book:{book_id}");
-        if let Ok(d) = &book_data {
+        if let Ok(d) = &book_data
+            && crate::projects::has_project(&PathBuf::from(crdt_dir), book_id)
+        {
+            // A project-backed book (phase P, P2): git is compared with the project's
+            // legacy view, its frozen `book:` copy with nothing.
+            let input = crate::structure::structure_input(d, &chapters, &notes, &notes_tree);
+            match crate::projects::stored_structure_blocking(&PathBuf::from(crdt_dir), book_id) {
+                Ok(Some(view)) => record(
+                    &mut summary,
+                    &store,
+                    &crate::projects::doc_id(book_id),
+                    plotweb_crdt::compare_book_structure_value(&input, &view),
+                ),
+                Ok(None) => summary.absent += 1,
+                Err(e) => summary.unreadable.push((crate::projects::doc_id(book_id), e)),
+            }
+        } else if let Ok(d) = &book_data {
             let input = crate::structure::structure_input(d, &chapters, &notes, &notes_tree);
             match crate::sync::canonical_snapshot(&PathBuf::from(crdt_dir), &book_doc_id) {
                 Ok(Some(bytes)) => record(

@@ -18,12 +18,13 @@ PlotWeb is a fiction writing web application with a Rust backend (Axum) and a Ru
 
 **Storage** — Book content lives in the **canonical store** (`PLOTWEB_CRDT_DIR`): one Automerge `book:{id}` document per book (title, description, settings, chapter order, notes tree) and one yrs document per chapter/note body (`chapter:{id}`, `note:{id}`), with version history as checkpoints under `_history/`. rhypedb/SQLite track ownership and metadata, not content. Since phase F slice F6 (`docs/phase-f-retire-git.md`, `crates/plotweb-server/src/f6.rs`) the per-book git repositories under `DATA_DIR` are a **frozen, read-only archive**: nothing writes them (`BookStore::freeze`), no mirror runs, new books get no repo, and they are read only for pre-checkpoint history, git-era restore, F4 pin conversion and F3 timestamps. A deleted book is archived to `{backups}/deleted-books/<id>-<UTC>/` (its directory, plus copies of its canonical documents and checkpoint history) before anything is deleted. The first F6 boot (only with `PLOTWEB_CUTOVER_BOOKS=*`; it first brings git up to date from the canonical store where they differ, old state tagged `pre-f6-catchup`) backs everything up to `{backups}/pre-f6-<UTC>/` and writes the marker `{backups}/pre-f6.json`; if that is refused or fails the server stays in F5 mode (git a live mirror) and says why. Once frozen it stays frozen (an unreadable or lost marker does not unfreeze). The server binds :3000 first and answers only `/health` (503 elsewhere) until boot, backup included, is done. `images/` under each book directory is plain files, still in use.
 
-**Tree core (phase P1, not wired)** — `plotweb-common::tree` (pure: node records, fractional
+**Tree core (phase P1; served behind a flag since P2)** — `plotweb-common::tree` (pure: node records, fractional
 `pos` keys, Lamport stamps, `materialize` with Kleppmann-style cycle undo and orphan recovery,
 tree queries, `validate_move`) and `plotweb-crdt::project` (the `project:{id}` Automerge document,
 `project_from_book`, `legacy_view`, `apply_legacy_edit`) exist for phase P
-(`docs/phase-p-projects.md`) but **nothing calls them yet**: no route, sync path, MCP tool or UI.
-Rules that hold for any future caller: no key under `nodes` is ever deleted (deleting moves the
+(`docs/phase-p-projects.md`). Only the server's P2 path calls them, and only for books in
+`PLOTWEB_PROJECTS_BOOKS` (empty in production; see "Project-backed books" below): no UI or
+client yet. Rules that hold for any caller: no key under `nodes` is ever deleted (deleting moves the
 node to the `~trash` virtual root and records its `took`, the ids of its materialised subtree at
 that moment; descendants follow in the materialised tree only, except a node under a trashed node
 that is not in its `took`: it was moved or created in concurrently, so it reappears at the notes
@@ -77,7 +78,42 @@ All under `/api/`:
 
 Every request from the client carries `x-plotweb-client: schema=1; version=<plotweb-web version>; platform=web|linux|windows|…; device=<uuid>` (`plotweb-web/src/client_id.rs`, sent by every helper in `api.rs`; format and the one `CLIENT_SCHEMA` constant in `plotweb-common/src/client.rs` — P3 bumps it there). The device id is generated once per install: `localStorage["plotweb_device_id"]` on web, `device-id` under `platform::native_data_dir()` on desktop. The server's `client::track` middleware parses it leniently (missing/garbage = schema 0, never a rejection) and records `(user, device)` rows in `client_devices` for session-authenticated requests, throttled to one write a minute per device unless what it reports changes. Clients from before P0 send nothing; they are recorded as `legacy:<hash of session id>` rows **only from their sync requests** (an `<img>` or WebSocket carries no header from any client), and a legacy row is retired when its session later identifies itself.
 
-Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. **In P0 that is 0 for every book** unless `PLOTWEB_REQUIRE_SCHEMA` is set (tests use `state.client_gate.set_book`); P2 replaces it with the projects flag. The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
+Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. That is **2 for a project-backed book** (P2, below) and 0 for every other, raised (never lowered) by `PLOTWEB_REQUIRE_SCHEMA` if set (tests use `state.client_gate.set_book`). The `client_gate::rest_gate` middleware (inside `client::track`) gives the same 426 to a **session-authenticated write** (POST/PUT/PATCH/DELETE under `/api/books/{id}`, not sync) to a book the user owns; bearer/MCP requests, `/api/beta/…` routes and every read are never gated (the client needs its reads for the banner). The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
+
+## Project-backed books (phase P, P2; off in production)
+
+`PLOTWEB_PROJECTS_BOOKS=<ids>|*|@file` (parsed like `PLOTWEB_CUTOVER_BOOKS`; `@file` is re-read
+when it changes, for e2e) flags books whose live structure is `project:{id}` instead of
+`book:{id}`. A flagged book is project-backed when it is also cut over (every book under F6) and
+its creation was not refused (`AppState::is_project_book`). All of it is in
+`crates/plotweb-server/src/projects.rs`.
+
+- **Created once, by the server**: `projects::ensure` runs `project_from_book` on the current
+  `book:` doc under the `project:{id}` lock, only if the store has no trace of a project doc
+  (never re-seeded), and logs `[projects] book X: created, N repair(s): …`. `projects::boot`
+  does every flagged book before the server opens (after it, lazily on first touch; a new
+  flagged book at creation). A `MigrationRefusal` leaves the book on `book:`, ungated, for the
+  life of the process. Lock order: `project:{id}` then `book:{id}` (read only, at creation).
+- **`book:` is the frozen rollback copy**: nothing writes it once the project exists. Emptying
+  the flag rolls back to it (structure edits since are lost; bodies are shared).
+- **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
+  `None`, never the stale `book:`); `routes::edit_cutover_structure` runs the edit through
+  `plotweb_crdt::prepare_book_edit` (same relink/keep-unmentioned rules as `book:`) and
+  `apply_legacy_edit` under the project lock. Adapter refusals (`DidNotLand`, `Stale`, `NotFlat`…)
+  are `CanonicalWrite::Conflict` → **409** `routes::CONFLICT_ERROR`, never 500. F5-era git-first
+  writers, checkpoints (`read_structure`, `restore` via `projects::edit_held`), the mirror
+  (legacy view into git), book delete (archives the project and every body it names), and the
+  lock-free tools (F6 catch-up, backfill, shadow, reconcile, F3 times: keyed on the project doc
+  existing) all go through the project or skip `book:` with a log line.
+- **Sync**: doc type `project` (Automerge, same §D8 guard), membership = `project:{id}` plus
+  every `nodes[].body` (`chapter:`/`note:`/`node:` ids, live or trashed; kind from the project).
+  `/sync/heads` lists `project:{id}` and live bodies, never `book:`. `book:{id}` answers
+  **410** `{"error":"moved_to_project","project":"project:{id}"}` to a schema ≥ 2 client.
+- **Audit**: `PLOTWEB_PROJECTS_AUDIT=on` migrates every book in memory at boot, writes nothing,
+  and logs repairs/refusals/`legacy_view == normalized` per book plus
+  `[projects] audit: N books, R repaired, X refused`.
+- **Tests**: `tests/projects.rs`; `PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server` reruns
+  the whole suite with every book flagged and a schema-2 client header (`TestApp::flag_projects`).
 
 ## Connecting an AI agent
 
@@ -203,6 +239,8 @@ points the metadata store at a directory.
 | `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories |
 | `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
 | `PLOTWEB_REQUIRE_SCHEMA` | unset (off) | Upgrade gate rules: `<book id>=N` / `*=N`, comma- or space-separated, or `@/path` to a rules file re-read when it changes (missing = off). Sync for a matching book answers 426 to clients below schema N. Leave unset in production until P2/P4 |
+| `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. **Leave empty in production** until P4 |
+| `PLOTWEB_PROJECTS_AUDIT` | off | `on`: at boot, migrate every book in memory and log what would be repaired or refused; writes nothing |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |
 

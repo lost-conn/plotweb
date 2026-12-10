@@ -420,12 +420,16 @@ pub async fn restore(
         Err(RestoreError::NoCanonical) if !checkpoint_id => {
             git_restore(&state, &book_id, &commit).await
         }
+        Err(RestoreError::Conflict(e)) => {
+            eprintln!("[history] book:{book_id}: restore of {commit} refused: {e}");
+            super::conflict_reply()
+        }
         Err(e) => {
             eprintln!("[history] book:{book_id}: restore of {commit} failed: {e}");
             let msg = match &e {
                 RestoreError::Partial(_) => e.to_string(),
                 RestoreError::NoCanonical => "this book has no copy to restore into".into(),
-                RestoreError::Failed(_) => "failed to restore".into(),
+                RestoreError::Failed(_) | RestoreError::Conflict(_) => "failed to restore".into(),
             };
             server_error(&msg)
         }

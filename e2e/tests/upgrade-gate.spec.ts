@@ -42,6 +42,16 @@ function gateOff() {
   fs.rmSync(gateFile(), { force: true });
 }
 
+/** Flag `bookId` as a project-backed book (phase P, P2): it then requires schema 2. */
+function projectOn(bookId: string) {
+  fs.writeFileSync(path.join(stateDir(), "projects-books"), `${bookId}\n`);
+}
+
+/** Empty the flag again: the book is back on its `book:` document (the rollback). */
+function projectOff() {
+  fs.rmSync(path.join(stateDir(), "projects-books"), { force: true });
+}
+
 async function chapterContent(
   request: APIRequestContext,
   bookId: string,
@@ -90,7 +100,10 @@ test.describe("on a cut-over server", () => {
     "requires a cut-over server — run `npm run test:cutover`",
   );
 
-  test.afterEach(() => gateOff());
+  test.afterEach(() => {
+    gateOff();
+    projectOff();
+  });
 
   test("a book that needs a newer PlotWeb is held: banner, nothing lost, synced after the update", async ({
     browser,
@@ -145,6 +158,58 @@ test.describe("on a cut-over server", () => {
     await expect
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
       .toContain("Written while held.");
+    await expect(page.locator(".upgrade-banner")).toHaveCount(0);
+  });
+
+  test("a book flagged as a project holds today's client: banner, edits kept, REST writes refused", async ({
+    browser,
+    baseURL,
+  }) => {
+    // Phase P, P2: a project-backed book requires schema 2, which no build speaks yet.
+    test.setTimeout(180_000);
+    projectOff();
+
+    const page = await openSyncingDevice(browser, baseURL!);
+    await registerNewUser(page);
+    const bookId = await createBook(page, "Project Novel");
+    await addChapter(page, "One");
+    await openChapter(page, "One");
+    await typeInEditor(page, "Before the flag.");
+    await expect
+      .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
+      .toContain("Before the flag.");
+
+    projectOn(bookId);
+    await typeInEditor(page, " Written on a project.");
+    const banner = page.locator(".upgrade-banner");
+    await expect(banner).toBeVisible({ timeout: 20_000 });
+    await expect(banner).toContainText("This book needs a newer PlotWeb. Update to keep syncing");
+    await expect(page.locator(".save-indicator")).toHaveText("Saved on this device", {
+      timeout: 15_000,
+    });
+    await page.waitForTimeout(4000);
+    expect(await chapterContent(page.request, bookId, "One")).not.toContain("Written on a project.");
+
+    // An old client's REST writes are refused too; its reads still answer.
+    const write = await page.request.post(`/api/books/${bookId}/chapters`, { data: { title: "No" } });
+    expect(write.status()).toBe(426);
+    expect((await write.json()).required_schema).toBe(2);
+    expect((await page.request.get(`/api/books/${bookId}/chapters`)).ok()).toBeTruthy();
+
+    // A reload: still held, the edit still on this device.
+    await page.reload();
+    await openChapter(page, "One");
+    await expect(page.locator("#editor-main")).toContainText("Written on a project.");
+    await expect(page.locator(".upgrade-banner")).toBeVisible({ timeout: 20_000 });
+
+    // Rollback (the flag emptied): the book is back on its `book:` document, and the work
+    // held on this device reaches the server.
+    projectOff();
+    await page.reload();
+    await openChapter(page, "One");
+    await expect
+      .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
+      .toContain("Written on a project.");
     await expect(page.locator(".upgrade-banner")).toHaveCount(0);
   });
 

@@ -108,11 +108,9 @@ async fn note_move_downward_is_not_off_by_one() {
 
 /// The canonical `book:` structure the timeline will eventually be drawn from.
 fn canonical_structure(app: &TestApp, book_id: &str) -> plotweb_crdt::BookStructure {
-    let bytes =
-        plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &format!("book:{book_id}"))
-            .expect("store read")
-            .expect("a canonical structure");
-    plotweb_crdt::materialize_book_structure(&bytes).expect("materialize")
+    // The live structure: the project's legacy view for a project-backed book (phase
+    // P, P2), its `book:` document otherwise.
+    common::canonical_structure(app, book_id)
 }
 
 fn doc_body(text: &str) -> String {

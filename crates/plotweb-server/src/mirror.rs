@@ -71,7 +71,9 @@ pub fn target_of_doc(doc_id: &str) -> Option<Target> {
         Some(Target::Body(BodyKind::Chapter))
     } else if doc_id.starts_with("note:") {
         Some(Target::Body(BodyKind::Note))
-    } else if doc_id.starts_with("book:") {
+    } else if doc_id.starts_with("book:") || doc_id.starts_with("project:") {
+        // A project-backed book's structure is mirrored as its project's legacy view
+        // (phase P, P2). `node:` bodies have no git file and are never mirrored.
         Some(Target::Structure)
     } else {
         None
@@ -177,6 +179,19 @@ pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usiz
 
         let mirrored = match target {
             Target::Body(kind) => mirror_body(&state.books, &book_id, &doc_id, &bytes, kind).await,
+            // A project's legacy view: what today's git layout can hold of it.
+            Target::Structure if doc_id.starts_with("project:") => {
+                match plotweb_crdt::project::Project::load(&bytes) {
+                    Ok(project) => {
+                        let want = plotweb_crdt::project::legacy_view(&project);
+                        mirror_structure_value(&state.books, &book_id, want, false).await
+                    }
+                    Err(e) => {
+                        eprintln!("[mirror] {doc_id}: could not load: {e}");
+                        false
+                    }
+                }
+            }
             // `false`: the mirror never empties a manuscript on its own. Reconcile is
             // where that decision is made deliberately.
             Target::Structure => mirror_structure(&state.books, &book_id, &bytes, false).await,
@@ -289,6 +304,17 @@ pub(crate) async fn mirror_structure(
             return false;
         }
     };
+    mirror_structure_value(books, book_id, want, allow_emptying).await
+}
+
+/// [`mirror_structure`] for a structure already in hand: a project-backed book's legacy
+/// view (phase P, P2), or a materialized `book:` document.
+pub(crate) async fn mirror_structure_value(
+    books: &BookStore,
+    book_id: &str,
+    want: plotweb_crdt::BookStructure,
+    allow_emptying: bool,
+) -> bool {
     let Some(input) = crate::structure::read_structure_input(books, book_id).await else {
         eprintln!("[mirror] book:{book_id}: no readable structure in git, nothing written");
         return false;

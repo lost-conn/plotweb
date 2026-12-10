@@ -311,27 +311,10 @@ struct Device {
 
 impl Device {
     /// One poll cycle against a structure document.
+    /// The `book:` sync loop, or, for a project-backed book (phase P, P2), the same edit
+    /// made by a schema-2 device through the project (`common::sync_book_doc`).
     async fn sync(&mut self, app: &mut TestApp, book_id: &str) {
-        use automerge::sync::Message as SyncMessage;
-        let uri = format!("/api/books/{book_id}/sync/book:{book_id}");
-        let mut state = SyncState::new();
-        let mut rounds = 0;
-        loop {
-            let outgoing = self.doc.sync().generate_sync_message(&mut state);
-            let Some(msg) = outgoing else { break };
-            let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
-            assert_eq!(status, StatusCode::OK);
-            rounds += 1;
-            assert!(rounds < 20, "sync did not converge");
-            if reply.is_empty() {
-                break;
-            }
-            let reply = SyncMessage::decode(&reply).expect("decodable");
-            self.doc
-                .sync()
-                .receive_sync_message(&mut state, reply)
-                .expect("integrate");
-        }
+        common::sync_book_doc(app, book_id, &mut self.doc).await;
     }
 }
 

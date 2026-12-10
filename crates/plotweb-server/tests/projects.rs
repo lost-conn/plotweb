@@ -1,0 +1,690 @@
+//! Project documents for flagged books (phase P, slice P2).
+//!
+//! A book named in `PLOTWEB_PROJECTS_BOOKS` keeps its live structure in `project:{id}`
+//! and every existing caller keeps working through the seams; its `book:` document is
+//! frozen as the rollback copy; clients below schema 2 are refused (426) on sync and on
+//! session REST writes, and nothing else changes for anyone else.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{TestApp, SCHEMA_2_CLIENT};
+use plotweb_common::tree::{Kind, NodeId, NodeRecord};
+use plotweb_crdt::project::{legacy_view, Project};
+use plotweb_crdt::BookStructure;
+use plotweb_server::{checkpoint, projects, sync};
+use serde_json::{json, Value};
+
+const NOW: Duration = Duration::ZERO;
+const SCHEMA_1_CLIENT: &str = "schema=1; version=0.1.0; platform=web; device=dev-old-1";
+
+fn doc_json(text: &str) -> String {
+    format!(
+        r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"{text}"}}]}}]}}"#
+    )
+}
+
+/// The stored project, as today's book shape.
+fn project_view(app: &TestApp, book: &str) -> BookStructure {
+    let (project, _) = projects::load_blocking(app.crdt_dir(), book)
+        .expect("store")
+        .expect("a project document");
+    legacy_view(&project)
+}
+
+fn has_project(app: &TestApp, book: &str) -> bool {
+    sync::doc_exists(app.crdt_dir(), &projects::doc_id(book)).expect("store")
+}
+
+/// Everything that identifies the stored `book:` document: its heads and its bytes.
+fn book_doc_state(app: &TestApp, book: &str) -> (Option<Vec<String>>, Option<Vec<u8>>) {
+    let doc = format!("book:{book}");
+    (
+        sync::doc_heads(app.crdt_dir(), &doc).expect("store"),
+        sync::canonical_snapshot(app.crdt_dir(), &doc).expect("store"),
+    )
+}
+
+/// Every file under `dir`, with its bytes.
+fn snapshot_dir(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    walk(dir, &mut out);
+    out
+}
+
+async fn create_note(app: &mut TestApp, book: &str, title: &str, parent: Option<&str>) -> String {
+    let r = app
+        .post(
+            &format!("/api/books/{book}/notes"),
+            &json!({ "title": title, "parent_id": parent, "color": null }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "create note: {}", r.json);
+    r.id()
+}
+
+async fn put_chapter_text(app: &mut TestApp, book: &str, chapter: &str, text: &str) {
+    let r = app
+        .put(
+            &format!("/api/books/{book}/chapters/{chapter}"),
+            &json!({ "content": doc_json(text) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}
+
+/// A frozen (production-shaped) server with a signed-in schema-2 client and a book
+/// holding two chapters and two notes (one nested), created **before** it is flagged —
+/// a book that exists when the flag is turned on, as every production book would.
+async fn flagged_book() -> (TestApp, String, Vec<String>, Vec<String>) {
+    let mut app = TestApp::new_frozen().await;
+    // These tests decide what is flagged, and when, themselves.
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Project Book").await;
+    let one = app.create_chapter(&book, "One").await;
+    let two = app.create_chapter(&book, "Two").await;
+    put_chapter_text(&mut app, &book, &one, "the first line").await;
+    let cast = create_note(&mut app, &book, "Cast", None).await;
+    let hero = create_note(&mut app, &book, "Hero", Some(&cast)).await;
+    app.flag_projects(&book);
+    (app, book, vec![one, two], vec![cast, hero])
+}
+
+async fn chapter_titles(app: &mut TestApp, book: &str) -> Vec<String> {
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap().to_string())
+        .collect()
+}
+
+// ── Creation ────────────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_project_is_created_once_and_never_re_seeded() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    let before = book_doc_state(&app, &book);
+    assert!(!has_project(&app, &book), "flagging alone writes nothing");
+
+    let first = app.boot_projects().await;
+    assert_eq!((first.flagged, first.created, first.existing), (1, 1, 0), "{first:?}");
+    assert!(has_project(&app, &book));
+    let view = project_view(&app, &book);
+    assert_eq!(view.chapters.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), chapters);
+    assert!(notes.iter().all(|n| view.note_titles.contains_key(n)));
+    let heads = sync::doc_heads(app.crdt_dir(), &projects::doc_id(&book)).unwrap();
+
+    // A second boot, and a restart with another, find it and write nothing.
+    let second = app.boot_projects().await;
+    assert_eq!((second.created, second.existing), (0, 1), "{second:?}");
+    app.restart().await;
+    let third = app.boot_projects().await;
+    assert_eq!((third.created, third.existing), (0, 1), "{third:?}");
+    assert_eq!(sync::doc_heads(app.crdt_dir(), &projects::doc_id(&book)).unwrap(), heads);
+
+    // Creating it read the book and left it alone.
+    assert_eq!(book_doc_state(&app, &book), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flagged_book_without_a_project_gets_one_on_first_use_and_new_books_at_once() {
+    let (mut app, book, _, _) = flagged_book().await;
+    assert!(!has_project(&app, &book));
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(has_project(&app, &book), "a read creates it lazily, under its lock");
+
+    app.flag_projects("*");
+    let fresh = app.create_book("Born Flagged").await;
+    assert!(has_project(&app, &fresh), "a new flagged book gets its project at creation");
+    let r = app.get(&format!("/api/books/{fresh}")).await;
+    assert_eq!(r.json["title"], "Born Flagged");
+}
+
+// ── Every REST structure operation, through the project ─────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_structure_writes_round_trip_through_the_project_and_never_touch_book() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    app.boot_projects().await;
+    let frozen = book_doc_state(&app, &book);
+    let (one, two) = (chapters[0].clone(), chapters[1].clone());
+    let (cast, hero) = (notes[0].clone(), notes[1].clone());
+
+    // Chapters: create, rename, reorder, delete.
+    let three = app.create_chapter(&book, "Three").await;
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{two}"), &json!({ "title": "Second" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app
+        .put(
+            &format!("/api/books/{book}/chapters/reorder"),
+            &json!({ "chapter_ids": [three, one, two] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["Three", "One", "Second"]);
+    assert_eq!(app.delete(&format!("/api/books/{book}/chapters/{three}")).await.status, StatusCode::OK);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    let view = project_view(&app, &book);
+    assert_eq!(view.chapters, vec![(one.clone(), "One".into()), (two.clone(), "Second".into())]);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().is_deleted(&three), "a deleted chapter goes to the trash, not away");
+
+    // Chapter bodies are where they always were.
+    let r = app.get(&format!("/api/books/{book}/chapters/{one}")).await;
+    assert!(r.json["content"].as_str().unwrap().contains("the first line"), "{}", r.json);
+
+    // Notes: create, update, move, tree, delete.
+    let places = create_note(&mut app, &book, "Places", None).await;
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/{hero}"),
+            &json!({ "title": "Heroine", "color": "#aa0000" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/move"),
+            &json!({ "note_id": hero, "new_parent_id": places, "index": 0 }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let view = project_view(&app, &book);
+    assert_eq!(view.note_titles.get(&hero).map(String::as_str), Some("Heroine"));
+    assert_eq!(view.children.get(&places), Some(&vec![hero.clone()]));
+    // A move into its own subtree is still a 400.
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/move"),
+            &json!({ "note_id": places, "new_parent_id": hero, "index": 0 }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+
+    let r = app
+        .put(
+            &format!("/api/books/{book}/notes/tree"),
+            &json!({ "tree": { "root_order": [places, cast], "children": { places.clone(): [hero] }, "collapsed": [places] } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/notes")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json["tree"]["root_order"], json!([places, cast]));
+    assert_eq!(app.delete(&format!("/api/books/{book}/notes/{places}")).await.status, StatusCode::OK);
+    let view = project_view(&app, &book);
+    assert!(!view.note_titles.contains_key(&places) && !view.note_titles.contains_key(&hero));
+    assert!(view.note_titles.contains_key(&cast));
+
+    // Book metadata.
+    let r = app
+        .put(&format!("/api/books/{book}"), &json!({ "title": "Renamed", "description": "blurb" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!((r.json["title"].as_str(), r.json["description"].as_str()), (Some("Renamed"), Some("blurb")));
+    assert_eq!(project_view(&app, &book).title, "Renamed");
+
+    // Import.
+    let md = b"# Imported\n\nSome imported prose.\n";
+    let r = app.post_multipart(&format!("/api/books/{book}/import/confirm"), "draft.md", md).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second", "Imported"]);
+
+    // Through all of it, the rollback copy never moved.
+    assert_eq!(book_doc_state(&app, &book), frozen, "nothing writes book: once the project exists");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_the_old_shape_cannot_express_is_a_409_not_a_500() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+
+    // A schema-2 device nests a scene under chapter One: no longer a flat book.
+    let doc = projects::doc_id(&book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let mut scene = NodeRecord::new(NodeId::new("scene-1"), Kind::Node);
+    scene.title = "A scene".into();
+    scene.body = Some("node:scene-1".into());
+    project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).expect("nest a scene");
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+    let heads = sync::doc_heads(app.crdt_dir(), &doc).unwrap();
+
+    for (label, r) in [
+        (
+            "rename",
+            app.put(&format!("/api/books/{book}/chapters/{}", chapters[1]), &json!({ "title": "X" })).await,
+        ),
+        (
+            "reorder",
+            app.put(
+                &format!("/api/books/{book}/chapters/reorder"),
+                &json!({ "chapter_ids": [chapters[1], chapters[0]] }),
+            )
+            .await,
+        ),
+        ("create chapter", app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Y" })).await),
+        (
+            "create note",
+            app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "Z", "parent_id": null, "color": null }))
+                .await,
+        ),
+    ] {
+        assert_eq!(r.status, StatusCode::CONFLICT, "{label}: {}", r.json);
+        assert!(r.json["error"].as_str().unwrap().contains("try again after syncing"), "{label}");
+    }
+    assert_eq!(sync::doc_heads(app.crdt_dir(), &doc).unwrap(), heads, "nothing was written");
+}
+
+// ── Other readers and writers ───────────────────────────────────────────────
+
+/// The raw `result` of an MCP tool call.
+async fn mcp(app: &mut TestApp, token: &str, tool: &str, args: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": args },
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/mcp")
+        .header("host", "plotweb.example")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let (status, _headers, bytes) = app.send_raw(req).await;
+    assert_eq!(status, StatusCode::OK, "{tool}");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let resp: Value = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+        .next()
+        .unwrap_or_else(|| serde_json::from_str(&text).expect("json"));
+    let result = resp["result"].clone();
+    assert_ne!(result["isError"], json!(true), "{tool} failed: {result}");
+    let first = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    serde_json::from_str(&first).unwrap_or(Value::String(first))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_beta_export_and_history_read_and_write_through_the_project() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    app.boot_projects().await;
+    let frozen = book_doc_state(&app, &book);
+
+    // MCP: an old client header changes nothing for a bearer request.
+    app.set_client(Some(SCHEMA_1_CLIENT));
+    let r = app.post("/api/tokens", &json!({ "label": "agent", "book_ids": null })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let token = r.json["token"].as_str().unwrap().to_string();
+    let outline = mcp(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+    assert!(outline.to_string().contains("\"One\""), "{outline}");
+    let created = mcp(
+        &mut app,
+        &token,
+        "create_note",
+        json!({ "book_id": book, "title": "Agent note", "parent_id": notes[0], "body": "From the agent." }),
+    )
+    .await;
+    let agent_note = created["created"]["id"].as_str().expect("note id").to_string();
+    mcp(
+        &mut app,
+        &token,
+        "update_note",
+        json!({ "book_id": book, "note_id": agent_note, "title": "Agent note, moved", "parent_id": null }),
+    )
+    .await;
+    let view = project_view(&app, &book);
+    assert_eq!(view.note_titles.get(&agent_note).map(String::as_str), Some("Agent note, moved"));
+    assert!(view.root_order.contains(&agent_note), "{:?}", view.root_order);
+    let r = app.get(&format!("/api/books/{book}/notes/{agent_note}")).await;
+    assert!(r.json["content"].as_str().unwrap_or_default().contains("From the agent."), "{}", r.json);
+    app.set_client(Some(SCHEMA_2_CLIENT));
+
+    // Beta: the live view, read by a reader with no session at all.
+    let r = app.post(&format!("/api/books/{book}/beta-links"), &json!({ "reader_name": "Rae" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let beta = r.json["token"].as_str().unwrap().to_string();
+    let r = app.get(&format!("/api/beta/{beta}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], "Project Book");
+    let titles: Vec<&str> = r.json["chapters"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["One", "Two"]);
+
+    // Export.
+    let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/export?format=md")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&bytes).contains("the first line"));
+
+    // History: a checkpoint, a deletion, and a restore written through the adapter.
+    assert!(checkpoint::flush(app.state(), NOW, NOW).await >= 1);
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    let with_two = r.json.as_array().unwrap()[0]["oid"].as_str().unwrap().to_string();
+    assert_eq!(app.delete(&format!("/api/books/{book}/chapters/{}", chapters[1])).await.status, StatusCode::OK);
+    assert_eq!(checkpoint::flush(app.state(), NOW, NOW).await, 1, "a project write marks the checkpoint queue");
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One"]);
+    let r = app.post(&format!("/api/books/{book}/history/{with_two}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().is_live(&chapters[1]), "restored from the trash, same node");
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    assert!(r.json[0]["message"].as_str().unwrap().starts_with("Restored to:"), "{}", r.json);
+
+    assert_eq!(book_doc_state(&app, &book), frozen);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_project_book_archives_its_project() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    let doc = projects::doc_id(&book);
+    assert_eq!(app.delete(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+    assert!(!has_project(&app, &book), "the live copy goes with the book");
+    let archive = std::fs::read_dir(app.backup_root().join("deleted-books"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&book))
+        .expect("an archive");
+    let crdt = archive.join("crdt");
+    let bytes = sync::canonical_snapshot(&crdt, &doc).unwrap().expect("archived project");
+    let view = legacy_view(&Project::load(&bytes).unwrap());
+    assert_eq!(view.chapters.len(), 2);
+    for d in [format!("book:{book}"), format!("chapter:{}", chapters[0])] {
+        assert!(sync::canonical_snapshot(&crdt, &d).unwrap().is_some(), "{d} archived");
+    }
+}
+
+// ── Sync ────────────────────────────────────────────────────────────────────
+
+fn empty_state_vector() -> Vec<u8> {
+    use yrs::updates::encoder::Encode;
+    use yrs::{ReadTxn, Transact};
+    yrs::Doc::new().transact().state_vector().encode_v1()
+}
+
+fn body_update() -> Vec<u8> {
+    use yrs::{Map, ReadTxn, StateVector, Transact};
+    let doc = yrs::Doc::new();
+    let map = doc.get_or_insert_map("content");
+    map.insert(&mut doc.transact_mut(), "k", "v");
+    doc.transact().encode_state_as_update_v1(&StateVector::default())
+}
+
+/// Sync `doc` with the server's copy at `uri` until neither side has anything to say.
+async fn sync_doc(app: &mut TestApp, uri: &str, doc: &mut automerge::AutoCommit) {
+    let mut state = SyncState::new();
+    for _ in 0..20 {
+        let Some(msg) = doc.sync().generate_sync_message(&mut state) else { return };
+        let (status, reply) = app.post_bytes(uri, &msg.encode()).await;
+        assert_eq!(status, StatusCode::OK, "sync round: {}", String::from_utf8_lossy(&reply));
+        if reply.is_empty() {
+            return;
+        }
+        doc.sync()
+            .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
+            .unwrap();
+    }
+    panic!("sync did not converge");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schema_2_client_syncs_the_project_and_its_bodies() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    app.boot_projects().await;
+    let project_doc = projects::doc_id(&book);
+
+    // Heads: the project and its bodies, never the frozen book document.
+    let r = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let heads = r.json.as_object().unwrap();
+    assert!(heads.contains_key(&project_doc), "{heads:?}");
+    assert!(!heads.contains_key(&format!("book:{book}")), "{heads:?}");
+
+    // The project, whole.
+    let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/sync/{project_doc}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut device = Project::load(&bytes).expect("a project document");
+    assert_eq!(legacy_view(&device).chapters.len(), 2);
+
+    // The device creates a node with a body of the new kind, and syncs.
+    let mut node = NodeRecord::new(NodeId::new("n-new"), Kind::Node);
+    node.title = "From the device".into();
+    node.body = Some("node:n-new".into());
+    device.create_at(node, &NodeId::notes_root(), 0).unwrap();
+    sync_doc(&mut app, &format!("/api/books/{book}/sync/{project_doc}"), device.doc_mut()).await;
+    let view = project_view(&app, &book);
+    assert_eq!(view.note_titles.get("n-new").map(String::as_str), Some("From the device"));
+
+    // Its body is a member now (kind from the project), as are the migrated ones.
+    for doc in [format!("node:n-new"), format!("chapter:{}", chapters[1]), format!("note:{}", notes[1])] {
+        let base = format!("/api/books/{book}/sync/{doc}");
+        let (status, _) = app.post_bytes(&format!("{base}/update"), &body_update()).await;
+        assert_eq!(status, StatusCode::OK, "{doc} update");
+        let (status, _) = app.post_bytes(&base, &empty_state_vector()).await;
+        assert_eq!(status, StatusCode::OK, "{doc} exchange");
+        let (status, _) = app.get_bytes(&base).await;
+        assert_eq!(status, StatusCode::OK, "{doc} canonical");
+    }
+    let r = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    for doc in [format!("node:n-new"), format!("chapter:{}", chapters[1]), format!("note:{}", notes[1])] {
+        assert!(r.json.as_object().unwrap().contains_key(&doc), "{doc}: {}", r.json);
+    }
+    // A body the project does not name is no member.
+    let (status, _) = app
+        .post_bytes(&format!("/api/books/{book}/sync/node:stranger"), &empty_state_vector())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A history that shares no origin with the project is refused (§D8), as for book:.
+    let mut unrelated = automerge::AutoCommit::new();
+    {
+        use automerge::transaction::Transactable;
+        unrelated.put(automerge::ROOT, "x", 1).unwrap();
+    }
+    let msg = unrelated.sync().generate_sync_message(&mut SyncState::new()).unwrap().encode();
+    let mut state = SyncState::new();
+    let mut refused = false;
+    for _ in 0..10 {
+        let Some(m) = unrelated.sync().generate_sync_message(&mut state) else { break };
+        let (status, reply) = app
+            .post_bytes(&format!("/api/books/{book}/sync/{project_doc}"), &m.encode())
+            .await;
+        if status == StatusCode::CONFLICT {
+            refused = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK);
+        if reply.is_empty() {
+            break;
+        }
+        unrelated
+            .sync()
+            .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
+            .unwrap();
+    }
+    assert!(refused, "an unrelated history must be refused with 409");
+    assert_eq!(project_view(&app, &book).chapters.len(), 2, "and nothing of it saved");
+
+    // The frozen book document: gone, for a client new enough to be told.
+    for (status, reply) in [
+        app.get_bytes(&format!("/api/books/{book}/sync/book:{book}")).await,
+        app.post_bytes(&format!("/api/books/{book}/sync/book:{book}"), &msg).await,
+    ] {
+        assert_eq!(status, StatusCode::GONE);
+        let json: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(json["error"], "moved_to_project");
+        assert_eq!(json["project"], project_doc.as_str());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_client_is_held_on_every_sync_doc_type_and_every_session_rest_write() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    app.boot_projects().await;
+    let (one, cast) = (chapters[0].clone(), notes[0].clone());
+    let project_doc = projects::doc_id(&book);
+    let structure = automerge::AutoCommit::new()
+        .sync()
+        .generate_sync_message(&mut SyncState::new())
+        .unwrap()
+        .encode();
+
+    // A beta link and a token, made while the client is still new enough.
+    let r = app.post(&format!("/api/books/{book}/beta-links"), &json!({ "reader_name": "Rae" })).await;
+    let beta = r.json["token"].as_str().unwrap().to_string();
+    let r = app.post("/api/tokens", &json!({ "label": "agent", "book_ids": null })).await;
+    let token = r.json["token"].as_str().unwrap().to_string();
+
+    for client in [Some(SCHEMA_1_CLIENT), None] {
+        app.set_client(client);
+        let mut sync_calls: Vec<(String, (StatusCode, Vec<u8>))> = vec![
+            ("heads".into(), app.get_bytes(&format!("/api/books/{book}/sync/heads")).await),
+            (
+                "project round".into(),
+                app.post_bytes(&format!("/api/books/{book}/sync/{project_doc}"), &structure).await,
+            ),
+            ("project canonical".into(), app.get_bytes(&format!("/api/books/{book}/sync/{project_doc}")).await),
+            (
+                "book round".into(),
+                app.post_bytes(&format!("/api/books/{book}/sync/book:{book}"), &structure).await,
+            ),
+            ("book canonical".into(), app.get_bytes(&format!("/api/books/{book}/sync/book:{book}")).await),
+        ];
+        for doc in [format!("chapter:{one}"), format!("note:{cast}"), "node:unknown".to_string()] {
+            let base = format!("/api/books/{book}/sync/{doc}");
+            sync_calls.push((format!("{doc} exchange"), app.post_bytes(&base, &empty_state_vector()).await));
+            sync_calls.push((format!("{doc} update"), app.post_bytes(&format!("{base}/update"), &body_update()).await));
+            sync_calls.push((format!("{doc} adopt"), app.post_bytes(&format!("{base}/adopt"), &body_update()).await));
+            sync_calls.push((format!("{doc} canonical"), app.get_bytes(&base).await));
+        }
+        for (label, (status, reply)) in sync_calls {
+            assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{label} ({client:?})");
+            let json: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(json["error"], "upgrade_required", "{label}");
+            assert_eq!(json["required_schema"], 2, "{label}");
+        }
+
+        let writes = [
+            ("PUT book", app.put(&format!("/api/books/{book}"), &json!({ "title": "No" })).await),
+            ("POST chapter", app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "No" })).await),
+            ("PUT chapter", app.put(&format!("/api/books/{book}/chapters/{one}"), &json!({ "title": "No" })).await),
+            (
+                "reorder",
+                app.put(&format!("/api/books/{book}/chapters/reorder"), &json!({ "chapter_ids": [] })).await,
+            ),
+            ("DELETE chapter", app.delete(&format!("/api/books/{book}/chapters/{one}")).await),
+            (
+                "POST note",
+                app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "No", "parent_id": null, "color": null }))
+                    .await,
+            ),
+            ("PUT note", app.put(&format!("/api/books/{book}/notes/{cast}"), &json!({ "title": "No" })).await),
+            ("DELETE note", app.delete(&format!("/api/books/{book}/notes/{cast}")).await),
+            (
+                "import",
+                app.post(&format!("/api/books/{book}/import/confirm"), &json!({ "chapters": [] })).await,
+            ),
+            ("DELETE book", app.delete(&format!("/api/books/{book}")).await),
+        ];
+        for (label, r) in writes {
+            assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{label} ({client:?}): {}", r.json);
+            assert_eq!(r.json["required_schema"], 2, "{label}");
+        }
+
+        // Reads still answer: the client needs them to show its upgrade banner.
+        assert_eq!(app.get(&format!("/api/books/{book}")).await.status, StatusCode::OK);
+        assert_eq!(app.get(&format!("/api/books/{book}/chapters")).await.status, StatusCode::OK);
+        assert_eq!(app.get("/api/books").await.status, StatusCode::OK);
+
+        // Beta readers and the agent are never gated.
+        assert_eq!(app.get(&format!("/api/beta/{beta}")).await.status, StatusCode::OK);
+        let r = app
+            .post(
+                &format!("/api/beta/{beta}/feedback"),
+                &json!({ "chapter_id": one, "selected_text": "first", "context_block": "the first line", "comment": "nice" }),
+            )
+            .await;
+        assert!(r.status.is_success(), "beta feedback: {} {}", r.status, r.json);
+        mcp(&mut app, &token, "list_notes", json!({ "book_id": book })).await;
+    }
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"], "nothing was written");
+
+    // Another book, not flagged, serves the old client as before.
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    let other = app.create_book("Not Flagged").await;
+    app.set_client(Some(SCHEMA_1_CLIENT));
+    let r = app.post(&format!("/api/books/{other}/chapters"), &json!({ "title": "Fine" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let (status, _) = app.get_bytes(&format!("/api/books/{other}/sync/heads")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A stranger still learns nothing.
+    app.logout_local();
+    app.register("stranger", "password123").await;
+    let r = app.put(&format!("/api/books/{book}"), &json!({ "title": "Mine" })).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+}
+
+// ── Off by default, and the audit ───────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_flag_empty_nothing_is_created_or_gated() {
+    if common::projects_everywhere() {
+        return; // This suite run flags every book on purpose.
+    }
+    let mut app = TestApp::new_frozen().await;
+    app.set_client(Some(SCHEMA_1_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Plain").await;
+    app.create_chapter(&book, "One").await;
+    assert!(app.state().projects.is_off());
+    assert_eq!(app.boot_projects().await, projects::BootSummary::default());
+    assert!(!has_project(&app, &book));
+    let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/book:{book}")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_migrates_every_book_in_memory_and_writes_nothing() {
+    let mut app = TestApp::new_frozen().await;
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    for title in ["A", "B"] {
+        let book = app.create_book(title).await;
+        let ch = app.create_chapter(&book, "One").await;
+        put_chapter_text(&mut app, &book, &ch, "text").await;
+        create_note(&mut app, &book, "Note", None).await;
+    }
+    let before = snapshot_dir(app.crdt_dir());
+    let summary = projects::audit(app.state()).await;
+    assert_eq!((summary.books, summary.refused, summary.mismatched), (2, 0, 0), "{summary:?}");
+    assert_eq!(snapshot_dir(app.crdt_dir()), before, "the audit wrote nothing");
+}

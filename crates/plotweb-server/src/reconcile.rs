@@ -183,6 +183,40 @@ pub async fn reconcile_structure(
 ) -> Result<String, String> {
     let doc_id = format!("book:{book_id}");
 
+    // A project-backed book (phase P, P2): its `book:` document is a frozen rollback
+    // copy, so it is neither rebuilt from git nor taken as the structure to write back.
+    if crate::projects::has_project(crdt_dir, book_id) {
+        return match prefer {
+            Prefer::Git => Err(format!(
+                "{}: the book is project-backed; its structure is not rebuilt from git                  (that would fork the project). Settle it by hand.",
+                crate::projects::doc_id(book_id)
+            )),
+            Prefer::Crdt => {
+                let want = crate::projects::stored_structure_blocking(crdt_dir, book_id)?
+                    .ok_or_else(|| "no stored project to write back".to_string())?;
+                let input = crate::structure::read_structure_input(books, book_id)
+                    .await
+                    .ok_or_else(|| "no readable structure in git".to_string())?;
+                let have = input.structure();
+                if have == want {
+                    return Ok("git already matches the project".to_string());
+                }
+                if dry_run {
+                    return Ok(format!(
+                        "would write the project's structure into git ({})",
+                        describe_structure_change(&have, &want)
+                    ));
+                }
+                let summary = describe_structure_change(&have, &want);
+                if crate::mirror::mirror_structure_value(books, book_id, want, true).await {
+                    Ok(format!("project structure written into git ({summary})"))
+                } else {
+                    Err("the structure write reported nothing written — see the log".to_string())
+                }
+            }
+        };
+    }
+
     match prefer {
         Prefer::Git => {
             let input = crate::structure::read_structure_input(books, book_id)
@@ -329,7 +363,7 @@ pub async fn run_all(
             ));
             continue;
         };
-        if doc_id.starts_with("book:") {
+        if doc_id.starts_with("book:") || doc_id.starts_with("project:") {
             match reconcile_structure(&books, Path::new(crdt_dir), &book_id, prefer, dry_run).await
             {
                 Ok(action) => summary
@@ -365,7 +399,7 @@ pub async fn run_all(
             ));
             continue;
         };
-        let outcome = if doc_id.starts_with("book:") {
+        let outcome = if doc_id.starts_with("book:") || doc_id.starts_with("project:") {
             reconcile_structure(&books, Path::new(crdt_dir), &book_id, Prefer::Git, dry_run).await
         } else {
             reconcile_body(
@@ -421,7 +455,9 @@ async fn owning_book(books: &BookStore, data_dir: &str, doc_id: &str) -> Option<
             {
                 return Some(book_id);
             }
-        } else if doc_id == format!("book:{book_id}") {
+        } else if doc_id == format!("book:{book_id}")
+            || doc_id == crate::projects::doc_id(&book_id)
+        {
             return Some(book_id);
         }
     }

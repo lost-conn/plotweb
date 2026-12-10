@@ -70,11 +70,10 @@ async fn a_live_link_lists_a_chapter_only_the_canonical_copy_has() {
     let (book, _, b) = book(&mut app).await;
     let (_, token, _) = link(&mut app, &book, json!({ "reader_name": "Rae" })).await;
     // Rename through the canonical structure only — the view must follow it.
-    plotweb_server::sync::edit_structure(app.crdt_dir(), &book, |s| {
+    common::edit_structure_as_device(&app, &book, |s| {
         s.chapters.iter_mut().find(|(id, _)| id == &b).unwrap().1 = "Renamed".into();
         Ok::<_, ()>(Vec::new())
-    })
-    .unwrap();
+    });
     let view = app.get(&format!("/api/beta/{token}")).await;
     assert_eq!(view.status, StatusCode::OK);
     assert_eq!(view.json["chapters"][1]["title"], "Renamed", "{}", view.json);

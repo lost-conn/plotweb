@@ -38,6 +38,17 @@ impl Device {
     /// One poll cycle: fresh sync state, then round-trip until **we** have nothing
     /// further to send (the server is stateless, so it always replies).
     async fn sync(&mut self, app: &mut TestApp, uri: &str) {
+        // A `book:` document: through the project for a project-backed book (phase P,
+        // P2), as a schema-2 device (`common::sync_book_doc`).
+        if let Some(rest) = uri.strip_prefix("/api/books/")
+            && let Some((book_id, doc)) = rest.split_once("/sync/")
+            && doc == format!("book:{book_id}")
+            && app.state().is_project_book(book_id)
+        {
+            let book_id = book_id.to_string();
+            common::sync_book_doc(app, &book_id, &mut self.doc).await;
+            return;
+        }
         let mut state = SyncState::new();
         let mut rounds = 0;
         // Taken in its own statement: `sync()` holds a mutable borrow of the doc that
@@ -1045,6 +1056,15 @@ async fn a_chapter_deleted_on_a_device_stops_syncing_before_git_drops_it() {
     let (status, _) = app
         .post_bytes(&chapter_uri(&book_id, &doomed), &probe.state_vector())
         .await;
+    if app.state().is_project_book(&book_id) {
+        // A project-backed book (phase P, P2) moves a deleted chapter to the trash, and
+        // its body stays a member there (a restore brings it back, so a device's edits to
+        // it are kept rather than refused); it is only no longer listed in the heads.
+        assert_eq!(status, StatusCode::OK, "a trashed node's body is still the book's");
+        let r = app.get(&format!("/api/books/{book_id}/sync/heads")).await;
+        assert!(!r.json.as_object().unwrap().contains_key(&format!("chapter:{doomed}")), "{}", r.json);
+        return;
+    }
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,

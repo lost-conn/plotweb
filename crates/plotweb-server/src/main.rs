@@ -115,6 +115,23 @@ async fn main() {
     .await;
     let git_frozen = !state.git_is_live();
 
+    // Phase P, P2: books flagged with PLOTWEB_PROJECTS_BOOKS (empty in production) get
+    // their project document now, before anything is served, so every repair and
+    // refusal is in the deploy log and a refused book is known before any request.
+    if state.projects.is_off() {
+        println!("[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS unset)");
+    } else {
+        println!("[projects] project-backed books: {}", state.projects.describe());
+        plotweb_server::projects::boot(&state).await;
+    }
+    // Read-only: what migrating every book would do, without writing anything.
+    if plotweb_server::projects::audit_requested() {
+        let audit_state = state.clone();
+        tokio::spawn(async move {
+            plotweb_server::projects::audit(&audit_state).await;
+        });
+    }
+
     // Handles for the boot-time migration hooks below. Cloned before `api_router`
     // consumes the state — the `user:` backfill pass reuses the server's own rhypedb
     // handle (rhypedb is single-writer, so an in-process share is the only way to run

@@ -26,7 +26,7 @@
 //! in-process next to the content backfill with no lock contention at all.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use plotweb_crdt::{
@@ -343,6 +343,12 @@ pub async fn run_content_backfill(data_dir: &str, crdt_dir: &str) -> Result<Back
         // book: structure — needs a readable book.json.
         let book_doc_id = format!("book:{book_id}");
         match &book_data {
+            // A project-backed book (phase P, P2): its `book:` document is the frozen
+            // rollback copy and is never re-projected.
+            Ok(_) if crate::projects::has_project(Path::new(crdt_dir), book_id) => {
+                println!("[backfill] {book_doc_id}: skipped, the book has a project document");
+                record(&mut summary, &book_doc_id, DocOutcome::SkippedSynced);
+            }
             Ok(d) => {
                 // The one adaptation, shared with the audit and the write path — see
                 // `crate::structure`.

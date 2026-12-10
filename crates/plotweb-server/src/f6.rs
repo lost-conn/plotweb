@@ -460,7 +460,19 @@ async fn diverged_by_book(data_dir: &Path, crdt_dir: &Path) -> Vec<(String, Stri
         let chapters = books.list_chapters(&book_id).await.unwrap_or_default();
         let (notes, tree) = books.list_notes(&book_id).await.unwrap_or_default();
         let book_doc = format!("book:{book_id}");
-        if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &book_doc) {
+        if crate::projects::has_project(crdt_dir, &book_id) {
+            // A project-backed book (phase P, P2): its `book:` document is frozen; what
+            // git must agree with is the project's legacy view. Reported under the
+            // `book:` id, which is what the catch-up below knows how to write.
+            let input = crate::structure::structure_input(&book, &chapters, &notes, &tree);
+            match crate::projects::stored_structure_blocking(crdt_dir, &book_id) {
+                Ok(Some(view)) => {
+                    note(&book_id, book_doc, plotweb_crdt::compare_book_structure_value(&input, &view))
+                }
+                Ok(None) => {}
+                Err(reason) => note(&book_id, book_doc, Shadow::Unreadable { reason }),
+            }
+        } else if let Ok(Some(bytes)) = crate::sync::canonical_snapshot(crdt_dir, &book_doc) {
             let input = crate::structure::structure_input(&book, &chapters, &notes, &tree);
             note(&book_id, book_doc, plotweb_crdt::compare_book_structure(&input, &bytes));
         }
@@ -537,6 +549,16 @@ async fn catch_up_git(
         .chain(diverged.iter().filter(|(_, d, _)| !d.starts_with("book:")));
     let mut unwritable: Vec<String> = Vec::new();
     for (book, doc, _) in ordered {
+        if doc.starts_with("book:") && crate::projects::has_project(crdt_dir, book) {
+            match crate::projects::stored_structure_blocking(crdt_dir, book) {
+                Ok(Some(view)) => {
+                    crate::mirror::mirror_structure_value(&books, book, view, false).await;
+                }
+                Ok(None) => {}
+                Err(e) => unwritable.push(format!("project:{book}: {e}")),
+            }
+            continue;
+        }
         let bytes = match crate::sync::canonical_snapshot(crdt_dir, doc) {
             Ok(Some(b)) => b,
             Ok(None) => continue,
@@ -670,11 +692,23 @@ pub async fn ensure_canonical(data_dir: &Path, crdt_dir: &Path) -> Result<Covera
             }
             continue;
         };
-        let structure = match plotweb_crdt::materialize_book_structure(&bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                problems.push(format!("{book_doc}: canonical copy unreadable: {e}"));
-                continue;
+        // A project-backed book (phase P, P2) has its bodies listed by its project.
+        let structure = if crate::projects::has_project(crdt_dir, &book_id) {
+            match crate::projects::stored_structure_blocking(crdt_dir, &book_id) {
+                Ok(Some(view)) => view,
+                Ok(None) => continue,
+                Err(e) => {
+                    problems.push(e);
+                    continue;
+                }
+            }
+        } else {
+            match plotweb_crdt::materialize_book_structure(&bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    problems.push(format!("{book_doc}: canonical copy unreadable: {e}"));
+                    continue;
+                }
             }
         };
 

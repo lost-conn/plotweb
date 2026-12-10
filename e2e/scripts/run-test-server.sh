@@ -54,6 +54,11 @@ export PLOTWEB_CUTOVER_BOOKS="${PLOTWEB_E2E_CUTOVER:-}"
 # without a restart.
 export PLOTWEB_REQUIRE_SCHEMA="@${E2E_STATE}/require-schema"
 
+# Project-backed books (phase P, P2) the same way: the flagged-book list is a file in the
+# state dir, re-read when it changes, absent (nothing flagged, production's default)
+# unless a spec writes a book id there (upgrade-gate.spec.ts).
+export PLOTWEB_PROJECTS_BOOKS="@${E2E_STATE}/projects-books"
+
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it
 # cannot read — has no other way to find it, and guessing `data/crdt` would quietly

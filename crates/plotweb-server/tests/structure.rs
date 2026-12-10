@@ -28,6 +28,17 @@ impl Device {
     /// One poll cycle: fresh sync state (the server keeps none), round-tripped until we
     /// have nothing further to send.
     async fn sync(&mut self, app: &mut TestApp, uri: &str) {
+        // A `book:` document: through the project for a project-backed book (phase P,
+        // P2), as a schema-2 device (`common::sync_book_doc`).
+        if let Some(rest) = uri.strip_prefix("/api/books/")
+            && let Some((book_id, doc)) = rest.split_once("/sync/")
+            && doc == format!("book:{book_id}")
+            && app.state().is_project_book(book_id)
+        {
+            let book_id = book_id.to_string();
+            common::sync_book_doc(app, &book_id, &mut self.doc).await;
+            return;
+        }
         use automerge::sync::Message as SyncMessage;
         let mut state = SyncState::new();
         let mut rounds = 0;
@@ -52,10 +63,9 @@ impl Device {
 
 /// The canonical structure as stored, or `None` when the server holds no copy.
 fn canonical(app: &TestApp, book_id: &str) -> Option<BookStructure> {
-    let bytes =
-        plotweb_server::sync::canonical_snapshot(app.crdt_dir(), &format!("book:{book_id}"))
-            .expect("store read")?;
-    Some(plotweb_crdt::materialize_book_structure(&bytes).expect("materialize"))
+    // The live structure: the project's legacy view for a project-backed book (phase
+    // P, P2), whose `book:` document is frozen.
+    plotweb_server::projects::stored_structure_blocking(app.crdt_dir(), book_id).expect("store read")
 }
 
 /// What git says the structure is — what the canonical copy is supposed to agree with.
@@ -301,8 +311,7 @@ async fn canonical_ahead(
         .await
         .expect("structure in git");
     let removable = removed_by(&mut input, edit);
-    plotweb_server::sync::apply_structure(app.crdt_dir(), book_id, &input, &removable)
-        .expect("apply");
+    common::apply_structure_as_device(app, book_id, &input, &removable);
 }
 
 #[tokio::test]
@@ -484,6 +493,11 @@ async fn a_book_that_is_not_cut_over_reads_git_even_when_a_canonical_copy_disagr
 /// Drive an exchange to completion, returning the first non-OK status if one comes up.
 async fn try_sync(device: &mut Device, app: &mut TestApp, book_id: &str) -> Option<StatusCode> {
     use automerge::sync::Message as SyncMessage;
+    // A project-backed book (phase P, P2): a schema-2 device's pull, through the project.
+    if app.state().is_project_book(book_id) {
+        common::sync_book_doc(app, book_id, &mut device.doc).await;
+        return None;
+    }
     let uri = format!("/api/books/{book_id}/sync/book:{book_id}");
     let mut state = SyncState::new();
     for _ in 0..20 {
@@ -509,6 +523,12 @@ async fn try_sync(device: &mut Device, app: &mut TestApp, book_id: &str) -> Opti
 
 #[tokio::test]
 async fn a_structure_document_seeded_independently_is_refused_rather_than_merged() {
+    if common::projects_everywhere() {
+        // About the `book:` document, which a project-backed book refuses outright (410);
+        // the project's own §D8 refusal is `tests/projects.rs`
+        // (a_schema_2_client_syncs_the_project_and_its_bodies).
+        return;
+    }
     let mut app = TestApp::new().await;
     app.register("author", "password123").await;
     let book_id = app.create_book("Structure Book").await;
