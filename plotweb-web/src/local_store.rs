@@ -979,29 +979,56 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
 // and the result is published back. No editor is involved, so nothing can be
 // projected into the wrong surface.
 
+/// What [`install_headless_body`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeadlessInstall {
+    /// The server's copy replaced ours, which held nothing it lacked.
+    Installed,
+    /// An editor holds the body; it syncs itself.
+    Open,
+    /// Ours holds something the server's copy lacks. Nothing was written.
+    LocalAhead,
+    /// Ours does not load as a document. Nothing was written.
+    Unreadable,
+}
+
 /// Store the server's copy of a body no editor holds, with the fingerprint it came
-/// with so the next sweep can tell whether anything moved.
+/// with so the next sweep can tell whether anything moved — but only if this device's
+/// copy holds nothing the server's lacks.
 ///
-/// A plain overwrite, so the caller must know the server holds everything this copy
-/// does. The sweep only calls it for a body outside the unsent set: one edited while it
-/// could not sync (held for an upgrade, or offline) and closed since *does* hold
-/// changes the server lacks, and is delivered first (`sync::deliver_body`).
+/// That is checked on the content, not on bookkeeping: the unsent set only knows about
+/// edits made while the body was registered, and a closed body can be ahead of the
+/// server without being in it (edits from a build older than the set, or made before
+/// the body was registered). Anything else is left exactly as it is for the caller to
+/// deliver (`sync::local_copy_is_ahead`).
 pub(crate) async fn install_headless_body(
     doc_id: &str,
     bytes: &[u8],
     fingerprint: &str,
-) -> StorageResult<()> {
+) -> StorageResult<HeadlessInstall> {
     // Refuse to overwrite a document an editor is driving.
     if body_is_open(doc_id) {
-        return Ok(());
+        return Ok(HeadlessInstall::Open);
     }
     let store = DocStore::open(doc_id).await?;
+    if let Some(local) = store.load().await? {
+        match crate::sync::local_within_server(&local.snapshot, &local.deltas, bytes) {
+            Some(true) => {}
+            Some(false) => return Ok(HeadlessInstall::LocalAhead),
+            None => return Ok(HeadlessInstall::Unreadable),
+        }
+    }
+    // Checked again after the awaits: an editor that opened meanwhile owns it now.
+    if body_is_open(doc_id) {
+        return Ok(HeadlessInstall::Open);
+    }
     store.publish_snapshot(bytes).await?;
     let backend = backend().await?;
     backend
         .put(&fingerprint_key(doc_id), fingerprint.as_bytes())
         .await?;
-    mark_body_shares_server_history(doc_id).await
+    mark_body_shares_server_history(doc_id).await?;
+    Ok(HeadlessInstall::Installed)
 }
 
 fn fingerprint_key(doc_id: &str) -> String {

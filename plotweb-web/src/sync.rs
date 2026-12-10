@@ -848,10 +848,16 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
                 return;
             }
             crate::local_store::spawn(async move {
-                if let Err(e) =
-                    crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint).await
+                use crate::local_store::HeadlessInstall;
+                match crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint)
+                    .await
                 {
-                    log::warn!("sync sweep {doc_id}: install failed: {e}");
+                    Ok(HeadlessInstall::Installed | HeadlessInstall::Open) => {}
+                    Ok(HeadlessInstall::LocalAhead) => local_copy_is_ahead(&doc_id, &book_id),
+                    Ok(HeadlessInstall::Unreadable) => log::warn!(
+                        "sync sweep {doc_id}: this device's copy does not load; not replacing it"
+                    ),
+                    Err(e) => log::warn!("sync sweep {doc_id}: not installed: {e}"),
                 }
             });
         });
@@ -964,6 +970,9 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                         crate::local_store::mark_body_shares_server_history(&doc_id).await
                     {
                         log::warn!("sync {doc_id}: {e}");
+                    }
+                    if superseded(&label, cycle, None, None) {
+                        return;
                     }
                     rerun(&label);
                 });
@@ -1301,7 +1310,59 @@ fn confirm_sent(label: &str) {
 
 /// How many documents of `book_id` hold edits the server has not confirmed.
 fn unsent_in(book_id: &str) -> usize {
-    PENDING.with(|p| p.borrow().values().filter(|x| x.book_id == book_id).count())
+    let present = present_bodies(book_id);
+    PENDING.with(|p| count_unsent(&p.borrow(), book_id, present.as_ref()))
+}
+
+/// How many of `pending` belong to `book_id`, leaving out bodies `present` (the book's
+/// current chapters and notes, when known) no longer lists: a chapter deleted since it
+/// was edited keeps its marker — nothing is dropped — but is not "kept on this device"
+/// in any sense the author would recognise.
+fn count_unsent(
+    pending: &HashMap<String, Pending>,
+    book_id: &str,
+    present: Option<&std::collections::HashSet<String>>,
+) -> usize {
+    pending
+        .iter()
+        .filter(|(label, p)| {
+            p.book_id == book_id
+                && match present {
+                    Some(present)
+                        if label.starts_with("chapter:") || label.starts_with("note:") =>
+                    {
+                        present.contains(label.as_str())
+                    }
+                    _ => true,
+                }
+        })
+        .count()
+}
+
+/// The open book's chapter and note labels, if `book_id` is the open book and they are
+/// loaded. `None` (count everything) otherwise.
+fn present_bodies(book_id: &str) -> Option<std::collections::HashSet<String>> {
+    let store = STORE.with(|s| *s.borrow())?;
+    rinch_core::untracked(|| {
+        let open = store
+            .current_book
+            .with(|b| b.as_ref().is_some_and(|b| b.id == book_id));
+        if !open {
+            return None;
+        }
+        let mut labels = std::collections::HashSet::new();
+        store.chapters.with(|chapters| {
+            for c in chapters.iter().filter(|c| c.book_id == book_id) {
+                labels.insert(format!("chapter:{}", c.id));
+            }
+        });
+        store.notes.with(|notes| {
+            for n in notes.iter().filter(|n| n.book_id == book_id) {
+                labels.insert(format!("note:{}", n.id));
+            }
+        });
+        (!labels.is_empty()).then_some(labels)
+    })
 }
 
 /// Tell the UI which books are held, and how much each is keeping.
@@ -1375,7 +1436,19 @@ pub fn hydrate_unsent() {
     });
 }
 
+/// After this many failed deliveries in a row that retrying will not fix (a 4xx other
+/// than 401/408/426/429, or a stored document that will not load), a body is not
+/// delivered again this session. Its marker and its local copy stay: it is reconciled
+/// when next opened, or by the next session.
+const MAX_DELIVERY_STRIKES: u32 = 3;
+
 thread_local! {
+    /// Consecutive permanent-looking delivery failures per body ([`MAX_DELIVERY_STRIKES`]).
+    static DELIVERY_STRIKES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+    /// Bodies whose delivery met a 404, by book: most likely a chapter or note created
+    /// on this device whose book structure had not reached the server yet. They are
+    /// retried when that book's structure next syncs ([`retry_after_structure`]).
+    static AWAITING_STRUCTURE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// Whether [`hydrate_unsent`] has loaded the persisted unsent set.
     static HYDRATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Bodies with a delivery in flight, so a sweep and a book open don't send twice.
@@ -1435,6 +1508,10 @@ fn deliver_body(doc_id: &str, book_id: &str) {
     if ENGINE.with(|e| e.borrow().contains_key(doc_id)) {
         return;
     }
+    if delivery_strikes(doc_id) >= MAX_DELIVERY_STRIKES {
+        log::debug!("sync {doc_id}: not delivering again this session; kept on this device");
+        return;
+    }
     if !DELIVERING.with(|d| d.borrow_mut().insert(doc_id.to_string())) {
         return;
     }
@@ -1446,6 +1523,114 @@ fn delivery_done(doc_id: &str) {
     DELIVERING.with(|d| {
         d.borrow_mut().remove(doc_id);
     });
+}
+
+fn delivery_strikes(doc_id: &str) -> u32 {
+    DELIVERY_STRIKES.with(|s| s.borrow().get(doc_id).copied().unwrap_or(0))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn delivery_succeeded(doc_id: &str) {
+    DELIVERY_STRIKES.with(|s| {
+        s.borrow_mut().remove(doc_id);
+    });
+    AWAITING_STRUCTURE.with(|a| {
+        a.borrow_mut().remove(doc_id);
+    });
+}
+
+/// A delivery of `doc_id` failed, with `err` if the server answered (`None`: this
+/// side could not build it). A `426` holds the book; offline, `5xx`, `401`, `408` and
+/// `429` are passing trouble and cost nothing (the next sweep or book open retries);
+/// anything else counts towards [`MAX_DELIVERY_STRIKES`]. A `404` also waits for the
+/// book's structure to sync: the body may be one the server has not heard of yet.
+/// Never drops the marker or the local copy.
+fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
+    let strike = match err {
+        None => true,
+        Some(e) => match react(e) {
+            Reaction::Hold(required) => {
+                hold_book(book_id, required);
+                false
+            }
+            _ => match e.status {
+                404 => {
+                    AWAITING_STRUCTURE.with(|a| {
+                        a.borrow_mut()
+                            .insert(doc_id.to_string(), book_id.to_string());
+                    });
+                    true
+                }
+                401 | 408 | 429 => false,
+                400..=499 => true,
+                _ => false,
+            },
+        },
+    };
+    if strike {
+        let strikes = DELIVERY_STRIKES.with(|s| {
+            let mut map = s.borrow_mut();
+            let n = map.entry(doc_id.to_string()).or_insert(0);
+            *n += 1;
+            *n
+        });
+        log::info!(
+            "sync {doc_id}: delivery not accepted ({}; {strikes} of {MAX_DELIVERY_STRIKES}); \
+             kept on this device",
+            err.map_or_else(|| "not readable here".to_string(), |e| e.status.to_string())
+        );
+    }
+    delivery_done(doc_id);
+}
+
+/// `book_id`'s structure just synced: retry the bodies that met a 404 waiting for it.
+fn retry_after_structure(book_id: &str) {
+    let docs: Vec<String> = AWAITING_STRUCTURE.with(|a| {
+        let mut map = a.borrow_mut();
+        let docs: Vec<String> = map
+            .iter()
+            .filter(|(_, book)| book.as_str() == book_id)
+            .map(|(doc, _)| doc.clone())
+            .collect();
+        for doc in &docs {
+            map.remove(doc);
+        }
+        docs
+    });
+    for doc_id in docs {
+        if has_unsent(&doc_id) {
+            deliver_body(&doc_id, book_id);
+        }
+    }
+}
+
+/// The sweep fetched a closed body's server copy and found this device's copy holds
+/// something it lacks — edits the unsent set never heard of (made by a build older
+/// than the set, or while the body was not registered). Keep it, mark it unsent so no
+/// later sweep fetches over it either, and deliver it.
+fn local_copy_is_ahead(doc_id: &str, book_id: &str) {
+    log::info!("sync sweep {doc_id}: this device holds changes the server lacks; delivering");
+    let added = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        if map.contains_key(doc_id) {
+            return false;
+        }
+        map.insert(
+            doc_id.to_string(),
+            Pending {
+                book_id: book_id.to_string(),
+                seq: 1,
+            },
+        );
+        true
+    });
+    if added {
+        persist_unsent(doc_id, Some(book_id));
+        if book_is_held(book_id) {
+            publish_holds();
+        }
+    }
+    deliver_body(doc_id, book_id);
 }
 
 /// The server confirmed it holds everything `label` had when its delivery began
@@ -1475,7 +1660,8 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                 Ok(true) => {}
                 Ok(false) => {
                     log::info!(
-                        "sync {doc_id}: kept on this device; it shares no history with the                          server's copy, so it is reconciled when next opened"
+                        "sync {doc_id}: kept on this device; it shares no history with the \
+                         server's copy, so it is reconciled when next opened"
                     );
                     delivery_done(&doc_id);
                     return;
@@ -1507,7 +1693,7 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
             let Some(state_vector) = headless::state_vector(&persisted.snapshot, &persisted.deltas)
             else {
                 log::warn!("sync {doc_id}: its stored document does not load; kept as it is");
-                delivery_done(&doc_id);
+                delivery_failed(&doc_id, &book_id, None);
                 return;
             };
             let url = format!("/api/books/{book_id}/sync/{doc_id}");
@@ -1516,15 +1702,7 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                 let framed = match result {
                     Ok(framed) => framed,
                     Err(e) => {
-                        match react(&e) {
-                            Reaction::Hold(required) => hold_book(&book_id, required),
-                            // 409 included: kept, and reconciled when next opened.
-                            other => log::info!(
-                                "sync {doc_id}: delivery not accepted ({other:?}, {}); kept on                                  this device",
-                                e.status
-                            ),
-                        }
-                        delivery_done(&doc_id);
+                        delivery_failed(&doc_id, &book_id, Some(&e));
                         return;
                     }
                 };
@@ -1537,24 +1715,20 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                 });
                 let Some(update) = update else {
                     log::warn!("sync {doc_id}: could not compute what the server lacks");
-                    delivery_done(&doc_id);
+                    delivery_failed(&doc_id, &book_id, None);
                     return;
                 };
                 if book_is_held(&book_id) {
                     delivery_done(&doc_id);
                     return;
                 }
-                send_post(&update_url, update, move |result| {
-                    match result {
-                        Ok(_) => confirm_delivered(&doc_id, seq),
-                        Err(e) => match react(&e) {
-                            Reaction::Hold(required) => hold_book(&book_id, required),
-                            other => log::info!(
-                                "sync {doc_id}: delivery not accepted ({other:?}); kept on this                                  device"
-                            ),
-                        },
+                send_post(&update_url, update, move |result| match result {
+                    Ok(_) => {
+                        delivery_succeeded(&doc_id);
+                        confirm_delivered(&doc_id, seq);
+                        delivery_done(&doc_id);
                     }
-                    delivery_done(&doc_id);
+                    Err(e) => delivery_failed(&doc_id, &book_id, Some(&e)),
                 });
             });
         });
@@ -1566,8 +1740,19 @@ fn start_delivery(doc_id: String, _book_id: String, _seq: u64) {
     SENT.with(|s| s.borrow_mut().push(format!("DELIVER {doc_id}")));
 }
 
-/// The stored body document as plain yrs, for [`start_delivery`]: no editor, no
-/// projection, nothing written back.
+/// Whether a closed body's stored copy (`snapshot` + `deltas`) holds nothing the
+/// server's copy `server` lacks — the only case in which the sweep may install the
+/// server's copy over it. `None` if either does not load.
+pub(crate) fn local_within_server(
+    snapshot: &[u8],
+    deltas: &[Vec<u8>],
+    server: &[u8],
+) -> Option<bool> {
+    headless::within(snapshot, deltas, server)
+}
+
+/// The stored body document as plain yrs, for [`start_delivery`] and the sweep's
+/// install check: no editor, no projection, nothing written back.
 mod headless {
     use yrs::updates::decoder::Decode;
     use yrs::updates::encoder::Encode;
@@ -1595,6 +1780,29 @@ mod headless {
         let doc = load(snapshot, deltas)?;
         let sv = doc.transact().state_vector().encode_v1();
         Some(sv)
+    }
+
+    /// Whether the stored document holds nothing `server` (a full v1 update) lacks:
+    /// merging it into the server's copy changes neither what that copy has seen nor
+    /// what it has deleted, and leaves nothing waiting on a missing dependency.
+    /// `None` when either side does not load.
+    ///
+    /// Compared as a merge rather than by diffing: a v1 diff always carries the whole
+    /// delete set, so it is never empty for a document anyone has deleted from.
+    pub(super) fn within(snapshot: &[u8], deltas: &[Vec<u8>], server: &[u8]) -> Option<bool> {
+        let merged = load(server, &[])?;
+        let before = merged.transact().snapshot();
+        {
+            let mut txn = merged.transact_mut();
+            for bytes in std::iter::once(snapshot).chain(deltas.iter().map(Vec::as_slice)) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                txn.apply_update(Update::decode_v1(bytes).ok()?).ok()?;
+            }
+        }
+        let txn = merged.transact();
+        Some(!txn.has_missing_updates() && txn.snapshot() == before)
     }
 
     /// Everything the stored document has that a peer at `remote` (a v1 state vector)
@@ -1898,6 +2106,9 @@ fn take_server_structure(label: String) {
 
 /// End an exchange: reset or advance the backoff, then arm the next attempt.
 fn finish(label: &str, success: bool) {
+    if success && let Some(book_id) = label.strip_prefix("book:") {
+        retry_after_structure(book_id);
+    }
     let next = ENGINE.with(|e| {
         let mut map = e.borrow_mut();
         let Some(entry) = map.get_mut(label) else {
@@ -2552,5 +2763,227 @@ mod upgrade_tests {
         assert_eq!(text.get_string(&server.transact()), "kept written while held");
 
         assert!(headless::state_vector(b"not yrs", &[]).is_none(), "junk is refused, not guessed at");
+    }
+
+    // ── Round 3: content-guarded installs, delivery strikes, the banner count ───
+
+    /// Builds yrs updates for the install-check tests: a "server" document and a
+    /// device copy derived from it, as stored (snapshot + deltas).
+    struct Copies {
+        server: yrs::Doc,
+        snapshot: Vec<u8>,
+        local: yrs::Doc,
+        deltas: Vec<Vec<u8>>,
+    }
+
+    impl Copies {
+        fn new(text: &str) -> Self {
+            use yrs::{ReadTxn, StateVector, Text, Transact};
+            let server = yrs::Doc::new();
+            {
+                let t = server.get_or_insert_text("t");
+                let mut txn = server.transact_mut();
+                t.insert(&mut txn, 0, text);
+            }
+            let snapshot = server
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            let local = yrs::Doc::new();
+            Self::apply(&local, &snapshot);
+            Copies {
+                server,
+                snapshot,
+                local,
+                deltas: Vec::new(),
+            }
+        }
+
+        fn apply(doc: &yrs::Doc, update: &[u8]) {
+            use yrs::updates::decoder::Decode;
+            use yrs::{Transact, Update};
+            let mut txn = doc.transact_mut();
+            txn.apply_update(Update::decode_v1(update).unwrap()).unwrap();
+        }
+
+        /// Edit the device copy, recording the change as a stored delta.
+        fn local_edit(&mut self, f: impl FnOnce(&yrs::TextRef, &mut yrs::TransactionMut)) {
+            use yrs::Transact;
+            let t = self.local.get_or_insert_text("t");
+            let mut txn = self.local.transact_mut();
+            f(&t, &mut txn);
+            self.deltas.push(txn.encode_update_v1());
+        }
+
+        /// The device has synced: the server now has everything it does.
+        fn sync_to_server(&self) {
+            use yrs::{ReadTxn, StateVector, Transact};
+            let all = self
+                .local
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            Self::apply(&self.server, &all);
+        }
+
+        fn server_edit(&self, words: &str) {
+            use yrs::{Text, Transact};
+            let t = self.server.get_or_insert_text("t");
+            let mut txn = self.server.transact_mut();
+            let end = t.len(&txn);
+            t.insert(&mut txn, end, words);
+        }
+
+        fn server_bytes(&self) -> Vec<u8> {
+            use yrs::{ReadTxn, StateVector, Transact};
+            self.server
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default())
+        }
+
+        fn within(&self) -> Option<bool> {
+            local_within_server(&self.snapshot, &self.deltas, &self.server_bytes())
+        }
+    }
+
+    #[test]
+    fn the_sweep_installs_only_over_a_copy_the_server_already_contains() {
+        use yrs::Text;
+        // Identical copies.
+        let c = Copies::new("Chapter one.");
+        assert_eq!(c.within(), Some(true));
+
+        // The server moved on, the device did not: safe to install.
+        let c = Copies::new("Chapter one.");
+        c.server_edit(" Written elsewhere.");
+        assert_eq!(c.within(), Some(true));
+
+        // Device edits — inserts and deletions — the server already has: safe, even
+        // though a v1 diff against the server would still carry the delete set.
+        let mut c = Copies::new("Chapter one.");
+        c.local_edit(|t, txn| t.remove_range(txn, 0, 8));
+        c.local_edit(|t, txn| t.insert(txn, 0, "Part "));
+        c.sync_to_server();
+        assert_eq!(c.within(), Some(true));
+
+        // Device-only text: never replaced.
+        let mut c = Copies::new("Chapter one.");
+        c.local_edit(|t, txn| {
+            let end = t.len(txn);
+            t.insert(txn, end, " Offline, before P0.");
+        });
+        c.server_edit(" Written elsewhere.");
+        assert_eq!(c.within(), Some(false));
+
+        // A device-only deletion and nothing else: also never replaced.
+        let mut c = Copies::new("Chapter one.");
+        c.local_edit(|t, txn| t.remove_range(txn, 0, 8));
+        assert_eq!(c.within(), Some(false));
+
+        // A copy that does not load is not replaced either (the caller sees `None`).
+        let c = Copies::new("Chapter one.");
+        assert_eq!(local_within_server(b"junk", &[], &c.server_bytes()), None);
+    }
+
+    /// A closed body ahead of the server that the unsent set never heard of (offline
+    /// edits from a build older than P0): the sweep's fetch finds it ahead, so it is
+    /// marked and delivered, and no later sweep fetches over it.
+    #[test]
+    fn a_closed_body_ahead_of_the_server_without_a_marker_is_delivered_not_replaced() {
+        HYDRATED.with(|h| h.set(true));
+        let mut c = Copies::new("Chapter one.");
+        c.local_edit(|t, txn| {
+            use yrs::Text;
+            t.insert(txn, 0, "Old offline edit. ");
+        });
+        assert!(!has_unsent("chapter:old"));
+        assert_eq!(sweep_action("chapter:old", false, false), SweepAction::Pull);
+
+        // `pull_body` → `install_headless_body` runs this check before writing anything.
+        assert_eq!(c.within(), Some(false), "the install refuses");
+        local_copy_is_ahead("chapter:old", "bo");
+
+        assert!(has_unsent("chapter:old"), "marked, so later sweeps deliver too");
+        assert_eq!(sent(), vec!["DELIVER chapter:old"]);
+        assert_eq!(
+            sweep_action("chapter:old", false, has_unsent("chapter:old")),
+            SweepAction::Deliver
+        );
+    }
+
+    #[test]
+    fn permanent_delivery_failures_stop_for_the_session_but_keep_the_marker() {
+        HYDRATED.with(|h| h.set(true));
+        let doc = "chapter:gone";
+        PENDING.with(|p| {
+            p.borrow_mut()
+                .insert(doc.into(), Pending { book_id: "bg".into(), seq: 1 });
+        });
+        for _ in 0..MAX_DELIVERY_STRIKES {
+            deliver_body(doc, "bg");
+            delivery_failed(doc, "bg", Some(&status(409)));
+        }
+        SENT.with(|s| s.borrow_mut().clear());
+        deliver_body(doc, "bg");
+        assert!(sent().is_empty(), "no further attempts this session");
+        assert!(has_unsent(doc), "the marker (and the local copy) are never dropped");
+    }
+
+    #[test]
+    fn passing_trouble_costs_no_strikes() {
+        let doc = "chapter:flaky";
+        for code in [0, 500, 503, 401, 408, 429] {
+            DELIVERING.with(|d| d.borrow_mut().insert(doc.into()));
+            delivery_failed(doc, "bf", Some(&status(code)));
+        }
+        assert_eq!(delivery_strikes(doc), 0);
+        assert!(DELIVERING.with(|d| !d.borrow().contains(doc)), "never left in flight");
+        delivery_failed(doc, "bf", Some(&upgrade(2)));
+        assert_eq!(delivery_strikes(doc), 0);
+        assert!(book_is_held("bf"), "a 426 holds the book");
+        delivery_failed(doc, "bf", None);
+        assert_eq!(delivery_strikes(doc), 1, "a copy that will not build counts");
+    }
+
+    /// A chapter created while held is delivered at book open, before the structure
+    /// that names it reaches the server: 404. It must be retried once the structure
+    /// syncs, not left until the next book open.
+    #[test]
+    fn a_body_that_met_a_404_is_retried_when_its_books_structure_syncs() {
+        HYDRATED.with(|h| h.set(true));
+        let book = add(Doc::Book("bn".into()), Phase::Running);
+        let doc = "chapter:new";
+        PENDING.with(|p| {
+            p.borrow_mut()
+                .insert(doc.into(), Pending { book_id: "bn".into(), seq: 1 });
+        });
+        deliver_body(doc, "bn");
+        delivery_failed(doc, "bn", Some(&status(404)));
+        SENT.with(|s| s.borrow_mut().clear());
+
+        // Another book's structure syncing changes nothing.
+        let other = add(Doc::Book("bx2".into()), Phase::Running);
+        finish(&other, true);
+        assert!(sent().is_empty());
+
+        finish(&book, true);
+        assert_eq!(sent(), vec!["DELIVER chapter:new"]);
+    }
+
+    #[test]
+    fn the_banner_counts_only_documents_the_book_still_has() {
+        let mut pending = HashMap::new();
+        for (label, book) in [
+            ("chapter:kept", "b"),
+            ("chapter:deleted", "b"),
+            ("note:kept", "b"),
+            ("book:b", "b"),
+            ("chapter:other", "c"),
+        ] {
+            pending.insert(label.to_string(), Pending { book_id: book.into(), seq: 1 });
+        }
+        let present: std::collections::HashSet<String> =
+            ["chapter:kept", "note:kept"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(count_unsent(&pending, "b", Some(&present)), 3, "the structure doc counts");
+        assert_eq!(count_unsent(&pending, "b", None), 4, "unknown structure: count all");
+        assert_eq!(count_unsent(&pending, "c", None), 1);
     }
 }
