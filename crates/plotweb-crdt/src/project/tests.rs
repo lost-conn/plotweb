@@ -1074,3 +1074,251 @@ fn a_legacy_edit_merges_with_a_concurrent_one() {
         ]
     );
 }
+
+// ── Settling undone moves ────────────────────────────────────────────────────
+
+/// Make n1's move undone on `a` and `b`: b moves n1 under n3 (with the higher
+/// stamp: b writes twice) while a moves n3 under n2, inside n1's subtree. After
+/// merging, n1 is back at the notes root, n3 under n2 under n1, and n1's winning loc
+/// still names n3.
+fn cross_n1_and_n3(a: &mut Project, b: &mut Project) {
+    a.move_to(&id("n3"), &id("n2"), 0).unwrap();
+    b.move_to(&id("n1"), &id(NOTES_ROOT), 1).unwrap();
+    b.move_to(&id("n1"), &id("n3"), 0).unwrap();
+    converge(a, b);
+    let tree = a.tree();
+    let undone: Vec<&str> = tree.undone().iter().map(|u| u.node.as_str()).collect();
+    assert_eq!(undone, ["n1"]);
+    assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.parent("n3"), Some(&id("n2")));
+    assert_eq!(
+        tree.record("n1").unwrap().loc.as_ref().unwrap().parent,
+        id("n3")
+    );
+}
+
+fn with_an_undone_move() -> (Project, Project) {
+    let (mut a, mut b) = replicas();
+    cross_n1_and_n3(&mut a, &mut b);
+    (a, b)
+}
+
+#[test]
+fn moving_the_node_an_undone_move_named_lands_and_revives_nothing() {
+    // The shape proptest found: n1's undone move names n3, n3 sits inside n1's
+    // subtree, and n3 is moved under n4 (also in n1's subtree).
+    let (mut a, _) = with_an_undone_move();
+    let before = a.tree();
+
+    // Without settling, n3's new loc revives n1's old move (n3 is no longer placed
+    // when the replay reaches it), n3's own move becomes the cycle, and it is undone:
+    // the move does not land, and the safety net says so.
+    let mut raw = reload(&mut a);
+    let pos = before.plan_insert("n4", 0, &id("n3"), &raw.salt()).unwrap();
+    raw.move_node(&id("n3"), &id("n4"), pos).unwrap();
+    assert_ne!(
+        raw.tree().parent("n3"),
+        Some(&id("n4")),
+        "the old move revived"
+    );
+    assert_eq!(
+        raw.check_landed(&before, &id("n3"), &id("n4")),
+        Err(ProjectError::DidNotLand(id("n3")))
+    );
+
+    // move_to settles n1 first, in the same change, and the move lands.
+    let locs_before = locs(&a);
+    let changes = a.doc_mut().get_changes(&[]).len();
+    a.move_to(&id("n3"), &id("n4"), 0).unwrap();
+    let tree = a.tree();
+    assert_eq!(tree.parent("n3"), Some(&id("n4")));
+    assert_eq!(
+        tree.parent("n1").map(NodeId::as_str),
+        Some(NOTES_ROOT),
+        "n1 stays"
+    );
+    assert!(tree.undone().is_empty() && tree.recovered().is_empty());
+    assert_eq!(
+        moved(&locs_before, &a),
+        ["n1", "n3"],
+        "n1 settled, n3 moved"
+    );
+    assert_eq!(
+        a.doc_mut().get_changes(&[]).len(),
+        changes + 1,
+        "one change"
+    );
+    let settled = tree.record("n1").unwrap().loc.clone().unwrap();
+    assert_eq!(settled.parent.as_str(), NOTES_ROOT);
+    assert_eq!(
+        settled.prev.as_ref().map(|p| p.parent.as_str()),
+        Some(NOTES_ROOT)
+    );
+
+    // Nothing left to settle: the next move writes only its own node.
+    let locs_before = locs(&a);
+    a.move_to(&id("n3"), &id("n2"), 0).unwrap();
+    assert_eq!(moved(&locs_before, &a), ["n3"], "no churn");
+}
+
+#[test]
+fn deleting_the_node_an_undone_move_named_does_not_take_that_node_with_it() {
+    // Without settling, n3's trash loc would revive n1's move under n3, and n1 (with
+    // n2 and n4) would go to the trash too.
+    let (mut a, _) = with_an_undone_move();
+    let mut raw = reload(&mut a);
+    let obj = raw.node_obj(&id("n3")).unwrap();
+    let mut loc = raw.tree().record("n3").unwrap().loc.clone().unwrap();
+    loc.parent = id(TRASH_ROOT);
+    loc.stamp = raw.next_stamp();
+    raw.doc_mut().put(&obj, "loc", loc.to_json()).unwrap();
+    assert!(raw.tree().is_deleted("n1"), "the old move revived");
+
+    a.delete_subtree(&id("n3")).unwrap();
+    let tree = a.tree();
+    assert!(tree.is_deleted("n3"));
+    assert!(tree.is_live("n1") && tree.is_live("n2") && tree.is_live("n4"));
+    assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert!(tree.undone().is_empty());
+}
+
+#[test]
+fn a_settle_racing_a_real_move_of_the_node_converges() {
+    // Both replicas see n1's move undone. a settles it (creating a note does); b, at
+    // the same time, moves n1 into the manuscript for real (settling it too, then
+    // moving it). The two values of n1's loc are ranked by stamp like any two moves.
+    let (mut a, mut b) = with_an_undone_move();
+    let mut x = NodeRecord::new("x", Kind::Node);
+    x.title = "X".into();
+    a.create_at(x, &id(NOTES_ROOT), 0).unwrap();
+    assert_eq!(
+        a.tree()
+            .record("n1")
+            .unwrap()
+            .loc
+            .as_ref()
+            .unwrap()
+            .parent
+            .as_str(),
+        NOTES_ROOT
+    );
+    b.move_to(&id("n1"), &id(BOOK), 0).unwrap();
+    let settle = a.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
+    let real = b.tree().record("n1").unwrap().loc.clone().unwrap().stamp;
+    converge(&mut a, &mut b);
+
+    let tree = a.tree();
+    let expected = if real > settle { BOOK } else { NOTES_ROOT };
+    assert_eq!(tree.parent("n1").map(NodeId::as_str), Some(expected));
+    assert!(tree.undone().is_empty() && tree.recovered().is_empty());
+    assert_eq!(tree.len(), a.node_ids().len(), "every node once");
+    assert_eq!(tree.parent("n3"), Some(&id("n2")));
+}
+
+#[test]
+fn settling_leaves_rescued_nodes_pointing_home_and_restore_still_brings_them_back() {
+    // Chapter 7 is rescued (moved into Part 2 while Part 2 was deleted), and n1's
+    // move is undone. A write settles n1 but must not touch chapter 7's loc.
+    let [mut a, mut b, _] = with_parts();
+    a.delete_subtree(&id("p2")).unwrap();
+    b.move_to(&id("c7"), &id("p2"), 1).unwrap();
+    converge(&mut a, &mut b);
+    cross_n1_and_n3(&mut a, &mut b);
+    assert_eq!(
+        a.tree().recovered().get("c7"),
+        Some(&Recovery::ParentDeleted)
+    );
+
+    let rescued = a.tree().record("c7").unwrap().loc.clone();
+    let mut x = NodeRecord::new("x", Kind::Node);
+    x.title = "X".into();
+    a.create_at(x, &id(NOTES_ROOT), 0).unwrap();
+    let tree = a.tree();
+    assert!(tree.undone().is_empty(), "n1 was settled");
+    assert_eq!(tree.record("c7").unwrap().loc, rescued, "c7 was not");
+    assert_eq!(tree.recovered().get("c7"), Some(&Recovery::ParentDeleted));
+
+    a.restore(&id("p2")).unwrap();
+    let tree = a.tree();
+    assert_eq!(ids(tree.children("p2")), ["c6", "c7"]);
+    assert!(tree.recovered().is_empty());
+}
+
+#[test]
+fn restoring_a_part_under_the_chapter_rescued_from_it_lands() {
+    // The second shape proptest found: c7 is rescued from deleted Part 2 and still
+    // points into it; moving Part 2 out of the trash under c7 would be a cycle on
+    // replay. c7 is settled where it is shown, and Part 2 lands under it.
+    let [mut a, mut b, _] = with_parts();
+    a.delete_subtree(&id("p2")).unwrap();
+    b.move_to(&id("c7"), &id("p2"), 1).unwrap();
+    converge(&mut a, &mut b);
+    a.move_to(&id("p2"), &id("c7"), 0).unwrap();
+    let tree = a.tree();
+    assert_eq!(tree.parent("c7").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.parent("p2"), Some(&id("c7")));
+    assert_eq!(ids(tree.children("p2")), ["c6"]);
+    assert!(tree.is_live("p2") && tree.is_live("c6"));
+    assert!(tree.recovered().is_empty() && tree.undone().is_empty());
+}
+
+#[test]
+fn a_legacy_edit_settles_undone_moves_without_going_stale() {
+    let (mut a, _) = with_an_undone_move();
+    let view = legacy_view(&a);
+    let mut after = view.clone();
+    after
+        .note_titles
+        .insert("n3".into(), "Places, renamed".into());
+    assert_eq!(apply_legacy_edit(&mut a, &view, &after), Ok(true));
+    assert_eq!(legacy_view(&a), after, "settling changed nothing visible");
+    assert!(a.tree().undone().is_empty());
+    // A stale `before` is still refused.
+    assert_eq!(
+        apply_legacy_edit(&mut a, &view, &after),
+        Err(LegacyRefusal::Stale)
+    );
+}
+
+#[test]
+fn settling_a_node_undone_back_into_the_trash_keeps_what_was_rescued_from_it() {
+    // The third shape proptest found, written directly: n3's winning loc is a move
+    // under n1 (counter 5) that is undone — n1 sits under n3 (counter 4) — so n3 is
+    // back in the trash, its prev, with n1 and n1's children under it. n2 was moved
+    // under n4 at counter 7, after that: rescued to the notes root.
+    let mut p = project();
+    let at = |parent: &str, counter: u64, prev: &str| Loc {
+        parent: id(parent),
+        pos: PosKey::first(),
+        stamp: Stamp {
+            counter,
+            actor: "raw".into(),
+        },
+        prev: Some(Prev {
+            parent: id(prev),
+            pos: PosKey::first(),
+        }),
+    };
+    p.write_loc(&id("n1"), &at("n3", 4, NOTES_ROOT)).unwrap();
+    p.write_loc(&id("n3"), &at("n1", 5, TRASH_ROOT)).unwrap();
+    p.write_loc(&id("n2"), &at("n4", 7, "n1")).unwrap();
+    let before = p.tree();
+    assert_eq!(ids(before.trash()), ["n3"]);
+    assert_eq!(before.undone().len(), 1);
+    assert_eq!(before.recovered().get("n2"), Some(&Recovery::ParentDeleted));
+    let none = BTreeSet::new();
+
+    // Settling n3 keeps its stamp (it is the delete's counter n2's rescue is decided
+    // against), so n2 stays rescued and nothing visible changes.
+    let mut x = NodeRecord::new("x", Kind::Node);
+    x.title = "X".into();
+    p.create_at(x, &id(NOTES_ROOT), 0).unwrap();
+    let after = p.tree();
+    let settled = after.record("n3").unwrap().loc.clone().unwrap();
+    assert_eq!(settled.parent.as_str(), TRASH_ROOT);
+    assert_eq!(settled.stamp.counter, 5);
+    assert!(after.undone().is_empty());
+    assert_eq!(after.recovered().get("n2"), Some(&Recovery::ParentDeleted));
+    let skip: BTreeSet<NodeId> = [id("x")].into();
+    assert_eq!(layout(&before, &none), layout(&after, &skip));
+}

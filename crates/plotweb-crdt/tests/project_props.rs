@@ -7,7 +7,10 @@
 //!   then merge everything in random orders. Every replica materialises the identical
 //!   tree, every node ever created appears exactly once (nothing is ever lost: deleted
 //!   nodes are in the trash), there are no cycles, and no node moved into a subtree
-//!   that was concurrently deleted ends up deleted.
+//!   that was concurrently deleted ends up deleted. Every local move `validate_move`
+//!   accepts lands exactly as made — parent and index — in the writer's own tree, with
+//!   nothing else moving (`checked_move`), however many undone moves the replicas have
+//!   piled up.
 //! - **Round trip:** `legacy_view(project_from_book(b)) == b` for generated books of
 //!   every shape today's code produces; damaged books are repaired with every titled
 //!   chapter and note kept and exactly the changes made reported.
@@ -24,7 +27,7 @@ use plotweb_crdt::project::{DropReason, MigrationFix, legacy_anomalies};
 
 use plotweb_common::tree::{
     Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, Recovery,
-    TRASH_ROOT, Tree,
+    TRASH_ROOT, Tree, validate_move,
 };
 use plotweb_common::{
     LinkTarget, NoteLink, NoteLinks, RelativeTime, TimePoint, TimeRelation, TimeSpan,
@@ -853,7 +856,101 @@ fn seed() -> Vec<u8> {
     project_from_book(BOOK, &b).unwrap().project.save()
 }
 
-fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
+/// Every parent's children in order (virtual roots included), leaving out `skip`.
+fn layout(tree: &Tree, skip: &BTreeSet<NodeId>) -> BTreeMap<NodeId, Vec<NodeId>> {
+    [MANUSCRIPTS_ROOT, NOTES_ROOT, TRASH_ROOT]
+        .map(NodeId::from)
+        .into_iter()
+        .chain(tree.nodes().map(|p| p.record.id.clone()))
+        .filter_map(|parent| {
+            let kids: Vec<NodeId> = tree
+                .children(parent.as_str())
+                .iter()
+                .filter(|k| !skip.contains(*k))
+                .cloned()
+                .collect();
+            (!kids.is_empty()).then_some((parent, kids))
+        })
+        .collect()
+}
+
+/// A local move through `move_to`. If `validate_move` accepts it, it must succeed and
+/// land exactly as made in this replica's own tree — under `parent`, at `index`, not
+/// undone or recovered — with nothing else moving (a node rescued from a deleted
+/// `node` that comes back with it aside). Returns whether it was made.
+fn checked_move(
+    p: &mut Project,
+    node: &NodeId,
+    parent: &NodeId,
+    index: usize,
+) -> Result<bool, TestCaseError> {
+    let before = p.tree();
+    if validate_move(&before, node.as_str(), parent.as_str()).is_err() {
+        prop_assert!(p.move_to(node, parent, index).is_err());
+        return Ok(false);
+    }
+    let made = p.move_to(node, parent, index);
+    prop_assert_eq!(
+        made,
+        Ok(()),
+        "{} under {} was accepted, so it must be made",
+        node,
+        parent
+    );
+    let after = p.tree();
+    prop_assert_eq!(
+        after.parent(node.as_str()),
+        Some(parent),
+        "{} landed elsewhere",
+        node
+    );
+    prop_assert!(!after.is_recovered(node.as_str()));
+    prop_assert!(!after.undone().iter().any(|u| u.node == *node));
+    // Where it must be: at `index` among its new siblings — unless the two siblings
+    // either side of that gap share a key (a recovered or undone node keeps the key it
+    // had under its old parent, and the seed's keys are unsalted), in which case there
+    // is no gap and it goes just after every sibling holding that key.
+    // Nodes rescued from a deleted `node` come back into its subtree with it; they
+    // count as siblings for the index asked for (they were shown there), but are not
+    // expected to stay.
+    let mut skip: BTreeSet<NodeId> = after
+        .subtree(node.as_str())
+        .into_iter()
+        .filter(|n| n != node && before.recovered().get(n) == Some(&Recovery::ParentDeleted))
+        .collect();
+    let siblings: Vec<NodeId> = before
+        .children(parent.as_str())
+        .iter()
+        .filter(|k| *k != node)
+        .cloned()
+        .collect();
+    let key = |k: &NodeId| before.get(k.as_str()).and_then(|p| p.pos.clone());
+    let mut want = index.min(siblings.len());
+    if want > 0 && want < siblings.len() && key(&siblings[want - 1]) == key(&siblings[want]) {
+        while want < siblings.len() && key(&siblings[want]) == key(&siblings[want - 1]) {
+            want += 1;
+        }
+    }
+    let mut expected = siblings;
+    expected.insert(want, node.clone());
+    expected.retain(|k| !skip.contains(k));
+    prop_assert_eq!(
+        after.children(parent.as_str()),
+        expected.as_slice(),
+        "{} landed at the wrong index",
+        node
+    );
+    skip.insert(node.clone());
+    prop_assert_eq!(
+        layout(&before, &skip),
+        layout(&after, &skip),
+        "moving {} moved something else",
+        node
+    );
+    Ok(true)
+}
+
+fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) -> Result<(), TestCaseError> {
     let tree = p.tree();
     let nodes: Vec<NodeId> = tree
         .live_nodes()
@@ -887,7 +984,10 @@ fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
             parent,
             index,
         } => match node(n) {
-            Some(n) => p.move_to(&n, parent.get(&parents), *index),
+            Some(n) => {
+                checked_move(p, &n, parent.get(&parents), *index)?;
+                Ok(())
+            }
             None => Ok(()),
         },
         TreeOp::Rename { node: n, title } => match node(n) {
@@ -911,6 +1011,7 @@ fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) {
             None => Ok(()),
         },
     };
+    Ok(())
 }
 
 /// Every node the document holds — and since no key is ever removed, every node ever
@@ -989,7 +1090,7 @@ proptest! {
             match step {
                 Step::Op { replica, op } => {
                     let r = replica.index(n);
-                    apply_op(&mut replicas[r], op, &format!("r{r}s{k}"));
+                    apply_op(&mut replicas[r], op, &format!("r{r}s{k}"))?;
                     let tree = replicas[r].tree();
                     check_tree(&replicas[r], &tree)?;
                 }
@@ -1016,7 +1117,7 @@ proptest! {
                     let below: Vec<NodeId> = tree.subtree(doomed.as_str()).into_iter().skip(1).collect();
                     let saved = child.get(&below).clone();
                     replicas[r1].delete_subtree(&doomed).unwrap();
-                    replicas[r2].move_to(&saved, &NodeId::notes_root(), 0).unwrap();
+                    prop_assert!(checked_move(&mut replicas[r2], &saved, &NodeId::notes_root(), 0)?);
                     let mut copy = Project::load(&replicas[r2].save()).unwrap();
                     replicas[r1].merge(&mut copy).unwrap();
                     let mut copy = Project::load(&replicas[r1].save()).unwrap();
@@ -1059,22 +1160,10 @@ proptest! {
                         continue;
                     }
                     let moved = mover.get(&outside).clone();
-                    if replicas[r2].move_to(&moved, &into, 0).is_err() {
+                    if !checked_move(&mut replicas[r2], &moved, &into, 0)? {
                         continue;
                     }
-                    // Only a move that landed as made, and changed nothing else, is the
-                    // race under test. Replaying winning locs can revive a move undone
-                    // earlier (a cycle) once the other node's loc changes, so the new
-                    // move may itself be undone, or pull other nodes along; skip those.
-                    let after = replicas[r2].tree();
-                    let undone = |t: &Tree| t.undone().iter().map(|u| u.node.clone()).collect::<BTreeSet<_>>();
-                    if after.parent(moved.as_str()) != Some(&into)
-                        || undone(&after) != undone(&tree)
-                        || after.recovered() != tree.recovered()
-                    {
-                        continue;
-                    }
-                    let carried: Vec<NodeId> = after.subtree(moved.as_str());
+                    let carried: Vec<NodeId> = replicas[r2].tree().subtree(moved.as_str());
                     replicas[r1].delete_subtree(&doomed).unwrap();
                     let mut copy = Project::load(&replicas[r2].save()).unwrap();
                     replicas[r1].merge(&mut copy).unwrap();
@@ -1106,8 +1195,8 @@ proptest! {
                         .collect();
                     if r1 != r2 && nodes.len() >= 2 {
                         let (x, y) = (a.get(&nodes).clone(), b.get(&nodes).clone());
-                        let _ = replicas[r1].move_to(&x, &y, 0);
-                        let _ = replicas[r2].move_to(&y, &x, 0);
+                        checked_move(&mut replicas[r1], &x, &y, 0)?;
+                        checked_move(&mut replicas[r2], &y, &x, 0)?;
                     }
                 }
                 Step::Sync { from, to } => {

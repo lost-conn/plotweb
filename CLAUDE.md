@@ -28,6 +28,10 @@ node to the `~trash` virtual root; descendants follow in the materialised tree o
 node whose own `loc` counter is ≥ the delete's: it was moved in concurrently, so it reappears at
 the notes root flagged `Recovery::ParentDeleted`, and restoring the deleted node takes it back
 there, never shown twice; writers must keep refusing moves into the trash's subtrees); every
+structural write first *settles* undone moves (re-writes each undone or `NoFallback` node's
+`loc` to where it is shown, same change), because the tree keeps only winning locs and a later
+write could otherwise revive an undone move; `move_to`/`create_at` refuse with `DidNotLand` if
+the result is not exactly what was asked; every
 written `pos` key is salted with the writer's actor, so a write never re-keys a neighbour; the
 key grammar, `MAX_KEY_LEN`, `MAX_DEPTH` and `MAX_COUNTER` are frozen format; an unreadable
 winning `loc` is flagged (`Recovery::UnreadableLocation`) and never written over;

@@ -257,6 +257,28 @@ fn a_node_already_in_the_deleted_subtree_goes_with_it() {
 }
 
 #[test]
+fn only_a_move_to_a_new_parent_is_rescued_not_a_loc_that_kept_its_parent() {
+    // c2 deleted at 3. Concurrently (counter 3): s1 reordered under c2 (its `prev` is
+    // c2: it was already there) and s2 created under s1 (no `prev`: placed there new).
+    let mut records = sample();
+    let mut stay = loc("c2", "X", 3, "y");
+    stay.prev = Some(Prev {
+        parent: "c2".into(),
+        pos: key("V"),
+    });
+    set_loc(&mut records, "s1", stay);
+    records.push(node("s2", loc("s1", "V", 3, "y")));
+    set_loc(&mut records, "c2", loc(TRASH_ROOT, "V", 3, "x"));
+    let tree = materialize(records);
+    assert!(
+        tree.is_deleted("s1"),
+        "a reorder (or a settle) stays deleted"
+    );
+    assert_eq!(tree.parent("s2").map(NodeId::as_str), Some(NOTES_ROOT));
+    assert_eq!(tree.recovered().get("s2"), Some(&Recovery::ParentDeleted));
+}
+
+#[test]
 fn rescue_is_decided_per_node_against_the_topmost_trashed_ancestor() {
     // c2 deleted at 5. Under it: s1 (old), s2 placed under s1 at 6 (rescued), s3 under
     // s2 at 2 (comes with s2), s4 under s1 at 4 (deleted with c2).

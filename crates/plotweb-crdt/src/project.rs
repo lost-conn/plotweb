@@ -52,7 +52,32 @@
 //! Every position key this module writes on a device's behalf ends in that device's
 //! [`Salt`] (from its actor id), so two devices inserting into the same gap offline
 //! never produce equal keys, and no write ever re-keys a neighbour: a node's `loc` is
-//! written only when that node is moved, created or deleted. See [`tree::pos`].
+//! written only when that node is moved, created or deleted, or settled (below). See
+//! [`tree::pos`].
+//!
+//! # Undone moves are settled before every structural write
+//!
+//! The tree keeps only each node's winning `loc`, so a move [`tree::materialize`]
+//! undid (it would have made a cycle) stays undone only while what undid it lasts. Once
+//! another node's `loc` changes, the replay can apply the old move after all — and the
+//! new move may be the one undone instead. So every structural write here (create,
+//! move, delete, restore, [`apply_legacy_edit`]) first **settles**, in the same change:
+//! each node whose move is undone, and each [`Recovery::NoFallback`] node, gets a fresh
+//! `loc` naming where it is shown now (its `prev` is the same place). A fresh stamp
+//! replays it last, where nothing can undo it; a node shown directly under the trash
+//! keeps its old stamp instead, because that counter is the delete's, which decides
+//! what is rescued from it (and a placement under a virtual root cannot cycle anyway).
+//! Nothing visible changes, and no later write can revive the old move. Two replicas
+//! settling one node write the same placement; a settle racing a real move of that
+//! node loses or wins by stamp like any two moves. Nodes recovered for other reasons
+//! are not settled: an orphan's `loc` must keep naming its missing or deleted parent,
+//! so that restoring the parent brings it back. The one exception: a move (or
+//! restore) that puts a deleted node below a node rescued from it would close a cycle
+//! with the rescued node's stored placement, so that rescued node is settled where it
+//! is shown first, giving up its link back. As a safety net, [`Project::move_to`] and
+//! [`Project::create_at`] check the tree they produced and refuse
+//! ([`ProjectError::DidNotLand`]) if the node is not where it was asked to go or
+//! anything else moved.
 //!
 //! # Facets need no tombstones here
 //!
@@ -76,7 +101,7 @@ use sha2::{Digest, Sha256};
 
 use plotweb_common::tree::{
     self, Facets, Kind, Loc, MANUSCRIPTS_ROOT, MAX_DEPTH, ManuscriptMeta, MoveRefusal, NOTES_ROOT,
-    NodeId, NodeRecord, Numbering, PosKey, Prev, Role, Salt, Stamp, TRASH_ROOT, Tree,
+    NodeId, NodeRecord, Numbering, PosKey, Prev, Recovery, Role, Salt, Stamp, TRASH_ROOT, Tree,
 };
 use plotweb_common::{NoteLinks, RelativeTime, TimeSpan};
 
@@ -128,6 +153,10 @@ pub enum ProjectError {
     /// No position key fits there without passing `MAX_KEY_LEN` (thousands of inserts
     /// at exactly one spot). A later slice can add an explicit respacing write.
     NoRoom,
+    /// The write would not have put the node where it was asked to go, or would have
+    /// moved something else too (a conflict in the document that settling could not
+    /// remove). Nothing was written.
+    DidNotLand(NodeId),
 }
 
 impl fmt::Display for ProjectError {
@@ -143,6 +172,10 @@ impl fmt::Display for ProjectError {
             ProjectError::Deleted(id) => write!(f, "{id} is deleted"),
             ProjectError::NotInTrash(id) => write!(f, "{id} is not in the trash"),
             ProjectError::NoRoom => write!(f, "no room for a position there"),
+            ProjectError::DidNotLand(id) => write!(
+                f,
+                "{id} would not land where it was put (a conflicting placement in the project)"
+            ),
         }
     }
 }
@@ -425,7 +458,9 @@ impl Project {
     }
 
     /// Create a node at `index` among `parent`'s children, as one change. Only the new
-    /// node is written; its key is salted, so no neighbour is ever re-keyed.
+    /// node is written (after settling; see the module docs); its key is salted, so no
+    /// neighbour is ever re-keyed. Refuses with [`ProjectError::DidNotLand`] if the
+    /// result would not show it under `parent` with everything else where it was.
     pub fn create_at(
         &mut self,
         record: NodeRecord,
@@ -434,11 +469,15 @@ impl Project {
     ) -> Result<(), ProjectError> {
         self.atomically(|p| {
             p.check_new_id(&record.id)?;
+            let before = p.tree();
+            p.settle(&[])?;
+            let id = record.id.clone();
             let pos = p
                 .tree()
                 .plan_insert(parent.as_str(), index, &record.id, &p.salt())
                 .ok_or(ProjectError::NoRoom)?;
-            p.create_node(record, parent, pos).map(|_| ())
+            p.create_node(record, parent, pos)?;
+            p.check_landed(&before, &id, parent)
         })
     }
 
@@ -453,6 +492,7 @@ impl Project {
         self.atomically(|p| {
             let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
             record.title = title.to_string();
+            p.settle(&[])?;
             p.create_node(record, &NodeId::manuscripts_root(), pos)?;
             p.set_manuscript_meta(id, meta)
         })
@@ -483,7 +523,9 @@ impl Project {
     }
 
     /// Move a node to `index` among `new_parent`'s children (counted without it), as
-    /// one change. Only the moving node is written.
+    /// one change. Only the moving node is written (after settling; see the module
+    /// docs). Refuses with [`ProjectError::DidNotLand`] if the result would not show it
+    /// under `new_parent` with everything else where it was.
     pub fn move_to(
         &mut self,
         id: &NodeId,
@@ -491,14 +533,105 @@ impl Project {
         index: usize,
     ) -> Result<(), ProjectError> {
         self.atomically(|p| {
-            let tree = p.tree();
-            tree::validate_move(&tree, id.as_str(), new_parent.as_str())
+            let before = p.tree();
+            tree::validate_move(&before, id.as_str(), new_parent.as_str())
                 .map_err(ProjectError::Move)?;
-            let pos = tree
+            let in_the_way = rescued_in_the_way(&before, id, new_parent);
+            p.settle(&in_the_way)?;
+            let pos = p
+                .tree()
                 .plan_insert(new_parent.as_str(), index, id, &p.salt())
                 .ok_or(ProjectError::NoRoom)?;
-            p.move_node(id, new_parent, pos).map(|_| ())
+            p.move_node(id, new_parent, pos)?;
+            p.check_landed(&before, id, new_parent)
         })
+    }
+
+    /// Settle every undone move (and every [`Recovery::NoFallback`] node), plus the
+    /// rescued nodes in `also` (see [`rescued_in_the_way`]): write each such node a
+    /// fresh `loc` naming where it is shown now, `prev` the same place, so that no
+    /// later write can revive the move that was undone. See the module docs. Writes
+    /// nothing when no move is undone and `also` is empty; changes nothing visible. Not
+    /// atomic by itself: callers run it inside their own change. Returns the nodes
+    /// written.
+    fn settle(&mut self, also: &[NodeId]) -> Result<Vec<NodeId>, ProjectError> {
+        let tree = self.tree();
+        let mut ids: BTreeSet<NodeId> = tree
+            .undone()
+            .iter()
+            .map(|u| u.node.clone())
+            // An orphan (or a node cut loose) keeps its loc: it must go on naming the
+            // parent it lost, so restoring that parent brings it back.
+            .filter(|id| {
+                tree.recovered()
+                    .get(id)
+                    .is_none_or(|why| *why == Recovery::NoFallback)
+            })
+            .collect();
+        ids.extend(
+            tree.recovered()
+                .iter()
+                .filter(|(_, why)| **why == Recovery::NoFallback)
+                .map(|(id, _)| id.clone()),
+        );
+        ids.extend(also.iter().cloned());
+        let mut written = Vec::new();
+        for id in ids {
+            let Some(placed) = tree.get(id.as_str()) else {
+                continue;
+            };
+            if placed.record.loc_unreadable {
+                continue;
+            }
+            let (Some(here), Some(old)) = (prev_of(placed), placed.record.loc.as_ref()) else {
+                continue;
+            };
+            // A fresh stamp replays the settled placement last, where nothing can undo
+            // it. Except directly under the trash: there the node's counter is the
+            // delete's, which decides which nodes moved in concurrently are rescued, so
+            // it keeps its stamp — and with it its place in the replay. A placement
+            // under a virtual root can never take part in a cycle, so it still cannot
+            // be undone.
+            let stamp = if here.parent.as_str() == TRASH_ROOT {
+                old.stamp.clone()
+            } else {
+                self.next_stamp()
+            };
+            let loc = Loc {
+                parent: here.parent.clone(),
+                pos: here.pos.clone(),
+                stamp,
+                prev: Some(here),
+            };
+            self.write_loc(&id, &loc)?;
+            written.push(id);
+        }
+        Ok(written)
+    }
+    /// After a create or move of `id` to `parent`: refuse unless `id` is shown under
+    /// `parent`, neither undone nor recovered, and every other node is where it was in
+    /// `before`. A node that comes back into `id`'s subtree because it was rescued from
+    /// it while `id` was deleted (moving a deleted node out restores it) does not count.
+    fn check_landed(
+        &self,
+        before: &Tree,
+        id: &NodeId,
+        parent: &NodeId,
+    ) -> Result<(), ProjectError> {
+        let after = self.tree();
+        let landed = after.parent(id.as_str()) == Some(parent)
+            && !after.is_recovered(id.as_str())
+            && !after.undone().iter().any(|u| u.node == *id);
+        let mut skip: BTreeSet<NodeId> = after
+            .subtree(id.as_str())
+            .into_iter()
+            .filter(|n| before.recovered().get(n) == Some(&Recovery::ParentDeleted))
+            .collect();
+        skip.insert(id.clone());
+        if !landed || layout(before, &skip) != layout(&after, &skip) {
+            return Err(ProjectError::DidNotLand(id.clone()));
+        }
+        Ok(())
     }
 
     /// Edit a node's fields; only what changed is written. The id, kind and loc are
@@ -536,6 +669,7 @@ impl Project {
     /// tree). Restore with [`Project::restore`].
     pub fn delete_subtree(&mut self, id: &NodeId) -> Result<Vec<NodeId>, ProjectError> {
         self.atomically(|p| {
+            p.settle(&[])?;
             let tree = p.tree();
             let placed = tree
                 .get(id.as_str())
@@ -565,6 +699,7 @@ impl Project {
     /// says so), unflagged; nothing is ever shown twice.
     pub fn restore(&mut self, id: &NodeId) -> Result<NodeId, ProjectError> {
         self.atomically(|p| {
+            p.settle(&[])?;
             let tree = p.tree();
             if !tree.trash().contains(id) {
                 return Err(ProjectError::NotInTrash(id.clone()));
@@ -595,6 +730,10 @@ impl Project {
                     (NodeId::notes_root(), pos)
                 }
             };
+            let in_the_way = rescued_in_the_way(&tree, id, &parent);
+            if !in_the_way.is_empty() {
+                p.settle(&in_the_way)?;
+            }
             let loc = Loc {
                 parent: parent.clone(),
                 pos,
@@ -665,6 +804,50 @@ impl Project {
             }
         }
     }
+}
+
+/// The rescued nodes ([`Recovery::ParentDeleted`]) at or above `new_parent` whose
+/// `loc` still names a node in `node`'s subtree. Moving `node` (typically: restoring a
+/// deleted node) under `new_parent` would make their stored placement and its own a
+/// cycle on replay, so the move would be undone. The user is putting `node` below
+/// where such a node is shown, so it is settled where it is shown (its link back into
+/// the deleted subtree given up) before the move.
+fn rescued_in_the_way(tree: &Tree, node: &NodeId, new_parent: &NodeId) -> Vec<NodeId> {
+    let inside: BTreeSet<NodeId> = tree.subtree(node.as_str()).into_iter().collect();
+    let mut out = Vec::new();
+    let mut at = tree.get(new_parent.as_str());
+    while let Some(placed) = at {
+        let id = &placed.record.id;
+        if tree.recovered().get(id) == Some(&Recovery::ParentDeleted)
+            && placed
+                .record
+                .loc
+                .as_ref()
+                .is_some_and(|l| inside.contains(&l.parent))
+        {
+            out.push(id.clone());
+        }
+        at = tree.get(placed.parent.as_str());
+    }
+    out
+}
+
+/// Every parent's children in order (virtual roots included), leaving out `skip`.
+fn layout(tree: &Tree, skip: &BTreeSet<NodeId>) -> BTreeMap<NodeId, Vec<NodeId>> {
+    let roots = [MANUSCRIPTS_ROOT, NOTES_ROOT, TRASH_ROOT].map(NodeId::from);
+    roots
+        .into_iter()
+        .chain(tree.nodes().map(|p| p.record.id.clone()))
+        .filter_map(|parent| {
+            let kids: Vec<NodeId> = tree
+                .children(parent.as_str())
+                .iter()
+                .filter(|k| !skip.contains(*k))
+                .cloned()
+                .collect();
+            (!kids.is_empty()).then_some((parent, kids))
+        })
+        .collect()
 }
 
 /// Where `placed` is now, as the `prev` of a write that moves it.
@@ -1204,7 +1387,12 @@ pub fn normalize_book(
     if bad(manuscript_id) {
         refused.insert(LegacyAnomaly::BadId(manuscript_id.to_string()));
     }
-    for id in book.chapters.iter().map(|(id, _)| id.as_str()).chain(notes.iter().copied()) {
+    for id in book
+        .chapters
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(notes.iter().copied())
+    {
         if bad(id) {
             refused.insert(LegacyAnomaly::BadId(id.to_string()));
         }
@@ -1291,7 +1479,14 @@ pub fn normalize_book(
             filed.insert(id.to_string());
             kept.entry(None).or_default().push(id.to_string());
             let own = book.children.get(*id).unwrap_or(&no_kids);
-            walk(Some(id.to_string()), 2, own, &mut kept, &mut filed, &mut fixes);
+            walk(
+                Some(id.to_string()),
+                2,
+                own,
+                &mut kept,
+                &mut filed,
+                &mut fixes,
+            );
         }
     }
     for (parent, list) in kept {
@@ -1448,7 +1643,10 @@ pub struct Migration {
 /// sequence number, which Automerge cannot merge with the first and which would wreck
 /// the document. Create once (under the `project:{id}` lock), and if a project document
 /// exists, use it.
-pub fn project_from_book(book_id: &str, book: &BookStructure) -> Result<Migration, MigrationRefusal> {
+pub fn project_from_book(
+    book_id: &str,
+    book: &BookStructure,
+) -> Result<Migration, MigrationRefusal> {
     let (book, fixes) = normalize_book(book, book_id)?;
     let manuscript_id = NodeId::from(book_id);
 
@@ -1679,7 +1877,10 @@ impl fmt::Display for LegacyRefusal {
                 write!(f, "the manuscript is not a flat chapter list: {why}")
             }
             LegacyRefusal::Unreadable(id) => {
-                write!(f, "{id} was placed by a newer version and cannot be edited here")
+                write!(
+                    f,
+                    "{id} was placed by a newer version and cannot be edited here"
+                )
             }
             LegacyRefusal::Stale => {
                 write!(f, "the edit was made against a stale view of the project")
@@ -1898,7 +2099,20 @@ pub fn apply_legacy_edit(
         .unwrap_or_default();
     let heads_before = project.doc.get_heads();
 
+    // Rescued nodes a placement would put a node they still point into below.
+    let mut in_the_way: Vec<NodeId> = placements
+        .iter()
+        .filter(|(_, id, _, _)| tree.contains(id.as_str()))
+        .flat_map(|(_, id, parent, _)| rescued_in_the_way(&tree, id, parent))
+        .collect();
+    in_the_way.sort();
+    in_the_way.dedup();
+
     let result = project.atomically(|p| {
+        // Settle undone moves first (module docs), and those rescued nodes. It changes
+        // nothing visible, so the legacy view `before` was checked against, and every
+        // placement planned from `tree`, still hold.
+        p.settle(&in_the_way)?;
         // Metadata.
         let mut want_meta = meta.clone();
         want_meta.title = after.title.clone();
@@ -1984,9 +2198,8 @@ pub fn apply_legacy_edit(
         // would show that `after` does not have goes to the trash — only the topmost
         // such node of each branch; the rest go with it, unwritten.
         let now = p.tree();
-        let wanted = |id: &NodeId| {
-            after_chapters.contains(id.as_str()) || after_notes.contains(id.as_str())
-        };
+        let wanted =
+            |id: &NodeId| after_chapters.contains(id.as_str()) || after_notes.contains(id.as_str());
         let mut trash: Vec<NodeId> = Vec::new();
         let mut walk: Vec<&NodeId> = now.children(primary.as_str()).iter().collect();
         walk.extend(now.top_notes());
