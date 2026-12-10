@@ -466,6 +466,9 @@ pub struct ImportChapter {
 pub mod calendar;
 pub mod note_links;
 pub mod note_time;
+/// Phase P1 tree core (projects: manuscripts as trees + project-wide notes). A library
+/// only: nothing calls it yet.
+pub mod tree;
 
 pub use calendar::{Calendar, CalendarUnit, ShownBelow};
 

@@ -18,6 +18,34 @@ PlotWeb is a fiction writing web application with a Rust backend (Axum) and a Ru
 
 **Storage** — Book content lives in the **canonical store** (`PLOTWEB_CRDT_DIR`): one Automerge `book:{id}` document per book (title, description, settings, chapter order, notes tree) and one yrs document per chapter/note body (`chapter:{id}`, `note:{id}`), with version history as checkpoints under `_history/`. rhypedb/SQLite track ownership and metadata, not content. Since phase F slice F6 (`docs/phase-f-retire-git.md`, `crates/plotweb-server/src/f6.rs`) the per-book git repositories under `DATA_DIR` are a **frozen, read-only archive**: nothing writes them (`BookStore::freeze`), no mirror runs, new books get no repo, and they are read only for pre-checkpoint history, git-era restore, F4 pin conversion and F3 timestamps. A deleted book is archived to `{backups}/deleted-books/<id>-<UTC>/` (its directory, plus copies of its canonical documents and checkpoint history) before anything is deleted. The first F6 boot (only with `PLOTWEB_CUTOVER_BOOKS=*`; it first brings git up to date from the canonical store where they differ, old state tagged `pre-f6-catchup`) backs everything up to `{backups}/pre-f6-<UTC>/` and writes the marker `{backups}/pre-f6.json`; if that is refused or fails the server stays in F5 mode (git a live mirror) and says why. Once frozen it stays frozen (an unreadable or lost marker does not unfreeze). The server binds :3000 first and answers only `/health` (503 elsewhere) until boot, backup included, is done. `images/` under each book directory is plain files, still in use.
 
+**Tree core (phase P1, not wired)** — `plotweb-common::tree` (pure: node records, fractional
+`pos` keys, Lamport stamps, `materialize` with Kleppmann-style cycle undo and orphan recovery,
+tree queries, `validate_move`) and `plotweb-crdt::project` (the `project:{id}` Automerge document,
+`project_from_book`, `legacy_view`, `apply_legacy_edit`) exist for phase P
+(`docs/phase-p-projects.md`) but **nothing calls them yet**: no route, sync path, MCP tool or UI.
+Rules that hold for any future caller: no key under `nodes` is ever deleted (deleting moves the
+node to the `~trash` virtual root and records its `took`, the ids of its materialised subtree at
+that moment; descendants follow in the materialised tree only, except a node under a trashed node
+that is not in its `took`: it was moved or created in concurrently, so it reappears at the notes
+root flagged `Recovery::ParentDeleted` (exact, never decided by counters), and restoring the
+deleted node takes it back there, never shown twice; `took` is written only by a delete and kept
+through every other write; writers must keep refusing moves into the trash's subtrees); every
+structural write first *settles* undone moves (re-writes each undone or `NoFallback` node's
+`loc` to where it is shown, same change, **reusing the undone move's stamp** so a settle never
+outranks a later real move), because the tree keeps only winning locs and a later write could
+otherwise revive an undone move; `move_to`/`create_at`/`restore` refuse with `DidNotLand` and
+`apply_legacy_edit` with `LegacyRefusal::DidNotLand` if the result is not exactly what was asked
+(rolled back); every written `pos` key is salted with the writer's actor, so a write never
+re-keys a neighbour; the loc JSON, the key grammar, `MAX_KEY_LEN`, `MAX_DEPTH`, `MAX_COUNTER` and
+the `took` field (JSON id array, read as the union of conflicting values) are frozen format
+(client schema 2); an unreadable winning `loc` is flagged (`Recovery::UnreadableLocation`) and
+never written over implicitly, though a user move or delete of that node replaces it; counter
+saturation is a hostile-peer-only degradation (still convergent); `project_from_book` repairs a
+damaged book (`normalize_book`, every fix reported) and writes a deterministic seed (actor from
+the book id, time 0), but P2 must still create a project once
+and never re-project over an existing one. Property tests in `crates/plotweb-common/tests/tree_props.rs` and
+`crates/plotweb-crdt/tests/project_props.rs` (`PROPTEST_CASES=N` for more cases).
+
 **Database** — SQLite (`plotweb.db`), WAL mode, foreign keys enabled at connection time. Migrations applied at startup from `migrations/*.sql` via `include_str!` in `crates/plotweb-server/src/db.rs`. Migrations are run manually in order (not using sqlx migrate). Seven migrations: initial schema → font_settings → git migration → beta readers → pinned commits → beta link user → client devices (007, phase P0; `IF NOT EXISTS`, applied every boot).
 
 **Frontend state** — Single `AppStore` struct with `Signal` fields (rinch reactive primitives). Client-side routing via `Route` enum in `store.rs` — no URL-based router, routes are set by mutating `store.current_route`.

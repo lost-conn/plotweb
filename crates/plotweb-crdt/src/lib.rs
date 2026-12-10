@@ -49,6 +49,8 @@
 
 pub mod body;
 pub mod book;
+/// Phase P1: the `project:` document and the legacy adapter. Not wired into anything.
+pub mod project;
 pub mod user;
 
 pub use body::{
