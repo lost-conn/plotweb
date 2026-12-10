@@ -8,3 +8,8 @@ serde.workspace = true
 # Note bodies are stored as the editor's DocNode JSON; the link index reads them
 # structurally rather than pulling the editor schema into the shared types crate.
 serde_json.workspace = true
+
+[dev-dependencies]
+# Property tests for the tree core (`tree`): fractional keys stay ordered and short,
+# materialize is order-independent. Slim features: no fork/timeout machinery.
+proptest = { version = "1", default-features = false, features = ["std"] }
