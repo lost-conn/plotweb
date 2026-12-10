@@ -12,7 +12,6 @@
 
 mod common;
 
-use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
 use automerge::transaction::Transactable;
 use automerge::{AutoCommit, ObjId, ReadDoc, ROOT};
 use axum::http::StatusCode;
@@ -40,24 +39,11 @@ impl BookDevice {
         device
     }
 
+    /// The `book:` sync loop, or, for a project-backed book (phase P, P2), the same edit
+    /// made by a schema-2 device through the project (`common::sync_book_doc`).
     async fn sync(&mut self, app: &mut TestApp) {
-        let mut state = SyncState::new();
-        for _ in 0..20 {
-            let Some(msg) = self.doc.sync().generate_sync_message(&mut state) else {
-                return;
-            };
-            let (status, reply) = app.post_bytes(&self.uri, &msg.encode()).await;
-            assert_eq!(status, StatusCode::OK, "sync round failed");
-            if reply.is_empty() {
-                return;
-            }
-            let reply = SyncMessage::decode(&reply).expect("decodable reply");
-            self.doc
-                .sync()
-                .receive_sync_message(&mut state, reply)
-                .expect("integrate reply");
-        }
-        panic!("sync did not converge");
+        let book_id = self.uri.split('/').nth(3).expect("book id in uri").to_string();
+        common::sync_book_doc(app, &book_id, &mut self.doc).await;
     }
 
     fn list(&self) -> ObjId {

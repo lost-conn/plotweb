@@ -519,13 +519,35 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
+/// The document holding a book's structure, whose lock a capture or restore takes:
+/// `project:{id}` for a project-backed book (phase P, P2), else `book:{id}`.
+fn structure_doc(state: &AppState, book_id: &str) -> String {
+    if state.is_project_book(book_id) {
+        crate::projects::doc_id(book_id)
+    } else {
+        format!("book:{book_id}")
+    }
+}
+
 /// The canonical structure of a book, with the heads of the generation it was read
-/// from; `None` when the store holds no structure for it. The caller holds the
-/// `book:` lock.
+/// from; `None` when the store holds no structure for it. The caller holds the lock of
+/// [`structure_doc`].
+///
+/// For a project-backed book (phase P, P2) this is the project's legacy view and the
+/// project's heads (recorded as `book_heads`; the snapshot format is unchanged, version
+/// 1, and comparisons ignore heads).
 async fn read_structure(
     state: &AppState,
     book_id: &str,
 ) -> Result<Option<(plotweb_crdt::BookStructure, Vec<String>)>, String> {
+    if state.is_project_book(book_id) {
+        match crate::projects::read_held(state, book_id).await? {
+            crate::projects::HeldRead::Project(structure, heads) => {
+                return Ok(Some((structure, heads)));
+            }
+            crate::projects::HeldRead::NotProject => {}
+        }
+    }
     let crdt_dir = state.crdt_dir.clone();
     let doc = format!("book:{book_id}");
     tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
@@ -551,7 +573,7 @@ async fn capture(
     let structure = match locks {
         Locks::Held => read_structure(state, book_id).await?,
         Locks::Take => {
-            let lock = state.doc_locks.for_doc(&format!("book:{book_id}"));
+            let lock = state.doc_locks.for_doc(&structure_doc(state, book_id));
             let _guard = lock.lock().await;
             read_structure(state, book_id).await?
         }
@@ -565,11 +587,18 @@ async fn capture(
         let doc_id = format!("chapter:{id}");
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
-        let heads = tokio::task::spawn_blocking(move || crate::sync::doc_heads(&crdt_dir, &doc))
-            .await
-            .map_err(|e| format!("worker: {e}"))?
-            .map_err(|e| format!("{doc_id}: {e}"))?
-            .unwrap_or_default();
+        let book = book_id.to_string();
+        // Another book's body (`owners`) is not this book's text: it reads as absent.
+        let heads = tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
+            crate::owners::Ownership::Foreign => Ok(None),
+            // Unknown owner: the capture fails (retried later), never records `""`.
+            crate::owners::Ownership::Unreadable(e) => Err(format!("its owner cannot be read: {e}")),
+            crate::owners::Ownership::Mine => crate::sync::doc_heads(&crdt_dir, &doc).map_err(|e| e.to_string()),
+        })
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map_err(|e| format!("{doc_id}: {e}"))?
+        .unwrap_or_default();
         if !heads.is_empty()
             && let Some(was) = prev.and_then(|p| p.chapter(id))
             && was.heads == heads
@@ -608,12 +637,18 @@ async fn capture_chapter(
     let read = || {
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
-        tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+        let book = book_id.to_string();
+        tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
+            // Another book's body (`owners`): this book has no canonical text for it.
+            crate::owners::Ownership::Foreign => Ok(None),
+            crate::owners::Ownership::Unreadable(e) => Err(format!("{doc}: its owner cannot be read: {e}")),
+            crate::owners::Ownership::Mine => match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
                 .map(|content| Some((content, heads)))
                 .map_err(|e| format!("{doc}: unreadable: {e}")),
             Ok(None) => Ok(None),
             Err(e) => Err(format!("{doc}: {e}")),
+            },
         })
     };
     let canonical = match locks {
@@ -807,6 +842,10 @@ pub enum RestoreError {
     NoCanonical,
     /// Nothing was written.
     Failed(String),
+    /// A project-backed book (phase P, P2) could not take the restore exactly (a
+    /// change from another device, or a shape the old structure cannot express).
+    /// Nothing was written; the route answers 409.
+    Conflict(String),
     /// The chapter list was written but these chapters' text was not. The state
     /// reached is recorded as an ordinary checkpoint, not as the restore.
     Partial(Vec<String>),
@@ -817,6 +856,7 @@ impl std::fmt::Display for RestoreError {
         match self {
             RestoreError::NoCanonical => write!(f, "the book has no canonical copy"),
             RestoreError::Failed(e) => write!(f, "{e}"),
+            RestoreError::Conflict(e) => write!(f, "{e}"),
             RestoreError::Partial(titles) => {
                 write!(f, "could not restore the text of: {}", titles.join(", "))
             }
@@ -840,7 +880,10 @@ pub async fn restore(
     let history = history_lock(state, book_id);
     let _history = history.lock().await;
 
-    let book_doc = format!("book:{book_id}");
+    // `project:{id}` for a project-backed book (phase P, P2), whose restore is written
+    // through the legacy adapter like any other structure edit.
+    let book_doc = structure_doc(state, book_id);
+    let is_project = book_doc.starts_with("project:");
     let _book = state.doc_locks.for_doc(&book_doc).lock_owned().await;
     let current = match read_structure(state, book_id).await {
         Ok(Some((structure, _))) => structure,
@@ -873,25 +916,41 @@ pub async fn restore(
         .iter()
         .map(|c| (c.id.clone(), c.title.clone()))
         .collect();
+    let replace = move |s: &mut plotweb_crdt::BookStructure| {
+        let mut next = want;
+        let mut removed = Vec::new();
+        for (id, title) in &s.chapters {
+            if next.iter().any(|(w, _)| w == id) {
+                continue;
+            }
+            if kept {
+                removed.push(id.clone());
+            } else {
+                next.push((id.clone(), title.clone()));
+            }
+        }
+        s.chapters = next;
+        Ok::<_, String>(removed)
+    };
+    if is_project {
+        // `read_structure` above made sure the project exists, under this lock.
+        use crate::projects::Outcome;
+        match crate::projects::edit_held(state, book_id, replace).await {
+            Outcome::Applied(changed) => {
+                if changed {
+                    state.mirror.mark(book_id, &book_doc, crate::mirror::Target::Structure);
+                }
+            }
+            Outcome::Refused(e) => return Err(RestoreError::Failed(format!("restore refused: {e}"))),
+            Outcome::Conflict(e) => return Err(RestoreError::Conflict(format!("{book_doc}: {e}"))),
+            Outcome::Failed(e) => return Err(RestoreError::Failed(e)),
+        }
+        return finish_restore(state, book_id, &chapters, label).await;
+    }
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let edited = tokio::task::spawn_blocking(move || {
-        crate::sync::edit_structure(&crdt_dir, &book, move |s| {
-            let mut next = want;
-            let mut removed = Vec::new();
-            for (id, title) in &s.chapters {
-                if next.iter().any(|(w, _)| w == id) {
-                    continue;
-                }
-                if kept {
-                    removed.push(id.clone());
-                } else {
-                    next.push((id.clone(), title.clone()));
-                }
-            }
-            s.chapters = next;
-            Ok::<_, String>(removed)
-        })
+        crate::sync::edit_structure(&crdt_dir, &book, replace)
     })
     .await;
     match edited {
@@ -907,14 +966,33 @@ pub async fn restore(
         Ok(Err(e)) => return Err(RestoreError::Failed(format!("{book_doc}: {e}"))),
         Err(e) => return Err(RestoreError::Failed(format!("worker: {e}"))),
     }
+    finish_restore(state, book_id, &chapters, label).await
+}
 
+/// The rest of [`restore`] once the structure is written: every chapter's text, then
+/// the checkpoint naming the restored version. The caller still holds every lock.
+async fn finish_restore(
+    state: &AppState,
+    book_id: &str,
+    chapters: &[RestoreChapter],
+    label: &str,
+) -> Result<(), RestoreError> {
     let mut failed = Vec::new();
-    for ch in &chapters {
+    for ch in chapters {
         let doc_id = format!("chapter:{}", ch.id);
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let content = ch.content.clone();
+        let book = book_id.to_string();
         let applied = tokio::task::spawn_blocking(move || {
+            // Only this book's bodies (`owners`): a restore never writes another book's.
+            if !crate::owners::claim(&crdt_dir, &doc, &book, "restore")
+                .map_err(crate::sync::SyncError::Store)?
+            {
+                return Err(crate::sync::SyncError::Store(format!(
+                    "{doc} is owned by another book; not restored"
+                )));
+            }
             crate::sync::apply_body_content(
                 &crdt_dir,
                 &doc,

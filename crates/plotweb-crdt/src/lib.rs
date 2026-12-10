@@ -49,7 +49,8 @@
 
 pub mod body;
 pub mod book;
-/// Phase P1: the `project:` document and the legacy adapter. Not wired into anything.
+/// Phase P: the `project:` document and the legacy adapter. Served by the server for
+/// books flagged with `PLOTWEB_PROJECTS_BOOKS` (P2).
 pub mod project;
 pub mod user;
 
@@ -58,9 +59,10 @@ pub use body::{
     Shadow,
 };
 pub use book::{
-    apply_book_structure, calendar_json, compare_book_structure, edit_book_structure,
-    font_settings_json, materialize_book_structure, span_rule_str, MoveError,
-    project_book_structure, roundtrip_book_structure, BookStructure, BookStructureInput,
+    apply_book_structure, book_doc_from_structure, calendar_json, compare_book_structure,
+    compare_book_structure_value, edit_book_structure, font_settings_json,
+    materialize_book_structure, prepare_book_edit, project_book_structure,
+    roundtrip_book_structure, span_rule_str, BookStructure, BookStructureInput, MoveError,
     NoteEntry,
 };
 pub use user::{project_user_index, roundtrip_user_index, UserIndexInput};

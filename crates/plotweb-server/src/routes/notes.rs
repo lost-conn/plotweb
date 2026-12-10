@@ -286,6 +286,7 @@ pub async fn create(
             StatusCode::CREATED,
             Json(serde_json::to_value(note).unwrap()),
         ),
+        Err(e) if e == super::CONFLICT_ERROR => super::conflict_reply(),
         Err(e) => {
             eprintln!("Failed to create note: {}", e);
             (
@@ -350,6 +351,10 @@ pub(crate) async fn create_note_inner(
         }
         if let super::CanonicalWrite::Failed(e) = canonical {
             return Err(e);
+        }
+        if let super::CanonicalWrite::Conflict(e) = canonical {
+            eprintln!("[projects] note {id} not created: {e}");
+            return Err(super::CONFLICT_ERROR.to_string());
         }
         let created = match state.live_git() {
             Some(git) => git.create_note(book_id, &id, title, parent_id, color, &now).await,
@@ -437,6 +442,10 @@ pub(crate) async fn create_note_inner(
     if let super::CanonicalWrite::Failed(e) = canonical {
         return Err(e);
     }
+    if let super::CanonicalWrite::Conflict(e) = canonical {
+        eprintln!("[projects] note {id} not created: {e}");
+        return Err(super::CONFLICT_ERROR.to_string());
+    }
     if canonical.is_legacy() {
         super::apply_cutover_structure_with_note_body(state, book_id, &id, body).await;
     }
@@ -461,6 +470,7 @@ pub async fn update(
 
     match update_note_inner(&state, &book_id, &note_id, req).await {
         Ok(receipt) => (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap())),
+        Err(e) if e == super::CONFLICT_ERROR => super::conflict_reply(),
         Err(e) => {
             eprintln!("Failed to update note: {}", e);
             (
@@ -538,6 +548,10 @@ pub(crate) async fn update_note_inner(
     }
     if let super::CanonicalWrite::Failed(e) = canonical {
         return Err(e);
+    }
+    if let super::CanonicalWrite::Conflict(e) = canonical {
+        eprintln!("[projects] note {note_id} not saved: {e}");
+        return Err(super::CONFLICT_ERROR.to_string());
     }
     let structure_is_canonical = matches!(canonical, super::CanonicalWrite::Applied);
 
@@ -693,6 +707,9 @@ pub async fn move_note(
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "cannot move note into its own subtree" })),
         ),
+        Err(plotweb_git::error::GitStoreError::Task(e)) if e == super::CONFLICT_ERROR => {
+            super::conflict_reply()
+        }
         Err(e) => {
             eprintln!("Failed to move note: {}", e);
             (
@@ -740,6 +757,10 @@ pub(crate) async fn move_note_inner(
         }
         super::CanonicalWrite::Failed(e) => {
             return Err(GitStoreError::Task(e.clone()));
+        }
+        super::CanonicalWrite::Conflict(e) => {
+            eprintln!("[projects] note {note_id} not moved: {e}");
+            return Err(GitStoreError::Task(super::CONFLICT_ERROR.to_string()));
         }
         _ => {}
     }

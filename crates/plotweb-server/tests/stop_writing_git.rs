@@ -99,6 +99,18 @@ async fn device_body_edit(app: &mut TestApp, book: &str, doc: &str, text: &str, 
 
 /// A device appending a chapter to the book's structure through the sync endpoint.
 async fn device_appends_chapter(app: &mut TestApp, book: &str, id: &str, title: &str) {
+    // A project-backed book (phase P, P2): the same edit by a schema-2 device.
+    if app.state().is_project_book(book) {
+        let mut doc = AutoCommit::new();
+        common::sync_book_doc(app, book, &mut doc).await;
+        let list = doc.get(ROOT, "chapters").unwrap().unwrap().1;
+        let titles = doc.get(ROOT, "chapter_titles").unwrap().unwrap().1;
+        let at = doc.length(&list);
+        doc.insert(&list, at, id).unwrap();
+        doc.put(&titles, id, title).unwrap();
+        common::sync_book_doc(app, book, &mut doc).await;
+        return;
+    }
     let uri = format!("/api/books/{book}/sync/book:{book}");
     let mut doc = AutoCommit::new();
     let mut state = SyncState::new();
@@ -719,6 +731,14 @@ async fn the_transition_waits_until_every_book_is_cut_over() {
 /// A device editing the book's structure through the sync endpoint: `edit` runs once
 /// the device holds the document, then the change is synced up.
 async fn device_edits_structure(app: &mut TestApp, book: &str, edit: impl Fn(&mut AutoCommit)) {
+    // A project-backed book (phase P, P2): the same edit by a schema-2 device.
+    if app.state().is_project_book(book) {
+        let mut doc = AutoCommit::new();
+        common::sync_book_doc(app, book, &mut doc).await;
+        edit(&mut doc);
+        common::sync_book_doc(app, book, &mut doc).await;
+        return;
+    }
     let uri = format!("/api/books/{book}/sync/book:{book}");
     let mut doc = AutoCommit::new();
     let mut state = SyncState::new();

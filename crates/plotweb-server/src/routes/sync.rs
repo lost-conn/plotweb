@@ -21,6 +21,15 @@
 //! ([`crate::client_gate::refuse`]) right after the ownership check: a client too old
 //! for the book gets `426` before anything else can tell it to unregister or replace
 //! its copy. `/api/sync/user` belongs to no book and is not gated.
+//!
+//! # Project-backed books (phase P, P2)
+//!
+//! For a book flagged with `PLOTWEB_PROJECTS_BOOKS` the structure document is
+//! `project:{id}` (doc type `"project"`, Automerge, the same §D8 guard as `book:`), and
+//! its documents are that plus every body its nodes name (`nodes[].body`: `chapter:`,
+//! `note:` or `node:` ids, live or in the trash). Asking for its `book:` document is a
+//! `410 {"error":"moved_to_project","project":"project:{id}"}` (only a client at schema
+//! 2 or later gets that far: older ones have had their 426).
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -55,8 +64,13 @@ pub async fn sync_book_doc(
     if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
         return refusal;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
+        return moved;
+    }
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     run_round(&state, Some(&book_id), &doc_id, doc_type, body).await
 }
@@ -84,8 +98,13 @@ pub async fn adopt_book_doc(
     if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
         return refusal;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
+        return moved;
+    }
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if body.len() > MAX_SYNC_BODY {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -169,8 +188,13 @@ pub async fn get_canonical_doc(
     if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
         return refusal;
     }
-    if doc_type_in_book(&state, &book_id, &doc_id).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
+        return moved;
+    }
+    match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
     let crdt_dir = state.crdt_dir.clone();
@@ -233,6 +257,29 @@ pub async fn get_book_heads(
     // routes authorize against (`doc_type_in_book`): the canonical structure for a
     // cut-over book (every book, once git is frozen), git only while it is live and the
     // book has no canonical structure.
+    //
+    // A project-backed book (phase P, P2) lists its `project:` document and the bodies
+    // of its live nodes instead, and never its frozen `book:` document.
+    if let Some(project_docs) = project_heads_docs(&state, &book_id).await {
+        let crdt_dir = state.crdt_dir.clone();
+        let book = book_id.clone();
+        return match tokio::task::spawn_blocking(move || {
+            let mine = only_this_books(&crdt_dir, &book, project_docs);
+            sync::canonical_heads(&crdt_dir, &mine)
+        })
+        .await
+        {
+            Ok(Ok(heads)) => axum::Json(heads).into_response(),
+            Ok(Err(e)) => {
+                eprintln!("[sync] heads {book_id}: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+            Err(e) => {
+                eprintln!("[sync] heads worker panicked: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
     let mut doc_ids = vec![format!("book:{book_id}")];
     if let Some(structure) = super::cutover_structure(&state, &book_id).await {
         doc_ids.extend(structure.chapters.iter().map(|(id, _)| format!("chapter:{id}")));
@@ -247,8 +294,12 @@ pub async fn get_book_heads(
     }
 
     let crdt_dir = state.crdt_dir.clone();
-    let result =
-        tokio::task::spawn_blocking(move || sync::canonical_heads(&crdt_dir, &doc_ids)).await;
+    let book = book_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mine = only_this_books(&crdt_dir, &book, doc_ids);
+        sync::canonical_heads(&crdt_dir, &mine)
+    })
+    .await;
 
     match result {
         Ok(Ok(heads)) => axum::Json(heads).into_response(),
@@ -398,8 +449,13 @@ pub async fn apply_body_update(
     if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
         return refusal;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
+        return moved;
+    }
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if !sync::is_body_doc(&doc_id) {
         return (StatusCode::BAD_REQUEST, "not a body document").into_response();
@@ -504,6 +560,65 @@ async fn run_round(
     }
 }
 
+/// `docs` without the bodies another book owns (`owners`): a structure naming them does
+/// not make them this book's, so their heads are not listed either.
+/// An unknown owner (unreadable record) stays listed: absence from heads must never be
+/// how a body disappears, and the round itself then answers 500.
+fn only_this_books(crdt_dir: &std::path::Path, book_id: &str, docs: Vec<String>) -> Vec<String> {
+    docs.into_iter()
+        .filter(|d| {
+            !sync::is_body_doc(d)
+                || crate::owners::ownership(crdt_dir, d, book_id) != crate::owners::Ownership::Foreign
+        })
+        .collect()
+}
+
+/// For a project-backed book (phase P, P2): its `project:` document and every body its
+/// live nodes name — what `/sync/heads` lists. `None` for any other book (and for a
+/// flagged book whose project is refused or not creatable yet, which is still served
+/// from `book:`). A project that cannot be read lists the `project:` document alone, so
+/// the client still learns where the structure is.
+async fn project_heads_docs(state: &AppState, book_id: &str) -> Option<Vec<String>> {
+    if !state.is_project_book(book_id) {
+        return None;
+    }
+    match crate::projects::ensure(state, book_id).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => eprintln!("[sync] heads {book_id}: {e}"),
+    }
+    let mut docs = vec![crate::projects::doc_id(book_id)];
+    if let Some(bodies) = crate::projects::body_docs(state, book_id).await {
+        docs.extend(bodies.into_iter().filter(|(_, b)| b.live).map(|(id, _)| id));
+    }
+    Some(docs)
+}
+
+/// `410 Gone` for the `book:` document of a project-backed book (phase P, P2): its
+/// structure has moved to `project:{id}`, and the `book:` copy is frozen. `None` for
+/// anything else.
+async fn moved_to_project(state: &AppState, book_id: &str, doc_id: &str) -> Option<Response> {
+    if doc_id != format!("book:{book_id}") || !state.is_project_book(book_id) {
+        return None;
+    }
+    match crate::projects::ensure(state, book_id).await {
+        Ok(false) => return None,
+        Ok(true) => {}
+        // The store failed: still refuse, rather than let a client write the frozen copy.
+        Err(e) => eprintln!("[sync] {doc_id}: {e}"),
+    }
+    Some(
+        (
+            StatusCode::GONE,
+            axum::Json(serde_json::json!({
+                "error": "moved_to_project",
+                "project": crate::projects::doc_id(book_id),
+            })),
+        )
+            .into_response(),
+    )
+}
+
 /// The doc type of `doc_id` **if** it is one of `book_id`'s documents, else `None`.
 ///
 /// Membership is the book doc itself, a chapter in its manuscript, or a note in its
@@ -512,11 +627,69 @@ async fn run_round(
 /// book document reaches the server, rather than when the mirror lands it in git
 /// 30s–5min later. Git answers only for a book that is not cut over or has no readable
 /// canonical copy yet — absence is not evidence (see `cutover_body`).
+///
+/// `Err(())` when whose a body is cannot be told (an unreadable owner record, a store
+/// error): the route answers 500, never 404, because a client unregisters a document on
+/// 404 and this one may well be its own.
 async fn doc_type_in_book(
     state: &AppState,
     book_id: &str,
     doc_id: &str,
+) -> Result<Option<&'static str>, ()> {
+    let Some(doc_type) = named_by_book(state, book_id, doc_id).await else {
+        return Ok(None);
+    };
+    if !sync::is_body_doc(doc_id) {
+        return Ok(Some(doc_type));
+    }
+    // Named is not enough: the body must be this book's (`owners`). A body nobody owns
+    // yet (a chapter made on a device, first pushed now) becomes this book's; one
+    // another book owns is not a member, exactly as if it were not named.
+    let crdt_dir = state.crdt_dir.clone();
+    let (doc, book) = (doc_id.to_string(), book_id.to_string());
+    match tokio::task::spawn_blocking(move || crate::owners::claim(&crdt_dir, &doc, &book, "sync")).await {
+        Ok(Ok(true)) => Ok(Some(doc_type)),
+        Ok(Ok(false)) => {
+            eprintln!("[owners] {doc_id}: named by book {book_id} but owned by another book: refused");
+            Ok(None)
+        }
+        Ok(Err(e)) => {
+            eprintln!("[owners] {doc_id}: {e}: unavailable");
+            Err(())
+        }
+        Err(e) => {
+            eprintln!("[owners] {doc_id}: worker failed: {e}: unavailable");
+            Err(())
+        }
+    }
+}
+
+/// Whether `book_id`'s structure names `doc_id`, and as what (before ownership).
+async fn named_by_book(
+    state: &AppState,
+    book_id: &str,
+    doc_id: &str,
 ) -> Option<&'static str> {
+    // A project-backed book (phase P, P2): its project, and the bodies its nodes name.
+    if state.is_project_book(book_id) {
+        match crate::projects::ensure(state, book_id).await {
+            Ok(true) => {
+                if doc_id == crate::projects::doc_id(book_id) {
+                    return Some(sync::PROJECT_DOC_TYPE);
+                }
+                if !sync::is_body_doc(doc_id) {
+                    return None;
+                }
+                let bodies = crate::projects::body_docs(state, book_id).await?;
+                return bodies.get(doc_id).map(|b| b.doc_type);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[sync] {doc_id}: {e}");
+                return None;
+            }
+        }
+    }
     if doc_id == format!("book:{book_id}") {
         return Some("book");
     }

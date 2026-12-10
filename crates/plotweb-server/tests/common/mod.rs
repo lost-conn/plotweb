@@ -20,6 +20,166 @@ use plotweb_server::{build_state_with, test_router, AppState, Mode};
 // Unique per-test SQLite filename so parallel tests never share a DB.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// `PLOTWEB_TEST_PROJECTS=1`: run the suite with every book flagged as a project
+/// (phase P, P2) — `PLOTWEB_PROJECTS_BOOKS=*` on every app this harness builds — and
+/// with a schema-2 client header on every request (a test that sets its own header
+/// still wins). The whole server suite is meant to pass either way.
+pub fn projects_everywhere() -> bool {
+    std::env::var("PLOTWEB_TEST_PROJECTS").is_ok_and(|v| v == "1")
+}
+
+/// The client header a schema-2 client sends (phase P: what a project-backed book
+/// requires).
+pub const SCHEMA_2_CLIENT: &str = "schema=2; version=test; platform=test; device=test-device";
+
+/// A book's live canonical structure, as the server reads it: its project's legacy view
+/// when it has a project document (phase P, P2), else its `book:` document. For tests
+/// that inspect the stored structure directly.
+pub fn canonical_structure(app: &TestApp, book_id: &str) -> plotweb_crdt::BookStructure {
+    plotweb_server::projects::stored_structure_blocking(app.crdt_dir(), book_id)
+        .expect("store read")
+        .expect("a canonical structure")
+}
+
+/// The project each emulated schema-2 device last synced, by the actor of its
+/// book-shaped document (see [`sync_book_doc`]).
+static DEVICE_PROJECTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One device's sync of a book's structure, as a test's device makes it: `doc` is the
+/// device's copy in the `book:` document's shape, edited directly by the test.
+///
+/// For a book that is not project-backed this is exactly the sync loop the tests always
+/// ran against `book:{id}` (every round must answer 200). For a project-backed book
+/// (phase P, P2; `PLOTWEB_TEST_PROJECTS=1` flags every book) `book:` is refused, so the
+/// device is played as a **schema-2 client**: it keeps its own copy of the project,
+/// turns whatever the test changed in `doc` into tree operations on that copy
+/// (`apply_legacy_edit` against the view it last saw), syncs the project, and gets `doc`
+/// back rebuilt from the merged project's legacy view (same actor), so the test reads
+/// and edits it exactly as before.
+pub async fn sync_book_doc(app: &mut TestApp, book_id: &str, doc: &mut automerge::AutoCommit) {
+    use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
+    use automerge::ReadDoc;
+
+    let project_backed = app.state().is_project_book(book_id);
+    if !project_backed {
+        let uri = format!("/api/books/{book_id}/sync/book:{book_id}");
+        let mut state = SyncState::new();
+        for _ in 0..20 {
+            let Some(msg) = doc.sync().generate_sync_message(&mut state) else {
+                return;
+            };
+            let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+            assert_eq!(status, StatusCode::OK, "sync round failed");
+            if reply.is_empty() {
+                return;
+            }
+            let reply = SyncMessage::decode(&reply).expect("decodable reply");
+            doc.sync().receive_sync_message(&mut state, reply).expect("integrate reply");
+        }
+        panic!("sync did not converge");
+    }
+
+    let uri = format!("/api/books/{book_id}/sync/project:{book_id}");
+    let actor = doc.get_actor().clone();
+    let key = format!("{book_id}/{actor}");
+    let held = DEVICE_PROJECTS.lock().unwrap().get(&key).cloned();
+    let mut project = match held {
+        Some(bytes) => plotweb_crdt::project::Project::load(&bytes).expect("device project"),
+        None => {
+            let (status, bytes) = app.get_bytes(&uri).await;
+            assert_eq!(status, StatusCode::OK, "project pull");
+            plotweb_crdt::project::Project::load(&bytes).expect("a project document")
+        }
+    };
+    // What the test changed on the device, as tree operations on its own copy.
+    if doc.keys(automerge::ROOT).next().is_some() {
+        let after = plotweb_crdt::materialize_book_structure(&doc.save()).expect("device doc");
+        let before = plotweb_crdt::project::legacy_view(&project);
+        if after != before {
+            plotweb_crdt::project::apply_legacy_edit(&mut project, &before, &after)
+                .expect("the device's edit, as tree operations");
+        }
+    }
+    let mut state = SyncState::new();
+    let mut converged = false;
+    for _ in 0..20 {
+        let Some(msg) = project.doc_mut().sync().generate_sync_message(&mut state) else {
+            converged = true;
+            break;
+        };
+        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+        assert_eq!(status, StatusCode::OK, "sync round failed");
+        if reply.is_empty() {
+            converged = true;
+            break;
+        }
+        let reply = SyncMessage::decode(&reply).expect("decodable reply");
+        project
+            .doc_mut()
+            .sync()
+            .receive_sync_message(&mut state, reply)
+            .expect("integrate reply");
+    }
+    assert!(converged, "sync did not converge");
+    let view = plotweb_crdt::project::legacy_view(&project);
+    let bytes = plotweb_crdt::book_doc_from_structure(&view).expect("book-shaped copy");
+    let mut fresh = automerge::AutoCommit::load(&bytes).expect("load");
+    fresh.set_actor(actor);
+    *doc = fresh;
+    DEVICE_PROJECTS.lock().unwrap().insert(key, project.save());
+}
+
+/// Move a book's canonical structure the way a device's sync would, without git: the
+/// whole structure `input` describes, keeping what it does not mention unless named in
+/// `removable` (`sync::apply_structure`'s rule). Through the project for a
+/// project-backed book (phase P, P2), whose `book:` document is frozen.
+pub fn apply_structure_as_device(
+    app: &TestApp,
+    book_id: &str,
+    input: &plotweb_crdt::BookStructureInput,
+    removable: &[String],
+) {
+    if plotweb_server::projects::has_project(app.crdt_dir(), book_id) {
+        let want = input.structure();
+        let removable = removable.to_vec();
+        match plotweb_server::projects::edit_blocking(app.crdt_dir(), book_id, move |s| {
+            *s = want;
+            Ok::<_, String>(removable)
+        }) {
+            plotweb_server::projects::Outcome::Applied(_) => {}
+            other => panic!("project edit: {other:?}"),
+        }
+    } else {
+        plotweb_server::sync::apply_structure(app.crdt_dir(), book_id, input, removable)
+            .expect("apply structure");
+    }
+}
+
+/// [`apply_structure_as_device`] for a single edit of the stored structure
+/// (`sync::edit_structure`'s shape).
+pub fn edit_structure_as_device<E: std::fmt::Debug>(
+    app: &TestApp,
+    book_id: &str,
+    edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<Vec<String>, E>,
+) {
+    if plotweb_server::projects::has_project(app.crdt_dir(), book_id) {
+        match plotweb_server::projects::edit_blocking(app.crdt_dir(), book_id, edit) {
+            plotweb_server::projects::Outcome::Applied(_) => {}
+            other => panic!("project edit: {other:?}"),
+        }
+    } else {
+        plotweb_server::sync::edit_structure(app.crdt_dir(), book_id, edit).expect("edit structure");
+    }
+}
+
+/// Flag every book on `state` when the suite runs with `PLOTWEB_TEST_PROJECTS=1`.
+fn flag_for_suite(state: &AppState) {
+    if projects_everywhere() {
+        state.projects.set("*");
+    }
+}
+
 pub struct TestApp {
     router: axum::Router,
     // A clone of the app's own state, so a test can drive in-process tooling (the
@@ -42,6 +202,8 @@ pub struct TestApp {
     backup_root: PathBuf,
     /// F5 (git a live mirror) or F6 (git frozen). `restart` keeps it.
     mode: Mode,
+    /// What `flag_projects` last set, so `restart` keeps it.
+    flagged: Option<String>,
     // Held for the lifetime of the test so the tempdir isn't deleted early.
     _dir: tempfile::TempDir,
 }
@@ -94,17 +256,24 @@ impl TestApp {
             Some(backup_root.clone()),
         )
         .await;
+        flag_for_suite(&state);
+        let headers = if projects_everywhere() {
+            vec![("x-plotweb-client".to_string(), SCHEMA_2_CLIENT.to_string())]
+        } else {
+            Vec::new()
+        };
         TestApp {
             router: test_router(state.clone()).await,
             state: Some(state),
             cookie: None,
-            headers: Vec::new(),
+            headers,
             db_url,
             book_dir,
             rhype_dir,
             crdt_dir,
             backup_root,
             mode,
+            flagged: None,
             _dir: dir,
         }
     }
@@ -125,6 +294,7 @@ impl TestApp {
             &opts,
         )
         .await;
+        flag_for_suite(&state);
         self.mode = if state.git_is_live() { Mode::Mirror } else { Mode::Frozen };
         self.state = Some(state.clone());
         self.router = test_router(state).await;
@@ -192,8 +362,28 @@ impl TestApp {
             Some(self.backup_root.clone()),
         )
         .await;
+        // Keep whatever books were flagged before the restart, as the variable would.
+        let flagged = self.flagged.clone();
+        match &flagged {
+            Some(spec) => state.projects.set(spec),
+            None => flag_for_suite(&state),
+        }
         self.state = Some(state.clone());
         self.router = test_router(state).await;
+    }
+
+    /// Flag books as projects (phase P, P2), as `PLOTWEB_PROJECTS_BOOKS` would: `*`,
+    /// or comma-separated ids. Shared by every clone of the state, and kept across
+    /// `restart`. Projects are created lazily, on the book's next use; call
+    /// [`Self::boot_projects`] to run the boot pass instead.
+    pub fn flag_projects(&mut self, spec: &str) {
+        self.state().projects.set(spec);
+        self.flagged = Some(spec.to_string());
+    }
+
+    /// Run the projects boot pass, as `main` does before serving.
+    pub async fn boot_projects(&self) -> plotweb_server::projects::BootSummary {
+        plotweb_server::projects::boot(self.state()).await
     }
 
     async fn send(&mut self, mut req: Request<Body>) -> Resp {

@@ -195,6 +195,28 @@ pub async fn confirm(
     }
 }
 
+/// Remove the bodies an import wrote for `chapter_ids` (fresh ids no structure names)
+/// and their owner records, after the import was refused. Each under its lock.
+async fn discard_bodies(state: &AppState, book_id: &str, chapter_ids: &[String]) {
+    for id in chapter_ids {
+        let doc = format!("chapter:{id}");
+        let lock = state.doc_locks.for_doc(&doc);
+        let _guard = lock.lock().await;
+        let crdt_dir = state.crdt_dir.clone();
+        let (d, book) = (doc.clone(), book_id.to_string());
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::sync::delete_doc(&crdt_dir, &d).map_err(|e| e.to_string())?;
+            crate::owners::release(&crdt_dir, &book, std::slice::from_ref(&d))
+        })
+        .await;
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[import] {doc}: could not remove the refused import's body: {e}"),
+            Err(e) => eprintln!("[import] {doc}: remove worker failed: {e}"),
+        }
+    }
+}
+
 /// Import into the canonical store alone, for a frozen-git server (phase F, F6).
 ///
 /// Ids are minted here, every body is written as its chapter's first canonical document,
@@ -221,6 +243,8 @@ async fn import_canonical(
         .await;
         if !stored {
             eprintln!("[import] book:{book_id}: chapter \"{}\" could not be stored", ch.title);
+            let written: Vec<String> = added.iter().map(|(id, _, _)| id.clone()).collect();
+            discard_bodies(state, book_id, &written).await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "failed to import chapters" })),
@@ -239,10 +263,17 @@ async fn import_canonical(
         Ok(Vec::new())
     })
     .await;
+    // Refused (409 for a conflict, a store failure, an edit refusal): the chapters never
+    // reached the structure, so the bodies written for them are orphans nothing names.
+    // Removed, so a refused import leaves the store as it found it.
     if let Some(reply) = canonical.failed_reply() {
+        let written: Vec<String> = added.iter().map(|(id, _, _)| id.clone()).collect();
+        discard_bodies(state, book_id, &written).await;
         return reply;
     }
     if let super::CanonicalWrite::Refused(e) = canonical {
+        let written: Vec<String> = added.iter().map(|(id, _, _)| id.clone()).collect();
+        discard_bodies(state, book_id, &written).await;
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
     }
 

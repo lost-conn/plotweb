@@ -79,6 +79,11 @@ pub(in crate::pages::book) fn save_chapter_body(
     save_status: Signal<&'static str>,
     save_alert: Signal<Option<String>>,
 ) {
+    // Held (a 426 for this book): the edit is in this device's store and goes no further.
+    if api::book_of(&url).is_some_and(crate::sync::book_is_held) {
+        save_status.set("saved");
+        return;
+    }
     let req = UpdateChapterRequest {
         title: None,
         content: (!cut_over).then(|| content.clone()),
@@ -109,6 +114,10 @@ pub(in crate::pages::book) fn apply_save_receipt(
             // The warning clears itself on the next clean save, so a condition that
             // resolves stops nagging without the author dismissing anything.
             save_alert.set(receipt.warning);
+        }
+        Err(e) if e.is_held() => {
+            save_status.set("saved");
+            save_alert.set(None);
         }
         Err(e) => {
             save_status.set("error");

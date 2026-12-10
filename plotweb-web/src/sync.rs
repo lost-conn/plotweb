@@ -1222,6 +1222,12 @@ fn hold_book(book_id: &str, required_schema: u32) {
     publish_holds();
 }
 
+/// A REST write for `book_id` met a 426 (`body` is its reply): hold the book exactly as
+/// a sync 426 does, so the banner shows and nothing more is sent for it.
+pub fn hold_book_for_rest(book_id: &str, body: &str) {
+    hold_book(book_id, required_schema_of(body));
+}
+
 fn stop_entry(entry: &mut Entry) {
     entry.phase = Phase::Upgrade;
     entry.again = false;

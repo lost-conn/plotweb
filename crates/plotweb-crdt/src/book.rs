@@ -284,6 +284,27 @@ pub fn project_book_structure(input: &BookStructureInput) -> Result<Vec<u8>, Str
     Ok(doc.save())
 }
 
+/// A fresh `book:` document holding `structure` exactly (no relinking, nothing kept):
+/// the book-shaped copy of a project's legacy view (phase P, P2), for tooling and tests
+/// that speak the old document shape.
+pub fn book_doc_from_structure(structure: &BookStructure) -> Result<Vec<u8>, String> {
+    let empty = BookStructureInput {
+        title: String::new(),
+        description: String::new(),
+        font_settings: None,
+        cover_ref: None,
+        created_at: String::new(),
+        calendar: None,
+        span_rule: None,
+        chapters: Vec::new(),
+        root_order: Vec::new(),
+        children: std::collections::HashMap::new(),
+        collapsed: Vec::new(),
+        notes: Vec::new(),
+    };
+    apply_book_structure_value(&project_book_structure(&empty)?, structure.clone(), &[])
+}
+
 /// Read a stored `book:` document back into the structure the API serves.
 ///
 /// The counterpart to [`project_book_structure`], and the structure half of cutover:
@@ -368,6 +389,26 @@ pub fn edit_book_structure<E>(
     };
     structure.relink_notes();
     apply_book_structure_value(canonical, structure, &removable).map(Ok)
+}
+
+/// The structure [`edit_book_structure`] would write for `edit`, worked out on a
+/// [`BookStructure`] rather than a `book:` document (phase P, P2).
+///
+/// The same three steps, in the same order: `edit` changes a copy of `current` and
+/// returns what it removes; every note's link index is re-resolved
+/// ([`BookStructure::relink_notes`]); and anything `current` holds that the edit
+/// neither kept nor named as removed is put back where it was (the guard that stops an
+/// edit losing what it did not mean to touch). A project-backed book applies the result
+/// with `project::apply_legacy_edit`, which takes it literally, so the guard has to run
+/// here.
+pub fn prepare_book_edit<E>(
+    current: &BookStructure,
+    edit: impl FnOnce(&mut BookStructure) -> Result<Vec<String>, E>,
+) -> Result<BookStructure, E> {
+    let mut want = current.clone();
+    let removable = edit(&mut want)?;
+    want.relink_notes();
+    Ok(keeping_unmirrored(current, want, &removable))
 }
 
 /// Where a note sits in the notes tree, and the operations a REST write makes on it.
@@ -2071,6 +2112,19 @@ mod tests {
 /// one likelier to move: chapter order, titles and the notes tree change through
 /// ordinary use, and the client writes them to its `book:` document *and* to REST. A
 /// divergence here means one of those two writes went missing.
+/// [`compare_book_structure`] against a structure already in hand: a project-backed
+/// book's legacy view (phase P, P2).
+pub fn compare_book_structure_value(input: &BookStructureInput, actual: &BookStructure) -> crate::Shadow {
+    let expected = input.structure();
+    if &expected == actual {
+        crate::Shadow::Match
+    } else {
+        crate::Shadow::Diverged {
+            detail: describe_book_diff(&expected, actual),
+        }
+    }
+}
+
 pub fn compare_book_structure(input: &BookStructureInput, canonical: &[u8]) -> crate::Shadow {
     let reloaded = match AutoCommit::load(canonical) {
         Ok(d) => d,

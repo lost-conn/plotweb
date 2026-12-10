@@ -38,6 +38,10 @@ pub(in crate::pages::book) fn save_note_body(
         color: color.clone(),
         ..Default::default()
     };
+    if api::book_of(&url).is_some_and(crate::sync::book_is_held) {
+        note_save_status.set("saved");
+        return;
+    }
     let req = build((!cut_over).then(|| content.clone()));
     let retry_url = url.clone();
     api::put::<_, SaveReceipt>(&url, &req, move |result| match result {
@@ -63,6 +67,7 @@ pub(in crate::pages::book) fn apply_note_save_receipt(
             note_save_status.set(if receipt.is_durable() { "saved" } else { "error" });
             save_alert.set(receipt.warning);
         }
+        Err(e) if e.is_held() => note_save_status.set("saved"),
         Err(_) => note_save_status.set("error"),
     }
 }

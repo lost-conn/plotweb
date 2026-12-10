@@ -67,6 +67,7 @@ async fn a_client_that_says_nothing_is_not_a_device_outside_sync() {
     // Images, WebSockets and the plain REST calls of an older client carry no header;
     // none of them is evidence of an older *sync* client.
     let mut app = TestApp::new().await;
+    app.set_client(None); // an older client: no header (the default unless the suite sets one)
     app.register("author", "password123").await;
     let book_id = app.create_book("Book").await;
     app.get(&format!("/api/books/{book_id}/chapters")).await;
@@ -77,6 +78,7 @@ async fn a_client_that_says_nothing_is_not_a_device_outside_sync() {
 #[tokio::test]
 async fn an_older_client_is_visible_as_a_legacy_row_from_its_sync_requests() {
     let mut app = TestApp::new().await;
+    app.set_client(None); // an older client: no header (the default unless the suite sets one)
     app.set_header("user-agent", Some(FIREFOX));
     app.register("author", "password123").await;
     let book_id = app.create_book("Book").await;
@@ -121,6 +123,7 @@ async fn a_legacy_row_is_retired_when_its_session_identifies_itself() {
     // The tab was reloaded onto a P0 build (or the desktop app updated): same session,
     // same browser profile, same local store — the same device, now updated.
     let mut app = TestApp::new().await;
+    app.set_client(None); // an older client: no header (the default unless the suite sets one)
     app.register("author", "password123").await;
     let book_id = app.create_book("Book").await;
     app.get_bytes(&format!("/api/books/{book_id}/sync/heads")).await;

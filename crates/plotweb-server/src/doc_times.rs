@@ -43,7 +43,11 @@ pub async fn backfill_times(state: &AppState) -> TimesSummary {
         }
         summary.books += 1;
         let mut docs: Vec<(String, String, String)> = Vec::new();
-        if let Ok(book) = state.books.get_book(&book_id).await {
+        // A project-backed book's `book:` document is frozen (phase P, P2): nothing
+        // writes it, its manifest included. Its project stamps its own times.
+        if crate::projects::has_project(&state.crdt_dir, &book_id) {
+            println!("[times] book:{book_id}: skipped, the book has a project document");
+        } else if let Ok(book) = state.books.get_book(&book_id).await {
             docs.push((format!("book:{book_id}"), book.created_at, book.updated_at));
         }
         for ch in state.books.list_chapters(&book_id).await.unwrap_or_default() {
