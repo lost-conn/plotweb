@@ -124,6 +124,9 @@ async fn main() {
         println!("[projects] project-backed books: {}", state.projects.describe());
         plotweb_server::projects::boot(&state).await;
     }
+    // Rollback awareness (P3): a book whose project moved past its seed but that is no
+    // longer flagged has changes only the project holds. Said loudly, every boot.
+    plotweb_server::projects::rollback_warnings(&state).await;
     // Every body document belongs to exactly one book: record the owner of every body
     // each book names (books oldest first; a body two books name stays with the first,
     // logged). Idempotent; never fails the boot. See `owners`.

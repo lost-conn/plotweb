@@ -1128,6 +1128,39 @@ pub(crate) async fn cut_over_books_in(backend: &Rc<dyn Store>) -> StorageResult<
     Ok(found)
 }
 
+// Which books the server last said are project-backed (phase P, P3), so a list built
+// offline from the user index says so too instead of defaulting to `book:`. One key per
+// book, like the cutover flags; absent = served from `book:`.
+
+const MODEL_PREFIX: &str = "_model/";
+
+/// Remember whether `book_id` is project-backed, as REST just said.
+pub async fn remember_model(book_id: &str, project: bool) -> StorageResult<()> {
+    let backend = backend().await?;
+    let key = format!("{MODEL_PREFIX}{book_id}");
+    if project { backend.put(&key, b"project").await } else { backend.delete(&key).await }
+}
+
+/// Every book this device was last told is project-backed.
+pub async fn project_books() -> StorageResult<Vec<String>> {
+    let backend = backend().await?;
+    let mut found = Vec::new();
+    for key in backend.list(MODEL_PREFIX).await? {
+        if let Some(book_id) = key.strip_prefix(MODEL_PREFIX) {
+            found.push(book_id.to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether `label` is in the persisted unsent set (read straight from storage, for a
+/// check that cannot wait for `sync::hydrate_unsent`).
+pub async fn is_unsent(label: &str) -> StorageResult<bool> {
+    let backend = backend().await?;
+    Ok(backend.get(&unsent_key(label)).await?.is_some())
+}
+
 // The unsent set (phase P, P0): which documents hold local edits the server has not
 // confirmed, each mapped to its book. Kept by the sync engine (`sync::PENDING`) so a
 // book held for an upgrade can say how much this device is keeping for it — and kept

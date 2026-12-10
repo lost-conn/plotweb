@@ -23,6 +23,9 @@
 //!   parent a correct writer saw is always there).
 //! - **A freshly written trash `loc` comes with `took`** naming the node itself: a
 //!   delete without it would rescue nothing a concurrent device moved in (decision 1).
+//! - **`took` is written only by a delete**: a push that changes a node's `took`
+//!   without writing any fresh `loc` for it is refused (a rewritten `took`
+//!   changes which concurrently-added children are rescued).
 //! - **A node id is a node id** (non-empty, not a reserved `~` root).
 //! - **A body a node newly names is a body document** (`chapter:` / `note:` / `node:`)
 //!   **this book may name**: the caller says which bodies belong to another book (the
@@ -56,6 +59,8 @@ pub enum PushRefusal {
     MissingParent { node: String, parent: String },
     /// A freshly written trash `loc` without a `took` naming the node.
     TrashWithoutTook(String),
+    /// A node's `took` changed without a delete of it in the same push.
+    TookWithoutDelete(String),
     /// A node newly names something that is not a body document.
     NotABody { node: String, body: String },
     /// A node newly names a body another book owns.
@@ -75,6 +80,9 @@ impl fmt::Display for PushRefusal {
             }
             PushRefusal::TrashWithoutTook(id) => {
                 write!(f, "node {id}: deleted without recording what the delete took")
+            }
+            PushRefusal::TookWithoutDelete(id) => {
+                write!(f, "node {id}: what its delete took was rewritten without a delete")
             }
             PushRefusal::NotABody { node, body } => {
                 write!(f, "node {node}: {body:?} is not a body document")
@@ -179,6 +187,7 @@ pub fn check_push(
             }
         }
         let mut trashed = false;
+        let moved = !fresh.is_empty();
         for raw in fresh {
             match Loc::from_json(raw) {
                 None => refusals.push(PushRefusal::UnreadableLoc(id.clone())),
@@ -198,10 +207,19 @@ pub fn check_push(
                 }
             }
         }
+        let took = get_obj(after, &nodes_obj, id).and_then(|obj| read_took(after, &obj));
         if trashed {
-            let took = get_obj(after, &nodes_obj, id).and_then(|obj| read_took(after, &obj));
-            if !took.is_some_and(|t: BTreeSet<NodeId>| t.contains(id.as_str())) {
+            if !took.as_ref().is_some_and(|t: &BTreeSet<NodeId>| t.contains(id.as_str())) {
                 refusals.push(PushRefusal::TrashWithoutTook(id.clone()));
+            }
+        } else if was.is_some() && !moved {
+            // A push that writes no location for the node did not delete it (a delete
+            // and a restore in one push writes one), so it has no business with `took`.
+            let took_before = get_obj(before, &ROOT, "nodes")
+                .and_then(|n| get_obj(before, &n, id))
+                .and_then(|obj| read_took(before, &obj));
+            if took != took_before {
+                refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
         // A body this push newly names.

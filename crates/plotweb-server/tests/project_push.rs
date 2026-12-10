@@ -216,6 +216,26 @@ async fn a_node_naming_another_books_body_is_refused() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A newly named body whose owner record cannot be read is a read error (P2's rule),
+/// not a foreign body: the push answers 500, so the device retries with nothing set
+/// aside, instead of the 409 that makes it replace its copy. Nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_owner_record_is_a_500_never_a_refusal() {
+    let (mut app, book, _, _) = project_book().await;
+    let body = "note:n-unknown-owner".to_string();
+    sync::store_put(app.crdt_dir(), &owners::key(&body), b"{not an owner record").unwrap();
+    assert!(owners::owner(app.crdt_dir(), &body).is_err(), "precondition: unreadable");
+    let before = stored(&app, &book);
+    let mut device = fetch(&mut app, &book).await;
+    let mut r = NodeRecord::new("n-unknown-owner", Kind::Node);
+    r.title = "Unknown owner".into();
+    r.body = Some(body);
+    device.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    let (status, _) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a read error, retryable");
+    assert_eq!(stored(&app, &book), before, "nothing stored");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_or_over_cap_location_is_refused() {
     let (mut app, book, chapters, _) = project_book().await;
@@ -323,4 +343,28 @@ async fn the_frozen_book_is_served_read_only_and_only_for_a_project_book() {
     app.register("intruder", "password123").await;
     let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/frozen-book")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Rollback awareness (P3): a book whose project holds changes `book:` never saw, and
+/// that is no longer flagged, is named loudly at boot; a project that is only its seed
+/// is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unflagged_book_with_project_only_changes_is_warned_about_at_boot() {
+    let (mut app, book, _, _) = project_book().await;
+    // Just the seed: unflagging hides nothing.
+    app.flag_projects("");
+    assert!(!projects::project_moved_past_seed(app.crdt_dir(), &book).unwrap());
+    assert!(projects::rollback_warnings(app.state()).await.is_empty());
+
+    // Flagged again, a device writes through the project; then unflagged.
+    app.flag_projects(&book);
+    let mut device = fetch(&mut app, &book).await;
+    let mut r = NodeRecord::new("n-after-seed", Kind::Node);
+    r.title = "Only in the project".into();
+    device.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    let (status, _) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK);
+    app.flag_projects("");
+    assert!(projects::project_moved_past_seed(app.crdt_dir(), &book).unwrap());
+    assert_eq!(projects::rollback_warnings(app.state()).await, vec![book.clone()]);
 }

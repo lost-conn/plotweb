@@ -305,3 +305,132 @@ test("two devices converge on a structure change", async ({ browser, baseURL }) 
   await expect.poll(() => serverTitles(a.page.request, bookId), { timeout: 30_000 }).toEqual(["From A", "One", "Two"]);
   await returnChrome(a.page).catch(() => {});
 });
+
+/** The server's chapter ids by title (REST). */
+async function chapterIds(request: APIRequestContext, bookId: string): Promise<Record<string, string>> {
+  const list = (await (await request.get(`/api/books/${bookId}/chapters`)).json()) as { id: string; title: string }[];
+  return Object.fromEntries(list.map((c) => [c.title, c.id]));
+}
+
+test("a refused project push still delivers this device's other edits, leaving out only what was refused", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(180_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Refused Push");
+  for (const t of ["One", "Two"]) await addChapter(page, t);
+  projectOn(bookId);
+  await chaptersPane(page, bookId);
+  const ids = await chapterIds(page.request, bookId);
+
+  // Offline: a new chapter and a rename.
+  await goOffline(page);
+  await addChapter(page, "Three");
+  const two = chapterRow(page, "Two");
+  await two.hover();
+  await two.locator(".acts .rinch-action-icon").first().click();
+  const input = page.locator("#chapter-inline-title");
+  await expect(input).toBeFocused();
+  await input.fill("Two, renamed");
+  await input.press("Enter");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["One", "Two, renamed", "Three"]);
+  await page.waitForTimeout(2000);
+
+  // Back online, the server refuses the first push and names the renamed chapter (as it
+  // would a change no correct client makes): only that is left out.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  let refused = false;
+  await page.route(/\/sync\/project:/, async (route) => {
+    if (!refused && route.request().method() === "POST") {
+      refused = true;
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: "invalid_project_write",
+          reason: `node ${ids["Two"]}: a location that does not read`,
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["One", "Two", "Three"]);
+  expect(refused).toBeTruthy();
+  await expect(page.locator(".structure-notice")).toContainText("left out", { timeout: 20_000 });
+  await expect(page.locator(".structure-notice")).toContainText("Two, renamed");
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+});
+
+test("the legacy replay waits for a good project sync and runs once across two tabs", async ({ browser, baseURL }) => {
+  test.setTimeout(240_000);
+  const { page, context } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Two Tabs Replay");
+  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
+  await expect.poll(() => serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+  // Offline in book: mode, a reorder this device never sent.
+  await goOffline(page);
+  await dragChapter(page, "Three", "One");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
+  await page.waitForTimeout(2000);
+
+  // The book becomes a project. With project sync still unreachable the replay does
+  // not run (there is no good sync to plan against or confirm it by).
+  projectOn(bookId);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.route(/\/sync\/(book|project):/, (route) => route.abort());
+  await page.reload();
+  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+  await page.waitForTimeout(5000);
+  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+  // Two tabs of this device (one local store) come online together.
+  const second = await context.newPage();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.route(/\/sync\/book:/, (route) => route.abort());
+  await second.route(/\/sync\/book:/, (route) => route.abort());
+  await Promise.all([page.reload(), second.goto(`/book/${bookId}`)]);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+  await expect.poll(() => chapterPaneTitles(second), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+  // Once: nothing doubled, nothing to report.
+  await page.waitForTimeout(5000);
+  expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Two"]);
+  await expect(page.locator(".structure-notice")).toHaveCount(0);
+  await expect(second.locator(".structure-notice")).toHaveCount(0);
+});
+
+test("a book moved back off its project while this device holds unsent project changes says so", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(180_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Rolled Back");
+  for (const t of ["One", "Two"]) await addChapter(page, t);
+  projectOn(bookId);
+  await chaptersPane(page, bookId);
+  expect(await bookModel(page.request, bookId)).toBe("project");
+
+  // Offline: a project change the server never sees.
+  await goOffline(page);
+  await dragChapter(page, "Two", "One");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
+  await page.waitForTimeout(2000);
+
+  // The server is rolled back (the book unflagged). Back online, the project is no
+  // longer served: never a quiet drop.
+  projectsOff();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 45_000 });
+  await expect(page.locator(".structure-notice")).toContainText("kept on this device");
+
+  // And on the next open (now served from book:), still said.
+  await page.reload();
+  expect(await bookModel(page.request, bookId)).toBe("book");
+  await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 30_000 });
+});

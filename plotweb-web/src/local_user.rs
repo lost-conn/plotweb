@@ -403,6 +403,7 @@ pub fn project_books(store: AppStore) {
             } else {
                 // Cached-only (offline): render from the subset the doc holds.
                 let cut_over = crate::sync::book_is_cut_over(&e.id);
+                let is_project = crate::sync::book_is_project(&e.id);
                 out.push(Book {
                     id: e.id,
                     title: e.title,
@@ -419,8 +420,13 @@ pub fn project_books(store: AppStore) {
                     cutover: cut_over,
                     calendar: None,
                     span_rule: None,
-                    // Same: corrected when the book itself is fetched.
-                    model: Default::default(),
+                    // What the server said last time (`_model/…`); corrected when the
+                    // book itself is fetched.
+                    model: if is_project {
+                        plotweb_common::StructureModel::Project
+                    } else {
+                        Default::default()
+                    },
                 });
             }
         }

@@ -204,6 +204,10 @@ struct Inner {
     /// Writes spawned and not yet finished, and a wake-up for [`DeviceTracker::settle`].
     inflight: AtomicUsize,
     settled: tokio::sync::Notify,
+    /// Held across one write's count, eviction and insert ([`make_room`] and the upsert),
+    /// so two writes near the cap cannot both count 49 and leave 51 rows. Writes are
+    /// throttled to one a minute per device, so one lock for the process costs nothing.
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 /// One device row to upsert, owned so it can move into the write task.
@@ -243,6 +247,7 @@ impl DeviceTracker {
                 writes: AtomicU64::new(0),
                 inflight: AtomicUsize::new(0),
                 settled: tokio::sync::Notify::new(),
+                write_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -395,6 +400,7 @@ impl DeviceTracker {
             user_agent,
             retire,
         } = w;
+        let _serial = self.inner.write_lock.lock().await;
         if let Err(e) = make_room(db, &user_id, &device_id).await {
             eprintln!("[devices] could not make room for {device_id}: {e}");
         }

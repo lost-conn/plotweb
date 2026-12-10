@@ -660,43 +660,286 @@ pub(crate) fn persist_project(book_id: &str) {
 }
 
 /// Replace the open project with the server's canonical copy (a 409: the server
-/// refused what this device pushed, or the histories are unrelated). This device's copy
-/// is kept as a rescued copy first, unless it adds nothing.
-pub(crate) fn install_server_project(book_id: &str, bytes: &[u8]) -> bool {
+/// refused what this device pushed, or the histories are unrelated), then carry this
+/// device's own structure work onto it again ([`rescue_onto`]): only what conflicts, or
+/// what the server named in its refusal (`reason`), is left out, and the notice lists
+/// it. This device's whole copy is kept as a rescued copy first, unless it adds nothing.
+pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) -> bool {
     let Ok(fresh) = Project::load(bytes) else {
         log::warn!("sync project:{book_id}: canonical copy did not load");
         return false;
     };
-    BOOK.with(|b| {
+    let installed = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut() else { return false };
         if state.book_id != book_id {
             return false;
         }
         let Mode::Project(project) = &mut state.mode else { return false };
-        let ours = project.save();
         let doc_id = format!("project:{book_id}");
         if crate::local_store::adds_nothing(project.doc(), fresh.doc()) {
             log::info!("local-first: {doc_id}: this device's copy adds nothing; not keeping it");
+            *project = fresh;
         } else {
-            crate::local_store::spawn(async move {
-                if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
-                    log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
+            let ours = project.save();
+            crate::local_store::spawn({
+                let doc_id = doc_id.clone();
+                async move {
+                    if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
+                        log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
+                    }
                 }
             });
-            // The server refused this device's copy (or it shares no history with the
-            // server's): never silent.
-            notice(
-                "Some changes to this book's chapters or notes could not be synced (the book \
-                 changed on another device) and were set aside; this device keeps a copy. \
-                 Try them again now that it has synced.",
-            );
+            let refused = RESCUES.with(|r| {
+                let mut map = r.borrow_mut();
+                let entry = map.entry(book_id.to_string()).or_default();
+                entry.0 += 1;
+                entry.1.extend(refused_nodes(reason));
+                (entry.0 <= MAX_RESCUES).then(|| entry.1.clone())
+            });
+            let rescued = match &refused {
+                Some(refused) => Project::load(bytes)
+                    .map_err(|e| e.to_string())
+                    .and_then(|copy| rescue_onto(project, copy, refused)),
+                None => Err(format!("refused {MAX_RESCUES} times this session")),
+            };
+            match rescued {
+                Ok((carried, dropped)) => {
+                    log::info!(
+                        "local-first: {doc_id}: refused; carried this device's work onto the \
+                         server's copy ({} item(s) left out)",
+                        dropped.len()
+                    );
+                    for d in &dropped {
+                        log::info!("local-first: {doc_id}: left out: {d}");
+                    }
+                    *project = carried;
+                    if let Some(first) = dropped.first() {
+                        let more = match dropped.len() {
+                            1 => String::new(),
+                            n => format!(" (and {} more)", n - 1),
+                        };
+                        notice(format!(
+                            "Some changes to this book's chapters or notes could not be synced and \
+                             were left out: {first}{more}. Everything else was kept, and this \
+                             device keeps a copy of how it was."
+                        ));
+                    }
+                }
+                Err(why) => {
+                    log::warn!("local-first: {doc_id}: this device's work not carried over: {why}");
+                    *project = fresh;
+                    // Never silent.
+                    notice(
+                        "Some changes to this book's chapters or notes could not be synced (the \
+                         book changed on another device) and were set aside; this device keeps a \
+                         copy. Try them again now that it has synced.",
+                    );
+                }
+            }
         }
-        *project = fresh;
         state.persister.persist(project.save());
         state.doc = shadow_of(project);
         true
-    })
+    });
+    if installed {
+        // A replay waiting for the server's word was refused with the rest.
+        crate::replay::project_replaced(book_id);
+    }
+    installed
+}
+
+/// How many refusals of one book's project this session carries work over from (each
+/// time leaving out what the server named): past this, the copy is set aside whole.
+const MAX_RESCUES: u32 = 3;
+
+thread_local! {
+    /// Per book: refusals so far this session, and every node the server named.
+    static RESCUES: RefCell<HashMap<String, (u32, std::collections::BTreeSet<String>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The node ids a refused push's reason names (`node {id}: …`, `node {id} was …`,
+/// `node {id}'s …`; the server's `PushRefusal` lines, `; `-separated, possibly inside
+/// the `{"error","reason"}` JSON body).
+pub(crate) fn refused_nodes(reason: &str) -> std::collections::BTreeSet<String> {
+    let text = serde_json::from_str::<serde_json::Value>(reason)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
+        .unwrap_or_else(|| reason.to_string());
+    text.split("; ")
+        .filter_map(|part| {
+            let rest = part.trim().strip_prefix("node ")?;
+            let id: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ':' && *c != '\'')
+                .collect();
+            (!id.is_empty()).then_some(id)
+        })
+        .collect()
+}
+
+/// The heads of the history `ours` and `canonical` share: the last state of this
+/// device's copy the server is known to hold (every change both have). Empty when
+/// they share nothing.
+fn shared_heads(ours: &AutoCommit, canonical: &AutoCommit) -> Vec<automerge::ChangeHash> {
+    let mut ours = ours.clone();
+    let canonical = canonical.clone();
+    let shared: Vec<(automerge::ChangeHash, Vec<automerge::ChangeHash>)> = ours
+        .get_changes(&[])
+        .into_iter()
+        .map(|c| (c.hash(), c.deps().to_vec()))
+        .filter(|(h, _)| canonical.get_change_by_hash(h).is_some())
+        .collect();
+    let deps: std::collections::HashSet<automerge::ChangeHash> =
+        shared.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+    let mut heads: Vec<_> = shared.into_iter().map(|(h, _)| h).filter(|h| !deps.contains(h)).collect();
+    heads.sort();
+    heads
+}
+
+/// This device's structure work carried onto the server's copy after a refusal: a
+/// three-way [`plotweb_crdt::project::replay_plan`] of the two copies' legacy views over
+/// the state they last shared (what the server acknowledged), delivered as one legacy
+/// edit on `fresh`. Left out, each with one plain line: what changed on both sides
+/// (theirs kept), what the server's refusal named (`refused`: theirs kept), and a re-add
+/// of a node `fresh` already has, live or in its trash (never brought back from it).
+///
+/// `Err` when the copies share no history (nothing to diff against) or the edit cannot
+/// be made: the caller then sets the whole copy aside, as before.
+pub(crate) fn rescue_onto(
+    ours: &Project,
+    mut fresh: Project,
+    refused: &std::collections::BTreeSet<String>,
+) -> Result<(Project, Vec<String>), String> {
+    let shared = shared_heads(ours.doc(), fresh.doc());
+    if shared.is_empty() {
+        return Err("this device's copy shares no history with the server's".into());
+    }
+    let mut ours_doc = ours.doc().clone();
+    let mut base_doc = ours_doc.fork_at(&shared).map_err(|e| format!("fork at the shared state: {e}"))?;
+    let base = Project::load(&base_doc.save())
+        .map(|p| legacy_view(&p))
+        .map_err(|e| format!("the shared state does not read: {e}"))?;
+    let theirs = legacy_view(&fresh);
+    let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
+    let mut dropped = std::mem::take(&mut plan.conflicts);
+    dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
+    dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
+    if plan.after != theirs {
+        apply_legacy_edit(&mut fresh, &theirs, &plan.after).map_err(|e| e.to_string())?;
+    }
+    Ok((fresh, dropped))
+}
+
+/// Put back the server's version of every node it refused (`refused`) in `after`: a
+/// refused add is not made again, a refused change keeps theirs.
+fn keep_theirs_for(
+    after: &mut BookStructure,
+    theirs: &BookStructure,
+    refused: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut dropped = Vec::new();
+    for id in refused {
+        let ours_ch = after.chapters.iter().position(|(c, _)| c == id);
+        let theirs_ch = theirs.chapters.iter().find(|(c, _)| c == id);
+        match (ours_ch, theirs_ch) {
+            (Some(i), None) => {
+                let (_, title) = after.chapters.remove(i);
+                dropped.push(format!("the chapter \"{title}\" (the server refused it)"));
+            }
+            (Some(i), Some((_, title))) if &after.chapters[i].1 != title => {
+                let ours = std::mem::replace(&mut after.chapters[i].1, title.clone());
+                dropped.push(format!(
+                    "renaming the chapter \"{title}\" to \"{ours}\" (the server refused it)"
+                ));
+            }
+            // A refused removal: the chapter stays where the server has it.
+            (None, Some((_, title))) => {
+                let at = theirs.chapters.iter().position(|(c, _)| c == id).unwrap_or(0);
+                after.chapters.insert(at.min(after.chapters.len()), (id.clone(), title.clone()));
+                dropped.push(format!("removing the chapter \"{title}\" (the server refused it)"));
+            }
+            _ => {}
+        }
+        match (after.note_titles.get(id).cloned(), theirs.note_titles.get(id)) {
+            (Some(title), None) => {
+                drop_note(after, id);
+                dropped.push(format!("the note \"{title}\" (the server refused it)"));
+            }
+            // A refused removal: the note stays, under its parent on the server.
+            (None, Some(title)) => {
+                let parent = theirs
+                    .children
+                    .iter()
+                    .find(|(_, kids)| kids.iter().any(|k| k == id))
+                    .map(|(p, _)| p.clone())
+                    .filter(|p| after.has_note(p));
+                after.add_note(id, title, parent.as_deref(), theirs.note_colors.get(id).map(String::as_str));
+                dropped.push(format!("removing the note \"{title}\" (the server refused it)"));
+            }
+            (Some(ours_title), Some(title)) => {
+                let colour = theirs.note_colors.get(id).cloned();
+                if &ours_title != title || after.note_colors.get(id) != colour.as_ref() {
+                    after.note_titles.insert(id.clone(), title.clone());
+                    match colour {
+                        Some(c) => after.note_colors.insert(id.clone(), c),
+                        None => after.note_colors.remove(id),
+                    };
+                    dropped.push(format!("a change to the note \"{title}\" (the server refused it)"));
+                }
+            }
+            _ => {}
+        }
+    }
+    dropped
+}
+
+/// Leave out of `after` every chapter or note it adds (absent from `theirs`) whose node
+/// the project already has (`existing`, trash included): a re-add is never a restore.
+/// One line per node left out. Used by the legacy replay (a second replay of the same
+/// work) and the rescue after a refusal.
+pub(crate) fn skip_existing_adds(
+    existing: &std::collections::BTreeSet<String>,
+    theirs: &BookStructure,
+    after: &mut BookStructure,
+) -> Vec<String> {
+    let mut skipped = Vec::new();
+    let re_added: Vec<(String, String)> = after
+        .chapters
+        .iter()
+        .filter(|(c, _)| existing.contains(c) && !theirs.chapters.iter().any(|(t, _)| t == c))
+        .cloned()
+        .collect();
+    for (id, title) in re_added {
+        after.chapters.retain(|(c, _)| c != &id);
+        skipped.push(format!(
+            "the chapter \"{title}\" is already in this book (or its trash), so it was not added again"
+        ));
+    }
+    let re_added: Vec<(String, String)> = after
+        .note_titles
+        .iter()
+        .filter(|(n, _)| existing.contains(*n) && !theirs.note_titles.contains_key(*n))
+        .map(|(n, t)| (n.clone(), t.clone()))
+        .collect();
+    for (id, title) in re_added {
+        drop_note(after, &id);
+        skipped.push(format!(
+            "the note \"{title}\" is already in this book (or its trash), so it was not added again"
+        ));
+    }
+    skipped
+}
+
+/// Remove one note from `structure`, lifting its children to the top level first (they
+/// may be work of their own).
+fn drop_note(structure: &mut BookStructure, id: &str) {
+    for child in structure.children.get(id).cloned().unwrap_or_default() {
+        let end = structure.root_order.len();
+        let _ = structure.move_note(&child, None, end);
+    }
+    structure.remove_note_subtree(id);
 }
 
 /// Whether the open project names the body `doc_id` (`chapter:` / `note:`) — a body the
@@ -710,6 +953,36 @@ pub(crate) fn project_names_body(book_id: &str, doc_id: &str) -> bool {
         return view.note_titles.contains_key(id);
     }
     false
+}
+
+/// Every node id the open project holds, trash included (`None`: not open as a
+/// project).
+pub(crate) fn project_node_ids(book_id: &str) -> Option<std::collections::BTreeSet<String>> {
+    with_open_project(book_id, |p| p.node_ids())
+}
+
+/// The open project's heads (`None`: not open as a project).
+pub(crate) fn project_heads(book_id: &str) -> Option<Vec<automerge::ChangeHash>> {
+    with_open_project(book_id, |p| p.doc().clone().get_heads())
+}
+
+/// Whether the open project holds every change in `heads` (`None`: not open).
+pub(crate) fn project_contains(book_id: &str, heads: &[automerge::ChangeHash]) -> Option<bool> {
+    with_open_project(book_id, |p| {
+        let doc = p.doc();
+        heads.iter().all(|h| doc.get_change_by_hash(h).is_some())
+    })
+}
+
+fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R) -> Option<R> {
+    BOOK.with(|b| {
+        let slot = b.borrow();
+        let state = slot.as_ref().filter(|s| s.book_id == book_id)?;
+        match &state.mode {
+            Mode::Project(project) => Some(f(project)),
+            _ => None,
+        }
+    })
 }
 
 /// The open project's legacy view, if `book_id` is open in project mode.
@@ -806,6 +1079,22 @@ pub fn enter(
     // Before anything is registered: whether this book is cut over is what decides
     // whether sync carries it, and this REST payload is the server's answer.
     crate::sync::note_cutover(&book_id, book.cutover, store.clone());
+    crate::sync::note_model(&book_id, book.model.is_project());
+    // Served from its book: document, but this device holds project changes the server
+    // never confirmed (the book was moved back while they were unsent): say so, and keep
+    // the local project exactly as it is.
+    if !book.model.is_project() && crate::client_id::speaks_projects() {
+        let label = format!("project:{book_id}");
+        let open = book_id.clone();
+        spawn(async move {
+            // Still this book's page (its `book:` document may not be loaded yet).
+            if let Ok(true) = crate::local_store::is_unsent(&label).await
+                && store.current_book.get().is_some_and(|b| b.id == open)
+            {
+                notice(crate::sync::ROLLBACK_UNSENT_NOTICE);
+            }
+        });
+    }
     // Served from its project (phase P): open that, never this book's `book:` document.
     // A build told to speak an older schema (a test override) behaves as that build
     // did, and never opens a project document.
@@ -960,8 +1249,9 @@ fn open_project(book_id: String, mut project: Project, ds: DocStore, chapters: V
         });
     });
     project_into(store);
+    // The legacy replay starts after this book's first successful project sync
+    // (`crate::replay::project_synced`).
     crate::sync::register_book(&book_id, store);
-    crate::replay::start(&book_id);
 }
 
 fn open_waiting(
@@ -2558,5 +2848,90 @@ mod tests {
             _ => panic!("a non-flat project refuses legacy edits"),
         }
         assert_eq!(project.save(), before, "rolled back");
+    }
+
+    /// The server's copy and a device copy that both start from it.
+    fn server_and_device() -> (Project, Project) {
+        let mut server = sample_project();
+        let device = Project::load(&server.save()).unwrap();
+        (server, device)
+    }
+
+    fn rename_chapter(p: &mut Project, id: &str, title: &str) {
+        let before = legacy_view(p);
+        let mut after = before.clone();
+        for (c, t) in after.chapters.iter_mut() {
+            if c == id {
+                *t = title.to_string();
+            }
+        }
+        apply_legacy_edit(p, &before, &after).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_of_one_bad_change_still_delivers_the_devices_other_edits() {
+        let (mut server, mut device) = server_and_device();
+        // Good work: a rename, a new note.
+        rename_chapter(&mut device, "c1", "One, renamed here");
+        let before = legacy_view(&device);
+        let mut after = before.clone();
+        after.add_note("n-new", "Made here", None, None);
+        apply_legacy_edit(&mut device, &before, &after).unwrap();
+        // And one change no correct client makes (a node key deleted).
+        let nodes = match device.doc().get(&ROOT, "nodes").unwrap() {
+            Some((_, id)) => id,
+            None => panic!("nodes"),
+        };
+        device.doc_mut().delete(&nodes, "c2").unwrap();
+        let refused = refused_nodes(
+            r#"{"error":"invalid_project_write","reason":"node c2 was deleted (nodes are never deleted)"}"#,
+        );
+        assert_eq!(refused, std::iter::once("c2".to_string()).collect());
+
+        let fresh = Project::load(&server.save()).unwrap();
+        let (carried, dropped) = rescue_onto(&device, fresh, &refused).unwrap();
+        let view = legacy_view(&carried);
+        assert_eq!(view.chapters[0], ("c1".to_string(), "One, renamed here".to_string()));
+        assert_eq!(view.note_titles.get("n-new").map(String::as_str), Some("Made here"));
+        assert!(view.chapters.iter().any(|(c, _)| c == "c2"), "the bad delete is not carried");
+        assert_eq!(dropped.len(), 1, "only the refused change is left out: {dropped:?}");
+        // What it pushes now passes the server's checks.
+        let stored = Project::load(&server.save()).unwrap();
+        plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+    }
+
+    #[test]
+    fn a_rescue_leaves_out_only_what_genuinely_conflicts() {
+        let (mut server, mut device) = server_and_device();
+        rename_chapter(&mut server, "c1", "Theirs");
+        rename_chapter(&mut device, "c1", "Ours");
+        rename_chapter(&mut device, "c2", "Two, ours");
+        let fresh = Project::load(&server.save()).unwrap();
+        let (carried, dropped) = rescue_onto(&device, fresh, &Default::default()).unwrap();
+        let view = legacy_view(&carried);
+        assert_eq!(view.chapters[0].1, "Theirs", "a conflict keeps the server's version");
+        assert_eq!(view.chapters[1].1, "Two, ours", "the rest still lands");
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
+    fn a_re_add_of_a_trashed_node_is_skipped_and_never_restored() {
+        let (mut server, _) = server_and_device();
+        // Someone deleted chapter c2 and note n2; a replay then "adds" both again.
+        server.delete_subtree(&plotweb_common::tree::NodeId::from("c2")).unwrap();
+        server.delete_subtree(&plotweb_common::tree::NodeId::from("n2")).unwrap();
+        let theirs = legacy_view(&server);
+        let mut after = theirs.clone();
+        after.chapters.push(("c2".into(), "Two".into()));
+        after.add_note("n2", "Hero", Some("n1"), None);
+        after.add_note("n-fresh", "Genuinely new", None, None);
+        let skipped = skip_existing_adds(&server.node_ids(), &theirs, &mut after);
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(!after.chapters.iter().any(|(c, _)| c == "c2"));
+        assert!(!after.note_titles.contains_key("n2"));
+        assert!(after.note_titles.contains_key("n-fresh"), "a new note still lands");
+        apply_legacy_edit(&mut server, &theirs, &after).unwrap();
+        let tree = server.tree();
+        assert!(tree.is_deleted("c2") && tree.is_deleted("n2"), "still in the trash");
     }
 }

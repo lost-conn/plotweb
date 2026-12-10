@@ -837,6 +837,57 @@ pub async fn boot(state: &AppState) -> BootSummary {
     s
 }
 
+// ── Rollback awareness (P3) ─────────────────────────────────────────────────
+
+/// Whether `book_id`'s stored project holds any change besides its seed: a write made
+/// through the project (a device push, or a REST edit served by the adapter) that
+/// `book:` never saw. `Ok(false)` when there is no project.
+pub fn project_moved_past_seed(crdt_dir: &Path, book_id: &str) -> Result<bool, String> {
+    let doc = doc_id(book_id);
+    let Some(bytes) = crate::sync::canonical_snapshot(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))? else {
+        return Ok(false);
+    };
+    let mut project =
+        automerge::AutoCommit::load(&bytes).map_err(|e| format!("{doc}: unreadable: {e}"))?;
+    let seed = plotweb_crdt::project::seed_actor(book_id);
+    Ok(project.get_changes(&[]).iter().any(|c| c.actor_id() != &seed))
+}
+
+/// Every book that has a project with changes newer than `book:` but is **not**
+/// flagged: the P4 rollback ("redeploy with the flag empty") would hide those changes.
+/// Logged loudly at boot, flagged or not, so a rollback never hides them quietly. Read
+/// only; returns the books warned about.
+pub async fn rollback_warnings(state: &AppState) -> Vec<String> {
+    let mut warned = Vec::new();
+    for book_id in all_book_ids(state).await {
+        if state.projects.is_flagged(&book_id) {
+            continue;
+        }
+        let crdt_dir = state.crdt_dir.clone();
+        let book = book_id.clone();
+        let moved = tokio::task::spawn_blocking(move || project_moved_past_seed(&crdt_dir, &book)).await;
+        match moved {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => {
+                eprintln!(
+                    "[projects] book {book_id}: has a project with changes newer than book: and is NOT \
+                     flagged — rollback hides them; fold back before unflagging"
+                );
+                warned.push(book_id);
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[projects] book {book_id}: is NOT flagged and its project cannot be read ({e}); \
+                     it may hold changes book: lacks — check before unflagging"
+                );
+                warned.push(book_id);
+            }
+            Err(e) => eprintln!("[projects] book {book_id}: rollback check failed: {e}"),
+        }
+    }
+    warned
+}
+
 // ── Audit (read-only) ───────────────────────────────────────────────────────
 
 /// Counts from [`audit`].

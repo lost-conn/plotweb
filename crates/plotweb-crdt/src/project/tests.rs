@@ -1637,6 +1637,16 @@ fn an_old_unreadable_loc_is_not_held_against_a_later_push() {
 }
 
 #[test]
+fn took_is_written_only_by_a_delete() {
+    // A took rewritten (or added) on a node this push does not delete: refused.
+    let r = pushed(|p| {
+        let obj = node_obj_of(p, "n1");
+        p.doc_mut().put(&obj, "took", r#"["n1","n2"]"#).unwrap();
+    });
+    assert_eq!(r, Err(vec![PushRefusal::TookWithoutDelete("n1".into())]));
+}
+
+#[test]
 fn a_delete_must_record_what_it_took() {
     let bare_trash = |p: &mut Project| {
         let loc = Loc {

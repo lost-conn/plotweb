@@ -581,16 +581,31 @@ async fn run_round(
         let book = book.unwrap_or_default();
         let owners_dir = crdt_dir.clone();
         sync::sync_round_checked(&crdt_dir, &doc_id_owned, &doc_type, &body, |before, after| {
-            plotweb_crdt::project::check_push(before, after, |body| {
-                crate::owners::ownership(&owners_dir, body, &book)
-                    != crate::owners::Ownership::Mine
-            })
-            .map_err(|refusals| {
-                refusals
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
+            // An owner record that cannot be read is a read error (P2's rule), never
+            // "foreign": the round answers 500 and the device retries with nothing set
+            // aside, rather than a 409 that would make it replace its copy.
+            let unreadable = std::cell::RefCell::new(None::<String>);
+            let verdict = plotweb_crdt::project::check_push(before, after, |body| {
+                match crate::owners::ownership(&owners_dir, body, &book) {
+                    crate::owners::Ownership::Mine => false,
+                    crate::owners::Ownership::Foreign => true,
+                    crate::owners::Ownership::Unreadable(e) => {
+                        unreadable.borrow_mut().get_or_insert(format!("{body}: {e}"));
+                        false
+                    }
+                }
+            });
+            if let Some(e) = unreadable.into_inner() {
+                return Err(SyncError::Store(format!("owner record unreadable: {e}")));
+            }
+            verdict.map_err(|refusals| {
+                SyncError::Refused(
+                    refusals
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
             })
         })
     })

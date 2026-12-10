@@ -196,6 +196,7 @@ async fn an_accounts_list_is_capped_and_a_new_device_replaces_the_oldest() {
         let r = app.get("/api/books").await;
         assert_eq!(r.status, StatusCode::OK, "never rejected, however many devices");
     }
+    app.state().devices.settle().await;
     let list = devices(&mut app).await;
     assert_eq!(list.len(), cap, "{} rows", list.len());
     let last = format!("dev-{:04}", cap - 1);
