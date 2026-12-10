@@ -33,6 +33,10 @@ rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
 # projected back to text without an editor attached (`local_store::project_rescue` — the
 # viewer that shows an author what this device kept). Cross-platform, so shared.
 rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
+# The same yrs rinch-editor-collab builds on (locked to one version), read directly so a
+# *closed* body's stored document can be delivered without an editor (`sync::headless`):
+# its state vector, and the diff a peer lacks. Nothing is ever written back with it.
+yrs = "0.27"
 # Hand-projected `book:` structure doc (chapter order/titles, notes tree, meta).
 # Already in the tree transitively (rinch-editor-collab / rinch-web `collaboration`);
 # named directly so `local_book.rs` can build/read a plain Automerge doc. On wasm the

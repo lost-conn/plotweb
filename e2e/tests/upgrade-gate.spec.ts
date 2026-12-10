@@ -7,6 +7,7 @@ import {
   openChapter,
   openSettings,
   registerNewUser,
+  returnChrome,
   typeInEditor,
 } from "./helpers";
 
@@ -145,5 +146,53 @@ test.describe("on a cut-over server", () => {
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
       .toContain("Written while held.");
     await expect(page.locator(".upgrade-banner")).toHaveCount(0);
+  });
+
+  test("a held edit to a chapter that is closed reaches the server after the update, and no sweep fetches over it", async ({
+    browser,
+    baseURL,
+  }) => {
+    // Past one sweep interval (60s) after the reload, plus the setup.
+    test.setTimeout(240_000);
+    gateOff();
+
+    const page = await openSyncingDevice(browser, baseURL!);
+    await registerNewUser(page);
+    const bookId = await createBook(page, "Closed Held Chapter");
+    await addChapter(page, "Alpha");
+    await addChapter(page, "Beta");
+    await openChapter(page, "Alpha");
+    await typeInEditor(page, "Alpha before.");
+    await expect
+      .poll(() => chapterContent(page.request, bookId, "Alpha"), { timeout: 30_000 })
+      .toContain("Alpha before.");
+
+    // Held: edit Alpha, then leave it for Beta. Alpha's edit now lives only on this
+    // device, with no editor open to carry it.
+    gateOn(bookId);
+    await typeInEditor(page, " Alpha while held.");
+    await expect(page.locator(".upgrade-banner")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".save-indicator")).toHaveText("Saved on this device", {
+      timeout: 15_000,
+    });
+    await returnChrome(page);
+    await openChapter(page, "Beta");
+    expect(await chapterContent(page.request, bookId, "Alpha")).not.toContain("Alpha while held.");
+
+    // The update. Alpha is never opened again: delivery on book open has to carry it.
+    gateOff();
+    await page.reload();
+    await openChapter(page, "Beta");
+    await expect
+      .poll(() => chapterContent(page.request, bookId, "Alpha"), { timeout: 30_000 })
+      .toContain("Alpha while held.");
+
+    // Past a sweep: it must not have fetched the server's copy over this device's (and
+    // what it would fetch now contains the held edit anyway).
+    await page.waitForTimeout(65_000);
+    await returnChrome(page);
+    await openChapter(page, "Alpha");
+    await expect(page.locator("#editor-main")).toContainText("Alpha before. Alpha while held.");
+    expect(await chapterContent(page.request, bookId, "Alpha")).toContain("Alpha while held.");
   });
 });

@@ -219,6 +219,11 @@ struct Entry {
     /// cycle that ends with the server holding everything clears the document from
     /// the unsent set only if no edit has landed since — see [`confirm_sent`].
     sent_seq: u64,
+    /// Which cycle (or registration) is current. Every reply carries the id it was
+    /// sent under and is ignored once this has moved on ([`superseded`]): a document
+    /// re-registered mid-cycle gets a fresh `Entry` and `sent_seq`, and a late reply
+    /// from the cycle it replaced must not confirm, finish or re-arm the new one.
+    cycle: u64,
 }
 
 impl Entry {
@@ -232,6 +237,7 @@ impl Entry {
             armed_delay_ms: 0,
             timer: None,
             sent_seq: 0,
+            cycle: next_cycle(),
         }
     }
 }
@@ -242,6 +248,42 @@ thread_local! {
     static ENGINE: RefCell<HashMap<String, Entry>> = RefCell::new(HashMap::new());
     /// The app store, for re-projecting merged changes. Set on first registration.
     static STORE: RefCell<Option<AppStore>> = const { RefCell::new(None) };
+    /// Source of [`Entry::cycle`] ids; never reused within a session.
+    static CYCLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn next_cycle() -> u64 {
+    CYCLE.with(|c| {
+        let next = c.get() + 1;
+        c.set(next);
+        next
+    })
+}
+
+/// The id of `label`'s current cycle (0 when it is not registered).
+fn cycle_of(label: &str) -> u64 {
+    ENGINE.with(|e| e.borrow().get(label).map_or(0, |entry| entry.cycle))
+}
+
+/// Whether a reply sent under cycle `cycle` arrived too late to act on: its document
+/// was dropped, or re-registered, or began another cycle since. Such a reply changes
+/// nothing for the entry now standing — except a `426`, which is a fact about the
+/// whole book whoever asked, so `book` is held anyway (a body dropped mid-request
+/// would otherwise leave nothing registered to carry the hold).
+fn superseded(label: &str, cycle: u64, book: Option<&str>, err: Option<&BinError>) -> bool {
+    let current = ENGINE.with(|e| {
+        e.borrow()
+            .get(label)
+            .is_some_and(|entry| entry.cycle == cycle)
+    });
+    if current {
+        return false;
+    }
+    if let (Some(book), Some(Reaction::Hold(required))) = (book, err.map(react)) {
+        hold_book(book, required);
+    }
+    log::debug!("sync {label}: ignoring a reply from a superseded cycle");
+    true
 }
 
 // ── Whether sync runs, and for which documents ───────────────────────────────
@@ -399,6 +441,12 @@ pub fn register_book(book_id: &str, store: AppStore) {
     }
     register(Doc::Book(book_id.to_string()), store.clone());
     arm_sweep(book_id);
+    // Bodies edited in an earlier session (or while held) and closed since have nothing
+    // else to carry them; send them now rather than at the first sweep. Before the
+    // unsent set is loaded, `hydrate_unsent` does this when it finishes.
+    if unsent_hydrated() {
+        deliver_unsent(book_id);
+    }
     if let Some(user_id) = crate::local_user::open_user_id() {
         let label = format!("user:{user_id}");
         if !ENGINE.with(|e| e.borrow().contains_key(&label)) {
@@ -557,68 +605,88 @@ fn exchange_body(label: String, doc: Doc) {
 
     let update_url = format!("{}/update", doc.url());
     let exchange_url = doc.url();
-    send_post(&exchange_url, state_vector, move |result| match result {
-        Ok(framed) => {
-            let Some((diff, server_state_vector)) = unframe(&framed) else {
-                log::warn!("sync {label}: malformed exchange reply");
-                finish(&label, false);
-                return;
-            };
+    let cycle = cycle_of(&label);
+    let book = doc.book_id().map(str::to_string);
+    send_post(&exchange_url, state_vector, move |result| {
+        if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            return;
+        }
+        match result {
+            Ok(framed) => {
+                let Some((diff, server_state_vector)) = unframe(&framed) else {
+                    log::warn!("sync {label}: malformed exchange reply");
+                    finish(&label, false);
+                    return;
+                };
 
-            // Apply what we lack, through the attached session so the editor and the
-            // CRDT stay in step.
-            if !diff.is_empty() {
-                let applied = crate::local_store::with_body_session(&doc_id, |s| {
-                    s.handle.collab_receive(&diff)
+                // Apply what we lack, through the attached session so the editor and the
+                // CRDT stay in step.
+                if !diff.is_empty() {
+                    let applied = crate::local_store::with_body_session(&doc_id, |s| {
+                        s.handle.collab_receive(&diff)
+                    });
+                    if applied == Some(true) {
+                        let doc_id = doc_id.clone();
+                        crate::local_store::spawn(async move {
+                            if let Err(e) = crate::local_store::republish_body(&doc_id).await {
+                                log::warn!("sync {doc_id}: republish failed: {e}");
+                            }
+                        });
+                    }
+                }
+
+                // Send back what the server lacks. `collab_sync_diff` is a pure read: it
+                // broadcasts nothing and leaves the local delta stream untouched.
+                let ours = crate::local_store::with_body_session(&doc_id, |s| {
+                    s.handle.collab_sync_diff(&server_state_vector)
                 });
-                if applied == Some(true) {
-                    let doc_id = doc_id.clone();
-                    crate::local_store::spawn(async move {
-                        if let Err(e) = crate::local_store::republish_body(&doc_id).await {
-                            log::warn!("sync {doc_id}: republish failed: {e}");
-                        }
-                    });
+                match ours {
+                    // The book was held while the exchange was in flight: send nothing more.
+                    _ if is_held_label(&label) => {}
+                    Some(Some(update)) if !update.is_empty() => {
+                        let book = book.clone();
+                        send_post(&update_url, update, move |result| match result {
+                            Ok(_) => update_acknowledged(&label, cycle),
+                            Err(e) => {
+                                if !superseded(&label, cycle, book.as_deref(), Some(&e)) {
+                                    fail(&label, &e);
+                                }
+                            }
+                        });
+                    }
+                    // The server already holds everything we have.
+                    Some(Some(_)) => {
+                        confirm_sent(&label);
+                        finish(&label, true);
+                    }
+                    // The diff could not be computed, or the body closed under us: nothing
+                    // was confirmed, so whatever is unsent stays counted.
+                    _ => finish(&label, true),
                 }
             }
-
-            // Send back what the server lacks. `collab_sync_diff` is a pure read: it
-            // broadcasts nothing and leaves the local delta stream untouched.
-            let ours = crate::local_store::with_body_session(&doc_id, |s| {
-                s.handle.collab_sync_diff(&server_state_vector)
-            });
-            match ours {
-                // The book was held while the exchange was in flight: send nothing more.
-                _ if is_held_label(&label) => {}
-                Some(Some(update)) if !update.is_empty() => {
-                    send_post(&update_url, update, move |result| match result {
-                        Ok(_) => {
-                            confirm_sent(&label);
-                            finish(&label, true);
-                        }
-                        Err(e) => fail(&label, &e),
-                    });
-                }
-                // The server already holds everything we have.
-                Some(Some(_)) => {
-                    confirm_sent(&label);
-                    finish(&label, true);
-                }
-                // The diff could not be computed, or the body closed under us: nothing
-                // was confirmed, so whatever is unsent stays counted.
-                _ => finish(&label, true),
+            // The server can see, from the documents themselves, that ours descends from
+            // nothing it holds — merging would concatenate rather than converge. Replace
+            // ours with the canonical copy. This is authoritative where the local
+            // provenance flag is only a memory: after a reconcile resolves a document in
+            // git's favour, our flag still says "synced" and would be wrong.
+            Err(e) if react(&e) == Reaction::Conflict => {
+                log::info!("sync {label}: unrelated to the canonical document; replacing ours");
+                take_server_body(label, doc, doc_id);
             }
+            Err(e) => fail(&label, &e),
         }
-        // The server can see, from the documents themselves, that ours descends from
-        // nothing it holds — merging would concatenate rather than converge. Replace
-        // ours with the canonical copy. This is authoritative where the local
-        // provenance flag is only a memory: after a reconcile resolves a document in
-        // git's favour, our flag still says "synced" and would be wrong.
-        Err(e) if react(&e) == Reaction::Conflict => {
-            log::info!("sync {label}: unrelated to the canonical document; replacing ours");
-            take_server_body(label, doc, doc_id);
-        }
-        Err(e) => fail(&label, &e),
     });
+}
+
+/// The server took this cycle's update: it now holds everything this document had
+/// when the cycle began. A reply from a cycle that has since been replaced confirms
+/// nothing — the entry standing now snapshotted its own `sent_seq`.
+fn update_acknowledged(label: &str, cycle: u64) {
+    if superseded(label, cycle, None, None) {
+        return;
+    }
+    confirm_sent(label);
+    finish(label, true);
 }
 
 /// Split the exchange reply: `[u32 LE length][diff][server state vector]`.
@@ -664,12 +732,23 @@ fn schedule_sweep(book_id: String) {
 
 /// Bring the open book's *unopened* bodies up to date.
 ///
-/// **Pull-only, by construction.** Editing a body requires its editor, so a body no
-/// editor holds cannot be ahead of the server — only behind. That turns the sweep into
-/// a fetch rather than a merge: no protocol, no CRDT library on this side, and no way
-/// for a background pass to disturb what an editor is showing.
+/// A body no editor holds is usually only *behind* the server, and then the sweep is a
+/// plain fetch ([`pull_body`]) that cannot disturb what an editor is showing. But not
+/// always: a body edited while it could not sync — its book held for an upgrade, or the
+/// device offline — and then closed keeps changes the server lacks, with nothing
+/// carrying them. Those are exactly the documents in the unsent set, and fetching one
+/// would install the server's copy over the author's work. So an unsent body is never
+/// pulled: it is delivered instead ([`deliver_body`]), and pulled only once the server
+/// has confirmed it holds everything this device wrote.
+///
+/// Nothing is swept until the unsent set has been read back from storage
+/// ([`hydrate_unsent`]); before that, any body might be one of them.
 fn sweep_book(book_id: String) {
     if book_is_held(&book_id) {
+        return;
+    }
+    if !unsent_hydrated() {
+        log::debug!("sync sweep {book_id}: the unsent set is not loaded yet; skipping");
         return;
     }
     let url = format!("/api/books/{book_id}/sync/heads");
@@ -690,23 +769,51 @@ fn sweep_book(book_id: String) {
                 return;
             }
         };
-        if book_is_held(&book_id) {
-            return;
-        }
-        for (doc_id, fingerprint) in server {
-            if !doc_id.starts_with("chapter:") && !doc_id.starts_with("note:") {
-                continue;
-            }
-            // The open body runs its own exchange.
-            if crate::local_store::body_is_open(&doc_id) {
-                continue;
-            }
-            let Some(fingerprint) = fingerprint.first().cloned() else {
-                continue;
-            };
-            pull_body(doc_id, book_id.clone(), fingerprint);
-        }
+        sweep_heads(&book_id, server);
     });
+}
+
+/// What one sweep does with one body the server lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepAction {
+    /// Not a body, or open (the open body runs its own exchange).
+    Skip,
+    /// Behind the server at most: fetch it if its fingerprint moved.
+    Pull,
+    /// Holds changes the server has not confirmed: send them, never fetch over them.
+    Deliver,
+}
+
+fn sweep_action(doc_id: &str, open: bool, unsent: bool) -> SweepAction {
+    if !doc_id.starts_with("chapter:") && !doc_id.starts_with("note:") {
+        return SweepAction::Skip;
+    }
+    if open {
+        SweepAction::Skip
+    } else if unsent {
+        SweepAction::Deliver
+    } else {
+        SweepAction::Pull
+    }
+}
+
+/// Act on the server's fingerprints for `book_id`'s bodies.
+fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
+    if book_is_held(book_id) {
+        return;
+    }
+    for (doc_id, fingerprint) in server {
+        let open = crate::local_store::body_is_open(&doc_id);
+        match sweep_action(&doc_id, open, has_unsent(&doc_id)) {
+            SweepAction::Skip => {}
+            SweepAction::Deliver => deliver_body(&doc_id, book_id),
+            SweepAction::Pull => {
+                if let Some(fingerprint) = fingerprint.first().cloned() {
+                    pull_body(doc_id, book_id.to_string(), fingerprint);
+                }
+            }
+        }
+    }
 }
 
 /// Fetch a body whose server fingerprint differs from the one we stored.
@@ -720,7 +827,9 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
                 return;
             }
         }
-        if book_is_held(&book_id) {
+        // Checked again here and before installing: a body that joined the unsent set
+        // meanwhile is the author's work, not something to fetch over.
+        if book_is_held(&book_id) || has_unsent(&doc_id) {
             return;
         }
         let url = format!("/api/books/{book_id}/sync/{doc_id}");
@@ -735,6 +844,9 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
                     return;
                 }
             };
+            if book_is_held(&book_id) || has_unsent(&doc_id) {
+                return;
+            }
             crate::local_store::spawn(async move {
                 if let Err(e) =
                     crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint).await
@@ -780,32 +892,41 @@ fn establish_body_provenance(label: String, doc: Doc) {
         return;
     }
     let claim_url = format!("{}/adopt", doc.url());
-    send_post(&claim_url, snapshot, move |result| match result {
-        // The reply says whether ours was adopted; both answers lead to the same
-        // action, so it is not read. See below.
-        Ok(_) => {
-            // Two outcomes, one action. Adopted means ours *is* the canonical copy and
-            // the histories match by construction. Refused means a client already owns
-            // it — and the adopt endpoint's own answer to that is "use the sync protocol
-            // instead", because an exchange merges: anything typed here since the last
-            // push survives it.
-            //
-            // Refusal used to replace our copy with the server's, which threw those
-            // edits away. Every attach re-ran provenance, so switching chapters and
-            // coming back before a push had landed silently lost whatever had been
-            // typed — reported as text vanishing on switching, "even after it says
-            // saved". Replacing is only right when the two share no history at all, and
-            // that is not something to guess: the server detects it from the documents
-            // themselves and answers 409, handled in `exchange_body`.
-            let (label, doc_id) = (label.clone(), doc_id.clone());
-            crate::local_store::spawn(async move {
-                if let Err(e) = crate::local_store::mark_body_shares_server_history(&doc_id).await {
-                    log::warn!("sync {doc_id}: {e}");
-                }
-                start_cycle(&label);
-            });
+    let cycle = cycle_of(&label);
+    let book = doc.book_id().map(str::to_string);
+    send_post(&claim_url, snapshot, move |result| {
+        if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            return;
         }
-        Err(e) => fail(&label, &e),
+        match result {
+            // The reply says whether ours was adopted; both answers lead to the same
+            // action, so it is not read. See below.
+            Ok(_) => {
+                // Two outcomes, one action. Adopted means ours *is* the canonical copy and
+                // the histories match by construction. Refused means a client already owns
+                // it — and the adopt endpoint's own answer to that is "use the sync protocol
+                // instead", because an exchange merges: anything typed here since the last
+                // push survives it.
+                //
+                // Refusal used to replace our copy with the server's, which threw those
+                // edits away. Every attach re-ran provenance, so switching chapters and
+                // coming back before a push had landed silently lost whatever had been
+                // typed — reported as text vanishing on switching, "even after it says
+                // saved". Replacing is only right when the two share no history at all, and
+                // that is not something to guess: the server detects it from the documents
+                // themselves and answers 409, handled in `exchange_body`.
+                let (label, doc_id) = (label.clone(), doc_id.clone());
+                crate::local_store::spawn(async move {
+                    if let Err(e) =
+                        crate::local_store::mark_body_shares_server_history(&doc_id).await
+                    {
+                        log::warn!("sync {doc_id}: {e}");
+                    }
+                    start_cycle(&label);
+                });
+            }
+            Err(e) => fail(&label, &e),
+        }
     });
 }
 
@@ -827,63 +948,73 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
     if is_held_label(&label) {
         return;
     }
-    send_get_canonical(&doc.url(), move |result| match result {
-        Ok(canonical) if canonical.bytes.is_none() => {
-            // No canonical copy at all: nothing to reconcile, our document stands and
-            // the first exchange will establish it server-side.
-            let (label, doc_id) = (label.clone(), doc_id.clone());
-            crate::local_store::spawn(async move {
-                if let Err(e) = crate::local_store::mark_body_shares_server_history(&doc_id).await {
-                    log::warn!("sync {doc_id}: {e}");
-                }
-                rerun(&label);
-            });
+    let cycle = cycle_of(&label);
+    let book = doc.book_id().map(str::to_string);
+    send_get_canonical(&doc.url(), move |result| {
+        if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            return;
         }
-        Ok(canonical) => {
-            let (label, doc_id) = (label.clone(), doc_id.clone());
-            crate::local_store::spawn(async move {
-                let bytes = canonical.bytes.unwrap_or_default();
-                let ours = match crate::local_store::local_identity(&doc_id).await {
-                    Ok((lineage, _)) => lineage,
-                    Err(e) => {
+        match result {
+            Ok(canonical) if canonical.bytes.is_none() => {
+                // No canonical copy at all: nothing to reconcile, our document stands and
+                // the first exchange will establish it server-side.
+                let (label, doc_id) = (label.clone(), doc_id.clone());
+                crate::local_store::spawn(async move {
+                    if let Err(e) =
+                        crate::local_store::mark_body_shares_server_history(&doc_id).await
+                    {
                         log::warn!("sync {doc_id}: {e}");
-                        None
                     }
-                };
-                if !identities_agree(ours.as_deref(), canonical.lineage.as_deref()) {
-                    log::warn!(
-                        "sync {doc_id}: the canonical copy is a different document (ours \
-                         {ours:?}, theirs {:?}) — keeping ours, and stopping",
-                        canonical.lineage
-                    );
-                    unregister(&label, 409);
-                    return;
-                }
-                // Checked again after the await: a hold that landed meanwhile wins.
-                if is_held_label(&label) {
-                    return;
-                }
-                match crate::local_store::install_server_body(&doc_id, &bytes).await {
-                    Ok(true) => {
-                        if let Err(e) = crate::local_store::record_identity(
-                            &doc_id,
-                            canonical.lineage.as_deref(),
-                            canonical.epoch,
-                        )
-                        .await
-                        {
+                    rerun(&label);
+                });
+            }
+            Ok(canonical) => {
+                let (label, doc_id) = (label.clone(), doc_id.clone());
+                crate::local_store::spawn(async move {
+                    let bytes = canonical.bytes.unwrap_or_default();
+                    let ours = match crate::local_store::local_identity(&doc_id).await {
+                        Ok((lineage, _)) => lineage,
+                        Err(e) => {
                             log::warn!("sync {doc_id}: {e}");
+                            None
                         }
-                        rerun(&label);
+                    };
+                    if !identities_agree(ours.as_deref(), canonical.lineage.as_deref()) {
+                        log::warn!(
+                            "sync {doc_id}: the canonical copy is a different document (ours \
+                             {ours:?}, theirs {:?}) — keeping ours, and stopping",
+                            canonical.lineage
+                        );
+                        unregister(&label, 409);
+                        return;
                     }
-                    // The body closed, or the server's document is outside the collab
-                    // scope. Leave it unsynced rather than risk a duplicate merge.
-                    Ok(false) => {}
-                    Err(e) => log::warn!("sync {doc_id}: install failed: {e}"),
-                }
-            });
+                    // Checked again after the await: a hold that landed meanwhile wins, and
+                    // so does a newer cycle or registration.
+                    if is_held_label(&label) || superseded(&label, cycle, None, None) {
+                        return;
+                    }
+                    match crate::local_store::install_server_body(&doc_id, &bytes).await {
+                        Ok(true) => {
+                            if let Err(e) = crate::local_store::record_identity(
+                                &doc_id,
+                                canonical.lineage.as_deref(),
+                                canonical.epoch,
+                            )
+                            .await
+                            {
+                                log::warn!("sync {doc_id}: {e}");
+                            }
+                            rerun(&label);
+                        }
+                        // The body closed, or the server's document is outside the collab
+                        // scope. Leave it unsynced rather than risk a duplicate merge.
+                        Ok(false) => {}
+                        Err(e) => log::warn!("sync {doc_id}: install failed: {e}"),
+                    }
+                });
+            }
+            Err(e) => fail(&label, &e),
         }
-        Err(e) => fail(&label, &e),
     });
 }
 
@@ -1048,7 +1179,8 @@ fn hold_for_upgrade(label: &str, required_schema: u32) {
                 }
             });
         }
-        // Not registered (any more): nothing is running for it to stop.
+        // Not registered (any more). Every reply checks [`superseded`] before it gets
+        // here, and that holds the request's book itself, so nothing is lost.
         None => {}
     }
 }
@@ -1217,7 +1349,11 @@ fn persist_unsent(label: &str, book_id: Option<&str>) {
 }
 
 /// Load the unsent set this device kept from previous sessions, so a book held again
-/// after a restart still counts what it is keeping.
+/// after a restart still counts what it is keeping — and so the sweep knows which
+/// closed bodies must not be fetched over.
+///
+/// If it cannot be read the sweep stays off for the session: fetching blind could
+/// replace exactly the documents it would have named.
 pub fn hydrate_unsent() {
     crate::local_store::spawn(async move {
         match crate::local_store::unsent_docs().await {
@@ -1228,11 +1364,251 @@ pub fn hydrate_unsent() {
                         map.entry(label).or_insert(Pending { book_id, seq: 1 });
                     }
                 });
+                HYDRATED.with(|h| h.set(true));
                 publish_holds();
+                if let Some(book_id) = crate::local_book::open_book_id() {
+                    deliver_unsent(&book_id);
+                }
             }
-            Err(e) => log::warn!("sync: could not read the unsent set: {e}"),
+            Err(e) => log::warn!("sync: could not read the unsent set (sweeps stay off): {e}"),
         }
     });
+}
+
+thread_local! {
+    /// Whether [`hydrate_unsent`] has loaded the persisted unsent set.
+    static HYDRATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bodies with a delivery in flight, so a sweep and a book open don't send twice.
+    static DELIVERING: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+fn unsent_hydrated() -> bool {
+    HYDRATED.with(|h| h.get())
+}
+
+/// Whether `label` holds local changes the server has not confirmed.
+fn has_unsent(label: &str) -> bool {
+    PENDING.with(|p| p.borrow().contains_key(label))
+}
+
+// ── Delivering closed bodies ─────────────────────────────────────────────────
+//
+// A body only syncs through its editor while it is open. One edited while its book was
+// held (or offline) and then closed keeps work the server lacks, and after the update
+// nothing would ever send it unless the author happened to reopen that chapter — while
+// the sweep, left alone, would fetch the server's copy over it. Delivery closes that:
+// the stored document (snapshot plus deltas) is loaded as plain yrs, its state vector
+// goes to the body's exchange endpoint, and the diff the server is missing goes back as
+// an update. The local copy is only read, never rewritten, so an editor that opens it
+// meanwhile loses nothing; once the server confirms, the document leaves the unsent
+// set and the next sweep may fetch it like any other (the server's copy now contains
+// everything this one did).
+//
+// A body that shares no history with the server's copy is not delivered: merging the
+// two would concatenate them. It stays unsent and protected, and goes through the
+// provenance handshake when it is next opened.
+
+/// Deliver every closed unsent body of `book_id`.
+fn deliver_unsent(book_id: &str) {
+    let docs: Vec<String> = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|(label, pending)| {
+                pending.book_id == book_id
+                    && (label.starts_with("chapter:") || label.starts_with("note:"))
+            })
+            .map(|(label, _)| label.clone())
+            .collect()
+    });
+    for doc_id in docs {
+        deliver_body(&doc_id, book_id);
+    }
+}
+
+/// Send `doc_id`'s unconfirmed changes, if nothing else is carrying them.
+fn deliver_body(doc_id: &str, book_id: &str) {
+    if book_is_held(book_id) || crate::local_store::body_is_open(doc_id) {
+        return;
+    }
+    // Registered means an editor's own exchange carries it.
+    if ENGINE.with(|e| e.borrow().contains_key(doc_id)) {
+        return;
+    }
+    if !DELIVERING.with(|d| d.borrow_mut().insert(doc_id.to_string())) {
+        return;
+    }
+    start_delivery(doc_id.to_string(), book_id.to_string(), pending_seq(doc_id));
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn delivery_done(doc_id: &str) {
+    DELIVERING.with(|d| {
+        d.borrow_mut().remove(doc_id);
+    });
+}
+
+/// The server confirmed it holds everything `label` had when its delivery began
+/// (`seq`): leave the unsent set, unless an edit landed since.
+fn confirm_delivered(label: &str, seq: u64) {
+    let cleared = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        match map.get(label) {
+            Some(pending) if pending.seq <= seq => map.remove(label).map(|p| p.book_id),
+            _ => None,
+        }
+    });
+    if let Some(book_id) = cleared {
+        log::info!("sync {label}: delivered the changes kept on this device");
+        persist_unsent(label, None);
+        if book_is_held(&book_id) {
+            publish_holds();
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn start_delivery(doc_id: String, book_id: String, seq: u64) {
+    detached(move || {
+        crate::local_store::spawn(async move {
+            match crate::local_store::body_shares_server_history(&doc_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::info!(
+                        "sync {doc_id}: kept on this device; it shares no history with the                          server's copy, so it is reconciled when next opened"
+                    );
+                    delivery_done(&doc_id);
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("sync {doc_id}: provenance read failed: {e}");
+                    delivery_done(&doc_id);
+                    return;
+                }
+            }
+            let loaded = match crate::local_store::DocStore::open(&doc_id).await {
+                Ok(store) => store.load().await,
+                Err(e) => Err(e),
+            };
+            let persisted = match loaded {
+                Ok(Some(persisted)) => persisted,
+                // Nothing durable: nothing to deliver.
+                Ok(None) => {
+                    confirm_delivered(&doc_id, seq);
+                    delivery_done(&doc_id);
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("sync {doc_id}: could not load it to deliver: {e}");
+                    delivery_done(&doc_id);
+                    return;
+                }
+            };
+            let Some(state_vector) = headless::state_vector(&persisted.snapshot, &persisted.deltas)
+            else {
+                log::warn!("sync {doc_id}: its stored document does not load; kept as it is");
+                delivery_done(&doc_id);
+                return;
+            };
+            let url = format!("/api/books/{book_id}/sync/{doc_id}");
+            let update_url = format!("{url}/update");
+            send_post(&url, state_vector, move |result| {
+                let framed = match result {
+                    Ok(framed) => framed,
+                    Err(e) => {
+                        match react(&e) {
+                            Reaction::Hold(required) => hold_book(&book_id, required),
+                            // 409 included: kept, and reconciled when next opened.
+                            other => log::info!(
+                                "sync {doc_id}: delivery not accepted ({other:?}, {}); kept on                                  this device",
+                                e.status
+                            ),
+                        }
+                        delivery_done(&doc_id);
+                        return;
+                    }
+                };
+                let update = unframe(&framed).and_then(|(_, server_state_vector)| {
+                    headless::diff_since(
+                        &persisted.snapshot,
+                        &persisted.deltas,
+                        &server_state_vector,
+                    )
+                });
+                let Some(update) = update else {
+                    log::warn!("sync {doc_id}: could not compute what the server lacks");
+                    delivery_done(&doc_id);
+                    return;
+                };
+                if book_is_held(&book_id) {
+                    delivery_done(&doc_id);
+                    return;
+                }
+                send_post(&update_url, update, move |result| {
+                    match result {
+                        Ok(_) => confirm_delivered(&doc_id, seq),
+                        Err(e) => match react(&e) {
+                            Reaction::Hold(required) => hold_book(&book_id, required),
+                            other => log::info!(
+                                "sync {doc_id}: delivery not accepted ({other:?}); kept on this                                  device"
+                            ),
+                        },
+                    }
+                    delivery_done(&doc_id);
+                });
+            });
+        });
+    });
+}
+
+#[cfg(test)]
+fn start_delivery(doc_id: String, _book_id: String, _seq: u64) {
+    SENT.with(|s| s.borrow_mut().push(format!("DELIVER {doc_id}")));
+}
+
+/// The stored body document as plain yrs, for [`start_delivery`]: no editor, no
+/// projection, nothing written back.
+mod headless {
+    use yrs::updates::decoder::Decode;
+    use yrs::updates::encoder::Encode;
+    use yrs::{Doc, OffsetKind, Options, ReadTxn, StateVector, Transact, Update};
+
+    fn load(snapshot: &[u8], deltas: &[Vec<u8>]) -> Option<Doc> {
+        let doc = Doc::with_options(Options {
+            offset_kind: OffsetKind::Utf16,
+            ..Options::default()
+        });
+        {
+            let mut txn = doc.transact_mut();
+            for bytes in std::iter::once(snapshot).chain(deltas.iter().map(Vec::as_slice)) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                txn.apply_update(Update::decode_v1(bytes).ok()?).ok()?;
+            }
+        }
+        Some(doc)
+    }
+
+    /// The stored document's state vector (v1), to open an exchange with.
+    pub(super) fn state_vector(snapshot: &[u8], deltas: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let doc = load(snapshot, deltas)?;
+        let sv = doc.transact().state_vector().encode_v1();
+        Some(sv)
+    }
+
+    /// Everything the stored document has that a peer at `remote` (a v1 state vector)
+    /// lacks, deletions included.
+    pub(super) fn diff_since(
+        snapshot: &[u8],
+        deltas: &[Vec<u8>],
+        remote: &[u8],
+    ) -> Option<Vec<u8>> {
+        let remote = StateVector::decode_v1(remote).ok()?;
+        let doc = load(snapshot, deltas)?;
+        let diff = doc.transact().encode_diff_v1(&remote);
+        Some(diff)
+    }
 }
 
 // ── Requests ─────────────────────────────────────────────────────────────────
@@ -1295,6 +1671,7 @@ fn start_cycle(label: &str) {
             Phase::Idle => {
                 entry.phase = Phase::Running;
                 entry.sent_seq = pending_seq(label);
+                entry.cycle = next_cycle();
                 true
             }
         }
@@ -1385,52 +1762,59 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
     };
 
     let url = doc.url();
-    send_post(&url, msg, move |result| match result {
-        Ok(reply) => {
-            if reply.is_empty() {
-                confirm_sent(&label);
-                finish(&label, true);
-                return;
-            }
-            let Some(doc) = doc_of(&label) else { return };
-            match SyncMessage::decode(&reply) {
-                Ok(message) => {
-                    // Scoped so the borrow ends before `state` moves into the next
-                    // round.
-                    let outcome = doc.integrate(&mut state.borrow_mut(), message);
-                    match outcome {
-                        // Changed: persist (and re-project, for the structure docs).
-                        Some(true) => {
-                            STORE.with(|s| {
-                                if let Some(store) = s.borrow().as_ref() {
-                                    doc.persist_and_project(store);
-                                }
-                            });
-                            round(label, state, n + 1);
+    let cycle = cycle_of(&label);
+    let book = doc.book_id().map(str::to_string);
+    send_post(&url, msg, move |result| {
+        if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            return;
+        }
+        match result {
+            Ok(reply) => {
+                if reply.is_empty() {
+                    confirm_sent(&label);
+                    finish(&label, true);
+                    return;
+                }
+                let Some(doc) = doc_of(&label) else { return };
+                match SyncMessage::decode(&reply) {
+                    Ok(message) => {
+                        // Scoped so the borrow ends before `state` moves into the next
+                        // round.
+                        let outcome = doc.integrate(&mut state.borrow_mut(), message);
+                        match outcome {
+                            // Changed: persist (and re-project, for the structure docs).
+                            Some(true) => {
+                                STORE.with(|s| {
+                                    if let Some(store) = s.borrow().as_ref() {
+                                        doc.persist_and_project(store);
+                                    }
+                                });
+                                round(label, state, n + 1);
+                            }
+                            // Accepted but nothing moved — keep the exchange going; our
+                            // own `generate` returning `None` is what ends it.
+                            Some(false) => round(label, state, n + 1),
+                            // The document closed under us.
+                            None => finish(&label, false),
                         }
-                        // Accepted but nothing moved — keep the exchange going; our
-                        // own `generate` returning `None` is what ends it.
-                        Some(false) => round(label, state, n + 1),
-                        // The document closed under us.
-                        None => finish(&label, false),
+                    }
+                    Err(e) => {
+                        log::warn!("sync {label}: undecodable reply: {e}");
+                        finish(&label, false);
                     }
                 }
-                Err(e) => {
-                    log::warn!("sync {label}: undecodable reply: {e}");
-                    finish(&label, false);
-                }
             }
+            // The server can see, from the documents themselves, that ours descends from
+            // nothing it holds. Merging would concatenate the two — the book coming back
+            // with every chapter twice (§D8). Replace ours with the canonical copy; the
+            // same answer the body path gives, for the same reason.
+            Err(e) if react(&e) == Reaction::Conflict => {
+                log::info!("sync {label}: unrelated to the canonical document; replacing ours");
+                take_server_structure(label);
+            }
+            // 426 hold, 401 park, 403/404 unregister, anything else back off: see `react`.
+            Err(e) => fail(&label, &e),
         }
-        // The server can see, from the documents themselves, that ours descends from
-        // nothing it holds. Merging would concatenate the two — the book coming back
-        // with every chapter twice (§D8). Replace ours with the canonical copy; the
-        // same answer the body path gives, for the same reason.
-        Err(e) if react(&e) == Reaction::Conflict => {
-            log::info!("sync {label}: unrelated to the canonical document; replacing ours");
-            take_server_structure(label);
-        }
-        // 426 hold, 401 park, 403/404 unregister, anything else back off: see `react`.
-        Err(e) => fail(&label, &e),
     });
 }
 
@@ -1442,66 +1826,73 @@ fn take_server_structure(label: String) {
         return;
     }
     let doc_id = doc.label();
-    send_get_canonical(&doc.url(), move |result| match result {
-        // No canonical copy at all: nothing to reconcile, ours stands.
-        Ok(canonical) if canonical.bytes.is_none() => finish(&label, true),
-        Ok(canonical) => {
-            // Same rule as bodies: a different lineage is a different document, and
-            // installing it would destroy ours to make room for something that was
-            // never this book's structure.
-            let (label, doc, doc_id) = (label.clone(), doc.clone(), doc_id.clone());
-            crate::local_store::spawn(async move {
-                let ours = match crate::local_store::local_identity(&doc_id).await {
-                    Ok((lineage, _)) => lineage,
-                    Err(e) => {
-                        log::warn!("sync {doc_id}: {e}");
-                        None
-                    }
-                };
-                if !identities_agree(ours.as_deref(), canonical.lineage.as_deref()) {
-                    log::warn!(
-                        "sync {doc_id}: the canonical copy is a different document (ours \
-                         {ours:?}, theirs {:?}) — keeping ours, and stopping",
-                        canonical.lineage
-                    );
-                    unregister(&label, 409);
-                    return;
-                }
-                if is_held_label(&label) {
-                    return;
-                }
-
-                let bytes = canonical.bytes.unwrap_or_default();
-                let installed = match &doc {
-                    Doc::Book(id) => crate::local_book::install_server_book(id, &bytes),
-                    Doc::User(id) => crate::local_user::install_server_user(id, &bytes),
-                    // Bodies take `take_server_body` instead; they never reach this path.
-                    Doc::Body { .. } => false,
-                };
-                if installed {
-                    if let Err(e) = crate::local_store::record_identity(
-                        &doc_id,
-                        canonical.lineage.as_deref(),
-                        canonical.epoch,
-                    )
-                    .await
-                    {
-                        log::warn!("sync {doc_id}: {e}");
-                    }
-                    STORE.with(|s| {
-                        if let Some(store) = s.borrow().as_ref() {
-                            doc.persist_and_project(store);
-                        }
-                    });
-                    rerun(&label);
-                } else {
-                    // A different book is open now, or the copy did not load. Leave it
-                    // rather than risk merging two unrelated documents.
-                    finish(&label, false);
-                }
-            });
+    let cycle = cycle_of(&label);
+    let book = doc.book_id().map(str::to_string);
+    send_get_canonical(&doc.url(), move |result| {
+        if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            return;
         }
-        Err(e) => fail(&label, &e),
+        match result {
+            // No canonical copy at all: nothing to reconcile, ours stands.
+            Ok(canonical) if canonical.bytes.is_none() => finish(&label, true),
+            Ok(canonical) => {
+                // Same rule as bodies: a different lineage is a different document, and
+                // installing it would destroy ours to make room for something that was
+                // never this book's structure.
+                let (label, doc, doc_id) = (label.clone(), doc.clone(), doc_id.clone());
+                crate::local_store::spawn(async move {
+                    let ours = match crate::local_store::local_identity(&doc_id).await {
+                        Ok((lineage, _)) => lineage,
+                        Err(e) => {
+                            log::warn!("sync {doc_id}: {e}");
+                            None
+                        }
+                    };
+                    if !identities_agree(ours.as_deref(), canonical.lineage.as_deref()) {
+                        log::warn!(
+                            "sync {doc_id}: the canonical copy is a different document (ours \
+                             {ours:?}, theirs {:?}) — keeping ours, and stopping",
+                            canonical.lineage
+                        );
+                        unregister(&label, 409);
+                        return;
+                    }
+                    if is_held_label(&label) || superseded(&label, cycle, None, None) {
+                        return;
+                    }
+
+                    let bytes = canonical.bytes.unwrap_or_default();
+                    let installed = match &doc {
+                        Doc::Book(id) => crate::local_book::install_server_book(id, &bytes),
+                        Doc::User(id) => crate::local_user::install_server_user(id, &bytes),
+                        // Bodies take `take_server_body` instead; they never reach this path.
+                        Doc::Body { .. } => false,
+                    };
+                    if installed {
+                        if let Err(e) = crate::local_store::record_identity(
+                            &doc_id,
+                            canonical.lineage.as_deref(),
+                            canonical.epoch,
+                        )
+                        .await
+                        {
+                            log::warn!("sync {doc_id}: {e}");
+                        }
+                        STORE.with(|s| {
+                            if let Some(store) = s.borrow().as_ref() {
+                                doc.persist_and_project(store);
+                            }
+                        });
+                        rerun(&label);
+                    } else {
+                        // A different book is open now, or the copy did not load. Leave it
+                        // rather than risk merging two unrelated documents.
+                        finish(&label, false);
+                    }
+                });
+            }
+            Err(e) => fail(&label, &e),
+        }
     });
 }
 
@@ -1841,6 +2232,7 @@ mod upgrade_tests {
 
     #[test]
     fn a_held_book_makes_no_further_requests() {
+        HYDRATED.with(|h| h.set(true));
         let (b1, c1, _b2, _c2) = two_books();
         fail(&b1, &upgrade(2));
         SENT.with(|s| s.borrow_mut().clear());
@@ -1948,5 +2340,217 @@ mod upgrade_tests {
         hold_book("bs", 2);
         assert_eq!(phase("book:bs"), Some(Phase::Upgrade));
         assert!(SWEEPING.with(|s| !s.borrow().contains("bs")), "the sweep stops");
+    }
+
+    // ── Review fixes: closed held bodies, superseded cycles, dropped bodies ─────
+
+    /// A new session after an update: the hold is gone, the engine is empty, and the
+    /// unsent set came back from storage.
+    fn new_session() {
+        HELD.with(|h| h.borrow_mut().clear());
+        ENGINE.with(|e| e.borrow_mut().clear());
+        SENT.with(|s| s.borrow_mut().clear());
+        HYDRATED.with(|h| h.set(true));
+    }
+
+    fn heads(docs: &[&str]) -> HashMap<String, Vec<String>> {
+        docs.iter()
+            .map(|d| (d.to_string(), vec!["server-moved-on".to_string()]))
+            .collect()
+    }
+
+    /// The reviewed bug: edit chapter A while held, switch to B (A's entry is dropped,
+    /// its edits live only in the local store), update, reload. The sweep must not
+    /// fetch the server's A over the author's A — it must deliver it.
+    #[test]
+    fn a_held_edit_on_a_closed_body_is_delivered_after_the_update_never_fetched_over() {
+        let a = add(body("chapter:a", "ba"), Phase::Running);
+        nudge_body(&a);
+        hold_book("ba", 2);
+        assert_eq!(unsent_in("ba"), 1);
+
+        // Switch to B: `register_body` drops every body entry that is not open.
+        ENGINE.with(|e| e.borrow_mut().remove(&a));
+        add(body("chapter:b", "ba"), Phase::Upgrade);
+        assert!(has_unsent(&a), "dropping the entry keeps the unsent marker");
+
+        new_session();
+        sweep_heads("ba", heads(&["chapter:a", "book:ba"]));
+        let sent = sent();
+        assert!(sent.contains(&"DELIVER chapter:a".to_string()), "{sent:?}");
+        assert!(
+            !sent.iter().any(|s| s.starts_with("GET") && s.contains("chapter:a")),
+            "the server's copy must never be fetched over unsent work: {sent:?}"
+        );
+
+        // Once the server confirms, A is an ordinary closed body again.
+        confirm_delivered(&a, pending_seq(&a));
+        assert!(!has_unsent(&a));
+        assert_eq!(sweep_action(&a, false, has_unsent(&a)), SweepAction::Pull);
+    }
+
+    #[test]
+    fn the_sweep_skips_open_bodies_and_delivers_rather_than_pulls_unsent_ones() {
+        assert_eq!(sweep_action("book:b", false, false), SweepAction::Skip);
+        assert_eq!(sweep_action("chapter:c", true, true), SweepAction::Skip, "open: its editor syncs it");
+        assert_eq!(sweep_action("chapter:c", false, true), SweepAction::Deliver);
+        assert_eq!(sweep_action("note:n", false, true), SweepAction::Deliver);
+        assert_eq!(sweep_action("chapter:c", false, false), SweepAction::Pull);
+    }
+
+    #[test]
+    fn nothing_is_swept_before_the_unsent_set_is_loaded() {
+        assert!(!unsent_hydrated());
+        sweep_book("bz".into());
+        assert!(sent().is_empty(), "any closed body might be unsent: {:?}", sent());
+    }
+
+    #[test]
+    fn opening_the_book_delivers_closed_unsent_bodies_once_and_only_those() {
+        HYDRATED.with(|h| h.set(true));
+        // Unsent from an earlier session: one closed chapter, one note, and one body of
+        // another book.
+        PENDING.with(|p| {
+            let mut map = p.borrow_mut();
+            for (label, book) in [("chapter:k", "bk"), ("note:n", "bk"), ("chapter:o", "other")] {
+                map.insert(label.into(), Pending { book_id: book.into(), seq: 1 });
+            }
+            // The book's own structure doc is not a body; its exchange carries it.
+            map.insert("book:bk".into(), Pending { book_id: "bk".into(), seq: 1 });
+        });
+        deliver_unsent("bk");
+        deliver_unsent("bk");
+        let mut sent = sent();
+        sent.sort();
+        assert_eq!(sent, vec!["DELIVER chapter:k", "DELIVER note:n"], "once each, this book only");
+    }
+
+    #[test]
+    fn a_body_its_editor_carries_or_a_held_book_is_not_delivered() {
+        HYDRATED.with(|h| h.set(true));
+        let open = add(body("chapter:e", "be"), Phase::Idle);
+        PENDING.with(|p| {
+            p.borrow_mut().insert(open.clone(), Pending { book_id: "be".into(), seq: 1 });
+        });
+        deliver_body(&open, "be");
+        hold_book("bh", 2);
+        deliver_body("chapter:h", "bh");
+        assert!(sent().is_empty(), "{:?}", sent());
+    }
+
+    #[test]
+    fn a_delivery_confirms_only_the_edits_it_carried() {
+        PENDING.with(|p| {
+            p.borrow_mut().insert("chapter:d".into(), Pending { book_id: "bd".into(), seq: 3 });
+        });
+        confirm_delivered("chapter:d", 2);
+        assert!(has_unsent("chapter:d"), "an edit after the delivery began stays unsent");
+        confirm_delivered("chapter:d", 3);
+        assert!(!has_unsent("chapter:d"));
+    }
+
+    /// Finding 2: re-registering mid-cycle gives a fresh entry and `sent_seq`; a late
+    /// acknowledgement from the cycle it replaced must not clear the unsent marker.
+    #[test]
+    fn a_late_reply_from_a_superseded_cycle_confirms_nothing() {
+        let label = add(body("chapter:x", "bx"), Phase::Idle);
+        nudge_body(&label);
+        // Cycle 1 begins carrying edit 1.
+        let old = ENGINE.with(|e| {
+            let mut map = e.borrow_mut();
+            let entry = map.get_mut(&label).unwrap();
+            entry.phase = Phase::Running;
+            entry.sent_seq = pending_seq(&label);
+            entry.cycle = next_cycle();
+            entry.cycle
+        });
+        // Edit 2, then the body is re-registered and a new cycle begins with both.
+        nudge_body(&label);
+        ENGINE.with(|e| {
+            let mut fresh = Entry::new(body("chapter:x", "bx"), Phase::Running);
+            fresh.sent_seq = pending_seq(&label);
+            e.borrow_mut().insert(label.clone(), fresh);
+        });
+        let new = cycle_of(&label);
+        assert_ne!(old, new);
+
+        update_acknowledged(&label, old);
+        assert_eq!(unsent_in("bx"), 1, "cycle 1 carried edit 1 only; nothing may be cleared");
+        assert_eq!(phase(&label), Some(Phase::Running), "nor may it end the new cycle");
+
+        update_acknowledged(&label, new);
+        assert_eq!(unsent_in("bx"), 0);
+        assert_eq!(phase(&label), Some(Phase::Idle));
+    }
+
+    #[test]
+    fn a_reply_for_a_dropped_document_is_ignored() {
+        let label = add(body("chapter:g", "bg"), Phase::Running);
+        let cycle = cycle_of(&label);
+        ENGINE.with(|e| e.borrow_mut().remove(&label));
+        assert!(superseded(&label, cycle, Some("bg"), Some(&status(500))));
+        assert!(!book_is_held("bg"));
+    }
+
+    /// Finding 3: a 426 for a body dropped while its request was in flight still holds
+    /// the book — the request knew which book it was for.
+    #[test]
+    fn a_426_for_a_dropped_body_still_holds_its_book() {
+        let structure = add(Doc::Book("bd".into()), Phase::Idle);
+        let label = add(body("chapter:dropped", "bd"), Phase::Running);
+        let cycle = cycle_of(&label);
+        ENGINE.with(|e| e.borrow_mut().remove(&label));
+
+        assert!(superseded(&label, cycle, Some("bd"), Some(&upgrade(2))));
+        assert!(book_is_held("bd"));
+        assert_eq!(phase(&structure), Some(Phase::Upgrade));
+    }
+
+    /// Delivery reads the stored document as plain yrs: the diff it computes against the
+    /// server's state vector must bring the server's copy up to ours.
+    #[test]
+    fn headless_delivery_sends_exactly_what_the_server_lacks() {
+        use yrs::updates::decoder::Decode;
+        use yrs::updates::encoder::Encode;
+        use yrs::{GetString, ReadTxn, StateVector, Text, Transact, Update};
+
+        // The server's copy, which this device's snapshot shares history with.
+        let server = yrs::Doc::new();
+        let text = server.get_or_insert_text("t");
+        {
+            let mut txn = server.transact_mut();
+            text.insert(&mut txn, 0, "kept ");
+        }
+        let snapshot = server
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        // This device: the snapshot, then two local edits recorded as deltas.
+        let local = yrs::Doc::new();
+        let local_text = local.get_or_insert_text("t");
+        let mut deltas = Vec::new();
+        {
+            let mut txn = local.transact_mut();
+            txn.apply_update(Update::decode_v1(&snapshot).unwrap()).unwrap();
+        }
+        for words in ["written ", "while held"] {
+            let mut txn = local.transact_mut();
+            let end = local_text.len(&txn);
+            local_text.insert(&mut txn, end, words);
+            deltas.push(txn.encode_update_v1());
+        }
+
+        let ours = headless::state_vector(&snapshot, &deltas).expect("loads");
+        assert_eq!(ours, local.transact().state_vector().encode_v1());
+
+        let server_sv = server.transact().state_vector().encode_v1();
+        let diff = headless::diff_since(&snapshot, &deltas, &server_sv).expect("diffs");
+        {
+            let mut txn = server.transact_mut();
+            txn.apply_update(Update::decode_v1(&diff).unwrap()).unwrap();
+        }
+        assert_eq!(text.get_string(&server.transact()), "kept written while held");
+
+        assert!(headless::state_vector(b"not yrs", &[]).is_none(), "junk is refused, not guessed at");
     }
 }

@@ -982,8 +982,10 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
 /// Store the server's copy of a body no editor holds, with the fingerprint it came
 /// with so the next sweep can tell whether anything moved.
 ///
-/// Safe as a plain overwrite: editing a body requires its editor, so a body without
-/// one cannot hold changes the server lacks.
+/// A plain overwrite, so the caller must know the server holds everything this copy
+/// does. The sweep only calls it for a body outside the unsent set: one edited while it
+/// could not sync (held for an upgrade, or offline) and closed since *does* hold
+/// changes the server lacks, and is delivered first (`sync::deliver_body`).
 pub(crate) async fn install_headless_body(
     doc_id: &str,
     bytes: &[u8],
