@@ -273,6 +273,14 @@ pub(in crate::pages::book) const REPLACE_INPUT_ID: &str = "find-replace";
 /// inline), so a `setTimeout(0)` follows as the fallback. Focusing an
 /// already-focused field is a no-op, so running both costs nothing.
 fn focus_query_field() {
+    // Desktop: rinch's own focus. Deferred a tick because on first open the
+    // node is not in the document until the panel's `if` has been inserted.
+    #[cfg(not(target_arch = "wasm32"))]
+    rinch_core::set_timeout(0, || {
+        if let Some(node) = QUERY_NODE.with(|n| n.borrow().clone()) {
+            node.focus();
+        }
+    });
     crate::web_only! {
         use wasm_bindgen::JsCast;
         fn focus_now() {
@@ -766,6 +774,54 @@ fn toggle(
     }
 }
 
+/// The query field. A function rather than inline `rsx!` so its node can be kept:
+/// on desktop the panel focuses it through [`NodeHandle::focus`] (the web does it
+/// through the DOM in `focus_query_field`), both when the panel mounts and when
+/// Ctrl+F is pressed with it already open.
+fn query_input(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let find_query = state.find_query;
+    let rerun = move || schedule_search(state, store);
+    let input = rsx! {
+        input {
+            id: QUERY_INPUT_ID,
+            class: "find-input",
+            r#type: "text",
+            autocomplete: "off",
+            placeholder: "Find in book",
+            value: {move || find_query.get()},
+            oninput: move |v: String| {
+                if busy(state) {
+                    return;
+                }
+                find_query.set(v);
+                rerun();
+            },
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                // Enter / Shift+Enter step the hits on both
+                // backends. Returning `true` consumes the key so
+                // it never also reaches the prose editor.
+                if e.key != "Enter" {
+                    return false;
+                }
+                step(state, store, if e.shift { -1 } else { 1 });
+                true
+            },
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        QUERY_NODE.with(|n| *n.borrow_mut() = Some(input.clone()));
+        focus_query_field();
+    }
+    input
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The mounted query field, for `focus_query_field` on desktop.
+    static QUERY_NODE: std::cell::RefCell<Option<NodeHandle>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Render the find panel (a fixed overlay; present in the DOM only while open).
 pub(in crate::pages::book) fn render(
     __scope: &mut RenderScope,
@@ -774,7 +830,6 @@ pub(in crate::pages::book) fn render(
 ) -> NodeHandle {
     let BookState {
         find_open,
-        find_query,
         find_replace,
         find_match_case,
         find_whole_word,
@@ -785,7 +840,6 @@ pub(in crate::pages::book) fn render(
         ..
     } = state;
 
-    let rerun = move || schedule_search(state, store);
     // Every re-search the *author* asks for is refused mid-walk, for the reason
     // on `busy`. The walk's own final re-search calls `run_search` directly.
     let rerun_now = move || {
@@ -808,21 +862,7 @@ pub(in crate::pages::book) fn render(
 
                     div { class: "find-row find-row-query",
                         {render_tabler_icon(__scope, TablerIcon::Search, TablerIconStyle::Outline)}
-                        input {
-                            id: QUERY_INPUT_ID,
-                            class: "find-input",
-                            r#type: "text",
-                            autocomplete: "off",
-                            placeholder: "Find in book",
-                            value: {move || find_query.get()},
-                            oninput: move |v: String| {
-                                if busy(state) {
-                                    return;
-                                }
-                                find_query.set(v);
-                                rerun();
-                            },
-                        }
+                        {query_input(__scope, state, store)}
                         span { class: "find-count", {move || position_label(state)} }
                         button {
                             class: "find-step",
@@ -854,6 +894,16 @@ pub(in crate::pages::book) fn render(
                             placeholder: "Replace with",
                             value: {move || find_replace.get()},
                             oninput: move |v: String| find_replace.set(v),
+                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                // Enter / Shift+Enter step the hits on both
+                                // backends. Returning `true` consumes the key so
+                                // it never also reaches the prose editor.
+                                if e.key != "Enter" {
+                                    return false;
+                                }
+                                step(state, store, if e.shift { -1 } else { 1 });
+                                true
+                            },
                         }
                         button {
                             class: "find-action",
