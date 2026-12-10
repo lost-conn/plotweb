@@ -67,6 +67,13 @@ fn full_url(path: &str) -> String {
     format!("{}{}", base_url(), path)
 }
 
+/// A request to **our** server: names this client (`x-plotweb-client`, phase P) so the
+/// server can record the device and gate sync by schema. Every request built in this
+/// module goes through here; requests to anyone else (Google Fonts) must not.
+fn ours(req: Request) -> Request {
+    req.header(plotweb_common::client::CLIENT_HEADER, crate::client_id::header_value())
+}
+
 /// Turn a raw [`rinch_http`] result into the deserialized `T` or an [`ApiError`].
 ///
 /// Runs inside the fetch callback (on the UI thread). A 4xx/5xx response carries
@@ -98,7 +105,7 @@ fn parse<T: DeserializeOwned>(result: Result<Response, HttpError>) -> Result<T, 
 
 /// `GET url`, deserializing the JSON body into `T`.
 pub fn get<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
-    let req = Request::get(&full_url(url)).header("Content-Type", "application/json");
+    let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
     fetch(req, move |res| on_done(parse::<T>(res)));
 }
 
@@ -109,7 +116,7 @@ pub fn post<B: Serialize, T: DeserializeOwned + 'static>(
     on_done: impl ApiCallback<T>,
 ) {
     let json = serde_json::to_string(body).unwrap_or_default();
-    let req = Request::post(&full_url(url))
+    let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
     fetch(req, move |res| on_done(parse::<T>(res)));
@@ -122,7 +129,7 @@ pub fn put<B: Serialize, T: DeserializeOwned + 'static>(
     on_done: impl ApiCallback<T>,
 ) {
     let json = serde_json::to_string(body).unwrap_or_default();
-    let req = Request::put(&full_url(url))
+    let req = ours(Request::put(&full_url(url)))
         .header("Content-Type", "application/json")
         .body_str(&json);
     fetch(req, move |res| on_done(parse::<T>(res)));
@@ -165,7 +172,7 @@ pub struct BinError {
 /// Used to fetch a canonical Automerge document whole — see the sync engine's
 /// provenance handshake.
 pub fn get_bytes(url: &str, on_done: impl FnOnce(Result<Option<Vec<u8>>, BinError>) + 'static) {
-    let req = Request::get(&full_url(url));
+    let req = ours(Request::get(&full_url(url)));
     fetch(req, move |res| {
         on_done(match res {
             Err(e) => Err(BinError {
@@ -196,7 +203,7 @@ pub struct CanonicalDoc {
 
 /// `GET url`, yielding the canonical document together with its identity headers.
 pub fn get_canonical(url: &str, on_done: impl FnOnce(Result<CanonicalDoc, BinError>) + 'static) {
-    let req = Request::get(&full_url(url));
+    let req = ours(Request::get(&full_url(url)));
     fetch(req, move |res| {
         on_done(match res {
             Err(e) => Err(BinError {
@@ -239,7 +246,7 @@ pub fn post_bytes(
     body: Vec<u8>,
     on_done: impl FnOnce(Result<Vec<u8>, BinError>) + 'static,
 ) {
-    let req = Request::post(&full_url(url))
+    let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/octet-stream")
         .body(body);
     fetch(req, move |res| {
@@ -260,7 +267,7 @@ pub fn post_bytes(
 
 /// `DELETE url`, deserializing the JSON response into `T`.
 pub fn delete_req<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
-    let req = Request::delete(&full_url(url)).header("Content-Type", "application/json");
+    let req = ours(Request::delete(&full_url(url))).header("Content-Type", "application/json");
     fetch(req, move |res| on_done(parse::<T>(res)));
 }
 
@@ -275,6 +282,18 @@ mod web_files {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{Request, RequestCredentials, RequestInit, Response};
+
+    /// The same client identity `super::ours` puts on every other request.
+    fn identity_headers() -> Option<web_sys::Headers> {
+        let headers = web_sys::Headers::new().ok()?;
+        headers
+            .append(
+                plotweb_common::client::CLIENT_HEADER,
+                crate::client_id::header_value(),
+            )
+            .ok()?;
+        Some(headers)
+    }
 
     async fn parse_response<T: DeserializeOwned>(resp: Response) -> Result<T, ApiError> {
         let status = resp.status();
@@ -310,6 +329,9 @@ mod web_files {
         let init = RequestInit::new();
         init.set_method("GET");
         init.set_credentials(RequestCredentials::SameOrigin);
+        if let Some(headers) = identity_headers() {
+            init.set_headers(&headers);
+        }
         let request = Request::new_with_str_and_init(url, &init).map_err(|e| ApiError {
             message: format!("{:?}", e),
         })?;
@@ -423,6 +445,11 @@ mod web_files {
         init.set_method("POST");
         init.set_credentials(RequestCredentials::SameOrigin);
         init.set_body(&form_data);
+        // Only our header: Content-Type is left for the browser to set with the
+        // multipart boundary.
+        if let Some(headers) = identity_headers() {
+            init.set_headers(&headers);
+        }
 
         let request = Request::new_with_str_and_init(url, &init).map_err(|e| ApiError {
             message: format!("{:?}", e),

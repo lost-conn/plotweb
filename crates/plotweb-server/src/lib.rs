@@ -9,6 +9,8 @@ pub mod auth;
 pub mod backfill;
 pub mod beta_frozen;
 pub mod checkpoint;
+pub mod client;
+pub mod client_gate;
 pub mod cutover;
 pub mod db;
 pub mod doc_times;
@@ -73,6 +75,11 @@ pub struct AppState {
     /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
     /// boot — see [`f6`].
     pub storage: f6::Storage,
+    /// The devices each account syncs from, recorded (throttled) by [`client::track`].
+    pub devices: client::DeviceTracker,
+    /// The client schema each book's sync requires (phase P, P0: nothing, unless
+    /// `PLOTWEB_REQUIRE_SCHEMA` says otherwise) — see [`client_gate`].
+    pub client_gate: client_gate::ClientGate,
 }
 
 impl AppState {
@@ -216,6 +223,8 @@ pub async fn build_state_with(
         } else {
             f6::Storage::mirror(archive_root)
         },
+        devices: client::DeviceTracker::new(),
+        client_gate: client_gate::ClientGate::from_env(),
     }
 }
 
@@ -317,6 +326,9 @@ pub fn api_router(state: AppState) -> Router {
         )
         .route("/api/tokens/whoami", get(routes::tokens::whoami))
         .route("/api/tokens/{id}", delete(routes::tokens::revoke))
+        // The devices this account syncs from (phase P, P0). Session-only.
+        .route("/api/devices", get(routes::devices::list))
+        .route("/api/devices/{device_id}", delete(routes::devices::forget))
         .route("/api/books", get(routes::books::list))
         .route("/api/books", post(routes::books::create))
         .route("/api/books/{id}", get(routes::books::get))
@@ -447,6 +459,13 @@ pub fn api_router(state: AppState) -> Router {
         )
         .route("/api/books/{book_id}/feedback/ws", get(ws_author_feedback))
         .route("/api/beta/{token}/feedback/ws", get(ws_reader_feedback))
+        // Every route above learns which client is asking and records its device (see
+        // `client`). Before the MCP merge on purpose: the agent's bearer requests have
+        // no session and no device to record.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            client::track,
+        ))
         // The MCP endpoint for the author's AI agent: bearer-token only, its own
         // auth layer (see mcp.rs). A separate router so that layer covers it alone.
         .merge(mcp::router(state.clone()))

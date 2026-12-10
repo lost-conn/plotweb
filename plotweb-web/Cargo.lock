@@ -2864,6 +2864,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "winresource",
+ "yrs",
 ]
 
 [[package]]

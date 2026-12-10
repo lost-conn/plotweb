@@ -95,11 +95,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             .map(|b| b.cutover)
             .unwrap_or(false)
     };
+    // Also while the book is held for an upgrade (the server answered 426): the edit is
+    // in this device's store and goes no further until PlotWeb is updated.
     let saved_here_only = move || {
-        store
-            .current_book
-            .get()
-            .is_some_and(|b| b.cutover && !crate::sync::enabled_for_book(&b.id))
+        store.current_book.get().is_some_and(|b| {
+            (b.cutover && !crate::sync::enabled_for_book(&b.id))
+                || store.sync_holds.get().iter().any(|h| h.book_id == b.id)
+        })
     };
     // All of book_page's ~89 signals live on one `Copy` struct (see `state.rs`) so
     // pane/modal render functions take `state: BookState` instead of a long, drifting

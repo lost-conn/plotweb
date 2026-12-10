@@ -29,6 +29,9 @@ pub struct TestApp {
     // rebuilt app cannot take the data-dir lock until every old handle is gone).
     state: Option<AppState>,
     cookie: Option<String>,
+    /// Headers sent with every request this app makes (`set_header`) — how a test
+    /// plays a particular client (`x-plotweb-client`, `user-agent`).
+    headers: Vec<(String, String)>,
     // On-disk store paths, kept so the app can be rebuilt over the SAME stores
     // to simulate a server restart (see `restart`).
     db_url: String,
@@ -95,6 +98,7 @@ impl TestApp {
             router: test_router(state.clone()).await,
             state: Some(state),
             cookie: None,
+            headers: Vec::new(),
             db_url,
             book_dir,
             rhype_dir,
@@ -197,6 +201,7 @@ impl TestApp {
             req.headers_mut()
                 .insert("cookie", c.parse().expect("cookie header"));
         }
+        self.apply_headers(&mut req);
         let resp = self.router.clone().oneshot(req).await.expect("response");
 
         // Capture session cookie for subsequent requests.
@@ -269,6 +274,7 @@ impl TestApp {
             req.headers_mut()
                 .insert("cookie", c.parse().expect("cookie header"));
         }
+        self.apply_headers(&mut req);
         let resp = self.router.clone().oneshot(req).await.expect("response");
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -288,6 +294,7 @@ impl TestApp {
             req.headers_mut()
                 .insert("cookie", c.parse().expect("cookie header"));
         }
+        self.apply_headers(&mut req);
         let resp = self.router.clone().oneshot(req).await.expect("response");
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -311,6 +318,7 @@ impl TestApp {
             req.headers_mut()
                 .insert("cookie", c.parse().expect("cookie header"));
         }
+        self.apply_headers(&mut req);
         let resp = self.router.clone().oneshot(req).await.expect("response");
         (resp.status(), resp.headers().clone())
     }
@@ -391,6 +399,29 @@ impl TestApp {
             .await
             .expect("body");
         (status, headers, bytes.to_vec())
+    }
+
+    /// Send `name: value` with every later request (`None` stops sending it).
+    pub fn set_header(&mut self, name: &str, value: Option<&str>) {
+        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        if let Some(v) = value {
+            self.headers.push((name.to_string(), v.to_string()));
+        }
+    }
+
+    /// Play a client that identifies itself (`x-plotweb-client`), or (`None`) one from
+    /// before P0 that sends nothing.
+    pub fn set_client(&mut self, header: Option<&str>) {
+        self.set_header("x-plotweb-client", header);
+    }
+
+    fn apply_headers(&self, req: &mut Request<Body>) {
+        for (name, value) in &self.headers {
+            req.headers_mut().insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                value.parse().expect("header value"),
+            );
+        }
     }
 
     /// Drop any stored session cookie (simulate a fresh, unauthenticated client).
