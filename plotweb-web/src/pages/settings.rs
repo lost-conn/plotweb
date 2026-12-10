@@ -270,9 +270,15 @@ const SETTINGS_CSS: &str = r#"
     margin-top: var(--pw-space-2xl);
 }
 
+.device-row .token-label {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--pw-space-xs);
+}
+
 .device-badge {
     display: inline-block;
-    margin-left: var(--pw-space-xs);
     padding: 0 var(--pw-space-2xs);
     border-radius: var(--pw-radius-sm);
     font-size: var(--pw-text-2xs);
@@ -542,7 +548,10 @@ fn device_rows(devices: &[DeviceInfo], now: i64) -> Vec<DeviceRow> {
                 let ua = d
                     .user_agent
                     .as_deref()
-                    .map(|ua| format!(" \u{00B7} {}", ua.get(..60).unwrap_or(ua)))
+                    .map(|ua| match ua.get(..60) {
+                        Some(head) if head.len() < ua.len() => format!(" \u{00B7} {head}\u{2026}"),
+                        _ => format!(" \u{00B7} {ua}"),
+                    })
                     .unwrap_or_default();
                 format!("An older PlotWeb that does not report its version \u{00B7} {seen}{ua}")
             } else {
