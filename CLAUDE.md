@@ -133,10 +133,14 @@ client-written, so naming a body proves nothing: a body another book owns is **n
 (sync 404, as for any non-member; not in `/sync/heads`), reads as absent through
 `read_canonical_body`/`cutover_body`/word counts/times (REST, export, beta, MCP), is refused by
 `apply_cutover_body` and checkpoint restore, skipped by checkpoint capture, and is neither
-archived nor deleted with another book. Claims: first claim wins, never moved between existing
-books. Made at every boot by `owners::backfill` (every book's current structure, books oldest
-first, a body two books name logged and kept by the first, a record naming a deleted book handed
-to the book naming it now), after every server-side structure write (`routes::claim_book_bodies`),
+archived nor deleted with another book. An owner record that **cannot be read** is never
+"absent" (`owners::Ownership::Unreadable`): REST/beta/MCP reads answer 500, checkpoint capture
+fails (never records `""`), sync answers 500 (not 404, which would make the client unregister
+it), and claims, writes and delete are refused. Claims: first claim wins, never moved between
+existing books. Made at every boot by `owners::backfill` (every book's current structure, books
+oldest first, a body two books name logged and kept by the first, a record naming a deleted book
+handed to the book naming it now, an unreadable record rewritten when exactly one book names the
+body and otherwise left and counted as an error), after every server-side structure write (`routes::claim_book_bodies`),
 by `apply_cutover_body`, and by sync membership for a body nobody owns yet (a chapter made on a
 device, first pushed). A book delete releases its records. Tests: `tests/owners.rs`.
 

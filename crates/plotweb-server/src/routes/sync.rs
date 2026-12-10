@@ -67,8 +67,10 @@ pub async fn sync_book_doc(
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
         return moved;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     run_round(&state, Some(&book_id), &doc_id, doc_type, body).await
 }
@@ -99,8 +101,10 @@ pub async fn adopt_book_doc(
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
         return moved;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if body.len() > MAX_SYNC_BODY {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -187,8 +191,10 @@ pub async fn get_canonical_doc(
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
         return moved;
     }
-    if doc_type_in_book(&state, &book_id, &doc_id).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
+    match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
     let crdt_dir = state.crdt_dir.clone();
@@ -446,8 +452,10 @@ pub async fn apply_body_update(
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
         return moved;
     }
-    let Some(doc_type) = doc_type_in_book(&state, &book_id, &doc_id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let doc_type = match doc_type_in_book(&state, &book_id, &doc_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     if !sync::is_body_doc(&doc_id) {
         return (StatusCode::BAD_REQUEST, "not a body document").into_response();
@@ -554,9 +562,14 @@ async fn run_round(
 
 /// `docs` without the bodies another book owns (`owners`): a structure naming them does
 /// not make them this book's, so their heads are not listed either.
+/// An unknown owner (unreadable record) stays listed: absence from heads must never be
+/// how a body disappears, and the round itself then answers 500.
 fn only_this_books(crdt_dir: &std::path::Path, book_id: &str, docs: Vec<String>) -> Vec<String> {
     docs.into_iter()
-        .filter(|d| !sync::is_body_doc(d) || !crate::owners::is_foreign(crdt_dir, d, book_id))
+        .filter(|d| {
+            !sync::is_body_doc(d)
+                || crate::owners::ownership(crdt_dir, d, book_id) != crate::owners::Ownership::Foreign
+        })
         .collect()
 }
 
@@ -614,14 +627,20 @@ async fn moved_to_project(state: &AppState, book_id: &str, doc_id: &str) -> Opti
 /// book document reaches the server, rather than when the mirror lands it in git
 /// 30s–5min later. Git answers only for a book that is not cut over or has no readable
 /// canonical copy yet — absence is not evidence (see `cutover_body`).
+///
+/// `Err(())` when whose a body is cannot be told (an unreadable owner record, a store
+/// error): the route answers 500, never 404, because a client unregisters a document on
+/// 404 and this one may well be its own.
 async fn doc_type_in_book(
     state: &AppState,
     book_id: &str,
     doc_id: &str,
-) -> Option<&'static str> {
-    let doc_type = named_by_book(state, book_id, doc_id).await?;
+) -> Result<Option<&'static str>, ()> {
+    let Some(doc_type) = named_by_book(state, book_id, doc_id).await else {
+        return Ok(None);
+    };
     if !sync::is_body_doc(doc_id) {
-        return Some(doc_type);
+        return Ok(Some(doc_type));
     }
     // Named is not enough: the body must be this book's (`owners`). A body nobody owns
     // yet (a chapter made on a device, first pushed now) becomes this book's; one
@@ -629,18 +648,18 @@ async fn doc_type_in_book(
     let crdt_dir = state.crdt_dir.clone();
     let (doc, book) = (doc_id.to_string(), book_id.to_string());
     match tokio::task::spawn_blocking(move || crate::owners::claim(&crdt_dir, &doc, &book, "sync")).await {
-        Ok(Ok(true)) => Some(doc_type),
+        Ok(Ok(true)) => Ok(Some(doc_type)),
         Ok(Ok(false)) => {
             eprintln!("[owners] {doc_id}: named by book {book_id} but owned by another book: refused");
-            None
+            Ok(None)
         }
         Ok(Err(e)) => {
-            eprintln!("[owners] {doc_id}: {e}: refused");
-            None
+            eprintln!("[owners] {doc_id}: {e}: unavailable");
+            Err(())
         }
         Err(e) => {
-            eprintln!("[owners] {doc_id}: worker failed: {e}: refused");
-            None
+            eprintln!("[owners] {doc_id}: worker failed: {e}: unavailable");
+            Err(())
         }
     }
 }

@@ -81,9 +81,18 @@ pub fn cutover_body(
     if !state.cutover.is_cut_over(book_id) {
         return CutoverRead::Git;
     }
-    if crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
-        eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
-        return CutoverRead::Git;
+    // Another book's body reads as absent; an unreadable owner record is treated like an
+    // unreadable canonical copy here (this path still has git's copy to serve).
+    match crate::owners::ownership(&state.crdt_dir, doc_id, book_id) {
+        crate::owners::Ownership::Mine => {}
+        crate::owners::Ownership::Foreign => {
+            eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
+            return CutoverRead::Git;
+        }
+        crate::owners::Ownership::Unreadable(_) => {
+            eprintln!("[owners] {doc_id}: owner unknown, serving git");
+            return CutoverRead::Git;
+        }
     }
     let bytes = match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
         Ok(Some(bytes)) => bytes,
@@ -142,9 +151,16 @@ pub fn read_canonical_body(state: &AppState, book_id: &str, doc_id: &str) -> Bod
         return BodyRead::Absent;
     }
     // Another book's body, named by this book's structure: not this book's to read.
-    if crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
-        eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
-        return BodyRead::Absent;
+    match crate::owners::ownership(&state.crdt_dir, doc_id, book_id) {
+        crate::owners::Ownership::Mine => {}
+        crate::owners::Ownership::Foreign => {
+            eprintln!("[owners] {doc_id}: owned by another book; book {book_id} reads nothing");
+            return BodyRead::Absent;
+        }
+        // Not knowing whose it is is not "no text": an error, never a blank body.
+        crate::owners::Ownership::Unreadable(e) => {
+            return BodyRead::Unreadable(format!("{doc_id}: its owner cannot be read: {e}"));
+        }
     }
     match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
         Ok(Some(bytes)) => match plotweb_crdt::materialize_body(&bytes) {
@@ -198,7 +214,10 @@ pub fn body_for_api(
 /// see [`crate::sync::body_word_count`]. For a list that does not otherwise need the
 /// bodies (the dashboard, the book header).
 pub fn canonical_word_count(state: &AppState, book_id: &str, doc_id: &str) -> Option<u64> {
-    if !state.cutover.is_cut_over(book_id) || crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
+    // A missing count (another book's body, or an unknown owner) is shown as no count.
+    if !state.cutover.is_cut_over(book_id)
+        || crate::owners::ownership(&state.crdt_dir, doc_id, book_id) != crate::owners::Ownership::Mine
+    {
         return None;
     }
     crate::sync::body_word_count(&state.crdt_dir, doc_id)
@@ -213,7 +232,9 @@ pub fn canonical_times(
     book_id: &str,
     doc_id: &str,
 ) -> (Option<String>, Option<String>) {
-    if !state.cutover.is_cut_over(book_id) || crate::owners::is_foreign(&state.crdt_dir, doc_id, book_id) {
+    if !state.cutover.is_cut_over(book_id)
+        || crate::owners::ownership(&state.crdt_dir, doc_id, book_id) != crate::owners::Ownership::Mine
+    {
         return (None, None);
     }
     crate::sync::doc_times(&state.crdt_dir, doc_id)

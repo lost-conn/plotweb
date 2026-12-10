@@ -589,11 +589,11 @@ async fn capture(
         let doc = doc_id.clone();
         let book = book_id.to_string();
         // Another book's body (`owners`) is not this book's text: it reads as absent.
-        let heads = tokio::task::spawn_blocking(move || {
-            if crate::owners::is_foreign(&crdt_dir, &doc, &book) {
-                return Ok(None);
-            }
-            crate::sync::doc_heads(&crdt_dir, &doc)
+        let heads = tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
+            crate::owners::Ownership::Foreign => Ok(None),
+            // Unknown owner: the capture fails (retried later), never records `""`.
+            crate::owners::Ownership::Unreadable(e) => Err(format!("its owner cannot be read: {e}")),
+            crate::owners::Ownership::Mine => crate::sync::doc_heads(&crdt_dir, &doc).map_err(|e| e.to_string()),
         })
         .await
         .map_err(|e| format!("worker: {e}"))?
@@ -638,10 +638,11 @@ async fn capture_chapter(
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let book = book_id.to_string();
-        tokio::task::spawn_blocking(move || match crate::owners::is_foreign(&crdt_dir, &doc, &book) {
+        tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
             // Another book's body (`owners`): this book has no canonical text for it.
-            true => Ok(None),
-            false => match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+            crate::owners::Ownership::Foreign => Ok(None),
+            crate::owners::Ownership::Unreadable(e) => Err(format!("{doc}: its owner cannot be read: {e}")),
+            crate::owners::Ownership::Mine => match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
                 .map(|content| Some((content, heads)))
                 .map_err(|e| format!("{doc}: unreadable: {e}")),

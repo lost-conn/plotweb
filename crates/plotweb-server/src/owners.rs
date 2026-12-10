@@ -76,16 +76,26 @@ pub fn owner(crdt_dir: &Path, doc_id: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether `doc_id` is owned by a book other than `book_id`. A store error counts as
-/// foreign: the caller then treats the body as not this book's, which serves and writes
-/// nothing.
-pub fn is_foreign(crdt_dir: &Path, doc_id: &str, book_id: &str) -> bool {
+/// Whose `doc_id` is, as far as `book_id` is concerned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ownership {
+    /// `book_id`'s, or nobody's yet.
+    Mine,
+    /// A readable record names another book: not `book_id`'s, which reads it as absent.
+    Foreign,
+    /// The record (or the store) cannot be read. **Never absent**: a reader reports an
+    /// unreadable body (an error, not `""`), and claims and writes are refused.
+    Unreadable(String),
+}
+
+/// See [`Ownership`].
+pub fn ownership(crdt_dir: &Path, doc_id: &str, book_id: &str) -> Ownership {
     match owner(crdt_dir, doc_id) {
-        Ok(Some(owner)) => owner != book_id,
-        Ok(None) => false,
+        Ok(Some(owner)) if owner != book_id => Ownership::Foreign,
+        Ok(_) => Ownership::Mine,
         Err(e) => {
-            eprintln!("[owners] {doc_id}: {e}; treating it as another book's");
-            true
+            eprintln!("[owners] {doc_id}: {e}");
+            Ownership::Unreadable(e)
         }
     }
 }
@@ -194,12 +204,16 @@ pub struct BackfillSummary {
     pub contested: usize,
     /// Records naming a book that no longer exists, handed to the book naming it now.
     pub reassigned: usize,
+    /// Unreadable records rewritten for the one book naming the body.
+    pub repaired: usize,
     pub errors: usize,
 }
 
 /// Claim every body each book's current structure names, books in creation order
 /// (oldest first), at every boot before the server opens. Idempotent; never fails the
-/// boot. A body two books name is logged and stays with its first owner.
+/// boot. A body two books name is logged and stays with its first owner. An unreadable
+/// owner record is rewritten when exactly one existing book names the body, and left
+/// (counted as an error, logged) when none or several do.
 pub async fn backfill(state: &AppState) -> BackfillSummary {
     let mut s = BackfillSummary::default();
     let mut books: Vec<(String, String)> = state
@@ -214,21 +228,35 @@ pub async fn backfill(state: &AppState) -> BackfillSummary {
     // order, which is the order the books were created in. A stable sort, on purpose.
     books.sort_by(|a, b| a.0.cmp(&b.0));
     let known: std::collections::HashSet<String> = books.iter().map(|(_, id)| id.clone()).collect();
+
+    // What every book names, first: repairing an unreadable record needs to know every
+    // book that names the body.
+    let mut named: Vec<(String, Vec<String>)> = Vec::with_capacity(books.len());
     for (_, book_id) in &books {
         s.books += 1;
-        let docs = match named_bodies(state, book_id).await {
-            Ok(docs) => docs,
+        match named_bodies(state, book_id).await {
+            Ok(docs) => named.push((book_id.clone(), docs)),
             Err(e) => {
                 s.errors += 1;
                 eprintln!("[owners] book {book_id}: could not read what it names: {e}");
-                continue;
             }
-        };
-        let crdt_dir = state.crdt_dir.clone();
-        let book = book_id.clone();
-        let known = known.clone();
-        let one = tokio::task::spawn_blocking(move || {
-            let mut s = BackfillSummary::default();
+        }
+    }
+    let mut namers: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (book, docs) in &named {
+        for doc in docs {
+            let list = namers.entry(doc.clone()).or_default();
+            if !list.contains(book) {
+                list.push(book.clone());
+            }
+        }
+    }
+
+    let crdt_dir = state.crdt_dir.clone();
+    let one = tokio::task::spawn_blocking(move || {
+        let mut s = BackfillSummary::default();
+        let mut unreadable_seen = std::collections::HashSet::new();
+        for (book, docs) in named {
             for doc_id in docs {
                 let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
                 match owner(&crdt_dir, &doc_id) {
@@ -256,32 +284,60 @@ pub async fn backfill(state: &AppState) -> BackfillSummary {
                         }
                     }
                     Err(e) => {
-                        s.errors += 1;
-                        eprintln!("[owners] {doc_id}: {e}");
+                        if !unreadable_seen.insert(doc_id.clone()) {
+                            continue;
+                        }
+                        let by = namers.get(&doc_id).cloned().unwrap_or_default();
+                        if by.len() == 1 {
+                            match put(&crdt_dir, &doc_id, &by[0], "repaired") {
+                                Ok(()) => {
+                                    s.repaired += 1;
+                                    eprintln!(
+                                        "[owners] {doc_id}: its owner record was unreadable ({e}); \
+                                         rewritten for book {}, the only book naming it",
+                                        by[0]
+                                    );
+                                }
+                                Err(e2) => {
+                                    s.errors += 1;
+                                    eprintln!("[owners] {doc_id}: {e2}");
+                                }
+                            }
+                        } else {
+                            s.errors += 1;
+                            eprintln!(
+                                "[owners] {doc_id}: its owner record is unreadable ({e}) and {} \
+                                 book(s) name it; left as it is (it stays unavailable until \
+                                 someone decides)",
+                                by.len()
+                            );
+                        }
                     }
                 }
             }
-            s
-        })
-        .await;
-        match one {
-            Ok(one) => {
-                s.claimed += one.claimed;
-                s.already += one.already;
-                s.contested += one.contested;
-                s.reassigned += one.reassigned;
-                s.errors += one.errors;
-            }
-            Err(e) => {
-                s.errors += 1;
-                eprintln!("[owners] book {book_id}: worker failed: {e}");
-            }
+        }
+        s
+    })
+    .await;
+    match one {
+        Ok(one) => {
+            s.claimed += one.claimed;
+            s.already += one.already;
+            s.contested += one.contested;
+            s.reassigned += one.reassigned;
+            s.repaired += one.repaired;
+            s.errors += one.errors;
+        }
+        Err(e) => {
+            s.errors += 1;
+            eprintln!("[owners] backfill worker failed: {e}");
         }
     }
     println!(
         "[owners] boot: {} book(s): {} body owner(s) recorded now, {} already, {} named by two \
-         books (kept by the first), {} reassigned from deleted books, {} error(s)",
-        s.books, s.claimed, s.already, s.contested, s.reassigned, s.errors
+         books (kept by the first), {} reassigned from deleted books, {} unreadable record(s) \
+         repaired, {} error(s)",
+        s.books, s.claimed, s.already, s.contested, s.reassigned, s.repaired, s.errors
     );
     s
 }

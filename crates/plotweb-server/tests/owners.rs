@@ -212,3 +212,101 @@ async fn a_chapter_made_on_a_device_is_claimed_by_its_first_push() {
         Some(attacker.as_str())
     );
 }
+
+/// Overwrite a body's owner record with bytes that do not parse.
+fn corrupt_owner_record(app: &TestApp, doc: &str) {
+    sync::store_put(app.crdt_dir(), &owners::key(doc), b"{not an owner record").unwrap();
+    assert!(owners::owner(app.crdt_dir(), doc).is_err(), "precondition: unreadable");
+}
+
+/// An owner record that cannot be read is not "no text": the REST read is an error, a
+/// checkpoint capture fails instead of recording `""`, sync answers 500 (never the 404
+/// that makes a client unregister the document), and the text is left exactly as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_owner_record_is_an_error_never_an_empty_body() {
+    let (mut app, victim, _attacker, chapter) = victim_and_attacker(false).await;
+    let doc = format!("chapter:{chapter}");
+    app.logout_local();
+    let r = app.login("author", "password123").await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let baseline = plotweb_server::checkpoint::record(
+        app.state(),
+        &victim,
+        plotweb_server::checkpoint::Trigger::Quiet,
+    )
+    .await
+    .expect("a checkpoint of the intact book");
+    assert!(baseline.is_some(), "precondition: a baseline checkpoint");
+    let before = plotweb_server::checkpoint::list(app.state(), &victim).await.len();
+
+    corrupt_owner_record(&app, &doc);
+
+    let r = app.get(&format!("/api/books/{victim}/chapters/{chapter}")).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "REST read: {}", r.json);
+
+    let captured = plotweb_server::checkpoint::record(
+        app.state(),
+        &victim,
+        plotweb_server::checkpoint::Trigger::Quiet,
+    )
+    .await;
+    assert!(captured.is_err(), "the capture fails: {captured:?}");
+    let after = plotweb_server::checkpoint::list(app.state(), &victim).await;
+    assert_eq!(after.len(), before, "no checkpoint was recorded");
+    let latest = plotweb_server::checkpoint::load_snapshot(app.state(), &victim, &after[0])
+        .await
+        .expect("the baseline snapshot");
+    for ch in &latest.chapters {
+        let text = plotweb_server::checkpoint::chapter_content(app.state(), &victim, ch)
+            .await
+            .unwrap_or_default();
+        assert!(text.contains(SECRET), "the newest checkpoint still holds the text: {text:?}");
+    }
+
+    let uri = format!("/api/books/{victim}/sync/{doc}");
+    let (status, _) = app.get_bytes(&uri).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "sync GET");
+    let (status, _) = app.post_bytes(&uri, &empty_state_vector()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "sync exchange");
+    let (status, _) = app.post_bytes(&format!("{uri}/update"), &body_update()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "sync update");
+
+    let r = app
+        .put(
+            &format!("/api/books/{victim}/chapters/{chapter}"),
+            &json!({ "content": doc_json("written over an unknown owner") }),
+        )
+        .await;
+    assert_ne!(r.json["canonical"], json!(true), "nothing was written: {}", r.json);
+    assert!(stored_text(&app, &doc).contains(SECRET), "the text is intact");
+    assert!(owners::owner(app.crdt_dir(), &doc).is_err(), "nothing rewrote the record");
+
+    // The boot backfill repairs it: only the victim's book names the chapter.
+    let summary = owners::backfill(app.state()).await;
+    assert_eq!(summary.repaired, 1, "{summary:?}");
+    assert_eq!(summary.errors, 0, "{summary:?}");
+    assert_eq!(owners::owner(app.crdt_dir(), &doc).unwrap().as_deref(), Some(victim.as_str()));
+    let r = app.get(&format!("/api/books/{victim}/chapters/{chapter}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(r.json["content"].as_str().unwrap().contains(SECRET), "{}", r.json);
+}
+
+/// When two books name a body whose owner record cannot be read, the backfill cannot
+/// tell whose it is: it leaves the record alone and counts an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_backfill_leaves_an_unreadable_record_two_books_name() {
+    let (app, _victim, attacker, chapter) = victim_and_attacker(false).await;
+    let doc = format!("chapter:{chapter}");
+    common::edit_structure_as_device(&app, &attacker, |s| {
+        s.chapters.push((chapter.clone(), "Stolen".into()));
+        Ok::<_, ()>(Vec::new())
+    });
+    corrupt_owner_record(&app, &doc);
+
+    let summary = owners::backfill(app.state()).await;
+    assert_eq!(summary.repaired, 0, "{summary:?}");
+    assert_eq!(summary.errors, 1, "counted once, not once per naming book: {summary:?}");
+    assert!(owners::owner(app.crdt_dir(), &doc).is_err(), "left as it was");
+    assert!(stored_text(&app, &doc).contains(SECRET), "the text is intact");
+}
