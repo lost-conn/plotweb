@@ -754,6 +754,38 @@ pub(crate) async fn preserve_local_copy_in(
     Ok(true)
 }
 
+/// Whether `ours` holds nothing that `canonical` lacks, judged by content: the two
+/// documents read back as the same value.
+///
+/// A structure document is built locally from the REST lists the first time a book is
+/// opened on a device, so before its first sync it descends from nothing the server
+/// holds — and the server's 409 replaces it. When what this device built reads back
+/// identically to what the server holds, the replacement loses nothing and there is no
+/// unsent work to announce. Anything else — an edit, a chapter the server has never
+/// heard of, even a stray field — keeps the copy: the test errs towards keeping.
+pub(crate) fn adds_nothing(ours: &automerge::AutoCommit, canonical: &automerge::AutoCommit) -> bool {
+    use automerge::{ROOT, ReadDoc};
+    match (ours.hydrate(ROOT, None), canonical.hydrate(ROOT, None)) {
+        (Ok(a), Ok(b)) => plain(&a) == plain(&b),
+        _ => false,
+    }
+}
+
+/// A document's visible content as plain JSON, without the CRDT bookkeeping
+/// (`conflict` flags, marks) that differs between two independently built copies of
+/// the same content.
+fn plain(value: &automerge::hydrate::Value) -> serde_json::Value {
+    use automerge::hydrate::Value;
+    match value {
+        Value::Map(map) => serde_json::Value::Object(
+            map.iter().map(|(k, v)| (k.clone(), plain(&v.value))).collect(),
+        ),
+        Value::List(list) => serde_json::Value::Array(list.iter().map(|v| plain(&v.value)).collect()),
+        // Scalars (and text) compare by their debug form: exact, and tagged by type.
+        other => serde_json::Value::String(format!("{other:?}")),
+    }
+}
+
 /// Keep `bytes` — an already-materialized document a caller holds in memory — aside
 /// under the same scheme. Used by the structure documents, which replace an in-memory
 /// `AutoCommit` rather than a stored generation.
@@ -1457,6 +1489,26 @@ mod tests {
             block_on(backend.get("chapter:probe/g0/snapshot")).unwrap().is_none(),
             "the superseded generation is still swept"
         );
+    }
+
+    /// A projected-and-never-edited document is disposable when the canonical copy
+    /// replaces it; one carrying any change the canonical lacks is not.
+    #[test]
+    fn only_a_document_the_canonical_already_covers_is_disposable() {
+        use automerge::{AutoCommit, ROOT, transaction::Transactable};
+        let build = |title: &str| {
+            let mut doc = AutoCommit::new();
+            doc.put(ROOT, "title", title).unwrap();
+            doc
+        };
+        // Independently built, same content: unrelated histories, nothing to lose.
+        assert!(adds_nothing(&build("same"), &build("same")));
+        // This device edited it.
+        assert!(!adds_nothing(&build("edited"), &build("same")));
+        // This device holds an extra entry the canonical copy has not heard of.
+        let mut extra = build("same");
+        extra.put(ROOT, "chapter", "unsent").unwrap();
+        assert!(!adds_nothing(&extra, &build("same")));
     }
 
     /// Publishing a new generation sweeps the old one — the rescue must live outside

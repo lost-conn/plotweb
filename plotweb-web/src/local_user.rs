@@ -173,11 +173,18 @@ pub(crate) fn install_server_user(user_id: &str, bytes: &[u8]) -> bool {
         // Captured before the replacement, so the write that follows cannot race it.
         let ours = state.doc.save();
         let doc_id = format!("user:{user_id}");
-        crate::local_store::spawn(async move {
-            if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
-                log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
-            }
-        });
+        // A document this device projected from REST that reads back the same as
+        // the canonical copy holds nothing it lacks; keeping it would tell a new-device author
+        // that work was lost.
+        if crate::local_store::adds_nothing(&state.doc, &doc) {
+            log::info!("local-first: {doc_id}: this device's copy was only a projection; nothing to keep");
+        } else {
+            crate::local_store::spawn(async move {
+                if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
+                    log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
+                }
+            });
+        }
         state.doc = doc;
         state.persister.persist(state.doc.save());
         true
