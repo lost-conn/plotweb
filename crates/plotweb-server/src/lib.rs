@@ -92,17 +92,18 @@ impl AppState {
     /// Whether `book_id`'s live structure is its `project:` document: flagged, cut over,
     /// and not refused at creation (phase P, P2). A book this is true for may still be
     /// waiting for its project to be created (lazily, on first touch) — but only if
-    /// projects may be created in this process at all (phase P, P4: the pre-projects
-    /// backup completed); without that, only a book whose project already exists counts,
-    /// so a flagged book that cannot get one is never gated, not even before its first
-    /// touch. (A store error counts as existing: gated until the touch decides.)
+    /// a project may be created for it in this process (phase P, P4: a pre-projects
+    /// backup covers it, or none has failed so one can still be taken); otherwise only a
+    /// book whose project already exists counts (seen once, cached), so a flagged book
+    /// that cannot get one is never gated, not even before its first touch. (A store
+    /// error counts as existing: gated until the touch decides.)
     pub fn is_project_book(&self, book_id: &str) -> bool {
         self.projects.is_flagged(book_id)
             && self.cutover.is_cut_over(book_id)
             && !self.projects.is_refused(book_id)
-            && (self.projects.may_create()
+            && (self.projects.may_create(book_id)
                 || self.projects.is_verified(book_id)
-                || crate::sync::doc_exists(&self.crdt_dir, &projects::doc_id(book_id)).unwrap_or(true))
+                || self.projects.project_exists_cached(&self.crdt_dir, book_id))
     }
 
     /// Whether git is still written and read as a live copy (F5). `false` once it is a
@@ -165,11 +166,11 @@ pub async fn boot_state(
             Mode::Mirror
         }
     };
-    // Phase P, P4: the pre-projects backup, taken once before any project is created,
-    // whenever the flag is set at all — also before the stores open, like F6's.
-    let projects_backup = if projects::Projects::from_env().is_off() {
-        projects::backup::Backup::NotAttempted
-    } else {
+    // Phase P, P4: the pre-projects backup — before the stores open, like F6's — for
+    // flagged books that have no project and no backup covering them yet. Nothing
+    // flagged, nothing taken.
+    let wanted = projects::Projects::from_env().wanted();
+    let projects_backup = {
         let (db, rhype, crdt, root, reserve) = (
             db_url.to_string(),
             rhype_dir.as_ref().to_path_buf(),
@@ -177,9 +178,12 @@ pub async fn boot_state(
             opts.backup_root.clone(),
             opts.reserve_bytes,
         );
-        tokio::task::spawn_blocking(move || projects::backup::prepare(&db, &rhype, &crdt, &root, reserve))
+        tokio::task::spawn_blocking(move || projects::backup::prepare(&db, &rhype, &crdt, &root, reserve, &wanted))
             .await
-            .unwrap_or_else(|e| projects::backup::Backup::Failed(format!("the backup worker panicked: {e}")))
+            .unwrap_or_else(|e| projects::backup::Coverage {
+                failed: Some(format!("the backup worker panicked: {e}")),
+                ..Default::default()
+            })
     };
     let state = build_state_with(
         db_url,
@@ -191,7 +195,8 @@ pub async fn boot_state(
         Some(opts.backup_root.clone()),
     )
     .await;
-    state.projects.set_backup(projects_backup);
+    state.projects.set_coverage(projects_backup);
+    state.projects.set_reserve(opts.reserve_bytes);
     state
 }
 

@@ -90,14 +90,20 @@ when it changes, for e2e) flags books whose live structure is `project:{id}` ins
 its creation was not refused (`AppState::is_project_book`). All of it is in
 `crates/plotweb-server/src/projects.rs`.
 
-- **Pre-projects backup first (P4)**: whenever the flag is set at all, `boot_state` takes
-  `{backups}/pre-projects-<UTC>/` (canonical store incl. `_history/`, rhypedb, SQLite; shared
-  copy/fsync/marker code in `src/backup.rs`, also F6's) before the stores open and writes
-  `{backups}/pre-projects.json` (`projects/backup.rs`). **No project is created without it**
-  (boot, lazy first touch, new books): a failed/refused backup leaves every flagged book on
-  `book:`, ungated (`AppState::is_project_book` is false for a book with no project then), with
-  one loud banner. Taken once: an existing marker (even unreadable) or a lost marker while
-  projects exist counts as taken (loud, never a second copy, projects stay served).
+- **Pre-projects backup first (P4)**: **no project is created unless a backup taken before it
+  covers its book** (`projects/backup.rs`; copy/fsync/marker code shared with F6 in
+  `src/backup.rs`). The marker `{backups}/pre-projects.json` lists every backup with what it
+  `covers` (book ids, or `"*"`). At boot (`boot_state`, before the stores open) a **full**
+  backup (canonical store incl. `_history/`, rhypedb, SQLite) is taken into
+  `{backups}/pre-projects-<UTC>/` only if a flagged book with a `book:` doc but no project is
+  covered by none; nothing flagged (empty, or a missing/empty `@file`) takes nothing. At runtime
+  (a book flagged later via `@file`, or created flagged) an uncovered book gets a
+  **canonical-store** backup first (`Projects::cover_blocking`, one at a time). So a canary flip
+  and a later `*` flip each get a fresh copy. A failed backup leaves every uncovered flagged book
+  on `book:`, ungated (`AppState::is_project_book` false; project existence cached), not retried
+  until the next boot. Books that already have a project need no backup: an unreadable or lost
+  marker never un-serves them (an unreadable one is kept as `pre-projects.json.unreadable-<UTC>`
+  when the next backup is recorded).
 - **Created once, by the server**: `projects::ensure` runs `project_from_book` on the current
   `book:` doc under the `project:{id}` lock, only if the store has no trace of a project doc
   (any key under `project:{id}/`, so an unparseable manifest counts; never re-seeded), and logs
@@ -109,8 +115,12 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `how` (seed / fold-back / catch-up / matched). `projects::has_project` (the lock-free tools)
   treats a project as current only while `book:` is at the recorded heads.
 - **Rollback = fold-back (P4)**: a book with a project that is not project-backed (flag emptied
-  at boot or in the `@file`) gets `legacy_view(project)` written into `book:` (only if it
-  differs from the normalized `book:`) before `book:` is read or written, and the record moves.
+  at boot or in the `@file`) gets what `book:` can show of it (`projects::foldable`:
+  `legacy_view` less nodes whose body is not `chapter:{id}`/`note:{id}`) written into `book:`
+  (only if it differs from the normalized `book:`) before `book:` is read or written, and the
+  record moves. Nodes `book:` cannot show (nested under chapters, other manuscripts, unreadable
+  locs, `node:` bodies) stay in the project only, named in a `FOLDED BACK ONLY PARTLY` line
+  (never "nothing lost"); a catch-up never removes them (only ids `foldable` shows count).
   If `book:` itself moved past the in-step point it is refused loudly (`NOT FOLDED BACK`),
   nothing is overwritten, and `book:` is served as it is.
 - **Re-flag = catch-up, never re-seed (P4)**: a flagged book whose `book:` moved past the
@@ -120,7 +130,10 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   survive. An adapter refusal, an unreadable project, or both documents moved and different
   refuses the book (`NOT switching … needs a decision`): on `book:`, ungated, project untouched.
 - **Race-free (P4)**: which document is live is decided only under the `project:{id}` lock
-  (`projects::resolve_held`, which also runs any create/catch-up/fold-back owed); every writer
+  (`projects::decide`, which also runs any create/catch-up/fold-back owed and returns a
+  `Decision` holding the locks; work under it runs in `Decision::scope`, where `projects::mode`
+  answers the held decision and a nested `decide` is a debug assertion: one decision per lock
+  hold, e.g. a checkpoint restore threads its decided `Live` down to its captures); every writer
   of either structure document (REST seams, `book:`/`project:` sync rounds and adoption,
   checkpoint capture/restore) holds that lock for its whole decide-and-write, and readers ask
   `projects::mode`. **Lock order: `project:{id}` then `book:{id}`**, never the reverse.
@@ -147,7 +160,8 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `[projects] audit: N books, R repaired, X refused`.
 - **Tests**: `tests/projects.rs`; `PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server` reruns
   the whole suite with every book flagged and a schema-2 client header (`TestApp::flag_projects`,
-  which takes the pre-projects backup; `flag_projects_without_backup` /
+  which runs the boot-time backup pass; `tests/projects_boot.rs` drives `boot_state`'s env
+  wiring; `flag_projects_without_backup` /
   `take_projects_backup` for the gate tests). The flip runbook (audit, Devices, flag `*`,
   boot lines, rollback, re-flag) is in `docs/phase-p-projects.md`.
 
@@ -295,7 +309,7 @@ points the metadata store at a directory.
 | `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
 | `PLOTWEB_REQUIRE_SCHEMA` | unset (off) | Upgrade gate rules: `<book id>=N` / `*=N`, comma- or space-separated, or `@/path` to a rules file re-read when it changes (missing = off). Sync for a matching book answers 426 to clients below schema N. Leave unset in production until P2/P4 |
 | `PLOTWEB_CLIENT_SCHEMA` | unset | Desktop client only, test hook: report a *lower* client schema (e.g. `1` to play a pre-P3 build) |
-| `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. Set at all: the pre-projects backup is taken at boot (once, marker `pre-projects.json`). Emptying it rolls back (fold-back into `book:`). **Leave empty in production** until the P4 flip (runbook in `docs/phase-p-projects.md`) |
+| `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. A flagged book gets a project only once a pre-projects backup covering it exists (taken at boot, or before a runtime creation; listed in `pre-projects.json`). Emptying it rolls back (fold-back into `book:`). **Leave empty in production** until the P4 flip (runbook in `docs/phase-p-projects.md`) |
 | `PLOTWEB_PROJECTS_AUDIT` | off | `on`: at boot, migrate every book in memory and log what would be repaired or refused; writes nothing |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |

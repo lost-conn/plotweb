@@ -178,7 +178,7 @@ pub fn edit_structure_as_device<E: std::fmt::Debug>(
 fn flag_for_suite(state: &AppState, paths: &BackupPaths) {
     if projects_everywhere() {
         state.projects.set("*");
-        state.projects.set_backup(paths.take(plotweb_server::f6::DEFAULT_RESERVE));
+        state.projects.set_coverage(paths.take(plotweb_server::f6::DEFAULT_RESERVE, &state.projects.wanted()));
     }
 }
 
@@ -193,13 +193,18 @@ struct BackupPaths {
 impl BackupPaths {
     /// [`plotweb_server::projects::backup::prepare`] over these stores (open: fine for
     /// a test, which writes nothing meanwhile).
-    fn take(&self, reserve: u64) -> plotweb_server::projects::backup::Backup {
+    fn take(
+        &self,
+        reserve: u64,
+        wanted: &plotweb_server::projects::backup::Wanted,
+    ) -> plotweb_server::projects::backup::Coverage {
         plotweb_server::projects::backup::prepare(
             &self.db_url,
             &self.rhype_dir,
             &self.crdt_dir,
             &self.backup_root,
             reserve,
+            wanted,
         )
     }
 }
@@ -399,9 +404,9 @@ impl TestApp {
         match &flagged {
             Some(spec) => {
                 state.projects.set(spec);
-                if !spec.trim().is_empty() {
-                    state.projects.set_backup(self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE));
-                }
+                state
+                    .projects
+                    .set_coverage(self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &state.projects.wanted()));
             }
             None => flag_for_suite(&state, &self.backup_paths()),
         }
@@ -414,16 +419,16 @@ impl TestApp {
     /// `restart`. Projects are created lazily, on the book's next use; call
     /// [`Self::boot_projects`] to run the boot pass instead.
     ///
-    /// Takes the pre-projects backup first (phase P, P4: nothing creates a project
-    /// without it), as `boot_state` does whenever the variable is set; a second call
-    /// finds its marker and copies nothing. See [`Self::flag_projects_without_backup`].
+    /// Runs the boot-time pre-projects backup pass first (phase P, P4: nothing creates
+    /// a project unless a backup covers its book), as `boot_state` does: a backup is
+    /// taken only for flagged books without a project that no earlier one covers. See
+    /// [`Self::flag_projects_without_backup`].
     pub fn flag_projects(&mut self, spec: &str) {
         self.state().projects.set(spec);
         self.flagged = Some(spec.to_string());
-        if !spec.trim().is_empty() {
-            let backup = self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE);
-            self.state().projects.set_backup(backup);
-        }
+        let wanted = self.state().projects.wanted();
+        let coverage = self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &wanted);
+        self.state().projects.set_coverage(coverage);
     }
 
     /// [`Self::flag_projects`] leaving the pre-projects backup as it stands.
@@ -432,12 +437,15 @@ impl TestApp {
         self.flagged = Some(spec.to_string());
     }
 
-    /// Take the pre-projects backup now (`reserve`: free space it must leave) and
-    /// record its outcome on the state, as `boot_state` does.
-    pub fn take_projects_backup(&mut self, reserve: u64) -> plotweb_server::projects::backup::Backup {
-        let backup = self.backup_paths().take(reserve);
-        self.state().projects.set_backup(backup.clone());
-        backup
+    /// Run the boot-time pre-projects backup pass now for what is flagged (`reserve`:
+    /// free space it must leave) and record its outcome on the state, as `boot_state`
+    /// does. The same reserve applies to runtime backups afterwards.
+    pub fn take_projects_backup(&mut self, reserve: u64) -> plotweb_server::projects::backup::Coverage {
+        let wanted = self.state().projects.wanted();
+        let coverage = self.backup_paths().take(reserve, &wanted);
+        self.state().projects.set_coverage(coverage.clone());
+        self.state().projects.set_reserve(reserve);
+        coverage
     }
 
     fn backup_paths(&self) -> BackupPaths {

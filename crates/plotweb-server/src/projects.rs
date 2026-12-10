@@ -35,9 +35,13 @@
 //!
 //! - **Rollback = fold-back.** When a book that has a project stops being project-backed
 //!   (the flag emptied at boot, or the `@file` re-read at runtime), and the project moved
-//!   since the in-step point, `legacy_view(project)` is written into `book:` (only if it
-//!   differs from the normalized `book:`) before `book:` is served or written again, so
-//!   structure edits made while it was a project are kept. If `book:` *also* moved since
+//!   since the in-step point, what `book:` can show of it ([`foldable`]: `legacy_view`
+//!   less any node whose body a legacy id would not open) is written into `book:` (only if
+//!   it differs from the normalized `book:`) before `book:` is served or written again, so
+//!   structure edits made while it was a project are kept. Nodes `book:` cannot show
+//!   (nested under a chapter, in another manuscript, an unreadable location, a `node:`
+//!   body) stay in the project only and are named in a loud `FOLDED BACK ONLY PARTLY`
+//!   line; nothing is deleted. If `book:` *also* moved since
 //!   (it cannot: nothing writes it while the project is live) it is not overwritten: the
 //!   fold-back is refused, loudly, and `book:` is served as it is.
 //! - **Re-flag = catch-up, never a re-seed.** When a flagged book has a project and
@@ -45,7 +49,9 @@
 //!   rollback), the project document's keys are first copied to
 //!   `{backups}/project-catchup/<id>-<UTC>/`, then `book:`'s current structure is applied
 //!   to the *existing* project as one legacy edit (the same `prepare_book_edit` +
-//!   `apply_legacy_edit` path and keep-unmentioned rule as any REST edit), so the
+//!   `apply_legacy_edit` path and keep-unmentioned rule as any REST edit; only ids
+//!   [`foldable`] shows count as removed, so a node `book:` could never show is never
+//!   removed for being absent from it), so the
 //!   project's history only grows from its original seed, project-only state (trash and
 //!   `took`, recovery flags, settled locations) survives, and clients' local copies keep
 //!   merging. Any adapter refusal (`DidNotLand`, `NotFlat`, …) refuses the book as P2
@@ -63,8 +69,11 @@
 //! # Race-free transitions
 //!
 //! Which document is live is decided **only under the `project:{id}` lock**
-//! ([`resolve_held`]), and every transition (create, catch-up, fold-back) runs inside that
-//! decision, before it returns. Every writer of either structure document holds that lock
+//! ([`decide`]), and every transition (create, catch-up, fold-back) runs inside that
+//! decision, before it returns. **One decision per lock hold**: the [`Decision`] holds
+//! the locks, and work done under it runs in [`Decision::scope`], where [`mode`] answers
+//! the held decision without deciding again and a nested [`decide`] is a bug (a debug
+//! assertion; `Unavailable` in release), never a second lock or a second transition. Every writer of either structure document holds that lock
 //! for its whole decide-and-write: the REST seams, the sync rounds for `book:{id}` and
 //! `project:{id}`, adoption, and checkpoint capture and restore (a `book:` writer takes
 //! the `book:{id}` lock after it). Every reader of `book:` structure asks [`mode`] first,
@@ -128,7 +137,7 @@ enum Source {
 }
 
 /// Which document this process last decided is live for a book, under its
-/// `project:{id}` lock (see [`resolve_held`]).
+/// `project:{id}` lock (see [`decide`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Known {
     /// Its project, checked (it loads, and is in step or was just caught up).
@@ -142,20 +151,31 @@ struct Inner {
     source: Source,
     /// Books whose project creation was refused, with why. Not flagged in effect.
     refused: HashMap<String, String>,
-    /// What [`resolve_held`] last decided per book. A `Project` entry is dropped whenever
+    /// What [`decide`] last decided per book. A `Project` entry is dropped whenever
     /// the flag list changes; a `Book` entry stays valid until a decision says otherwise,
     /// since only a decision under the lock can make the project live again.
     known: HashMap<String, Known>,
-    /// Whether creation is allowed (the pre-projects backup, [`backup`]).
-    backup: backup::Backup,
+    /// The pre-projects backups that exist, and whether more may be taken ([`backup`]).
+    coverage: backup::Coverage,
+    /// Free space a runtime backup must leave (`crate::f6::DEFAULT_RESERVE` normally).
+    reserve: u64,
     /// Whether the "no backup, nothing created" line was logged this process.
     no_backup_logged: bool,
+    /// Whether a book's project document exists, as last seen by
+    /// [`AppState::is_project_book`] while creation is not allowed (a project is never
+    /// created then, so the answer cannot go stale).
+    exists: HashMap<String, bool>,
+    /// The catch-up copy made this process per book, with the project heads it holds:
+    /// a retried catch-up of an unchanged project reuses it.
+    catchup_copies: HashMap<String, (Vec<String>, PathBuf)>,
 }
 
 /// Which books are project-backed. Shared by every clone of the app state.
 #[derive(Clone, Debug)]
 pub struct Projects {
     inner: Arc<RwLock<Inner>>,
+    /// Runtime backups, one at a time.
+    taking: Arc<std::sync::Mutex<()>>,
 }
 
 impl Default for Projects {
@@ -191,9 +211,13 @@ impl Projects {
                 source,
                 refused: HashMap::new(),
                 known: HashMap::new(),
-                backup: backup::Backup::NotAttempted,
+                coverage: backup::Coverage::default(),
+                reserve: crate::f6::DEFAULT_RESERVE,
                 no_backup_logged: false,
+                exists: HashMap::new(),
+                catchup_copies: HashMap::new(),
             })),
+            taking: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -212,20 +236,98 @@ impl Projects {
         }
     }
 
-    /// Record where the pre-projects backup stands ([`backup::prepare`]'s answer).
-    pub fn set_backup(&self, backup: backup::Backup) {
+    /// Record which pre-projects backups exist ([`backup::prepare`]'s answer).
+    pub fn set_coverage(&self, coverage: backup::Coverage) {
         if let Ok(mut inner) = self.inner.write() {
-            inner.backup = backup;
+            inner.coverage = coverage;
             inner.no_backup_logged = false;
+            inner.exists.clear();
         }
     }
 
-    /// Where the pre-projects backup stands.
-    pub fn backup(&self) -> backup::Backup {
-        self.inner
-            .read()
-            .map(|i| i.backup.clone())
-            .unwrap_or(backup::Backup::NotAttempted)
+    /// Which pre-projects backups exist.
+    pub fn coverage(&self) -> backup::Coverage {
+        self.inner.read().map(|i| i.coverage.clone()).unwrap_or_default()
+    }
+
+    /// Free space a runtime backup must leave (tests make one fail with `u64::MAX`).
+    pub fn set_reserve(&self, reserve: u64) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.reserve = reserve;
+        }
+    }
+
+    /// What the flag names now, for a backup's coverage.
+    pub fn wanted(&self) -> backup::Wanted {
+        self.refresh();
+        let Ok(inner) = self.inner.read() else {
+            return backup::Wanted::Books(Vec::new());
+        };
+        let list = match &inner.source {
+            Source::Inline(list) | Source::File { list, .. } => list,
+        };
+        if list.is_all() {
+            backup::Wanted::All
+        } else {
+            let mut ids: Vec<String> = list.book_ids().cloned().collect();
+            ids.sort();
+            backup::Wanted::Books(ids)
+        }
+    }
+
+    /// Make sure a backup covers `book_id` before its project is created: covered
+    /// already, or a canonical-store backup taken now (one at a time). `Err` (why) when
+    /// none can be: a backup failed in this process, or this one did. Blocking.
+    pub fn cover_blocking(&self, book_id: &str, crdt_dir: &Path, backup_root: &Path) -> Result<(), String> {
+        let check = |c: &backup::Coverage| -> Option<Result<(), String>> {
+            if c.covers(book_id) {
+                return Some(Ok(()));
+            }
+            c.failed.as_ref().map(|why| Err(format!("the pre-projects backup failed: {why}")))
+        };
+        if let Some(answer) = check(&self.coverage()) {
+            return answer;
+        }
+        let _one = self.taking.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(answer) = check(&self.coverage()) {
+            return answer;
+        }
+        let mut wanted = self.wanted();
+        if let backup::Wanted::Books(ids) = &mut wanted
+            && !ids.iter().any(|i| i == book_id)
+        {
+            ids.push(book_id.to_string());
+        }
+        let reserve = self.inner.read().map(|i| i.reserve).unwrap_or(crate::f6::DEFAULT_RESERVE);
+        println!("[projects] book {book_id}: no pre-projects backup covers it: taking one of the canonical store");
+        let taken = backup::take_runtime(backup_root, crdt_dir, &wanted, reserve);
+        let Ok(mut inner) = self.inner.write() else {
+            return Err("the flag state is poisoned".into());
+        };
+        match taken {
+            Ok(marker) => {
+                inner.coverage.backups.push(marker);
+                Ok(())
+            }
+            Err(why) => {
+                backup::log_failed(&why);
+                inner.coverage.failed = Some(why.clone());
+                Err(format!("the pre-projects backup failed: {why}"))
+            }
+        }
+    }
+
+    /// A catch-up copy of `book_id`'s project already made this process at `heads`.
+    fn catchup_copy(&self, book_id: &str, heads: &[String]) -> Option<PathBuf> {
+        let inner = self.inner.read().ok()?;
+        let (at, dir) = inner.catchup_copies.get(book_id)?;
+        (at.as_slice() == heads && dir.is_dir()).then(|| dir.clone())
+    }
+
+    fn remember_catchup_copy(&self, book_id: &str, heads: Vec<String>, dir: PathBuf) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.catchup_copies.insert(book_id.to_string(), (heads, dir));
+        }
     }
 
     /// Whether nothing is flagged (an empty literal list).
@@ -270,13 +372,30 @@ impl Projects {
         }
     }
 
-    /// Whether projects may be created in this process (the pre-projects backup is
-    /// taken, or counted as taken).
-    pub fn may_create(&self) -> bool {
-        self.backup().allows_creation().is_ok()
+    /// Whether `book_id` may get a project in this process: a backup covers it, or one
+    /// may still be taken (none failed).
+    pub fn may_create(&self, book_id: &str) -> bool {
+        self.inner.read().map(|i| i.coverage.may_create(book_id)).unwrap_or(false)
     }
 
-    /// Whether `book_id`'s project was checked this process (see [`resolve_held`]).
+    /// Whether `book_id`'s project document exists, seen once per process (see
+    /// [`Inner::exists`]); a store error counts as existing and is not remembered.
+    pub(crate) fn project_exists_cached(&self, crdt_dir: &Path, book_id: &str) -> bool {
+        if let Some(seen) = self.inner.read().ok().and_then(|i| i.exists.get(book_id).copied()) {
+            return seen;
+        }
+        match crate::sync::doc_exists(crdt_dir, &doc_id(book_id)) {
+            Ok(seen) => {
+                if let Ok(mut inner) = self.inner.write() {
+                    inner.exists.insert(book_id.to_string(), seen);
+                }
+                seen
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Whether `book_id`'s project was checked this process (see [`decide`]).
     pub(crate) fn is_verified(&self, book_id: &str) -> bool {
         self.known(book_id) == Some(Known::Project)
     }
@@ -464,6 +583,110 @@ fn normalized(book: &BookStructure, book_id: &str) -> BookStructure {
     }
 }
 
+/// What `book:` can show of a project: [`legacy_view`] without what a flat book would
+/// show wrongly, and every live node it cannot show, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foldable {
+    /// The structure `book:` may hold. Every chapter it lists has the body
+    /// `chapter:{id}` and every note `note:{id}`, so a legacy reader opening one opens
+    /// the right document (a node whose body is named otherwise, a `node:` scene say,
+    /// would open an empty `chapter:`/`note:` document under its id).
+    pub view: BookStructure,
+    /// `id ("title"): why` for every live node `book:` cannot show: nested under a
+    /// chapter, in another manuscript, or with a body a legacy id would not open.
+    pub hidden: Vec<String>,
+}
+
+/// [`Foldable`] of `project`. Pure.
+pub fn foldable(project: &Project) -> Foldable {
+    use plotweb_common::tree::Kind;
+    let tree = project.tree();
+    let mut view = legacy_view(project);
+    let mut hidden: BTreeMap<String, String> = BTreeMap::new();
+    let body = |id: &str| tree.record(id).and_then(|r| r.body.clone());
+    view.chapters.retain(|(id, _)| {
+        let want = format!("chapter:{id}");
+        let ok = body(id).as_deref() == Some(want.as_str());
+        if !ok {
+            hidden.insert(id.clone(), format!("a chapter whose body is {:?}, not {want}", body(id)));
+        }
+        ok
+    });
+    let bad_notes: Vec<String> = view
+        .note_titles
+        .keys()
+        .filter(|id| body(id).as_deref() != Some(format!("note:{id}").as_str()))
+        .cloned()
+        .collect();
+    for bad in bad_notes {
+        for id in tree.subtree(&bad) {
+            let id = id.0;
+            if !view.note_titles.contains_key(&id) {
+                continue;
+            }
+            let why = if id == bad {
+                format!("a note whose body is {:?}, not note:{id}", body(&id))
+            } else {
+                format!("under {bad}, which book: cannot show")
+            };
+            hidden.insert(id.clone(), why);
+            remove_note(&mut view, &id);
+        }
+    }
+    let shown: std::collections::BTreeSet<&str> = view
+        .chapters
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(view.note_titles.keys().map(String::as_str))
+        .collect();
+    let mut rest = Vec::new();
+    for placed in tree.live_nodes() {
+        let id = placed.record.id.as_str();
+        if placed.record.kind == Kind::Manuscript || shown.contains(id) || hidden.contains_key(id) {
+            continue;
+        }
+        let why = if placed.record.loc_unreadable {
+            "its location cannot be read by this version".to_string()
+        } else {
+            match tree.get(placed.parent.as_str()).map(|p| p.record.kind) {
+                Some(Kind::Manuscript) => format!("in manuscript {}, not the primary one", placed.parent),
+                Some(_) => format!("nested under {}", placed.parent),
+                None => format!("placed under {}", placed.parent),
+            }
+        };
+        rest.push((id.to_string(), why));
+    }
+    hidden.extend(rest);
+    let hidden = hidden
+        .into_iter()
+        .map(|(id, why)| {
+            let title = tree.record(&id).map(|r| r.title.clone()).unwrap_or_default();
+            format!("{id} ({title:?}): {why}")
+        })
+        .collect();
+    Foldable { view, hidden }
+}
+
+/// Take note `id` out of `view` everywhere it is named.
+fn remove_note(view: &mut BookStructure, id: &str) {
+    view.note_titles.remove(id);
+    view.root_order.retain(|n| n != id);
+    view.children.remove(id);
+    for kids in view.children.values_mut() {
+        kids.retain(|n| n != id);
+    }
+    view.children.retain(|_, kids| !kids.is_empty());
+    view.collapsed.remove(id);
+    view.note_colors.remove(id);
+    view.note_spans.remove(id);
+    view.note_relatives.remove(id);
+    view.note_entities.remove(id);
+    view.note_pinned.remove(id);
+    view.note_event_parents.remove(id);
+    view.note_event_parents.retain(|_, parent| parent != id);
+    view.note_links.remove(id);
+}
+
 /// The ids (chapters and notes) `from` has and `to` does not: what an edit replacing
 /// `from` with `to` removes (`prepare_book_edit` keeps anything unmentioned otherwise).
 fn removed_ids(from: &BookStructure, to: &BookStructure) -> Vec<String> {
@@ -493,10 +716,10 @@ fn read_book(crdt_dir: &Path, book_id: &str) -> Result<Option<BookStructure>, St
 pub struct Ctx {
     pub crdt_dir: PathBuf,
     pub locks: DocLocks,
-    /// `{backups}`: catch-ups copy the project there first.
+    /// `{backups}`: catch-ups copy the project there first, and pre-projects backups go.
     pub backup_root: PathBuf,
-    /// `Ok` when the pre-projects backup allows creating a project, else why not.
-    pub may_create: Result<(), String>,
+    /// The flag state: backup coverage, catch-up copies.
+    pub projects: Projects,
 }
 
 impl Ctx {
@@ -505,7 +728,7 @@ impl Ctx {
             crdt_dir: state.crdt_dir.clone(),
             locks: state.doc_locks.clone(),
             backup_root: state.storage.archive_root().to_path_buf(),
-            may_create: state.projects.backup().allows_creation(),
+            projects: state.projects.clone(),
         }
     }
 }
@@ -558,7 +781,10 @@ pub fn ensure_blocking(ctx: &Ctx, book_id: &str) -> Result<Ensured, String> {
         let Some(now) = book_heads(crdt_dir, book_id)? else {
             return Ok(Ensured::Stale("book: has no readable manifest to compare with the in-step record".into()));
         };
-        let view = legacy_view(&project);
+        // What `book:` can hold of the project: the comparison, and the only ids a
+        // catch-up may remove (a node `book:` cannot show is never removed for being
+        // absent from it).
+        let view = foldable(&project).view;
         let record = match read_record(crdt_dir, book_id)? {
             Ok(record) => record,
             Err(why) => {
@@ -599,13 +825,21 @@ pub fn ensure_blocking(ctx: &Ctx, book_id: &str) -> Result<Ensured, String> {
             ));
         }
         // The rollback's edits, carried into the same project document (never a re-seed).
-        let saved = match catchup_backup(crdt_dir, &ctx.backup_root, book_id) {
-            Ok(dir) => dir,
-            Err(e) => return Ok(Ensured::Stale(format!("book: moved during a rollback, but the project could not be backed up before catching it up: {e}"))),
+        // One copy per project state per process: a retried catch-up (after a refusal and
+        // a flag change) of an unchanged project reuses it.
+        let saved = match ctx.projects.catchup_copy(book_id, &sorted(heads.clone())) {
+            Some(dir) => dir,
+            None => match catchup_backup(crdt_dir, &ctx.backup_root, book_id) {
+                Ok(dir) => {
+                    ctx.projects.remember_catchup_copy(book_id, sorted(heads.clone()), dir.clone());
+                    dir
+                }
+                Err(e) => return Ok(Ensured::Stale(format!("book: moved during a rollback, but the project could not be backed up before catching it up: {e}"))),
+            },
         };
         let target = want.clone();
+        let removable = removed_ids(&view, &target);
         match edit_blocking(crdt_dir, book_id, move |s| {
-            let removable = removed_ids(s, &target);
             *s = target;
             Ok::<_, String>(removable)
         }) {
@@ -617,14 +851,25 @@ pub fn ensure_blocking(ctx: &Ctx, book_id: &str) -> Result<Ensured, String> {
                     saved.display()
                 )));
             }
-            Outcome::Failed(e) => return Err(e),
+            // Refused like the rest (remembered until the flag changes or the next boot),
+            // never retried on every request.
+            Outcome::Failed(e) => {
+                return Ok(Ensured::Stale(format!(
+                    "book: moved during a rollback and the catch-up failed ({e}); copy kept at {}",
+                    saved.display()
+                )));
+            }
         }
         let after = crate::sync::doc_heads(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))?.unwrap_or_default();
         write_record(crdt_dir, book_id, now, after, "catch-up")?;
         return Ok(Ensured::CaughtUp(saved));
     }
-    if let Err(why) = &ctx.may_create {
-        return Ok(Ensured::NoBackup(why.clone()));
+    if !crate::sync::doc_exists(crdt_dir, &book_doc).map_err(|e| format!("{book_doc}: {e}"))? {
+        return Ok(Ensured::NoBook);
+    }
+    // A backup taken before it must cover the book (taken now if none does).
+    if let Err(why) = ctx.projects.cover_blocking(book_id, crdt_dir, &ctx.backup_root) {
+        return Ok(Ensured::NoBackup(why));
     }
     let book_lock = ctx.locks.for_doc(&book_doc);
     let _book = book_lock.blocking_lock();
@@ -767,9 +1012,11 @@ pub enum Folded {
     NoProject,
     /// Nothing owed: the project has not moved since it was last in step with `book:`.
     InStep,
-    /// `book:` was brought in step with the project's legacy view (`false`: it already
-    /// read the same, only the record moved).
-    Written(bool),
+    /// `book:` was brought in step with what it can show of the project ([`foldable`];
+    /// `changed: false`: it already read the same, only the record moved). `hidden`
+    /// names every live node of the project `book:` cannot show: they stay in the
+    /// project only (empty: nothing is left behind).
+    Written { changed: bool, hidden: Vec<String> },
     /// Not folded back, `book:` left exactly as it is (why): both moved and differ, the
     /// project cannot be read, no in-step record and they differ.
     Refused(String),
@@ -799,7 +1046,8 @@ pub fn fold_back_blocking(ctx: &Ctx, book_id: &str) -> Result<Folded, String> {
         return Ok(Folded::Refused("book: has no canonical document to fold the project back into".into()));
     };
     let now = book_heads(crdt_dir, book_id)?.unwrap_or_default();
-    let view = legacy_view(&project);
+    // Only what `book:` can show; the rest stays in the project and is named.
+    let Foldable { view, hidden } = foldable(&project);
     let same = normalized(&book, book_id) == view;
     let record = match read_record(crdt_dir, book_id)? {
         Ok(record) => record,
@@ -817,7 +1065,7 @@ pub fn fold_back_blocking(ctx: &Ctx, book_id: &str) -> Result<Folded, String> {
     if now != sorted(record.book_heads.clone()) {
         if same {
             write_record(crdt_dir, book_id, now, heads, "matched")?;
-            return Ok(Folded::InStep);
+            return Ok(if hidden.is_empty() { Folded::InStep } else { Folded::Written { changed: false, hidden } });
         }
         return Ok(Folded::Refused(
             "both book: and the project changed since they were last in step, and they differ; \
@@ -827,7 +1075,7 @@ pub fn fold_back_blocking(ctx: &Ctx, book_id: &str) -> Result<Folded, String> {
     }
     if same {
         write_record(crdt_dir, book_id, now, heads, "matched")?;
-        return Ok(Folded::Written(false));
+        return Ok(Folded::Written { changed: false, hidden });
     }
     let target = view.clone();
     match crate::sync::edit_structure(crdt_dir, book_id, move |s| {
@@ -853,7 +1101,7 @@ pub fn fold_back_blocking(ctx: &Ctx, book_id: &str) -> Result<Folded, String> {
     }
     let after = book_heads(crdt_dir, book_id)?.unwrap_or_default();
     write_record(crdt_dir, book_id, after, heads, "fold-back")?;
-    Ok(Folded::Written(true))
+    Ok(Folded::Written { changed: true, hidden })
 }
 
 /// Log what [`fold_back_blocking`] did, with the bookkeeping a written `book:` owes.
@@ -861,12 +1109,31 @@ pub fn fold_back_blocking(ctx: &Ctx, book_id: &str) -> Result<Folded, String> {
 /// line, so a refused fold-back is not said twice.
 fn note_folded(state: &AppState, book_id: &str, folded: &Folded, just_refused: bool) {
     match folded {
-        Folded::NoProject | Folded::InStep | Folded::Written(false) => {}
-        Folded::Written(true) => {
-            println!(
-                "[projects] book {book_id}: no longer project-backed: its project's structure was \
-                 folded back into book: (nothing lost)"
-            );
+        Folded::NoProject | Folded::InStep => {}
+        Folded::Written { changed, hidden } => {
+            if !hidden.is_empty() {
+                eprintln!(
+                    "[projects] book {book_id}: FOLDED BACK ONLY PARTLY: book: cannot show {} node(s) \
+                     of its project, which stay in the project only (re-flag to see them again; \
+                     nothing was deleted): {}",
+                    hidden.len(),
+                    hidden.join("; ")
+                );
+            }
+            if !*changed {
+                return;
+            }
+            if hidden.is_empty() {
+                println!(
+                    "[projects] book {book_id}: no longer project-backed: its project's structure was \
+                     folded back into book: (nothing lost)"
+                );
+            } else {
+                println!(
+                    "[projects] book {book_id}: no longer project-backed: what book: can show of its \
+                     project's structure was folded back into book:"
+                );
+            }
             state.checkpoints.mark(book_id);
             let book_doc = format!("book:{book_id}");
             if state.git_is_live()
@@ -904,10 +1171,71 @@ pub enum Mode {
     Unavailable(String),
 }
 
+tokio::task_local! {
+    /// The decisions in force for the running future (book id → what was decided), set by
+    /// [`Decision::scope`]. Inside one, [`mode`] answers the held decision and [`decide`]
+    /// for the same book is a bug (it would wait for a lock this very task holds).
+    static HELD: BTreeMap<String, Mode>;
+}
+
+fn held_mode(book_id: &str) -> Option<Mode> {
+    HELD.try_with(|held| held.get(book_id).cloned()).ok().flatten()
+}
+
+/// One decision of which structure document is live, **with the locks it was made
+/// under, held for as long as this value lives**: the `project:{id}` lock always, and the
+/// `book:{id}` lock too when the answer is [`Mode::Book`] (taken after it, per the lock
+/// order). The only way to get one is [`decide`], so a decision is made exactly once per
+/// acquisition of the lock: everything done on its answer reads [`Decision::mode`] (or
+/// runs inside [`Decision::scope`]) and never decides again.
+pub struct Decision {
+    pub mode: Mode,
+    book_id: String,
+    // Dropped in this order: book, then project (the reverse of taking them).
+    _book: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _project: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Decision {
+    /// Run `fut` with this decision in force: inside it [`mode`] answers this decision
+    /// without deciding (or locking) again, and a nested [`decide`] for the same book is
+    /// refused (`Mode::Unavailable`, and a debug assertion).
+    pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let mut held = HELD.try_with(|held| held.clone()).unwrap_or_default();
+        held.insert(self.book_id.clone(), self.mode.clone());
+        HELD.scope(held, fut).await
+    }
+}
+
+/// Take `book_id`'s `project:{id}` lock, decide which structure document is live (doing
+/// any create, catch-up or fold-back that needs first: see the module docs), and, when it
+/// is `book:`, take that lock too. Every writer of either structure document does its
+/// whole write while holding the returned [`Decision`].
+pub async fn decide(state: &AppState, book_id: &str) -> Decision {
+    if held_mode(book_id).is_some() {
+        debug_assert!(false, "book {book_id}: decided twice under one decision");
+        eprintln!("[projects] book {book_id}: BUG: a second decision under a held one; refused");
+        return Decision {
+            mode: Mode::Unavailable("a second decision under a held one (a bug)".into()),
+            book_id: book_id.to_string(),
+            _book: None,
+            _project: None,
+        };
+    }
+    let project = state.doc_locks.for_doc(&doc_id(book_id)).lock_owned().await;
+    let mode = resolve_locked(state, book_id).await;
+    let book = match mode {
+        Mode::Book => Some(state.doc_locks.for_doc(&format!("book:{book_id}")).lock_owned().await),
+        _ => None,
+    };
+    Decision { mode, book_id: book_id.to_string(), _book: book, _project: Some(project) }
+}
+
 /// Decide which document is live for `book_id`, doing whatever transition that needs
 /// first (create, catch up, fold back: see the module docs). **The caller holds the
-/// `project:{id}` lock**, and keeps holding it for any write it makes on the answer.
-pub async fn resolve_held(state: &AppState, book_id: &str) -> Mode {
+/// `project:{id}` lock** (and not the `book:` lock, which the transitions take). Only
+/// [`decide`] and [`mode`] call it, each once per acquisition of the lock.
+async fn resolve_locked(state: &AppState, book_id: &str) -> Mode {
     let known = state.projects.known(book_id);
     let flagged = state.is_project_book(book_id);
     match known {
@@ -943,10 +1271,14 @@ pub async fn resolve_held(state: &AppState, book_id: &str) -> Mode {
     }
 }
 
-/// [`resolve_held`], taking the `project:{id}` lock only when this process has not
-/// already decided under it with the flag unchanged since. For readers; a writer holds
-/// the lock itself across its decision and its write.
+/// Which document is live, for readers: the held decision inside a [`Decision::scope`];
+/// otherwise decided under the `project:{id}` lock (released on return), unless this
+/// process already decided under it with the flag unchanged since. A writer holds a
+/// [`Decision`] across its write instead.
 pub async fn mode(state: &AppState, book_id: &str) -> Mode {
+    if let Some(held) = held_mode(book_id) {
+        return held;
+    }
     let flagged = state.is_project_book(book_id);
     match state.projects.known(book_id) {
         Some(Known::Project) if flagged => return Mode::Project,
@@ -955,7 +1287,7 @@ pub async fn mode(state: &AppState, book_id: &str) -> Mode {
     }
     let lock = state.doc_locks.for_doc(&doc_id(book_id));
     let _guard = lock.lock().await;
-    resolve_held(state, book_id).await
+    resolve_locked(state, book_id).await
 }
 
 /// [`mode`] as P2's question: `Ok(true)` when the book is served from its project now
@@ -1198,35 +1530,22 @@ pub fn edit_blocking<E>(
     }
 }
 
-/// What [`read_held`] found.
-pub enum HeldRead {
-    /// The project's legacy view, with the heads of the project generation read.
-    Project(BookStructure, Vec<String>),
-    /// Served from `book:` ([`Mode::Book`]): read it.
-    NotProject,
-}
-
-/// The legacy view of a book's project when [`resolve_held`] says it is served from
-/// one, for a caller that **already holds the `project:{id}` lock** (version history).
-pub async fn read_held(state: &AppState, book_id: &str) -> Result<HeldRead, String> {
-    match resolve_held(state, book_id).await {
-        Mode::Project => {}
-        Mode::Book => return Ok(HeldRead::NotProject),
-        Mode::Unavailable(e) => return Err(e),
-    }
+/// The project's legacy view and the heads of the generation read, for a caller holding
+/// a [`Decision`] that said [`Mode::Project`] (version history). Decides nothing.
+pub async fn read_project(state: &AppState, book_id: &str) -> Result<(BookStructure, Vec<String>), String> {
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     match tokio::task::spawn_blocking(move || load_blocking(&crdt_dir, &book))
         .await
         .map_err(|e| format!("worker: {e}"))??
     {
-        Some((project, heads)) => Ok(HeldRead::Project(legacy_view(&project), heads)),
+        Some((project, heads)) => Ok((legacy_view(&project), heads)),
         None => Err(format!("{}: no project document", doc_id(book_id))),
     }
 }
 
-/// [`edit_blocking`] on a worker, for a caller that **already holds the
-/// `project:{id}` lock** and has had [`Mode::Project`] from [`resolve_held`] under it.
+/// [`edit_blocking`] on a worker, for a caller holding a [`Decision`] that said
+/// [`Mode::Project`].
 pub async fn edit_held<E, F>(state: &AppState, book_id: &str, edit: F) -> Outcome<E>
 where
     E: Send + 'static,
@@ -1261,6 +1580,9 @@ pub struct BootSummary {
     pub folded_back: usize,
     /// Unflagged books whose fold-back was refused (served from `book:` as it is).
     pub fold_refused: usize,
+    /// Unflagged books whose project holds nodes `book:` cannot show (folded back only
+    /// partly; those nodes stay in the project).
+    pub fold_partial: usize,
 }
 
 /// Every book id the metadata store knows, sorted.
@@ -1335,7 +1657,14 @@ pub async fn boot(state: &AppState) -> BootSummary {
         match fold_back_locked(state, &book_id).await {
             Ok(folded) => {
                 match &folded {
-                    Folded::Written(true) => s.folded_back += 1,
+                    Folded::Written { changed, hidden } => {
+                        if *changed {
+                            s.folded_back += 1;
+                        }
+                        if !hidden.is_empty() {
+                            s.fold_partial += 1;
+                        }
+                    }
                     Folded::Refused(_) if !flagged => s.fold_refused += 1,
                     _ => {}
                 }
@@ -1348,11 +1677,11 @@ pub async fn boot(state: &AppState) -> BootSummary {
             }
         }
     }
-    if !state.projects.is_off() || s.folded_back > 0 || s.fold_refused > 0 || s.errors > 0 {
+    if !state.projects.is_off() || s.folded_back > 0 || s.fold_refused > 0 || s.fold_partial > 0 || s.errors > 0 {
         println!(
             "[projects] boot: {} flagged book(s): {} created ({} repaired), {} already had one ({} caught \
              up after a rollback), {} refused, {} without a book: document yet; {} unflagged book(s) \
-             folded back, {} fold-back(s) refused; {} error(s)",
+             folded back, {} with nodes book: cannot show, {} fold-back(s) refused; {} error(s)",
             s.flagged,
             s.created,
             s.repaired,
@@ -1361,6 +1690,7 @@ pub async fn boot(state: &AppState) -> BootSummary {
             s.refused,
             s.no_book,
             s.folded_back,
+            s.fold_partial,
             s.fold_refused,
             s.errors
         );

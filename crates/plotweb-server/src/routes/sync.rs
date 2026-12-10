@@ -32,7 +32,7 @@
 //! 2 or later gets that far: older ones have had their 426).
 //!
 //! Which of the two is live is decided under the `project:{id}` lock
-//! ([`crate::projects::resolve_held`], phase P, P4), and a round on either document holds
+//! ([`crate::projects::decide`], phase P, P4), and a round on either document holds
 //! that lock for its whole read-merge-write (then the `book:` lock, for `book:`): a round
 //! that was routed on the old flag decides again when it gets the lock, so a flag change
 //! can never let a `book:` write in before the fold-back, nor a `project:` write after
@@ -120,9 +120,9 @@ pub async fn adopt_book_doc(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
 
-    let _guards = match structure_guards(&state, &book_id, &doc_id).await {
-        Ok(Some(guards)) => guards,
-        Ok(None) => vec![state.doc_locks.for_doc(&doc_id).lock_owned().await],
+    let _locks = match structure_decision(&state, &book_id, &doc_id).await {
+        Ok(Some(decision)) => Held::Decision(decision),
+        Ok(None) => Held::Doc(state.doc_locks.for_doc(&doc_id).lock_owned().await),
         Err(refusal) => return refusal,
     };
 
@@ -585,12 +585,12 @@ async fn run_round(
     // blob rewrite does not. A book's structure documents also hold its project lock,
     // under which which of them is live is decided again (phase P, P4).
     let structure = match book_id {
-        Some(book_id) => structure_guards(state, book_id, doc_id).await,
+        Some(book_id) => structure_decision(state, book_id, doc_id).await,
         None => Ok(None),
     };
-    let _guards = match structure {
-        Ok(Some(guards)) => guards,
-        Ok(None) => vec![state.doc_locks.for_doc(doc_id).lock_owned().await],
+    let _locks = match structure {
+        Ok(Some(decision)) => Held::Decision(decision),
+        Ok(None) => Held::Doc(state.doc_locks.for_doc(doc_id).lock_owned().await),
         Err(refusal) => return refusal,
     };
 
@@ -753,36 +753,40 @@ fn gone_to_project(book_id: &str) -> Response {
         .into_response()
 }
 
-/// For a round (or adoption) on one of `book_id`'s structure documents: the locks it must
-/// hold for its whole read-merge-write, taken in order (`project:{id}`, then `book:{id}`
-/// for `book:`), with which document is live decided again under the first
-/// ([`crate::projects::resolve_held`]). `Ok(None)` for any other document (it takes its
-/// own lock). `Err` is the answer when the document is not the live one any more: `410`
-/// for `book:` of a project-backed book, `404` for `project:` of a book served from
-/// `book:` (rolled back, or refused), `500` when it cannot be decided.
-async fn structure_guards(
+/// The locks a round (or adoption) holds for its whole read-merge-write.
+enum Held {
+    /// A book's structure document: the decision and the locks it was made under.
+    Decision(#[allow(dead_code)] crate::projects::Decision),
+    /// Any other document: its own lock.
+    Doc(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>),
+}
+
+/// For a round (or adoption) on one of `book_id`'s structure documents: the
+/// [`crate::projects::Decision`] it must hold for its whole read-merge-write (the
+/// `project:{id}` lock, and the `book:{id}` lock when `book:` is live), made once.
+/// `Ok(None)` for any other document (it takes its own lock). `Err` is the answer when
+/// the document is not the live one: `410` for `book:` of a project-backed book, `404`
+/// for `project:` of a book served from `book:` (rolled back, or refused), `500` when it
+/// cannot be decided.
+async fn structure_decision(
     state: &AppState,
     book_id: &str,
     doc_id: &str,
-) -> Result<Option<Vec<tokio::sync::OwnedMutexGuard<()>>>, Response> {
+) -> Result<Option<crate::projects::Decision>, Response> {
     let project_doc = crate::projects::doc_id(book_id);
     let book_doc = format!("book:{book_id}");
     if doc_id != project_doc && doc_id != book_doc {
         return Ok(None);
     }
-    let project = state.doc_locks.for_doc(&project_doc).lock_owned().await;
-    match crate::projects::resolve_held(state, book_id).await {
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
         crate::projects::Mode::Unavailable(e) => {
             eprintln!("[sync] {doc_id}: cannot tell which structure is live: {e}");
             Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         crate::projects::Mode::Project if doc_id == book_doc => Err(gone_to_project(book_id)),
         crate::projects::Mode::Book if doc_id == project_doc => Err(StatusCode::NOT_FOUND.into_response()),
-        crate::projects::Mode::Project => Ok(Some(vec![project])),
-        crate::projects::Mode::Book => {
-            let book = state.doc_locks.for_doc(&book_doc).lock_owned().await;
-            Ok(Some(vec![project, book]))
-        }
+        crate::projects::Mode::Project | crate::projects::Mode::Book => Ok(Some(decision)),
     }
 }
 

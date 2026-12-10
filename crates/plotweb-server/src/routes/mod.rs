@@ -579,9 +579,8 @@ pub async fn edit_cutover_structure(
     // its project; any other book's goes to `book:` (its lock taken after, per the lock
     // order) only after any fold-back owed, so a flag change can never slip between the
     // decision and the write.
-    let project_lock = state.doc_locks.for_doc(&crate::projects::doc_id(book_id));
-    let _project = project_lock.lock().await;
-    match crate::projects::resolve_held(state, book_id).await {
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
         crate::projects::Mode::Project => {
             let outcome = crate::projects::edit_held(state, book_id, edit).await;
             let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
@@ -595,10 +594,9 @@ pub async fn edit_cutover_structure(
             eprintln!("[projects] book {book_id}: cannot tell which structure is live: {e}");
             return CanonicalWrite::Failed(format!("{doc_id}: {e}"));
         }
+        // The decision holds the `book:` lock too.
         crate::projects::Mode::Book => {}
     }
-    let lock = state.doc_locks.for_doc(&doc_id);
-    let _guard = lock.lock().await;
 
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
@@ -762,9 +760,8 @@ async fn apply_cutover_structure_with(
     // same rule `apply_book_structure` follows (what git does not mention is kept unless
     // named as removed); its `book:` document is never written (phase P, P2). Decided
     // under the project's lock, held for the write (P4, as `edit_cutover_structure`).
-    let project_lock = state.doc_locks.for_doc(&crate::projects::doc_id(book_id));
-    let _project = project_lock.lock().await;
-    match crate::projects::resolve_held(state, book_id).await {
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
         crate::projects::Mode::Project => {
             let want = input.structure();
             let removable_ids = removable.to_vec();
@@ -788,11 +785,10 @@ async fn apply_cutover_structure_with(
             eprintln!("[projects] book {book_id}: git's structure not applied: cannot tell which structure is live: {e}");
             return;
         }
+        // The decision holds the `book:` lock too.
         crate::projects::Mode::Book => {}
     }
     let doc_id = format!("book:{book_id}");
-    let lock = state.doc_locks.for_doc(&doc_id);
-    let _guard = lock.lock().await;
 
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();

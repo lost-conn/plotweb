@@ -5,7 +5,8 @@
 //! frozen as the rollback copy; clients below schema 2 are refused (426) on sync and on
 //! session REST writes, and nothing else changes for anyone else.
 //!
-//! P4: no project is created before the pre-projects backup completed; a book that
+//! P4: no project is created unless a pre-projects backup taken before it covers its
+//! book (`boot_state`'s env wiring: `tests/projects_boot.rs`); a book that
 //! stops being flagged has its project's structure folded back into `book:` before
 //! `book:` is served or written; a book flagged again has `book:`'s edits caught up
 //! into the same project (never re-seeded).
@@ -773,7 +774,7 @@ async fn a_refused_import_leaves_no_orphan_bodies() {
 
 // ── P4: the pre-projects backup ─────────────────────────────────────────────
 
-use plotweb_server::projects::backup::{self as pre_projects, Backup};
+use plotweb_server::projects::backup::{self as pre_projects, Coverage};
 
 /// Every finished pre-projects backup directory.
 fn pre_projects_dirs(app: &TestApp) -> Vec<PathBuf> {
@@ -794,14 +795,19 @@ fn marker_exists(app: &TestApp) -> bool {
     pre_projects::marker_path(app.backup_root()).exists()
 }
 
-/// Start from no pre-projects backup at all (`PLOTWEB_TEST_PROJECTS=1` takes one when
-/// the app is built, before any book exists).
+/// What the marker lists: `(covers, scope)` per backup.
+fn marker_backups(app: &TestApp) -> Vec<(Vec<String>, String)> {
+    pre_projects::read(app.backup_root()).backups.into_iter().map(|m| (m.covers, m.scope)).collect()
+}
+
+/// Start from no pre-projects backup at all (`PLOTWEB_TEST_PROJECTS=1` may have taken
+/// one already).
 fn forget_backups(app: &TestApp) {
     let _ = std::fs::remove_file(pre_projects::marker_path(app.backup_root()));
     for d in pre_projects_dirs(app) {
         std::fs::remove_dir_all(d).unwrap();
     }
-    app.state().projects.set_backup(Backup::NotAttempted);
+    app.state().projects.set_coverage(Coverage::default());
 }
 
 /// Every key in the store that belongs to phase P: project documents and records.
@@ -820,15 +826,32 @@ async fn sync_heads_as_schema_1(app: &mut TestApp, book: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_backup_is_taken_once_before_the_first_project_and_its_marker_is_sticky() {
+async fn nothing_flagged_takes_no_backup() {
+    let (mut app, _book, _, _) = unflagged_book().await;
+    forget_backups(&app);
+    app.flag_projects("");
+    let missing = app.backup_root().join("no-such-flag-file");
+    app.flag_projects(&format!("@{}", missing.display()));
+    std::fs::create_dir_all(app.backup_root()).unwrap();
+    let empty = app.backup_root().join("empty-flag-file");
+    std::fs::write(&empty, "").unwrap();
+    app.flag_projects(&format!("@{}", empty.display()));
+    assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_backup_covers_what_was_flagged_and_a_wider_flip_takes_a_fresh_one() {
     let (mut app, book, _, _) = unflagged_book().await;
+    let other = app.create_book("Other").await;
     forget_backups(&app);
 
+    // The canary: one book.
     app.flag_projects(&book);
     let dirs = pre_projects_dirs(&app);
     assert_eq!(dirs.len(), 1, "{dirs:?}");
-    assert!(marker_exists(&app));
-    assert!(matches!(app.state().projects.backup(), Backup::Taken(_)));
+    assert_eq!(marker_backups(&app), vec![(vec![book.clone()], "full".to_string())]);
+    assert!(app.state().projects.coverage().covers(&book));
+    assert!(!app.state().projects.coverage().covers(&other));
     // What it holds: the whole canonical store as it was, before any project.
     let copy = dirs[0].join("crdt");
     assert!(sync::canonical_snapshot(&copy, &format!("book:{book}")).unwrap().is_some());
@@ -836,33 +859,57 @@ async fn the_backup_is_taken_once_before_the_first_project_and_its_marker_is_sti
     assert!(sync::store_list(&copy, "_projects/").unwrap().is_empty());
     assert!(dirs[0].join("rhypedb").is_dir() && dirs[0].join("sqlite").is_dir());
     assert!(dirs[0].join("MANIFEST.json").is_file());
-
     let boot = app.boot_projects().await;
     assert_eq!(boot.created, 1, "{boot:?}");
 
-    // Never again: a second flag (a second boot's prepare) reads the marker.
+    // Covered: a second boot takes nothing.
     app.flag_projects(&book);
     assert_eq!(pre_projects_dirs(&app), dirs);
-    assert!(matches!(app.state().projects.backup(), Backup::Taken(_)));
 
-    // A lost marker over existing projects: no second backup, still served.
+    // The wider flip: `other` has no project and no backup covers it: a fresh one.
+    app.flag_projects("*");
+    let wider = pre_projects_dirs(&app);
+    assert_eq!(wider.len(), 2, "{wider:?}");
+    assert_eq!(
+        marker_backups(&app),
+        vec![(vec![book.clone()], "full".to_string()), (vec!["*".to_string()], "full".to_string())]
+    );
+    let fresh = wider.iter().find(|d| !dirs.contains(d)).unwrap().join("crdt");
+    assert!(sync::canonical_snapshot(&fresh, &format!("book:{other}")).unwrap().is_some());
+    assert!(sync::store_list(&fresh, &format!("project:{other}")).unwrap().is_empty(), "before other's project");
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.created, boot.existing), (1, 1), "{boot:?}");
+    app.flag_projects("*");
+    assert_eq!(pre_projects_dirs(&app), wider, "every book covered or projected: none taken");
+
+    // A lost marker while both have projects: nothing to cover, nothing taken, served.
     std::fs::remove_file(pre_projects::marker_path(app.backup_root())).unwrap();
-    app.flag_projects(&book);
-    assert!(matches!(app.state().projects.backup(), Backup::Assumed(_)), "{:?}", app.state().projects.backup());
-    assert_eq!(pre_projects_dirs(&app), dirs);
+    app.flag_projects("*");
+    assert_eq!(pre_projects_dirs(&app), wider);
     assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
     assert!(app.state().is_project_book(&book));
     assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Project);
 
-    // An unreadable marker: the same.
+    // An unreadable marker: the same; a new book then gets a fresh (runtime) backup and
+    // the unreadable marker is kept beside the new one.
     std::fs::write(pre_projects::marker_path(app.backup_root()), b"{ garbage").unwrap();
-    app.flag_projects(&book);
-    assert!(matches!(app.state().projects.backup(), Backup::Assumed(_)));
-    assert_eq!(pre_projects_dirs(&app), dirs);
+    app.flag_projects("*");
+    assert!(app.state().projects.coverage().unreadable.is_some());
+    assert_eq!(pre_projects_dirs(&app), wider);
+    let born = app.create_book("Born Flagged").await;
+    assert!(has_project(&app, &born));
+    assert_eq!(pre_projects_dirs(&app).len(), 3);
+    assert_eq!(marker_backups(&app), vec![(vec!["*".to_string()], "canonical".to_string())]);
+    let kept = std::fs::read_dir(app.backup_root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-projects.json.unreadable-"))
+        .count();
+    assert_eq!(kept, 1);
     app.restart().await;
-    assert_eq!(pre_projects_dirs(&app), dirs);
+    assert_eq!(pre_projects_dirs(&app).len(), 3);
     let boot = app.boot_projects().await;
-    assert_eq!((boot.created, boot.existing, boot.refused), (0, 1, 0), "{boot:?}");
+    assert_eq!((boot.created, boot.existing, boot.refused), (0, 3, 0), "{boot:?}");
     assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Project);
 }
 
@@ -872,7 +919,7 @@ async fn a_failed_backup_creates_nothing_and_leaves_every_flagged_book_on_book_u
     forget_backups(&app);
     app.flag_projects_without_backup(&book);
     let failed = app.take_projects_backup(u64::MAX);
-    assert!(matches!(failed, Backup::Failed(_)), "{failed:?}");
+    assert!(failed.failed.is_some(), "{failed:?}");
     assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app), "nothing half-made left");
     let partials = std::fs::read_dir(app.backup_root()).unwrap().flatten().count();
     assert_eq!(partials, 0, "no partial copy left");
@@ -896,35 +943,55 @@ async fn a_failed_backup_creates_nothing_and_leaves_every_flagged_book_on_book_u
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     app.set_client(Some(SCHEMA_2_CLIENT));
-    // A new flagged book gets no project either.
+    // A new flagged book gets no project either, and no backup is retried this process.
     app.flag_projects_without_backup("*");
     let fresh = app.create_book("Born Flagged").await;
     assert!(!has_project(&app, &fresh));
     assert!(project_keys(&app).is_empty(), "no project was created anywhere");
+    assert!(pre_projects_dirs(&app).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lazy_creation_is_gated_by_the_backup_too() {
+async fn lazy_creation_takes_a_canonical_backup_first() {
     // Flagged at runtime (the `@file`) in a process that took no backup at boot.
     let (mut app, book, _, _) = unflagged_book().await;
     forget_backups(&app);
     app.flag_projects_without_backup(&book);
     assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"], "first touch");
-    let r = app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Three" })).await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
-    assert!(!has_project(&app, &book));
-    assert!(!app.state().is_project_book(&book));
+    assert!(has_project(&app, &book));
+    let dirs = pre_projects_dirs(&app);
+    assert_eq!(dirs.len(), 1);
+    assert_eq!(marker_backups(&app), vec![(vec![book.clone()], "canonical".to_string())]);
+    let copy = dirs[0].join("crdt");
+    assert!(sync::canonical_snapshot(&copy, &format!("book:{book}")).unwrap().is_some());
+    assert!(sync::store_list(&copy, "project:").unwrap().is_empty(), "taken before the project");
+    // A new book under `*`: not covered by the one-book backup, so one more, then none.
     app.flag_projects_without_backup("*");
     let fresh = app.create_book("Born Flagged").await;
-    assert!(!has_project(&app, &fresh));
-    assert!(project_keys(&app).is_empty());
-    sync_heads_as_schema_1(&mut app, &book).await;
+    assert!(has_project(&app, &fresh));
+    assert_eq!(pre_projects_dirs(&app).len(), 2);
+    let again = app.create_book("Born Flagged Too").await;
+    assert!(has_project(&app, &again));
+    assert_eq!(pre_projects_dirs(&app).len(), 2, "covered by the `*` backup");
+}
 
-    // With the backup taken (a restart with the flag set), it is created.
-    app.flag_projects(&book);
-    assert_eq!(pre_projects_dirs(&app).len(), 1);
-    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two", "Three"]);
-    assert!(has_project(&app, &book));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_lazy_backup_leaves_the_book_on_book_and_is_not_retried() {
+    let (mut app, book, _, _) = unflagged_book().await;
+    forget_backups(&app);
+    app.state().projects.set_reserve(u64::MAX);
+    app.flag_projects_without_backup(&book);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(!has_project(&app, &book));
+    assert!(!app.state().is_project_book(&book));
+    assert!(app.state().projects.coverage().failed.is_some());
+    sync_heads_as_schema_1(&mut app, &book).await;
+    // Fixed reserve: still not retried in this process (a boot retries).
+    app.state().projects.set_reserve(plotweb_server::f6::DEFAULT_RESERVE);
+    app.flag_projects_without_backup(&book);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(!has_project(&app, &book));
+    assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
 }
 
 // ── P4: fold-back ───────────────────────────────────────────────────────────
@@ -1244,4 +1311,156 @@ async fn a_catch_up_the_adapter_refuses_leaves_the_book_on_book_ungated() {
     let boot = app.boot_projects().await;
     assert_eq!((boot.created, boot.existing, boot.refused), (0, 0, 1), "{boot:?}");
     assert_eq!(store_keys(&app, &format!("{doc}/")), project_doc_keys, "never re-seeded");
+    // Retried on every flag change and boot, never stacking copies of the project.
+    let copies = catchup_dirs(&app, &book).len();
+    assert!(copies <= 1, "{copies}");
+    for _ in 0..3 {
+        app.flag_projects(&book);
+        assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Rolled back"]);
+        app.boot_projects().await;
+    }
+    assert_eq!(catchup_dirs(&app, &book).len(), copies, "one copy per project state per process");
+}
+
+// ── P4: a restore holds one decision across a flag change ───────────────────
+
+/// A book with a checkpoint holding both chapters, then chapter Two deleted (and that
+/// recorded): restoring the checkpoint brings Two back. Returns the checkpoint's id.
+async fn restorable(app: &mut TestApp, book: &str, two: &str) -> String {
+    assert!(checkpoint::flush(app.state(), NOW, NOW).await >= 1);
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    let with_two = r.json.as_array().unwrap()[0]["oid"].as_str().unwrap().to_string();
+    assert_eq!(app.delete(&format!("/api/books/{book}/chapters/{two}")).await.status, StatusCode::OK);
+    checkpoint::flush(app.state(), NOW, NOW).await;
+    assert_eq!(chapter_titles(app, book).await, ["One"]);
+    with_two
+}
+
+/// Start a restore that stops, holding its decision, at chapter `held`'s lock (taken by
+/// the test), run `between`, then let it go. Returns the restore's status.
+async fn restore_across(
+    app: &mut TestApp,
+    book: &str,
+    checkpoint_id: &str,
+    held: &str,
+    between: impl FnOnce(&mut TestApp),
+) -> StatusCode {
+    let lock = app.state().doc_locks.for_doc(&format!("chapter:{held}"));
+    let guard = lock.lock_owned().await;
+    let restore = app.detached("POST", &format!("/api/books/{book}/history/{checkpoint_id}/restore"), Some(json!({})), None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!restore.is_finished(), "the restore waits at the chapter's lock");
+    between(app);
+    drop(guard);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(20), restore)
+        .await
+        .expect("the restore finishes (no deadlock)")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    status
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_flagged_mid_restore_neither_deadlocks_nor_loses_the_restore() {
+    let (mut app, book, chapters, _) = unflagged_book().await;
+    let with_two = restorable(&mut app, &book, &chapters[1]).await;
+    restore_across(&mut app, &book, &with_two, &chapters[0], |app| app.flag_projects(&book)).await;
+    // The restore finished on book: (what it decided); the next touch creates the project
+    // from the restored book:.
+    assert_eq!(book_view(&app, &book).chapters.len(), 2);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(has_project(&app, &book) && app.state().is_project_book(&book));
+    assert_eq!(project_view(&app, &book).chapters.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_book_unflagged_mid_restore_keeps_the_restore_in_book() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    let with_two = restorable(&mut app, &book, &chapters[1]).await;
+    restore_across(&mut app, &book, &with_two, &chapters[0], |app| app.flag_projects("")).await;
+    // The restore went to the project (what it decided, under the lock); the fold-back
+    // came after it and carries it into book:. Nothing silently reverted.
+    assert_eq!(project_view(&app, &book).chapters.len(), 2);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert_eq!(book_view(&app, &book).chapters.len(), 2, "folded back with the restore in it");
+    assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Book);
+}
+
+// ── P4: what book: cannot show is named, never listed wrongly, never removed ─
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fold_back_shows_only_what_book_can_and_names_the_rest() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", chapters[1]), &json!({ "title": "Second" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    // A schema-2 device nests a scene under One and puts a scene-bodied node among the
+    // chapters: book: can show neither (the second would open an empty chapter:odd).
+    let doc = projects::doc_id(&book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let primary = project.tree().get(&chapters[0]).unwrap().parent.clone();
+    let mut scene = NodeRecord::new(NodeId::new("scene-1"), Kind::Node);
+    scene.title = "A scene".into();
+    scene.body = Some("node:scene-1".into());
+    project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).unwrap();
+    let mut odd = NodeRecord::new(NodeId::new("odd"), Kind::Node);
+    odd.title = "Odd one".into();
+    odd.body = Some("node:odd".into());
+    project.create_at(odd, &primary, 2).unwrap();
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+    let folded = projects::foldable(&project);
+    assert_eq!(folded.hidden.len(), 2, "{:?}", folded.hidden);
+    assert!(folded.hidden.iter().any(|h| h.starts_with("scene-1")) && folded.hidden.iter().any(|h| h.starts_with("odd")));
+    assert!(legacy_view(&project).chapters.iter().any(|(id, _)| id == "odd"), "legacy_view would list it");
+    let keys_before = store_keys(&app, &format!("{doc}/"));
+
+    app.flag_projects("");
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.folded_back, boot.fold_partial, boot.fold_refused), (1, 1, 0), "{boot:?}");
+    let book_now = book_view(&app, &book);
+    assert_eq!(book_now.chapters, vec![(chapters[0].clone(), "One".into()), (chapters[1].clone(), "Second".into())]);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    // Nothing removed from the project: the hidden nodes are still there, live.
+    assert_eq!(store_keys(&app, &format!("{doc}/")), keys_before);
+    let tree = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+    assert!(tree.is_live("scene-1") && tree.is_live("odd"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_never_removes_nodes_book_cannot_show() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    // A second manuscript (P9-style) with a chapter in it: invisible to book:.
+    let doc = projects::doc_id(&book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let primary = project.tree().get(&chapters[0]).unwrap().parent.clone();
+    let after = plotweb_common::tree::pos::after(project.tree().get(primary.as_str()).unwrap().pos.as_ref().unwrap());
+    let draft = NodeId::new("ms-draft");
+    project
+        .create_manuscript(&draft, "Draft", &plotweb_common::tree::ManuscriptMeta::default(), after)
+        .unwrap();
+    let mut elsewhere = NodeRecord::new(NodeId::new("ch-elsewhere"), Kind::Node);
+    elsewhere.title = "Elsewhere".into();
+    elsewhere.body = Some("chapter:ch-elsewhere".into());
+    project.create_at(elsewhere, &draft, 0).unwrap();
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+
+    // Rollback (folded back partly), a legacy edit, then re-flag: caught up.
+    app.flag_projects("");
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", chapters[0]), &json!({ "title": "First" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(!book_view(&app, &book).chapters.iter().any(|(id, _)| id == "ch-elsewhere"));
+    app.flag_projects(&book);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["First", "Two"]);
+    assert!(app.state().is_project_book(&book), "caught up");
+    let tree = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+    assert!(tree.is_live("ch-elsewhere"), "not removed for being absent from book:");
+    assert_eq!(tree.get("ch-elsewhere").unwrap().parent.as_str(), "ms-draft");
+    assert_eq!(in_step_record(&app, &book)["how"], "catch-up");
 }

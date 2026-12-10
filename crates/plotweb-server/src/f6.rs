@@ -928,7 +928,7 @@ impl BackupJob {
 
         // Durable before it counts, the marker last: see `Staging::finish`. The marker
         // is what switches git off.
-        staging.finish(&summary, Some(MARKER_FILE))?;
+        staging.finish(&summary, Some((MARKER_FILE, &summary)))?;
         Ok(marker)
     }
 }

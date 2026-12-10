@@ -234,27 +234,27 @@ impl Staging {
 
     /// Make it count, in this order: every file and directory entry of the copy reaches
     /// the disk, then `MANIFEST.json` (`manifest`), then the rename to the final name,
-    /// then — if `marker` names one — the marker file in `root` holding the same bytes,
+    /// then — if `marker` names one — the marker file in `root` with the bytes given,
     /// written atomically. Durable before it counts: otherwise a power cut could leave a
     /// marker over a backup that was only ever in the page cache.
     ///
     /// If the marker cannot be written the completed copy goes too: whatever the marker
     /// gates is retried next boot, and retries must not stack full copies until the disk
     /// fills.
-    pub fn finish(&self, manifest: &[u8], marker: Option<&str>) -> Result<(), String> {
+    pub fn finish(&self, manifest: &[u8], marker: Option<(&str, &[u8])>) -> Result<(), String> {
         sync_tree(&self.partial)?;
         write_synced(&self.partial.join("MANIFEST.json"), manifest)?;
         sync_dir(&self.partial)?;
         std::fs::rename(&self.partial, &self.final_dir).map_err(|e| {
             format!("rename {} → {}: {e}", self.partial.display(), self.final_dir.display())
         })?;
-        let Some(marker) = marker else {
+        let Some((marker, marker_bytes)) = marker else {
             return sync_dir(&self.root);
         };
         let tmp = self.root.join(format!(".{marker}.tmp"));
         let written = (|| {
             sync_dir(&self.root)?;
-            write_synced(&tmp, manifest)?;
+            write_synced(&tmp, marker_bytes)?;
             let marker_file = self.root.join(marker);
             std::fs::rename(&tmp, &marker_file).map_err(|e| format!("write {}: {e}", marker_file.display()))?;
             sync_dir(&self.root)
