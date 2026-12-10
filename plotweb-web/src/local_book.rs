@@ -545,6 +545,26 @@ pub fn rest_chapters(book_id: &str, f: impl FnOnce(&mut Vec<Chapter>)) {
     });
 }
 
+/// Record a chapter's live word count in the snapshot the projection paints counts from
+/// (`rest`), so the next projection keeps it. A project-backed book's chapter that REST
+/// never listed (made on this device, or learned from the project) gets an entry
+/// (`chapter`, the row the page shows): there `rest` only supplies counts and dates,
+/// never which chapters exist. A `book:` book's `rest` is what the server last said
+/// exists, so nothing is added to it.
+pub fn record_word_count(book_id: &str, chapter: &Chapter, count: u64) {
+    BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id) else { return };
+        if let Some(c) = state.rest.iter_mut().find(|c| c.id == chapter.id) {
+            c.word_count = count;
+        } else if matches!(state.mode, Mode::Project(_) | Mode::Waiting) {
+            let mut c = chapter.clone();
+            c.word_count = count;
+            state.rest.push(c);
+        }
+    });
+}
+
 /// Run `f` against the open book's doc iff it matches `book_id`, then persist the
 /// resulting full snapshot. No-op if no matching book is open (REST still persists).
 fn with_book(book_id: &str, f: impl FnOnce(&mut AutoCommit)) {

@@ -434,3 +434,31 @@ test("a book moved back off its project while this device holds unsent project c
   expect(await bookModel(page.request, bookId)).toBe("book");
   await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 30_000 });
 });
+
+test("a project book's chapter list keeps the live word count of a chapter made on this device", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(180_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Project Counts");
+  await addChapter(page, "One");
+  projectOn(bookId);
+  await chaptersPane(page, bookId);
+  expect(await bookModel(page.request, bookId)).toBe("project");
+
+  // Made here (REST never listed it), then typed into.
+  await addChapter(page, "Two");
+  await openChapter(page, "Two");
+  await typeInEditor(page, "one two three four five");
+  await returnChrome(page);
+  const count = page.locator(".sidebar-chapter-item", { hasText: "Two" }).locator(".sidebar-chapter-wc");
+  await expect(count).toHaveText("5", { timeout: 10_000 });
+
+  // A structure edit re-projects the list from the project: the count stays.
+  await chaptersPane(page, bookId);
+  await dragChapter(page, "Two", "One");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
+  await expect(count).toHaveText("5");
+});

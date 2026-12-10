@@ -45,11 +45,12 @@ pub(in crate::pages::book) fn record_chapter_word_count(
             }
         });
     }
-    crate::local_book::rest_chapters(bid, |cs| {
-        if let Some(c) = cs.iter_mut().find(|c| c.id == chapter_id) {
-            c.word_count = count;
-        }
-    });
+    // The projection's snapshot too. For a project-backed book that includes a chapter
+    // REST never listed (made here or learned from the project), which the project-mode
+    // chapter list would otherwise paint back to 0.
+    if let Some(row) = store.chapters.with(|cs| cs.iter().find(|c| c.id == chapter_id).cloned()) {
+        crate::local_book::record_word_count(bid, &row, count);
+    }
 }
 
 /// "3,140" — full comma-grouped count for the pane's rows, where there's room
