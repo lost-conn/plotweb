@@ -1,5 +1,15 @@
 import { test, expect, Browser, Page } from "@playwright/test";
-import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import {
+  addChapter,
+  chapterPaneTitles,
+  chapterRow,
+  createBook,
+  deleteChapterFromPane,
+  openChapter,
+  registerNewUser,
+  returnChrome,
+  typeInEditor,
+} from "./helpers";
 
 /**
  * A cut-over book, with sync on — the configuration production runs.
@@ -33,22 +43,16 @@ async function openDevice(browser: Browser, baseURL: string): Promise<Page> {
   return page;
 }
 
-/** Chapter titles as the sidebar renders them, in order.
- *
- * A row reads "1The Adventure Begins0 words" — index badge, title, word count — so the
- * title is what is left after stripping those. Worth the regex: the duplication this
- * file exists for shows up as the same title twice, and a looser assertion would miss
- * exactly that. */
+/** Chapter titles as the chapters pane lists them, in order. Worth asserting as a list:
+ * the duplication this file exists for shows up as the same title twice, and a looser
+ * assertion would miss exactly that. */
 async function sidebar(page: Page): Promise<string[]> {
-  const rows = await page.locator(".chapter-item .chapter-item-left").allTextContents();
-  return rows.map((r) => r.replace(/^\d+/, "").replace(/\d+ words$/, ""));
+  return chapterPaneTitles(page);
 }
 
 /** How many rows carry this title — 2 is the bug. */
 function rowsTitled(page: Page, title: string) {
-  return page.locator(".chapter-item", {
-    has: page.locator(".chapter-item-left", { hasText: title }),
-  });
+  return chapterRow(page, title);
 }
 
 test("a chapter appears once in the sidebar, not twice", async ({ browser, baseURL }) => {
@@ -81,7 +85,7 @@ test("a chapter appears once in the sidebar, not twice", async ({ browser, baseU
 
   // And it survives a reload, which is when the local doc is re-projected.
   await page.reload();
-  await expect(page.locator(".chapter-item").first()).toBeVisible();
+  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
   expect(await sidebar(page)).toEqual(expected);
   for (const title of expected) {
     await expect(rowsTitled(page, title)).toHaveCount(1);
@@ -105,18 +109,9 @@ test("deleting and re-adding chapters does not leave duplicates", async ({
   await addChapter(page, "Two");
   await page.waitForTimeout(6000);
 
-  // Delete both, through the row's delete action (third action-icon).
+  // Delete both, through the row's red trash action and its confirm dialog.
   for (const title of ["Two", "One"]) {
-    const row = page.locator(".chapter-item", {
-      has: page.locator(".chapter-item-left", { hasText: title }),
-    });
-    // Actions are [up, down, rename, delete]; the red trash is the fourth.
-    await row.locator(".chapter-item-actions .rinch-action-icon").nth(3).click();
-    const modal = page.locator(".rinch-modal__body:visible");
-    if (await modal.count()) {
-      await modal.getByRole("button", { name: /Delete|Confirm/ }).click();
-    }
-    await expect(row).toHaveCount(0);
+    await deleteChapterFromPane(page, title);
   }
   await page.waitForTimeout(6000);
 
@@ -126,7 +121,7 @@ test("deleting and re-adding chapters does not leave duplicates", async ({
 
   expect(await sidebar(page)).toEqual(["One", "Two"]);
   await page.reload();
-  await expect(page.locator(".chapter-item").first()).toBeVisible();
+  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
   expect(await sidebar(page)).toEqual(["One", "Two"]);
   await expect(rowsTitled(page, "One")).toHaveCount(1);
   await expect(rowsTitled(page, "Two")).toHaveCount(1);
@@ -212,6 +207,9 @@ test("switching between chapters does not empty them", async ({ browser, baseURL
     await openChapter(page, title);
     await typeInEditor(page, prose);
     await page.waitForTimeout(4000);
+    // Typing collapses the sidebar into writing mode; bring it back before the next
+    // `openChapter` reaches for it (see `returnChrome`).
+    await returnChrome(page);
   }
 
   // Switch around, sometimes pausing and sometimes not — the report says it happens

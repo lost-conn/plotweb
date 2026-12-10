@@ -1,5 +1,13 @@
 import { test, expect, Browser, BrowserContext, Page } from "@playwright/test";
-import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import {
+  addChapter,
+  chapterRow,
+  createBook,
+  deleteChapterFromPane,
+  openChapter,
+  registerNewUser,
+  typeInEditor,
+} from "./helpers";
 
 /**
  * The four scenarios the cutover plan named and never ran.
@@ -164,24 +172,20 @@ test("deleting a chapter on one device while the other edits it", async ({ brows
   // A deletes it while B is still typing into it. A is in the editor pane, where the
   // chapter list is hidden, so go back to it first.
   await a.page.goto(`/book/${bookId}`);
-  await expect(a.page.locator(".chapter-item").first()).toBeVisible();
-  const row = a.page.locator(".chapter-item", {
-    has: a.page.locator(".chapter-item-left", { hasText: "Doomed" }),
-  });
-  // Actions are [up, down, rename, delete]; deletion is immediate, with no confirm.
-  await row.locator(".chapter-item-actions .rinch-action-icon").nth(3).click();
-  await expect(row).toHaveCount(0);
+  await expect(a.page.locator(".chapter-rows .crow").first()).toBeVisible();
+  // The row's red trash action, then the confirm dialog's "Delete".
+  await deleteChapterFromPane(a.page, "Doomed");
   await a.page.waitForTimeout(20_000);
 
   for (const [name, page] of [["A", a.page], ["B", b.page]] as const) {
     await page.goto(`/book/${bookId}`);
-    await expect(page.locator(".chapter-item").first()).toBeVisible();
+    await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
     await expect(
-      page.locator(".chapter-item", { hasText: "Survivor" }),
+      chapterRow(page, "Survivor"),
       `${name} must still have the surviving chapter`,
     ).toHaveCount(1);
     await expect(
-      page.locator(".chapter-item", { hasText: "Doomed" }),
+      chapterRow(page, "Doomed"),
       `${name} must not resurrect the deleted chapter`,
     ).toHaveCount(0);
     await openChapter(page, "Survivor");
