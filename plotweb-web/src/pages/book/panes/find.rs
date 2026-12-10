@@ -487,9 +487,9 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
 fn after_replacing(state: BookState, store: AppStore, chapter_id: &str) {
     state.chapter_dirty.set(true);
     state.save_status.set("unsaved");
-    state
-        .editor_word_count
-        .set(editor_utils::editor_word_count(&state.chapter_handle.get()));
+    let words = editor_utils::editor_word_count(&state.chapter_handle.get());
+    state.editor_word_count.set(words);
+    super::chapters::record_chapter_word_count(store, &state.bid_signal.get(), chapter_id, words);
 
     // `store.chapters` carries the body the *book load* fetched, which is what
     // every unopened chapter is searched from. Leaving it behind would have the

@@ -119,6 +119,14 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     else {
         return;
     };
+    // The debounced count may not have fired for the last few edits; the list must
+    // not keep the pre-edit number after the author leaves.
+    panes::chapters::record_chapter_word_count(
+        store,
+        &state.bid_signal.get(),
+        &chapter_id,
+        crate::pages::editor_utils::editor_word_count(&state.chapter_handle.get()),
+    );
     state.save_status.set("saving");
     panes::chapters::save_chapter_body(
         format!(
