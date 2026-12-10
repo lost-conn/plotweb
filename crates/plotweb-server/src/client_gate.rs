@@ -19,7 +19,8 @@
 //!
 //! Any other book requires 0 unless `PLOTWEB_REQUIRE_SCHEMA` says otherwise, and
 //! production leaves it unset. The knob exists so tests, e2e and the desktop smoke can
-//! drive the client's upgrade state; it can only raise what a book requires.
+//! drive the client's upgrade state; it can only raise what a book requires, and it gates
+//! sync only, never REST.
 //!
 //! `PLOTWEB_REQUIRE_SCHEMA` holds rules, comma- or whitespace-separated:
 //!
@@ -273,6 +274,10 @@ fn rest_book_id(path: &str) -> Option<&str> {
 /// book-scoped REST route when the client is older than the book requires (phase P,
 /// P2: an old client is blocked from a project-backed book entirely, decision 2).
 ///
+/// Only a project-backed book is gated here. `PLOTWEB_REQUIRE_SCHEMA` rules gate sync
+/// alone, as in P0: they drive the client's upgrade hold, and a schema-1 client reports a
+/// refused REST save as "Save failed" rather than holding (it only knows 426 from sync).
+///
 /// Sync paths are left to [`refuse`] in their handlers. Requests without a session user
 /// (bearer tokens, beta readers, which have their own `/api/beta/…` routes anyway) and
 /// books the user does not own (the handler's 404 stays a 404) pass untouched, as does
@@ -292,10 +297,10 @@ pub async fn rest_gate(
         Some(id) if is_write && !crate::client::is_sync_path(path) => id.to_string(),
         _ => return next.run(req).await,
     };
-    let required = required_schema(&state, &book_id);
-    if required == 0 {
+    if !state.is_project_book(&book_id) {
         return next.run(req).await;
     }
+    let required = required_schema(&state, &book_id);
     let client = req
         .extensions()
         .get::<ClientInfo>()

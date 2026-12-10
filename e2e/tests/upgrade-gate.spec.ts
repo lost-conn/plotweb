@@ -184,9 +184,13 @@ test.describe("on a cut-over server", () => {
     const banner = page.locator(".upgrade-banner");
     await expect(banner).toBeVisible({ timeout: 20_000 });
     await expect(banner).toContainText("This book needs a newer PlotWeb. Update to keep syncing");
-    await expect(page.locator(".save-indicator")).toHaveText("Saved on this device", {
-      timeout: 15_000,
-    });
+    // Today's client autosaves through REST as well as sync, and a project-backed book
+    // refuses its REST writes too (426), which this build reports as a failed save rather
+    // than a hold. Either way it must never say "Saved", and the edit stays on the device.
+    await expect(page.locator(".save-indicator")).toHaveText(
+      /^(Saved on this device|Save failed — retry)$/,
+      { timeout: 15_000 },
+    );
     await page.waitForTimeout(4000);
     expect(await chapterContent(page.request, bookId, "One")).not.toContain("Written on a project.");
 
