@@ -435,9 +435,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
         auto_save_timer_id.set(Some(rinch_core::reactive::unowned(|| rinch_core::set_timeout(3000, move || {
             bail_if_stale!();
             // Recompute the word count from the model (debounced, not per-keystroke).
-            editor_word_count.set(editor_utils::editor_word_count(&chapter_handle.get()));
+            let words = editor_utils::editor_word_count(&chapter_handle.get());
+            editor_word_count.set(words);
             if let BookPane::Editor(ref current_cid) = active_pane.get() {
                 if *current_cid == captured_cid {
+                    // Only when the model still holds this chapter (see `save_content`).
+                    if loaded_chapter_id.get().as_deref() == Some(captured_cid.as_str()) {
+                        panes::chapters::record_chapter_word_count(
+                            store,
+                            &bid_signal.get(),
+                            &captured_cid,
+                            words,
+                        );
+                    }
                     save_content(captured_cid.clone());
                 }
             }

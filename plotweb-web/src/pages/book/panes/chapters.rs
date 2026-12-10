@@ -20,6 +20,38 @@ use super::super::BookPane;
 #[cfg(target_arch = "wasm32")]
 use super::editor::scroll_to_text_in_editor;
 
+/// Record the open chapter's live word count in the chapter list.
+///
+/// `Chapter::word_count` only ever arrives from REST (the book load), so without this
+/// an edited chapter keeps the count it was loaded with (0 for a new chapter) in the
+/// sidebar, the manuscript list and the book total until the book is reloaded. Both
+/// copies are written: `store.chapters`, and the REST snapshot `local_book`'s
+/// projection re-paints it from (or the next projection would put the old count back).
+/// Writes nothing when the count already matches, so a quiet edit does not re-render
+/// every list row.
+pub(in crate::pages::book) fn record_chapter_word_count(
+    store: AppStore,
+    bid: &str,
+    chapter_id: &str,
+    count: u64,
+) {
+    let stale = store
+        .chapters
+        .with(|cs| cs.iter().any(|c| c.id == chapter_id && c.word_count != count));
+    if stale {
+        store.chapters.update(|cs| {
+            if let Some(c) = cs.iter_mut().find(|c| c.id == chapter_id) {
+                c.word_count = count;
+            }
+        });
+    }
+    crate::local_book::rest_chapters(bid, |cs| {
+        if let Some(c) = cs.iter_mut().find(|c| c.id == chapter_id) {
+            c.word_count = count;
+        }
+    });
+}
+
 /// "3,140" — full comma-grouped count for the pane's rows, where there's room
 /// for the exact number. The sidebar's abbreviated "3.1k" is a different
 /// helper ([`abbreviate_word_count`]) because the two surfaces have different
@@ -224,6 +256,13 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         // Read the durable save shape straight from the editor model (synchronous,
         // no DOM race): the model always reflects the loaded chapter.
         if let Some(content) = editor_utils::editor_content_json(&chapter_handle.get()) {
+            // The debounced count may not have fired yet for the last few edits.
+            record_chapter_word_count(
+                store,
+                &bid,
+                &current_id,
+                editor_utils::editor_word_count(&chapter_handle.get()),
+            );
             chapter_dirty.set(false);
             save_status.set("saving");
             // Same rule as the autosave's — this path builds its own PUT rather than
