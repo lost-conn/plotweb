@@ -39,7 +39,13 @@
 //! 6. **Conflicts** (the same thing changed elsewhere too) keep the project's version;
 //!    the rest still lands, and one line says what did not. A replay that cannot be
 //!    applied at all is not marked: nothing changes, it is tried again next session, and
-//!    one line says so. The old `book:` document is never deleted either way.
+//!    one line says so. The old `book:` document is kept either way while the book is a
+//!    project. If the book is later served from `book:` again (a P4 rollback) and that
+//!    copy holds nothing beyond the marker's heads, it is replaced by the server's copy
+//!    and the marker cleared (`local_book::legacy_copy_after_replay`): pushing it would
+//!    send already-replayed work again as `book:` changes, concurrent with the server's
+//!    fold-back, reverting project-era renames or bringing back deleted chapters. A copy
+//!    that moved after the replay is kept and logged.
 //!
 //! Bodies need nothing here: they are the same `chapter:` / `note:` documents before and
 //! after, delivered by the sync engine's unsent-body delivery (a new chapter's body

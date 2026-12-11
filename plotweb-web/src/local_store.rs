@@ -1264,8 +1264,11 @@ pub(crate) async fn unsent_docs_in(backend: &Rc<dyn Store>) -> StorageResult<Vec
 
 // The legacy replay marker (phase P, P3): which state of a book's old `book:` document
 // this device has already replayed into the book's project, as the document's heads.
-// Outside any doc prefix, like the markers above. The `book:` document itself is never
-// deleted: it stays as this device's record of what it wrote before the update.
+// Outside any doc prefix, like the markers above. The `book:` document is kept while the
+// book is a project, as this device's record of what it wrote before the update. If the
+// book is moved back to `book:` (a P4 rollback) and that copy holds nothing beyond what
+// was replayed, it is replaced by the server's and the marker cleared
+// (`local_book::legacy_copy_after_replay`).
 
 const REPLAYED_PREFIX: &str = "_replayed/";
 
@@ -1293,6 +1296,16 @@ pub(crate) async fn replayed_heads_in(
 pub async fn remember_replayed(book_id: &str, heads: &[String]) -> StorageResult<()> {
     let backend = backend().await?;
     remember_replayed_in(&backend, book_id, heads).await
+}
+
+/// Forget the replay marker (the `book:` copy it describes was replaced).
+pub async fn forget_replayed(book_id: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    forget_replayed_in(&backend, book_id).await
+}
+
+pub(crate) async fn forget_replayed_in(backend: &Rc<dyn Store>, book_id: &str) -> StorageResult<()> {
+    backend.delete(&replayed_key(book_id)).await
 }
 
 pub(crate) async fn remember_replayed_in(
