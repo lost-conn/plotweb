@@ -196,10 +196,16 @@ pub async fn create(
     // so nothing else in it is rewritten. Git follows as the mirror.
     let canonical = {
         let (id, title) = (id.clone(), req.title.clone());
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            s.chapters.push((id, title));
-            Ok(Vec::new())
-        })
+        let (tid, ttitle) = (id.clone(), title.clone());
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                s.chapters.push((id, title));
+                Ok(Vec::new())
+            },
+            move |p| crate::native::add_chapter(p, &tid, &ttitle),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
@@ -307,15 +313,19 @@ pub async fn update(
     let canonical_title = match req.title.clone() {
         Some(title) => {
             let cid = chapter_id.clone();
-            super::edit_cutover_structure(&state, &book_id, move |s| {
-                match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
+            let (tid, ttitle) = (cid.clone(), title.clone());
+            super::edit_cutover_structure(
+                &state,
+                &book_id,
+                move |s| match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
                     Some(chapter) => {
                         chapter.1 = title;
                         Ok(Vec::new())
                     }
-                    None => Err("chapter not found".to_string()),
-                }
-            })
+                    None => Err(crate::native::NO_CHAPTER.to_string()),
+                },
+                move |p| crate::native::rename_chapter(p, &tid, &ttitle),
+            )
             .await
         }
         None => super::CanonicalWrite::Legacy,
@@ -420,10 +430,16 @@ pub async fn delete(
     // Named explicitly in `removable`, because an edit cannot drop what it did not name.
     let canonical = {
         let cid = chapter_id.clone();
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            s.chapters.retain(|(id, _)| *id != cid);
-            Ok(vec![cid])
-        })
+        let tid = cid.clone();
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                s.chapters.retain(|(id, _)| *id != cid);
+                Ok(vec![cid])
+            },
+            move |p| crate::native::delete_chapter(p, &tid),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
@@ -470,16 +486,23 @@ pub async fn reorder(
     // deleted (dropped here, not resurrected).
     let canonical = {
         let order = req.chapter_ids.clone();
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            let titles: std::collections::HashMap<String, String> = s.chapters.iter().cloned().collect();
-            let mut seen = std::collections::HashSet::new();
-            s.chapters = order
-                .into_iter()
-                .filter(|id| seen.insert(id.clone()))
-                .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
-                .collect();
-            Ok(Vec::new())
-        })
+        let torder = order.clone();
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                let titles: std::collections::HashMap<String, String> =
+                    s.chapters.iter().cloned().collect();
+                let mut seen = std::collections::HashSet::new();
+                s.chapters = order
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
+                    .collect();
+                Ok(Vec::new())
+            },
+            move |p| crate::native::reorder_chapters(p, torder),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {

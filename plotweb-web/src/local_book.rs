@@ -2394,6 +2394,7 @@ mod tests {
             model: Default::default(),
             manuscripts: None,
             note_count: None,
+            binder: None,
         }
     }
 

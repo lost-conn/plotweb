@@ -553,10 +553,19 @@ pub fn error_status(message: &str) -> axum::http::StatusCode {
 /// whole structure as git has it, so any change a device had synced and the mirror had
 /// not yet carried — a rename, a reorder, a chapter added offline — was reverted by the
 /// next unrelated write from the web.
+///
+/// A project-backed book takes `native` instead (phase P, P7a): the same request as
+/// tree operations on its project ([`crate::native`], run by
+/// [`crate::projects::edit_native`] as one change under the project's lock), which works
+/// on a project of any shape. `edit` is for a book served from `book:`. Both describe
+/// the same request; on a flat book they leave the same structure behind.
 pub async fn edit_cutover_structure(
     state: &AppState,
     book_id: &str,
     edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<Vec<String>, String>
+        + Send
+        + 'static,
+    native: impl FnOnce(&mut plotweb_crdt::project::Project) -> Result<(), crate::projects::NativeError>
         + Send
         + 'static,
 ) -> CanonicalWrite {
@@ -582,7 +591,8 @@ pub async fn edit_cutover_structure(
     let decision = crate::projects::decide(state, book_id).await;
     match &decision.mode {
         crate::projects::Mode::Project => {
-            let outcome = crate::projects::edit_held(state, book_id, edit).await;
+            drop(edit);
+            let outcome = crate::projects::edit_native(state, book_id, native).await;
             let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
             let write = project_write(state, book_id, outcome);
             if changed {

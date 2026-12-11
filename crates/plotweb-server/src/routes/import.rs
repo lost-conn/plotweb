@@ -155,14 +155,25 @@ pub async fn confirm(
             // written back over changes a device has synced (phase F, F2).
             let added: Vec<(String, String)> =
                 chapters.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
-            let canonical = super::edit_cutover_structure(&state, &book_id, move |s| {
-                for chapter in added {
-                    if !s.chapters.iter().any(|(id, _)| *id == chapter.0) {
-                        s.chapters.push(chapter);
+            let tadded = added.clone();
+            let canonical = super::edit_cutover_structure(
+                &state,
+                &book_id,
+                move |s| {
+                    for chapter in added {
+                        if !s.chapters.iter().any(|(id, _)| *id == chapter.0) {
+                            s.chapters.push(chapter);
+                        }
                     }
-                }
-                Ok(Vec::new())
-            })
+                    Ok(Vec::new())
+                },
+                move |p| {
+                    for (id, title) in &tadded {
+                        crate::native::add_chapter(p, id, title)?;
+                    }
+                    Ok(())
+                },
+            )
             .await;
             if canonical.is_legacy() {
                 super::apply_cutover_structure(&state, &book_id, &[]).await;
@@ -254,14 +265,25 @@ async fn import_canonical(
     }
 
     let entries: Vec<(String, String)> = added.iter().map(|(id, t, _)| (id.clone(), t.clone())).collect();
-    let canonical = super::edit_cutover_structure(state, book_id, move |s| {
-        for entry in entries {
-            if !s.chapters.iter().any(|(id, _)| *id == entry.0) {
-                s.chapters.push(entry);
+    let tentries = entries.clone();
+    let canonical = super::edit_cutover_structure(
+        state,
+        book_id,
+        move |s| {
+            for entry in entries {
+                if !s.chapters.iter().any(|(id, _)| *id == entry.0) {
+                    s.chapters.push(entry);
+                }
             }
-        }
-        Ok(Vec::new())
-    })
+            Ok(Vec::new())
+        },
+        move |p| {
+            for (id, title) in &tentries {
+                crate::native::add_chapter(p, id, title)?;
+            }
+            Ok(())
+        },
+    )
     .await;
     // Refused (409 for a conflict, a store failure, an edit refusal): the chapters never
     // reached the structure, so the bodies written for them are orphans nothing names.

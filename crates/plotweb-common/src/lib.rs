@@ -121,6 +121,12 @@ pub struct Book {
     /// when unknown (absent on the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note_count: Option<u64>,
+    /// `Some(true)` when the book's binder is switched on (phase P, P7a:
+    /// `PLOTWEB_BINDER_BOOKS`, and a pre-binder backup covers it). Such a book requires
+    /// client schema 3; a P7c client shows the binder for it. Absent on the wire for
+    /// every other book, so nothing changes for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binder: Option<bool>,
 }
 
 /// One manuscript of a project as the dashboard card shows it (phase P, P6) — see

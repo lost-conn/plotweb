@@ -430,6 +430,7 @@ pub fn project_books(store: AppStore) {
                     // Unknown offline: the card reads it as one manuscript.
                     manuscripts: None,
                     note_count: None,
+                    binder: None,
                 });
             }
         }
@@ -534,6 +535,7 @@ mod tests {
             model: Default::default(),
             manuscripts: None,
             note_count: None,
+            binder: None,
         }
     }
 

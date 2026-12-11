@@ -585,3 +585,98 @@ Filtering the manuscript is a different feature (scene card status and POV, P8).
    the card's word count stays the manuscript's.
 6. **Notes filter (Q6): top of the binder's Notes section**, notes only, ancestors kept visible,
    Timeline shares the filter state; reuse `notes_filter.rs`.
+
+---
+
+## 9. As built
+
+### P7a: server native seam (dark)
+
+**The seam.** `projects::edit_native(state, book_id, edit)` (blocking core
+`edit_native_blocking`) loads the project, runs the edit and a link relink in one
+`Project::change` (now public: all or nothing, nests; a failure inside a nested
+`atomically` fails the whole change), saves only if the heads moved, and maps
+`NativeError::Refused` → `CanonicalWrite::Refused`, `NativeError::Conflict` and every
+`ProjectError` but `Automerge`/`Load` → 409 `CONFLICT_ERROR`, `Automerge`/`Load` → 500. It is
+reached through `routes::edit_cutover_structure`, which gained a fourth argument (the native
+closure) and runs it in place of the adapter on the `Mode::Project` branch, under the held
+decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first path and a
+`book:`-served book keep the legacy closure. The ops live in `src/native.rs`:
+`create_note`/`update_note`/`delete_note`/`move_note`/`replace_note_tree`,
+`add_chapter`/`rename_chapter`/`delete_chapter`/`reorder_chapters`, `set_book_meta`.
+
+**Decisions made while building (none contradict §8):**
+
+- **Every project-backed book takes the native path**, flat or not (all production books
+  since the P4 flip). The parity below is what makes that safe.
+- **What a "note" is, server side**: a live node that is not reserved, has kind `Node`, and
+  is not included, i.e. anything in the notes tree, a recovered node, and an excluded node
+  (and its subtree) inside a manuscript: the same line `agent_may` draws. `GET /notes` still
+  lists the notes tree only (its legacy meaning); `GET /notes/{id}`, the note writes and
+  MCP `read_note`/`update_note` reach any note, chapter-local ones included.
+- **A note the server creates is always named `note:{id}`** (§2.2), wherever it is filed.
+- **Reads by body name**: a note's body is read from the name its node gives
+  (`routes::notes::project_note`), so a chapter cut to the notes (`chapter:X`) reads its
+  text. `GET /chapters` is unchanged (the legacy chapter list of the primary manuscript's
+  top level).
+- **Chapter reorder keeps the legacy leniency** (unknown ids dropped, duplicates collapsed,
+  an omitted chapter kept at its old place) instead of §2.2's "409 unless exactly the
+  top-level children": flat parity, and no P3+ client calls it for a project book.
+  `native::reorder_target` is the rule.
+- **One deliberate difference from the adapter**: a *partial* reorder no longer leaves links
+  to the omitted chapter unresolved. The adapter relinked before re-adding the chapters an
+  order left out; the native path relinks after. Only a stale client sends a partial order.
+  (`native::tests::a_partial_reorder_no_longer_unresolves_links`.)
+- **A move to a parent that is not a note** answers as the legacy route always has (500
+  "failed to move note"), kept for parity.
+- **MCP**: the pre-check on a read of the tree stays (an early, specific answer), and the
+  same `agent_may` rule is checked again on the tree the write changes, inside the lock
+  (`routes::notes::TreeRule`, refusals prefixed `RULE_REFUSED`). A tool that makes two writes
+  (create then facets; move then rename) checks each under its own lock. The tool list is
+  unchanged. The MCP note index (`notes::note_index`) is the tree's for a project book.
+- **`check_push`**: `PushRefusal::BodyConflict` (a node left with two `body` values),
+  `BodyRenamed` (an existing body renamed or removed) and `NotOwnBody` (a new body not named
+  `{chapter,note,node}:{node id}`), checked only when a node's body values changed. Module
+  docs record why moves under a trashed non-root node are not refused (§2.3).
+- **`GET /api/books/{id}/word-counts`** → `{doc_id: words}`: every body the project names
+  (trashed included) or, for a `book:`-served book, its chapters' and notes'; the cached
+  `canonical_word_count`, owner-checked (another book's body, or one with no count, is left
+  out). Session auth, 404 for a book the caller does not own.
+- **The binder switch** (`src/binder.rs`): `PLOTWEB_BINDER_BOOKS` (ids / `*` / `@file`,
+  re-read on change). `AppState::is_binder_book` = named **and** project-backed **and**
+  covered by a pre-binder backup; a named book that is not is logged once (`[binder] book X:
+  named for the binder, but it stays off: …`). A switched book requires schema 3 for sync
+  and REST writes (`client_gate::required_schema`; `rest_gate` already gated project books),
+  and reads `Book.binder: true` (absent for every other book).
+- **The pre-binder backup** is P4's mechanism with its own names: `projects::backup::Kind`
+  (marker, prefix, log tag and lines, which books need one), `PROJECTS` (byte-identical P4
+  lines) and `binder::backup::BINDER` (`pre-binder.json`, `{backups}/pre-binder-<UTC>/`,
+  `[binder]`). Boot: `boot_state` takes a **full** backup only when a named book (one with a
+  `book:` or project document) is covered by none; nothing named takes nothing. Runtime (a
+  book named later through the `@file`; testing only, as P4's): a canonical-store backup is
+  taken before the book's project lock in `decide`/`mode`. A failure keeps every uncovered
+  book switched off (schema 2) until the next boot. Boot lines (after `projects::boot`):
+  `[binder] no books have the binder switched on (PLOTWEB_BINDER_BOOKS unset)` or
+  `[binder] binder books: …` plus `[binder] book X: binder on (requires client schema 3)`.
+- **Q5 server side**: done, and only for switched books, so every other card reads exactly
+  as before: `canonical_book`'s `updated_at` also takes the latest change of every live body
+  the project names outside the included sections (notes, chapter-local notes; never the
+  trash). The word count stays the manuscript's.
+
+**Parity evidence.**
+- `tests/native.rs::a_flat_book_answers_the_same_through_the_native_ops`: 21 REST writes
+  (chapters create/rename/reorder/content/delete, notes create/update with facets/move/
+  refused moves/tree PUT/delete, book metadata) and an import, each run on a book served
+  from `book:` and on a project-backed one; after every step the write's answer and every
+  read (`GET /books/{id}`, `/chapters`, `/notes`, each chapter and note) are equal up to ids
+  and clocks. Runs in both suite modes.
+- `native::tests` (unit): adapter vs native `legacy_view` after every op on a flat project.
+- The whole existing suite passes in both modes; the only tests changed are the two in
+  `tests/projects.rs` that asserted the adapter's refusal of a non-flat book (now: the
+  writes land and the scene stays nested; the 409 and the refused-import cleanup are
+  exercised on a project with no manuscript).
+
+**Deferred:** nothing from P7a's list. Not done here (later slices, as planned): client
+native writes and `CLIENT_SCHEMA` 3 (P7b); the binder UI (P7c). (`checkpoints.mark` and the
+F5 mirror mark run in `routes::project_write` after a changed native write, as they did after
+the adapter's.)

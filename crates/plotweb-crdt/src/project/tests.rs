@@ -1721,6 +1721,121 @@ fn a_node_may_not_name_another_books_body_or_a_non_body() {
 }
 
 #[test]
+fn a_body_is_named_once_after_its_node_and_never_changes() {
+    // P7a (docs/phase-p7-binder.md §2.3). A new node named after itself, under any of
+    // the three prefixes: accepted.
+    for body in ["chapter:n9", "note:n9", "node:n9"] {
+        pushed(move |p| {
+            let mut r = NodeRecord::new("n9", Kind::Node);
+            r.body = Some(body.into());
+            p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+        })
+        .unwrap();
+    }
+    // A new node naming some other node's body: refused.
+    let r = pushed(|p| {
+        let mut r = NodeRecord::new("n9", Kind::Node);
+        r.body = Some("node:somewhere-else".into());
+        p.create_at(r, &NodeId::notes_root(), 0).unwrap();
+    });
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::NotOwnBody {
+            node: "n9".into(),
+            body: "node:somewhere-else".into()
+        }])
+    );
+    // A node without a body may be given its own later (a manuscript root getting front
+    // matter, say).
+    pushed(|p| p.set_fields(&id(BOOK), |r| r.body = Some(format!("node:{BOOK}"))).unwrap())
+        .unwrap();
+    // Renaming an existing body, even to the node's own other name: refused.
+    let r = pushed(|p| p.set_fields(&id("c2"), |r| r.body = Some("node:c2".into())).unwrap());
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::BodyRenamed {
+            node: "c2".into(),
+            from: "chapter:c2".into(),
+            to: Some("node:c2".into())
+        }])
+    );
+    // So is taking it away.
+    let r = pushed(|p| p.set_fields(&id("c2"), |r| r.body = None).unwrap());
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::BodyRenamed {
+            node: "c2".into(),
+            from: "chapter:c2".into(),
+            to: None
+        }])
+    );
+}
+
+#[test]
+fn a_node_left_with_two_bodies_is_refused() {
+    // Two devices give the same body-less node a body each, concurrently: after the
+    // merge the node holds both values, and one text would hide behind the loser.
+    let mut stored = project();
+    let before = stored.doc().clone();
+    let mut one = Project::load(&stored.save()).unwrap();
+    let mut two = Project::load(&stored.save()).unwrap();
+    two.doc_mut().set_actor(automerge::ActorId::random());
+    one.set_fields(&id(BOOK), |r| r.body = Some(format!("node:{BOOK}"))).unwrap();
+    one.doc_mut().commit();
+    two.set_fields(&id(BOOK), |r| r.body = Some(format!("chapter:{BOOK}"))).unwrap();
+    two.doc_mut().commit();
+    one.merge(&mut two).unwrap();
+    let r = check_push(&before, one.doc(), |_| false);
+    let mut bodies = vec![format!("chapter:{BOOK}"), format!("node:{BOOK}")];
+    bodies.sort();
+    assert_eq!(
+        r,
+        Err(vec![PushRefusal::BodyConflict {
+            node: BOOK.into(),
+            bodies
+        }])
+    );
+    // Either side alone is fine.
+    check_push(&before, two.doc(), |_| false).unwrap();
+    let mut alone = Project::load(&stored.save()).unwrap();
+    alone.set_fields(&id(BOOK), |r| r.body = Some(format!("node:{BOOK}"))).unwrap();
+    check_push(&before, alone.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn project_change_is_all_or_nothing_and_nests() {
+    let mut p = project();
+    let heads = p.doc_mut().get_heads();
+    // A compound change that fails half-way leaves nothing behind.
+    let r: Result<(), ProjectError> = p.change(|p| {
+        p.set_fields(&id("n1"), |r| r.title = "Renamed".into())?;
+        p.move_to(&id("n1"), &NodeId::notes_root(), 0)?;
+        p.move_to(&id("n1"), &id("n1"), 0)?;
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(p.doc_mut().get_heads(), heads);
+    assert_ne!(p.tree().record("n1").unwrap().title, "Renamed");
+    // A nested step that fails fails the whole change, even if the closure swallows it.
+    let r: Result<(), ProjectError> = p.change(|p| {
+        p.set_fields(&id("n1"), |r| r.title = "Renamed".into())?;
+        let _ = p.move_to(&id("n1"), &id("n1"), 0);
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(p.doc_mut().get_heads(), heads);
+    // And one that succeeds is one change.
+    p.change(|p| {
+        p.set_fields(&id("n1"), |r| r.title = "Renamed".into())?;
+        p.move_to(&id("n1"), &NodeId::notes_root(), 0)?;
+        Ok::<_, ProjectError>(())
+    })
+    .unwrap();
+    assert_eq!(p.tree().record("n1").unwrap().title, "Renamed");
+    assert_eq!(p.doc_mut().get_changes(&heads).len(), 1, "one change");
+}
+
+#[test]
 fn a_reserved_id_is_not_a_node() {
     let r = pushed(|p| {
         let nodes = get_obj(p.doc(), &ROOT, "nodes").unwrap();

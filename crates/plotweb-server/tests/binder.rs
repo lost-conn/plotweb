@@ -1,0 +1,263 @@
+//! Phase P, P7a: the per-book binder switch (`PLOTWEB_BINDER_BOOKS`), dark.
+//!
+//! A switched book (named, project-backed, covered by a pre-binder backup) requires
+//! client schema 3 and reads `Book::binder = true`; nothing changes for any other book.
+//! Also `GET /api/books/{id}/word-counts`.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{edit_project, paragraph_doc, write_body, TestApp, SCHEMA_2_CLIENT};
+use plotweb_common::tree::{Kind, NodeId, NodeRecord};
+use serde_json::{json, Value};
+
+const SCHEMA_3_CLIENT: &str = "schema=3; version=test; platform=test; device=test-device";
+
+/// Two project-backed books, nothing named for the binder yet.
+async fn two_books() -> (TestApp, String, String) {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let a = app.create_book("Alpha").await;
+    let b = app.create_book("Beta").await;
+    app.create_chapter(&a, "One").await;
+    app.create_chapter(&b, "One").await;
+    app.flag_projects("*");
+    app.boot_projects().await;
+    (app, a, b)
+}
+
+fn binder_dirs(app: &TestApp) -> Vec<String> {
+    let mut dirs: Vec<String> = std::fs::read_dir(app.backup_root())
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(plotweb_server::binder::backup::PREFIX))
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+async fn heads_status(app: &mut TestApp, book: &str) -> (StatusCode, Value) {
+    let r = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    (r.status, r.json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_named_changes_nothing() {
+    let (mut app, a, _) = two_books().await;
+    let coverage = app.flag_binder("");
+    assert!(coverage.backups.is_empty() && coverage.failed.is_none());
+    assert!(binder_dirs(&app).is_empty(), "nothing named, nothing taken");
+    assert!(!app.backup_root().join(plotweb_server::binder::backup::MARKER_FILE).exists());
+    let book = app.get(&format!("/api/books/{a}")).await.json;
+    assert!(book.get("binder").is_none(), "absent on the wire: {book}");
+    assert_eq!(heads_status(&mut app, &a).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pre_binder_backup_is_taken_once_and_covers_the_switched_books() {
+    let (mut app, a, b) = two_books().await;
+    let coverage = app.flag_binder(&a);
+    assert_eq!(coverage.backups.len(), 1, "{coverage:?}");
+    assert_eq!(coverage.backups[0].covers, [a.clone()]);
+    let dirs = binder_dirs(&app);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let marker = app.backup_root().join(plotweb_server::binder::backup::MARKER_FILE);
+    assert!(marker.exists(), "the marker records it");
+    // It is a full backup: the canonical store's documents are in it.
+    let copied = app.backup_root().join(&dirs[0]);
+    assert!(std::fs::read_dir(&copied).unwrap().count() > 0);
+    // The pre-projects marker is a different file, untouched by this one.
+    assert_ne!(plotweb_server::binder::backup::MARKER_FILE, plotweb_server::projects::backup::MARKER_FILE);
+
+    // Named again (a restart): covered, nothing taken.
+    let again = app.flag_binder(&a);
+    assert_eq!(again.backups.len(), 1);
+    assert_eq!(binder_dirs(&app).len(), 1, "taken once");
+    assert!(app.state().is_binder_book(&a) && !app.state().is_binder_book(&b));
+
+    // Widened to every book: B is not covered, so one more backup, covering "*".
+    let wide = app.flag_binder("*");
+    assert_eq!(wide.backups.len(), 2);
+    assert_eq!(wide.backups[1].covers, ["*"]);
+    assert_eq!(binder_dirs(&app).len(), 2);
+    assert!(app.state().is_binder_book(&b));
+    app.flag_binder("*");
+    assert_eq!(binder_dirs(&app).len(), 2, "and no more after that");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switched_book_requires_schema_3_and_no_other_book_does() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&a);
+
+    // Sync: 426 asking for 3 on the switched book; the other book still takes schema 2.
+    let (status, json) = heads_status(&mut app, &a).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{json}");
+    assert_eq!(json["error"], "upgrade_required");
+    assert_eq!(json["required_schema"], 3);
+    assert_eq!(heads_status(&mut app, &b).await.0, StatusCode::OK);
+
+    // REST: a write is held the same way; reads are never gated.
+    let r = app.post(&format!("/api/books/{a}/chapters"), &json!({ "title": "Two" })).await;
+    assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{}", r.json);
+    assert_eq!(r.json["required_schema"], 3);
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters")).await.status, StatusCode::OK);
+    let r = app.post(&format!("/api/books/{b}/chapters"), &json!({ "title": "Two" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+
+    // A schema-3 client is served.
+    app.set_client(Some(SCHEMA_3_CLIENT));
+    assert_eq!(heads_status(&mut app, &a).await.0, StatusCode::OK);
+    let r = app.post(&format!("/api/books/{a}/chapters"), &json!({ "title": "Two" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+
+    // The book says so; the other one carries no field at all.
+    assert_eq!(app.get(&format!("/api/books/{a}")).await.json["binder"], json!(true));
+    assert!(app.get(&format!("/api/books/{b}")).await.json.get("binder").is_none());
+    let listed = app.get("/api/books").await.json;
+    let binder_of = |id: &str| listed.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().get("binder").cloned();
+    assert_eq!(binder_of(&a), Some(json!(true)));
+    assert_eq!(binder_of(&b), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_book_stays_off_until_a_backup_covers_it_and_it_is_a_project() {
+    let (mut app, a, _) = two_books().await;
+    // Named, no backup yet, and no runtime one possible either (a failed pass).
+    app.flag_binder_without_backup(&a);
+    app.state().binder.set_coverage(plotweb_server::projects::backup::Coverage {
+        failed: Some("test: the disk is full".into()),
+        ..Default::default()
+    });
+    assert!(!app.state().is_binder_book(&a));
+    assert_eq!(heads_status(&mut app, &a).await.0, StatusCode::OK, "schema 2 is still enough");
+    assert!(app.get(&format!("/api/books/{a}")).await.json.get("binder").is_none());
+    assert!(binder_dirs(&app).is_empty());
+
+    // Named and covered, but not project-backed (unflagged: folded back to `book:`).
+    let (mut app, a, _) = two_books().await;
+    app.flag_binder(&a);
+    app.flag_projects("");
+    assert!(!app.state().is_binder_book(&a));
+    assert_eq!(heads_status(&mut app, &a).await.0, StatusCode::OK);
+}
+
+/// A book named later at runtime (the `@file`, testing only) gets a canonical-store
+/// backup before its project lock is taken, then its binder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_named_at_runtime_is_backed_up_first() {
+    let (mut app, a, _) = two_books().await;
+    app.flag_binder_without_backup(&a);
+    assert!(!app.state().is_binder_book(&a));
+    // Any read of the book decides its structure, taking the backup first.
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters")).await.status, StatusCode::OK);
+    assert_eq!(binder_dirs(&app).len(), 1);
+    assert!(app.state().is_binder_book(&a));
+    assert_eq!(app.get(&format!("/api/books/{a}")).await.json["binder"], json!(true));
+}
+
+/// Decision Q5: on a switched book, a note edit counts as an edit on the card; on any
+/// other book the card's "edited" is what it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_edit_counts_as_an_edit_only_on_a_switched_book() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&a);
+    app.set_client(Some(SCHEMA_3_CLIENT));
+    let (a_before, b_before) = (edited(&mut app, &a).await, edited(&mut app, &b).await);
+    // Clocks are to the second.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for book in [&a, &b] {
+        edit_project(&app, book, |p| {
+            let mut n = NodeRecord::new(NodeId::new(format!("n-{book}").as_str()), Kind::Node);
+            n.title = "A note".into();
+            n.body = Some(format!("note:n-{book}"));
+            p.create_at(n, &NodeId::notes_root(), 0).unwrap();
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_body(&app, &a, &format!("note:n-{a}"), &paragraph_doc("Note words."));
+    write_body(&app, &b, &format!("note:n-{b}"), &paragraph_doc("Note words."));
+    let (a_after, b_after) = (edited(&mut app, &a).await, edited(&mut app, &b).await);
+    assert!(a_after > a_before, "{a_before} -> {a_after}");
+    // B's card moved only for its structure (the project), not for the note's body.
+    let b_structure = plotweb_server::sync::doc_times(app.crdt_dir(), &plotweb_server::projects::doc_id(&b))
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(b_after, b_structure, "{b_before} -> {b_after}: the structure, not the note body");
+    // A's moved for the note body, later than its structure.
+    let a_structure = plotweb_server::sync::doc_times(app.crdt_dir(), &plotweb_server::projects::doc_id(&a))
+        .unwrap()
+        .1
+        .unwrap();
+    assert!(a_after > a_structure, "{a_after} vs structure {a_structure}");
+}
+
+async fn edited(app: &mut TestApp, id: &str) -> String {
+    app.get(&format!("/api/books/{id}")).await.json["updated_at"].as_str().unwrap().to_string()
+}
+
+// ── Word counts ──────────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn word_counts_name_every_body_the_book_names_and_only_its_own() {
+    let (mut app, a, b) = two_books().await;
+    let chapter = app.get(&format!("/api/books/{a}/chapters")).await.json[0]["id"].as_str().unwrap().to_string();
+    let r = app
+        .put(&format!("/api/books/{a}/chapters/{chapter}"), &json!({ "content": paragraph_doc("one two three") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    edit_project(&app, &a, |p| {
+        let mut scene = NodeRecord::new(NodeId::new("s1"), Kind::Node);
+        scene.title = "Scene".into();
+        scene.body = Some("node:s1".into());
+        p.create_at(scene, &NodeId::new(chapter.as_str()), 0).unwrap();
+        let mut gone = NodeRecord::new(NodeId::new("gone"), Kind::Node);
+        gone.title = "Gone".into();
+        gone.body = Some("node:gone".into());
+        p.create_at(gone, &NodeId::notes_root(), 0).unwrap();
+        p.delete_subtree(&NodeId::new("gone")).unwrap();
+        // A body another book owns, named here by a hostile or confused device.
+        let mut stolen = NodeRecord::new(NodeId::new("stolen"), Kind::Node);
+        stolen.title = "Stolen".into();
+        stolen.body = Some("node:stolen".into());
+        p.create_at(stolen, &NodeId::notes_root(), 0).unwrap();
+    });
+    write_body(&app, &a, "node:s1", &paragraph_doc("four five"));
+    write_body(&app, &a, "node:gone", &paragraph_doc("six"));
+    write_body(&app, &b, "node:stolen", &paragraph_doc("seven eight nine ten"));
+
+    let r = app.get(&format!("/api/books/{a}/word-counts")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json[format!("chapter:{chapter}")], 3, "{}", r.json);
+    assert_eq!(r.json["node:s1"], 2, "{}", r.json);
+    assert_eq!(r.json["node:gone"], 1, "trashed bodies too: {}", r.json);
+    assert!(r.json.get("node:stolen").is_none(), "another book's body: {}", r.json);
+
+    // Not the caller's book: 404.
+    app.logout_local();
+    app.register("intruder", "password123").await;
+    assert_eq!(app.get(&format!("/api/books/{a}/word-counts")).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn word_counts_on_a_book_served_from_its_book_document() {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Plain").await;
+    let chapter = app.create_chapter(&book, "One").await;
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{chapter}"), &json!({ "content": paragraph_doc("a b c d") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/word-counts")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json[format!("chapter:{chapter}")], 4, "{}", r.json);
+}

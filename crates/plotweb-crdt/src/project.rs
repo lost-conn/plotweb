@@ -206,6 +206,11 @@ impl From<automerge::AutomergeError> for ProjectError {
 /// A `project:` document.
 pub struct Project {
     doc: AutoCommit,
+    /// How many [`Project::change`]s are running (nested ones included).
+    depth: usize,
+    /// The first failure of a step nested inside the running change: the whole change
+    /// rolls back even if the closure carried on (see [`Project::change`]).
+    failed: Option<ProjectError>,
 }
 
 impl Project {
@@ -217,7 +222,7 @@ impl Project {
 
     /// `doc` (fresh) with the skeleton every project has, and `meta`.
     fn with_doc(doc: AutoCommit, meta: &ProjectMeta) -> Project {
-        let mut project = Project { doc };
+        let mut project = Project::wrap(doc);
         // Fresh maps on a fresh document cannot fail.
         let _ = project.doc.put(ROOT, "schema", PROJECT_SCHEMA);
         for (section, kind) in [
@@ -234,8 +239,12 @@ impl Project {
     /// Load a stored project document. The loaded copy writes as a new actor.
     pub fn load(bytes: &[u8]) -> Result<Project, ProjectError> {
         AutoCommit::load(bytes)
-            .map(|doc| Project { doc })
+            .map(Project::wrap)
             .map_err(|e| ProjectError::Load(e.to_string()))
+    }
+
+    fn wrap(doc: AutoCommit) -> Project {
+        Project { doc, depth: 0, failed: None }
     }
 
     pub fn save(&mut self) -> Vec<u8> {
@@ -816,23 +825,73 @@ impl Project {
         Ok(())
     }
 
-    /// Run `f` as one all-or-nothing change: on error, everything it wrote is
-    /// discarded. Not re-entrant: `f` must not call another `atomically` method (the
-    /// inner commit would make the outer rollback partial), which is why the public
-    /// single-step writes (`move_node`, `set_fields`, …) do not commit and the
-    /// composite ones (`create_at`, `move_to`, `delete_subtree`, `restore`,
-    /// [`apply_legacy_edit`]) do.
+    /// Run `f` as one all-or-nothing change: see [`Project::change`].
     fn atomically<T>(
         &mut self,
         f: impl FnOnce(&mut Project) -> Result<T, ProjectError>,
     ) -> Result<T, ProjectError> {
+        self.run(f, Clone::clone)
+    }
+
+    /// Run `f` as **one** Automerge change, all or nothing (phase P, P7: the native write
+    /// path's unit of work, e.g. "move into a manuscript and take a role", or "create a
+    /// node, then set its colour"): if `f` returns an error, everything it wrote is
+    /// discarded and nothing is committed.
+    ///
+    /// Changes nest. The composite writes (`create_at`, `move_to`, `delete_subtree`,
+    /// `restore`, [`apply_legacy_edit`]) are changes themselves; called inside `f` they
+    /// join the outer change instead of committing on their own. **A step that fails
+    /// inside a change fails the whole change**, even if `f` catches the error and goes
+    /// on: Automerge cannot roll back part of a change, so the outer change is rolled
+    /// back and answers the first failure (`E::from` it). Propagate errors with `?`.
+    /// Single-step writes (`set_fields`, `move_node`, `set_meta`, …) never commit by
+    /// themselves; inside `f` they are part of the change too.
+    pub fn change<T, E: From<ProjectError>>(
+        &mut self,
+        f: impl FnOnce(&mut Project) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.run(f, |_| {
+            ProjectError::Automerge("a step of this change failed".to_string())
+        })
+    }
+
+    /// [`Project::change`]'s engine. `record` turns a nested step's error into the
+    /// failure the outer change answers if the closure swallows it.
+    fn run<T, E: From<ProjectError>>(
+        &mut self,
+        f: impl FnOnce(&mut Project) -> Result<T, E>,
+        record: impl FnOnce(&E) -> ProjectError,
+    ) -> Result<T, E> {
+        if self.depth > 0 {
+            // Nested: the outermost change commits or rolls back.
+            self.depth += 1;
+            let result = f(self);
+            self.depth -= 1;
+            if let Err(e) = &result
+                && self.failed.is_none()
+            {
+                self.failed = Some(record(e));
+            }
+            return result;
+        }
+        // Whatever single-step writes are pending were made before this change: keep
+        // them out of its rollback.
         self.doc.commit();
-        match f(self) {
-            Ok(v) => {
+        self.depth = 1;
+        self.failed = None;
+        let result = f(self);
+        self.depth = 0;
+        let failed = self.failed.take();
+        match (result, failed) {
+            (Ok(v), None) => {
                 self.doc.commit();
                 Ok(v)
             }
-            Err(e) => {
+            (Ok(_), Some(e)) => {
+                self.doc.rollback();
+                Err(E::from(e))
+            }
+            (Err(e), _) => {
                 self.doc.rollback();
                 Err(e)
             }
@@ -1640,7 +1699,10 @@ fn facets_of(book: &BookStructure, id: &str) -> Facets {
     }
 }
 
-fn chapter_record(id: &str, title: &str, levels: &[String]) -> NodeRecord {
+/// A new chapter of a manuscript whose level stack is `levels`, as every writer makes
+/// one: a node with the top level's default role and its own body `chapter:{id}`. Its
+/// `loc` is unset (the create writes it).
+pub fn chapter_record(id: &str, title: &str, levels: &[String]) -> NodeRecord {
     let mut r = NodeRecord::new(id, Kind::Node);
     r.title = title.to_string();
     r.role = tree::default_role(levels, 1);
@@ -1936,6 +1998,37 @@ pub(crate) fn legacy_view_of(
         }
     }
     book
+}
+
+/// The titles a sigil in this project's notes can name: the legacy view's link index
+/// ([`BookStructure::link_index`]: the notes tree first, then the primary manuscript's
+/// top level). Native writes (phase P, P7) resolve and relink against exactly this, so a
+/// flat book's edges come out as the legacy adapter's did.
+pub fn link_index(project: &Project) -> plotweb_common::LinkIndex {
+    legacy_view(project).link_index()
+}
+
+/// Re-resolve every live node's stored edges (`links`) against [`link_index`], writing
+/// only the nodes whose edges change — the native write path's
+/// `BookStructure::relink_notes` (phase P, P7), so a rename resolves (or unresolves) the
+/// sigils that name it wherever the note sits. Not a change by itself: run it inside
+/// one ([`Project::change`]). Returns how many nodes it wrote.
+pub fn relink(project: &mut Project) -> Result<usize, ProjectError> {
+    let index = link_index(project);
+    let tree = project.tree();
+    let stale: Vec<(NodeId, NoteLinks)> = tree
+        .live_nodes()
+        .filter_map(|placed| {
+            let links = placed.record.facets.links.as_ref()?;
+            let fresh = index.relink(links);
+            (fresh != *links).then(|| (placed.record.id.clone(), fresh))
+        })
+        .collect();
+    let written = stale.len();
+    for (id, links) in stale {
+        project.set_fields(&id, |r| r.facets.links = Some(links))?;
+    }
+    Ok(written)
 }
 
 /// Why [`apply_legacy_edit`] refused. Nothing is written when it does.
@@ -2343,7 +2436,7 @@ pub fn apply_legacy_edit(
 }
 
 mod push;
-pub use push::{PushRefusal, check_push, is_body_name};
+pub use push::{PushRefusal, check_push, is_body_name, is_own_body};
 mod replay;
 pub use replay::{ReplayPlan, local_work, replay_plan};
 mod view;

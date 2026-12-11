@@ -32,6 +32,30 @@
 //!   server's owner index). Membership already refuses to sync such a body (404), but a
 //!   structure naming it would still be a lie every reader of the project has to work
 //!   around, so the write itself is refused.
+//! - **A node's body is named once, after the node, and never changes** (phase P, P7a;
+//!   `docs/phase-p7-binder.md` §2.3). Checked only for a node whose `body` this push
+//!   changed (every value of it, conflicts included): after the merge it must hold
+//!   **one** body ([`PushRefusal::BodyConflict`]: two devices naming two bodies would
+//!   leave one of the node's texts behind a losing value nobody reads); a node that
+//!   had a body keeps it ([`PushRefusal::BodyRenamed`], which includes removing it);
+//!   and a body newly named must be `chapter:`, `note:` or `node:` followed by **the
+//!   node's own id** ([`PushRefusal::NotOwnBody`]). Every correct client names a body
+//!   that way when it creates the node (§2.1), so it never trips these. The server's own
+//!   writers (a checkpoint restore keeping a body aside, a migration) do not pass
+//!   through here and may name other bodies; what they stored is never held against a
+//!   later push that leaves it alone.
+//!
+//! # What is deliberately not checked
+//!
+//! **A move under a node that is in the trash (not a root).** A device that was offline
+//! while another deleted a subtree may well have moved a node into it meanwhile: that is
+//! a legitimate concurrent edit, not a broken client. The tree already handles it
+//! exactly (P1's `took` rule: the node is not in the delete's `took`, so it reappears at
+//! the notes root flagged `Recovery::ParentDeleted`, and restoring the deleted node takes
+//! it back). Refusing it would need the device's causal view of the delete, which a
+//! push does not carry, so it would refuse correct offline work; and the outcome is
+//! already safe and visible (the "recovered" badge). Decided in P7's design pass (§2.3);
+//! not a gap to close.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -65,6 +89,12 @@ pub enum PushRefusal {
     NotABody { node: String, body: String },
     /// A node newly names a body another book owns.
     ForeignBody { node: String, body: String },
+    /// After the merge, a node holds more than one `body` value (P7a).
+    BodyConflict { node: String, bodies: Vec<String> },
+    /// A node that named a body now names another one, or none (P7a).
+    BodyRenamed { node: String, from: String, to: Option<String> },
+    /// A node newly names a body that is not named after the node itself (P7a).
+    NotOwnBody { node: String, body: String },
 }
 
 impl fmt::Display for PushRefusal {
@@ -90,6 +120,16 @@ impl fmt::Display for PushRefusal {
             PushRefusal::ForeignBody { node, body } => {
                 write!(f, "node {node}: {body} belongs to another book")
             }
+            PushRefusal::BodyConflict { node, bodies } => {
+                write!(f, "node {node}: names more than one body ({})", bodies.join(", "))
+            }
+            PushRefusal::BodyRenamed { node, from, to } => match to {
+                Some(to) => write!(f, "node {node}: its body {from} was renamed to {to}"),
+                None => write!(f, "node {node}: its body {from} was removed"),
+            },
+            PushRefusal::NotOwnBody { node, body } => {
+                write!(f, "node {node}: {body} is not named after the node")
+            }
         }
     }
 }
@@ -101,11 +141,21 @@ pub fn is_body_name(body: &str) -> bool {
         .any(|p| body.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
 }
 
+/// Whether `body` is the body name a node with id `node` may be given: `chapter:`,
+/// `note:` or `node:` followed by the node's own id (P7a, §2.1's naming rule).
+pub fn is_own_body(node: &str, body: &str) -> bool {
+    ["chapter:", "note:", "node:"]
+        .iter()
+        .any(|p| body.strip_prefix(p) == Some(node))
+}
+
 /// What one node holds that the checks compare.
 struct NodeState {
     obj: ObjId,
     locs: Vec<String>,
     body: Option<String>,
+    /// Every `body` value, conflicts included, sorted.
+    bodies: Vec<String>,
 }
 
 fn nodes_of(doc: &AutoCommit) -> BTreeMap<String, NodeState> {
@@ -117,7 +167,14 @@ fn nodes_of(doc: &AutoCommit) -> BTreeMap<String, NodeState> {
             let obj = get_obj(doc, &nodes, &key)?;
             let locs = raw_locs(doc, &obj);
             let body = get_str(doc, &obj, "body");
-            Some((key, NodeState { obj, locs, body }))
+            let mut bodies: Vec<String> = doc
+                .get_all(&obj, "body")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(v, _)| v.to_str().map(str::to_string).unwrap_or_default())
+                .collect();
+            bodies.sort();
+            Some((key, NodeState { obj, locs, body, bodies }))
         })
         .collect()
 }
@@ -222,21 +279,55 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
-        // A body this push newly names.
-        if let Some(body) = &now.body
-            && was.and_then(|w| w.body.as_ref()) != Some(body)
-        {
-            if !is_body_name(body) {
-                refusals.push(PushRefusal::NotABody {
+        // The node's body, if this push touched it (any value of it).
+        let bodies_before = was.map(|w| w.bodies.as_slice()).unwrap_or_default();
+        if now.bodies.as_slice() == bodies_before {
+            continue;
+        }
+        let mut distinct = now.bodies.clone();
+        distinct.dedup();
+        if distinct.len() > 1 {
+            refusals.push(PushRefusal::BodyConflict {
+                node: id.clone(),
+                bodies: distinct,
+            });
+            continue;
+        }
+        let had = was.and_then(|w| w.body.as_ref());
+        let Some(body) = &now.body else {
+            if let Some(from) = had {
+                refusals.push(PushRefusal::BodyRenamed {
                     node: id.clone(),
-                    body: body.clone(),
-                });
-            } else if foreign(body) {
-                refusals.push(PushRefusal::ForeignBody {
-                    node: id.clone(),
-                    body: body.clone(),
+                    from: from.clone(),
+                    to: None,
                 });
             }
+            continue;
+        };
+        if had == Some(body) {
+            continue;
+        }
+        if !is_body_name(body) {
+            refusals.push(PushRefusal::NotABody {
+                node: id.clone(),
+                body: body.clone(),
+            });
+        } else if foreign(body) {
+            refusals.push(PushRefusal::ForeignBody {
+                node: id.clone(),
+                body: body.clone(),
+            });
+        } else if let Some(from) = had {
+            refusals.push(PushRefusal::BodyRenamed {
+                node: id.clone(),
+                from: from.clone(),
+                to: Some(body.clone()),
+            });
+        } else if !is_own_body(id, body) {
+            refusals.push(PushRefusal::NotOwnBody {
+                node: id.clone(),
+                body: body.clone(),
+            });
         }
     }
 

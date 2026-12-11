@@ -64,7 +64,7 @@ and never re-project over an existing one. Property tests in `crates/plotweb-com
 All under `/api/`:
 
 - **Auth**: `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/me`
-- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript; for a `book:`-served book a migration refuses, whose tree is read chapters only, `ManuscriptView::notes_left_out`, its legacy note list): both optional on the wire and absent from older servers (the client reads a missing list as one manuscript holding `word_count`).
+- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete), `/books/{id}/word-counts` (P7a: `{doc_id: words}` for every body the book's structure names, trashed ones included; cached counts, owner-checked). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript; for a `book:`-served book a migration refuses, whose tree is read chapters only, `ManuscriptView::notes_left_out`, its legacy note list): both optional on the wire and absent from older servers (the client reads a missing list as one manuscript holding `word_count`).
 - **Chapters**: `/books/{book_id}/chapters` (CRUD + reorder)
 - **Notes**: `/books/{book_id}/notes` (CRUD + `/move` + `/tree`)
 - **Import**: `/books/{book_id}/import/preview`, `/books/{book_id}/import/confirm`
@@ -76,7 +76,7 @@ All under `/api/`:
 - **Author Feedback** (auth'd): `/books/{book_id}/feedback` (list/resolve/delete/reply)
 - **Public Beta** (token-based, no auth): `/beta/{token}`, `/beta/{token}/chapters/{id}`, `/beta/{token}/feedback`
 - **WebSockets**: `/books/{book_id}/feedback/ws`, `/beta/{token}/feedback/ws`. The author's socket also hears a private `author:{book_id}` channel, which carries everything involving agent feedback; readers only hear the book's shared channel.
-- **MCP** (bearer auth only): `/mcp` — the Model Context Protocol endpoint for the author's AI agent (`crates/plotweb-server/src/mcp.rs`, rmcp streamable HTTP, stateless, JSON responses). Tools: `list_books`, `book_outline`, `read_chapter`, `search_manuscript`, `manuscript_stats`, `list_notes`, `read_note`, `create_note`, `update_note`, `add_review_comment`, `list_feedback`, `reply_to_feedback`. **No tool may write chapter content or titles, reorder chapters, delete anything, or touch tokens**; `tests/mcp.rs` asserts the exact list. Since P5 the rule is **nothing inside a manuscript**: every note write is first checked on the book's tree by `plotweb_common::tree::agent_may` (no create under a node that includes its children, no rename/body/move of an included node, no move that makes a node included, never an `excluded` toggle; unknown nodes fail closed); notes outside every manuscript stay writable. The read tools walk the manuscript tree (`crate::manuscript`): included sections in reading order (nested scenes and `node:` bodies included; a nested one carries `depth` in the outline). Agent review comments are `BetaFeedback` rows with `source = "agent"`, an empty `link_id` and their own `book_id`; the author sees them in the feedback rail with an "AI" marker, beta readers never see them (or agent replies).
+- **MCP** (bearer auth only): `/mcp` — the Model Context Protocol endpoint for the author's AI agent (`crates/plotweb-server/src/mcp.rs`, rmcp streamable HTTP, stateless, JSON responses). Tools: `list_books`, `book_outline`, `read_chapter`, `search_manuscript`, `manuscript_stats`, `list_notes`, `read_note`, `create_note`, `update_note`, `add_review_comment`, `list_feedback`, `reply_to_feedback`. **No tool may write chapter content or titles, reorder chapters, delete anything, or touch tokens**; `tests/mcp.rs` asserts the exact list. Since P5 the rule is **nothing inside a manuscript**: every note write is first checked on the book's tree by `plotweb_common::tree::agent_may` (no create under a node that includes its children, no rename/body/move of an included node, no move that makes a node included, never an `excluded` toggle; unknown nodes fail closed); notes outside every manuscript stay writable. Since P7a the writes are tree operations (`crate::native`, through `projects::edit_native`), so a non-flat book takes them, and the same rule is checked again on the tree being written, inside the project lock (`routes::notes::TreeRule`); the earlier check only gives the early answer. The read tools walk the manuscript tree (`crate::manuscript`): included sections in reading order (nested scenes and `node:` bodies included; a nested one carries `depth` in the outline). Agent review comments are `BetaFeedback` rows with `source = "agent"`, an empty `link_id` and their own `book_id`; the author sees them in the feedback rail with an "AI" marker, beta readers never see them (or agent replies).
 
 ## Client identity and the upgrade gate (phase P, P0)
 
@@ -146,6 +146,24 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   checkpoint capture/restore) holds that lock for its whole decide-and-write, and readers ask
   `projects::mode`. **Lock order: `project:{id}` then `book:{id}`**, never the reverse.
 - **`book:` is the rollback copy**: nothing writes it while the project is live.
+- **Native writes (P7a)**: for a project-backed book every REST notes/chapters/import/book-meta
+  write and every MCP note write is a tree operation (`src/native.rs`), run by
+  `projects::edit_native` (one `Project::change`, links relinked, saved only if it moved) from
+  `routes::edit_cutover_structure`'s project branch; the adapter is no longer used there. The
+  legacy meanings stay: `/chapters` = the primary manuscript's top level (reorder stays
+  lenient), `GET /notes` = the notes tree; a "note" for the other note routes is any live
+  node that is not included (chapter-local excluded nodes too), its body read by the name
+  its node gives. A server-made note body is always `note:{id}`. Flat parity:
+  `tests/native.rs`. `check_push` also refuses a node with two bodies, a renamed or removed
+  body, and a new body not named after its node.
+- **Binder switch (P7a, dark; `src/binder.rs`)**: `PLOTWEB_BINDER_BOOKS` names books whose
+  binder is on; `AppState::is_binder_book` = named, project-backed and covered by a
+  **pre-binder backup** (`{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`; P4's
+  mechanism via `projects::backup::Kind`: full at boot for an uncovered named book,
+  canonical-store at runtime before the project lock; a failure keeps the binder off). A
+  switched book requires client schema 3 (sync and REST writes), reads `Book.binder = true`,
+  and its card's "edited" counts note edits (Q5). Every other book is untouched. Boot lines
+  `[binder] …` after `[projects]`. Tests: `tests/binder.rs`.
 - **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
   `None`, never the stale `book:`); `routes::edit_cutover_structure` runs the edit through
   `plotweb_crdt::prepare_book_edit` (same relink/keep-unmentioned rules as `book:`) and
@@ -313,11 +331,12 @@ points the metadata store at a directory.
 | `DATABASE_URL` | `sqlite:plotweb.db` | SQLite database path |
 | `DATA_DIR` | `data/books` | Per-book directories: frozen git archive (since F6) and images |
 | `PLOTWEB_CRDT_DIR` | `sync::DEFAULT_CRDT_DIR` | Canonical store: the live copy of every book |
-| `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories; P4's `pre-projects-<UTC>/` + `pre-projects.json` and `project-catchup/` |
+| `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories; P4's `pre-projects-<UTC>/` + `pre-projects.json` and `project-catchup/`; P7a's `pre-binder-<UTC>/` + `pre-binder.json` |
 | `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
 | `PLOTWEB_REQUIRE_SCHEMA` | unset (off) | Upgrade gate rules: `<book id>=N` / `*=N`, comma- or space-separated, or `@/path` to a rules file re-read when it changes (missing = off). Sync for a matching book answers 426 to clients below schema N. Leave unset in production until P2/P4 |
 | `PLOTWEB_CLIENT_SCHEMA` | unset | Desktop client only, test hook: report a *lower* client schema (e.g. `1` to play a pre-P3 build) |
 | `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. A flagged book gets a project only once a pre-projects backup covering it exists (taken at boot, or before a runtime creation; listed in `pre-projects.json`). Emptying it rolls back (fold-back into `book:`). **Leave empty in production** until the P4 flip (runbook in `docs/phase-p-projects.md`) |
+| `PLOTWEB_BINDER_BOOKS` | unset (none) | Phase P, P7a: books whose binder is switched on (`<id>,<id>` / `*` / `@/path`, re-read when it changes). A named book is switched only once project-backed and covered by a pre-binder backup (taken at boot, full, or before its project lock at runtime; listed in `pre-binder.json`). Switched books require client schema 3 and read `Book.binder = true`. **Leave empty in production** until P7c (runbook in `docs/phase-p7-binder.md` §3.3) |
 | `PLOTWEB_PROJECTS_AUDIT` | off | `on`: at boot, migrate every book in memory and log what would be repaired or refused; writes nothing |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |

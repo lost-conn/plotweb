@@ -271,8 +271,12 @@ async fn rest_structure_writes_round_trip_through_the_project_and_never_touch_bo
     assert_eq!(book_doc_state(&app, &book), frozen, "nothing writes book: once the project exists");
 }
 
+/// P2–P6 answered 409 here: the legacy adapter refused every write once the project
+/// was not flat. Since P7a the REST writes are tree operations, so a book with a nested
+/// scene takes them, keeping their legacy meaning (the primary manuscript's top level,
+/// the notes tree), and the scene stays where it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_change_the_old_shape_cannot_express_is_a_409_not_a_500() {
+async fn a_book_the_old_shape_cannot_express_still_takes_rest_writes() {
     let (mut app, book, chapters, _) = flagged_book().await;
     app.boot_projects().await;
 
@@ -284,7 +288,6 @@ async fn a_change_the_old_shape_cannot_express_is_a_409_not_a_500() {
     scene.body = Some("node:scene-1".into());
     project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).expect("nest a scene");
     sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
-    let heads = sync::doc_heads(app.crdt_dir(), &doc).unwrap();
 
     for (label, r) in [
         (
@@ -306,10 +309,41 @@ async fn a_change_the_old_shape_cannot_express_is_a_409_not_a_500() {
                 .await,
         ),
     ] {
-        assert_eq!(r.status, StatusCode::CONFLICT, "{label}: {}", r.json);
-        assert!(r.json["error"].as_str().unwrap().contains("try again after syncing"), "{label}");
+        assert!(r.status.is_success(), "{label}: {} {}", r.status, r.json);
     }
+    assert_eq!(chapter_titles(&mut app, &book).await, ["X", "One", "Y"]);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let tree = project.tree();
+    assert_eq!(
+        tree.parent("scene-1").map(|p| p.as_str().to_string()),
+        Some(chapters[0].clone()),
+        "the scene stays nested under its chapter"
+    );
+    assert!(plotweb_crdt::project::check_legacy(&project).is_err(), "still not flat");
+}
+
+/// What the native path still answers 409 for: a project that cannot take the request
+/// as its legacy meaning describes it (here: no manuscript for a chapter to go in).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_write_with_no_manuscript_is_a_409_not_a_500() {
+    let (mut app, book, _, _) = flagged_book().await;
+    app.boot_projects().await;
+    trash_the_manuscript(&app, &book);
+    let doc = projects::doc_id(&book);
+    let heads = sync::doc_heads(app.crdt_dir(), &doc).unwrap();
+    let r = app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Y" })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert!(r.json["error"].as_str().unwrap().contains("try again after syncing"));
     assert_eq!(sync::doc_heads(app.crdt_dir(), &doc).unwrap(), heads, "nothing was written");
+}
+
+/// Put the project's (only) manuscript root in the trash, as a device could.
+fn trash_the_manuscript(app: &TestApp, book: &str) {
+    let doc = projects::doc_id(book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), book).unwrap().unwrap();
+    let root = project.tree().manuscripts()[0].clone();
+    project.delete_subtree(&root).expect("trash the manuscript");
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
 }
 
 // ── Other readers and writers ───────────────────────────────────────────────
@@ -753,15 +787,11 @@ async fn a_delete_that_cannot_list_the_project_removes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_import_leaves_no_orphan_bodies() {
-    let (mut app, book, chapters, _) = flagged_book().await;
+    let (mut app, book, _, _) = flagged_book().await;
     app.boot_projects().await;
-    // Not flat any more, so the import's structure edit is refused (409).
-    let doc = projects::doc_id(&book);
-    let (mut project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
-    let mut scene = NodeRecord::new(NodeId::new("scene-1"), Kind::Node);
-    scene.title = "A scene".into();
-    project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).expect("nest a scene");
-    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+    // No manuscript for the chapters to go in, so the import's structure edit is refused
+    // (409). (Before P7a a nested scene was enough: the adapter refused non-flat books.)
+    trash_the_manuscript(&app, &book);
     let bodies = store_keys(&app, "chapter:");
     let owners = store_keys(&app, "_owners/");
 

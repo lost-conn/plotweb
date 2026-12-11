@@ -1179,8 +1179,7 @@ async fn the_agent_reads_the_tree_and_only_what_readers_see() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_organises_notes_but_touches_nothing_inside_a_manuscript() {
     let mut app = TestApp::new_frozen().await;
-    // A flat project: the legacy note tools write through the adapter, which refuses
-    // any structure write to a project that is no longer flat (see P5's notes).
+    // A flat project (the nested case: `the_agent_organises_notes_in_a_nested_book`).
     let (book, ch, ideas) = tree_book(&mut app, false).await;
     let token = mint(&mut app, "agent", Value::Null).await;
     let (before, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
@@ -1225,6 +1224,56 @@ async fn the_agent_organises_notes_but_touches_nothing_inside_a_manuscript() {
     };
     assert_eq!(manuscript(&after), manuscript(&before), "the manuscript is untouched");
     assert!(after.is_live(&tides) && !after.included(&tides));
+}
+
+/// Phase P, P7a: the note tools are tree operations, so a book that is not flat (here a
+/// nested scene and an excluded scene, a chapter-local note) takes them too, still
+/// under the agent rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_organises_notes_in_a_nested_book() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, ideas) = tree_book(&mut app, true).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    let tree = |app: &TestApp| plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+
+    // A note in the notes tree: created, renamed, moved.
+    let made = call_ok(
+        &mut app,
+        &token,
+        "create_note",
+        json!({ "book_id": book, "title": "Tides", "parent_id": ideas, "body": "Spring tides." }),
+    )
+    .await;
+    let tides = made["created"]["id"].as_str().unwrap().to_string();
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "title": "Neap tides" })).await;
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "parent_id": null })).await;
+    let t = tree(&app);
+    assert_eq!(t.record(&tides).unwrap().title, "Neap tides");
+    assert_eq!(t.parent(&tides).map(|p| p.0.clone()).as_deref(), Some(plotweb_common::tree::NOTES_ROOT));
+    let read = texts(&call(&mut app, &token, "read_note", json!({ "book_id": book, "note_id": tides })).await);
+    assert!(read.iter().any(|t| t.contains("Spring tides.")), "{read:?}");
+
+    // Into a chapter (or the included scene): refused, nothing moves.
+    for inside in [ch.as_str(), "s1"] {
+        call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "parent_id": inside })).await;
+        call_err(&mut app, &token, "create_note", json!({ "book_id": book, "title": "Sneaky", "parent_id": inside })).await;
+    }
+    assert_eq!(tree(&app).parent(&tides).map(|p| p.0.clone()).as_deref(), Some(plotweb_common::tree::NOTES_ROOT));
+
+    // Under the excluded scene (a chapter-local note): allowed. The scene stays
+    // excluded and the note stays out of the manuscript.
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "parent_id": "s2" })).await;
+    let t = tree(&app);
+    assert_eq!(t.parent(&tides).map(|p| p.0.clone()).as_deref(), Some("s2"));
+    assert!(t.record("s2").unwrap().excluded, "the scene stays excluded");
+    assert!(!t.included(&tides) && !t.included("s2"));
+    // The excluded scene is a note to the agent: it may rename it (it is not
+    // included), never un-exclude it.
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": "s2", "title": "Cut, renamed" })).await;
+    assert!(tree(&app).record("s2").unwrap().excluded);
+    // And the included scene is out of reach.
+    call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": "s1", "title": "Renamed" })).await;
+    assert_eq!(tree(&app).record("s1").unwrap().title, "Beneath");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
