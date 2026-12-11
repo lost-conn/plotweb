@@ -172,6 +172,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
         note_handle.get().set_dark_mode(dark);
     });
 
+    // The "no text of its own" line (phase P, P7b) is about the node it was opened for:
+    // clear it once the author opens anything else.
+    __scope.create_effect(move || {
+        let stays = match active_pane.get() {
+            BookPane::Editor(id) => {
+                crate::local_project::body_to_open(&bid_signal.get(), &id, crate::local_store::BodyKind::Chapter)
+                    == crate::local_project::BodyOpen::NoText
+            }
+            _ => false,
+        };
+        if !stays {
+            rinch_core::untracked(|| crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE));
+        }
+    });
+
     // ── Keep the spellchecker's word lists current ───────────────
     // The book's entity notes are its proper nouns; feeding their titles to the
     // speller is what stops a character's name being underlined on every page.

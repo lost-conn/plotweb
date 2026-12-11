@@ -63,6 +63,10 @@ pub struct AppStore {
     /// structure edit that was refused (a sync conflict), or what the legacy replay
     /// could not carry over. Dismissable; cleared when a book is entered.
     pub structure_notice: Signal<Option<String>>,
+    /// Books whose structure document (`book:`/`project:`) holds edits the server has
+    /// not confirmed yet (phase P, P7b): what a settings save says "Saved on this
+    /// device" by while it is offline, until sync confirms it.
+    pub structure_unsent: Signal<Vec<String>>,
 }
 
 /// One book held for an upgrade (`AppStore::sync_holds`).
@@ -98,6 +102,7 @@ impl AppStore {
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
             sync_holds: Signal::new(Vec::new()),
+            structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
         }
     }

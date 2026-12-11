@@ -24,10 +24,13 @@
 //! **opening never writes**. A node that names no body (only a node the binder or a
 //! restore made) is treated as the server treats it (P7a): the chapter editor shows it
 //! read-only, with a notice (REST refuses text on a bodiless top-level node with 409);
-//! the note editor edits `note:{id}` locally and names it on the node in the change
-//! that saves the note's link index ([`note_links`]), i.e. only once text is actually
-//! written, the very name the server's REST text write would give it. The body is
-//! synced only from then on.
+//! the note editor edits `note:{id}` locally and names it on the node at the note's
+//! **first local edit** (deferred out of the editor callback; again at the save, if that
+//! has not happened), i.e. only once text is actually written, the very name the
+//! server's REST text write would give it ([`name_note_body`]). From then on the body
+//! is marked unsent and synced, open or closed. If it can no longer be named (the note
+//! was deleted or moved into a manuscript elsewhere), the text is kept as a rescued
+//! copy, never left unmarked (`local_store`'s pending names).
 //!
 //! **Refusals.** `NativeError::Refused` is the edit's own refusal (a note that is gone,
 //! a move into its own subtree): logged, not shown, as the legacy path did. Anything
@@ -159,13 +162,13 @@ pub(crate) fn set_collapsed(book_id: &str, id: &str, collapsed: bool) -> bool {
 }
 
 /// A note's title and colour (`None`: leave it).
-pub(crate) fn note_meta(book_id: &str, id: &str, title: Option<&str>, color: Option<&str>) {
+pub(crate) fn note_meta(book_id: &str, id: &str, title: Option<&str>, color: Option<&str>) -> bool {
     let edit_ = NoteEdit {
         title: title.map(str::to_string),
         color: color.map(str::to_string),
         ..Default::default()
     };
-    edit(book_id, |p| native::update_note(p, id, edit_));
+    edit(book_id, |p| native::update_note(p, id, edit_)).is_some()
 }
 
 /// A note's facets, as a patch (`None`: leave it, `Some(None)`: clear it).
@@ -174,14 +177,13 @@ pub(crate) fn note_facets(book_id: &str, id: &str, facets: FacetPatch) {
 }
 
 /// A note's link index, from the body just saved (resolved against the project's
-/// titles as they stand; an empty index removes the stored one).
+/// titles as they stand; an empty index removes the stored one). Whether it was made.
 ///
-/// A bodiless note is given its body name in the same change (see [`save_note_links`]);
-/// its open body then starts syncing (after the write, never under the book's borrow).
-pub(crate) fn note_links(book_id: &str, id: &str, content: &str) {
-    if let Some(Some(doc_id)) = edit(book_id, |p| save_note_links(p, id, content)) {
-        crate::local_store::body_named(&doc_id, book_id);
-    }
+/// A bodiless note open in the editor is named first if its first edit has not done
+/// so yet (`local_store::name_pending_note`; see [`name_note_body`]).
+pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> bool {
+    crate::local_store::name_pending_note(book_id, id);
+    edit(book_id, |p| native::set_note_links(p, id, content)).is_some()
 }
 
 // ── Book metadata ────────────────────────────────────────────────────────────
@@ -265,18 +267,59 @@ pub(crate) fn body_to_open(book_id: &str, node_id: &str, kind: BodyKind) -> Body
         .unwrap_or_else(|| BodyOpen::Named(derived(node_id, kind)))
 }
 
-/// The note-save write: names `note:{id}` on a bodiless note first (the text is being
-/// written now), then refreshes its link index, in one change. `Some(name)` if it named
-/// the body here.
-fn save_note_links(p: &mut Project, id: &str, content: &str) -> Result<Option<String>, NativeError> {
-    let tree = p.tree();
-    let named = if native::is_note(&tree, id) && tree.record(id).is_some_and(|r| r.body.is_none()) {
-        Some(native::ensure_body(p, id)?)
-    } else {
-        None
-    };
-    native::set_note_links(p, id, content)?;
-    Ok(named)
+/// What giving a bodiless note's text its body name came to ([`name_note_body`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Naming {
+    /// This change named `doc` on the node.
+    Named,
+    /// The node already names `doc` (another device, or the server, named it first).
+    AlreadyNamed,
+    /// `doc` can no longer be the node's body: the note was deleted, moved into a
+    /// manuscript, or names another document now, or the project is not open. The
+    /// text typed into it must be kept aside (see `local_store`).
+    Stranded(String),
+}
+
+/// What a bodiless note's text says when it cannot be given its body name.
+pub(crate) const STRANDED_NOTICE: &str = "The note you were writing in was deleted or moved on another device \
+     before its text was saved, so the text is kept on this device as a rescued copy \
+     (open it from the rescued-copies notice).";
+
+/// Name `doc_id` (`note:{node_id}`) as the body of `node_id`, because text is being
+/// written into it now; see [`Naming`]. One native change, after which the body syncs.
+fn name_for_text(p: &mut Project, node_id: &str, doc_id: &str) -> Result<Naming, NativeError> {
+    {
+        let tree = p.tree();
+        let Some(record) = tree.record(node_id) else {
+            return Ok(Naming::Stranded(format!("{node_id} is gone")));
+        };
+        match &record.body {
+            Some(body) if body == doc_id => return Ok(Naming::AlreadyNamed),
+            Some(other) => return Ok(Naming::Stranded(format!("{node_id} names {other} now"))),
+            None => {}
+        }
+        if !native::is_note(&tree, node_id) {
+            return Ok(Naming::Stranded(format!(
+                "{node_id} is no longer a note (deleted, or moved into a manuscript)"
+            )));
+        }
+        if doc_id != format!("note:{node_id}") {
+            return Ok(Naming::Stranded(format!("{doc_id} is not {node_id}'s note body")));
+        }
+    }
+    native::ensure_body(p, node_id)?;
+    Ok(Naming::Named)
+}
+
+/// Give a bodiless note's text its body name on the open project (see [`Naming`]).
+/// Run outside any borrow of the open book (`local_store` defers it).
+pub(crate) fn name_note_body(book_id: &str, node_id: &str, doc_id: &str) -> Naming {
+    match local_book::edit_native(book_id, |p| name_for_text(p, node_id, doc_id)) {
+        Native::Landed { value, .. } => value,
+        Native::NotOpen => Naming::Stranded("the project is no longer open on this device".to_string()),
+        Native::Waiting => Naming::Stranded("the project has not loaded on this device".to_string()),
+        Native::Refused(e) => Naming::Stranded(format!("the naming write was refused: {e}")),
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -313,7 +356,7 @@ mod tests {
 
     /// Opening a node never writes the project (P7b review): a bodiless top-level node
     /// opens read-only in the chapter editor (the server refuses its text with 409), a
-    /// bodiless note edits `note:{id}`, named only when it is saved.
+    /// bodiless note edits `note:{id}`, named only once text is written into it.
     #[test]
     fn opening_a_bodiless_node_writes_nothing() {
         let mut p = with_bodiless();
@@ -325,15 +368,49 @@ mod tests {
         assert_eq!(open_target(&p, "gone", BodyKind::Note), None);
         assert_eq!(p.doc().clone().get_heads(), heads, "opening wrote nothing");
 
-        // The first save names it, in the same change as the link index.
-        let named = native::apply(&mut p, |p| save_note_links(&mut *p, "bare", "")).unwrap();
-        assert_eq!(named.as_deref(), Some("note:bare"));
+        // The first edit names it (`name_for_text`), as one native change.
+        let named = native::apply(&mut p, |p| name_for_text(&mut *p, "bare", "note:bare")).unwrap();
+        assert_eq!(named, Naming::Named);
         assert_eq!(p.tree().record("bare").unwrap().body.as_deref(), Some("note:bare"));
-        // Saving again names nothing; saving a note that has a body names nothing.
-        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "bare", "")).unwrap(), None);
-        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "n1", "")).unwrap(), None);
-        // A top-level node is never named by a note save (it is not a note).
-        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "top", "")).unwrap(), None);
+        // Again (or named by another device first): already named, nothing written.
+        let heads = p.doc().clone().get_heads();
+        assert_eq!(
+            native::apply(&mut p, |p| name_for_text(&mut *p, "bare", "note:bare")).unwrap(),
+            Naming::AlreadyNamed
+        );
+        assert_eq!(native::apply(&mut p, |p| name_for_text(&mut *p, "n1", "note:n1")).unwrap(), Naming::AlreadyNamed);
+        assert_eq!(p.doc().clone().get_heads(), heads, "naming an already named body writes nothing");
+        // A top-level node is never named for a note's text (it is not a note), nor is
+        // a node that names another body, nor one that is gone: the text is stranded
+        // (kept aside by `local_store`), and nothing is written.
+        assert!(matches!(
+            native::apply(&mut p, |p| name_for_text(&mut *p, "top", "note:top")).unwrap(),
+            Naming::Stranded(_)
+        ));
+        assert!(matches!(
+            native::apply(&mut p, |p| name_for_text(&mut *p, "n1", "note:other")).unwrap(),
+            Naming::Stranded(_)
+        ));
+        assert!(matches!(
+            native::apply(&mut p, |p| name_for_text(&mut *p, "gone", "note:gone")).unwrap(),
+            Naming::Stranded(_)
+        ));
+        assert_eq!(p.doc().clone().get_heads(), heads, "a stranded text writes nothing");
         assert_eq!(p.tree().record("top").unwrap().body, None);
+
+        // A bodiless note deleted (on another device, say) before its text was named:
+        // stranded, never named into the trash.
+        native::apply(&mut p, |p| {
+            native::create_note(p, "bare2", "Bare 2", None, None, None)?;
+            p.set_fields(&plotweb_common::tree::NodeId::from("bare2"), |r| r.body = None)?;
+            Ok(())
+        })
+        .unwrap();
+        native::apply(&mut p, |p| native::delete_note(p, "bare2")).unwrap();
+        assert!(matches!(
+            native::apply(&mut p, |p| name_for_text(&mut *p, "bare2", "note:bare2")).unwrap(),
+            Naming::Stranded(_)
+        ));
+        assert_eq!(p.tree().record("bare2").unwrap().body, None);
     }
 }

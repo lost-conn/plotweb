@@ -173,11 +173,18 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
 
     // Local-first: mirror the rename/recolor into the `book:` doc's note titles/colors
     // Maps (structure decoupled), beside the REST PUT below.
-    crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
+    let meta = crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
     // And the link index derived from the body just serialized. It lives in the `book:`
     // doc so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
-    crate::local_book::note_links(&bid, &note_id, &content);
+    let links = crate::local_book::note_links(&bid, &note_id, &content);
+    // A project-backed book's native write can be refused (phase P, P7b): then nothing
+    // was saved, so the note stays dirty for the next save to try again.
+    if !(meta && links) {
+        state.note_dirty.set(true);
+        state.note_save_status.set("error");
+        return;
+    }
 
     state.note_save_status.set("saving");
     panes::note_editor::save_note_body(

@@ -777,12 +777,32 @@ never a legacy edit:
   (`local_project::body_to_open`, used by `local_store::attach_chapter`/`attach_note`;
   `body_name` by the chapters pane's `open_body` and `find.rs`), and **opening never
   writes** (review round 1). A node with no body is treated as the server treats it: a
-  bodiless note edits `note:{id}` locally, and its first save names that body on the node
-  in the same change as its link index (`local_project::note_links`), after which the open
-  body starts syncing (`local_store::body_named`; it is not offered to sync before, since
-  the server would not know it); a bodiless top-level node opens read-only in the chapter
-  editor with a notice and nothing persisted (`local_store::hold_read_only`), as REST
-  refuses its text with 409. The naming write runs outside any borrow of the open book.
+  bodiless note edits `note:{id}` locally and is not offered to sync (the server would
+  not know it). Review round 2: its name is written **at the first local edit**
+  (`OutboundSink::record` notes it; the naming runs on the next tick, outside the
+  editor's callback and any borrow of the open book; `local_store::name_pending`), or at
+  the save if that has not happened (`local_project::note_links` asks first), as one
+  native change (`local_project::name_note_body`). Text typed before the name was counted
+  nowhere, so naming it also marks the body **unsent** (`sync::mark_unsent`: the PENDING
+  set and the durable `_unsent/…` marker, as a sweep that finds local work does) and
+  **born here** (its seed is empty, so the server's copy merges with it), whether or not
+  the editor is still open: an open session is registered, one still attaching registers
+  when it lands, and a closed one is delivered headless (`sync::deliver_closed`), so
+  switching notes inside the debounce or going offline loses nothing. Another device
+  naming it first counts the same (found as already named, or after a project merge by
+  `local_store::recheck_pending_names`, which registers the open session). If it can no
+  longer be named (deleted, moved into a manuscript, or naming another body by then), the
+  text is kept as a **rescued copy** (the live editor's state, else the stored one; the
+  rescue banner lists it), the editor is held read-only and a notice says so
+  (`local_project::STRANDED_NOTICE`): never left unmarked. A note save whose native write
+  is refused (`note_meta`/`note_links` now say whether they landed) keeps the note dirty
+  and shows "Save failed — retry" instead of clearing it. Left: a tab killed between the
+  first keystroke and the next tick names nothing; the text is in the local store and
+  is named and marked the next time text is written into that note. A bodiless top-level
+  node opens read-only in the chapter editor with a notice and nothing persisted
+  (`local_store::hold_read_only`), as REST refuses its text with 409; the notice clears
+  when anything else is opened, and find/replace does not wait for a body it will never
+  attach (no matches there).
   `sync`'s
   `project_names_body` and the unsent count's body set read the tree's names
   (`local_book::project_bodies`), and the rescue banner labels a body by the node that
@@ -838,6 +858,12 @@ never a legacy edit:
   server's PUT only writes the same fields into the same project (`set_book_meta`; git is
   frozen, the book list keeps no such field), so in project mode the PUT is no longer sent
   and the pane says "Saved" when the native write landed ("Not saved" if it was refused).
+  Review round 2: like every other save, a native settings save says "Saved on this
+  device" until the server has it: while sync is off for the book, while it is held for
+  an upgrade, or while its project holds edits sync has not confirmed (offline; the new
+  `AppStore::structure_unsent`, kept by `sync` beside the unsent set), then "Saved"
+  (`panes::calendar::status_text`). Typography now shows a status too
+  (`#typography-status`: the same words, and REST's answer on a `book:`-served book).
   Project settings (title, description, cover) still go through REST: the server also
   writes the title into the account's book list (rhypedb), which no project write does.
 
@@ -861,9 +887,15 @@ never a legacy edit:
 - `plotweb-web` unit: the local_book project tests now drive native ops (and show a
   rename landing on a non-flat project, which the adapter refused); the schema-dependent
   tests read `CLIENT_SCHEMA`; `local_project::opening_a_bodiless_node_writes_nothing`
-  (opening a bodiless top-level node or note leaves the project's heads unchanged, the
-  first note save names `note:{id}`, a top-level node is never named by it); sync's
-  sweep and closed-unsent delivery tests include a `node:` body.
+  (opening a bodiless top-level node or note leaves the project's heads unchanged; the
+  first text names `note:{id}`, once; one already named, by this device or another,
+  writes nothing; a top-level node, a note naming another body, a gone note and a
+  deleted one strand the text and write nothing); sync's sweep and closed-unsent delivery
+  tests include a `node:` body. Review round 2: `sync`'s
+  `a_body_named_after_its_text_is_marked_unsent_and_delivered_when_closed` and
+  `structure_unsent_lists_books_whose_structure_is_unconfirmed`; `local_store`'s
+  `a_waiting_body_is_kept_until_named_once_text_is_written` (written text is never
+  dropped unnamed when another note opens) and `a_named_body_is_synced_open_attaching_or_closed`.
 - e2e: `npm run test:projects` (`PLOTWEB_E2E_PROJECTS=1` with cutover: the launch script
   flags `*`, every book project-backed from creation, as in production; the specs that
   flip books through the projects file skip themselves). New

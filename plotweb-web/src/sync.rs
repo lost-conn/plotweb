@@ -169,6 +169,8 @@ impl Doc {
             Doc::Project(id) => {
                 crate::local_book::persist_project(id);
                 crate::local_book::project(store.clone());
+                // Another device may have named a body an editor here is waiting on.
+                crate::local_store::recheck_pending_names();
             }
             // A body needs no projection — the session updated the editor itself — but
             // the merged state must become the stored base, or a reopen would replay a
@@ -1471,6 +1473,79 @@ fn note_local_edit(label: &str) {
         if book_is_held(&book_id) {
             publish_holds();
         }
+        if is_structure_label(label) {
+            publish_structure_unsent();
+        }
+    }
+}
+
+/// Whether `label` is a book's structure document.
+fn is_structure_label(label: &str) -> bool {
+    label.starts_with("book:") || label.starts_with("project:")
+}
+
+/// Mirror which books' structure documents hold unconfirmed edits into
+/// `AppStore::structure_unsent` (what a settings save's "Saved on this device" reads).
+fn publish_structure_unsent() {
+    let mut books: Vec<String> = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|(label, _)| is_structure_label(label))
+            .map(|(_, pending)| pending.book_id.clone())
+            .collect()
+    });
+    books.sort();
+    books.dedup();
+    let store = STORE.with(|s| *s.borrow());
+    if let Some(store) = store
+        && store.structure_unsent.get() != books
+    {
+        store.structure_unsent.set(books);
+    }
+}
+
+/// Whether a save of `book_id`'s structure or settings reached only this device so
+/// far: sync is off for the cut-over book, the book is held for an upgrade, or its
+/// structure document holds edits the server has not confirmed (offline). Reads the
+/// store's signals, so a label built from it follows sync.
+pub(crate) fn saved_here_only(store: &AppStore, book_id: &str) -> bool {
+    store.current_book.get().is_some_and(|b| b.id == book_id && b.cutover && !enabled_for_book(book_id))
+        || store.sync_holds.get().iter().any(|h| h.book_id == book_id)
+        || store.structure_unsent.get().iter().any(|b| b == book_id)
+}
+
+/// Mark body `doc_id` of `book_id` unsent, as a local edit would, whether or not an
+/// editor carries it (phase P, P7b: a bodiless note's text, typed before the project
+/// named its body, so no edit was counted). Durable (`_unsent/…`), so a closed or
+/// crashed session still delivers it.
+pub(crate) fn mark_unsent(doc_id: &str, book_id: &str) {
+    let added = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        if map.contains_key(doc_id) {
+            return false;
+        }
+        map.insert(
+            doc_id.to_string(),
+            Pending {
+                book_id: book_id.to_string(),
+                seq: 1,
+            },
+        );
+        true
+    });
+    if added {
+        persist_unsent(doc_id, Some(book_id));
+        if book_is_held(book_id) {
+            publish_holds();
+        }
+    }
+}
+
+/// Deliver closed body `doc_id` now if it holds unsent work (a no-op while an editor
+/// carries it, or while its book is held).
+pub(crate) fn deliver_closed(doc_id: &str, book_id: &str) {
+    if has_unsent(doc_id) {
+        deliver_body(doc_id, book_id);
     }
 }
 
@@ -1495,6 +1570,9 @@ fn confirm_sent(label: &str) {
         persist_unsent(label, None);
         if book_is_held(&book_id) {
             publish_holds();
+        }
+        if is_structure_label(label) {
+            publish_structure_unsent();
         }
     }
 }
@@ -1622,6 +1700,7 @@ pub fn hydrate_unsent() {
                 });
                 HYDRATED.with(|h| h.set(true));
                 publish_holds();
+                publish_structure_unsent();
                 if let Some(book_id) = crate::local_book::open_book_id() {
                     deliver_unsent(&book_id);
                 }
@@ -1807,26 +1886,7 @@ fn retry_after_structure(book_id: &str) {
 /// later sweep fetches over it either, and deliver it.
 fn local_copy_is_ahead(doc_id: &str, book_id: &str) {
     log::info!("sync sweep {doc_id}: this device holds changes the server lacks; delivering");
-    let added = PENDING.with(|p| {
-        let mut map = p.borrow_mut();
-        if map.contains_key(doc_id) {
-            return false;
-        }
-        map.insert(
-            doc_id.to_string(),
-            Pending {
-                book_id: book_id.to_string(),
-                seq: 1,
-            },
-        );
-        true
-    });
-    if added {
-        persist_unsent(doc_id, Some(book_id));
-        if book_is_held(book_id) {
-            publish_holds();
-        }
-    }
+    mark_unsent(doc_id, book_id);
     deliver_body(doc_id, book_id);
 }
 
@@ -2902,6 +2962,51 @@ mod upgrade_tests {
             vec!["DELIVER chapter:k", "DELIVER node:s", "DELIVER note:n"],
             "once each, this book only"
         );
+    }
+
+    /// P7b review round 2: a bodiless note's text, typed before its node named the body,
+    /// was counted nowhere. Naming it marks it unsent (as an edit would, so the count and
+    /// the "kept on this device" path see it) and, its editor gone, delivers it; once.
+    #[test]
+    fn a_body_named_after_its_text_is_marked_unsent_and_delivered_when_closed() {
+        HYDRATED.with(|h| h.set(true));
+        assert!(!has_unsent("note:late"));
+        mark_unsent("note:late", "bn");
+        assert!(has_unsent("note:late"));
+        assert_eq!(unsent_in("bn"), 1);
+        // Marking again changes nothing (no second count, the seq kept).
+        mark_unsent("note:late", "bn");
+        assert_eq!(pending_seq("note:late"), 1);
+        deliver_closed("note:late", "bn");
+        assert_eq!(sent(), vec!["DELIVER note:late"]);
+        // Reopening the book delivers whatever is still unconfirmed, this too.
+        delivery_done("note:late");
+        deliver_unsent("bn");
+        assert_eq!(sent(), vec!["DELIVER note:late", "DELIVER note:late"]);
+        // A body nothing was written into is not delivered.
+        deliver_closed("note:empty", "bn");
+        assert_eq!(sent().len(), 2);
+    }
+
+    /// A structure document holding unconfirmed edits is what a settings save's "Saved on
+    /// this device" reads (P7b review round 2): listed while unsent, gone once confirmed.
+    #[test]
+    fn structure_unsent_lists_books_whose_structure_is_unconfirmed() {
+        let store = AppStore::new();
+        STORE.with(|s| *s.borrow_mut() = Some(store));
+        PENDING.with(|p| {
+            let mut map = p.borrow_mut();
+            map.insert("project:pa".into(), Pending { book_id: "pa".into(), seq: 1 });
+            map.insert("note:x".into(), Pending { book_id: "pb".into(), seq: 1 });
+        });
+        publish_structure_unsent();
+        assert_eq!(store.structure_unsent.get(), vec!["pa".to_string()], "bodies are not structure");
+        assert!(saved_here_only(&store, "pa"));
+        assert!(!saved_here_only(&store, "pb"));
+        PENDING.with(|p| p.borrow_mut().remove("project:pa"));
+        publish_structure_unsent();
+        assert!(store.structure_unsent.get().is_empty());
+        assert!(!saved_here_only(&store, "pa"));
     }
 
     #[test]

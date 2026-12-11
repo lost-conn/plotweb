@@ -966,7 +966,8 @@ pub(super) const NOTES_CSS: &str = r#"
     color: var(--rinch-color-dimmed);
 }
 .calendar-status,
-.span-rule-status {
+.span-rule-status,
+.typography-status {
     font-size: 12px;
     color: var(--rinch-color-dimmed);
 }

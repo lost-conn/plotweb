@@ -283,6 +283,21 @@ thread_local! {
 }
 
 /// Say something about the open book's structure in the notice banner.
+/// The page's store, once a book page has registered it.
+pub(crate) fn view_store() -> Option<AppStore> {
+    VIEW.with(|v| *v.borrow())
+}
+
+/// Clear the structure notice if it still says `text` (the situation it described is
+/// over, e.g. the author opened something else).
+pub(crate) fn clear_notice(text: &str) {
+    if let Some(store) = view_store()
+        && store.structure_notice.get().as_deref() == Some(text)
+    {
+        store.structure_notice.set(None);
+    }
+}
+
 pub(crate) fn notice(text: impl Into<String>) {
     let text = text.into();
     log::warn!("local-first: {text}");
@@ -1698,10 +1713,11 @@ pub fn sync_notes(book_id: &str, notes: &[Note], tree: &NoteTree) {
 /// Targeted rename / recolor: put into the note `titles` / `colors` Maps without
 /// touching structure. Used by the note-editor save path (which has no fresh full
 /// note list).
-pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Option<&str>) {
+///
+/// Whether it was made (a project-backed book's native write can be refused).
+pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Option<&str>) -> bool {
     if is_project(book_id) {
-        crate::local_project::note_meta(book_id, note_id, title, color);
-        return;
+        return crate::local_project::note_meta(book_id, note_id, title, color);
     }
     with_book(book_id, |doc| {
         let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
@@ -1714,6 +1730,7 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
             let _ = doc.put(&colors, note_id, c);
         }
     });
+    true
 }
 
 /// Refresh one note's link index from the body just saved.
@@ -1727,10 +1744,11 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
 /// An empty index is written as a **removal** — a note whose last `$ref` was deleted has
 /// no edges, and leaving the old entry would keep a character in a scene they were
 /// written out of.
-pub fn note_links(book_id: &str, note_id: &str, content: &str) {
+///
+/// Whether it was made (a project-backed book's native write can be refused).
+pub fn note_links(book_id: &str, note_id: &str, content: &str) -> bool {
     if is_project(book_id) {
-        crate::local_project::note_links(book_id, note_id, content);
-        return;
+        return crate::local_project::note_links(book_id, note_id, content);
     }
     let links = plotweb_common::extract_note_links_in(content, &link_index(book_id));
     with_book(book_id, |doc| {
@@ -1745,6 +1763,7 @@ pub fn note_links(book_id: &str, note_id: &str, content: &str) {
             }
         }
     });
+    true
 }
 
 /// The titles a `@` or `$` in this book can name, read out of the open document.

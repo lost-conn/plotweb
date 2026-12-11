@@ -41,6 +41,7 @@
 //! nothing `Send` is ever required.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -338,9 +339,12 @@ impl OutboundSink {
             Some(generation) => self.persist(generation, delta),
             None => self.pending.borrow_mut().push(delta),
         }
+        // A bodiless note's first text: give the body its name now (phase P, P7b).
+        let doc_id = self.store.doc_id();
+        note_text_written(&doc_id);
         // Tell the sync engine there is something to send. Structure and the user index
         // have always done this; bodies did not, so a chapter edit waited out the poll.
-        crate::sync::nudge_body(&self.store.doc_id());
+        crate::sync::nudge_body(&doc_id);
     }
 
     /// Publish the generation and flush any buffered deltas to it in order.
@@ -563,6 +567,8 @@ pub fn attach_chapter(
             return;
         }
     };
+    // The author opened something with text: the no-text line is about something else.
+    crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
     handle.set_read_only(false);
     claim_surface(BodyKind::Chapter, &doc_id);
     spawn(async move {
@@ -573,7 +579,7 @@ pub fn attach_chapter(
                 kind: BodyKind::Chapter,
                 handle,
                 sink,
-            }, true),
+            }),
             Ok(None) => {}
             Err(e) => log::warn!("local-first: {doc_id}: {e}"),
         }
@@ -607,8 +613,8 @@ fn session_slot(kind: BodyKind) -> &'static std::thread::LocalKey<RefCell<Option
 }
 
 /// Publish a freshly-attached body session, and offer it to the sync engine if the
-/// book's structure names it (`named`; else [`body_named`] does, once it does).
-fn register_body_session(session: BodySession, named: bool) {
+/// book's structure names it (else [`name_pending`] does, once text is written into it).
+fn register_body_session(session: BodySession) {
     // Superseded between the attach finishing and this call: drop it rather than
     // overwrite the surface's current session.
     if !surface_holds(session.kind, &session.doc_id) {
@@ -616,20 +622,212 @@ fn register_body_session(session: BodySession, named: bool) {
     }
     let (kind, doc_id, book_id) = (session.kind, session.doc_id.clone(), session.book_id.clone());
     session_slot(kind).with(|s| *s.borrow_mut() = Some(session));
-    if named {
+    // A body its node does not name yet syncs once it is named (`name_pending`); one
+    // named meanwhile (its first text, or another device) has no entry left.
+    if !name_is_pending(&doc_id) {
         crate::sync::register_body(&doc_id, &book_id);
     }
 }
 
-/// `doc_id` has just been named on its node in `book_id`'s project (a bodiless note's
-/// first save, phase P, P7b): if an editor holds it, offer it to the sync engine now.
-pub(crate) fn body_named(doc_id: &str, book_id: &str) {
-    let open = [BodyKind::Chapter, BodyKind::Note].into_iter().any(|kind| {
-        session_slot(kind).with(|s| s.borrow().as_ref().is_some_and(|s| s.doc_id == doc_id && s.book_id == book_id))
+// ── Bodiless notes: naming the body at the first text (phase P, P7b) ─────────
+//
+// A note whose node names no body opens on `note:{id}` without writing the project
+// (opening never writes). The name is written when text is: at the first local edit
+// (`OutboundSink::record`, deferred out of the editor's callback), or at the save if
+// that has not happened. Until then nothing about the document is counted unsent,
+// so naming it also marks it unsent and born here, open or closed, and the closed-body
+// delivery carries it if the editor has gone. Another device naming it first (seen
+// after a project merge, `recheck_pending_names`) counts the same. If it can no longer
+// be named (the note was deleted, or moved into a manuscript, before its text was
+// named), the text is kept as a rescued copy and the editor held read-only: never left
+// unmarked.
+
+/// A body opened under the name its node will be given, waiting for its first text.
+struct PendingName {
+    book_id: String,
+    node_id: String,
+    /// Text has been written into it (a naming is scheduled or due).
+    edited: bool,
+}
+
+thread_local! {
+    /// By body document id.
+    static PENDING_NAMES: RefCell<HashMap<String, PendingName>> = RefCell::new(HashMap::new());
+}
+
+fn name_is_pending(doc_id: &str) -> bool {
+    PENDING_NAMES.with(|p| p.borrow().contains_key(doc_id))
+}
+
+/// `doc_id` was opened for `node_id`, which does not name it yet. Drops waiting entries
+/// nothing was written into: only one note is open at a time.
+fn expect_name(doc_id: &str, book_id: &str, node_id: &str) {
+    PENDING_NAMES.with(|p| {
+        let mut map = p.borrow_mut();
+        map.retain(|doc, pending| pending.edited || doc == doc_id);
+        // Reopened before a scheduled naming ran: keep what it knows.
+        map.entry(doc_id.to_string()).or_insert_with(|| PendingName {
+            book_id: book_id.to_string(),
+            node_id: node_id.to_string(),
+            edited: false,
+        });
     });
-    if open {
-        crate::sync::register_body(doc_id, book_id);
+}
+
+/// Forget waiting entries nothing was written into (another document was opened).
+fn drop_unwritten_names() {
+    PENDING_NAMES.with(|p| p.borrow_mut().retain(|_, pending| pending.edited));
+}
+
+/// A local edit landed in `doc_id`: if it is waiting for its name, schedule the naming
+/// (once), outside the editor's callback.
+fn note_text_written(doc_id: &str) {
+    let first = PENDING_NAMES.with(|p| {
+        p.borrow_mut().get_mut(doc_id).is_some_and(|pending| !std::mem::replace(&mut pending.edited, true))
+    });
+    if first {
+        let doc_id = doc_id.to_string();
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(0, move || name_pending(&doc_id));
+        });
     }
+}
+
+/// The note save path: name `note_id`'s waiting body now if its first edit has not
+/// (the save is about to write its link index, so there is text).
+pub(crate) fn name_pending_note(book_id: &str, note_id: &str) {
+    let doc_id = format!("note:{note_id}");
+    let waiting = PENDING_NAMES.with(|p| {
+        p.borrow_mut().get_mut(&doc_id).is_some_and(|pending| {
+            pending.edited = true;
+            pending.book_id == book_id
+        })
+    });
+    if waiting {
+        name_pending(&doc_id);
+    }
+}
+
+/// Give waiting `doc_id` its name on the open project, then sync it or keep it aside.
+fn name_pending(doc_id: &str) {
+    let Some(pending) = PENDING_NAMES.with(|p| p.borrow_mut().remove(doc_id)) else {
+        return;
+    };
+    use crate::local_project::Naming;
+    match crate::local_project::name_note_body(&pending.book_id, &pending.node_id, doc_id) {
+        Naming::Named | Naming::AlreadyNamed => body_now_named(doc_id, &pending.book_id, true),
+        Naming::Stranded(why) => strand_text(doc_id, &why),
+    }
+}
+
+/// What to do once a waiting body is named (by this device, or found named).
+#[derive(Debug, PartialEq, Eq)]
+enum AfterNaming {
+    /// Mark it unsent/born here (`edited`), and register its open session.
+    RegisterOpen,
+    /// Mark it; its attach is still running and registers it when it lands.
+    AttachRegisters,
+    /// Mark it and deliver it headless: the editor has gone.
+    DeliverClosed,
+    /// Nothing written and nothing open: nothing to do.
+    Nothing,
+}
+
+fn after_naming(open: bool, attaching: bool, edited: bool) -> AfterNaming {
+    match (open, attaching, edited) {
+        (true, _, _) => AfterNaming::RegisterOpen,
+        (false, true, _) => AfterNaming::AttachRegisters,
+        (false, false, true) => AfterNaming::DeliverClosed,
+        (false, false, false) => AfterNaming::Nothing,
+    }
+}
+
+/// `doc_id` is named on its node in `book_id`'s project now. Text written before the
+/// name was counted nowhere, so mark it unsent (durable) and born here, then sync it:
+/// through the open session, or headless if the editor has gone.
+fn body_now_named(doc_id: &str, book_id: &str, edited: bool) {
+    if edited {
+        // Seeded here from nothing (a bodiless note's empty text): whatever the server
+        // holds or will hold merges with it without duplicating a seed.
+        BORN_HERE.with(|b| b.borrow_mut().insert(doc_id.to_string()));
+        let born = doc_id.to_string();
+        spawn(async move {
+            if let Err(e) = mark_body_born_here(&born).await {
+                log::warn!("local-first: {born}: could not record its origin: {e}");
+            }
+        });
+        crate::sync::mark_unsent(doc_id, book_id);
+    }
+    let open = with_body_session(doc_id, |_| ()).is_some();
+    let attaching = !open && surface_holds(BodyKind::Note, doc_id);
+    match after_naming(open, attaching, edited) {
+        AfterNaming::RegisterOpen => crate::sync::register_body(doc_id, book_id),
+        AfterNaming::DeliverClosed => crate::sync::deliver_closed(doc_id, book_id),
+        AfterNaming::AttachRegisters | AfterNaming::Nothing => {}
+    }
+}
+
+/// `doc_id`'s text cannot be given its name: keep it as a rescued copy (the live
+/// editor's state if it is open, else the stored one), hold the editor read-only so
+/// nothing more is typed where it cannot be saved, and say so.
+fn strand_text(doc_id: &str, why: &str) {
+    log::warn!("local-first: {doc_id}: its text cannot be named ({why}); keeping it as a rescued copy");
+    let live = with_body_session(doc_id, |s| (s.kind, s.handle.clone()));
+    let snapshot = live.as_ref().and_then(|(_, handle)| handle.collab_snapshot());
+    if let Some((kind, handle)) = &live {
+        hold_read_only(*kind, handle);
+    }
+    let doc = doc_id.to_string();
+    spawn(async move {
+        let kept = match snapshot {
+            Some(bytes) => preserve_local_bytes(&doc, &bytes).await,
+            None => preserve_local_copy(&doc).await,
+        };
+        if let Err(e) = kept {
+            log::warn!("local-first: {doc}: could not keep its text aside: {e}");
+        }
+        announce_rescues().await;
+    });
+    crate::local_book::notice(crate::local_project::STRANDED_NOTICE);
+}
+
+/// Re-list the rescued copies into the page's banner.
+async fn announce_rescues() {
+    let Some(store) = crate::local_book::view_store() else { return };
+    match rescued_copies().await {
+        Ok(found) => store.rescued.set(found),
+        Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
+    }
+}
+
+/// After a project merge: a waiting body another device has named meanwhile is named.
+/// Deferred, so it runs outside the sync engine's and the open book's borrows.
+pub(crate) fn recheck_pending_names() {
+    if PENDING_NAMES.with(|p| p.borrow().is_empty()) {
+        return;
+    }
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, || {
+            let waiting: Vec<(String, String, String)> = PENDING_NAMES.with(|p| {
+                p.borrow()
+                    .iter()
+                    .map(|(doc, w)| (doc.clone(), w.book_id.clone(), w.node_id.clone()))
+                    .collect()
+            });
+            for (doc_id, book_id, node_id) in waiting {
+                let named = crate::local_book::with_open_project(&book_id, |p| {
+                    p.tree().record(&node_id).and_then(|r| r.body.clone())
+                })
+                .flatten();
+                if named.as_deref() == Some(doc_id.as_str())
+                    && let Some(pending) = PENDING_NAMES.with(|p| p.borrow_mut().remove(&doc_id))
+                {
+                    log::info!("local-first: {doc_id}: named on another device; syncing it");
+                    body_now_named(&doc_id, &book_id, pending.edited);
+                }
+            }
+        });
+    });
 }
 
 /// Run `f` against the open body session for `doc_id`, or `None` if that document is
@@ -1075,7 +1273,7 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
         kind,
         handle,
         sink,
-    }, true);
+    });
     Ok(true)
 }
 
@@ -1476,17 +1674,27 @@ pub fn attach_note(
     seed_content: String,
 ) {
     // By the node's body name, as for a chapter (phase P, P7b). A bodiless note edits
-    // `note:{id}` here and is given that name when it is first saved
-    // (`local_project::note_links`); it syncs from then on (`body_named`).
+    // `note:{id}` here and is given that name when text is first written into it
+    // (`name_pending`); it syncs from then on.
     use crate::local_project::BodyOpen;
-    let (doc_id, named) = match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
-        BodyOpen::Named(doc) => (doc, true),
-        BodyOpen::NameOnSave(doc) => (doc, false),
-        BodyOpen::NoText => {
-            hold_read_only(BodyKind::Note, &handle);
-            return;
+    match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
+        BodyOpen::Named(doc) => {
+            drop_unwritten_names();
+            attach_note_body(handle, book_id, doc, seed_content);
         }
-    };
+        BodyOpen::NameOnSave(doc) => {
+            expect_name(&doc, &book_id, &note_id);
+            attach_note_body(handle, book_id, doc, seed_content);
+        }
+        BodyOpen::NoText => {
+            drop_unwritten_names();
+            hold_read_only(BodyKind::Note, &handle);
+        }
+    }
+}
+
+fn attach_note_body(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
+    crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
     handle.set_read_only(false);
     claim_surface(BodyKind::Note, &doc_id);
     spawn(async move {
@@ -1497,7 +1705,7 @@ pub fn attach_note(
                 kind: BodyKind::Note,
                 handle,
                 sink,
-            }, named),
+            }),
             Ok(None) => {}
             Err(e) => log::warn!("local-first: {doc_id}: {e}"),
         }
@@ -1599,6 +1807,38 @@ mod surface_tests {
              abandon an in-flight chapter attach"
         );
         assert!(surface_holds(BodyKind::Note, "note:n"));
+    }
+
+    /// P7b review round 2: a bodiless note opened waits for its name; another note
+    /// opened drops the wait only if nothing was written into it (written text is named
+    /// or kept aside, never forgotten); a session registers with sync only once named.
+    #[test]
+    fn a_waiting_body_is_kept_until_named_once_text_is_written() {
+        expect_name("note:a", "b", "a");
+        assert!(name_is_pending("note:a"), "opened bodiless: not synced until named");
+        // Nothing typed, another note opened: the wait is dropped.
+        expect_name("note:b", "b", "b");
+        assert!(!name_is_pending("note:a"));
+        // Text written into note:b (the flag `note_text_written` sets before scheduling).
+        PENDING_NAMES.with(|p| p.borrow_mut().get_mut("note:b").unwrap().edited = true);
+        expect_name("note:c", "b", "c");
+        drop_unwritten_names();
+        assert!(name_is_pending("note:b"), "written text is never dropped unnamed");
+        assert!(!name_is_pending("note:c"));
+        // An edit to a body nobody waits on schedules nothing.
+        note_text_written("note:other");
+        assert!(!name_is_pending("note:other"));
+    }
+
+    /// Once named, the text written before the name is synced whichever way it can be:
+    /// through the open editor, by the attach still running, or headless.
+    #[test]
+    fn a_named_body_is_synced_open_attaching_or_closed() {
+        assert_eq!(after_naming(true, false, true), AfterNaming::RegisterOpen);
+        assert_eq!(after_naming(true, false, false), AfterNaming::RegisterOpen, "named elsewhere, still open");
+        assert_eq!(after_naming(false, true, true), AfterNaming::AttachRegisters);
+        assert_eq!(after_naming(false, false, true), AfterNaming::DeliverClosed);
+        assert_eq!(after_naming(false, false, false), AfterNaming::Nothing);
     }
 
     #[test]
