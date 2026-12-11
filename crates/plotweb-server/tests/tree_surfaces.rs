@@ -16,7 +16,7 @@ use std::io::Read;
 
 use axum::http::StatusCode;
 use common::{SCHEMA_2_CLIENT, TestApp, edit_project, paragraph_doc, write_body};
-use plotweb_common::tree::{Kind, NodeId, NodeRecord};
+use plotweb_common::tree::{Kind, NOTES_ROOT, NodeId, NodeRecord};
 use plotweb_crdt::project::{ManuscriptView, Project};
 use plotweb_export::{ExportChapter, ExportFormat, ExportInput};
 use plotweb_server::checkpoint::{self, RestoreChapter, RestoreError, Trigger};
@@ -277,19 +277,68 @@ async fn counts_and_beta_readers_see_only_included_nodes_in_tree_order() {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{hidden}: {}", r.json);
     }
 
-    // A reader limited to the first two sections reaches exactly those.
-    let r = app
-        .post(
-            &format!("/api/books/{book}/beta-links"),
-            &json!({ "reader_name": "Early", "max_chapter_index": 1 }),
-        )
-        .await;
+    // A reader's limit counts the top-level chapter list the author sets it from
+    // ([One, Part Two, Three (excluded)]): a scene goes with its chapter, a chapter
+    // with its part, live or pinned.
+    let c2 = chapters[1].as_str();
+    for pinned in [false, true] {
+        for (max, want) in [
+            (0, vec![chapters[0].as_str(), "s1"]),
+            (1, vec![chapters[0].as_str(), "s1", "part", c2]),
+            (2, vec![chapters[0].as_str(), "s1", "part", c2]),
+        ] {
+            let token = limited_link(&mut app, &book, max, pinned).await;
+            let r = app.get(&format!("/api/beta/{token}")).await;
+            assert_eq!(ids(r.json["chapters"].as_array().unwrap()), want, "max {max} pinned {pinned}");
+            let closed = if max >= 1 { StatusCode::OK } else { StatusCode::FORBIDDEN };
+            for (id, expect) in [
+                ("s1", StatusCode::OK),
+                ("part", closed),
+                (c2, closed),
+                // Excluded: never a section, whatever the limit.
+                (chapters[2].as_str(), StatusCode::NOT_FOUND),
+            ] {
+                let r = app.get(&format!("/api/beta/{token}/chapters/{id}")).await;
+                assert_eq!(r.status, expect, "{id} at max {max} pinned {pinned}: {}", r.json);
+            }
+        }
+    }
+}
+
+/// A beta link limited to `max` (pinned to the book as it is now when `pinned`).
+async fn limited_link(app: &mut TestApp, book: &str, max: i64, pinned: bool) -> String {
+    let mut body = json!({ "reader_name": format!("Reader {max}"), "max_chapter_index": max });
+    if pinned {
+        body["pinned_commit"] = json!("HEAD");
+    }
+    let r = app.post(&format!("/api/books/{book}/beta-links"), &body).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
-    let early = r.json["token"].as_str().unwrap().to_string();
-    let r = app.get(&format!("/api/beta/{early}")).await;
-    assert_eq!(ids(r.json["chapters"].as_array().unwrap()), [chapters[0].as_str(), "s1"]);
-    let r = app.get(&format!("/api/beta/{early}/chapters/part")).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+    r.json["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_limit_counts_excluded_chapters_as_the_author_sees_them() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    // The author excludes "Two": the chapter list still shows [One, Two, Three].
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new(chapters[1].as_str()), |r| r.excluded = true).unwrap();
+    });
+    for pinned in [false, true] {
+        // Limited to index 1 ("Two", excluded): "Three" (index 2) stays closed.
+        let token = limited_link(&mut app, &book, 1, pinned).await;
+        let r = app.get(&format!("/api/beta/{token}")).await;
+        assert_eq!(ids(r.json["chapters"].as_array().unwrap()), [chapters[0].as_str()], "pinned {pinned}");
+        let r = app.get(&format!("/api/beta/{token}/chapters/{}", chapters[2])).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "pinned {pinned}: {}", r.json);
+        let r = app.get(&format!("/api/beta/{token}/chapters/{}", chapters[1])).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "an excluded chapter is never readable");
+        // Index 2 reaches "Three", still as the second section a reader sees.
+        let token = limited_link(&mut app, &book, 2, pinned).await;
+        let r = app.get(&format!("/api/beta/{token}")).await;
+        assert_eq!(ids(r.json["chapters"].as_array().unwrap()), [chapters[0].as_str(), chapters[2].as_str()]);
+        let r = app.get(&format!("/api/beta/{token}/chapters/{}", chapters[2])).await;
+        assert_eq!((r.status, r.json["sort_order"].clone()), (StatusCode::OK, json!(1)), "{}", r.json);
+    }
 }
 
 // ── Version history ──────────────────────────────────────────────────────────
@@ -406,4 +455,127 @@ async fn a_tree_a_book_cannot_hold_is_refused_and_nothing_changes() {
     assert_eq!(common::canonical_structure(&app, &book), before, "book: untouched");
     assert_eq!(checkpoint::list(app.state(), &book).await.len(), history_before, "nothing recorded");
     assert!(plotweb_server::sync::canonical_snapshot(app.crdt_dir(), "node:s1").unwrap().is_none());
+}
+
+/// The checkpoint a restore took of the version it replaced.
+async fn kept_before_restore(app: &TestApp, book: &str) -> checkpoint::Snapshot {
+    let cps = checkpoint::list(app.state(), book).await;
+    let restored = cps.iter().position(|c| c.kind == "restore").expect("a restore checkpoint");
+    let before = &cps[restored + 1];
+    checkpoint::load_snapshot(app.state(), book, before).await.unwrap()
+}
+
+/// The author cuts chapter One to the notes, rewrites it, and files a note under it.
+fn cut_and_file(app: &TestApp, book: &str, c1: &str) {
+    edit_project(app, book, |p| {
+        p.move_to(&NodeId::new(c1), &NodeId::notes_root(), 0).unwrap();
+        p.create_at(node("research", "Research", Some("note:research")), &NodeId::new(c1), 0).unwrap();
+    });
+    write_body(app, book, &format!("chapter:{c1}"), &paragraph_doc("Rewritten after the cut."));
+    write_body(app, book, "note:research", &paragraph_doc("Research notes."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_brought_back_from_the_notes_keeps_its_text_and_comes_alone() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    let c1 = chapters[0].clone();
+    let cp = record(&app, &book).await;
+    cut_and_file(&app, &book, &c1);
+
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = view(&app, &book);
+    let order: Vec<String> = now.sections().into_iter().map(|s| s.id.0).collect();
+    assert_eq!(order, chapters, "the version's chapters, nothing else");
+    assert_eq!(body_text(&app, &format!("chapter:{c1}")), paragraph_doc("First words."));
+    // The note filed under it is detached to the notes: never trashed, never text.
+    assert_eq!(now.tree.parent("research").map(|n| n.as_str()), Some(NOTES_ROOT));
+    assert!(now.tree.is_live("research") && !now.tree.included("research"));
+    assert_eq!(body_text(&app, "note:research"), paragraph_doc("Research notes."));
+
+    // The rewrite, which no manuscript checkpoint held, is kept aside and listed.
+    let kept = kept_before_restore(&app, &book).await;
+    let aside = kept.aside.iter().find(|c| c.id == c1).expect("kept aside");
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, aside).await.as_deref(),
+        Some(paragraph_doc("Rewritten after the cut.").as_str())
+    );
+    let cps = checkpoint::list(app.state(), &book).await;
+    let before = cps.iter().position(|c| c.kind == "restore").unwrap() + 1;
+    let oid = cps[before].id.clone();
+    let r = app.get(&format!("/api/books/{book}/history/{oid}/chapters/{c1}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["content"], json!(paragraph_doc("Rewritten after the cut.")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trashed_chapter_brought_back_keeps_its_text() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    let c3 = chapters[2].clone();
+    let cp = record(&app, &book).await;
+    write_body(&app, &book, &format!("chapter:{c3}"), &paragraph_doc("Last edit before the bin."));
+    edit_project(&app, &book, |p| {
+        p.create_at(node("research", "Research", Some("note:research")), &NodeId::new(c3.as_str()), 0).unwrap();
+        p.delete_subtree(&NodeId::new(c3.as_str())).unwrap();
+    });
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = view(&app, &book);
+    assert!(now.tree.included(c3.as_str()));
+    assert!(now.tree.is_live("research") && !now.tree.included("research"));
+    let kept = kept_before_restore(&app, &book).await;
+    let aside = kept.aside.iter().find(|c| c.id == c3).expect("kept aside");
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, aside).await.as_deref(),
+        Some(paragraph_doc("Last edit before the bin.").as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_that_cannot_be_kept_aside_refuses_the_restore() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    let c1 = chapters[0].clone();
+    let cp = record(&app, &book).await;
+    cut_and_file(&app, &book, &c1);
+    // The cut chapter's document becomes unreadable.
+    let doc = format!("chapter:{c1}");
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let m = plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap();
+    let key = match m.generation {
+        Some(g) => format!("{doc}/{g}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not a document").unwrap();
+    let before = shape(&view(&app, &book));
+
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    let now = view(&app, &book);
+    assert_eq!(shape(&now), before, "nothing restored");
+    assert_eq!(now.tree.parent(c1.as_str()).map(|n| n.as_str()), Some(NOTES_ROOT));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_keeps_a_body_the_version_does_not_name() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    let c1 = chapters[0].clone();
+    let cp = record(&app, &book).await;
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new(c1.as_str()), |r| r.body = Some("node:rewrite".into())).unwrap();
+    });
+    write_body(&app, &book, "node:rewrite", &paragraph_doc("A fresh draft."));
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = view(&app, &book);
+    // The node keeps the document it has; the version's text is written into it.
+    assert_eq!(now.record(c1.as_str()).unwrap().body.as_deref(), Some("node:rewrite"));
+    assert_eq!(body_text(&app, "node:rewrite"), paragraph_doc("First words."));
+    // The draft it held is in the checkpoint taken before the restore.
+    let kept = kept_before_restore(&app, &book).await;
+    let entry = kept.chapter(&c1).expect("recorded");
+    assert_eq!(entry.body.as_deref(), Some("node:rewrite"));
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, entry).await.as_deref(),
+        Some(paragraph_doc("A fresh draft.").as_str())
+    );
 }

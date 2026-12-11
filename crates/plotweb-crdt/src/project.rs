@@ -1853,6 +1853,17 @@ pub fn legacy_view(project: &Project) -> BookStructure {
         .and_then(|m| project.manuscripts().remove(m))
         .map(|m| m.font_settings_json)
         .unwrap_or_default();
+    legacy_view_of(meta, font_settings_json, primary.as_ref(), &tree)
+}
+
+/// [`legacy_view`] from an already materialised tree: the project's metadata, the
+/// primary manuscript's typography, the primary manuscript and the tree.
+pub(crate) fn legacy_view_of(
+    meta: ProjectMeta,
+    font_settings_json: String,
+    primary: Option<&NodeId>,
+    tree: &Tree,
+) -> BookStructure {
     let chapters = primary
         .as_ref()
         .map(|m| {

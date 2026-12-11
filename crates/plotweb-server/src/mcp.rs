@@ -520,14 +520,39 @@ impl PlotwebMcp {
         }
     }
 
-    /// The agent rule ([`agent_may`]) for one write, on the book's tree. A book with
-    /// no tree (not cut over) has only notes for these tools to reach, which the
-    /// callers' own checks already confine them to.
+    /// The agent rule ([`agent_may`]) for one write, on the book's tree.
     async fn allowed(&self, book_id: &str, edit: AgentEdit<'_>) -> Result<(), CallToolResult> {
-        let Some(read) = crate::manuscript::read(&self.state, book_id).await else {
-            return Ok(());
-        };
-        agent_may(&read.view.tree, edit).map_err(|refusal| tool_error(refusal.to_string()))
+        self.allowed_by(book_id, |tree| agent_may(tree, edit)).await
+    }
+
+    /// The agent rule, as `check` applies it to one read of the book's tree. It
+    /// **fails closed**: a cut-over book whose tree cannot be read (a store error, an
+    /// unreadable project) refuses every write. A book with no tree at all (not cut
+    /// over, or no structure document yet) has only notes for these tools to reach,
+    /// which the callers' own checks already confine them to.
+    ///
+    /// The check reads the tree, then the write runs through the notes routes, which
+    /// take the book's structure lock themselves: an author's edit landing in between
+    /// (making the target parent part of a manuscript, say) is not seen by the check.
+    /// That window is the one any two writers to the notes tree share, and the most it
+    /// lets through is a note filed where the author has just made things count, in
+    /// the author's own tree; closing it would mean running the notes routes under
+    /// this check's lock.
+    async fn allowed_by(
+        &self,
+        book_id: &str,
+        check: impl FnOnce(&plotweb_common::tree::Tree) -> Result<(), plotweb_common::tree::AgentRefusal>,
+    ) -> Result<(), CallToolResult> {
+        match crate::manuscript::read_checked(&self.state, book_id).await {
+            Ok(Some(read)) => check(&read.view.tree).map_err(|refusal| tool_error(refusal.to_string())),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                eprintln!("[mcp] book {book_id}: the write rule cannot read the tree: {e}");
+                Err(tool_error(
+                    "this book's structure could not be read just now, so nothing was changed; try again",
+                ))
+            }
+        }
     }
 
     /// Validate a facets patch against the book's notes and turn it into the REST
@@ -1059,41 +1084,39 @@ impl PlotwebMcp {
             ));
         }
 
-        // Nothing inside a manuscript (P5), checked before anything is written.
+        // Nothing inside a manuscript (P5), checked on one read of the tree before
+        // anything is written.
         let node = p.note_id.as_str();
-        let current_parent = if moving && p.parent_id.is_none() {
-            self.tree_position(&p.book_id, &p.note_id)
-                .await
-                .and_then(|(parent, _)| parent)
-        } else {
-            None
-        };
-        let mut asked: Vec<AgentEdit<'_>> = Vec::new();
-        if req.title.is_some() {
-            asked.push(AgentEdit::Rename { node });
-        }
-        if moving {
-            let parent = match &p.parent_id {
-                Some(Some(id)) => id.as_str(),
-                Some(None) => NOTES_ROOT,
-                // Same parent: a move among its siblings, under whatever holds it now.
-                None => current_parent.as_deref().unwrap_or(NOTES_ROOT),
-            };
-            asked.push(AgentEdit::Move { node, parent });
-        }
-        if req.color.is_some()
+        let renaming = req.title.is_some();
+        let facets = req.color.is_some()
             || req.span.is_some()
             || req.relative.is_some()
             || req.is_entity.is_some()
             || req.event_parent.is_some()
-            || req.pinned.is_some()
-        {
-            asked.push(AgentEdit::SetFacets { node });
-        }
-        for edit in asked {
-            if let Err(e) = self.allowed(&p.book_id, edit).await {
-                return Ok(e);
-            }
+            || req.pinned.is_some();
+        let check = self
+            .allowed_by(&p.book_id, |tree| {
+                if renaming {
+                    agent_may(tree, AgentEdit::Rename { node })?;
+                }
+                if moving {
+                    let parent = match &p.parent_id {
+                        Some(Some(id)) => id.as_str(),
+                        Some(None) => NOTES_ROOT,
+                        // Same parent: a move among its siblings, under whatever holds
+                        // it now.
+                        None => tree.parent(node).map_or(NOTES_ROOT, |p| p.as_str()),
+                    };
+                    agent_may(tree, AgentEdit::Move { node, parent })?;
+                }
+                if facets {
+                    agent_may(tree, AgentEdit::SetFacets { node })?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = check {
+            return Ok(e);
         }
 
         if moving {

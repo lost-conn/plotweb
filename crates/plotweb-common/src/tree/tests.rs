@@ -913,10 +913,9 @@ fn an_agent_may_not_touch_anything_a_reader_sees() {
         // Unknown nodes and the virtual manuscripts root fail closed.
         (AgentEdit::Rename { node: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
         (AgentEdit::Move { node: "n1", parent: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
-        (
-            AgentEdit::Move { node: "n1", parent: MANUSCRIPTS_ROOT },
-            AgentRefusal::NoSuchNode(MANUSCRIPTS_ROOT.into()),
-        ),
+        (AgentEdit::Move { node: "n1", parent: MANUSCRIPTS_ROOT }, changes("n1")),
+        // An excluded node too: nothing but a manuscript root goes there.
+        (AgentEdit::Move { node: "local", parent: MANUSCRIPTS_ROOT }, changes("local")),
         (
             AgentEdit::Create { parent: MANUSCRIPTS_ROOT },
             AgentRefusal::NoSuchNode(MANUSCRIPTS_ROOT.into()),

@@ -95,6 +95,18 @@ impl ManuscriptView {
         })
     }
 
+    /// The book as today's code sees it, from this tree: [`super::legacy_view`] without
+    /// materialising the project a second time (for a project-backed book; for a
+    /// `book:` book, the normalized book).
+    pub fn legacy_view(&self) -> BookStructure {
+        super::legacy_view_of(
+            self.meta.clone(),
+            self.font_settings_json.clone(),
+            self.manuscript.as_ref(),
+            &self.tree,
+        )
+    }
+
     /// The manuscript's included nodes in reading order ([`Tree::sections`]).
     pub fn sections(&self) -> Vec<Section> {
         match &self.manuscript {

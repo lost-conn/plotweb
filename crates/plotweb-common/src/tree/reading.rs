@@ -198,12 +198,17 @@ pub fn agent_may(tree: &Tree, edit: AgentEdit<'_>) -> Result<(), AgentRefusal> {
         }
         AgentEdit::Move { node, parent } => {
             known(node)?;
+            // Only a manuscript root sits at the top of the manuscripts: never a move
+            // there, whatever the node (an excluded one included).
+            if parent == MANUSCRIPTS_ROOT {
+                return Err(AgentRefusal::ChangesManuscript(node.to_string()));
+            }
             parent_ok(parent)?;
             if tree.included(node) {
                 return Err(AgentRefusal::Included(node.to_string()));
             }
             let excluded = tree.record(node).is_some_and(|r| r.excluded);
-            if !excluded && (parent == MANUSCRIPTS_ROOT || tree.includes_children(parent)) {
+            if !excluded && tree.includes_children(parent) {
                 return Err(AgentRefusal::ChangesManuscript(node.to_string()));
             }
             Ok(())

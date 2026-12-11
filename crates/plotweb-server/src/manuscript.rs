@@ -37,32 +37,30 @@ pub struct Read {
 /// not cut over or has no readable structure (the caller falls back exactly as it does
 /// when `routes::cutover_structure` answers `None`).
 pub async fn read(state: &AppState, book_id: &str) -> Option<Read> {
+    match read_checked(state, book_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("[manuscript] book {book_id}: {e}");
+            None
+        }
+    }
+}
+
+/// [`read`], telling a book with no tree (not cut over, or no structure document yet:
+/// `Ok(None)`) from one whose tree cannot be read (`Err`), for a caller that must fail
+/// closed (the MCP write rule).
+pub async fn read_checked(state: &AppState, book_id: &str) -> Result<Option<Read>, String> {
     if !state.cutover.is_cut_over(book_id) {
-        return None;
+        return Ok(None);
     }
     // Which document is live: decided (and any create, catch-up or fold-back done)
     // exactly as `cutover_structure` does it.
-    let project = match crate::projects::ensure(state, book_id).await {
-        Ok(project) => project,
-        Err(e) => {
-            eprintln!("[manuscript] book {book_id}: {e}");
-            return None;
-        }
-    };
+    let project = crate::projects::ensure(state, book_id).await?;
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
-    let read = tokio::task::spawn_blocking(move || read_blocking(&crdt_dir, &book, project)).await;
-    match read {
-        Ok(Ok(found)) => found,
-        Ok(Err(e)) => {
-            eprintln!("[manuscript] book {book_id}: {e}");
-            None
-        }
-        Err(e) => {
-            eprintln!("[manuscript] book {book_id}: read worker failed: {e}");
-            None
-        }
-    }
+    tokio::task::spawn_blocking(move || read_blocking(&crdt_dir, &book, project))
+        .await
+        .map_err(|e| format!("read worker failed: {e}"))?
 }
 
 /// [`read`] once it is known which document is live (`project`). Blocking.
@@ -73,10 +71,11 @@ pub fn read_blocking(
 ) -> Result<Option<Read>, String> {
     if project {
         return match crate::projects::load_blocking(crdt_dir, book_id)? {
-            Some((project, _)) => Ok(Some(Read {
-                structure: plotweb_crdt::project::legacy_view(&project),
-                view: ManuscriptView::of_project(&project),
-            })),
+            Some((project, _)) => {
+                // One materialisation: the legacy shape is derived from the same tree.
+                let view = ManuscriptView::of_project(&project);
+                Ok(Some(Read { structure: view.legacy_view(), view }))
+            }
             None => Err(format!("{}: no project document", crate::projects::doc_id(book_id))),
         };
     }
@@ -136,6 +135,13 @@ pub struct Part {
     pub depth: usize,
     /// Its ancestors below the manuscript root, nearest first.
     pub ancestors: Vec<String>,
+    /// What a beta reader's chapter limit (`max_chapter_index`) counts it as: the place,
+    /// in the top-level chapter list the author sets that limit from (the legacy
+    /// chapter list, excluded chapters included), of the top-level node it sits in.
+    /// Equal to `chapter.sort_order` for a flat book. The manuscript root's own body
+    /// counts as 0 (it comes before the first chapter); a section whose top-level node
+    /// is not in that list is never within a limit (`i64::MAX`).
+    pub limit: i64,
 }
 
 /// Every section of the book with its text, in reading order. A body that exists but
@@ -151,7 +157,7 @@ pub async fn parts(state: &AppState, book_id: &str) -> Result<Vec<Part>, String>
     let mut out = Vec::new();
     for (index, section) in read.view.sections().into_iter().enumerate() {
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
-        out.push(build_part(state, book_id, &read.view, index, &section, git)?);
+        out.push(build_part(state, book_id, &read, index, &section, git)?);
     }
     Ok(out)
 }
@@ -170,7 +176,7 @@ pub async fn part(state: &AppState, book_id: &str, id: &str) -> Result<Option<Pa
         Some(git) if is_own_chapter_body(&read.view, &section) => git.get_chapter(book_id, id).await.ok(),
         _ => None,
     };
-    build_part(state, book_id, &read.view, index, &section, git).map(Some)
+    build_part(state, book_id, &read, index, &section, git).map(Some)
 }
 
 /// The sections of the book as plain chapters, in reading order (`sort_order` = place).
@@ -186,11 +192,12 @@ fn is_own_chapter_body(view: &ManuscriptView, section: &Section) -> bool {
 fn build_part(
     state: &AppState,
     book_id: &str,
-    view: &ManuscriptView,
+    read: &Read,
     index: usize,
     section: &Section,
     git: Option<plotweb_git::ChapterData>,
 ) -> Result<Part, String> {
+    let view = &read.view;
     let id = section.id.as_str();
     let title = view.title(id);
     let chapter = match view.body(id) {
@@ -230,24 +237,37 @@ fn build_part(
             updated_at: String::new(),
         },
     };
+    let ancestors: Vec<String> = view
+        .tree
+        .ancestry(id)
+        .into_iter()
+        .filter(|a| view.manuscript.as_ref() != Some(a))
+        .map(|a| a.0)
+        .collect();
+    let limit = if section.depth == 0 {
+        0
+    } else {
+        let top = ancestors.last().map(String::as_str).unwrap_or(id);
+        read.structure
+            .chapters
+            .iter()
+            .position(|(c, _)| c == top)
+            .map_or(i64::MAX, |i| i as i64)
+    };
     Ok(Part {
         chapter,
         heading: section.heading,
         has_body: section.has_body,
         body: view.body(id).map(str::to_string),
         depth: section.depth,
-        ancestors: view
-            .tree
-            .ancestry(id)
-            .into_iter()
-            .filter(|a| view.manuscript.as_ref() != Some(a))
-            .map(|a| a.0)
-            .collect(),
+        ancestors,
+        limit,
     })
 }
 
 fn legacy_part(chapter: Chapter) -> Part {
     Part {
+        limit: chapter.sort_order,
         body: Some(format!("chapter:{}", chapter.id)),
         chapter,
         heading: 1,

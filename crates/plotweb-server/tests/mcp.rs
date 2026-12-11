@@ -1226,3 +1226,23 @@ async fn the_agent_organises_notes_but_touches_nothing_inside_a_manuscript() {
     assert_eq!(manuscript(&after), manuscript(&before), "the manuscript is untouched");
     assert!(after.is_live(&tides) && !after.included(&tides));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_writes_nothing_when_the_tree_cannot_be_read() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, _ch, ideas) = tree_book(&mut app, false).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    // The project document becomes unreadable.
+    let doc = plotweb_server::projects::doc_id(&book);
+    let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+    let m = plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap();
+    let key = match m.generation {
+        Some(g) => format!("{doc}/{g}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not a document").unwrap();
+
+    let err = call_err(&mut app, &token, "create_note", json!({ "book_id": book, "title": "Tides" })).await;
+    assert!(err.contains("could not be read"), "{err}");
+    call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": ideas, "title": "Renamed" })).await;
+}

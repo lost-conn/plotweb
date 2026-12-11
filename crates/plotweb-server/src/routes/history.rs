@@ -223,9 +223,10 @@ pub async fn list_chapters(
             Ok((all, pos, snapshot)) => {
                 let at = all[pos].at.clone();
                 // What a reader saw at that version (phase P, P5): its included nodes in
-                // reading order (a version 1 snapshot: every chapter).
+                // reading order (a version 1 snapshot: every chapter), then any text a
+                // restore kept from outside the manuscript.
                 let chapters: Vec<Chapter> = snapshot
-                    .included()
+                    .listed()
                     .into_iter()
                     .enumerate()
                     .map(|(i, ch)| Chapter {
@@ -273,7 +274,7 @@ pub async fn get_chapter(
             Err(reply) => return reply,
         };
         let Some((i, ch)) = snapshot
-            .included()
+            .listed()
             .into_iter()
             .enumerate()
             .find(|(_, c)| c.id == chapter_id)
