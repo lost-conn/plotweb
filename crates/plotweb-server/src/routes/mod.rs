@@ -442,13 +442,13 @@ pub async fn cutover_structure(
         return None;
     }
     // A project-backed book (phase P, P2) is read from its project, as today's shape.
-    // Its `book:` document is a frozen rollback copy and is never served for it.
-    if state.is_project_book(book_id) {
-        match crate::projects::legacy_structure(state, book_id).await {
-            crate::projects::Read::Structure(structure) => return Some(structure),
-            crate::projects::Read::Unavailable => return None,
-            crate::projects::Read::NotProject => {}
-        }
+    // Its `book:` document is the rollback copy and is never served for it; and `book:`
+    // is read only once any fold-back owed is done (P4: `projects::mode` decides under
+    // the project's lock, so a book unflagged a moment ago is folded back first).
+    match crate::projects::legacy_structure(state, book_id).await {
+        crate::projects::Read::Structure(structure) => return Some(structure),
+        crate::projects::Read::Unavailable => return None,
+        crate::projects::Read::NotProject => {}
     }
     let doc_id = format!("book:{book_id}");
     let bytes = match crate::sync::canonical_snapshot(&state.crdt_dir, &doc_id) {
@@ -563,35 +563,7 @@ pub async fn edit_cutover_structure(
     if !state.cutover.is_cut_over(book_id) {
         return CanonicalWrite::Legacy;
     }
-    // A project-backed book (phase P, P2): the edit becomes tree operations on its
-    // project, under the project's lock. Handed back only when the book turns out not
-    // to be project-backed (refused, or no `book:` document to create one from yet).
-    let edit = if state.is_project_book(book_id) {
-        match crate::projects::edit(state, book_id, edit).await {
-            Ok(outcome) => {
-                let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
-                let write = project_write(state, book_id, outcome);
-                if changed {
-                    claim_book_bodies(state, book_id).await;
-                }
-                return write;
-            }
-            Err(edit) => edit,
-        }
-    } else {
-        edit
-    };
     let doc_id = format!("book:{book_id}");
-    let lock = state.doc_locks.for_doc(&doc_id);
-    let _guard = lock.lock().await;
-
-    let crdt_dir = state.crdt_dir.clone();
-    let book = book_id.to_string();
-    let edited = tokio::task::spawn_blocking(move || {
-        crate::sync::edit_structure(&crdt_dir, &book, edit)
-    })
-    .await;
-
     // Once git is frozen a write the canonical document cannot take has nowhere else to
     // go: the legacy git-first path is gone.
     let frozen = !state.git_is_live();
@@ -602,6 +574,37 @@ pub async fn edit_cutover_structure(
             CanonicalWrite::Legacy
         }
     };
+    // Which structure document is live is decided under the project's lock, held for the
+    // whole write (phase P, P4): a project-backed book's edit becomes tree operations on
+    // its project; any other book's goes to `book:` (its lock taken after, per the lock
+    // order) only after any fold-back owed, so a flag change can never slip between the
+    // decision and the write.
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
+        crate::projects::Mode::Project => {
+            let outcome = crate::projects::edit_held(state, book_id, edit).await;
+            let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
+            let write = project_write(state, book_id, outcome);
+            if changed {
+                claim_book_bodies(state, book_id).await;
+            }
+            return write;
+        }
+        crate::projects::Mode::Unavailable(e) => {
+            eprintln!("[projects] book {book_id}: cannot tell which structure is live: {e}");
+            return CanonicalWrite::Failed(format!("{doc_id}: {e}"));
+        }
+        // The decision holds the `book:` lock too.
+        crate::projects::Mode::Book => {}
+    }
+
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let edited = tokio::task::spawn_blocking(move || {
+        crate::sync::edit_structure(&crdt_dir, &book, edit)
+    })
+    .await;
+
     match edited {
         Ok(Ok(crate::sync::StructureEdit::Applied(changed))) => {
             // Git is written by the route straight after, but if that write fails (git
@@ -755,15 +758,18 @@ async fn apply_cutover_structure_with(
 ) {
     // A project-backed book takes git's structure as an edit of its project, with the
     // same rule `apply_book_structure` follows (what git does not mention is kept unless
-    // named as removed); its `book:` document is never written (phase P, P2).
-    if state.is_project_book(book_id) {
-        let want = input.structure();
-        let removable_ids = removable.to_vec();
-        let edit = move |s: &mut plotweb_crdt::BookStructure| {
-            *s = want;
-            Ok::<_, String>(removable_ids)
-        };
-        if let Ok(outcome) = crate::projects::edit(state, book_id, edit).await {
+    // named as removed); its `book:` document is never written (phase P, P2). Decided
+    // under the project's lock, held for the write (P4, as `edit_cutover_structure`).
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
+        crate::projects::Mode::Project => {
+            let want = input.structure();
+            let removable_ids = removable.to_vec();
+            let edit = move |s: &mut plotweb_crdt::BookStructure| {
+                *s = want;
+                Ok::<_, String>(removable_ids)
+            };
+            let outcome = crate::projects::edit_held(state, book_id, edit).await;
             let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
             if let CanonicalWrite::Conflict(e) | CanonicalWrite::Failed(e) =
                 project_write(state, book_id, outcome)
@@ -775,10 +781,14 @@ async fn apply_cutover_structure_with(
             }
             return;
         }
+        crate::projects::Mode::Unavailable(e) => {
+            eprintln!("[projects] book {book_id}: git's structure not applied: cannot tell which structure is live: {e}");
+            return;
+        }
+        // The decision holds the `book:` lock too.
+        crate::projects::Mode::Book => {}
     }
     let doc_id = format!("book:{book_id}");
-    let lock = state.doc_locks.for_doc(&doc_id);
-    let _guard = lock.lock().await;
 
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();

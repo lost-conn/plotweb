@@ -445,10 +445,22 @@ fn history_lock(state: &AppState, book_id: &str) -> Arc<tokio::sync::Mutex<()>> 
 
 /// Whether the caller already holds the per-document locks of the book's structure
 /// and chapters (a restore does, for its whole run) or the capture must take each one.
+///
+/// `Held` carries the decision the holder made under those locks (phase P, P4): a
+/// capture under a held decision reads the structure it names and never decides again,
+/// which would deadlock (a create or catch-up takes the `book:` lock the holder has) or
+/// fold back under a restore that then writes the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Locks {
     Take,
-    Held,
+    Held(Live),
+}
+
+/// Which structure document a held decision named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Live {
+    Project,
+    Book,
 }
 
 /// Record a checkpoint of `book_id` now, if its manuscript changed since the last one.
@@ -519,19 +531,10 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
-/// The document holding a book's structure, whose lock a capture or restore takes:
-/// `project:{id}` for a project-backed book (phase P, P2), else `book:{id}`.
-fn structure_doc(state: &AppState, book_id: &str) -> String {
-    if state.is_project_book(book_id) {
-        crate::projects::doc_id(book_id)
-    } else {
-        format!("book:{book_id}")
-    }
-}
-
 /// The canonical structure of a book, with the heads of the generation it was read
-/// from; `None` when the store holds no structure for it. The caller holds the lock of
-/// [`structure_doc`].
+/// from; `None` when the store holds no structure for it. **The caller holds a
+/// [`crate::projects::Decision`]** and passes what it named (phase P, P4): nothing here
+/// decides, and the locks it needs are already held.
 ///
 /// For a project-backed book (phase P, P2) this is the project's legacy view and the
 /// project's heads (recorded as `book_heads`; the snapshot format is unchanged, version
@@ -539,17 +542,13 @@ fn structure_doc(state: &AppState, book_id: &str) -> String {
 async fn read_structure(
     state: &AppState,
     book_id: &str,
+    live: Live,
 ) -> Result<Option<(plotweb_crdt::BookStructure, Vec<String>)>, String> {
-    if state.is_project_book(book_id) {
-        match crate::projects::read_held(state, book_id).await? {
-            crate::projects::HeldRead::Project(structure, heads) => {
-                return Ok(Some((structure, heads)));
-            }
-            crate::projects::HeldRead::NotProject => {}
-        }
+    if live == Live::Project {
+        return crate::projects::read_project(state, book_id).await.map(Some);
     }
-    let crdt_dir = state.crdt_dir.clone();
     let doc = format!("book:{book_id}");
+    let crdt_dir = state.crdt_dir.clone();
     tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
         Ok(Some((bytes, heads))) => plotweb_crdt::materialize_book_structure(&bytes)
             .map(|s| Some((s, heads)))
@@ -559,6 +558,15 @@ async fn read_structure(
     })
     .await
     .map_err(|e| format!("worker: {e}"))?
+}
+
+/// What a decision named, for [`read_structure`]; `Err` when it could not decide.
+fn live_of(mode: &crate::projects::Mode) -> Result<Live, String> {
+    match mode {
+        crate::projects::Mode::Project => Ok(Live::Project),
+        crate::projects::Mode::Book => Ok(Live::Book),
+        crate::projects::Mode::Unavailable(e) => Err(e.clone()),
+    }
 }
 
 /// The manuscript as it is now. A chapter whose body document has not moved since
@@ -571,11 +579,12 @@ async fn capture(
     locks: Locks,
 ) -> Result<Option<Snapshot>, String> {
     let structure = match locks {
-        Locks::Held => read_structure(state, book_id).await?,
+        Locks::Held(live) => read_structure(state, book_id, live).await?,
         Locks::Take => {
-            let lock = state.doc_locks.for_doc(&structure_doc(state, book_id));
-            let _guard = lock.lock().await;
-            read_structure(state, book_id).await?
+            // One decision, held for the read only.
+            let decision = crate::projects::decide(state, book_id).await;
+            let live = live_of(&decision.mode)?;
+            decision.scope(read_structure(state, book_id, live)).await?
         }
     };
     let Some((structure, book_heads)) = structure else {
@@ -652,7 +661,7 @@ async fn capture_chapter(
         })
     };
     let canonical = match locks {
-        Locks::Held => read().await,
+        Locks::Held(_) => read().await,
         Locks::Take => {
             let lock = state.doc_locks.for_doc(&doc_id);
             let _guard = lock.lock().await;
@@ -867,10 +876,11 @@ impl std::fmt::Display for RestoreError {
 /// Bring `chapters` back as the book's manuscript, written forward (see the module
 /// docs). `label` names the version, for the checkpoint recorded afterwards.
 ///
-/// Holds the `book:` lock and the lock of every chapter in the current structure or
-/// the target for the whole run. Every other path takes at most one document lock at a
-/// time, so taking several here cannot deadlock with them; two restores of one book
-/// are serialized by the history lock, taken first.
+/// Holds the `project:{id}` lock (and the `book:` lock, for a book served from it) and
+/// the lock of every chapter in the current structure or the target for the whole run.
+/// Every other path takes at most those two structure locks, in that order, and never a
+/// chapter lock while holding one, so taking several here cannot deadlock with them;
+/// two restores of one book are serialized by the history lock, taken first.
 pub async fn restore(
     state: &AppState,
     book_id: &str,
@@ -880,12 +890,32 @@ pub async fn restore(
     let history = history_lock(state, book_id);
     let _history = history.lock().await;
 
-    // `project:{id}` for a project-backed book (phase P, P2), whose restore is written
-    // through the legacy adapter like any other structure edit.
-    let book_doc = structure_doc(state, book_id);
-    let is_project = book_doc.starts_with("project:");
-    let _book = state.doc_locks.for_doc(&book_doc).lock_owned().await;
-    let current = match read_structure(state, book_id).await {
+    // Which structure is live, decided under the project's lock held for the whole run
+    // (phase P, P4): a project-backed book's restore is written through the legacy
+    // adapter like any other structure edit (P2); any other book's goes to `book:`, under
+    // its lock too.
+    // Made once: everything below (both captures included) works on this decision and
+    // never decides again, so a flag change mid-restore waits for the restore to finish.
+    let decision = crate::projects::decide(state, book_id).await;
+    let live = live_of(&decision.mode).map_err(RestoreError::Failed)?;
+    decision.scope(restore_decided(state, book_id, chapters, label, live)).await
+}
+
+/// [`restore`] once the structure document is decided and its locks are held.
+async fn restore_decided(
+    state: &AppState,
+    book_id: &str,
+    chapters: Vec<RestoreChapter>,
+    label: &str,
+    live: Live,
+) -> Result<(), RestoreError> {
+    let is_project = live == Live::Project;
+    let book_doc = if is_project {
+        crate::projects::doc_id(book_id)
+    } else {
+        format!("book:{book_id}")
+    };
+    let current = match read_structure(state, book_id, live).await {
         Ok(Some((structure, _))) => structure,
         Ok(None) => return Err(RestoreError::NoCanonical),
         Err(e) => return Err(RestoreError::Failed(e)),
@@ -901,7 +931,7 @@ pub async fn restore(
     // recorded: once restored over, yrs keeps no copy of that text. If it cannot be
     // captured (an unreadable document) the restore still goes ahead — but then no
     // current chapter is removed, since its text would be kept nowhere.
-    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held).await {
+    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held(live)).await {
         Ok(_) => true,
         Err(e) => {
             eprintln!(
@@ -945,7 +975,7 @@ pub async fn restore(
             Outcome::Conflict(e) => return Err(RestoreError::Conflict(format!("{book_doc}: {e}"))),
             Outcome::Failed(e) => return Err(RestoreError::Failed(e)),
         }
-        return finish_restore(state, book_id, &chapters, label).await;
+        return finish_restore(state, book_id, &chapters, label, live).await;
     }
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
@@ -966,7 +996,7 @@ pub async fn restore(
         Ok(Err(e)) => return Err(RestoreError::Failed(format!("{book_doc}: {e}"))),
         Err(e) => return Err(RestoreError::Failed(format!("worker: {e}"))),
     }
-    finish_restore(state, book_id, &chapters, label).await
+    finish_restore(state, book_id, &chapters, label, live).await
 }
 
 /// The rest of [`restore`] once the structure is written: every chapter's text, then
@@ -976,6 +1006,7 @@ async fn finish_restore(
     book_id: &str,
     chapters: &[RestoreChapter],
     label: &str,
+    live: Live,
 ) -> Result<(), RestoreError> {
     let mut failed = Vec::new();
     for ch in chapters {
@@ -1028,7 +1059,7 @@ async fn finish_restore(
     } else {
         Trigger::Quiet
     };
-    if let Err(e) = record_locked(state, book_id, after, Locks::Held).await {
+    if let Err(e) = record_locked(state, book_id, after, Locks::Held(live)).await {
         eprintln!("[history] book:{book_id}: could not record the restored version: {e}");
         // The background pass tries again once the book is quiet.
         state.checkpoints.mark(book_id);

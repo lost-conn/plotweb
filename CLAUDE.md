@@ -78,11 +78,11 @@ All under `/api/`:
 
 Every request from the client carries `x-plotweb-client: schema=1; version=<plotweb-web version>; platform=web|linux|windows|…; device=<uuid>` (`plotweb-web/src/client_id.rs`, sent by every helper in `api.rs`; format and the one `CLIENT_SCHEMA` constant in `plotweb-common/src/client.rs` — P3 bumps it there). The device id is generated once per install: `localStorage["plotweb_device_id"]` on web, `device-id` under `platform::native_data_dir()` on desktop. The server's `client::track` middleware parses it leniently (missing/garbage = schema 0, never a rejection) and records `(user, device)` rows in `client_devices` for session-authenticated requests, throttled to one write a minute per device unless what it reports changes. Clients from before P0 send nothing; they are recorded as `legacy:<hash of session id>` rows **only from their sync requests** (an `<img>` or WebSocket carries no header from any client), and a legacy row is retired when its session later identifies itself.
 
-**P3 (client speaks projects).** `CLIENT_SCHEMA` is 2. REST `Book.model` is `"project"` for a book the server serves from `project:{id}` (`projects::model_of`; omitted for ordinary books). Such a book opens in project mode (`local_book::Mode::Project`): the client fetches the canonical `project:` document (never seeds one), keeps it in the local store and syncs it like `book:`; the UI reads a book-shaped shadow built from `legacy_view`, and every structure edit (chapters and notes) is applied on the device's copy through `apply_legacy_edit`, with **no REST structure write** (a refusal rolls back and shows `local_book::CONFLICT_NOTICE` in the `structure-notice` banner). A 410 on `book:` sync or a `project:` key in heads switches a book mid-session. `plotweb-web/src/replay.rs` replays a device's unsent `book:` work into the project once (`plotweb_crdt::project::{local_work, replay_plan}`, basis `GET /api/books/{id}/sync/frozen-book`; conflicts keep the server's side and are listed in one notice). It starts only after the session's first successful project sync, runs single-flight across tabs (a `localStorage` lease `plotweb_replay_lock/{id}`), never re-adds a node the project already has (live or trashed: skipped and reported, never restored), and writes its marker `_replayed/book:{id}` and clears the `book:` unsent marker only once a project round confirms the replayed changes (a 409 rolls it back). The server validates every pushed `project:` (`project::check_push`, 409 `invalid_project_write`, nothing stored; an unreadable owner record answers 500, never 409). On a 409 the client keeps its whole copy as a rescued copy, takes the server's, and carries its own work onto it again (`local_book::rescue_onto`: three-way over the history both share), leaving out only genuine conflicts and the nodes that refusal named, listed in one notice (after 3 refusals a session the copy is set aside whole; the rescue viewer shows a set-aside `project:`/`book:` copy as the chapters and notes it held). A replay or rescue that runs again over its own result reports nothing (theirs == ours is never a conflict). Rollback awareness: a `project:` the server stops serving (403/404) for a book REST still serves as `book`, or a book opened as `book:` while the device holds unsent project changes, shows a notice and keeps the local project (a deleted book or an auth failure says nothing); a project the server cannot check answers 500, never 404; the server logs every unflagged book whose project moved past its seed at boot (`projects::rollback_warnings`): fold those back before unflagging. Test hook: `localStorage.plotweb_client_schema` / env `PLOTWEB_CLIENT_SCHEMA` lowers (never raises) the reported schema; e2e uses it to play a schema-1 build (`e2e/tests/projects.spec.ts`, `upgrade-gate.spec.ts`).
+**P3 (client speaks projects).** `CLIENT_SCHEMA` is 2. REST `Book.model` is `"project"` for a book the server serves from `project:{id}` (`projects::model_of`; omitted for ordinary books). Such a book opens in project mode (`local_book::Mode::Project`): the client fetches the canonical `project:` document (never seeds one), keeps it in the local store and syncs it like `book:`; the UI reads a book-shaped shadow built from `legacy_view`, and every structure edit (chapters and notes) is applied on the device's copy through `apply_legacy_edit`, with **no REST structure write** (a refusal rolls back and shows `local_book::CONFLICT_NOTICE` in the `structure-notice` banner). A 410 on `book:` sync or a `project:` key in heads switches a book mid-session. `plotweb-web/src/replay.rs` replays a device's unsent `book:` work into the project once (`plotweb_crdt::project::{local_work, replay_plan}`, basis `GET /api/books/{id}/sync/frozen-book`; conflicts keep the server's side and are listed in one notice). It starts only after the session's first successful project sync, runs single-flight across tabs (a `localStorage` lease `plotweb_replay_lock/{id}`), never re-adds a node the project already has (live or trashed: skipped and reported, never restored), and writes its marker `_replayed/book:{id}` and clears the `book:` unsent marker only once a project round confirms the replayed changes (a 409 rolls it back). If the book is later served from `book:` again (P4 rollback), a local `book:` copy with nothing beyond the marker's heads is replaced by the server's and the marker cleared (`local_book::legacy_copy_after_replay`), so already-replayed work is never pushed again over the fold-back; a copy that moved since is kept and logged. The server validates every pushed `project:` (`project::check_push`, 409 `invalid_project_write`, nothing stored; an unreadable owner record answers 500, never 409). On a 409 the client keeps its whole copy as a rescued copy, takes the server's, and carries its own work onto it again (`local_book::rescue_onto`: three-way over the history both share), leaving out only genuine conflicts and the nodes that refusal named, listed in one notice (after 3 refusals a session the copy is set aside whole; the rescue viewer shows a set-aside `project:`/`book:` copy as the chapters and notes it held). A replay or rescue that runs again over its own result reports nothing (theirs == ours is never a conflict). Rollback awareness: a `project:` the server stops serving (403/404) for a book REST still serves as `book`, or a book opened as `book:` while the device holds unsent project changes, shows a notice and keeps the local project (a deleted book or an auth failure says nothing); a project the server cannot check answers 500, never 404; the server logs every unflagged book whose project moved past its seed at boot (`projects::rollback_warnings`): fold those back before unflagging. Test hook: `localStorage.plotweb_client_schema` / env `PLOTWEB_CLIENT_SCHEMA` lowers (never raises) the reported schema; e2e uses it to play a schema-1 build (`e2e/tests/projects.spec.ts`, `upgrade-gate.spec.ts`).
 
 Every book-scoped sync endpoint asks `client_gate::refuse` right after the ownership check: a client whose schema is below `client_gate::required_schema(state, book_id)` gets `426 {"error":"upgrade_required","required_schema":N}`. That is **2 for a project-backed book** (P2, below) and 0 for every other, raised (never lowered) by `PLOTWEB_REQUIRE_SCHEMA` if set (tests use `state.client_gate.set_book`). The `client_gate::rest_gate` middleware (inside `client::track`) gives the same 426 to a **session-authenticated write** (POST/PUT/PATCH/DELETE under `/api/books/{id}`, not sync) to a project-backed book the user owns (not for `PLOTWEB_REQUIRE_SCHEMA` rules, which gate sync only; the client's `api.rs` takes a REST 426 as the same hold, `sync::hold_book_for_rest`, so an autosave reads "Saved on this device" and a structure action reports `api::HELD_MESSAGE` under the banner); bearer/MCP requests, `/api/beta/…` routes and every read are never gated (the client needs its reads for the banner). The client answers a 426 by holding the whole book (`sync.rs`, "The upgrade hold"): every document of it goes to `Phase::Upgrade`, no further request for it is made this session, nothing is replaced or unregistered, edits keep landing in the local store and are counted (`_unsent/…` keys) for the "needs a newer PlotWeb" banner. A reload starts over.
 
-## Project-backed books (phase P, P2; off in production)
+## Project-backed books (phase P, P2 + P4; off in production)
 
 `PLOTWEB_PROJECTS_BOOKS=<ids>|*|@file` (parsed like `PLOTWEB_CUTOVER_BOOKS`; `@file` is re-read
 when it changes, for e2e) flags books whose live structure is `project:{id}` instead of
@@ -90,22 +90,58 @@ when it changes, for e2e) flags books whose live structure is `project:{id}` ins
 its creation was not refused (`AppState::is_project_book`). All of it is in
 `crates/plotweb-server/src/projects.rs`.
 
+- **Pre-projects backup first (P4)**: **no project is created unless a backup taken before it
+  covers its book** (`projects/backup.rs`; copy/fsync/marker code shared with F6 in
+  `src/backup.rs`). The marker `{backups}/pre-projects.json` lists every backup with what it
+  `covers` (book ids, or `"*"`). At boot (`boot_state`, before the stores open) a **full**
+  backup (canonical store incl. `_history/`, rhypedb, SQLite) is taken into
+  `{backups}/pre-projects-<UTC>/` only if a flagged book with a `book:` doc but no project is
+  covered by none; nothing flagged (empty, or a missing/empty `@file`) takes nothing. At runtime
+  (a book flagged later via `@file`, or created flagged) an uncovered book gets a
+  **canonical-store** backup first, taken before its project lock (`projects::cover_unlocked`
+  → `Projects::cover_blocking`, one at a time); it is best-effort (open store, checked by file
+  count and bytes only), so production flips by env var plus restart, and `@file` flips are for
+  testing. So a canary flip
+  and a later `*` flip each get a fresh copy. A failed backup leaves every uncovered flagged book
+  on `book:`, ungated (`AppState::is_project_book` false; project existence cached), not retried
+  until the next boot. Books that already have a project need no backup: an unreadable or lost
+  marker never un-serves them (an unreadable one is kept as `pre-projects.json.unreadable-<UTC>`
+  when the next backup is recorded).
 - **Created once, by the server**: `projects::ensure` runs `project_from_book` on the current
   `book:` doc under the `project:{id}` lock, only if the store has no trace of a project doc
   (any key under `project:{id}/`, so an unparseable manifest counts; never re-seeded), and logs
-  `[projects] book X: created, N repair(s): …`. It records `book:`'s heads first in a seed
-  record, `_projects/{id}/seed`. `projects::boot` does every flagged book before the server
-  opens (after it, lazily on first touch; a new flagged book at creation). A `MigrationRefusal`
-  leaves the book on `book:`, ungated, for the life of the process. Lock order: `project:{id}`
-  then `book:{id}` (read only).
-- **An existing project is served only if it loads and `book:` is still at its seed heads**
-  (checked once per process per book, re-checked whenever the flag list changes). Otherwise
-  (rollback edits on `book:`, then re-flagged; or an unreadable project) the book is refused
-  with a loud `NOT switching … needs a decision` line: it stays on `book:`, ungated, and the
-  project is neither served nor re-seeded. `projects::has_project` (the lock-free tools)
-  applies the same seed test.
-- **`book:` is the frozen rollback copy**: nothing writes it once the project exists. Emptying
-  the flag rolls back to it (structure edits since are lost; bodies are shared).
+  `[projects] book X: created, N repair(s): …`. `projects::boot` decides every book before the
+  server opens (after it, lazily on first touch; a new flagged book at creation). A
+  `MigrationRefusal` leaves the book on `book:`, ungated, until the next boot or until its flag
+  status changes (an `@file` re-read that unflags or re-flags it; then it is decided again).
+- **In-step record** `_projects/{id}/seed` (P2's seed record, extended): `book:`'s heads and
+  the project's heads at the last moment `book:` read exactly as `legacy_view(project)`, with
+  `how` (seed / fold-back / catch-up / matched). `projects::has_project` (the lock-free tools)
+  treats a project as current only while `book:` is at the recorded heads.
+- **Rollback = fold-back (P4)**: a book with a project that is not project-backed (flag emptied
+  at boot or in the `@file`) gets what `book:` can show of it (`projects::foldable`:
+  `legacy_view` less nodes whose body names a document other than `chapter:{id}`/`note:{id}`) written into `book:`
+  (only if it differs from the normalized `book:`) before `book:` is read or written, and the
+  record moves. Nodes `book:` cannot show (nested under chapters, other manuscripts, unreadable
+  locs, `node:` bodies) stay in the project only, named in a `FOLDED BACK ONLY PARTLY` line
+  (never "nothing lost"); a catch-up never removes them (only ids `foldable` shows count).
+  If `book:` itself moved past the in-step point it is refused loudly (`NOT FOLDED BACK`),
+  nothing is overwritten, and `book:` is served as it is.
+- **Re-flag = catch-up, never re-seed (P4)**: a flagged book whose `book:` moved past the
+  in-step point has its project's keys copied to `{backups}/project-catchup/<id>-<UTC>/`, then
+  `book:`'s structure applied to the **same** project as one legacy edit (`prepare_book_edit` +
+  `apply_legacy_edit`, keep-unmentioned rule), so trash/`took`, recovery flags and settled locs
+  survive. An adapter refusal, an unreadable project, or both documents moved and different
+  refuses the book (`NOT switching … needs a decision`): on `book:`, ungated, project untouched.
+- **Race-free (P4)**: which document is live is decided only under the `project:{id}` lock
+  (`projects::decide`, which also runs any create/catch-up/fold-back owed and returns a
+  `Decision` holding the locks; work under it runs in `Decision::scope`, where `projects::mode`
+  answers the held decision and a nested `decide` is a debug assertion: one decision per lock
+  hold, e.g. a checkpoint restore threads its decided `Live` down to its captures); every writer
+  of either structure document (REST seams, `book:`/`project:` sync rounds and adoption,
+  checkpoint capture/restore) holds that lock for its whole decide-and-write, and readers ask
+  `projects::mode`. **Lock order: `project:{id}` then `book:{id}`**, never the reverse.
+- **`book:` is the rollback copy**: nothing writes it while the project is live.
 - **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
   `None`, never the stale `book:`); `routes::edit_cutover_structure` runs the edit through
   `plotweb_crdt::prepare_book_edit` (same relink/keep-unmentioned rules as `book:`) and
@@ -121,11 +157,17 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   every `nodes[].body` (`chapter:`/`note:`/`node:` ids, live or trashed; kind from the project).
   `/sync/heads` lists `project:{id}` and live bodies, never `book:`. `book:{id}` answers
   **410** `{"error":"moved_to_project","project":"project:{id}"}` to a schema ≥ 2 client.
+  While rolled back, `project:{id}` answers 404 (P3 client: rollback notice, local project and
+  unsent work kept; they merge again after the re-flag's catch-up, same document).
 - **Audit**: `PLOTWEB_PROJECTS_AUDIT=on` migrates every book in memory at boot, writes nothing,
   and logs repairs/refusals/`legacy_view == normalized` per book plus
   `[projects] audit: N books, R repaired, X refused`.
 - **Tests**: `tests/projects.rs`; `PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server` reruns
-  the whole suite with every book flagged and a schema-2 client header (`TestApp::flag_projects`).
+  the whole suite with every book flagged and a schema-2 client header (`TestApp::flag_projects`,
+  which runs the boot-time backup pass; `tests/projects_boot.rs` drives `boot_state`'s env
+  wiring; `flag_projects_without_backup` /
+  `take_projects_backup` for the gate tests). The flip runbook (audit, Devices, flag `*`,
+  boot lines, rollback, re-flag) is in `docs/phase-p-projects.md`.
 
 ## Body ownership (`crates/plotweb-server/src/owners.rs`)
 
@@ -267,11 +309,11 @@ points the metadata store at a directory.
 | `DATABASE_URL` | `sqlite:plotweb.db` | SQLite database path |
 | `DATA_DIR` | `data/books` | Per-book directories: frozen git archive (since F6) and images |
 | `PLOTWEB_CRDT_DIR` | `sync::DEFAULT_CRDT_DIR` | Canonical store: the live copy of every book |
-| `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories |
+| `PLOTWEB_BACKUP_DIR` | `backups/` beside `DATA_DIR` | F6 backup, marker `pre-f6.json`, deleted books' directories; P4's `pre-projects-<UTC>/` + `pre-projects.json` and `project-catchup/` |
 | `PLOTWEB_F6` | on | `off` skips the F6 transition (server stays F5); no effect once the marker exists |
 | `PLOTWEB_REQUIRE_SCHEMA` | unset (off) | Upgrade gate rules: `<book id>=N` / `*=N`, comma- or space-separated, or `@/path` to a rules file re-read when it changes (missing = off). Sync for a matching book answers 426 to clients below schema N. Leave unset in production until P2/P4 |
 | `PLOTWEB_CLIENT_SCHEMA` | unset | Desktop client only, test hook: report a *lower* client schema (e.g. `1` to play a pre-P3 build) |
-| `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. **Leave empty in production** until P4 |
+| `PLOTWEB_PROJECTS_BOOKS` | unset (none) | Phase P, P2: books whose live structure is `project:{id}` (`<id>,<id>` / `*` / `@/path`, re-read when it changes). Flagged books require client schema 2. A flagged book gets a project only once a pre-projects backup covering it exists (taken at boot, or before a runtime creation; listed in `pre-projects.json`). Emptying it rolls back (fold-back into `book:`). **Leave empty in production** until the P4 flip (runbook in `docs/phase-p-projects.md`) |
 | `PLOTWEB_PROJECTS_AUDIT` | off | `on`: at boot, migrate every book in memory and log what would be repaired or refused; writes nothing |
 | `RHYPEDB_DATA_DIR` | `data/rhypedb` | Embedded rhypedb metadata store directory |
 | `DIST_DIR` | `../plotweb-web/dist` | Path to built frontend dist/ folder |

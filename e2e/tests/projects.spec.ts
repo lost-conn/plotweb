@@ -6,6 +6,7 @@ import {
   chapterPaneTitles,
   chapterRow,
   createBook,
+  deleteChapterFromPane,
   openChapter,
   registerNewUser,
   returnChrome,
@@ -461,4 +462,109 @@ test("a project book's chapter list keeps the live word count of a chapter made 
   await dragChapter(page, "Two", "One");
   await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
   await expect(count).toHaveText("5");
+});
+
+/** Rename `title` in the chapters pane with the inline title editor. */
+async function renameChapter(page: Page, title: string, to: string) {
+  const row = chapterRow(page, title);
+  await row.hover();
+  await row.locator(".acts .rinch-action-icon").first().click();
+  const input = page.locator("#chapter-inline-title");
+  await expect(input).toBeFocused();
+  await input.fill(to);
+  await input.press("Enter");
+}
+
+test("P4: flip, edit, roll back, edit on book:, re-flag: nothing is lost", async ({ browser, baseURL }) => {
+  test.setTimeout(240_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Flip And Back");
+  for (const t of ["One", "Two"]) await addChapter(page, t);
+  await openChapter(page, "One");
+  await typeInEditor(page, "Prose survives.");
+  await expect.poll(() => serverContent(page.request, bookId, "One"), { timeout: 30_000 }).toContain("Prose survives.");
+
+  // The flip: edits are made on the project.
+  projectOn(bookId);
+  await chaptersPane(page, bookId);
+  await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
+  await addChapter(page, "Three");
+  await dragChapter(page, "Three", "One");
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+
+  // Rollback through the flag file: the project's edits are folded back into book:.
+  projectsOff();
+  await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
+  expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Two"]);
+  await page.reload();
+  await chaptersPane(page, bookId);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+
+  // A legacy edit while rolled back.
+  await renameChapter(page, "Two", "Second");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Second"]);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Second"]);
+
+  // Re-flag: the same project, caught up with the rename; nothing lost in the UI.
+  projectOn(bookId);
+  await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
+  expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Second"]);
+  await page.reload();
+  await chaptersPane(page, bookId);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 45_000 }).toEqual(["Three", "One", "Second"]);
+  expect(await serverContent(page.request, bookId, "One")).toContain("Prose survives.");
+
+  // And it keeps working as a project.
+  await addChapter(page, "Four");
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Second", "Four"]);
+  await expect(page.locator(".structure-notice")).toHaveCount(0);
+});
+
+test("P4: after a rollback, a device's replayed book: copy is not pushed again", async ({ browser, baseURL }) => {
+  test.setTimeout(240_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Replayed Then Rolled Back");
+  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+
+  // Offline on book:: a reorder only this device's book: copy holds.
+  await goOffline(page);
+  await chaptersPane(page, bookId);
+  await dragChapter(page, "Three", "One");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
+  await page.waitForTimeout(2000);
+
+  // The flip: the reorder is replayed into the project.
+  projectOn(bookId);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.route(/\/sync\/book:/, (route) => route.abort());
+  await page.reload();
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+
+  // Project-era edits: Three deleted, One renamed (a later confirmed round also marks
+  // the replay done).
+  await chaptersPane(page, bookId);
+  await deleteChapterFromPane(page, "Three");
+  await renameChapter(page, "One", "Uno");
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Uno", "Two"]);
+  await page.waitForTimeout(3000);
+
+  // Rollback: book: is served again, folded back. This device's old book: copy holds a
+  // reorder that re-inserts Three; pushed, it would bring Three back.
+  projectsOff();
+  await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
+  expect(await serverTitles(page.request, bookId)).toEqual(["Uno", "Two"]);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.reload();
+  await chaptersPane(page, bookId);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
+  // Give sync time to run its rounds, then check nothing came back on either side.
+  await page.waitForTimeout(8000);
+  expect(await serverTitles(page.request, bookId)).toEqual(["Uno", "Two"]);
+  expect(await chapterPaneTitles(page)).toEqual(["Uno", "Two"]);
+  await page.reload();
+  await chaptersPane(page, bookId);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
 });

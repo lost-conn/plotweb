@@ -1160,7 +1160,7 @@ pub fn enter(
                         for delta in &persisted.deltas {
                             let _ = doc.load_incremental(delta);
                         }
-                        doc
+                        after_replay(&ds, &book_id, doc, &book, &chapters, &notes, &tree).await
                     }
                     Err(e) => {
                         log::warn!("local-first book: corrupt snapshot {doc_id}: {e}; reseeding");
@@ -1193,6 +1193,93 @@ pub fn enter(
         // The doc exists now, so it can be synced. No-op unless this book syncs here.
         crate::sync::register_book(&book_id, store);
     });
+}
+
+/// What to do with this device's `book:` copy of a book that opens as `book:` again
+/// (phase P, P4 rollback) when the book's work was once replayed into its project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyCopy {
+    /// No replay marker: the copy is used as it always was.
+    Keep,
+    /// The copy holds nothing beyond the replayed heads: everything in it reached the
+    /// project, and the server's fold-back holds it. Syncing it would push changes the
+    /// server never had as `book:` changes, concurrent with the fold-back, which could
+    /// revert project-era renames or bring back deleted chapters. Replace it with the
+    /// server's copy and clear the marker.
+    Spent,
+    /// The copy changed since it was replayed (should not happen: nothing writes it while
+    /// the book is a project). Kept as it is, and logged.
+    MovedSince,
+}
+
+/// [`LegacyCopy`] for `doc` given the replay marker's heads. Pure.
+pub(crate) fn legacy_copy_after_replay(doc: &AutoCommit, replayed: Option<&[String]>) -> LegacyCopy {
+    let Some(marker) = replayed else {
+        return LegacyCopy::Keep;
+    };
+    let Some(hashes) = marker.iter().map(|h| h.parse::<automerge::ChangeHash>().ok()).collect::<Option<Vec<_>>>()
+    else {
+        return LegacyCopy::MovedSince;
+    };
+    let mut doc = doc.clone();
+    if hashes.iter().any(|h| doc.get_change_by_hash(h).is_none()) {
+        return LegacyCopy::MovedSince;
+    }
+    if doc.get_changes(&hashes).is_empty() {
+        LegacyCopy::Spent
+    } else {
+        LegacyCopy::MovedSince
+    }
+}
+
+/// Apply [`legacy_copy_after_replay`] to the `book:` copy `doc` just loaded: a spent copy
+/// is replaced by one built from the REST payload (the server's current `book:`, which
+/// the sync engine then swaps for the canonical document, as for a device that never held
+/// one), stored before the marker is cleared. Anything else returns `doc` unchanged.
+async fn after_replay(
+    ds: &DocStore,
+    book_id: &str,
+    doc: AutoCommit,
+    book: &Book,
+    chapters: &[Chapter],
+    notes: &[Note],
+    tree: &NoteTree,
+) -> AutoCommit {
+    let label = format!("book:{book_id}");
+    let marker = match crate::local_store::replayed_heads(book_id).await {
+        Ok(marker) => marker,
+        Err(e) => {
+            log::warn!("local-first book: {label}: the replay marker cannot be read ({e}); using this device's copy");
+            return doc;
+        }
+    };
+    match legacy_copy_after_replay(&doc, marker.as_deref()) {
+        LegacyCopy::Keep => doc,
+        LegacyCopy::MovedSince => {
+            log::warn!(
+                "local-first book: {label}: this device's copy changed after it was replayed into the \
+                 book's project; keeping it as it is"
+            );
+            doc
+        }
+        LegacyCopy::Spent => {
+            let mut fresh = AutoCommit::new();
+            build_doc(&mut fresh, book, chapters, notes, tree);
+            if let Err(e) = ds.publish_snapshot(&fresh.save()).await {
+                log::warn!("local-first book: {label}: could not replace the replayed copy ({e}); using it");
+                return doc;
+            }
+            if let Err(e) = crate::local_store::forget_replayed(book_id).await {
+                log::warn!("local-first book: {label}: could not clear the replay marker: {e}");
+            }
+            crate::sync::forget_unsent_label(&label);
+            log::info!(
+                "local-first book: {label}: this device's copy was replayed into the book's project and \
+                 holds nothing since; taking the server's copy (the book is served from book: again)"
+            );
+            fresh
+        }
+    }
 }
 
 /// Open `book_id` in project mode: its local `project:` copy, or the server's canonical
@@ -2994,5 +3081,71 @@ mod tests {
         apply_legacy_edit(&mut server, &theirs, &after).unwrap();
         let tree = server.tree();
         assert!(tree.is_deleted("c2") && tree.is_deleted("n2"), "still in the trash");
+    }
+
+    // ── P4 rollback: the replayed legacy copy ───────────────────────────────
+
+    fn heads_strings(doc: &AutoCommit) -> Vec<String> {
+        doc.clone().get_heads().iter().map(ToString::to_string).collect()
+    }
+
+    fn legacy_doc() -> AutoCommit {
+        let mut doc = AutoCommit::new();
+        let chs = doc.put_object(ROOT, "chapters", ObjType::List).unwrap();
+        doc.insert(&chs, 0, "c1").unwrap();
+        let titles = doc.put_object(ROOT, "chapter_titles", ObjType::Map).unwrap();
+        doc.put(&titles, "c1", "One").unwrap();
+        doc.commit();
+        doc
+    }
+
+    #[test]
+    fn a_legacy_copy_without_a_replay_marker_is_kept() {
+        assert_eq!(legacy_copy_after_replay(&legacy_doc(), None), LegacyCopy::Keep);
+    }
+
+    #[test]
+    fn a_legacy_copy_at_its_replayed_heads_is_spent() {
+        let doc = legacy_doc();
+        let marker = heads_strings(&doc);
+        assert_eq!(legacy_copy_after_replay(&doc, Some(&marker)), LegacyCopy::Spent);
+        // Behind the marker (the marker covers more than the copy has: impossible in
+        // practice, but nothing in it is beyond what was replayed either).
+        let mut later = doc.clone();
+        let titles = later.get(ROOT, "chapter_titles").unwrap().unwrap().1;
+        later.put(&titles, "c1", "Renamed").unwrap();
+        later.commit();
+        let later_marker = heads_strings(&later);
+        let mut merged = doc.clone();
+        merged.merge(&mut later.clone()).unwrap();
+        assert_eq!(legacy_copy_after_replay(&merged, Some(&later_marker)), LegacyCopy::Spent);
+    }
+
+    #[test]
+    fn a_legacy_copy_that_moved_after_its_replay_is_kept_as_it_is() {
+        let mut doc = legacy_doc();
+        let marker = heads_strings(&doc);
+        let titles = doc.get(ROOT, "chapter_titles").unwrap().unwrap().1;
+        doc.put(&titles, "c1", "Edited after the replay").unwrap();
+        doc.commit();
+        assert_eq!(legacy_copy_after_replay(&doc, Some(&marker)), LegacyCopy::MovedSince);
+        // A marker naming changes the copy does not hold, or that does not parse.
+        let other = heads_strings(&legacy_doc());
+        assert_eq!(legacy_copy_after_replay(&legacy_doc(), Some(&other)), LegacyCopy::MovedSince);
+        assert_eq!(
+            legacy_copy_after_replay(&doc, Some(&["not-a-hash".to_string()])),
+            LegacyCopy::MovedSince
+        );
+    }
+
+    #[test]
+    fn the_replay_marker_can_be_forgotten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let heads = vec!["abc".to_string()];
+        block_on(crate::local_store::remember_replayed_in(&store, "b", &heads)).unwrap();
+        assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), Some(heads));
+        block_on(crate::local_store::forget_replayed_in(&store, "b")).unwrap();
+        assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), None);
     }
 }

@@ -1,0 +1,380 @@
+//! The pre-projects backup (phase P, slice P4).
+//!
+//! No project is created for a book unless a backup taken **before** it covers that book.
+//! Each backup is listed in the marker `{backups}/pre-projects.json` with the books it
+//! covers (`covers`: book ids, or `"*"` for every book). It mirrors F6's freeze
+//! (`crate::f6`) and shares its code (`crate::backup`).
+//!
+//! - **At boot** ([`prepare`], from [`crate::boot_state`], before SQLite and rhypedb are
+//!   opened, so the copy is consistent): if a flagged book that has a `book:` document but
+//!   no project is covered by no backup, a **full** backup is taken into
+//!   `{backups}/pre-projects-<UTC>/`: the whole canonical store (`crdt/`: every `book:`,
+//!   chapter and note document, `_history/`, `_owners/`, `_projects/`), the rhypedb
+//!   directory (`rhypedb/`) and the SQLite database with its WAL side files (`sqlite/`),
+//!   each checked file-for-file, plus a `MANIFEST.json`. It covers what the flag names
+//!   (`*`, or the listed ids). Git is not copied: since F6 it is a frozen archive already
+//!   bundled in `pre-f6-*`, and nothing in phase P writes it. **Nothing flagged** (an empty
+//!   list, a missing or empty `@file`) **takes nothing.**
+//! - **At runtime** (a book flagged later through the `@file`, or created while
+//!   flagged, that no backup covers): a **canonical-store** backup (`crdt/` only, which is
+//!   all a project creation writes into) covering what is flagged then, taken by the
+//!   first request that touches the book **before** it takes the book's project lock
+//!   (`projects::cover_unlocked`; one at a time per process), so the copy never holds
+//!   up the book's other requests behind the lock. **It is best-effort, not a
+//!   consistent snapshot**: the store is open and being written, and the copy is checked
+//!   only by file count and total bytes (retried three times if a write lands mid-copy).
+//!   Only the boot backup, taken before the stores open, is consistent. Runtime `@file`
+//!   flips are for testing; production flips by setting the variable and restarting.
+//! - **Durable before it counts**: built as `pre-projects-<UTC>.partial`, fsynced,
+//!   renamed, then the marker rewritten atomically (`crate::backup::Staging::finish`);
+//!   if the marker cannot be written the copy is removed.
+//!
+//! So a canary flip of one book backs up for that book; a later `*` flip takes a fresh
+//! backup (the canary's is weeks old by then) before creating any other project.
+//!
+//! # Failure keeps uncovered books on `book:`
+//!
+//! A backup that is refused (no room) or fails is logged loudly; no project is created for
+//! a book no backup covers, by anything, for the rest of the process ([`Coverage::failed`]):
+//! those books stay on their `book:` documents, ungated. Every boot tries again.
+//!
+//! # A marker that cannot be read, or is lost
+//!
+//! A book that already has a project needs no backup to be served, whatever the marker
+//! says: an unreadable or lost marker never un-serves a project and never takes a backup
+//! for those books. It only means no backup can be shown to cover a book *without* a
+//! project, so the next creation takes a fresh one. An unreadable marker is kept, renamed
+//! `pre-projects.json.unreadable-<UTC>`, when a new backup is recorded.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backup::{human, Staging};
+
+/// The marker's file name, in the backup root.
+pub const MARKER_FILE: &str = "pre-projects.json";
+/// Backup directories are `{PREFIX}<UTC stamp>`.
+pub const PREFIX: &str = "pre-projects-";
+/// In [`Marker::covers`]: every book.
+pub const ALL: &str = "*";
+
+/// One completed backup, as the marker lists it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Marker {
+    pub completed_at: String,
+    /// The backup directory.
+    pub dir: String,
+    /// The books it was taken for: ids, or [`ALL`].
+    #[serde(default)]
+    pub covers: Vec<String>,
+    /// `full` (boot: canonical store, rhypedb, SQLite) or `canonical` (runtime: the
+    /// canonical store only).
+    #[serde(default)]
+    pub scope: String,
+    pub crdt_files: usize,
+    pub crdt_bytes: u64,
+    pub rhypedb_files: usize,
+    pub rhypedb_bytes: u64,
+    pub sqlite_bytes: u64,
+    pub total_bytes: u64,
+    /// How many `book:` documents the copied canonical store holds.
+    pub book_documents: usize,
+    pub millis: u64,
+}
+
+impl Marker {
+    pub fn covers(&self, book_id: &str) -> bool {
+        self.covers.iter().any(|c| c == ALL || c == book_id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct MarkerFile {
+    backups: Vec<Marker>,
+}
+
+/// Which backups exist, and whether more may be taken, for this process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Every backup the marker lists.
+    pub backups: Vec<Marker>,
+    /// The marker exists but cannot be read (why).
+    pub unreadable: Option<String>,
+    /// A backup failed in this process (why): no project is created for a book no backup
+    /// covers until a restart.
+    pub failed: Option<String>,
+}
+
+impl Coverage {
+    /// Whether a backup taken before now covers `book_id`.
+    pub fn covers(&self, book_id: &str) -> bool {
+        self.backups.iter().any(|m| m.covers(book_id))
+    }
+
+    /// Whether `book_id` may get a project: covered, or a backup may still be taken.
+    pub fn may_create(&self, book_id: &str) -> bool {
+        self.failed.is_none() || self.covers(book_id)
+    }
+}
+
+/// What the flag names, for a backup's `covers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    All,
+    Books(Vec<String>),
+}
+
+impl Wanted {
+    fn covers(&self) -> Vec<String> {
+        match self {
+            Wanted::All => vec![ALL.to_string()],
+            Wanted::Books(ids) => ids.clone(),
+        }
+    }
+
+    fn names(&self, book_id: &str) -> bool {
+        match self {
+            Wanted::All => true,
+            Wanted::Books(ids) => ids.iter().any(|i| i == book_id),
+        }
+    }
+}
+
+pub fn marker_path(backup_root: &Path) -> PathBuf {
+    backup_root.join(MARKER_FILE)
+}
+
+/// The marker as recorded (missing: no backups).
+pub fn read(backup_root: &Path) -> Coverage {
+    let path = marker_path(backup_root);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Coverage::default(),
+        Err(e) => return unreadable(&path, &e.to_string()),
+    };
+    match serde_json::from_slice::<MarkerFile>(&bytes) {
+        Ok(file) => {
+            for m in &file.backups {
+                if m.dir.is_empty() || !Path::new(&m.dir).is_dir() {
+                    eprintln!(
+                        "[projects] ****** THE PRE-PROJECTS BACKUP DIRECTORY {:?} DOES NOT EXIST (listed \
+                         in {}): restore it from elsewhere if it is needed. ******",
+                        m.dir,
+                        path.display()
+                    );
+                }
+            }
+            Coverage { backups: file.backups, ..Coverage::default() }
+        }
+        Err(e) => unreadable(&path, &e.to_string()),
+    }
+}
+
+fn unreadable(path: &Path, e: &str) -> Coverage {
+    let why = format!("the marker {} is unreadable ({e})", path.display());
+    eprintln!(
+        "[projects] PRE-PROJECTS BACKUP MARKER: {why}. Books that already have a project stay served \
+         and need no backup; a book without one gets a fresh backup before its project is created."
+    );
+    Coverage { unreadable: Some(why), ..Coverage::default() }
+}
+
+/// At boot, before the stores open: take a full backup if a flagged book without a
+/// project is covered by no backup (see the module docs). Blocking.
+pub fn prepare(
+    db_url: &str,
+    rhype_dir: &Path,
+    crdt_dir: &Path,
+    backup_root: &Path,
+    reserve: u64,
+    wanted: &Wanted,
+) -> Coverage {
+    let mut coverage = read(backup_root);
+    let needing = match books_needing(crdt_dir, wanted, &coverage) {
+        Ok(n) => n,
+        Err(why) => {
+            log_failed(&why);
+            coverage.failed = Some(why);
+            return coverage;
+        }
+    };
+    if needing.is_empty() {
+        if wanted != &Wanted::Books(Vec::new()) {
+            println!(
+                "[projects] pre-projects backup: every flagged book without a project is covered by an \
+                 earlier backup ({} listed); none taken",
+                coverage.backups.len()
+            );
+        }
+        return coverage;
+    }
+    println!(
+        "[projects] pre-projects backup: {} flagged book(s) without a project and not covered by any \
+         backup: taking a full backup",
+        needing.len()
+    );
+    let sqlite = crate::backup::sqlite_files(db_url);
+    match take(backup_root, crdt_dir, Some((rhype_dir, &sqlite)), wanted, reserve) {
+        Ok(m) => coverage.backups.push(m),
+        Err(why) => {
+            log_failed(&why);
+            coverage.failed = Some(why);
+        }
+    }
+    coverage
+}
+
+/// At runtime: a canonical-store backup covering `wanted`, recorded in the marker.
+/// Blocking. The caller serializes these (one at a time per process).
+pub fn take_runtime(backup_root: &Path, crdt_dir: &Path, wanted: &Wanted, reserve: u64) -> Result<Marker, String> {
+    take(backup_root, crdt_dir, None, wanted, reserve)
+}
+
+/// Flagged books that have a `book:` document, no project, and no backup covering them.
+fn books_needing(crdt_dir: &Path, wanted: &Wanted, coverage: &Coverage) -> Result<Vec<String>, String> {
+    if wanted == &Wanted::Books(Vec::new()) || !crdt_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let keys = crate::sync::store_list(crdt_dir, "book:").map_err(|e| e.to_string())?;
+    let ids: std::collections::BTreeSet<String> = keys
+        .iter()
+        .filter_map(|k| k.split('/').next())
+        .filter_map(|d| d.strip_prefix("book:"))
+        .map(str::to_string)
+        .collect();
+    let mut out = Vec::new();
+    for id in ids {
+        if !wanted.names(&id) || coverage.covers(&id) {
+            continue;
+        }
+        if crate::sync::doc_exists(crdt_dir, &super::doc_id(&id)).map_err(|e| e.to_string())? {
+            continue;
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn take(
+    backup_root: &Path,
+    crdt_dir: &Path,
+    full: Option<(&Path, &[PathBuf])>,
+    wanted: &Wanted,
+    reserve: u64,
+) -> Result<Marker, String> {
+    let started = Instant::now();
+    std::fs::create_dir_all(backup_root)
+        .map_err(|e| format!("cannot create the backup directory {}: {e}", backup_root.display()))?;
+    let estimate = match full {
+        Some((rhype, sqlite)) => crate::backup::stores_size(crdt_dir, rhype, sqlite),
+        None => crate::backup::tree_size(crdt_dir).1,
+    };
+    crate::backup::check_space(backup_root, estimate, reserve)?;
+    let staging = Staging::begin(backup_root, PREFIX, "[projects]")?;
+    let filled = (|| -> Result<Marker, String> {
+        let (copies, scope) = match full {
+            Some((rhype, sqlite)) => (crate::backup::copy_stores(crdt_dir, rhype, sqlite, &staging.partial)?, "full"),
+            None => (copy_canonical(crdt_dir, &staging.partial)?, "canonical"),
+        };
+        let book_documents = crate::sync::store_list(&staging.partial.join("crdt"), "book:")
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|k| k.split('/').next())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .unwrap_or(0);
+        let marker = Marker {
+            completed_at: crate::sync::now_stamp(),
+            dir: staging.final_dir.display().to_string(),
+            covers: wanted.covers(),
+            scope: scope.to_string(),
+            crdt_files: copies.crdt_files,
+            crdt_bytes: copies.crdt_bytes,
+            rhypedb_files: copies.rhypedb_files,
+            rhypedb_bytes: copies.rhypedb_bytes,
+            sqlite_bytes: copies.sqlite_bytes,
+            total_bytes: copies.total_bytes(),
+            book_documents,
+            millis: started.elapsed().as_millis() as u64,
+        };
+        let manifest = serde_json::to_vec_pretty(&marker).map_err(|e| format!("encode manifest: {e}"))?;
+        let list = marker_list_with(backup_root, &marker)?;
+        staging.finish(&manifest, Some((MARKER_FILE, &list)))?;
+        Ok(marker)
+    })();
+    match filled {
+        Ok(m) => {
+            println!(
+                "[projects] pre-projects backup {} ok ({}, covers {}): crdt {} file(s) {} ({} book \
+                 document(s)), rhypedb {} file(s) {}, sqlite {}; {} total in {:.1}s",
+                m.dir,
+                m.scope,
+                m.covers.join(", "),
+                m.crdt_files,
+                human(m.crdt_bytes),
+                m.book_documents,
+                m.rhypedb_files,
+                human(m.rhypedb_bytes),
+                human(m.sqlite_bytes),
+                human(m.total_bytes),
+                m.millis as f64 / 1000.0,
+            );
+            Ok(m)
+        }
+        Err(e) => {
+            staging.abandon();
+            Err(format!("backup failed (the incomplete copy was removed): {e}"))
+        }
+    }
+}
+
+/// The canonical store alone, into `dest/crdt`, checked against its source. The store is
+/// open at runtime: a copy that does not match (a write landed meanwhile) is retried.
+fn copy_canonical(crdt_dir: &Path, dest: &Path) -> Result<crate::backup::StoreCopies, String> {
+    let target = dest.join("crdt");
+    let mut last = String::new();
+    for _ in 0..3 {
+        let _ = std::fs::remove_dir_all(&target);
+        let (files, bytes) = crate::backup::copy_tree(crdt_dir, &target)?;
+        match crate::backup::check_copy(crdt_dir, &target, files, bytes) {
+            Ok(()) => {
+                return Ok(crate::backup::StoreCopies { crdt_files: files, crdt_bytes: bytes, ..Default::default() });
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// The marker file's new bytes: what it lists now, plus `marker`. An unreadable marker is
+/// kept beside it (renamed), never overwritten.
+fn marker_list_with(backup_root: &Path, marker: &Marker) -> Result<Vec<u8>, String> {
+    let path = marker_path(backup_root);
+    let mut file = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<MarkerFile>(&bytes) {
+            Ok(file) => file,
+            Err(_) => {
+                let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+                let kept = backup_root.join(format!("{MARKER_FILE}.unreadable-{stamp}"));
+                std::fs::rename(&path, &kept).map_err(|e| format!("keep the unreadable marker: {e}"))?;
+                eprintln!("[projects] the unreadable marker was kept as {}", kept.display());
+                MarkerFile::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerFile::default(),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    file.backups.push(marker.clone());
+    serde_json::to_vec_pretty(&file).map_err(|e| format!("encode marker: {e}"))
+}
+
+pub(crate) fn log_failed(why: &str) {
+    eprintln!("[projects] ************************************************************");
+    eprintln!("[projects] NO PROJECT WILL BE CREATED for a book no backup covers: the pre-projects backup did not complete: {why}");
+    eprintln!("[projects] Those books stay on their book: documents and are not gated.");
+    eprintln!("[projects] Retried on the next boot.");
+    eprintln!("[projects] ************************************************************");
+}

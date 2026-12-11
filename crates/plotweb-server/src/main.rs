@@ -115,18 +115,19 @@ async fn main() {
     .await;
     let git_frozen = !state.git_is_live();
 
-    // Phase P, P2: books flagged with PLOTWEB_PROJECTS_BOOKS (empty in production) get
-    // their project document now, before anything is served, so every repair and
-    // refusal is in the deploy log and a refused book is known before any request.
+    // Phase P: books flagged with PLOTWEB_PROJECTS_BOOKS get their project document now
+    // (P2; only once the pre-projects backup taken in `boot_state` completed, P4), or are
+    // caught up with edits made on `book:` during a rollback; and every unflagged book
+    // whose project holds structure edits `book:` lacks has them folded back into `book:`
+    // (P4: emptying the flag and restarting rolls back without losing anything). All of
+    // it before anything is served, so every repair, catch-up, fold-back and refusal is in
+    // the deploy log and decided before any request.
     if state.projects.is_off() {
         println!("[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS unset)");
     } else {
         println!("[projects] project-backed books: {}", state.projects.describe());
-        plotweb_server::projects::boot(&state).await;
     }
-    // Rollback awareness (P3): a book whose project moved past its seed but that is no
-    // longer flagged has changes only the project holds. Said loudly, every boot.
-    plotweb_server::projects::rollback_warnings(&state).await;
+    plotweb_server::projects::boot(&state).await;
     // Every body document belongs to exactly one book: record the owner of every body
     // each book names (books oldest first; a body two books name stays with the first,
     // logged). Idempotent; never fails the boot. See `owners`.

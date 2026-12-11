@@ -30,6 +30,16 @@
 //! `note:` or `node:` ids, live or in the trash). Asking for its `book:` document is a
 //! `410 {"error":"moved_to_project","project":"project:{id}"}` (only a client at schema
 //! 2 or later gets that far: older ones have had their 426).
+//!
+//! Which of the two is live is decided under the `project:{id}` lock
+//! ([`crate::projects::decide`], phase P, P4), and a round on either document holds
+//! that lock for its whole read-merge-write (then the `book:` lock, for `book:`): a round
+//! that was routed on the old flag decides again when it gets the lock, so a flag change
+//! can never let a `book:` write in before the fold-back, nor a `project:` write after
+//! it. While a book is rolled back (unflagged) its `project:` document is not one of its
+//! documents (404, which the P3 client turns into its rollback notice, keeping the local
+//! project and its unsent changes); re-flagged, it is served again, the same document,
+//! caught up with what was written to `book:` meanwhile.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -110,8 +120,11 @@ pub async fn adopt_book_doc(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
 
-    let lock = state.doc_locks.for_doc(&doc_id);
-    let _guard = lock.lock().await;
+    let _locks = match structure_decision(&state, &book_id, &doc_id).await {
+        Ok(Some(decision)) => Held::Decision(decision),
+        Ok(None) => Held::Doc(state.doc_locks.for_doc(&doc_id).lock_owned().await),
+        Err(refusal) => return refusal,
+    };
 
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.clone();
@@ -254,10 +267,15 @@ pub async fn get_frozen_book(
         return refusal;
     }
     let book_doc = format!("book:{book_id}");
-    // Only once the book is (verifiably) served from its project: before that its
-    // `book:` document is live and this is not the acknowledged state of anything.
-    if moved_to_project(&state, &book_id, &book_doc).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
+    // Only while the book is (verifiably) served from its project: otherwise its `book:`
+    // document is live and this is not the acknowledged state of anything.
+    match crate::projects::mode(&state, &book_id).await {
+        crate::projects::Mode::Project => {}
+        crate::projects::Mode::Book => return StatusCode::NOT_FOUND.into_response(),
+        crate::projects::Mode::Unavailable(e) => {
+            eprintln!("[sync] frozen book:{book_id}: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
     let crdt_dir = state.crdt_dir.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -564,9 +582,17 @@ async fn run_round(
     }
 
     // Held across the whole read-modify-write: Automerge merges commute, but the
-    // blob rewrite does not.
-    let lock = state.doc_locks.for_doc(doc_id);
-    let _guard = lock.lock().await;
+    // blob rewrite does not. A book's structure documents also hold its project lock,
+    // under which which of them is live is decided again (phase P, P4).
+    let structure = match book_id {
+        Some(book_id) => structure_decision(state, book_id, doc_id).await,
+        None => Ok(None),
+    };
+    let _locks = match structure {
+        Ok(Some(decision)) => Held::Decision(decision),
+        Ok(None) => Held::Doc(state.doc_locks.for_doc(doc_id).lock_owned().await),
+        Err(refusal) => return refusal,
+    };
 
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.to_string();
@@ -697,28 +723,71 @@ async fn project_heads_docs(state: &AppState, book_id: &str) -> Option<Vec<Strin
 }
 
 /// `410 Gone` for the `book:` document of a project-backed book (phase P, P2): its
-/// structure has moved to `project:{id}`, and the `book:` copy is frozen. `None` for
-/// anything else.
+/// structure has moved to `project:{id}`, and the `book:` copy is frozen. `500` when
+/// which document is live cannot be decided. `None` for anything else — and for a
+/// `book:` document only once any fold-back owed is done ([`crate::projects::mode`]), so
+/// nothing reads it before.
 async fn moved_to_project(state: &AppState, book_id: &str, doc_id: &str) -> Option<Response> {
-    if doc_id != format!("book:{book_id}") || !state.is_project_book(book_id) {
+    if doc_id != format!("book:{book_id}") {
         return None;
     }
-    match crate::projects::ensure(state, book_id).await {
-        Ok(false) => return None,
-        Ok(true) => {}
-        // The store failed: still refuse, rather than let a client write the frozen copy.
-        Err(e) => eprintln!("[sync] {doc_id}: {e}"),
+    match crate::projects::mode(state, book_id).await {
+        crate::projects::Mode::Book => None,
+        crate::projects::Mode::Project => Some(gone_to_project(book_id)),
+        // The store failed: still refuse, rather than let a client touch `book:`.
+        crate::projects::Mode::Unavailable(e) => {
+            eprintln!("[sync] {doc_id}: {e}");
+            Some(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
     }
-    Some(
-        (
-            StatusCode::GONE,
-            axum::Json(serde_json::json!({
-                "error": "moved_to_project",
-                "project": crate::projects::doc_id(book_id),
-            })),
-        )
-            .into_response(),
+}
+
+fn gone_to_project(book_id: &str) -> Response {
+    (
+        StatusCode::GONE,
+        axum::Json(serde_json::json!({
+            "error": "moved_to_project",
+            "project": crate::projects::doc_id(book_id),
+        })),
     )
+        .into_response()
+}
+
+/// The locks a round (or adoption) holds for its whole read-merge-write.
+enum Held {
+    /// A book's structure document: the decision and the locks it was made under.
+    Decision(#[allow(dead_code)] crate::projects::Decision),
+    /// Any other document: its own lock.
+    Doc(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>),
+}
+
+/// For a round (or adoption) on one of `book_id`'s structure documents: the
+/// [`crate::projects::Decision`] it must hold for its whole read-merge-write (the
+/// `project:{id}` lock, and the `book:{id}` lock when `book:` is live), made once.
+/// `Ok(None)` for any other document (it takes its own lock). `Err` is the answer when
+/// the document is not the live one: `410` for `book:` of a project-backed book, `404`
+/// for `project:` of a book served from `book:` (rolled back, or refused), `500` when it
+/// cannot be decided.
+async fn structure_decision(
+    state: &AppState,
+    book_id: &str,
+    doc_id: &str,
+) -> Result<Option<crate::projects::Decision>, Response> {
+    let project_doc = crate::projects::doc_id(book_id);
+    let book_doc = format!("book:{book_id}");
+    if doc_id != project_doc && doc_id != book_doc {
+        return Ok(None);
+    }
+    let decision = crate::projects::decide(state, book_id).await;
+    match &decision.mode {
+        crate::projects::Mode::Unavailable(e) => {
+            eprintln!("[sync] {doc_id}: cannot tell which structure is live: {e}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        crate::projects::Mode::Project if doc_id == book_doc => Err(gone_to_project(book_id)),
+        crate::projects::Mode::Book if doc_id == project_doc => Err(StatusCode::NOT_FOUND.into_response()),
+        crate::projects::Mode::Project | crate::projects::Mode::Book => Ok(Some(decision)),
+    }
 }
 
 /// The doc type of `doc_id` **if** it is one of `book_id`'s documents, else `None`.

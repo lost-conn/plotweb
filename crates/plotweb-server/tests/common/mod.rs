@@ -173,10 +173,39 @@ pub fn edit_structure_as_device<E: std::fmt::Debug>(
     }
 }
 
-/// Flag every book on `state` when the suite runs with `PLOTWEB_TEST_PROJECTS=1`.
-fn flag_for_suite(state: &AppState) {
+/// Flag every book on `state` when the suite runs with `PLOTWEB_TEST_PROJECTS=1`, with
+/// the pre-projects backup taken first (phase P, P4), as `boot_state` does in production.
+fn flag_for_suite(state: &AppState, paths: &BackupPaths) {
     if projects_everywhere() {
         state.projects.set("*");
+        state.projects.set_coverage(paths.take(plotweb_server::f6::DEFAULT_RESERVE, &state.projects.wanted()));
+    }
+}
+
+/// What the pre-projects backup copies, and where to (phase P, P4).
+struct BackupPaths {
+    db_url: String,
+    rhype_dir: PathBuf,
+    crdt_dir: PathBuf,
+    backup_root: PathBuf,
+}
+
+impl BackupPaths {
+    /// [`plotweb_server::projects::backup::prepare`] over these stores (open: fine for
+    /// a test, which writes nothing meanwhile).
+    fn take(
+        &self,
+        reserve: u64,
+        wanted: &plotweb_server::projects::backup::Wanted,
+    ) -> plotweb_server::projects::backup::Coverage {
+        plotweb_server::projects::backup::prepare(
+            &self.db_url,
+            &self.rhype_dir,
+            &self.crdt_dir,
+            &self.backup_root,
+            reserve,
+            wanted,
+        )
     }
 }
 
@@ -256,7 +285,15 @@ impl TestApp {
             Some(backup_root.clone()),
         )
         .await;
-        flag_for_suite(&state);
+        flag_for_suite(
+            &state,
+            &BackupPaths {
+                db_url: db_url.clone(),
+                rhype_dir: rhype_dir.clone(),
+                crdt_dir: crdt_dir.clone(),
+                backup_root: backup_root.clone(),
+            },
+        );
         let headers = if projects_everywhere() {
             vec![("x-plotweb-client".to_string(), SCHEMA_2_CLIENT.to_string())]
         } else {
@@ -294,7 +331,7 @@ impl TestApp {
             &opts,
         )
         .await;
-        flag_for_suite(&state);
+        flag_for_suite(&state, &self.backup_paths());
         self.mode = if state.git_is_live() { Mode::Mirror } else { Mode::Frozen };
         self.state = Some(state.clone());
         self.router = test_router(state).await;
@@ -365,8 +402,13 @@ impl TestApp {
         // Keep whatever books were flagged before the restart, as the variable would.
         let flagged = self.flagged.clone();
         match &flagged {
-            Some(spec) => state.projects.set(spec),
-            None => flag_for_suite(&state),
+            Some(spec) => {
+                state.projects.set(spec);
+                state
+                    .projects
+                    .set_coverage(self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &state.projects.wanted()));
+            }
+            None => flag_for_suite(&state, &self.backup_paths()),
         }
         self.state = Some(state.clone());
         self.router = test_router(state).await;
@@ -376,9 +418,43 @@ impl TestApp {
     /// or comma-separated ids. Shared by every clone of the state, and kept across
     /// `restart`. Projects are created lazily, on the book's next use; call
     /// [`Self::boot_projects`] to run the boot pass instead.
+    ///
+    /// Runs the boot-time pre-projects backup pass first (phase P, P4: nothing creates
+    /// a project unless a backup covers its book), as `boot_state` does: a backup is
+    /// taken only for flagged books without a project that no earlier one covers. See
+    /// [`Self::flag_projects_without_backup`].
     pub fn flag_projects(&mut self, spec: &str) {
         self.state().projects.set(spec);
         self.flagged = Some(spec.to_string());
+        let wanted = self.state().projects.wanted();
+        let coverage = self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &wanted);
+        self.state().projects.set_coverage(coverage);
+    }
+
+    /// [`Self::flag_projects`] leaving the pre-projects backup as it stands.
+    pub fn flag_projects_without_backup(&mut self, spec: &str) {
+        self.state().projects.set(spec);
+        self.flagged = Some(spec.to_string());
+    }
+
+    /// Run the boot-time pre-projects backup pass now for what is flagged (`reserve`:
+    /// free space it must leave) and record its outcome on the state, as `boot_state`
+    /// does. The same reserve applies to runtime backups afterwards.
+    pub fn take_projects_backup(&mut self, reserve: u64) -> plotweb_server::projects::backup::Coverage {
+        let wanted = self.state().projects.wanted();
+        let coverage = self.backup_paths().take(reserve, &wanted);
+        self.state().projects.set_coverage(coverage.clone());
+        self.state().projects.set_reserve(reserve);
+        coverage
+    }
+
+    fn backup_paths(&self) -> BackupPaths {
+        BackupPaths {
+            db_url: self.db_url.clone(),
+            rhype_dir: self.rhype_dir.clone(),
+            crdt_dir: self.crdt_dir.clone(),
+            backup_root: self.backup_root.clone(),
+        }
     }
 
     /// Run the projects boot pass, as `main` does before serving.
@@ -603,6 +679,42 @@ impl TestApp {
     /// before P0 that sends nothing.
     pub fn set_client(&mut self, header: Option<&str>) {
         self.set_header("x-plotweb-client", header);
+    }
+
+    /// A request made on its own task, with this app's session and headers, that does not
+    /// borrow the app: for tests that race a request against something else. `body` is
+    /// JSON when given; `raw` sends bytes instead (a sync round).
+    pub fn detached(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        raw: Option<Vec<u8>>,
+    ) -> tokio::task::JoinHandle<(StatusCode, Vec<u8>)> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let payload = match (body, raw) {
+            (Some(json), _) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(json.to_string())
+            }
+            (None, Some(bytes)) => {
+                builder = builder.header("content-type", "application/octet-stream");
+                Body::from(bytes)
+            }
+            (None, None) => Body::empty(),
+        };
+        let mut req = builder.body(payload).unwrap();
+        if let Some(c) = &self.cookie {
+            req.headers_mut().insert("cookie", c.parse().expect("cookie header"));
+        }
+        self.apply_headers(&mut req);
+        let router = self.router.clone();
+        tokio::spawn(async move {
+            let resp = router.oneshot(req).await.expect("response");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+            (status, bytes.to_vec())
+        })
     }
 
     fn apply_headers(&self, req: &mut Request<Body>) {
