@@ -226,6 +226,83 @@ pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
     save_edit(book_id, |p| native::set_note_links(p, id, content))
 }
 
+// ── Note saves while the project is loading ─────────────────────────────────
+
+/// A note save made while the project had not loaded on this device: what its writes
+/// need, kept until the book is next opened with its project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedNoteSave {
+    pub title: String,
+    pub color: Option<String>,
+    pub content: String,
+}
+
+impl QueuedNoteSave {
+    fn encode(&self) -> Vec<u8> {
+        serde_json::json!({ "title": self.title, "color": self.color, "content": self.content })
+            .to_string()
+            .into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<QueuedNoteSave> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        Some(QueuedNoteSave {
+            title: v.get("title")?.as_str()?.to_string(),
+            color: v.get("color").and_then(|c| c.as_str()).map(str::to_string),
+            content: v.get("content")?.as_str()?.to_string(),
+        })
+    }
+}
+
+/// Whether a queued save is kept after trying it: only while the project is still not
+/// here. Made, refused (the note is gone, say) or stranded, it is done with; the body
+/// is in its own document either way.
+fn keep_queued(outcome: NoteSave) -> bool {
+    outcome == NoteSave::Waiting
+}
+
+/// Keep `save` as `note_id`'s latest save until `book_id` is next opened with its
+/// project (`Structure::Waiting` lasts the session; reloading online brings it). No
+/// timer: nothing here reads the page once it is gone.
+pub(crate) fn queue_note_save(book_id: &str, note_id: &str, save: QueuedNoteSave) {
+    let (book, note) = (book_id.to_string(), note_id.to_string());
+    crate::local_store::spawn(async move {
+        if let Err(e) = crate::local_store::queue_note_save(&book, &note, &save.encode()).await {
+            log::warn!("local-first project: note {note}: could not keep its save for later: {e}");
+        }
+    });
+}
+
+/// `book_id` has just opened with its project: make the note saves kept while it was
+/// loading, then forget them. Called once the open book is installed, outside its borrow.
+pub(crate) fn apply_queued_note_saves(book_id: &str) {
+    let book = book_id.to_string();
+    crate::local_store::spawn(async move {
+        let saves = match crate::local_store::queued_note_saves(&book).await {
+            Ok(saves) => saves,
+            Err(e) => {
+                log::warn!("local-first project: {book}: could not read the note saves kept here: {e}");
+                return;
+            }
+        };
+        for (note_id, bytes) in saves {
+            let outcome = match QueuedNoteSave::decode(&bytes) {
+                Some(save) => note_meta(&book, &note_id, Some(&save.title), save.color.as_deref())
+                    .and(note_links(&book, &note_id, &save.content)),
+                None => NoteSave::Refused,
+            };
+            if outcome != NoteSave::Saved {
+                log::warn!("local-first project: note {note_id}: a save kept while the project loaded: {outcome:?}");
+            }
+            if !keep_queued(outcome)
+                && let Err(e) = crate::local_store::forget_queued_note_save(&book, &note_id).await
+            {
+                log::warn!("local-first project: note {note_id}: could not forget its kept save: {e}");
+            }
+        }
+    });
+}
+
 // ── Book metadata ────────────────────────────────────────────────────────────
 
 // Each says whether it was made: for a project book this write **is** the save (the
@@ -376,6 +453,24 @@ mod tests {
         // Nothing open: the id-derived name.
         assert_eq!(body_name("b", "c1", BodyKind::Chapter), "chapter:c1");
         assert_eq!(body_to_open("b", "c1", BodyKind::Chapter), BodyOpen::Named("chapter:c1".into()));
+    }
+
+    /// A note save made while the project was loading is kept whole (title, colour,
+    /// text) and dropped only once it no longer waits.
+    #[test]
+    fn a_queued_note_save_round_trips_and_is_kept_only_while_waiting() {
+        let save = QueuedNoteSave { title: "Cast".into(), color: Some("teal".into()), content: "{\"x\":1}".into() };
+        assert_eq!(QueuedNoteSave::decode(&save.encode()), Some(save));
+        let plain = QueuedNoteSave { title: "T".into(), color: None, content: String::new() };
+        assert_eq!(QueuedNoteSave::decode(&plain.encode()), Some(plain));
+        assert_eq!(QueuedNoteSave::decode(b"not json"), None);
+        assert!(keep_queued(NoteSave::Waiting));
+        for done in [NoteSave::Saved, NoteSave::Refused, NoteSave::Stranded] {
+            assert!(!keep_queued(done));
+        }
+        assert_eq!(NoteSave::Saved.and(NoteSave::Waiting), NoteSave::Waiting);
+        assert_eq!(NoteSave::Waiting.and(NoteSave::Refused), NoteSave::Refused);
+        assert_eq!(NoteSave::Refused.and(NoteSave::Stranded), NoteSave::Stranded);
     }
 
     /// A flat project plus a top-level node and a note that name no body (what the

@@ -1423,6 +1423,8 @@ fn open_project(book_id: String, mut project: Project, ds: DocStore, chapters: V
     // The legacy replay starts after this book's first successful project sync
     // (`crate::replay::project_synced`).
     crate::sync::register_book(&book_id, store);
+    // Note saves made in an earlier session while this project had not loaded here.
+    crate::local_project::apply_queued_note_saves(&book_id);
 }
 
 fn open_waiting(
@@ -1716,7 +1718,7 @@ pub fn sync_notes(book_id: &str, notes: &[Note], tree: &NoteTree) {
 ///
 /// What it came to (a project-backed book's native write can be refused, or wait for
 /// the project to load).
-pub fn note_meta(
+pub(crate) fn note_meta(
     book_id: &str,
     note_id: &str,
     title: Option<&str>,
@@ -1753,7 +1755,7 @@ pub fn note_meta(
 ///
 /// What it came to (see [`note_meta`]; also `Stranded` for a bodiless note's text that
 /// could not be given its body name).
-pub fn note_links(book_id: &str, note_id: &str, content: &str) -> crate::local_project::NoteSave {
+pub(crate) fn note_links(book_id: &str, note_id: &str, content: &str) -> crate::local_project::NoteSave {
     if is_project(book_id) {
         return crate::local_project::note_links(book_id, note_id, content);
     }

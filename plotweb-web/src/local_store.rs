@@ -1480,6 +1480,65 @@ pub async fn is_unsent(label: &str) -> StorageResult<bool> {
 // like the cutover flags, so a compaction cannot collect it and no write has to read
 // another's first.
 
+// ── Note saves waiting for their project (phase P, P7b) ─────────────────────
+//
+// A note saved while its project-backed book has not loaded on this device
+// (`Structure::Waiting`, which lasts the session) cannot write its title, colour or
+// link index anywhere: the project is not here. The save is kept under
+// `_note_saves/{book}/{note}` (the latest one per note) and made when the book is next
+// opened with its project (`local_project::apply_queued_note_saves`). The body itself
+// is in its own document already. Like `_unsent/`, outside every document's keys.
+
+const NOTE_SAVES_PREFIX: &str = "_note_saves/";
+
+fn note_save_key(book_id: &str, note_id: &str) -> String {
+    format!("{NOTE_SAVES_PREFIX}{book_id}/{note_id}")
+}
+
+/// Keep `save` (encoded by `local_project`) as `note_id`'s latest save waiting for
+/// `book_id`'s project.
+pub(crate) async fn queue_note_save(book_id: &str, note_id: &str, save: &[u8]) -> StorageResult<()> {
+    let backend = backend().await?;
+    queue_note_save_in(&backend, book_id, note_id, save).await
+}
+
+pub(crate) async fn queue_note_save_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+    note_id: &str,
+    save: &[u8],
+) -> StorageResult<()> {
+    backend.put(&note_save_key(book_id, note_id), save).await
+}
+
+/// Every note save waiting for `book_id`'s project, as `(note_id, save)`.
+pub(crate) async fn queued_note_saves(book_id: &str) -> StorageResult<Vec<(String, Vec<u8>)>> {
+    let backend = backend().await?;
+    queued_note_saves_in(&backend, book_id).await
+}
+
+pub(crate) async fn queued_note_saves_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+) -> StorageResult<Vec<(String, Vec<u8>)>> {
+    let prefix = format!("{NOTE_SAVES_PREFIX}{book_id}/");
+    let mut found = Vec::new();
+    for key in backend.list(&prefix).await? {
+        let Some(note_id) = key.strip_prefix(&prefix) else { continue };
+        if let Some(bytes) = backend.get(&key).await? {
+            found.push((note_id.to_string(), bytes));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// `note_id`'s waiting save was made (or can never be): forget it.
+pub(crate) async fn forget_queued_note_save(book_id: &str, note_id: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    backend.delete(&note_save_key(book_id, note_id)).await
+}
+
 const UNSENT_PREFIX: &str = "_unsent/";
 
 fn unsent_key(label: &str) -> String {
@@ -1996,6 +2055,23 @@ mod tests {
     /// compaction, which is what took the metadata beside a document before.
     /// A book held for an upgrade must still say how much it is keeping after the app
     /// restarts — and opening a chapter (which compacts it) must not forget that.
+    /// P7b: a note saved while its project had not loaded is kept, the latest per note,
+    /// across a restart, and listed for its own book only.
+    #[test]
+    fn a_note_save_waiting_for_its_project_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(queue_note_save_in(&backend, "bk", "n1", b"first")).unwrap();
+        block_on(queue_note_save_in(&backend, "bk", "n1", b"latest")).unwrap();
+        block_on(queue_note_save_in(&backend, "bk", "n2", b"other")).unwrap();
+        block_on(queue_note_save_in(&backend, "bk2", "n9", b"elsewhere")).unwrap();
+        let reopened: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        assert_eq!(
+            block_on(queued_note_saves_in(&reopened, "bk")).unwrap(),
+            vec![("n1".to_string(), b"latest".to_vec()), ("n2".to_string(), b"other".to_vec())]
+        );
+    }
+
     #[test]
     fn the_unsent_set_survives_a_restart_and_a_compaction() {
         let dir = tempfile::tempdir().expect("tempdir");

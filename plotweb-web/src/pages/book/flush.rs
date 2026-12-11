@@ -148,9 +148,6 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
 /// straight through), so the timer path and the leave path cannot drift apart: there is
 /// one place that decides whether a note may be written, and one place that clears
 /// `note_dirty`.
-/// How soon a note save waiting for its project to load is tried again.
-const NOTE_WAITING_RETRY_MS: u32 = 2_000;
-
 fn flush_note(state: BookState, store: AppStore, note_id: String) {
     if let Some(h) = state.note_save_timer_id.get() {
         rinch_core::clear_timeout(h);
@@ -186,16 +183,19 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     use crate::local_project::NoteSave;
     match meta.and(links) {
         NoteSave::Saved => {}
-        // The project has not loaded here yet: nothing failed and nothing was written.
-        // Keep the work dirty and try again shortly; the body itself is already in this
-        // device's store.
+        // The project has not loaded here yet (`Structure::Waiting`, which lasts the
+        // session): nothing failed and nothing could be written. The save is kept on
+        // this device and made when the book is next opened with its project
+        // (`local_project::queue_note_save`); the body itself is in its own document
+        // already. No retry timer: this runs on every exit, leaving the book included,
+        // and a timer would outlive the page whose signals it reads.
         NoteSave::Waiting => {
-            state.note_dirty.set(true);
-            state.note_save_status.set("saving");
-            let retry = note_id.clone();
-            state.note_save_timer_id.set(Some(rinch_core::reactive::unowned(|| {
-                rinch_core::set_timeout(NOTE_WAITING_RETRY_MS, move || flush_note(state, store, retry))
-            })));
+            crate::local_project::queue_note_save(
+                &bid,
+                &note_id,
+                crate::local_project::QueuedNoteSave { title: title_val, color: color_val, content },
+            );
+            state.note_save_status.set("queued");
             return;
         }
         // Refused: nothing written; stays dirty for the next save.

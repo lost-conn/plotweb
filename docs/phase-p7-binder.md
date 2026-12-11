@@ -802,8 +802,16 @@ never a legacy edit:
   rescued copy" and a notice says so (`local_project::STRANDED_NOTICE`): never left
   unmarked. A note save says what its native writes came to (`local_project::NoteSave`):
   refused keeps the note dirty and shows "Save failed — retry"; a project still loading
-  on this device (`Structure::Waiting`) is not a failure: the note stays dirty, reads
-  "Saving…" and is tried again every 2 s. A delivery's 404 while the book's live
+  on this device (`Structure::Waiting`, which lasts the session: a waiting book never
+  switches to its project mid-session) is not a failure: the save's title, colour and
+  link-index text are kept under `_note_saves/{book}/{note}` (the latest per note,
+  `local_project::queue_note_save`), the note reads "Saved on this device", and they
+  are made when the book is next opened with its project
+  (`local_project::apply_queued_note_saves`, from `local_book::open_project`; kept
+  while still waiting, forgotten once made or refused). The body is in its own document
+  either way. No retry timer: a note save runs on every exit, leaving the book included,
+  and a timer armed there would outlive the page whose signals it reads (the book page
+  also cancels the note debounce in its cleanup). A delivery's 404 while the book's live
   structure document is itself unsent (a body named or made here, delivered before the
   project push lands) is expected and is not counted towards `MAX_DELIVERY_STRIKES`; it
   is retried when the structure syncs. Left: a tab killed between the

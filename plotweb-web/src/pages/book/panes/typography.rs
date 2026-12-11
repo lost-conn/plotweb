@@ -120,6 +120,10 @@ pub(super) fn save_font_settings(
             span_rule: None,
         };
         api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
+            // The answer can arrive after the page is gone.
+            if !font_status.is_alive() {
+                return;
+            }
             font_status.set(Some(match result {
                 Ok(_) => "Saved".to_string(),
                 Err(e) => format!("Not saved: {}", e.message),

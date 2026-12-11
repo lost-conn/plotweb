@@ -172,6 +172,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
         note_handle.get().set_dark_mode(dark);
     });
 
+    // Leaving the page: no note save may fire after it. The leave paths flush first, so
+    // nothing pending is lost; the debounce callback already bails on a freed scope
+    // (`bail_if_stale!`), and this cancels it outright. Read with `is_alive` +
+    // `try_get`: whether the page's signals are still alive while its cleanups run is
+    // not something to lean on, and `get` panics on a freed slot.
+    __scope.on_cleanup(move || {
+        if note_save_timer_id.is_alive()
+            && let Some(Some(handle)) = note_save_timer_id.try_get()
+        {
+            rinch_core::clear_timeout(handle);
+        }
+    });
+
     // The "no text of its own" line (phase P, P7b) is about the node it was opened for:
     // clear it once the author opens anything else.
     __scope.create_effect(move || {

@@ -918,6 +918,9 @@ where
                             }
                             "saved" => "Saved".to_string(),
                             "error" => "Save failed — retry".to_string(),
+                            // Kept on this device until the project loads here
+                            // (`local_project::queue_note_save`).
+                            "queued" => "Saved on this device".to_string(),
                             // Its text could not be given its body name (phase P,
                             // P7b): it is in a rescued copy on this device, not in
                             // the note.
