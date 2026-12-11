@@ -60,6 +60,62 @@ pub const PREFIX: &str = "pre-projects-";
 /// In [`Marker::covers`]: every book.
 pub const ALL: &str = "*";
 
+/// Which of the phase P backups a call is about: the pre-projects one (P4, this
+/// module's [`PROJECTS`]) or the pre-binder one (P7a, [`crate::binder::backup`]). The
+/// mechanism is the same (`docs/phase-p7-binder.md` §3.3: "reusing `src/backup.rs` and
+/// P4's coverage logic as is"); the names, log lines and which books need one differ.
+pub struct Kind {
+    /// The marker's file name, in the backup root.
+    pub marker_file: &'static str,
+    /// Backup directories are `{prefix}<UTC stamp>`.
+    pub prefix: &'static str,
+    /// The log tag, `[projects]`.
+    pub tag: &'static str,
+    /// How the log names it, `pre-projects`.
+    pub name: &'static str,
+    /// The boot line when nothing is taken: `every {covered} …`.
+    pub covered: &'static str,
+    /// The boot line when one is taken: `{n} {needing} …`.
+    pub needing: &'static str,
+    /// What an unreadable marker means, after the marker line.
+    pub unreadable_means: &'static str,
+    /// The lines logged (each with the tag) when a backup fails.
+    pub failed: &'static [&'static str],
+    /// Whether book `id` (one with a `book:` or project document) still needs a backup
+    /// before the step this one guards.
+    pub needs: fn(crdt_dir: &Path, id: &str) -> Result<bool, String>,
+    /// Whether a backup taken for every book ([`ALL`]) covers only the books it holds
+    /// ([`Marker::books`]), so a book created later gets its own before its step (the
+    /// pre-binder backup). `false` keeps P4's meaning: `*` covers every book, ever.
+    pub bound_all: bool,
+}
+
+/// The pre-projects backup (P4): before a book's project is created.
+pub const PROJECTS: Kind = Kind {
+    marker_file: MARKER_FILE,
+    prefix: PREFIX,
+    tag: "[projects]",
+    name: "pre-projects",
+    covered: "flagged book without a project is",
+    needing: "flagged book(s) without a project and",
+    unreadable_means: "Books that already have a project stay served and need no backup; a book \
+                       without one gets a fresh backup before its project is created.",
+    failed: &[
+        "NO PROJECT WILL BE CREATED for a book no backup covers: the pre-projects backup did not complete: {why}",
+        "Those books stay on their book: documents and are not gated.",
+        "Retried on the next boot.",
+    ],
+    needs: needs_project,
+    bound_all: false,
+};
+
+/// A flagged book needs a pre-projects backup while it has a `book:` document and no
+/// project.
+fn needs_project(crdt_dir: &Path, id: &str) -> Result<bool, String> {
+    Ok(crate::sync::doc_exists(crdt_dir, &format!("book:{id}")).map_err(|e| e.to_string())?
+        && !crate::sync::doc_exists(crdt_dir, &super::doc_id(id)).map_err(|e| e.to_string())?)
+}
+
 /// One completed backup, as the marker lists it.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Marker {
@@ -82,11 +138,19 @@ pub struct Marker {
     /// How many `book:` documents the copied canonical store holds.
     pub book_documents: usize,
     pub millis: u64,
+    /// For a kind with [`Kind::bound_all`]: the books (a `book:` or project document)
+    /// the copy holds, which is all an [`ALL`] backup covers. Absent in P4's markers (and
+    /// in any written before P7a), where `*` covers every book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub books: Option<Vec<String>>,
 }
 
 impl Marker {
     pub fn covers(&self, book_id: &str) -> bool {
-        self.covers.iter().any(|c| c == ALL || c == book_id)
+        self.covers.iter().any(|c| {
+            c == book_id
+                || (c == ALL && self.books.as_ref().is_none_or(|held| held.iter().any(|b| b == book_id)))
+        })
     }
 }
 
@@ -148,19 +212,26 @@ pub fn marker_path(backup_root: &Path) -> PathBuf {
 
 /// The marker as recorded (missing: no backups).
 pub fn read(backup_root: &Path) -> Coverage {
-    let path = marker_path(backup_root);
+    read_kind(&PROJECTS, backup_root)
+}
+
+/// [`read`] for either kind.
+pub fn read_kind(kind: &Kind, backup_root: &Path) -> Coverage {
+    let path = backup_root.join(kind.marker_file);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Coverage::default(),
-        Err(e) => return unreadable(&path, &e.to_string()),
+        Err(e) => return unreadable(kind, &path, &e.to_string()),
     };
     match serde_json::from_slice::<MarkerFile>(&bytes) {
         Ok(file) => {
             for m in &file.backups {
                 if m.dir.is_empty() || !Path::new(&m.dir).is_dir() {
                     eprintln!(
-                        "[projects] ****** THE PRE-PROJECTS BACKUP DIRECTORY {:?} DOES NOT EXIST (listed \
+                        "{} ****** THE {} BACKUP DIRECTORY {:?} DOES NOT EXIST (listed \
                          in {}): restore it from elsewhere if it is needed. ******",
+                        kind.tag,
+                        kind.name.to_uppercase(),
                         m.dir,
                         path.display()
                     );
@@ -168,15 +239,17 @@ pub fn read(backup_root: &Path) -> Coverage {
             }
             Coverage { backups: file.backups, ..Coverage::default() }
         }
-        Err(e) => unreadable(&path, &e.to_string()),
+        Err(e) => unreadable(kind, &path, &e.to_string()),
     }
 }
 
-fn unreadable(path: &Path, e: &str) -> Coverage {
+fn unreadable(kind: &Kind, path: &Path, e: &str) -> Coverage {
     let why = format!("the marker {} is unreadable ({e})", path.display());
     eprintln!(
-        "[projects] PRE-PROJECTS BACKUP MARKER: {why}. Books that already have a project stay served \
-         and need no backup; a book without one gets a fresh backup before its project is created."
+        "{} {} BACKUP MARKER: {why}. {}",
+        kind.tag,
+        kind.name.to_uppercase(),
+        kind.unreadable_means
     );
     Coverage { unreadable: Some(why), ..Coverage::default() }
 }
@@ -191,11 +264,24 @@ pub fn prepare(
     reserve: u64,
     wanted: &Wanted,
 ) -> Coverage {
-    let mut coverage = read(backup_root);
-    let needing = match books_needing(crdt_dir, wanted, &coverage) {
+    prepare_kind(&PROJECTS, db_url, rhype_dir, crdt_dir, backup_root, reserve, wanted)
+}
+
+/// [`prepare`] for either kind.
+pub fn prepare_kind(
+    kind: &Kind,
+    db_url: &str,
+    rhype_dir: &Path,
+    crdt_dir: &Path,
+    backup_root: &Path,
+    reserve: u64,
+    wanted: &Wanted,
+) -> Coverage {
+    let mut coverage = read_kind(kind, backup_root);
+    let needing = match books_needing(kind, crdt_dir, wanted, &coverage) {
         Ok(n) => n,
         Err(why) => {
-            log_failed(&why);
+            log_failed_kind(kind, &why);
             coverage.failed = Some(why);
             return coverage;
         }
@@ -203,23 +289,29 @@ pub fn prepare(
     if needing.is_empty() {
         if wanted != &Wanted::Books(Vec::new()) {
             println!(
-                "[projects] pre-projects backup: every flagged book without a project is covered by an \
+                "{} {} backup: every {} covered by an \
                  earlier backup ({} listed); none taken",
+                kind.tag,
+                kind.name,
+                kind.covered,
                 coverage.backups.len()
             );
         }
         return coverage;
     }
     println!(
-        "[projects] pre-projects backup: {} flagged book(s) without a project and not covered by any \
+        "{} {} backup: {} {} not covered by any \
          backup: taking a full backup",
-        needing.len()
+        kind.tag,
+        kind.name,
+        needing.len(),
+        kind.needing
     );
     let sqlite = crate::backup::sqlite_files(db_url);
-    match take(backup_root, crdt_dir, Some((rhype_dir, &sqlite)), wanted, reserve) {
+    match take(kind, backup_root, crdt_dir, Some((rhype_dir, &sqlite)), wanted, reserve) {
         Ok(m) => coverage.backups.push(m),
         Err(why) => {
-            log_failed(&why);
+            log_failed_kind(kind, &why);
             coverage.failed = Some(why);
         }
     }
@@ -229,27 +321,42 @@ pub fn prepare(
 /// At runtime: a canonical-store backup covering `wanted`, recorded in the marker.
 /// Blocking. The caller serializes these (one at a time per process).
 pub fn take_runtime(backup_root: &Path, crdt_dir: &Path, wanted: &Wanted, reserve: u64) -> Result<Marker, String> {
-    take(backup_root, crdt_dir, None, wanted, reserve)
+    take(&PROJECTS, backup_root, crdt_dir, None, wanted, reserve)
 }
 
-/// Flagged books that have a `book:` document, no project, and no backup covering them.
-fn books_needing(crdt_dir: &Path, wanted: &Wanted, coverage: &Coverage) -> Result<Vec<String>, String> {
+/// [`take_runtime`] for either kind.
+pub fn take_runtime_kind(
+    kind: &Kind,
+    backup_root: &Path,
+    crdt_dir: &Path,
+    wanted: &Wanted,
+    reserve: u64,
+) -> Result<Marker, String> {
+    take(kind, backup_root, crdt_dir, None, wanted, reserve)
+}
+
+/// Named books that have a `book:` or project document, still need a backup
+/// ([`Kind::needs`]), and have no backup covering them.
+fn books_needing(kind: &Kind, crdt_dir: &Path, wanted: &Wanted, coverage: &Coverage) -> Result<Vec<String>, String> {
     if wanted == &Wanted::Books(Vec::new()) || !crdt_dir.exists() {
         return Ok(Vec::new());
     }
-    let keys = crate::sync::store_list(crdt_dir, "book:").map_err(|e| e.to_string())?;
-    let ids: std::collections::BTreeSet<String> = keys
-        .iter()
-        .filter_map(|k| k.split('/').next())
-        .filter_map(|d| d.strip_prefix("book:"))
-        .map(str::to_string)
-        .collect();
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for prefix in ["book:", "project:"] {
+        let keys = crate::sync::store_list(crdt_dir, prefix).map_err(|e| e.to_string())?;
+        ids.extend(
+            keys.iter()
+                .filter_map(|k| k.split('/').next())
+                .filter_map(|d| d.strip_prefix(prefix))
+                .map(str::to_string),
+        );
+    }
     let mut out = Vec::new();
     for id in ids {
         if !wanted.names(&id) || coverage.covers(&id) {
             continue;
         }
-        if crate::sync::doc_exists(crdt_dir, &super::doc_id(&id)).map_err(|e| e.to_string())? {
+        if !(kind.needs)(crdt_dir, &id)? {
             continue;
         }
         out.push(id);
@@ -258,6 +365,7 @@ fn books_needing(crdt_dir: &Path, wanted: &Wanted, coverage: &Coverage) -> Resul
 }
 
 fn take(
+    kind: &Kind,
     backup_root: &Path,
     crdt_dir: &Path,
     full: Option<(&Path, &[PathBuf])>,
@@ -272,7 +380,7 @@ fn take(
         None => crate::backup::tree_size(crdt_dir).1,
     };
     crate::backup::check_space(backup_root, estimate, reserve)?;
-    let staging = Staging::begin(backup_root, PREFIX, "[projects]")?;
+    let staging = Staging::begin(backup_root, kind.prefix, kind.tag)?;
     let filled = (|| -> Result<Marker, String> {
         let (copies, scope) = match full {
             Some((rhype, sqlite)) => (crate::backup::copy_stores(crdt_dir, rhype, sqlite, &staging.partial)?, "full"),
@@ -286,7 +394,24 @@ fn take(
                     .len()
             })
             .unwrap_or(0);
+        let books = if kind.bound_all {
+            let copied = staging.partial.join("crdt");
+            let mut ids = std::collections::BTreeSet::new();
+            for prefix in ["book:", "project:"] {
+                let keys = crate::sync::store_list(&copied, prefix).map_err(|e| format!("list the copy: {e}"))?;
+                ids.extend(
+                    keys.iter()
+                        .filter_map(|k| k.split('/').next())
+                        .filter_map(|d| d.strip_prefix(prefix))
+                        .map(str::to_string),
+                );
+            }
+            Some(ids.into_iter().collect())
+        } else {
+            None
+        };
         let marker = Marker {
+            books,
             completed_at: crate::sync::now_stamp(),
             dir: staging.final_dir.display().to_string(),
             covers: wanted.covers(),
@@ -301,15 +426,17 @@ fn take(
             millis: started.elapsed().as_millis() as u64,
         };
         let manifest = serde_json::to_vec_pretty(&marker).map_err(|e| format!("encode manifest: {e}"))?;
-        let list = marker_list_with(backup_root, &marker)?;
-        staging.finish(&manifest, Some((MARKER_FILE, &list)))?;
+        let list = marker_list_with(kind, backup_root, &marker)?;
+        staging.finish(&manifest, Some((kind.marker_file, &list)))?;
         Ok(marker)
     })();
     match filled {
         Ok(m) => {
             println!(
-                "[projects] pre-projects backup {} ok ({}, covers {}): crdt {} file(s) {} ({} book \
+                "{} {} backup {} ok ({}, covers {}): crdt {} file(s) {} ({} book \
                  document(s)), rhypedb {} file(s) {}, sqlite {}; {} total in {:.1}s",
+                kind.tag,
+                kind.name,
                 m.dir,
                 m.scope,
                 m.covers.join(", "),
@@ -351,16 +478,16 @@ fn copy_canonical(crdt_dir: &Path, dest: &Path) -> Result<crate::backup::StoreCo
 
 /// The marker file's new bytes: what it lists now, plus `marker`. An unreadable marker is
 /// kept beside it (renamed), never overwritten.
-fn marker_list_with(backup_root: &Path, marker: &Marker) -> Result<Vec<u8>, String> {
-    let path = marker_path(backup_root);
+fn marker_list_with(kind: &Kind, backup_root: &Path, marker: &Marker) -> Result<Vec<u8>, String> {
+    let path = backup_root.join(kind.marker_file);
     let mut file = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<MarkerFile>(&bytes) {
             Ok(file) => file,
             Err(_) => {
                 let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-                let kept = backup_root.join(format!("{MARKER_FILE}.unreadable-{stamp}"));
+                let kept = backup_root.join(format!("{}.unreadable-{stamp}", kind.marker_file));
                 std::fs::rename(&path, &kept).map_err(|e| format!("keep the unreadable marker: {e}"))?;
-                eprintln!("[projects] the unreadable marker was kept as {}", kept.display());
+                eprintln!("{} the unreadable marker was kept as {}", kind.tag, kept.display());
                 MarkerFile::default()
             }
         },
@@ -372,9 +499,13 @@ fn marker_list_with(backup_root: &Path, marker: &Marker) -> Result<Vec<u8>, Stri
 }
 
 pub(crate) fn log_failed(why: &str) {
-    eprintln!("[projects] ************************************************************");
-    eprintln!("[projects] NO PROJECT WILL BE CREATED for a book no backup covers: the pre-projects backup did not complete: {why}");
-    eprintln!("[projects] Those books stay on their book: documents and are not gated.");
-    eprintln!("[projects] Retried on the next boot.");
-    eprintln!("[projects] ************************************************************");
+    log_failed_kind(&PROJECTS, why);
+}
+
+pub(crate) fn log_failed_kind(kind: &Kind, why: &str) {
+    eprintln!("{} ************************************************************", kind.tag);
+    for line in kind.failed {
+        eprintln!("{} {}", kind.tag, line.replace("{why}", why));
+    }
+    eprintln!("{} ************************************************************", kind.tag);
 }

@@ -1,0 +1,740 @@
+# Phase P, slice P7: the unified binder (design pass)
+
+Status: **draft for the author** (2026-12-11), written before any code. It covers what the
+binder looks like and does, how its writes reach the project document, how and when the
+rollback window closes, the gaps P5/P6 left for this slice, the sub-PRs, the risks, and six
+questions only the author can answer (at the end). Background: `docs/phase-p-projects.md`
+(the P7 row, the Decisions and the "As built" notes) and `design/06-projects-mockup.html`
+(the Workspace and Phone views and their scripts).
+
+**In one paragraph.** One tree in the sidebar replaces the sidebar chapter list, the
+chapters pane and the notes tree. A row is a node: a manuscript root, a part, a chapter, a
+scene or a note. Dragging moves it, and where it lands decides whether it counts. Every
+structure edit becomes a native tree operation (`Project::move_to`, `create_at`,
+`set_fields`, `delete_subtree`, `restore`) on the device's `project:` copy, synced as
+today. The legacy adapter (`apply_legacy_edit`) stops being the write path. A book
+stays foldable back into `book:` while it is **flat**. The first write that makes it non-flat (a
+nested scene, an excluded chapter, a scene cut to the notes) is the point of no return
+**for that book**. The binder is switched on per book, so that point is reached one book
+at a time, after a fresh backup.
+
+---
+
+## 1. What the author sees
+
+### 1.1 Layout
+
+**Desktop** (mockup Workspace view, `.binder`): the binder *is* the sidebar, the same
+276px column that holds today's chapter list. It contains, top to bottom:
+
+- The project header, as today: mini jacket, title, word count. The count now comes from
+  the tree's included nodes, not from summing the chapter list (P5's note).
+- **Manuscript**: the manuscript root row (book icon, P6's manuscript title), then its tree.
+  The header's "+" adds a node at the end of the manuscript's top level.
+- **Notes**: the project-wide notes tree, with its own "+".
+- **Trash**: collapsed by default, at the bottom. See Q3.
+- The tools footer stays (Typography, Beta readers, History, Preview, Theme, All
+  projects, Sign out). **Timeline** joins it as in the mockup's `.tools`. It is the
+  timeline that sits under the notes pane's Tree/Timeline switch today.
+
+The main pane opens whatever was clicked. The full-width chapters pane and the notes tree
+pane are gone. A click on the manuscript root opens the **manuscript view**, the
+chapters pane grown up (mockup `outline()`): title, words, counts per role, the level
+stack and numbering settings, and the root's own body ("front matter") if it has one.
+The panes stay one at a time until P10.
+
+**Phone** (mockup Phone view, `#phoneSheet`): the binder is a bottom sheet over the open
+document, about 72% of the height, opened from the topbar's menu button, which today opens
+the sidebar drawer. It holds the same rows, manuscript first and notes below. Long-press
+drags a row, as `notes-dnd.spec.ts` already does for notes. Every row also has a **⋯ menu**
+with **Move to…**, so no gesture is needed to move anything (§6, desktop parity).
+
+### 1.2 Rows
+
+The mockup's `row()`, from left to right: the expand twist, an icon (book for a manuscript,
+folder for a note with children, page otherwise, a dashed page when excluded), a numeral
+(see 1.3), the title, then facet glyphs (entity dot, event bar; these already exist on notes)
+and the word count. Included nodes show their own words plus everything included below them.
+Excluded and note rows show no count. Collapse state syncs, as `collapsed` does today.
+
+Badges:
+- **Excluded**: dimmed italic row with a dashed icon (`.row.ex`). Its whole subtree is shown
+  the same way.
+- **Recovered**: a small "recovered" pill on a node the tree put at the notes root
+  (`Tree::recovered`). Its tooltip names the reason in plain words, for example "was moved
+  into *The Survey* on another device while *The Survey* was being deleted". To clear it,
+  move the row anywhere, or choose **Keep here** in the row menu (a move to where it already
+  is). Either writes a fresh `loc`. Restoring the deleted parent also takes a
+  `ParentDeleted` node back home (P1 rule).
+- **Undone move** (decision 1): after a sync merge, any node that is new in `Tree::undone()`
+  gets one notice. Example: "*Crossing* was moved on two devices at once; the later move was
+  undone." The notice uses the existing `structure-notice` banner. Nothing changes on screen
+  except the row's place.
+
+### 1.3 Roles, levels and numbering
+
+- Each manuscript has a **level stack** (`ManuscriptMeta.levels`) that is edited in the
+  manuscript view, for example *Part › Chapter › Scene*. A node created in the binder gets
+  `default_role(levels, depth)`. **A move never changes a role** (decision 3).
+- The one exception is copied from the mockup's `move()`: a node that has **no role** (a
+  note) and is moved into a manuscript gets the role for its new depth, written in the same
+  change. That is a first assignment, not a re-role, and the toast says so ("It takes the
+  role *Scene* from the level stack").
+- The row menu has **Role ▸** (the stack's names, plus *None*), so the author can change a
+  role deliberately. Changing the stack never rewrites existing nodes.
+- Migrated books have the stack `["Chapter"]` (`MIGRATED_LEVELS`). Unchanged, a scene nested
+  under a chapter would get the role *Chapter*. **Q1** asks what to do about that.
+- **Numbering**: only included nodes with `numbered` set are counted. They are counted per
+  role in reading order, across the whole manuscript (`Numbering::Continuous`, the default)
+  or restarting under each parent (`PerParent`, a manuscript setting). The row menu toggles
+  **Number / Don't number**, for a prologue or an interlude. The binder shows the numeral on
+  every numbered role except the stack's deepest level when the stack has more than one
+  (the mockup numbers chapters but not scenes). Parts show "Part I" in the manuscript view.
+  A migrated one-level book therefore reads exactly as today's chapter list, which already
+  numbers 1…n.
+- Export is unchanged: P5 headings are titles at the role's level. Printing "Chapter 7" in
+  exports is not part of P7.
+
+### 1.4 Containers with bodies
+
+Any node may have a body (decision 2). A container opens like any node: its own body in the
+editor. Under the title, an empty body shows the placeholder "Text before what this
+contains: an epigraph, an introduction (optional)". Below the editor, a plain list of its
+children links to each one. The scene cards are P8. Export already prints title, then body,
+then children (P5).
+
+### 1.5 Opening a node: which editor
+
+There are still two editors in P7: the manuscript editor (3s debounce, feedback rail, find,
+no sigils) and the note editor (800ms debounce, sigils, facets, calendar). **Q2** chooses
+the rule. The recommendation is **by role**: a node that has a role opens in the manuscript
+editor wherever it sits, and a node with no role opens in the note editor. Under that rule a
+cut scene stays prose (no sigil menu, its feedback rail kept), and an excluded scene shows
+the mockup's banner: "Excluded: kept in place, but not counted, exported or shown to beta
+readers. **Include it**". A cut scene shows: "Not in the manuscript. Drag it back into a
+chapter to restore it."
+
+Either way, **the editor opens the node's `body` document as the tree names it**, never
+`chapter:{id}` or `note:{id}` built from the node id (see 2.1).
+
+### 1.6 Drag and drop
+
+The geometry is the notes tree's, which `notes-dnd.spec.ts` pins: the top 28% of a row drops
+before it, the bottom 28% after it, the middle into it, and the Notes header drops at the end
+of the notes root. Every rule below is enforced by `tree::validate_move` before anything is
+written. The binder only explains each refusal.
+
+| Drop | Result | What the author is told |
+|---|---|---|
+| Anything into itself or its own subtree | No drop highlight | (nothing) |
+| A manuscript root anywhere | Refused | "Manuscripts stay at the top level of a project." |
+| A node beside the manuscript root (top level) | Refused (`NotAManuscript`) | "Only manuscripts sit at the top." |
+| An included node to the notes, or under an excluded node | Moved; no longer included | "Moved out of *The Salt Road*. 1,980 words stop counting and beta readers won't see it. Nothing is deleted." |
+| A note into a manuscript, not under anything excluded | Moved; now included; gets a role if it had none | "Now part of *The Salt Road*: counted, exported, and in the next beta snapshot. It takes the role *Scene*…" |
+| Within a manuscript | Moved; role kept; numbers recomputed | (no toast) |
+| A row onto the Trash section | Delete (`delete_subtree`), not a move | See Q3 |
+| A trashed row out of the Trash | `restore`, or a move to where it was dropped | "Restored." |
+| Any move the merge did not land (`DidNotLand`) | Rolled back | `CONFLICT_NOTICE`, as today |
+
+**Cut a scene** is the second row of the table: drag it to Notes. The row menu also has
+**Cut to notes**, which moves the node to the end of the notes root. The node keeps its role
+and `numbered` flag. Its number drops out, and the numbers after it close up. Drag it back
+and the number returns. Its body, history and beta feedback (anchored on the node id) are
+not touched.
+
+### 1.7 The excluded toggle
+
+A row menu item (**Exclude / Include**) and the editor banner both toggle it. It exists
+only for nodes inside a manuscript. Notes are never included, so the item is hidden there.
+It is a `set_fields(excluded)`, so the node stays where it is. Its subtree goes dim.
+
+**New note here** on a manuscript row creates a role-less, excluded child: decision 4's
+chapter-local note. It opens in the note editor (under the role rule) and shows dashed
+inside the chapter.
+
+### 1.8 What goes and what stays
+
+- **Goes:** the sidebar chapter list (`sidebar.rs`), the chapters pane's list and reorder,
+  the notes pane's Tree view (`render` of `panes/notes.rs`), and the "Manuscript" and "Notes"
+  section headers.
+- **Stays, reached differently:** the Timeline (footer tool) and the Calendar (from the
+  timeline and from a note's time field, as today).
+- **Stays as it is:** History, Typography, Beta readers, Find, and Preview.
+- **The notes filter bar** (tags, facets, time) loses its home. See **Q6**.
+
+---
+
+## 2. Write path
+
+### 2.1 Client: native operations on the device's copy
+
+Today every structure **and metadata** write of a project book goes through the shadow
+`book:` document. The edit is made there and diffed into the project by
+`apply_legacy_edit` (`local_book::with_book` → `edit_project`). That adapter **refuses
+everything once the project is not flat**. The refusal covers more than chapter and note
+moves: renames, note colours, facets, link indexes (`note_links`), typography
+(`set_font_settings`), the calendar and the span rule. **All of these callers must move**,
+or a non-flat book silently stops saving its typography and its link index. The inventory
+is every `with_book` and `edit_structure` caller in `local_book.rs`, `pages/book/mod.rs`,
+`panes/{chapters,notes,note_editor}.rs`, and the calendar and typography panes.
+
+The new API is one entry point, `local_project::edit(book_id, |p: &mut Project| -> Result<_, ProjectError>)`:
+
+- It runs the closure on the open project inside **one Automerge change**. This needs a
+  public `Project::change(|p| …)` wrapping today's private `atomically`, so a compound op
+  rolls back whole: "move into a manuscript and take a role", or "create a node, then fill
+  in its title and colour".
+- Then it persists, rebuilds the projections and nudges sync, exactly as
+  `apply_to_project` does now.
+- A `ProjectError` rolls back and shows `CONFLICT_NOTICE`, or a specific message for
+  `Move(_)` refusals.
+- Metadata writes become `Project::set_meta` and `set_manuscript_meta` (typography is per
+  manuscript, already stored there).
+
+**Body names.** A node gets its body name **when it is created**, and the name is always
+derived from **its own id**:
+
+- `chapter:{id}` for a node created directly under a manuscript root;
+- `note:{id}` for one created in the notes tree;
+- `node:{id}` for anything else (a nested scene, a chapter-local note, a container), and
+  for a manuscript root that later gets front matter.
+
+The prefixes stay opaque to every reader. The choice has two purposes. A book whose
+author only does flat things stays flat (`check_legacy` wants exactly `chapter:{id}` and
+`note:{id}`), so its rollback stays open. And two devices can never give one node two
+different body documents (2.3).
+
+**Projections.** The binder renders from a new `store.binder: Signal<Vec<BinderRow>>`
+(flattened rows: id, depth, kind, role label, numeral, title, included, excluded, recovered
+reason, words, body). It is built from `project.tree()` and the manuscript meta after every
+local op and every merged sync round. The surfaces that still read the legacy signals keep
+them, now derived from the tree:
+
+- `store.chapters` = the manuscript's **included sections** in reading order (`Tree::sections`),
+  each carrying its body name. Find, Preview, the sidebar total and the beta pane read
+  this. Audit every consumer, because a surface that reads the top-level list instead hides
+  nested text.
+- `store.notes` = the notes root tree, which the timeline, calendar and link index read.
+
+**Word counts.** Today the client only knows chapter counts from REST `/chapters` plus the
+live count of the open chapter. P7a adds `GET /api/books/{id}/word-counts` → `{doc_id: words}`
+(the server's cached `canonical_word_count`, owner-checked). The client overlays the live
+count of the open body, as `record_chapter_word_count` does now.
+
+**Editors open by body name.** `local_store` opens `format!("chapter:{chapter_id}")`
+(`local_store.rs:541`), `format!("note:{note_id}")` (`:1438`), and `find.rs:460` checks
+the same. All three take the doc id from the node's record instead. A node with no body
+(only a manuscript root, under the naming rule) gets `node:{id}` named in the project
+**before** the body is first persisted. The project change must reach the server before the
+body does, so the server's sync membership (`nodes[].body`) admits the body. P3's new
+chapters already depend on this ordering, and P7 needs an e2e test for it.
+
+### 2.2 Server: one native seam, and the REST routes on it
+
+P7a adds `projects::edit_native(state, book_id, |p: &mut Project| …)`. It runs under the
+held `Decision` (same lock order: `project:` then `book:`), loads the project, runs the
+closure in one change, saves, then calls `claim_book_bodies` and `checkpoints.mark`.
+`ProjectError::DidNotLand` and `Move(_)` → 409 `CONFLICT_ERROR`. An unreadable project →
+500. For a project-backed book, every server-side structure writer goes through it instead
+of `edit_cutover_structure`'s adapter path:
+
+- **Notes REST** (`routes/notes.rs`):
+  - create → `create_at` (parent = the given note, or the notes root; body `note:{id}`);
+  - update → `set_fields`;
+  - move → `move_to`;
+  - delete → `delete_subtree`;
+  - tree order → one `move_to` per node whose place changed.
+- **Chapters REST** (`routes/chapters.rs`): kept with its legacy meaning, defined over the
+  primary manuscript's **top level**:
+  - create → `create_at(root, end)` with the default role and body `chapter:{id}`;
+  - rename → `set_fields`;
+  - reorder → `move_to` for each node that moved, and **409 if the given ids are not exactly
+    the top-level children**;
+  - delete → `delete_subtree`.
+
+  No P3+ client calls these for a project book. They remain for scripts, tests and anything
+  older.
+- **Import** (`routes/import.rs`): new chapters are `create_at` at the end of the primary
+  manuscript. Its "a refused import removes the bodies it wrote" rule stays.
+- **Book metadata** (`routes/books.rs:282`: title, description, cover) → `set_meta`.
+- **MCP `create_note` / `update_note`**: the same native ops. `agent_may` is checked **on the
+  tree the write is about to change, inside the same lock**. That closes the P5
+  check-then-write window as well as the "every note write is refused on a non-flat
+  project" gap. No new tools in P7. Moving notes already exists (`update_note`'s parent).
+  P9 renames the tools. `tests/mcp.rs` keeps its exact tool list and gains non-flat cases:
+  - a note filed in the notes tree of a nested book can be created, renamed and moved;
+  - a move into a chapter is refused;
+  - a move under an excluded chapter-local note is allowed, and the node stays excluded.
+
+For a book that is not project-backed, `edit_cutover_structure` is unchanged (none exist in
+production, but the suite runs both modes).
+
+**Reads by body name.** The server still builds body ids from node ids in places:
+`routes/notes.rs:47,242,421,496` and MCP `read_note`. A chapter cut to the notes has body
+`chapter:X`, which `note:X` does not find, so it reads blank. Those reads take the body
+name from the tree, the way `manuscript.rs` already does.
+
+**Remaining `legacy_view` users.** `cutover_structure` keeps serving it, as a best effort,
+to:
+- REST `GET /chapters` and `GET /notes`, now documented as "the primary manuscript's top
+  level" and "the notes tree", nothing deeper;
+- the book metadata reads (beta description and cover, export title, MCP `list_books`);
+- P4's fold-back and catch-up.
+
+`apply_legacy_edit` survives for three callers only: the client's legacy replay, P4's
+catch-up, and a `book:`-served book's own path. A later cleanup slice deletes them with
+`book:` (§3.4).
+
+### 2.3 `check_push` follow-ups
+
+Two items were left out of P3's optional list. Each is decided here.
+
+- **Lost body conflict values.** These matter once any node can gain a body. A push after
+  which a node holds **two different `body` values** (`get_all` on `body`) is refused with a
+  new `PushRefusal::BodyConflict`. So is a push that **renames** an existing body or names one
+  that is not `{chapter,note,node}:{that node's id}`. Server-side writers (restore's
+  `kept_bodies`, migrations) do not go through `check_push` and are unaffected. With 2.1's
+  naming rule, correct clients never trip it. The check is cheap: per node, only when
+  `body` changed.
+- **Moves under a trashed non-root node.** **Not added.** A device that moved a node into
+  a subtree that was deleted elsewhere while it was offline is legitimate, and P1's
+  `took` rescue already shows such a node at the notes root, recovered. Refusing it would
+  need the device's causal view of the delete, which `check_push` does not have. Since
+  the outcome is already safe and visible (the "recovered" badge), the cost is not worth
+  it. The reasoning goes into `push.rs`'s module docs so nobody re-adds it as an obvious
+  gap.
+
+### 2.4 The client gate
+
+`CLIENT_SCHEMA` becomes **3** in P7b. A book whose binder is switched on (§3.3) requires
+schema 3, using the P0/P2 machinery (`client_gate::required_schema`). A P3–P6 build (a
+stale web tab, or the desktop app) would show a non-flat book as its legacy view, with nested
+scenes simply missing, and would have every structure edit refused. Holding it behind the
+426 banner ("needs a newer PlotWeb", work kept locally) is clearer and loses nothing. Books
+without the binder keep requiring 2.
+
+---
+
+## 3. Closing the rollback window
+
+### 3.1 Where the point of no return is
+
+A project folds back into `book:` exactly while `check_legacy` passes. These are the
+conditions:
+- every node in the primary manuscript is a direct child, not excluded, with body
+  `chapter:{id}`;
+- every notes-tree node has body `note:{id}`;
+- no `loc` is unreadable.
+
+A rollback (`PLOTWEB_PROJECTS_BOOKS` emptied) of a flat book is lossless today. Once a book
+is not flat, the same rollback is a **partial fold-back**: `FOLDED BACK ONLY PARTLY` names
+each node `book:` cannot show. Nothing is deleted, but those nodes are invisible to the
+P6-era client served from `book:`. If `book:` is then edited, the re-flag catch-up may be
+refused ("needs a decision").
+
+So the window does not close at a deploy. **It closes per book, at the first non-flat
+write**, and only a binder action can make that write. 2.2's native REST and MCP ops
+preserve flatness: they create `chapter:`/`note:` bodies at the top level and in the notes
+tree, and `agent_may` forbids the agent every shape-changing move.
+
+### 3.2 What stops working, per book, after that point
+
+- **Rollback by emptying the projects flag**: partial, as above. It stays available as an
+  emergency switch but is no longer a recovery plan.
+- **Turning the binder off for that book**: ignored, with a boot log line (`binder stays on
+  for X: not flat`). The old panes would hide text.
+- **Schema-2 clients**: held (§2.4).
+- **The legacy replay** of pre-P3 `book:` work held on a schema-1 device: `apply_legacy_edit`
+  refuses on a non-flat project. Today a refusal says the changes "will be tried again"
+  (`replay.rs:338`), which would repeat forever. P7b changes this: once the project is not
+  flat, the device's `book:` copy is set aside and shown in the rescue viewer (P3 built it),
+  with one notice. The work is kept and visible, but not merged.
+
+### 3.3 The switch, and the rollout
+
+P7 ships **behind a per-book server switch**: `PLOTWEB_BINDER_BOOKS=<ids>|*|@file`, parsed
+like `PLOTWEB_PROJECTS_BOOKS`. REST `Book` gains `binder: Option<bool>`. A client shows the
+binder only when it is set, and otherwise the old panes, which run on native ops after
+P7b. A switched-on book requires schema 3.
+
+**A pre-binder backup goes first.** The boot that finds a binder-switched book not covered
+by any backup takes a full backup: `{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`,
+reusing `src/backup.rs` and P4's coverage logic as is. The newest recovery point is then
+taken right before the window can close, not on 2026-12-11.
+
+Recommended rollout:
+
+1. **P7a** deploys dark. Watch the boot and the MCP reads in production.
+2. **P7b** deploys. Every book still uses the old UI, now writing natively, and is still
+   flat. The full rollback is still open. Let it run for a few days of real writing.
+3. **Check the Devices list.** No device below schema 2 should hold unsent `book:` work.
+   The author's desktop is the known one: rebuild it, or confirm it has nothing unsent. Its
+   replay then lands while the book is still flat.
+4. **P7c**: switch on one throwaway book (`PLOTWEB_BINDER_BOOKS=<scratch id>` + restart; the
+   pre-binder backup is taken). Nest, exclude, cut, restore a checkpoint, and use two
+   devices. Then switch on one real book.
+5. **P7d**: `*` + restart. The old panes and the client's shadow write path are deleted.
+
+**What is irreversible, and when:**
+
+| Moment | Reversible? | Recovery if something is wrong |
+|---|---|---|
+| P7a, P7b deploys | Yes: redeploy the previous build | — |
+| A book's binder switched on, still flat | Yes: switch it off | — |
+| That book's first non-flat write | **No** for rollback; the binder stays on | Restore a checkpoint from before (P5's `restore_manuscript` takes a flat version onto a nested book, keeping text from outside the version aside); the trash; the pre-binder backup |
+| P7d (`*`) | Per book, as above | As above |
+
+### 3.4 Recovery after the window
+
+The recovery story becomes:
+
+- **checkpoints v2**: they record the whole manuscript tree, and restore works on any
+  shape, so restoring a pre-binder checkpoint is the per-book undo of a restructure;
+- **the trash**: nothing is hard-deleted;
+- **the pre-binder and pre-projects backups**, restored by hand.
+
+`book:` documents, fold-back, catch-up and the replay stay **in the code** through P7. That
+code is harmless and can only help. A later cleanup slice removes them once every device
+is on schema 3. P7d updates the P4 runbook: the projects flag is no longer to be emptied.
+
+---
+
+## 4. Gaps carried from P5 and P6
+
+| Gap | In P7? |
+|---|---|
+| History modal shows nothing when a restore fails (`modals.rs:221` only handles `Ok`) | **Yes, P7c.** Show the server's message in the dialog: a 409 `Unexpressible`/`CONFLICT_ERROR` text, or "could not be restored" for a 500. Non-flat restores become ordinary once nesting exists. |
+| Aside text not shown (`GET …/history/{cp}/aside`) | **Yes, P7c.** A BeforeRestore checkpoint in History shows "*N passages kept aside*", expandable and read-only, each with **Copy text**. A "make it a note" action is deferred: a read-only view loses nothing. |
+| Card "edited …" ignores note edits | **The author decides: Q5.** It is a one-line change in `canonical_book`'s loop either way. |
+| MCP native tree ops | **Yes, P7a** (2.2): the tree path for the existing note tools; the rule checked under the write's lock; no new tools until P9. |
+| Note writes refused on a non-flat project (REST and MCP) | **Yes, P7a** (2.2). |
+| Undone-move notice (decision 1) never shown to the author | **Yes, P7c** (1.2). |
+
+---
+
+## 5. Slicing
+
+Each slice is one PR and can be deployed on its own. Tests run as usual:
+- `cargo test` in both suite modes (default and `PLOTWEB_TEST_PROJECTS=1`), `nice`/`ionice`;
+- e2e in the default and the cut-over/projects modes;
+- a native desktop smoke through rinch MCP.
+
+**P7a: server native seam (dark).** `projects::edit_native`; notes, chapters, import,
+book-meta and MCP writes on it for project books; body reads by tree name; `GET …/word-counts`;
+`check_push` body-conflict rule; `PLOTWEB_BINDER_BOOKS`, `Book.binder`, required schema 3
+for switched books, the pre-binder backup and its boot lines; `Project::change` made public.
+*The author sees:* nothing (MCP note writes would now work on a non-flat book, but none
+exists). *Tests:*
+- every notes, chapters and MCP route on a hand-built non-flat project: nested scenes, a cut
+  chapter in the notes, an excluded chapter-local note;
+- flat parity: REST answers identical before and after, both suite modes;
+- the `agent_may` cases under the lock;
+- `check_push` refusing a body conflict and a rename;
+- the backup taken once, covering the switched books.
+
+**P7b: client writes natively (old UI).** `local_project::edit`; every `with_book` and
+`edit_structure` caller ported (chapters, notes, facets, links, titles, typography,
+calendar, span rule); editors open by body name; `CLIENT_SCHEMA` 3; the replay's set-aside
+fallback when not flat. The shadow stays only as a **read** projection for the old panes.
+*The author sees:* nothing. *Tests:*
+- the existing e2e suite unchanged in projects mode, which is the main proof;
+- a two-device e2e of concurrent offline reorders (the later move undone, the notice
+  deferred to P7c);
+- body-before-project ordering for a new chapter made offline;
+- property tests extended with field writes (role, excluded, body) concurrent with moves,
+  and with the compound "move in + take a role" op (`project_props.rs`);
+- desktop: add, rename and reorder a chapter; edit a note's facets; change typography.
+
+**P7c: the binder, behind the switch.** The binder (desktop sidebar, phone sheet), rows,
+roles and level-stack settings, numbering, excluded toggle, containers, the drag rules and
+**Move to…**, the trash, the recovered badge, the undone notice, the manuscript view, the
+editor choice (Q2); History's restore errors and aside view. The old panes stay for books
+without the switch. *The author sees:* the binder on the switched books. *Tests:*
+- e2e `binder.spec.ts` for every row of the 1.6 table, cut and restore of a scene, excluding
+  a chapter (counts and export), the role on entry, numbering after a cut, the trash and
+  restore, and a recovered orphan from two devices;
+- a hidden-text audit spec: a nested scene is found by Find, shown in Preview and counted on
+  the dashboard;
+- phone widths 390/360 (sheet, long-press, Move to…);
+- desktop: open, nest, cut and restore through rinch MCP (drag *and* Move to…).
+
+**P7d: on for every book; old panes removed.** `*` in production (go-ahead), the chapters
+pane list, notes Tree view, sidebar chapter list and shadow write path deleted, the runbook
+updated, Q5's choice applied. *The author sees:* the binder everywhere. *Tests:* the full
+suites with the old panes gone (specs that drove them are ported or retired, each named in
+the PR).
+
+---
+
+## 6. Risks and how each is tested
+
+- **Replicas computing different trees.** The binder adds no tree logic of its own: every
+  op is a `Project` method, and `tree.rs` stays the only materializer. P1's property tests
+  (`tree_props.rs`, `project_props.rs`) gain concurrent field writes and the compound
+  role-on-entry op. A two-device e2e checks agreement after crossing offline moves.
+- **Hidden text.** Any surface still reading a top-level list misses nested scenes.
+  Mitigation: `store.chapters` *is* the included sections (2.1), and the P7c audit spec
+  covers Find, Preview, dashboard and beta. Grep every `store.chapters` reader in review.
+- **Flush when the open node changes under the editor.** The editor is chosen at open time,
+  and by role (Q2), so a move never switches editors; only an explicit role change does,
+  and that path runs `flush_pending_edits` first. Deleting the open node flushes, then shows
+  its parent. When another device trashes or moves the open node, the editor stays open
+  with a banner ("deleted on another device: **Restore**"), the same way a moved chapter
+  keeps its editor today. Tests: e2e for each exit inside the debounce window, matching the
+  existing flush specs.
+- **A body pushed before the project names it** (404, then the client unregisters it).
+  Mitigation: names are written at create (2.1). Test: offline create, then reconnect, in
+  P7b.
+- **Desktop parity.** rinch's native drag-and-drop is not proven for a long tree. **Move
+  to…** in every row menu is the guaranteed path, and it is tested on desktop through rinch
+  MCP. Drag is checked early in P7c; if it falls short, desktop ships menu-only and gets a
+  card. Clicks inside draggable rows are dropped (the design-revamp trap), so row actions
+  stay siblings of the drag source, as in `panes/notes.rs`.
+- **Old clients.** Schema 3 holds them on switched books (2.4). A stale web tab reloads into
+  the new build.
+- **Closing the window by accident.** It closes only by a binder action on a switched book
+  (3.1), after a fresh backup. The boot lists non-flat books: `[projects] N book(s) no longer
+  flat (rollback would be partial): …`.
+
+---
+
+## 7. Open questions for the author
+
+**Q1. Level stack for the migrated books.** Every book today has `["Chapter"]`, so a scene
+nested under a chapter would default to the role *Chapter*.
+- (a) Leave it. The author sets each manuscript's stack in the manuscript view before
+  nesting.
+- (b) Treat an untouched `["Chapter"]` as `["Chapter", "Scene"]`. The binder writes it, in
+  the same change, the first time anything is nested under a chapter, and says so in the
+  toast.
+- (c) Ask in a one-time dialog on the first nest.
+
+*Recommendation: (b).* It is the common case, it is written only when it is first needed,
+it is changeable afterwards (adding *Part* above it later re-roles nothing), and it adds no
+dialog.
+
+**Q2. Which editor opens a node.**
+- (a) **By role**: a node with a role (chapter, scene, part…) opens in the manuscript
+  editor wherever it is, and a node without one in the note editor.
+- (b) **By location**: inside a manuscript opens the manuscript editor and outside opens the
+  note editor (the mockup's `body()`).
+
+*Recommendation: (a).* Under (b), a cut scene would open with the sigil menu on. `$` refs
+typed into it would ride back into the prose when it returns, against decision 5, and its
+feedback rail would vanish while it is out. Under (a), a move never switches editors
+mid-session, which removes a whole class of flush hazards (§6). Chapter-local notes are
+role-less, so they still open as notes.
+
+**Q3. Delete and the trash.** Deleting is a move to the trash and nothing is lost, but
+today a chapter delete asks first in a dialog, and restoring a chapter has no UI.
+- (a) A collapsed **Trash** section at the bottom of the binder, with **Restore** and
+  drag-out. Delete becomes immediate, with an **Undo** toast and no dialog.
+- (b) The same Trash section, keeping the confirm dialog.
+- (c) Trash in the History tool instead of the binder.
+
+*Recommendation: (a).* The delete really is reversible now, and a dialog for something
+undoable trains people to click through dialogs. The trash is where the author looks for
+what they deleted.
+
+**Q4. Keep the old panes as a fallback?**
+- (a) Remove them in P7d.
+- (b) Keep a "classic view" toggle for a few weeks.
+- (c) Keep them only for books that are still flat.
+
+*Recommendation: (a)*, with the switch (§3.3) serving as the trial period. The old panes
+cannot show a nested book (they would hide text), so they cannot be a fallback for the
+books where one would matter. Before P7d they remain on every book not yet switched.
+
+**Q5. Should the dashboard card's "edited …" move when a note is edited?** (Asked after P6,
+not yet answered.)
+- (a) Yes: any body the project names, notes included (not the trash).
+- (b) No: the structure and the manuscript's included bodies only, as now.
+
+*Recommendation: (a).* With one tree, "the project" is everything in it, and a planning
+session that only touches notes is still work on the project. The cost is one cached
+timestamp read per note body per card, which is cheap at nine books. The card's word
+count stays the manuscript's.
+
+**Q6. Where the notes filter goes.** The notes pane's filter bar (tags, facets, time terms)
+goes away with the notes Tree view.
+- (a) A filter field at the top of the binder's Notes section, narrowing only the notes
+  (never the manuscript) and keeping matching rows' ancestors visible, the way the Tree
+  filter works now. The Timeline keeps sharing the same filter state (`BookState`), as it
+  does with the Tree today.
+- (b) The filter lives only on the Timeline, and the binder has plain text search.
+
+*Recommendation: (a)* in P7c, reusing `notes_filter.rs` as is. The filter is how a large
+notes tree stays usable, and (b) would take that away from the place notes are opened.
+Filtering the manuscript is a different feature (scene card status and POV, P8).
+
+## 8. Decisions (the author, 2026-12-11)
+
+1. **Level stack (Q1): leave it.** Migrated books keep `["Chapter"]`; nothing is rewritten on the
+   first nest. The author sets each manuscript's level stack themselves, so P7 must make the
+   stack editable (manuscript view) and reachable from the binder; a nest beyond the stack gets
+   `default_role` as the tree defines it, and the binder should make that visible rather than
+   silently surprising (e.g. a hint pointing at the level stack).
+2. **Editor (Q2): by role, and plan to merge the editors.** A node with a role (chapter, scene,
+   part, a cut scene) opens in the manuscript editor wherever it sits; a role-less note keeps the
+   note editor (sigils, facets). A **merged editor** is planned as its own slice after P7 (not in
+   P7); P7 must not entrench the split further than it is today.
+3. **Delete (Q3): trash + Undo toast.** Collapsed Trash section at the bottom of the binder with
+   Restore and drag-out; delete is immediate with an Undo toast, no confirm dialog.
+4. **Old panes (Q4): removed in P7d.** The per-book switch is the trial period.
+5. **Card "edited …" (Q5): notes count.** Any body the project names (not the trash) moves it;
+   the card's word count stays the manuscript's.
+6. **Notes filter (Q6): top of the binder's Notes section**, notes only, ancestors kept visible,
+   Timeline shares the filter state; reuse `notes_filter.rs`.
+
+---
+
+## 9. As built
+
+### P7a: server native seam (dark)
+
+**The seam.** `projects::edit_native(state, book_id, edit)` (blocking core
+`edit_native_blocking`) loads the project, runs the edit and a link relink in one
+`Project::change` (now public: all or nothing, nests; a failure inside a nested
+`atomically` fails the whole change), saves only if the heads moved, and maps
+`NativeError::Refused` → `CanonicalWrite::Refused`, `NativeError::Conflict` and every
+`ProjectError` but `Automerge`/`Load` → 409 `CONFLICT_ERROR`, `Automerge`/`Load` → 500. It is
+reached through `routes::edit_cutover_structure`, which gained a fourth argument (the native
+closure) and runs it in place of the adapter on the `Mode::Project` branch, under the held
+decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first path and a
+`book:`-served book keep the legacy closure. The ops live in `src/native.rs`:
+`create_note`/`update_note`/`delete_note`/`move_note`/`replace_note_tree`,
+`add_chapter`/`rename_chapter`/`delete_chapter`/`reorder_chapters`, `set_book_meta`.
+
+**Decisions made while building (none contradict §8):**
+
+- **Every project-backed book takes the native path**, flat or not (all production books
+  since the P4 flip). The parity below is what makes that safe.
+- **What a "note" is, server side**: a live node that is not reserved, has kind `Node`, and
+  is not included, i.e. anything in the notes tree, a recovered node, and an excluded node
+  (and its subtree) inside a manuscript: the same line `agent_may` draws. `GET /notes` still
+  lists the notes tree only (its legacy meaning); `GET /notes/{id}`, the note writes and
+  MCP `read_note`/`update_note` reach any note, chapter-local ones included.
+- **A note the server creates is always named `note:{id}`** (§2.2), wherever it is filed.
+- **Bodies by the name the node gives, read and write** (review round 1 widened this from
+  reads): on a project-backed book `routes::body_names` / `routes::body_target` resolve a
+  node's body from the tree, never from its id. A note's body is read (`project_note`) and
+  written (`PUT /notes/{id}` content, its authority check, the stale-claim clear) there, so
+  a cut chapter's `chapter:X` or a chapter-local `node:x1` is the document touched; the
+  same for `GET /chapters`, `GET /chapters/{id}` (`canonical_chapter_from`) and
+  `PUT /chapters/{id}` content on a top-level node whose body is not `chapter:{id}`. A body
+  another book owns (or whose owner is unreadable) is never written (500, nothing stored).
+  **A node with no body**: a note gets `note:{id}`, named on the node in the same native
+  change that takes the request (`native::update_note`), then the text is written there; a
+  top-level node of the chapter list (a part) refuses text with 409
+  (`chapters::NO_TEXT_OF_ITS_OWN`), since the chapter content path writes no structure; the
+  binder gives such a node a body (P7c). Body names never change (`check_push`), so a name
+  read before the write's lock still names that body. Sweep of the other sites that build
+  `chapter:{id}` / `note:{id}`: the git-era tools (F6 catch-up, backfill, shadow, audit,
+  `doc_times`) and `book:` membership read git or `book:` structures, where those names
+  are the definition; import, `native::create_note` and `add_chapter` *create* nodes with
+  exactly those names; checkpoint/aside, export, beta and the MCP read tools already read
+  by body (`manuscript.rs`, P5).
+- **Chapter reorder keeps the legacy leniency** (unknown ids dropped, duplicates collapsed,
+  an omitted chapter kept at its old place) instead of §2.2's "409 unless exactly the
+  top-level children": flat parity, and no P3+ client calls it for a project book.
+  `native::reorder_target` is the rule.
+- **One deliberate difference from the adapter**: a *partial* reorder no longer leaves links
+  to the omitted chapter unresolved. The adapter relinked before re-adding the chapters an
+  order left out; the native path relinks after. Only a stale client sends a partial order.
+  (`native::tests::a_partial_reorder_no_longer_unresolves_links`.)
+- **A move to a parent that is not a note** answers as the legacy route always has (500
+  "failed to move note"), kept for parity, **except** the note's current parent: a
+  chapter-local note is reordered among its siblings under its included chapter
+  (`native::move_note`, MCP `update_note` with `position` and/or that `parent_id`); what is
+  included does not change, and `agent_may` allows it.
+- **A refused note create leaves no body**: MCP `create_note` with a body stores and claims
+  `note:{id}` before the structure write; if that write is refused (the agent rule under
+  the lock, a parent that is not a note), fails or conflicts, the body and its owner record
+  are removed (`routes::discard_body`, shared with the refused import).
+- **`Project::change` nests truly**: `apply_legacy_edit` and `restore_manuscript` asked
+  `get_heads()` to say whether they changed anything, which closes Automerge's open
+  transaction (0.5.12) and broke all-or-nothing inside a change. They now use
+  `Project::mark` / `changed_since` (heads outside a change, the pending-op count inside
+  one). `save`/`merge`/`doc_mut().get_heads()` inside a change are documented as closing
+  it. Test: `a_legacy_edit_nests_in_a_change`.
+- **MCP**: the pre-check on a read of the tree stays (an early, specific answer), and the
+  same `agent_may` rule is checked again on the tree the write changes, inside the lock
+  (`routes::notes::TreeRule`, refusals prefixed `RULE_REFUSED`). A tool that makes two writes
+  (create then facets; move then rename) checks each under its own lock. The tool list is
+  unchanged. The MCP note index (`notes::note_index`) is the tree's for a project book.
+- **`check_push`**: `PushRefusal::BodyConflict` (a node left with two `body` values),
+  `BodyRenamed` (an existing body renamed or removed) and `NotOwnBody` (a new body not named
+  `{chapter,note,node}:{node id}`), checked only when a node's body values changed. Module
+  docs record why moves under a trashed non-root node are not refused (§2.3).
+- **`GET /api/books/{id}/word-counts`** → `{doc_id: words}`: every body the project names
+  (trashed included) or, for a `book:`-served book, its chapters' and notes'; the cached
+  `canonical_word_count`, owner-checked (another book's body, or one with no count, is left
+  out). Session auth, 404 for a book the caller does not own.
+- **The binder switch** (`src/binder.rs`): `PLOTWEB_BINDER_BOOKS` (ids / `*` / `@file`,
+  re-read on change). `AppState::is_binder_book` = named **and** project-backed **and**
+  covered by a pre-binder backup; a named book that is not is logged once (`[binder] book X:
+  named for the binder, but it stays off: …`). A switched book requires schema 3 for sync
+  and REST writes (`client_gate::required_schema`; `rest_gate` already gated project books),
+  and reads `Book.binder: true` (absent for every other book).
+- **The pre-binder backup** is P4's mechanism with its own names: `projects::backup::Kind`
+  (marker, prefix, log tag and lines, which books need one), `PROJECTS` (byte-identical P4
+  lines) and `binder::backup::BINDER` (`pre-binder.json`, `{backups}/pre-binder-<UTC>/`,
+  `[binder]`). Boot: `boot_state` takes a **full** backup only when a named book (one with a
+  `book:` or project document) is covered by none; nothing named takes nothing. Runtime (a
+  book named later through the `@file`; testing only, as P4's): a canonical-store backup is
+  taken before the book's project lock in `decide`/`mode`. A failure keeps every uncovered
+  book switched off (schema 2) until the next boot. Boot lines (after `projects::boot`):
+  `[binder] no books have the binder switched on (PLOTWEB_BINDER_BOOKS unset)` or
+  `[binder] binder books: …` plus `[binder] book X: binder on (requires client schema 3)`.
+  **A `*` pre-binder backup covers only the books it holds** (`Kind::bound_all`;
+  `Marker::books`, the book/project documents in the copy): a book created after it is not
+  covered, so with `*` it gets its own canonical-store backup before its project lock on
+  first touch (its creation, in practice) and only then is switched; a boot that finds such
+  a book uncovered takes a full one. P4's pre-projects marker keeps `*` = every book (no
+  `books` list), so production's book creation is unchanged until the binder is named.
+- **Q5 server side**: done, and only for switched books, so every other card reads exactly
+  as before: `canonical_book`'s `updated_at` also takes the latest change of every live body
+  the project names outside the included sections (notes, chapter-local notes; never the
+  trash). The word count stays the manuscript's.
+
+**Parity evidence.**
+- `tests/native.rs::a_flat_book_answers_the_same_through_the_native_ops`: 21 REST writes
+  (chapters create/rename/reorder/content/delete, notes create/update with facets/move/
+  refused moves/tree PUT/delete, book metadata) and an import, each run on a book served
+  from `book:` and on a project-backed one; after every step the write's answer and every
+  read (`GET /books/{id}`, `/chapters`, `/notes`, each chapter and note) are equal up to ids
+  and clocks. Runs in both suite modes.
+- `native::tests` (unit): adapter vs native `legacy_view` after every op on a flat project,
+  and `native_ops_keep_the_trees_hidden_invariants`: after every native op on a flat
+  project (loaded as a device would), each node placed exactly once and every stored node
+  placed, nothing recovered, no move undone, no unreadable loc, `took` changed only on a
+  deleted node, no untouched node re-keyed, and every key the op wrote ends in the
+  writer's salt and is unique among its siblings (trash locs aside: P1's `delete_subtree`
+  files them all at `PosKey::first()`). Deeper checks for P7c, when non-flat writes come
+  from the binder: the `tree_props`/`project_props` property suites driven through the
+  native ops with concurrent replicas (settle stamps reused, `took` union on concurrent
+  deletes, recovered-node restore), and `check_push` run over every native write's result.
+- The whole existing suite passes in both modes; the only tests changed are the two in
+  `tests/projects.rs` that asserted the adapter's refusal of a non-flat book (now: the
+  writes land and the scene stays nested; the 409 and the refused-import cleanup are
+  exercised on a project with no manuscript).
+
+**Review round 2:** only a request carrying text resolves and owner-checks a body
+(`body_target`); a title, colour or facets edit answers exactly as before, even with the
+body's owner record unreadable (`tests/native.rs::a_title_edit_never_reads_the_body_owner`).
+Reusing the project `cutover_structure` already loaded, instead of the second
+`projects::current` read per chapter/note request, was left out: `cutover_structure` hands
+back the legacy view, not the project, so it would widen the seam; a candidate for P7b's
+read path.
+
+**For P7b (from review round 2):** a REST text write to a note node with no body names
+`note:{id}` on it (above). A P7b+ device may meanwhile give the same node a body of its own
+(`node:N`); after the merge the node holds two body values, and that device's next push is
+refused with `BodyConflict` and goes through the rescue. P7b must rule this out: e.g. the
+server never names a body on a node a client may also name (refuse text to a bodiless node,
+as the chapter route does), or the client always defers to a body name the server gave.
+
+**Deferred:** nothing from P7a's list. Not done here (later slices, as planned): client
+native writes and `CLIENT_SCHEMA` 3 (P7b); the binder UI (P7c). (`checkpoints.mark` and the
+F5 mirror mark run in `routes::project_write` after a changed native write, as they did after
+the adapter's.)

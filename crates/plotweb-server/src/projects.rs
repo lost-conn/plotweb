@@ -1262,6 +1262,23 @@ async fn cover_unlocked(state: &AppState, book_id: &str) {
     .await;
 }
 
+/// Before taking `book_id`'s project lock: if it is named for the binder (phase P, P7a)
+/// and no pre-binder backup covers it, take one (runtime, canonical store) here, with no
+/// lock held — the same pattern as [`cover_unlocked`]. A failure is recorded on the
+/// binder's coverage (the book stays switched off) and logged.
+async fn cover_binder_unlocked(state: &AppState, book_id: &str) {
+    if !state.binder.may_take_for(book_id) || !state.is_project_book(book_id) {
+        return;
+    }
+    let (binder, crdt, root, book) = (
+        state.binder.clone(),
+        state.crdt_dir.clone(),
+        state.storage.archive_root().to_path_buf(),
+        book_id.to_string(),
+    );
+    let _ = tokio::task::spawn_blocking(move || binder.cover_blocking(&book, &crdt, &root)).await;
+}
+
 /// Take `book_id`'s `project:{id}` lock, decide which structure document is live (doing
 /// any create, catch-up or fold-back that needs first: see the module docs), and, when it
 /// is `book:`, take that lock too. Every writer of either structure document does its
@@ -1278,6 +1295,7 @@ pub async fn decide(state: &AppState, book_id: &str) -> Decision {
         };
     }
     cover_unlocked(state, book_id).await;
+    cover_binder_unlocked(state, book_id).await;
     let project = state.doc_locks.for_doc(&doc_id(book_id)).lock_owned().await;
     let mode = resolve_locked(state, book_id).await;
     let book = match mode {
@@ -1335,6 +1353,7 @@ pub async fn mode(state: &AppState, book_id: &str) -> Mode {
     if let Some(held) = held_mode(book_id) {
         return held;
     }
+    cover_binder_unlocked(state, book_id).await;
     let flagged = state.is_project_book(book_id);
     match state.projects.known(book_id) {
         Some(Known::Project) if flagged => return Mode::Project,
@@ -1616,6 +1635,120 @@ where
     }
 }
 
+/// Why a native edit ([`edit_native`]) did not write.
+#[derive(Debug)]
+pub enum NativeError {
+    /// The request itself is refused (it names a note the book does not have, say):
+    /// the route answers as it always has for that. Nothing written.
+    Refused(String),
+    /// The project cannot take the edit as asked (it has no manuscript, say): 409, as
+    /// for a conflict. Nothing written.
+    Conflict(String),
+    /// A tree operation refused or failed (see [`edit_native_blocking`] for how each
+    /// is answered). Nothing written.
+    Project(plotweb_crdt::project::ProjectError),
+}
+
+impl From<plotweb_crdt::project::ProjectError> for NativeError {
+    fn from(e: plotweb_crdt::project::ProjectError) -> Self {
+        NativeError::Project(e)
+    }
+}
+
+/// Run `edit` on the stored project as **one change** of tree operations (phase P,
+/// P7a: the native write path; `docs/phase-p7-binder.md` §2.2), then relink every
+/// note's edges against the titles as they now stand
+/// ([`plotweb_crdt::project::relink`], what `prepare_book_edit` does for the adapter),
+/// in the same change, and save. Blocking; **the caller holds the `project:{id}` lock**
+/// (a [`Decision`] that said [`Mode::Project`]).
+///
+/// Unlike [`edit_blocking`] this works on a project of any shape. A refusal rolls the
+/// whole change back: [`NativeError::Refused`] is the request's own refusal; a
+/// `ProjectError` that is a conflict in the tree (`DidNotLand`, a `Move` refusal, a
+/// node another device deleted meanwhile, …) is [`Outcome::Conflict`] (409); a store or
+/// Automerge failure is [`Outcome::Failed`] (500), as is a project that cannot be read.
+pub fn edit_native_blocking(
+    crdt_dir: &Path,
+    book_id: &str,
+    edit: impl FnOnce(&mut Project) -> Result<(), NativeError>,
+) -> Outcome<String> {
+    use plotweb_crdt::project::ProjectError;
+    let doc = doc_id(book_id);
+    let mut project = match load_blocking(crdt_dir, book_id) {
+        Ok(Some((project, _))) => project,
+        Ok(None) => return Outcome::Failed(format!("{doc}: no project document")),
+        Err(e) => return Outcome::Failed(e),
+    };
+    let heads = project.doc_mut().get_heads();
+    let result = project.change(|p| {
+        edit(p)?;
+        plotweb_crdt::project::relink(p)?;
+        Ok::<(), NativeError>(())
+    });
+    match result {
+        Ok(()) => {}
+        Err(NativeError::Refused(e)) => return Outcome::Refused(e),
+        Err(NativeError::Conflict(e)) => return Outcome::Conflict(e),
+        Err(NativeError::Project(e @ (ProjectError::Automerge(_) | ProjectError::Load(_)))) => {
+            return Outcome::Failed(format!("{doc}: {e}"));
+        }
+        Err(NativeError::Project(e)) => return Outcome::Conflict(e.to_string()),
+    }
+    if project.doc_mut().get_heads() == heads {
+        return Outcome::Applied(false);
+    }
+    match crate::sync::save_project_doc(crdt_dir, &doc, &project.save()) {
+        Ok(()) => Outcome::Applied(true),
+        Err(e) => Outcome::Failed(format!("{doc}: {e}")),
+    }
+}
+
+/// [`edit_native_blocking`] on a worker, for a caller holding a [`Decision`] that said
+/// [`Mode::Project`] (`routes::edit_cutover_structure` does).
+pub async fn edit_native<F>(state: &AppState, book_id: &str, edit: F) -> Outcome<String>
+where
+    F: FnOnce(&mut Project) -> Result<(), NativeError> + Send + 'static,
+{
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    match tokio::task::spawn_blocking(move || edit_native_blocking(&crdt_dir, &book, edit)).await {
+        Ok(outcome) => outcome,
+        Err(e) => Outcome::Failed(format!("{}: edit worker panicked: {e}", doc_id(book_id))),
+    }
+}
+
+/// What reading a book's project found (see [`current`]).
+pub enum Current {
+    /// The book is served from this project.
+    Project(Box<Project>),
+    /// Not project-backed (not cut over, unflagged, refused, or no `book:` yet).
+    NotProject,
+    /// It is project-backed, but its project cannot be read just now.
+    Unavailable(String),
+}
+
+/// The project a book is served from, read once (creating or catching it up first if
+/// need be, exactly as [`legacy_structure`] does), for the readers that need the tree
+/// itself: a note's body by its node's body name, a note filed outside the notes tree.
+pub async fn current(state: &AppState, book_id: &str) -> Current {
+    if !state.cutover.is_cut_over(book_id) {
+        return Current::NotProject;
+    }
+    match ensure(state, book_id).await {
+        Ok(true) => {}
+        Ok(false) => return Current::NotProject,
+        Err(e) => return Current::Unavailable(e),
+    }
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    match tokio::task::spawn_blocking(move || load_blocking(&crdt_dir, &book)).await {
+        Ok(Ok(Some((project, _)))) => Current::Project(Box::new(project)),
+        Ok(Ok(None)) => Current::Unavailable(format!("{}: the project document vanished", doc_id(book_id))),
+        Ok(Err(e)) => Current::Unavailable(e),
+        Err(e) => Current::Unavailable(format!("read worker failed: {e}")),
+    }
+}
+
 // ── Boot ────────────────────────────────────────────────────────────────────
 
 /// Counts from [`boot`].
@@ -1643,7 +1776,7 @@ pub struct BootSummary {
 }
 
 /// Every book id the metadata store knows, sorted.
-async fn all_book_ids(state: &AppState) -> Vec<String> {
+pub(crate) async fn all_book_ids(state: &AppState) -> Vec<String> {
     let mut ids: Vec<String> = state
         .rhype
         .find("Book")

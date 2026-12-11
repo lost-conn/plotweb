@@ -234,12 +234,16 @@ impl ClientGate {
     }
 }
 
-/// The client schema `book_id` requires: [`crate::projects::REQUIRED_SCHEMA`] (2) for a
-/// project-backed book ([`AppState::is_project_book`], phase P, P2), else 0 — and never
-/// less than `PLOTWEB_REQUIRE_SCHEMA`'s rules ask, which stay as a test and drill knob.
+/// The client schema `book_id` requires: [`crate::binder::REQUIRED_SCHEMA`] (3) for a
+/// book whose binder is switched on ([`AppState::is_binder_book`], phase P, P7a),
+/// [`crate::projects::REQUIRED_SCHEMA`] (2) for any other project-backed book
+/// ([`AppState::is_project_book`], phase P, P2), else 0 — and never less than
+/// `PLOTWEB_REQUIRE_SCHEMA`'s rules ask, which stay as a test and drill knob.
 pub fn required_schema(state: &AppState, book_id: &str) -> u32 {
     let rules = state.client_gate.required_for(book_id);
-    if state.is_project_book(book_id) {
+    if state.is_binder_book(book_id) {
+        rules.max(crate::binder::REQUIRED_SCHEMA)
+    } else if state.is_project_book(book_id) {
         rules.max(crate::projects::REQUIRED_SCHEMA)
     } else {
         rules

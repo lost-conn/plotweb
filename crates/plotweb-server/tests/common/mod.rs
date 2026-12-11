@@ -207,6 +207,23 @@ impl BackupPaths {
             wanted,
         )
     }
+
+    /// The pre-binder backup pass (phase P, P7a), as `boot_state` runs it.
+    fn take_binder(
+        &self,
+        reserve: u64,
+        wanted: &plotweb_server::projects::backup::Wanted,
+    ) -> plotweb_server::projects::backup::Coverage {
+        plotweb_server::projects::backup::prepare_kind(
+            &plotweb_server::binder::backup::BINDER,
+            &self.db_url,
+            &self.rhype_dir,
+            &self.crdt_dir,
+            &self.backup_root,
+            reserve,
+            wanted,
+        )
+    }
 }
 
 pub struct TestApp {
@@ -455,6 +472,22 @@ impl TestApp {
             crdt_dir: self.crdt_dir.clone(),
             backup_root: self.backup_root.clone(),
         }
+    }
+
+    /// Name books for the binder (phase P, P7a; `PLOTWEB_BINDER_BOOKS`) and run the
+    /// boot-time pre-binder backup pass for them, as `boot_state` does. Returns the
+    /// pass's coverage.
+    pub fn flag_binder(&mut self, spec: &str) -> plotweb_server::projects::backup::Coverage {
+        self.state().binder.set(spec);
+        let wanted = self.state().binder.wanted();
+        let coverage = self.backup_paths().take_binder(plotweb_server::f6::DEFAULT_RESERVE, &wanted);
+        self.state().binder.set_coverage(coverage.clone());
+        coverage
+    }
+
+    /// [`Self::flag_binder`] leaving the pre-binder backup as it stands.
+    pub fn flag_binder_without_backup(&mut self, spec: &str) {
+        self.state().binder.set(spec);
     }
 
     /// Run the projects boot pass, as `main` does before serving.

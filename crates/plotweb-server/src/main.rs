@@ -128,6 +128,10 @@ async fn main() {
         println!("[projects] project-backed books: {}", state.projects.describe());
     }
     plotweb_server::projects::boot(&state).await;
+    // Phase P, P7a: which books have the binder switched on (PLOTWEB_BINDER_BOOKS; the
+    // pre-binder backup was taken in `boot_state`). Dark until P7c: only the client gate
+    // (schema 3) and `Book::binder` read it.
+    plotweb_server::binder::log_boot(&state).await;
     // Every body document belongs to exactly one book: record the owner of every body
     // each book names (books oldest first; a body two books name stays with the first,
     // logged). Idempotent; never fails the boot. See `owners`.

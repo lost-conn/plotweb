@@ -65,6 +65,7 @@ pub async fn list(
                     model: StructureModel::Book,
                     manuscripts: one_manuscript(&id, &data.title, word_count),
                     note_count: git_note_count(&state, &id).await,
+                    binder: None,
                     id,
                 });
             }
@@ -87,6 +88,7 @@ pub async fn list(
                     model: StructureModel::Book,
                     manuscripts: None,
                     note_count: None,
+                    binder: None,
                 });
             }
         }
@@ -160,6 +162,7 @@ pub async fn create(
     let model = crate::projects::model_of(&state, &id);
     // A new project is one manuscript (the book's id is its root's), empty, no notes.
     let manuscripts = one_manuscript(&id, &req.title, 0);
+    let binder = state.is_binder_book(&id).then_some(true);
     let book = Book {
         id,
         title: req.title,
@@ -173,6 +176,7 @@ pub async fn create(
     cutover: cut_over,
         calendar: None,
         span_rule: None,
+        binder,
         model,
         manuscripts,
         note_count: Some(0),
@@ -231,6 +235,7 @@ pub async fn get(
                 calendar: data.calendar,
                 span_rule: data.span_rule,
                 model: StructureModel::Book,
+                binder: None,
             };
             (StatusCode::OK, Json(serde_json::to_value(book).unwrap()))
         }
@@ -279,6 +284,17 @@ pub async fn update(
     // build cannot parse.
     let canonical = {
         let req = req.clone();
+        let meta = crate::native::MetaEdit {
+            title: req.title.clone(),
+            description: req.description.clone(),
+            font_settings_json: req
+                .font_settings
+                .clone()
+                .map(|fs| plotweb_crdt::font_settings_json(&Some(fs))),
+            cover_ref: req.cover_image.clone(),
+            calendar_json: req.calendar.clone().map(|c| plotweb_crdt::calendar_json(&c)),
+            span_rule: req.span_rule.clone().map(plotweb_crdt::span_rule_str),
+        };
         super::edit_cutover_structure(&state, &id, move |s| {
             if let Some(title) = req.title {
                 s.title = title;
@@ -299,7 +315,7 @@ pub async fn update(
                 s.span_rule = plotweb_crdt::span_rule_str(rule);
             }
             Ok(Vec::new())
-        })
+        }, move |p| crate::native::set_book_meta(p, meta))
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
@@ -341,6 +357,55 @@ pub async fn update(
     }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+/// `GET /api/books/{id}/word-counts` (phase P, P7a): `{doc_id: words}` for every body
+/// document the book's structure names — for a project-backed book every node's body,
+/// trashed ones included; otherwise its chapters' and notes' — from the canonical store's
+/// cached counts ([`super::canonical_word_count`], owner-checked: a body another book
+/// owns, or one with no count yet, is left out). What the binder shows beside each row;
+/// the client overlays the live count of the body open in its editor.
+pub async fn word_counts(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &id, &user_id).await {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+    }
+    let docs: Vec<String> = match crate::projects::current(&state, &id).await {
+        crate::projects::Current::Project(project) => {
+            crate::projects::bodies(&project).into_keys().collect()
+        }
+        crate::projects::Current::Unavailable(e) => {
+            eprintln!("[books] book:{id}: word counts: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "this book's structure could not be read" })),
+            );
+        }
+        crate::projects::Current::NotProject => match super::cutover_structure(&state, &id).await {
+            Some(structure) => crate::owners::structure_bodies(&structure),
+            None => Vec::new(),
+        },
+    };
+    let book = id.clone();
+    let counts = tokio::task::spawn_blocking(move || {
+        docs.into_iter()
+            .filter_map(|doc| super::canonical_word_count(&state, &book, &doc).map(|n| (doc, n)))
+            .collect::<std::collections::BTreeMap<String, u64>>()
+    })
+    .await;
+    match counts {
+        Ok(counts) => (StatusCode::OK, Json(json!(counts))),
+        Err(e) => {
+            eprintln!("[books] book:{id}: word count worker failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "word counts could not be read" })),
+            )
+        }
+    }
 }
 
 pub async fn delete(
@@ -641,6 +706,27 @@ pub(crate) async fn canonical_book(
             updated_at = Some(changed);
         }
     }
+    // Decision Q5 (P7): a note edit counts as an edit. Only for a book whose binder is
+    // switched on (P7a), so the card of every other book reads exactly as before:
+    // every live body outside the manuscript's included sections (notes, chapter-local
+    // notes, cut text parked in place); nothing in the trash.
+    let binder = state.is_binder_book(&id);
+    if binder {
+        let counted: std::collections::BTreeSet<String> =
+            crate::manuscript::body_docs(&read.view).into_iter().map(|(_, doc)| doc).collect();
+        let tree = &read.view.tree;
+        for placed in tree.live_nodes() {
+            let Some(doc_id) = placed.record.body.as_deref() else { continue };
+            if counted.contains(doc_id) {
+                continue;
+            }
+            if let (_, Some(changed)) = super::canonical_times(state, &id, doc_id)
+                && updated_at.as_ref().is_none_or(|u| &changed > u)
+            {
+                updated_at = Some(changed);
+            }
+        }
+    }
     let (manuscripts, note_count) = project_card(state, &id, read, word_count);
     let created_at = if structure.created_at.is_empty() {
         git.as_ref().map(|g| g.created_at.clone()).unwrap_or_default()
@@ -672,6 +758,7 @@ pub(crate) async fn canonical_book(
         model: crate::projects::model_of(state, &id),
         manuscripts: Some(manuscripts),
         note_count: Some(note_count),
+        binder: binder.then_some(true),
         id,
     }
 }

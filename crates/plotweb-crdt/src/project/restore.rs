@@ -136,7 +136,7 @@ pub fn restore_manuscript(
     }
     let root_body = end_body(manuscript, root_body.map(str::to_string).as_ref());
 
-    let before = project.doc_mut().get_heads();
+    let before = project.mark();
     let parent_of = |n: &RestoreNode| n.parent.clone().unwrap_or_else(|| manuscript.clone());
     let mut placed_under: BTreeMap<NodeId, usize> = BTreeMap::new();
     for node in nodes {
@@ -251,7 +251,7 @@ pub fn restore_manuscript(
     if let Some(id) = report.left_in_trash.iter().find(|id| !tree.is_deleted(id.as_str())) {
         return Err(ProjectError::DidNotLand(id.clone()));
     }
-    report.changed = project.doc_mut().get_heads() != before;
+    report.changed = project.changed_since(&before);
     Ok(report)
 }
 

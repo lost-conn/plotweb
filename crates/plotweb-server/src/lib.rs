@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backfill;
 pub mod backup;
 pub mod beta_frozen;
+pub mod binder;
 pub mod checkpoint;
 pub mod client;
 pub mod client_gate;
@@ -21,6 +22,7 @@ pub mod line_diff;
 pub mod manuscript;
 pub mod mcp;
 pub mod mirror;
+pub mod native;
 pub mod owners;
 pub mod projects;
 pub mod quarantine;
@@ -87,6 +89,9 @@ pub struct AppState {
     /// Books whose live structure is a `project:` document (phase P, P2;
     /// `PLOTWEB_PROJECTS_BOOKS`, empty by default) — see [`projects`].
     pub projects: projects::Projects,
+    /// Books whose binder is switched on (phase P, P7a; `PLOTWEB_BINDER_BOOKS`, empty
+    /// by default) — see [`binder`].
+    pub binder: binder::Binder,
 }
 
 impl AppState {
@@ -105,6 +110,25 @@ impl AppState {
             && (self.projects.may_create(book_id)
                 || self.projects.is_verified(book_id)
                 || self.projects.project_exists_cached(&self.crdt_dir, book_id))
+    }
+
+    /// Whether `book_id`'s binder is switched on (phase P, P7a): named by
+    /// `PLOTWEB_BINDER_BOOKS`, project-backed, and covered by a pre-binder backup. Such a
+    /// book requires client schema 3 and reads `Book::binder = Some(true)`. A named book
+    /// that is not (yet) project-backed or covered stays off, logged once.
+    pub fn is_binder_book(&self, book_id: &str) -> bool {
+        if !self.binder.is_named(book_id) {
+            return false;
+        }
+        if !self.is_project_book(book_id) {
+            self.binder.warn_once(book_id, "it is not project-backed");
+            return false;
+        }
+        if !self.binder.is_covered(book_id) {
+            self.binder.warn_once(book_id, "no pre-binder backup covers it");
+            return false;
+        }
+        true
     }
 
     /// Whether git is still written and read as a live copy (F5). `false` once it is a
@@ -186,6 +210,10 @@ pub async fn boot_state(
                 ..Default::default()
             })
     };
+    // Phase P, P7a: the pre-binder backup, the same way, for books named by
+    // `PLOTWEB_BINDER_BOOKS` that no pre-binder backup covers. Nothing named, nothing
+    // taken.
+    let binder_backup = binder_backup_at_boot(db_url, rhype_dir.as_ref(), &crdt_dir, opts).await;
     let state = build_state_with(
         db_url,
         book_dir,
@@ -198,7 +226,35 @@ pub async fn boot_state(
     .await;
     state.projects.set_coverage(projects_backup);
     state.projects.set_reserve(opts.reserve_bytes);
+    state.binder.set_coverage(binder_backup);
+    state.binder.set_reserve(opts.reserve_bytes);
     state
+}
+
+/// The boot-time pre-binder backup (see [`binder`]), before the stores open. Blocking
+/// work on a worker.
+pub async fn binder_backup_at_boot(
+    db_url: &str,
+    rhype_dir: &Path,
+    crdt_dir: &Path,
+    opts: &f6::Options,
+) -> projects::backup::Coverage {
+    let wanted = binder::Binder::from_env().wanted();
+    let (db, rhype, crdt, root, reserve) = (
+        db_url.to_string(),
+        rhype_dir.to_path_buf(),
+        crdt_dir.to_path_buf(),
+        opts.backup_root.clone(),
+        opts.reserve_bytes,
+    );
+    tokio::task::spawn_blocking(move || {
+        projects::backup::prepare_kind(&binder::backup::BINDER, &db, &rhype, &crdt, &root, reserve, &wanted)
+    })
+    .await
+    .unwrap_or_else(|e| projects::backup::Coverage {
+        failed: Some(format!("the backup worker panicked: {e}")),
+        ..Default::default()
+    })
 }
 
 /// [`build_state`] in an explicit [`Mode`], without the F6 transition (tests build a
@@ -272,6 +328,7 @@ pub async fn build_state_with(
         devices: client::DeviceTracker::new(),
         client_gate: client_gate::ClientGate::from_env(),
         projects: projects::Projects::from_env(),
+        binder: binder::Binder::from_env(),
     }
 }
 
@@ -386,6 +443,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{id}", get(routes::books::get))
         .route("/api/books/{id}", put(routes::books::update))
         .route("/api/books/{id}", delete(routes::books::delete))
+        .route("/api/books/{id}/word-counts", get(routes::books::word_counts))
         .route("/api/books/{book_id}/chapters", get(routes::chapters::list))
         .route("/api/books/{book_id}/chapters", post(routes::chapters::create))
         .route(

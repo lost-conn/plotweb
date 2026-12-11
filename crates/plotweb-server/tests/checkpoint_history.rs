@@ -635,10 +635,16 @@ async fn a_chapter_added_during_a_restore_is_not_dropped() {
         let state = state.clone();
         let (book, added) = (book.clone(), added.clone());
         async move {
-            let _ = plotweb_server::routes::edit_cutover_structure(&state, &book, move |s| {
-                s.chapters.push((added, "Added on a device".into()));
-                Ok(Vec::new())
-            })
+            let native_id = added.clone();
+            let _ = plotweb_server::routes::edit_cutover_structure(
+                &state,
+                &book,
+                move |s| {
+                    s.chapters.push((added, "Added on a device".into()));
+                    Ok(Vec::new())
+                },
+                move |p| plotweb_server::native::add_chapter(p, &native_id, "Added on a device"),
+            )
             .await;
         }
     });

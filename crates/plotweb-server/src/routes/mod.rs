@@ -132,6 +132,77 @@ pub fn cutover_body(
 // a live mirror until F6, and a missing number is worse than a slightly stale one.
 // Once git is frozen (F6) callers pass no git value at all, so there is no fallback.
 
+/// The body document each node of a book names, for REST reads and writes that used to
+/// build `chapter:{id}` / `note:{id}` from an id (phase P, P7a): `Ok(None)` for a book not
+/// served from a project (the legacy names hold there), else every node's `body`
+/// (`None` for a node without one). Body names never change once given (`check_push`
+/// refuses a rename), so a name read here before a write's lock still names that body.
+pub async fn body_names(
+    state: &AppState,
+    book_id: &str,
+) -> Result<Option<std::collections::HashMap<String, Option<String>>>, String> {
+    match crate::projects::current(state, book_id).await {
+        crate::projects::Current::NotProject => Ok(None),
+        crate::projects::Current::Unavailable(e) => Err(e),
+        crate::projects::Current::Project(project) => Ok(Some(
+            project
+                .tree()
+                .live_nodes()
+                .map(|n| (n.record.id.0.clone(), n.record.body.clone()))
+                .collect(),
+        )),
+    }
+}
+
+/// Where a REST body write for node `id` goes (phase P, P7a).
+pub enum BodyTarget {
+    /// This document (owner-checked: this book's, or nobody's yet).
+    Doc(String),
+    /// A project node with no body of its own.
+    NoBody,
+}
+
+/// The body document a REST write of node `id`'s text goes to: the one its node names
+/// on a project-backed book, else `legacy` (the name the route always built; checked
+/// further down that path as before). On a project-backed book a body another book owns,
+/// or whose owner cannot be read, is refused (`Err`), never written. A node the project
+/// does not have gets `legacy`: the structure write refuses it.
+pub async fn body_target(state: &AppState, book_id: &str, id: &str, legacy: String) -> Result<BodyTarget, String> {
+    let doc = match body_names(state, book_id).await? {
+        None => return Ok(BodyTarget::Doc(legacy)),
+        Some(names) => match names.get(id) {
+            Some(Some(doc)) => doc.clone(),
+            Some(None) => return Ok(BodyTarget::NoBody),
+            None => return Ok(BodyTarget::Doc(legacy)),
+        },
+    };
+    match crate::owners::ownership(&state.crdt_dir, &doc, book_id) {
+        crate::owners::Ownership::Mine => Ok(BodyTarget::Doc(doc)),
+        crate::owners::Ownership::Foreign => Err(format!("{doc} belongs to another book")),
+        crate::owners::Ownership::Unreadable(e) => Err(format!("{doc}: owner unreadable: {e}")),
+    }
+}
+
+/// Remove a body document a refused write stored before its structure write (a fresh
+/// id no structure names), and its owner record, under the document's lock. Failures
+/// are logged under `tag`.
+pub(crate) async fn discard_body(state: &AppState, book_id: &str, doc: &str, tag: &str) {
+    let lock = state.doc_locks.for_doc(doc);
+    let _guard = lock.lock().await;
+    let crdt_dir = state.crdt_dir.clone();
+    let (d, book) = (doc.to_string(), book_id.to_string());
+    let removed = tokio::task::spawn_blocking(move || {
+        crate::sync::delete_doc(&crdt_dir, &d).map_err(|e| e.to_string())?;
+        crate::owners::release(&crdt_dir, &book, std::slice::from_ref(&d))
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("{tag} {doc}: could not remove the refused write's body: {e}"),
+        Err(e) => eprintln!("{tag} {doc}: remove worker failed: {e}"),
+    }
+}
+
 /// What the canonical store holds for one body document.
 pub enum BodyRead {
     /// The body's content (possibly genuinely empty).
@@ -254,7 +325,22 @@ pub fn canonical_chapter(
     title: &str,
     git: Option<plotweb_git::ChapterData>,
 ) -> Result<plotweb_common::Chapter, String> {
-    let doc_id = format!("chapter:{id}");
+    canonical_chapter_from(state, book_id, position, id, title, git, &format!("chapter:{id}"))
+}
+
+/// [`canonical_chapter`] with its body read from `doc_id`: for a project-backed book the
+/// body its node names (phase P, P7a, [`body_names`]), which for a top-level node that is
+/// not a migrated chapter is not `chapter:{id}`.
+pub fn canonical_chapter_from(
+    state: &AppState,
+    book_id: &str,
+    position: usize,
+    id: &str,
+    title: &str,
+    git: Option<plotweb_git::ChapterData>,
+    doc_id: &str,
+) -> Result<plotweb_common::Chapter, String> {
+    let doc_id = doc_id.to_string();
     let (created_at, updated_at) = canonical_times(state, book_id, &doc_id);
     let (content, word_count) = match read_canonical_body(state, book_id, &doc_id) {
         BodyRead::Content(content) => {
@@ -553,10 +639,19 @@ pub fn error_status(message: &str) -> axum::http::StatusCode {
 /// whole structure as git has it, so any change a device had synced and the mirror had
 /// not yet carried — a rename, a reorder, a chapter added offline — was reverted by the
 /// next unrelated write from the web.
+///
+/// A project-backed book takes `native` instead (phase P, P7a): the same request as
+/// tree operations on its project ([`crate::native`], run by
+/// [`crate::projects::edit_native`] as one change under the project's lock), which works
+/// on a project of any shape. `edit` is for a book served from `book:`. Both describe
+/// the same request; on a flat book they leave the same structure behind.
 pub async fn edit_cutover_structure(
     state: &AppState,
     book_id: &str,
     edit: impl FnOnce(&mut plotweb_crdt::BookStructure) -> Result<Vec<String>, String>
+        + Send
+        + 'static,
+    native: impl FnOnce(&mut plotweb_crdt::project::Project) -> Result<(), crate::projects::NativeError>
         + Send
         + 'static,
 ) -> CanonicalWrite {
@@ -582,7 +677,8 @@ pub async fn edit_cutover_structure(
     let decision = crate::projects::decide(state, book_id).await;
     match &decision.mode {
         crate::projects::Mode::Project => {
-            let outcome = crate::projects::edit_held(state, book_id, edit).await;
+            drop(edit);
+            let outcome = crate::projects::edit_native(state, book_id, native).await;
             let changed = matches!(outcome, crate::projects::Outcome::Applied(true));
             let write = project_write(state, book_id, outcome);
             if changed {

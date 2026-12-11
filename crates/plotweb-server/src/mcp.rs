@@ -14,7 +14,9 @@
 //! tool list, so adding one fails CI and has to be argued for.
 //!
 //! Since phase P (P5) the ban is **anything inside a manuscript**, checked on the
-//! book's tree before every write ([`plotweb_common::tree::agent_may`]): no rename,
+//! book's tree before every write ([`plotweb_common::tree::agent_may`]; since P7a on the
+//! tree the write is about to change, inside its lock, and the writes are tree
+//! operations, so a book with nested scenes takes them too): no rename,
 //! body or move of an included node, no move or create that would make a node
 //! included, no toggling `excluded`. Notes outside every manuscript stay writable as
 //! before. The read tools walk the same tree (`crate::manuscript`): included sections
@@ -531,13 +533,12 @@ impl PlotwebMcp {
     /// over, or no structure document yet) has only notes for these tools to reach,
     /// which the callers' own checks already confine them to.
     ///
-    /// The check reads the tree, then the write runs through the notes routes, which
-    /// take the book's structure lock themselves: an author's edit landing in between
-    /// (making the target parent part of a manuscript, say) is not seen by the check.
-    /// That window is the one any two writers to the notes tree share, and the most it
-    /// lets through is a note filed where the author has just made things count, in
-    /// the author's own tree; closing it would mean running the notes routes under
-    /// this check's lock.
+    /// This first check answers early with the rule's own words. It is not the guard:
+    /// every write also passes the same rule as a [`notes::TreeRule`] (see
+    /// [`Self::rule`]), checked on a project-backed book's tree **inside the write's
+    /// lock** (phase P, P7a), so an author's edit landing between this read and the
+    /// write (making the target parent part of a manuscript, say) is seen. (A book
+    /// served from `book:` has only the notes tree for these tools to reach.)
     async fn allowed_by(
         &self,
         book_id: &str,
@@ -601,26 +602,22 @@ impl PlotwebMcp {
         Ok(req)
     }
 
-    /// A note's place in the notes tree — the canonical one for a cut-over book (F3) —
-    /// as (parent, index among its siblings).
+    /// A note's place — in the notes tree, or (a project-backed book, P7a) wherever a
+    /// manuscript holds it — as (parent, index among its siblings).
     async fn tree_position(&self, book_id: &str, note_id: &str) -> Option<(Option<String>, usize)> {
-        let tree = notes::list_notes_inner(&self.state, book_id).await.tree;
-        if let Some(i) = tree.root_order.iter().position(|id| id == note_id) {
-            return Some((None, i));
-        }
-        tree.children.iter().find_map(|(parent, kids)| {
-            kids.iter()
-                .position(|id| id == note_id)
-                .map(|i| (Some(parent.clone()), i))
-        })
+        notes::note_index(&self.state, book_id).await.place(note_id)
     }
 
-    async fn sibling_count(&self, book_id: &str, parent: Option<&str>) -> usize {
-        let tree = notes::list_notes_inner(&self.state, book_id).await.tree;
-        match parent {
-            None => tree.root_order.len(),
-            Some(p) => tree.children.get(p).map(Vec::len).unwrap_or(0),
-        }
+    /// The agent rule as a [`notes::TreeRule`]: checked again on the tree the write is
+    /// about to change, inside its lock (P7a), so an author's edit landing between the
+    /// first check and the write cannot slip past it.
+    fn rule(check: impl FnOnce(&plotweb_common::tree::Tree) -> Result<(), plotweb_common::tree::AgentRefusal> + Send + 'static) -> notes::TreeRule {
+        Box::new(move |tree| check(tree).map_err(|refusal| refusal.to_string()))
+    }
+
+    /// A refusal of the rule under the lock, as the tool answers it.
+    fn refused(e: &str) -> Option<CallToolResult> {
+        e.strip_prefix(notes::RULE_REFUSED).map(tool_error)
     }
 
     /// The note as `read_note` / the create and update tools report it.
@@ -951,12 +948,7 @@ impl PlotwebMcp {
         if title.is_empty() {
             return Ok(tool_error("title is required"));
         }
-        let existing: HashSet<String> = notes::list_notes_inner(&self.state, &p.book_id)
-            .await
-            .notes
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
+        let existing: HashSet<String> = notes::note_index(&self.state, &p.book_id).await.ids;
         if let Some(parent) = &p.parent_id {
             if !existing.contains(parent) {
                 return Ok(tool_error("parent_id is not a note in this book"));
@@ -990,12 +982,19 @@ impl PlotwebMcp {
             p.parent_id.as_deref(),
             p.color.as_deref(),
             body.as_deref(),
+            Some(Self::rule({
+                let parent = parent.to_string();
+                move |tree| agent_may(tree, AgentEdit::Create { parent: &parent })
+            })),
         )
         .await
         {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("[mcp] create_note in {}: {e}", p.book_id);
+                if let Some(refused) = Self::refused(&e) {
+                    return Ok(refused);
+                }
                 return Ok(tool_error(format!("could not create the note: {e}")));
             }
         };
@@ -1008,7 +1007,13 @@ impl PlotwebMcp {
             || patch.event_parent.is_some()
             || patch.pinned.is_some();
         if has_facets {
-            if let Err(e) = notes::update_note_inner(&self.state, &p.book_id, &created.id, patch).await {
+            let rule = Self::rule({
+                let node = created.id.clone();
+                move |tree| agent_may(tree, AgentEdit::SetFacets { node: &node })
+            });
+            if let Err(e) =
+                notes::update_note_inner(&self.state, &p.book_id, &created.id, patch, Some(rule)).await
+            {
                 eprintln!("[mcp] create_note facets for {}: {e}", created.id);
                 return Ok(tool_error(format!(
                     "the note was created (id {}) but its facets could not be set: {e}",
@@ -1045,12 +1050,8 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let existing: HashSet<String> = notes::list_notes_inner(&self.state, &p.book_id)
-            .await
-            .notes
-            .into_iter()
-            .map(|n| n.id)
-            .collect();
+        let index = notes::note_index(&self.state, &p.book_id).await;
+        let existing: HashSet<String> = index.ids.clone();
         if !existing.contains(&p.note_id) {
             return Ok(tool_error("note not found"));
         }
@@ -1120,16 +1121,16 @@ impl PlotwebMcp {
         }
 
         if moving {
-            let Some((current_parent, current_index)) =
-                self.tree_position(&p.book_id, &p.note_id).await
-            else {
+            let Some((current_parent, current_index)) = index.place(&p.note_id) else {
                 return Ok(tool_error("note not found in the notes tree"));
             };
             let target_parent: Option<String> = match &p.parent_id {
                 None => current_parent.clone(),
                 Some(None) => None,
                 Some(Some(id)) => {
-                    if !existing.contains(id) {
+                    // A note, or where the note already is (a chapter-local note
+                    // reordered under its chapter: `native::move_note`).
+                    if !existing.contains(id) && current_parent.as_deref() != Some(id.as_str()) {
                         return Ok(tool_error("parent_id is not a note in this book"));
                     }
                     Some(id.clone())
@@ -1138,26 +1139,35 @@ impl PlotwebMcp {
             let same_list = target_parent == current_parent;
             // `move_note` takes a drop index in the list as it stands (the note still
             // in it); translate the final position the agent asked for into that.
-            let index = match p.position {
+            let drop_at = match p.position {
                 Some(pos) => {
                     let pos = pos as usize;
                     if same_list && current_index <= pos { pos + 1 } else { pos }
                 }
                 None if same_list => current_index,
-                None => self.sibling_count(&p.book_id, target_parent.as_deref()).await,
+                None => index.child_count(target_parent.as_deref()),
             };
+            let rule = Self::rule({
+                let node = p.note_id.clone();
+                let parent = target_parent.clone().unwrap_or_else(|| NOTES_ROOT.to_string());
+                move |tree| agent_may(tree, AgentEdit::Move { node: &node, parent: &parent })
+            });
             match notes::move_note_inner(
                 &self.state,
                 &p.book_id,
                 &p.note_id,
                 target_parent.as_deref(),
-                index,
+                drop_at,
+                Some(rule),
             )
             .await
             {
                 Ok(()) => {}
                 Err(plotweb_git::error::GitStoreError::CircularReference) => {
                     return Ok(tool_error("cannot move a note into its own subtree"));
+                }
+                Err(plotweb_git::error::GitStoreError::Task(e)) if Self::refused(&e).is_some() => {
+                    return Ok(Self::refused(&e).unwrap_or_else(|| tool_error("could not move the note")));
                 }
                 Err(e) => {
                     eprintln!("[mcp] move note {}: {e}", p.note_id);
@@ -1167,8 +1177,25 @@ impl PlotwebMcp {
         }
 
         if structural {
-            if let Err(e) = notes::update_note_inner(&self.state, &p.book_id, &p.note_id, req).await {
+            let rule = Self::rule({
+                let node = p.note_id.clone();
+                move |tree| {
+                    if renaming {
+                        agent_may(tree, AgentEdit::Rename { node: &node })?;
+                    }
+                    if facets {
+                        agent_may(tree, AgentEdit::SetFacets { node: &node })?;
+                    }
+                    Ok(())
+                }
+            });
+            if let Err(e) =
+                notes::update_note_inner(&self.state, &p.book_id, &p.note_id, req, Some(rule)).await
+            {
                 eprintln!("[mcp] update note {}: {e}", p.note_id);
+                if let Some(refused) = Self::refused(&e) {
+                    return Ok(refused);
+                }
                 return Ok(tool_error("could not save the note"));
             }
         }

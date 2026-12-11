@@ -56,6 +56,9 @@ pub(crate) async fn list_chapters_inner(
             Some(git) => git.list_chapters(book_id).await.unwrap_or_default(),
             None => Vec::new(),
         };
+        // Each body by the name its node gives (phase P, P7a; `chapter:{id}` on a book
+        // not served from a project).
+        let names = super::body_names(state, book_id).await?;
         // An unreadable body fails the whole read rather than listing a blank chapter
         // (phase F, F6): export, beta and MCP read through here too.
         return structure
@@ -64,7 +67,8 @@ pub(crate) async fn list_chapters_inner(
             .enumerate()
             .map(|(i, (id, title))| {
                 let git = git.iter().find(|c| &c.id == id).cloned();
-                super::canonical_chapter(state, book_id, i, id, title, git)
+                let doc = chapter_doc(names.as_ref(), id);
+                super::canonical_chapter_from(state, book_id, i, id, title, git, &doc)
             })
             .collect();
     }
@@ -90,6 +94,15 @@ pub(crate) async fn list_chapters_inner(
             updated_at: ch.updated_at,
         })
         .collect())
+}
+
+/// The body a chapter of the legacy list reads from: the one its node names on a
+/// project-backed book (a node without one reads from `chapter:{id}`, which it does not
+/// have: blank), else `chapter:{id}`.
+fn chapter_doc(names: Option<&std::collections::HashMap<String, Option<String>>>, id: &str) -> String {
+    names
+        .and_then(|n| n.get(id).cloned().flatten())
+        .unwrap_or_else(|| format!("chapter:{id}"))
 }
 
 pub async fn get(
@@ -141,7 +154,9 @@ pub(crate) async fn get_chapter_inner(
             Some(git) => git.get_chapter(book_id, chapter_id).await.ok(),
             None => None,
         };
-        return super::canonical_chapter(state, book_id, position, id, title, git).map(Some);
+        let names = super::body_names(state, book_id).await?;
+        let doc = chapter_doc(names.as_ref(), id);
+        return super::canonical_chapter_from(state, book_id, position, id, title, git, &doc).map(Some);
     }
     let Some(git) = state.live_git() else { return Ok(None) };
     let Ok(ch) = git.get_chapter(book_id, chapter_id).await else { return Ok(None) };
@@ -196,10 +211,16 @@ pub async fn create(
     // so nothing else in it is rewritten. Git follows as the mirror.
     let canonical = {
         let (id, title) = (id.clone(), req.title.clone());
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            s.chapters.push((id, title));
-            Ok(Vec::new())
-        })
+        let (tid, ttitle) = (id.clone(), title.clone());
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                s.chapters.push((id, title));
+                Ok(Vec::new())
+            },
+            move |p| crate::native::add_chapter(p, &tid, &ttitle),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
@@ -260,6 +281,9 @@ pub async fn create(
     }
 }
 
+/// A text write to a top-level node that has no body of its own (phase P, P7a).
+pub const NO_TEXT_OF_ITS_OWN: &str = "this part has no text of its own";
+
 pub async fn update(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -273,7 +297,34 @@ pub async fn update(
         );
     }
 
-    let doc_id = format!("chapter:{chapter_id}");
+    // The body is the one the chapter's node names on a project-backed book (phase P,
+    // P7a): a scene moved to the top level keeps `node:{id}`, and `chapter:{id}` there
+    // would be a document no node names (the text lost). A top-level node with no body
+    // (a part, a container) has no text to write: a request carrying some is refused
+    // (409), nothing written; the binder gives a node a body (P7c).
+    // Only a request carrying text resolves (and owner-checks) the body: a title-only
+    // rename touches no body and answers exactly as it always has.
+    let legacy_doc = format!("chapter:{chapter_id}");
+    let doc_id = if req.content.is_none() {
+        legacy_doc
+    } else {
+        match super::body_target(&state, &book_id, &chapter_id, legacy_doc).await {
+            Ok(super::BodyTarget::Doc(doc)) => doc,
+            Ok(super::BodyTarget::NoBody) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": NO_TEXT_OF_ITS_OWN })),
+                );
+            }
+            Err(e) => {
+                eprintln!("[chapters] book:{book_id}: {chapter_id} not saved: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "failed to save chapter" })),
+                );
+            }
+        }
+    };
 
     // One writer per body. For a cut-over book the canonical document is the source of
     // truth and sync carries the edits, so a whole-state `content` here can only be a
@@ -307,15 +358,19 @@ pub async fn update(
     let canonical_title = match req.title.clone() {
         Some(title) => {
             let cid = chapter_id.clone();
-            super::edit_cutover_structure(&state, &book_id, move |s| {
-                match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
+            let (tid, ttitle) = (cid.clone(), title.clone());
+            super::edit_cutover_structure(
+                &state,
+                &book_id,
+                move |s| match s.chapters.iter_mut().find(|(id, _)| *id == cid) {
                     Some(chapter) => {
                         chapter.1 = title;
                         Ok(Vec::new())
                     }
-                    None => Err("chapter not found".to_string()),
-                }
-            })
+                    None => Err(crate::native::NO_CHAPTER.to_string()),
+                },
+                move |p| crate::native::rename_chapter(p, &tid, &ttitle),
+            )
             .await
         }
         None => super::CanonicalWrite::Legacy,
@@ -420,10 +475,16 @@ pub async fn delete(
     // Named explicitly in `removable`, because an edit cannot drop what it did not name.
     let canonical = {
         let cid = chapter_id.clone();
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            s.chapters.retain(|(id, _)| *id != cid);
-            Ok(vec![cid])
-        })
+        let tid = cid.clone();
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                s.chapters.retain(|(id, _)| *id != cid);
+                Ok(vec![cid])
+            },
+            move |p| crate::native::delete_chapter(p, &tid),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
@@ -470,16 +531,23 @@ pub async fn reorder(
     // deleted (dropped here, not resurrected).
     let canonical = {
         let order = req.chapter_ids.clone();
-        super::edit_cutover_structure(&state, &book_id, move |s| {
-            let titles: std::collections::HashMap<String, String> = s.chapters.iter().cloned().collect();
-            let mut seen = std::collections::HashSet::new();
-            s.chapters = order
-                .into_iter()
-                .filter(|id| seen.insert(id.clone()))
-                .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
-                .collect();
-            Ok(Vec::new())
-        })
+        let torder = order.clone();
+        super::edit_cutover_structure(
+            &state,
+            &book_id,
+            move |s| {
+                let titles: std::collections::HashMap<String, String> =
+                    s.chapters.iter().cloned().collect();
+                let mut seen = std::collections::HashSet::new();
+                s.chapters = order
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .filter_map(|id| titles.get(&id).cloned().map(|title| (id, title)))
+                    .collect();
+                Ok(Vec::new())
+            },
+            move |p| crate::native::reorder_chapters(p, torder),
+        )
         .await
     };
     if let Some(reply) = canonical.failed_reply() {
