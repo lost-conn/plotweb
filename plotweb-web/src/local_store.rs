@@ -524,7 +524,8 @@ async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
 
 // ── Public entry point wired from book.rs ────────────────────────────────────
 
-/// Attach local-first persistence to `handle` for chapter `chapter_id`, seeding
+/// Attach local-first persistence to `handle` for chapter `chapter_id` (its body
+/// document as the book's structure names it: `crate::local_project::body_doc`), seeding
 /// from `seed_content` (the REST-fetched chapter body) when no local document
 /// exists yet. Schedules its async work on the main thread and returns immediately.
 ///
@@ -538,7 +539,10 @@ pub fn attach_chapter(
     chapter_id: String,
     seed_content: String,
 ) {
-    let doc_id = format!("chapter:{chapter_id}");
+    // The body the node names (phase P, P7b): never built from the id for a project
+    // book, whose tree is the authority (a chapter cut to the notes keeps `chapter:X`, a
+    // nested scene has `node:X`).
+    let doc_id = crate::local_project::body_doc(&book_id, &chapter_id, BodyKind::Chapter);
     claim_surface(BodyKind::Chapter, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
@@ -1435,7 +1439,8 @@ pub fn attach_note(
     note_id: String,
     seed_content: String,
 ) {
-    let doc_id = format!("note:{note_id}");
+    // By the node's body name, as for a chapter (phase P, P7b).
+    let doc_id = crate::local_project::body_doc(&book_id, &note_id, BodyKind::Note);
     claim_surface(BodyKind::Note, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Note).await {

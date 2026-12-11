@@ -354,6 +354,13 @@ h1, h2, h3, h4, h5, h6, .rinch-title {
 
 /// A label an author can recognise: the chapter's title if we know it, else the id.
 fn rescue_label(store: &AppStore, doc_id: &str) -> String {
+    // A body of the open project: by the node that names it (phase P, P7b), whatever
+    // its prefix says.
+    if let Some(node) = crate::local_book::node_of_body(doc_id)
+        && let Some(ch) = store.chapters.get().iter().find(|c| c.id == node)
+    {
+        return format!("chapter \"{}\"", ch.title);
+    }
     if let Some(id) = doc_id.strip_prefix("chapter:") {
         if let Some(ch) = store.chapters.get().iter().find(|c| c.id == id) {
             return format!("chapter \"{}\"", ch.title);

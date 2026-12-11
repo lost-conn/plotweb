@@ -64,10 +64,7 @@ fn perform_note_move(
             let bid = bid_signal.get();
             // Project-backed (phase P): moved here, synced by the project.
             if crate::local_book::is_project(&bid) {
-                crate::local_book::edit_structure(&bid, |s| {
-                    s.move_note(&drag_id, target.0.as_deref(), target.1)
-                        .map_err(|e| format!("{e:?}"))
-                });
+                crate::local_project::move_note(&bid, &drag_id, target.0.as_deref(), target.1);
                 return;
             }
             let req = MoveNoteRequest {
@@ -243,15 +240,20 @@ fn toggle_collapsed(store: AppStore, bid_signal: Signal<String>, id: String) {
     if new_tree.collapsed.contains(&id) {
         new_tree.collapsed.retain(|c| c != &id);
     } else {
-        new_tree.collapsed.push(id);
+        new_tree.collapsed.push(id.clone());
     }
-    store.note_tree.set(Some(new_tree.clone()));
     let bid = bid_signal.get();
-    crate::local_book::sync_notes(&bid, &store.notes.get(), &new_tree);
-    // A project-backed book's collapse set travels with its project only.
+    // A project-backed book's collapse set travels with its project only (phase P, P7b:
+    // the note's own `collapsed` field, one native write).
     if crate::local_book::is_project(&bid) {
+        let collapsed = new_tree.collapsed.contains(&id);
+        if crate::local_project::set_collapsed(&bid, &id, collapsed) {
+            store.note_tree.set(Some(new_tree));
+        }
         return;
     }
+    store.note_tree.set(Some(new_tree.clone()));
+    crate::local_book::sync_notes(&bid, &store.notes.get(), &new_tree);
     let tree_req = UpdateNoteTreeRequest {
         tree: NoteTree {
             root_order: new_tree.root_order,
@@ -527,10 +529,7 @@ fn render_row(
                             let bid = bid_signal.get();
                             let bid_refresh = bid.clone();
                             if crate::local_book::is_project(&bid) {
-                                crate::local_book::edit_structure(&bid, |s| {
-                                    s.remove_note_subtree(&n);
-                                    Ok(())
-                                });
+                                crate::local_project::delete_note(&bid, &n);
                                 return;
                             }
                             api::delete_req::<serde_json::Value>(

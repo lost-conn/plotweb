@@ -636,9 +636,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let bid_sync = bid.clone();
         // Project-backed (phase P): made here, synced by the project, offline or not.
         if crate::local_book::is_project(&bid) {
-            let chapter = crate::local_book::new_local_chapter(&bid, &title, store.chapters.get().len());
-            store.chapters.update(|ch| ch.push(chapter));
-            crate::local_book::sync_chapters(&bid, &store.chapters.get());
+            if let Some(chapter) = crate::local_project::add_chapter(&bid, &title) {
+                // The projection may already have shown it (a write that is durable at
+                // once, as on the desktop store, re-projects before this line).
+                store.chapters.update(|ch| {
+                    if !ch.iter().any(|c| c.id == chapter.id) {
+                        ch.push(chapter)
+                    }
+                });
+            }
             return;
         }
         let req = CreateChapterRequest { title };
@@ -711,12 +717,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
         if crate::local_book::is_project(&bid) {
+            if !crate::local_project::rename_chapter(&bid, &cid, &title) {
+                return;
+            }
             store.chapters.update(|chapters| {
                 if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
                     ch.title = title.clone();
                 }
             });
-            crate::local_book::sync_chapters(&bid, &store.chapters.get());
             if let BookPane::Editor(ref open_cid) = active_pane.get()
                 && *open_cid == cid
             {
@@ -776,12 +784,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             let title = new_title.clone();
             let bid_sync = captured_bid.clone();
             if crate::local_book::is_project(&captured_bid) {
-                store.chapters.update(|chapters| {
-                    if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                        ch.title = title;
-                    }
-                });
-                crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
+                if crate::local_project::rename_chapter(&bid_sync, &cid, &title) {
+                    store.chapters.update(|chapters| {
+                        if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
+                            ch.title = title;
+                        }
+                    });
+                }
                 return;
             }
             let req = UpdateChapterRequest {
@@ -823,7 +832,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
         chapters.insert(target_index, chapter);
 
         let bid = bid_signal.get();
-        crate::local_book::sync_chapters(&bid, &chapters);
+        // A project-backed book (phase P, P7b): one move of the dragged chapter, on this
+        // device's project. Anything else: the whole order into its `book:` document.
+        if crate::local_book::is_project(&bid) {
+            if !crate::local_project::move_chapter(&bid, &dragged_id, target_index) {
+                return;
+            }
+        } else {
+            crate::local_book::sync_chapters(&bid, &chapters);
+        }
 
         let ids: Vec<String> = chapters.iter().map(|c| c.id.clone()).collect();
         let bid_put = bid.clone();
@@ -872,12 +889,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if active_pane.get() == BookPane::Editor(cid.clone()) {
                 active_pane.set(BookPane::Chapters);
             }
-            let mut chapters = store.chapters.get();
-            chapters.retain(|c| c.id != cid);
-            crate::local_book::sync_chapters(&bid, &chapters);
-            crate::local_book::on_settled(&bid, move || {
-                store.chapters.update(|ch| ch.retain(|c| c.id != cid));
-            });
+            if crate::local_project::delete_chapter(&bid, &cid) {
+                crate::local_book::on_settled(&bid, move || {
+                    store.chapters.update(|ch| ch.retain(|c| c.id != cid));
+                });
+            }
             return;
         }
         api::delete_req::<serde_json::Value>(
@@ -1278,11 +1294,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         active_pane.set(BookPane::Notes);
         // Project-backed (phase P): made here, synced by the project.
         if crate::local_book::is_project(&bid) {
-            let id = crate::local_book::new_local_note_id();
-            crate::local_book::edit_structure(&bid, |s| {
-                s.add_note(&id, &title, parent_id.as_deref(), Some(&color));
-                Ok(())
-            });
+            crate::local_project::create_note(&bid, &title, parent_id.as_deref(), Some(&color), false);
             return;
         }
         let req = CreateNoteRequest {

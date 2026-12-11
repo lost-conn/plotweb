@@ -457,7 +457,11 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
         return;
     }
     let ready = state.loaded_chapter_id.get().as_deref() == Some(chapter_id.as_str())
-        && crate::local_store::body_is_open(&format!("chapter:{chapter_id}"));
+        && crate::local_store::body_is_open(&crate::local_project::body_name(
+            &state.bid_signal.get(),
+            &chapter_id,
+            crate::local_store::BodyKind::Chapter,
+        ));
     if ready {
         then();
         return;

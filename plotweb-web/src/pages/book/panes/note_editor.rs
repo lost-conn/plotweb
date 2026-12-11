@@ -176,14 +176,7 @@ fn create_linked_note(store: AppStore, book_id: &str, title: &str, entity: bool)
     };
     let bid = book_id.to_string();
     if crate::local_book::is_project(&bid) {
-        let id = crate::local_book::new_local_note_id();
-        crate::local_book::edit_structure(&bid, |s| {
-            s.add_note(&id, title, None, None);
-            if entity {
-                s.note_entities.insert(id.clone());
-            }
-            Ok(())
-        });
+        crate::local_project::create_note(&bid, title, None, None, entity);
         return;
     }
     api::post::<_, Note>(&format!("/api/books/{}/notes", bid), &req, move |result| {

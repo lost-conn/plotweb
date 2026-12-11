@@ -1513,7 +1513,9 @@ fn count_unsent(
             p.book_id == book_id
                 && match present {
                     Some(present)
-                        if label.starts_with("chapter:") || label.starts_with("note:") =>
+                        if label.starts_with("chapter:")
+                            || label.starts_with("note:")
+                            || label.starts_with("node:") =>
                     {
                         present.contains(label.as_str())
                     }
@@ -1533,6 +1535,10 @@ fn present_bodies(book_id: &str) -> Option<std::collections::HashSet<String>> {
             .with(|b| b.as_ref().is_some_and(|b| b.id == book_id));
         if !open {
             return None;
+        }
+        // A project names its bodies itself (phase P, P7b): never built from node ids.
+        if let Some(bodies) = crate::local_book::project_bodies(book_id, false) {
+            return (!bodies.is_empty()).then_some(bodies);
         }
         let mut labels = std::collections::HashSet::new();
         store.chapters.with(|chapters| {
@@ -2659,7 +2665,7 @@ mod upgrade_tests {
 
     #[test]
     fn statuses_map_to_reactions_and_426_is_a_hold() {
-        assert_eq!(react(&upgrade(3)), Reaction::Hold(3));
+        assert_eq!(react(&upgrade(CLIENT_SCHEMA + 1)), Reaction::Hold(CLIENT_SCHEMA + 1));
         assert_eq!(react(&status(401)), Reaction::Park);
         assert_eq!(react(&status(403)), Reaction::Unregister);
         assert_eq!(react(&status(404)), Reaction::Unregister);

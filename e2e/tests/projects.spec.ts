@@ -30,6 +30,9 @@ test.skip(
   !process.env.PLOTWEB_E2E_CUTOVER,
   "requires a cut-over server — run `npm run test:cutover`",
 );
+// These flip books onto and off their projects through the rules file; with every book
+// flagged from birth (`npm run test:projects`) there is nothing to flip.
+test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips books through the projects file");
 
 const SCHEMA_2 = "schema=2; version=e2e; platform=test; device=e2e-server-side";
 
@@ -180,7 +183,7 @@ test("a device held by the P0 gate keeps its work when the updated client opens 
   expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two"]);
   expect(await serverContent(page.request, bookId, "One")).not.toContain("Held body.");
 
-  // The update: the same device, now speaking schema 2, opens the book as a project.
+  // The update: the same device, now speaking the current schema, opens the book as a project.
   await update(page);
   await page.reload();
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["Two", "One"]);

@@ -24,12 +24,22 @@ use serde::{Deserialize, Serialize};
 /// **The one place it changes.** Phase P bumped it to 2 in P3, when the client learned
 /// to speak project documents (`project:{id}`, the frozen schema-2 tree format of
 /// `plotweb_common::tree`); the server requires 2 for project-backed books (P2/P4).
-/// A device below this shows "needs update" in Settings → Devices.
-pub const CLIENT_SCHEMA: u32 = 2;
+/// P7b bumped it to 3 ([`NATIVE_SCHEMA`]): the client writes a project with native tree
+/// operations, so it can edit a book that is no longer flat. A device below this shows
+/// "needs update" in Settings → Devices.
+pub const CLIENT_SCHEMA: u32 = 3;
 
 /// The first schema that speaks project documents. A client below it must never see
 /// one: the server answers 426 for a project-backed book.
 pub const PROJECT_SCHEMA: u32 = 2;
+
+/// The first schema that writes projects natively (phase P, P7b) rather than through the
+/// legacy adapter, which refuses every edit to a project that is not flat. The server
+/// requires it for a book whose binder is switched on (P7a's `PLOTWEB_BINDER_BOOKS`):
+/// such a book may be nested, and an older build would show it with the nested text
+/// missing and have every structure edit refused. Every other project-backed book keeps
+/// requiring [`PROJECT_SCHEMA`], so the bump locks nobody out.
+pub const NATIVE_SCHEMA: u32 = 3;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

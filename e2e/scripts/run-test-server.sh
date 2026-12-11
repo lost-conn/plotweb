@@ -58,6 +58,13 @@ export PLOTWEB_REQUIRE_SCHEMA="@${E2E_STATE}/require-schema"
 # state dir, re-read when it changes, absent (nothing flagged, production's default)
 # unless a spec writes a book id there (upgrade-gate.spec.ts).
 export PLOTWEB_PROJECTS_BOOKS="@${E2E_STATE}/projects-books"
+# Production's shape since the P4 flip: every book project-backed from the moment it is
+# made. `PLOTWEB_E2E_PROJECTS=1` (with `PLOTWEB_E2E_CUTOVER=*`; projects need cutover)
+# flags every book with `*`, so the whole suite runs against project-backed books. The
+# specs that flip books on and off through the file skip themselves in this mode.
+if [[ -n "${PLOTWEB_E2E_PROJECTS:-}" ]]; then
+  export PLOTWEB_PROJECTS_BOOKS="*"
+fi
 
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it
