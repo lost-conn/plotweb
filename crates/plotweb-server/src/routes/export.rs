@@ -25,8 +25,8 @@ pub struct ExportParams {
 /// GET /api/books/{book_id}/export?format=md&chapters=id1,id2
 ///
 /// Builds the manuscript in the requested format and returns it as a file
-/// download. Reuses ownership verification and the git-backed chapter list
-/// (which is already in book order).
+/// download: the manuscript's included sections in reading order, each headed by
+/// its role's level (`crate::manuscript`).
 pub async fn export_book(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -87,10 +87,12 @@ pub async fn export_book(
         },
     };
 
-    let all = match super::chapters::list_chapters_inner(&state, &book_id).await {
+    // The manuscript tree, walked title -> body -> children over included nodes only
+    // (phase P, P5); a flat book's sections are exactly its chapter list.
+    let all = match crate::manuscript::parts(&state, &book_id).await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("export: failed to list chapters: {}", e);
+            eprintln!("export: failed to read the manuscript: {}", e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "failed to load chapters" })),
@@ -100,7 +102,8 @@ pub async fn export_book(
     };
 
     // Optional subset filter. Selection is by membership only — output stays in
-    // book order, never the order the ids were listed in the query.
+    // book order, never the order the ids were listed in the query. Selecting a
+    // section selects everything nested in it.
     let selected: Option<HashSet<String>> = params
         .chapters
         .as_deref()
@@ -114,10 +117,15 @@ pub async fn export_book(
 
     let chapters: Vec<ExportChapter> = all
         .into_iter()
-        .filter(|ch| selected.as_ref().is_none_or(|set| set.contains(&ch.id)))
-        .map(|ch| ExportChapter {
-            title: ch.title,
-            content: ch.content,
+        .filter(|part| {
+            selected.as_ref().is_none_or(|set| {
+                set.contains(&part.chapter.id) || part.ancestors.iter().any(|a| set.contains(a))
+            })
+        })
+        .map(|part| ExportChapter {
+            title: part.chapter.title,
+            content: part.has_body.then_some(part.chapter.content),
+            level: part.heading.min(u8::MAX as usize) as u8,
         })
         .collect();
 

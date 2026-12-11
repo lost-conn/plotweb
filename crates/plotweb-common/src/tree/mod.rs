@@ -106,6 +106,9 @@ use serde::{Deserialize, Serialize};
 use crate::{NoteLinks, RelativeTime, TimeSpan};
 
 pub mod pos;
+mod reading;
+
+pub use reading::{AgentEdit, AgentRefusal, Section, agent_may, heading_level};
 
 pub use pos::{
     MAX_KEY_LEN, PosKey, Salt, after, before, between, between_unique, keys_between,

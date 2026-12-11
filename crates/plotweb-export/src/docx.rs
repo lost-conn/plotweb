@@ -1,26 +1,31 @@
 use std::io::Cursor;
 
-use crate::{ExportError, ExportInput, content_to_markdown, decode_entities};
+use crate::{ExportError, ExportInput, capped_level, content_to_markdown, decode_entities};
 use docx_rs::{AlignmentType, BreakType, Docx, LineSpacing, Paragraph, Run};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Render the manuscript as a DOCX. Each chapter starts with a `Heading1`
-/// paragraph (the chapter title), followed by its body rendered from Markdown:
-/// paragraphs, headings, and inline bold/italic/strikethrough.
+/// Render the manuscript as a DOCX. Each section starts with a heading paragraph
+/// (`Heading1` for a chapter, deeper for a nested section, by its level), followed
+/// by its body rendered from Markdown: paragraphs, headings, and inline
+/// bold/italic/strikethrough.
 pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     let mut docx = Docx::new();
 
     for ch in &input.chapters {
-        let title = decode_entities(&ch.title);
-        docx = docx.add_paragraph(
-            Paragraph::new()
-                .style("Heading1")
-                .add_run(Run::new().add_text(title.trim())),
-        );
+        if ch.level > 0 {
+            let title = decode_entities(&ch.title);
+            docx = docx.add_paragraph(
+                Paragraph::new()
+                    .style(&format!("Heading{}", capped_level(ch.level)))
+                    .add_run(Run::new().add_text(title.trim())),
+            );
+        }
         // DocNode content is normalized to Markdown first so the existing
         // pulldown-cmark walker below is reused unchanged; legacy Markdown passes
         // through `content_to_markdown` byte-for-byte.
-        docx = render_chapter_body(docx, &content_to_markdown(&ch.content));
+        if let Some(content) = &ch.content {
+            docx = render_chapter_body(docx, &content_to_markdown(content));
+        }
     }
 
     let mut cursor = Cursor::new(Vec::new());
@@ -221,10 +226,7 @@ mod tests {
         let input = ExportInput {
             title: "Book".into(),
             description: String::new(),
-            chapters: vec![ExportChapter {
-                title: "One".into(),
-                content: content.into(),
-            }],
+            chapters: vec![ExportChapter::chapter("One", content)],
         };
         let bytes = render(&input).expect("docx renders");
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid zip");
@@ -234,6 +236,26 @@ mod tests {
             .read_to_string(&mut xml)
             .expect("readable xml");
         xml
+    }
+
+    #[test]
+    fn nested_sections_get_deeper_heading_styles_and_containers_no_body() {
+        let input = ExportInput {
+            title: "Book".into(),
+            description: String::new(),
+            chapters: vec![
+                ExportChapter { title: "Part One".into(), content: None, level: 1 },
+                ExportChapter { title: "A scene".into(), content: Some("Scene text.".into()), level: 3 },
+                ExportChapter { title: "Front".into(), content: Some("Front text.".into()), level: 0 },
+            ],
+        };
+        let bytes = render(&input).expect("docx renders");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid zip");
+        let mut xml = String::new();
+        zip.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"w:val="Heading1""#) && xml.contains("Part One"), "{xml}");
+        assert!(xml.contains(r#"w:val="Heading3""#) && xml.contains("Scene text."), "{xml}");
+        assert!(xml.contains("Front text.") && !xml.contains(">Front<"), "{xml}");
     }
 
     #[test]

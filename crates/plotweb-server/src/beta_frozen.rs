@@ -8,8 +8,9 @@
 //! seconds behind a book someone is writing in), pinned links from the commit hash in
 //! `BetaLink.pinned_commit`. Git is going away (F6), so:
 //!
-//! - **Live** links read the canonical store through the same paths the author's own
-//!   views use (`list_chapters_inner`, `get_chapter_inner`, the canonical structure).
+//! - **Live** links read the canonical store through the manuscript walk every reading
+//!   surface shares (`crate::manuscript`, phase P, P5): the included sections in tree
+//!   order, which for a flat book are exactly its chapters (`list_chapters_inner`).
 //! - **Pinned** links read a **frozen copy**: the whole reader-facing book (title,
 //!   description, typography, cover, every chapter's title, position and body) written
 //!   once, when the pin is made, under `_frozen/beta/{link_id}` in the canonical store.
@@ -72,7 +73,7 @@ fn frozen_key(link_id: &str) -> String {
 pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderBook>, String> {
     // A chapter that cannot be read fails the view (and refuses a pin) rather than
     // showing the reader, or freezing, a blank chapter (phase F, F6).
-    let chapters = crate::routes::chapters::list_chapters_inner(state, book_id).await?;
+    let chapters = crate::manuscript::chapters(state, book_id).await?;
     Ok(live_book_with(state, book_id, chapters).await)
 }
 
@@ -239,7 +240,11 @@ pub async fn reader_chapter(
     chapter_id: &str,
 ) -> Result<Option<Chapter>, String> {
     if pinned.is_none_or(|p| p.is_empty()) {
-        return crate::routes::chapters::get_chapter_inner(state, book_id, chapter_id).await;
+        // Its place (`sort_order`, which a reader's chapter limit is checked against)
+        // is its place in the manuscript's reading order, as in the live book.
+        return Ok(crate::manuscript::part(state, book_id, chapter_id)
+            .await?
+            .map(|p| p.chapter));
     }
     Ok(reader_book(state, book_id, link_id, pinned)
         .await?

@@ -1,7 +1,8 @@
-use crate::{ExportInput, content_to_markdown, decode_entities};
+use crate::{ExportInput, capped_level, content_to_markdown, decode_entities};
 
-/// Render the manuscript as a single Markdown document: one `# Title` heading
-/// per chapter, followed by its entity-decoded body.
+/// Render the manuscript as a single Markdown document: one heading per section
+/// (`#` for a chapter, `##` for a section nested in it, by its level), followed by
+/// its entity-decoded body.
 ///
 /// Using a top-level `#` per chapter mirrors the import chapter detector
 /// (which treats a level-1 heading as a chapter boundary), so a file exported
@@ -13,12 +14,20 @@ pub fn render(input: &ExportInput) -> String {
         if i > 0 {
             out.push_str("\n\n");
         }
-        out.push_str("# ");
-        out.push_str(decode_entities(&ch.title).trim());
-        out.push_str("\n\n");
-        out.push_str(
-            strip_align_markers(&decode_entities(&content_to_markdown(&ch.content))).trim_end(),
-        );
+        let headed = ch.level > 0;
+        if headed {
+            out.push_str(&"#".repeat(capped_level(ch.level)));
+            out.push(' ');
+            out.push_str(decode_entities(&ch.title).trim());
+        }
+        if let Some(content) = &ch.content {
+            if headed {
+                out.push_str("\n\n");
+            }
+            out.push_str(
+                strip_align_markers(&decode_entities(&content_to_markdown(content))).trim_end(),
+            );
+        }
     }
     out.push('\n');
     out
@@ -63,10 +72,7 @@ mod tests {
             description: String::new(),
             chapters: chapters
                 .into_iter()
-                .map(|(t, c)| ExportChapter {
-                    title: t.into(),
-                    content: c.into(),
-                })
+                .map(|(t, c)| ExportChapter::chapter(t, c))
                 .collect(),
         }
     }
@@ -86,6 +92,30 @@ mod tests {
     fn separates_chapters_with_blank_line() {
         let md = render(&input(vec![("One", "a"), ("Two", "b")]));
         assert_eq!(md, "# One\n\na\n\n# Two\n\nb\n");
+    }
+
+    #[test]
+    fn nested_sections_take_their_level_and_containers_print_only_a_heading() {
+        let section = |title: &str, content: Option<&str>, level: u8| ExportChapter {
+            title: title.into(),
+            content: content.map(str::to_string),
+            level,
+        };
+        let md = render(&ExportInput {
+            title: "Book".into(),
+            description: String::new(),
+            chapters: vec![
+                section("Front", Some("Before it all."), 0),
+                section("Part One", None, 1),
+                section("One", Some("a"), 2),
+                section("A scene", Some("b"), 3),
+                section("Deep", Some("c"), 9),
+            ],
+        });
+        assert_eq!(
+            md,
+            "Before it all.\n\n# Part One\n\n## One\n\na\n\n### A scene\n\nb\n\n###### Deep\n\nc\n"
+        );
     }
 
     #[test]

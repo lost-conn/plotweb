@@ -1107,3 +1107,122 @@ async fn create_note_without_a_body_and_on_a_git_book() {
     .await;
     assert!(msg.contains("parent_id"), "{msg}");
 }
+
+// ── Phase P, P5: the manuscript tree ────────────────────────────────────────
+
+/// A project-backed book with one chapter and a note; when `nested`, the chapter holds
+/// a nested scene (a `node:` body) and an excluded scene, as a schema-2 device leaves
+/// it. Returns (book, chapter, the note).
+async fn tree_book(app: &mut TestApp, nested: bool) -> (String, String, String) {
+    use plotweb_common::tree::{Kind, NodeId, NodeRecord};
+    app.flag_projects("");
+    app.set_client(Some(common::SCHEMA_2_CLIENT));
+    app.register("alice", "hunter2hunter2").await;
+    let (book, ch) = book_with_prose(app, "Tree").await;
+    let note = app
+        .post(&format!("/api/books/{book}/notes"), &json!({ "title": "Ideas" }))
+        .await
+        .id();
+    app.flag_projects(&book);
+    app.boot_projects().await;
+    if !nested {
+        return (book, ch, note);
+    }
+    common::edit_project(app, &book, |p| {
+        let chapter = NodeId::new(ch.as_str());
+        for (id, title, excluded) in [("s1", "Beneath", false), ("s2", "Cut scene", true)] {
+            let mut scene = NodeRecord::new(NodeId::new(id), Kind::Node);
+            scene.title = title.into();
+            scene.body = Some(format!("node:{id}"));
+            scene.excluded = excluded;
+            p.create_at(scene, &chapter, if excluded { 1 } else { 0 }).unwrap();
+        }
+    });
+    common::write_body(app, &book, "node:s1", &doc_json(&["The cellar beneath the lighthouse flooded."]));
+    common::write_body(app, &book, "node:s2", &doc_json(&["A cellar scene nobody reads."]));
+    (book, ch, note)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_the_tree_and_only_what_readers_see() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, _) = tree_book(&mut app, true).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+
+    let outline = call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+    let listed: Vec<(Value, Value)> = outline["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].clone(), c["depth"].clone()))
+        .collect();
+    // A flat chapter has no depth field; the nested scene says how deep it is.
+    assert_eq!(listed, [(json!(ch), Value::Null), (json!("s1"), json!(2))], "{outline}");
+
+    let r = call(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "s1" })).await;
+    assert!(!is_error(&r), "{r}");
+    assert!(texts(&r)[1].contains("cellar beneath the lighthouse"), "{r}");
+    let hidden = call_err(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "s2" })).await;
+    assert_eq!(hidden, "chapter not found");
+
+    let r = call_ok(&mut app, &token, "search_manuscript", json!({ "book_id": book, "query": "cellar" })).await;
+    assert_eq!(r["total_hits"], 1, "the excluded scene is not searched: {r}");
+    assert_eq!(r["results"][0]["chapter_id"], "s1");
+
+    let stats = call_ok(&mut app, &token, "manuscript_stats", json!({ "book_id": book })).await;
+    // 18 words of prose in the chapter, 6 in the scene; the excluded scene not counted.
+    assert_eq!(stats["total_words"], 24, "{stats}");
+    let r = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(r.json["word_count"], 24, "the dashboard counts the same");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_organises_notes_but_touches_nothing_inside_a_manuscript() {
+    let mut app = TestApp::new_frozen().await;
+    // A flat project: the legacy note tools write through the adapter, which refuses
+    // any structure write to a project that is no longer flat (see P5's notes).
+    let (book, ch, ideas) = tree_book(&mut app, false).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    let (before, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let before = before.tree();
+
+    // Notes outside the manuscript stay writable.
+    let made = call_ok(
+        &mut app,
+        &token,
+        "create_note",
+        json!({ "book_id": book, "title": "Tides", "parent_id": ideas, "body": "Spring tides." }),
+    )
+    .await;
+    let tides = made["created"]["id"].as_str().unwrap().to_string();
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "title": "Neap tides" })).await;
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": tides, "parent_id": null })).await;
+
+    // Nothing inside the manuscript: not under it, not renamed, not moved in or out.
+    for inside in [ch.as_str(), book.as_str()] {
+        let refusals = [
+            ("create_note", json!({ "book_id": book, "title": "Sneaky", "parent_id": inside })),
+            ("update_note", json!({ "book_id": book, "note_id": inside, "title": "Renamed" })),
+            ("update_note", json!({ "book_id": book, "note_id": inside, "parent_id": null })),
+            ("update_note", json!({ "book_id": book, "note_id": tides, "parent_id": inside })),
+            ("update_note", json!({ "book_id": book, "note_id": inside, "facets": { "is_entity": true } })),
+        ];
+        for (tool, args) in refusals {
+            call_err(&mut app, &token, tool, args.clone()).await;
+        }
+    }
+
+    let (after, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let after = after.tree();
+    let manuscript = |t: &plotweb_common::tree::Tree| -> Vec<(String, String, bool)> {
+        t.subtree(&book)
+            .into_iter()
+            .map(|n| {
+                let r = t.record(n.as_str()).unwrap();
+                (n.0.clone(), r.title.clone(), r.excluded)
+            })
+            .collect()
+    };
+    assert_eq!(manuscript(&after), manuscript(&before), "the manuscript is untouched");
+    assert!(after.is_live(&tides) && !after.included(&tides));
+}

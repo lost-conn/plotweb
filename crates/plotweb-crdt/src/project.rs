@@ -1731,45 +1731,7 @@ pub fn project_from_book(
         },
     );
     let levels: Vec<String> = MIGRATED_LEVELS.iter().map(|s| s.to_string()).collect();
-    let stamp = Stamp {
-        counter: 1,
-        actor: project.actor(),
-    };
-    let placed = |parent: &NodeId, pos: PosKey| Loc {
-        parent: parent.clone(),
-        pos,
-        stamp: stamp.clone(),
-        prev: None,
-    };
-
-    let mut records: Vec<NodeRecord> = Vec::new();
-    let mut root = NodeRecord::new(manuscript_id.clone(), Kind::Manuscript);
-    root.title = book.title.clone();
-    root.loc = Some(placed(&NodeId::manuscripts_root(), PosKey::first()));
-    records.push(root);
-
-    let keys = tree::keys_between(None, None, book.chapters.len());
-    for ((id, title), key) in book.chapters.iter().zip(keys) {
-        let mut r = chapter_record(id, title, &levels);
-        r.loc = Some(placed(&manuscript_id, key));
-        records.push(r);
-    }
-
-    // `children` is a BTreeMap, so this order — and with it the seed's bytes — is fixed.
-    let mut lists: Vec<(NodeId, &Vec<String>)> = vec![(NodeId::notes_root(), &book.root_order)];
-    lists.extend(
-        book.children
-            .iter()
-            .map(|(p, kids)| (NodeId::from(p.as_str()), kids)),
-    );
-    for (parent, kids) in lists {
-        let keys = tree::keys_between(None, None, kids.len());
-        for (id, key) in kids.iter().zip(keys) {
-            let mut r = note_record(&book, id);
-            r.loc = Some(placed(&parent, key));
-            records.push(r);
-        }
-    }
+    let records = seed_records(&manuscript_id, &book, &levels, &project.actor());
 
     let written: Result<(), ProjectError> = (|| {
         project.set_manuscript_meta(
@@ -1804,6 +1766,60 @@ pub fn project_from_book(
         book,
         fixes,
     })
+}
+
+/// The records of a migrated book, in the fixed order the seed writes them: the
+/// manuscript root (the book's id), its chapters, then the notes tree list by list.
+/// `book` is already normalized; every loc has stamp counter 1 by `actor` and unsalted
+/// keys. Shared by [`project_from_book`] (which writes them) and
+/// [`ManuscriptView::of_book`] (which only materializes them), so a book served from
+/// `book:` reads exactly as its project would.
+pub(crate) fn seed_records(
+    manuscript_id: &NodeId,
+    book: &BookStructure,
+    levels: &[String],
+    actor: &str,
+) -> Vec<NodeRecord> {
+    let stamp = Stamp {
+        counter: 1,
+        actor: actor.to_string(),
+    };
+    let placed = |parent: &NodeId, pos: PosKey| Loc {
+        parent: parent.clone(),
+        pos,
+        stamp: stamp.clone(),
+        prev: None,
+    };
+
+    let mut records: Vec<NodeRecord> = Vec::new();
+    let mut root = NodeRecord::new(manuscript_id.clone(), Kind::Manuscript);
+    root.title = book.title.clone();
+    root.loc = Some(placed(&NodeId::manuscripts_root(), PosKey::first()));
+    records.push(root);
+
+    let keys = tree::keys_between(None, None, book.chapters.len());
+    for ((id, title), key) in book.chapters.iter().zip(keys) {
+        let mut r = chapter_record(id, title, levels);
+        r.loc = Some(placed(manuscript_id, key));
+        records.push(r);
+    }
+
+    // `children` is a BTreeMap, so this order — and with it the seed's bytes — is fixed.
+    let mut lists: Vec<(NodeId, &Vec<String>)> = vec![(NodeId::notes_root(), &book.root_order)];
+    lists.extend(
+        book.children
+            .iter()
+            .map(|(p, kids)| (NodeId::from(p.as_str()), kids)),
+    );
+    for (parent, kids) in lists {
+        let keys = tree::keys_between(None, None, kids.len());
+        for (id, key) in kids.iter().zip(keys) {
+            let mut r = note_record(book, id);
+            r.loc = Some(placed(&parent, key));
+            records.push(r);
+        }
+    }
+    records
 }
 
 /// The manuscript a legacy reader sees: `meta.primary` if it is still a live
@@ -2319,6 +2335,10 @@ mod push;
 pub use push::{PushRefusal, check_push, is_body_name};
 mod replay;
 pub use replay::{ReplayPlan, local_work, replay_plan};
+mod view;
+pub use view::ManuscriptView;
+mod restore;
+pub use restore::{RestoreNode, RestoreReport, restore_manuscript};
 
 #[cfg(test)]
 mod tests;

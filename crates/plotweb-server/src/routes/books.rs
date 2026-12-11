@@ -29,13 +29,14 @@ pub async fn list(
     for row in rows {
         let id = row.string("uuid").unwrap_or_default();
         let created_at = row.string("created_at").unwrap_or_default();
-        // Cut over: the dashboard card is the canonical store's (phase F, F3).
-        if let Some(structure) = super::cutover_structure(&state, &id).await {
+        // Cut over: the dashboard card is the canonical store's (phase F, F3), its word
+        // count the manuscript tree's included sections (phase P, P5).
+        if let Some(read) = crate::manuscript::read(&state, &id).await {
             let git = match state.live_git() {
                 Some(git) => git.get_book(&id).await.ok(),
                 None => None,
             };
-            books.push(canonical_book(&state, id, &structure, git).await);
+            books.push(canonical_book(&state, id, &read, git).await);
             continue;
         }
         // Read extra data from git — while it is live. Once it is frozen (F6) a book
@@ -185,12 +186,12 @@ pub async fn get(
 
     // Cut over: everything about the book from the canonical store (phase F, F3) —
     // and still answered when git has no copy of it at all.
-    if let Some(structure) = super::cutover_structure(&state, &id).await {
+    if let Some(read) = crate::manuscript::read(&state, &id).await {
         let git = match state.live_git() {
             Some(git) => git.get_book(&id).await.ok(),
             None => None,
         };
-        let book = canonical_book(&state, id, &structure, git).await;
+        let book = canonical_book(&state, id, &read, git).await;
         return (StatusCode::OK, Json(serde_json::to_value(book).unwrap()));
     }
 
@@ -577,9 +578,11 @@ async fn delete_canonical_book(state: &AppState, id: &str, docs: &[String]) {
 /// A cut-over book as the API serves it, from its canonical structure and the
 /// manifests of its documents (phase F, F3).
 ///
-/// - Word count: the sum of each chapter body's cached count, falling back to git's
-///   count for a chapter the store has no body for.
-/// - `updated_at`: the latest change to the book's structure or to any chapter body.
+/// - Word count: the sum of the cached counts of the bodies of the manuscript's
+///   **included** sections (phase P, P5: nothing excluded, in the trash or outside
+///   the manuscript counts; a flat book's sections are its chapters), falling back to
+///   git's count for a chapter the store has no body for.
+/// - `updated_at`: the latest change to the book's structure or to any of those bodies.
 ///   Git reported `book.json`'s mtime, which a chapter edit never touched, so a book
 ///   being written in looked untouched on the dashboard; this is what "edited" means.
 /// - `created_at`: the structure's own record of it.
@@ -588,9 +591,10 @@ async fn delete_canonical_book(state: &AppState, id: &str, docs: &[String]) {
 pub(crate) async fn canonical_book(
     state: &crate::AppState,
     id: String,
-    structure: &plotweb_crdt::BookStructure,
+    read: &crate::manuscript::Read,
     git: Option<plotweb_git::BookData>,
 ) -> Book {
+    let structure = &read.structure;
     let mut git_chapters: Option<Vec<plotweb_git::ChapterData>> = None;
     let mut word_count: u64 = 0;
     // The structure's own document: the project for a project-backed book (phase P,
@@ -601,10 +605,11 @@ pub(crate) async fn canonical_book(
         format!("book:{id}")
     };
     let (_, mut updated_at) = super::canonical_times(state, &id, &structure_doc);
-    for (chapter_id, _) in &structure.chapters {
-        let doc_id = format!("chapter:{chapter_id}");
+    for (chapter_id, doc_id) in crate::manuscript::body_docs(&read.view) {
         word_count += match super::canonical_word_count(state, &id, &doc_id) {
             Some(count) => count,
+            // Git's count, while it is live, for a chapter's own body only.
+            None if doc_id != format!("chapter:{chapter_id}") => 0,
             None => {
                 if git_chapters.is_none() {
                     git_chapters = Some(match state.live_git() {
@@ -614,7 +619,7 @@ pub(crate) async fn canonical_book(
                 }
                 git_chapters
                     .as_ref()
-                    .and_then(|all| all.iter().find(|c| &c.id == chapter_id))
+                    .and_then(|all| all.iter().find(|c| c.id == chapter_id))
                     .map(|c| c.word_count)
                     .unwrap_or(0)
             }

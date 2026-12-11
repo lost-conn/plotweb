@@ -222,9 +222,11 @@ pub async fn list_chapters(
         return match checkpoint_snapshot(&state, &book_id, &commit).await {
             Ok((all, pos, snapshot)) => {
                 let at = all[pos].at.clone();
+                // What a reader saw at that version (phase P, P5): its included nodes in
+                // reading order (a version 1 snapshot: every chapter).
                 let chapters: Vec<Chapter> = snapshot
-                    .chapters
-                    .iter()
+                    .included()
+                    .into_iter()
                     .enumerate()
                     .map(|(i, ch)| Chapter {
                         id: ch.id.clone(),
@@ -271,8 +273,8 @@ pub async fn get_chapter(
             Err(reply) => return reply,
         };
         let Some((i, ch)) = snapshot
-            .chapters
-            .iter()
+            .included()
+            .into_iter()
             .enumerate()
             .find(|(_, c)| c.id == chapter_id)
         else {
@@ -336,11 +338,7 @@ async fn git_target(
     Ok((
         chapters
             .into_iter()
-            .map(|c| checkpoint::RestoreChapter {
-                id: c.id,
-                title: c.title,
-                content: c.content,
-            })
+            .map(|c| checkpoint::RestoreChapter::chapter(c.id, c.title, c.content))
             .collect(),
         message,
     ))
@@ -397,11 +395,7 @@ pub async fn restore(
             let Some(content) = checkpoint::chapter_content(&state, &book_id, ch).await else {
                 return not_found(UNAVAILABLE);
             };
-            chapters.push(checkpoint::RestoreChapter {
-                id: ch.id.clone(),
-                title: ch.title.clone(),
-                content,
-            });
+            chapters.push(checkpoint::RestoreChapter::of_snapshot(&snapshot, ch, content));
         }
         (chapters, format!("{} ({})", all[pos].label, all[pos].at))
     } else {
@@ -424,12 +418,18 @@ pub async fn restore(
             eprintln!("[history] book:{book_id}: restore of {commit} refused: {e}");
             super::conflict_reply()
         }
+        Err(RestoreError::Unexpressible(e)) => {
+            eprintln!("[history] book:{book_id}: restore of {commit} refused: {e}");
+            (StatusCode::CONFLICT, Json(json!({ "error": e })))
+        }
         Err(e) => {
             eprintln!("[history] book:{book_id}: restore of {commit} failed: {e}");
             let msg = match &e {
                 RestoreError::Partial(_) => e.to_string(),
                 RestoreError::NoCanonical => "this book has no copy to restore into".into(),
-                RestoreError::Failed(_) | RestoreError::Conflict(_) => "failed to restore".into(),
+                RestoreError::Failed(_) | RestoreError::Conflict(_) | RestoreError::Unexpressible(_) => {
+                    "failed to restore".into()
+                }
             };
             server_error(&msg)
         }

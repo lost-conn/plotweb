@@ -18,6 +18,7 @@ pub mod doc_times;
 pub mod email;
 pub mod f6;
 pub mod line_diff;
+pub mod manuscript;
 pub mod mcp;
 pub mod mirror;
 pub mod owners;
