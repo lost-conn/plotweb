@@ -416,6 +416,10 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::history::get_chapter),
         )
         .route(
+            "/api/books/{book_id}/history/{commit}/aside",
+            get(routes::history::list_aside),
+        )
+        .route(
             "/api/books/{book_id}/history/{commit}/restore",
             post(routes::history::restore),
         )

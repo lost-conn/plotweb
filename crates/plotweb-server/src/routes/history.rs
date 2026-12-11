@@ -223,10 +223,10 @@ pub async fn list_chapters(
             Ok((all, pos, snapshot)) => {
                 let at = all[pos].at.clone();
                 // What a reader saw at that version (phase P, P5): its included nodes in
-                // reading order (a version 1 snapshot: every chapter), then any text a
-                // restore kept from outside the manuscript.
+                // reading order (a version 1 snapshot: every chapter). Text a restore
+                // kept from outside the manuscript is not one of them (`aside`).
                 let chapters: Vec<Chapter> = snapshot
-                    .listed()
+                    .included()
                     .into_iter()
                     .enumerate()
                     .map(|(i, ch)| Chapter {
@@ -259,6 +259,42 @@ pub async fn list_chapters(
     }
 }
 
+/// `GET /api/books/{book_id}/history/{commit}/aside`: the text a checkpoint kept from
+/// outside the manuscript (phase P, P5: `Snapshot::aside`, recorded just before a
+/// restore wrote over it), with its content. Not chapters of the version: restoring
+/// the checkpoint does not bring them back. Empty for every other checkpoint and for a
+/// git commit.
+pub async fn list_aside(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path((book_id, commit)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &book_id, &user_id).await {
+        return not_found("book not found");
+    }
+    if !is_checkpoint_id(&commit) {
+        return (StatusCode::OK, Json(json!([])));
+    }
+    let (_, _, snapshot) = match checkpoint_snapshot(&state, &book_id, &commit).await {
+        Ok(found) => found,
+        Err(reply) => return reply,
+    };
+    let mut out = Vec::new();
+    for ch in &snapshot.aside {
+        let Some(content) = checkpoint::chapter_content(&state, &book_id, ch).await else {
+            return not_found(UNAVAILABLE);
+        };
+        out.push(json!({
+            "id": ch.id,
+            "title": ch.title,
+            "document": ch.body_doc(),
+            "content": content,
+            "word_count": ch.words,
+        }));
+    }
+    (StatusCode::OK, Json(Value::Array(out)))
+}
+
 pub async fn get_chapter(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -274,7 +310,7 @@ pub async fn get_chapter(
             Err(reply) => return reply,
         };
         let Some((i, ch)) = snapshot
-            .listed()
+            .included()
             .into_iter()
             .enumerate()
             .find(|(_, c)| c.id == chapter_id)

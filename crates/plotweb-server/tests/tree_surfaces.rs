@@ -493,7 +493,8 @@ async fn a_chapter_brought_back_from_the_notes_keeps_its_text_and_comes_alone() 
     assert!(now.tree.is_live("research") && !now.tree.included("research"));
     assert_eq!(body_text(&app, "note:research"), paragraph_doc("Research notes."));
 
-    // The rewrite, which no manuscript checkpoint held, is kept aside and listed.
+    // The rewrite, which no manuscript checkpoint held, is kept aside: readable
+    // through the history API, but not one of the version's chapters.
     let kept = kept_before_restore(&app, &book).await;
     let aside = kept.aside.iter().find(|c| c.id == c1).expect("kept aside");
     assert_eq!(
@@ -503,9 +504,17 @@ async fn a_chapter_brought_back_from_the_notes_keeps_its_text_and_comes_alone() 
     let cps = checkpoint::list(app.state(), &book).await;
     let before = cps.iter().position(|c| c.kind == "restore").unwrap() + 1;
     let oid = cps[before].id.clone();
-    let r = app.get(&format!("/api/books/{book}/history/{oid}/chapters/{c1}")).await;
+    let r = app.get(&format!("/api/books/{book}/history/{oid}/aside")).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-    assert_eq!(r.json["content"], json!(paragraph_doc("Rewritten after the cut.")));
+    assert_eq!(r.json[0]["id"], json!(c1));
+    assert_eq!(r.json[0]["content"], json!(paragraph_doc("Rewritten after the cut.")));
+    let r = app.get(&format!("/api/books/{book}/history/{oid}/chapters")).await;
+    assert_eq!(ids(r.json.as_array().unwrap()), &chapters[1..], "the version's chapters only");
+    let r = app.get(&format!("/api/books/{book}/history/{oid}/chapters/{c1}")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    // A checkpoint with nothing aside lists nothing there.
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/aside")).await;
+    assert_eq!(r.json, json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -522,7 +531,8 @@ async fn a_trashed_chapter_brought_back_keeps_its_text() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     let now = view(&app, &book);
     assert!(now.tree.included(c3.as_str()));
-    assert!(now.tree.is_live("research") && !now.tree.included("research"));
+    // The note that went to the trash with it stays in the trash.
+    assert!(now.tree.is_deleted("research"));
     let kept = kept_before_restore(&app, &book).await;
     let aside = kept.aside.iter().find(|c| c.id == c3).expect("kept aside");
     assert_eq!(
@@ -577,5 +587,90 @@ async fn a_chapter_keeps_a_body_the_version_does_not_name() {
     assert_eq!(
         checkpoint::chapter_content(app.state(), &book, entry).await.as_deref(),
         Some(paragraph_doc("A fresh draft.").as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_restore_leaves_no_spurious_checkpoint_behind() {
+    let (app, book, chapters) = flat_book(true).await;
+    let c1 = chapters[0].clone();
+    record(&app, &book).await;
+    cut_and_file(&app, &book, &c1);
+    record(&app, &book).await;
+    // A version the tree refuses (a node under a parent it never places), after the
+    // cut chapter's text was kept aside.
+    let mut target: Vec<RestoreChapter> = chapters
+        .iter()
+        .map(|id| RestoreChapter::chapter(id.clone(), "Same".into(), paragraph_doc("Same.")))
+        .collect();
+    let mut orphan = RestoreChapter::chapter("x1".into(), "Orphan".into(), String::new());
+    orphan.parent = Some("ghost".into());
+    orphan.body = Some("node:x1".into());
+    target.push(orphan);
+    match checkpoint::restore(app.state(), &book, target, "refused").await {
+        Err(RestoreError::Conflict(_)) => {}
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    let cps = checkpoint::list(app.state(), &book).await;
+    let newest = checkpoint::load_snapshot(app.state(), &book, &cps[0]).await.unwrap();
+    assert!(newest.aside.iter().any(|a| a.id == c1), "the text was kept aside");
+    // The manuscript did not change: the next capture records nothing.
+    let next = checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    assert_eq!(next, None);
+    assert_eq!(checkpoint::list(app.state(), &book).await.len(), cps.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_the_node_no_longer_names_is_kept_before_it_is_written() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    let c1 = chapters[0].clone();
+    let cp = record(&app, &book).await;
+    // The chapter becomes a container; its old document is edited meanwhile.
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new(c1.as_str()), |r| r.body = None).unwrap();
+    });
+    write_body(&app, &book, &format!("chapter:{c1}"), &paragraph_doc("Edited while unnamed."));
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(body_text(&app, &format!("chapter:{c1}")), paragraph_doc("First words."));
+    let kept = kept_before_restore(&app, &book).await;
+    let aside = kept.aside.iter().find(|c| c.id == c1).expect("kept aside");
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, aside).await.as_deref(),
+        Some(paragraph_doc("Edited while unnamed.").as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_root_keeps_its_body_and_the_one_the_version_named_is_kept() {
+    let (mut app, book, _chapters) = flat_book(true).await;
+    let root = NodeId::new(book.as_str());
+    edit_project(&app, &book, |p| {
+        p.set_fields(&root, |r| r.body = Some("node:front".into())).unwrap();
+    });
+    write_body(&app, &book, "node:front", &paragraph_doc("Front matter."));
+    let cp = record(&app, &book).await;
+    // The root now names another document; the old one is edited meanwhile.
+    edit_project(&app, &book, |p| {
+        p.set_fields(&root, |r| r.body = Some("node:front2".into())).unwrap();
+    });
+    write_body(&app, &book, "node:front2", &paragraph_doc("New front."));
+    write_body(&app, &book, "node:front", &paragraph_doc("Front edited later."));
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = view(&app, &book);
+    assert_eq!(now.record(book.as_str()).unwrap().body.as_deref(), Some("node:front2"));
+    assert_eq!(body_text(&app, "node:front2"), paragraph_doc("Front matter."));
+    // Both texts the restore wrote over or unnamed are in the checkpoint before it.
+    let kept = kept_before_restore(&app, &book).await;
+    let root_entry = kept.chapter(&book).expect("the root's body");
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, root_entry).await.as_deref(),
+        Some(paragraph_doc("New front.").as_str())
+    );
+    let aside = kept.aside.iter().find(|a| a.body.as_deref() == Some("node:front")).expect("kept aside");
+    assert_eq!(
+        checkpoint::chapter_content(app.state(), &book, aside).await.as_deref(),
+        Some(paragraph_doc("Front edited later.").as_str())
     );
 }
