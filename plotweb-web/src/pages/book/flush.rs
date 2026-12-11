@@ -148,6 +148,9 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
 /// straight through), so the timer path and the leave path cannot drift apart: there is
 /// one place that decides whether a note may be written, and one place that clears
 /// `note_dirty`.
+/// How soon a note save waiting for its project to load is tried again.
+const NOTE_WAITING_RETRY_MS: u32 = 2_000;
+
 fn flush_note(state: BookState, store: AppStore, note_id: String) {
     if let Some(h) = state.note_save_timer_id.get() {
         rinch_core::clear_timeout(h);
@@ -178,12 +181,35 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     // doc so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
     let links = crate::local_book::note_links(&bid, &note_id, &content);
-    // A project-backed book's native write can be refused (phase P, P7b): then nothing
-    // was saved, so the note stays dirty for the next save to try again.
-    if !(meta && links) {
-        state.note_dirty.set(true);
-        state.note_save_status.set("error");
-        return;
+    // A project-backed book's native writes (phase P, P7b) are the save; say only what
+    // they came to.
+    use crate::local_project::NoteSave;
+    match meta.and(links) {
+        NoteSave::Saved => {}
+        // The project has not loaded here yet: nothing failed and nothing was written.
+        // Keep the work dirty and try again shortly; the body itself is already in this
+        // device's store.
+        NoteSave::Waiting => {
+            state.note_dirty.set(true);
+            state.note_save_status.set("saving");
+            let retry = note_id.clone();
+            state.note_save_timer_id.set(Some(rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(NOTE_WAITING_RETRY_MS, move || flush_note(state, store, retry))
+            })));
+            return;
+        }
+        // Refused: nothing written; stays dirty for the next save.
+        NoteSave::Refused => {
+            state.note_dirty.set(true);
+            state.note_save_status.set("error");
+            return;
+        }
+        // The text could not be given its body name: it is kept as a rescued copy, not
+        // in the note, and the editor is held read-only. Nothing more to save here.
+        NoteSave::Stranded => {
+            state.note_save_status.set("stranded");
+            return;
+        }
     }
 
     state.note_save_status.set("saving");

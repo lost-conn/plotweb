@@ -1714,8 +1714,14 @@ pub fn sync_notes(book_id: &str, notes: &[Note], tree: &NoteTree) {
 /// touching structure. Used by the note-editor save path (which has no fresh full
 /// note list).
 ///
-/// Whether it was made (a project-backed book's native write can be refused).
-pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Option<&str>) -> bool {
+/// What it came to (a project-backed book's native write can be refused, or wait for
+/// the project to load).
+pub fn note_meta(
+    book_id: &str,
+    note_id: &str,
+    title: Option<&str>,
+    color: Option<&str>,
+) -> crate::local_project::NoteSave {
     if is_project(book_id) {
         return crate::local_project::note_meta(book_id, note_id, title, color);
     }
@@ -1730,7 +1736,7 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
             let _ = doc.put(&colors, note_id, c);
         }
     });
-    true
+    crate::local_project::NoteSave::Saved
 }
 
 /// Refresh one note's link index from the body just saved.
@@ -1745,8 +1751,9 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
 /// no edges, and leaving the old entry would keep a character in a scene they were
 /// written out of.
 ///
-/// Whether it was made (a project-backed book's native write can be refused).
-pub fn note_links(book_id: &str, note_id: &str, content: &str) -> bool {
+/// What it came to (see [`note_meta`]; also `Stranded` for a bodiless note's text that
+/// could not be given its body name).
+pub fn note_links(book_id: &str, note_id: &str, content: &str) -> crate::local_project::NoteSave {
     if is_project(book_id) {
         return crate::local_project::note_links(book_id, note_id, content);
     }
@@ -1763,7 +1770,7 @@ pub fn note_links(book_id: &str, note_id: &str, content: &str) -> bool {
             }
         }
     });
-    true
+    crate::local_project::NoteSave::Saved
 }
 
 /// The titles a `@` or `$` in this book can name, read out of the open document.

@@ -676,6 +676,9 @@ pub fn forget_unsent_label(label: &str) {
     persist_unsent(label, None);
     if removed.is_some() {
         publish_holds();
+        if is_structure_label(label) {
+            publish_structure_unsent();
+        }
     }
 }
 
@@ -1484,34 +1487,62 @@ fn is_structure_label(label: &str) -> bool {
     label.starts_with("book:") || label.starts_with("project:")
 }
 
-/// Mirror which books' structure documents hold unconfirmed edits into
+/// Mirror which structure documents hold unconfirmed edits into
 /// `AppStore::structure_unsent` (what a settings save's "Saved on this device" reads).
 fn publish_structure_unsent() {
-    let mut books: Vec<String> = PENDING.with(|p| {
+    let mut labels: Vec<String> = PENDING.with(|p| {
         p.borrow()
-            .iter()
-            .filter(|(label, _)| is_structure_label(label))
-            .map(|(_, pending)| pending.book_id.clone())
+            .keys()
+            .filter(|label| is_structure_label(label))
+            .cloned()
             .collect()
     });
-    books.sort();
-    books.dedup();
+    labels.sort();
     let store = STORE.with(|s| *s.borrow());
     if let Some(store) = store
-        && store.structure_unsent.get() != books
+        && store.structure_unsent.get() != labels
     {
-        store.structure_unsent.set(books);
+        store.structure_unsent.set(labels);
     }
+}
+
+/// The document `book_id`'s structure and settings are written to on this device.
+fn live_structure_label(book_id: &str) -> String {
+    #[cfg(test)]
+    if TEST_PROJECT_BOOKS.with(|t| t.borrow().contains(book_id)) {
+        return format!("project:{book_id}");
+    }
+    if crate::local_book::is_project(book_id) {
+        format!("project:{book_id}")
+    } else {
+        format!("book:{book_id}")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Books the unit tests treat as open project-backed books (no open book exists).
+    static TEST_PROJECT_BOOKS: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether `book_id`'s live structure document holds edits the server has not confirmed.
+fn structure_is_unsent(book_id: &str) -> bool {
+    has_unsent(&live_structure_label(book_id))
 }
 
 /// Whether a save of `book_id`'s structure or settings reached only this device so
 /// far: sync is off for the cut-over book, the book is held for an upgrade, or its
 /// structure document holds edits the server has not confirmed (offline). Reads the
 /// store's signals, so a label built from it follows sync.
+///
+/// Only the document the book is written to counts: a project-backed book's `book:`
+/// copy is frozen, and a stale unsent marker on it would never clear.
 pub(crate) fn saved_here_only(store: &AppStore, book_id: &str) -> bool {
+    let live = live_structure_label(book_id);
     store.current_book.get().is_some_and(|b| b.id == book_id && b.cutover && !enabled_for_book(book_id))
         || store.sync_holds.get().iter().any(|h| h.book_id == book_id)
-        || store.structure_unsent.get().iter().any(|b| b == book_id)
+        || store.structure_unsent.get().contains(&live)
 }
 
 /// Mark body `doc_id` of `book_id` unsent, as a local edit would, whether or not an
@@ -1816,7 +1847,8 @@ fn delivery_succeeded(doc_id: &str) {
 /// side could not build it). A `426` holds the book; offline, `5xx`, `401`, `408` and
 /// `429` are passing trouble and cost nothing (the next sweep or book open retries);
 /// anything else counts towards [`MAX_DELIVERY_STRIKES`]. A `404` also waits for the
-/// book's structure to sync: the body may be one the server has not heard of yet.
+/// book's structure to sync: the body may be one the server has not heard of yet (and
+/// costs nothing while that structure is itself unsent).
 /// Never drops the marker or the local copy.
 fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
     let strike = match err {
@@ -1832,7 +1864,11 @@ fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
                         a.borrow_mut()
                             .insert(doc_id.to_string(), book_id.to_string());
                     });
-                    true
+                    // Expected, not a strike, while the structure that names the body
+                    // has not reached the server: a body named or made on this device
+                    // is delivered before that push lands (P7b). It is retried when the
+                    // structure syncs.
+                    !structure_is_unsent(book_id)
                 }
                 401 | 408 | 429 => false,
                 400..=499 => true,
@@ -3000,13 +3036,52 @@ mod upgrade_tests {
             map.insert("note:x".into(), Pending { book_id: "pb".into(), seq: 1 });
         });
         publish_structure_unsent();
-        assert_eq!(store.structure_unsent.get(), vec!["pa".to_string()], "bodies are not structure");
-        assert!(saved_here_only(&store, "pa"));
-        assert!(!saved_here_only(&store, "pb"));
+        assert_eq!(store.structure_unsent.get(), vec!["project:pa".to_string()], "bodies are not structure");
         PENDING.with(|p| p.borrow_mut().remove("project:pa"));
         publish_structure_unsent();
         assert!(store.structure_unsent.get().is_empty());
-        assert!(!saved_here_only(&store, "pa"));
+    }
+
+    /// P7b review round 3: "Saved on this device" counts only the document the book is
+    /// written to, and clears when a marker is forgotten. A project-backed book's frozen
+    /// `book:` copy can keep a stale unsent marker; it must not pin the label forever.
+    #[test]
+    fn saved_here_only_reads_the_live_structure_and_clears_when_forgotten() {
+        let store = AppStore::new();
+        STORE.with(|s| *s.borrow_mut() = Some(store));
+        TEST_PROJECT_BOOKS.with(|t| t.borrow_mut().insert("sp".into()));
+        PENDING.with(|p| {
+            p.borrow_mut().insert("book:sp".into(), Pending { book_id: "sp".into(), seq: 1 });
+        });
+        publish_structure_unsent();
+        assert!(!saved_here_only(&store, "sp"), "a stale book: marker on a project book");
+        PENDING.with(|p| {
+            p.borrow_mut().insert("project:sp".into(), Pending { book_id: "sp".into(), seq: 1 });
+        });
+        publish_structure_unsent();
+        assert!(saved_here_only(&store, "sp"));
+        forget_unsent_label("project:sp");
+        assert!(!saved_here_only(&store, "sp"), "forgetting republishes");
+        assert_eq!(store.structure_unsent.get(), vec!["book:sp".to_string()]);
+    }
+
+    /// P7b review round 3: the 404 a body named on this device meets before the project
+    /// push lands is expected, not a strike; once the structure is confirmed, it is.
+    #[test]
+    fn a_404_while_the_structure_is_unsent_is_not_a_strike() {
+        TEST_PROJECT_BOOKS.with(|t| t.borrow_mut().insert("sd".into()));
+        let not_found = BinError { status: 404, message: String::new() };
+        PENDING.with(|p| {
+            p.borrow_mut().insert("project:sd".into(), Pending { book_id: "sd".into(), seq: 1 });
+        });
+        for _ in 0..(MAX_DELIVERY_STRIKES + 2) {
+            delivery_failed("note:sd", "sd", Some(&not_found));
+        }
+        assert_eq!(delivery_strikes("note:sd"), 0);
+        assert!(AWAITING_STRUCTURE.with(|a| a.borrow().contains_key("note:sd")), "retried after the structure syncs");
+        PENDING.with(|p| p.borrow_mut().remove("project:sd"));
+        delivery_failed("note:sd", "sd", Some(&not_found));
+        assert_eq!(delivery_strikes("note:sd"), 1);
     }
 
     #[test]

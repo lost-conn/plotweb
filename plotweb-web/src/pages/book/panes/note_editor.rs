@@ -917,6 +917,11 @@ where
                                 "Saved on this device".to_string()
                             }
                             "saved" => "Saved".to_string(),
+                            "error" => "Save failed — retry".to_string(),
+                            // Its text could not be given its body name (phase P,
+                            // P7b): it is in a rescued copy on this device, not in
+                            // the note.
+                            "stranded" => "Not saved here — kept as a rescued copy".to_string(),
                             // The note half of the chapter footer's stall state —
                             // see `panes::editor` and `pages::book::stall`.
                             "unsupported" => "Unsaved — unsupported content".to_string(),

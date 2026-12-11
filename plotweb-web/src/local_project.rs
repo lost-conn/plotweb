@@ -161,14 +161,52 @@ pub(crate) fn set_collapsed(book_id: &str, id: &str, collapsed: bool) -> bool {
     edit(book_id, |p| native::set_collapsed(p, id, collapsed)).is_some()
 }
 
+/// What a note save's structure writes came to (`pages::book::flush`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoteSave {
+    /// Made (or nothing to change).
+    Saved,
+    /// The project has not loaded on this device yet: nothing written; try again.
+    Waiting,
+    /// Refused: nothing written.
+    Refused,
+    /// The note's text could not be given its body name; it is kept as a rescued copy
+    /// (`local_store`'s pending names), not in the note.
+    Stranded,
+}
+
+impl NoteSave {
+    /// The outcome of two writes of one save: the worst of the two.
+    pub(crate) fn and(self, other: NoteSave) -> NoteSave {
+        use NoteSave::*;
+        match (self, other) {
+            (Stranded, _) | (_, Stranded) => Stranded,
+            (Refused, _) | (_, Refused) => Refused,
+            (Waiting, _) | (_, Waiting) => Waiting,
+            _ => Saved,
+        }
+    }
+}
+
+/// [`edit`] for a note save, keeping "not loaded yet" apart from a refusal.
+fn save_edit(book_id: &str, op: impl FnOnce(&mut Project) -> Result<(), NativeError>) -> NoteSave {
+    if matches!(local_book::structure_of(book_id), Some(local_book::Structure::Waiting)) {
+        return NoteSave::Waiting;
+    }
+    match edit(book_id, op) {
+        Some(()) => NoteSave::Saved,
+        None => NoteSave::Refused,
+    }
+}
+
 /// A note's title and colour (`None`: leave it).
-pub(crate) fn note_meta(book_id: &str, id: &str, title: Option<&str>, color: Option<&str>) -> bool {
+pub(crate) fn note_meta(book_id: &str, id: &str, title: Option<&str>, color: Option<&str>) -> NoteSave {
     let edit_ = NoteEdit {
         title: title.map(str::to_string),
         color: color.map(str::to_string),
         ..Default::default()
     };
-    edit(book_id, |p| native::update_note(p, id, edit_)).is_some()
+    save_edit(book_id, |p| native::update_note(p, id, edit_))
 }
 
 /// A note's facets, as a patch (`None`: leave it, `Some(None)`: clear it).
@@ -177,13 +215,15 @@ pub(crate) fn note_facets(book_id: &str, id: &str, facets: FacetPatch) {
 }
 
 /// A note's link index, from the body just saved (resolved against the project's
-/// titles as they stand; an empty index removes the stored one). Whether it was made.
+/// titles as they stand; an empty index removes the stored one).
 ///
 /// A bodiless note open in the editor is named first if its first edit has not done
 /// so yet (`local_store::name_pending_note`; see [`name_note_body`]).
-pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> bool {
-    crate::local_store::name_pending_note(book_id, id);
-    edit(book_id, |p| native::set_note_links(p, id, content)).is_some()
+pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
+    if crate::local_store::name_pending_note(book_id, id) {
+        return NoteSave::Stranded;
+    }
+    save_edit(book_id, |p| native::set_note_links(p, id, content))
 }
 
 // ── Book metadata ────────────────────────────────────────────────────────────
@@ -278,12 +318,15 @@ pub(crate) enum Naming {
     /// manuscript, or names another document now, or the project is not open. The
     /// text typed into it must be kept aside (see `local_store`).
     Stranded(String),
+    /// The project has not loaded on this device yet: try again later.
+    NotYet,
 }
 
 /// What a bodiless note's text says when it cannot be given its body name.
-pub(crate) const STRANDED_NOTICE: &str = "The note you were writing in was deleted or moved on another device \
-     before its text was saved, so the text is kept on this device as a rescued copy \
-     (open it from the rescued-copies notice).";
+pub(crate) const STRANDED_NOTICE: &str = "What you typed could not be saved into this note: before it was \
+     saved, the note was deleted or moved, or given different text, on another device. \
+     Your text is kept on this device as a rescued copy (open it from the rescued-copies \
+     notice).";
 
 /// Name `doc_id` (`note:{node_id}`) as the body of `node_id`, because text is being
 /// written into it now; see [`Naming`]. One native change, after which the body syncs.
@@ -317,7 +360,7 @@ pub(crate) fn name_note_body(book_id: &str, node_id: &str, doc_id: &str) -> Nami
     match local_book::edit_native(book_id, |p| name_for_text(p, node_id, doc_id)) {
         Native::Landed { value, .. } => value,
         Native::NotOpen => Naming::Stranded("the project is no longer open on this device".to_string()),
-        Native::Waiting => Naming::Stranded("the project has not loaded on this device".to_string()),
+        Native::Waiting => Naming::NotYet,
         Native::Refused(e) => Naming::Stranded(format!("the naming write was refused: {e}")),
     }
 }

@@ -784,19 +784,29 @@ never a legacy edit:
   the save if that has not happened (`local_project::note_links` asks first), as one
   native change (`local_project::name_note_body`). Text typed before the name was counted
   nowhere, so naming it also marks the body **unsent** (`sync::mark_unsent`: the PENDING
-  set and the durable `_unsent/…` marker, as a sweep that finds local work does) and
-  **born here** (its seed is empty, so the server's copy merges with it), whether or not
-  the editor is still open: an open session is registered, one still attaching registers
-  when it lands, and a closed one is delivered headless (`sync::deliver_closed`), so
-  switching notes inside the debounce or going offline loses nothing. Another device
-  naming it first counts the same (found as already named, or after a project merge by
-  `local_store::recheck_pending_names`, which registers the open session). If it can no
-  longer be named (deleted, moved into a manuscript, or naming another body by then), the
-  text is kept as a **rescued copy** (the live editor's state, else the stored one; the
-  rescue banner lists it), the editor is held read-only and a notice says so
-  (`local_project::STRANDED_NOTICE`): never left unmarked. A note save whose native write
-  is refused (`note_meta`/`note_links` now say whether they landed) keeps the note dirty
-  and shows "Save failed — retry" instead of clearing it. Left: a tab killed between the
+  set and the durable `_unsent/…` marker, as a sweep that finds local work does), whether
+  or not the editor is still open: an open session is registered, one still attaching
+  registers when it lands, and a closed one is delivered headless (`sync::deliver_closed`),
+  so switching notes inside the debounce or going offline loses nothing. When this
+  device's change named it, it is also **born here**: no other copy can exist yet, so the
+  server's copy is built from this one. When another writer named it first (found as
+  already named, or after a project merge by `local_store::recheck_pending_names`, which
+  registers the open session) it is marked unsent but **not** born here: this device
+  seeded its copy on its own (`<p></p>` under its own client id), so it shares no history
+  with the other writer's; the server refuses it (409) and the usual provenance path keeps
+  this device's text as a rescued copy when the note is next opened. Nothing is merged
+  into the other copy and nothing is lost. If it can no longer be named (deleted, moved
+  into a manuscript, or given another body by then), the text is kept as a **rescued
+  copy** (the live editor's state, else the stored one; the rescue banner lists it), the
+  editor is held read-only, the note's indicator reads "Not saved here — kept as a
+  rescued copy" and a notice says so (`local_project::STRANDED_NOTICE`): never left
+  unmarked. A note save says what its native writes came to (`local_project::NoteSave`):
+  refused keeps the note dirty and shows "Save failed — retry"; a project still loading
+  on this device (`Structure::Waiting`) is not a failure: the note stays dirty, reads
+  "Saving…" and is tried again every 2 s. A delivery's 404 while the book's live
+  structure document is itself unsent (a body named or made here, delivered before the
+  project push lands) is expected and is not counted towards `MAX_DELIVERY_STRIKES`; it
+  is retried when the structure syncs. Left: a tab killed between the
   first keystroke and the next tick names nothing; the text is in the local store and
   is named and marked the next time text is written into that note. A bodiless top-level
   node opens read-only in the chapter editor with a notice and nothing persisted
@@ -861,7 +871,9 @@ never a legacy edit:
   Review round 2: like every other save, a native settings save says "Saved on this
   device" until the server has it: while sync is off for the book, while it is held for
   an upgrade, or while its project holds edits sync has not confirmed (offline; the new
-  `AppStore::structure_unsent`, kept by `sync` beside the unsent set), then "Saved"
+  `AppStore::structure_unsent`, kept by `sync` beside the unsent set, by label; only the
+  document the book is written to counts, so a stale marker on a project book's frozen
+  `book:` copy cannot pin it, and forgetting a marker republishes it), then "Saved"
   (`panes::calendar::status_text`). Typography now shows a status too
   (`#typography-status`: the same words, and REST's answer on a `book:`-served book).
   Project settings (title, description, cover) still go through REST: the server also
@@ -893,7 +905,9 @@ never a legacy edit:
   deleted one strand the text and write nothing); sync's sweep and closed-unsent delivery
   tests include a `node:` body. Review round 2: `sync`'s
   `a_body_named_after_its_text_is_marked_unsent_and_delivered_when_closed` and
-  `structure_unsent_lists_books_whose_structure_is_unconfirmed`; `local_store`'s
+  `structure_unsent_lists_books_whose_structure_is_unconfirmed`, and (round 3)
+  `saved_here_only_reads_the_live_structure_and_clears_when_forgotten` and
+  `a_404_while_the_structure_is_unsent_is_not_a_strike`; `local_store`'s
   `a_waiting_body_is_kept_until_named_once_text_is_written` (written text is never
   dropped unnamed when another note opens) and `a_named_body_is_synced_open_attaching_or_closed`.
 - e2e: `npm run test:projects` (`PLOTWEB_E2E_PROJECTS=1` with cutover: the launch script
