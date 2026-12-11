@@ -67,10 +67,25 @@ fn form_calendar(state: BookState) -> Result<Calendar, String> {
 }
 
 /// Write the calendar — or `None`, the default — everywhere a book's structure goes: the
-/// local `book:` document, the page's copy of the book, and REST.
+/// local `book:` document, the page's copy of the book, and REST; for a project-backed
+/// book, its project alone (synced by it).
 fn save(state: BookState, store: AppStore, calendar: Option<Calendar>) {
     let bid = state.bid_signal.get();
-    crate::local_book::set_calendar(&bid, calendar.as_ref());
+    let made = crate::local_book::set_calendar(&bid, calendar.as_ref());
+    let status = state.calendar_status;
+    // A project-backed book (phase P, P7b): the native write to its project is the
+    // save, synced by the project; the server's PUT would only write the same field.
+    if crate::local_book::is_project(&bid) {
+        if made {
+            store.current_book.update(|book| {
+                if let Some(b) = book {
+                    b.calendar = calendar.clone();
+                }
+            });
+        }
+        status.set(Some(if made { "Saved" } else { "Not saved" }.to_string()));
+        return;
+    }
     store.current_book.update(|book| {
         if let Some(b) = book {
             b.calendar = calendar.clone();
@@ -80,7 +95,6 @@ fn save(state: BookState, store: AppStore, calendar: Option<Calendar>) {
         calendar: Some(calendar),
         ..Default::default()
     };
-    let status = state.calendar_status;
     status.set(Some("Saving…".to_string()));
     api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
         status.set(Some(match result {
@@ -100,7 +114,20 @@ fn save(state: BookState, store: AppStore, calendar: Option<Calendar>) {
 fn save_span_rule(state: BookState, store: AppStore, rule: SpanRule) {
     let stored = (rule != SpanRule::Fit).then_some(rule);
     let bid = state.bid_signal.get();
-    crate::local_book::set_span_rule(&bid, stored);
+    let made = crate::local_book::set_span_rule(&bid, stored);
+    let status = state.span_rule_status;
+    // A project-backed book: the native write is the save, as for the calendar.
+    if crate::local_book::is_project(&bid) {
+        if made {
+            store.current_book.update(|book| {
+                if let Some(b) = book {
+                    b.span_rule = stored;
+                }
+            });
+        }
+        status.set(Some(if made { "Saved" } else { "Not saved" }.to_string()));
+        return;
+    }
     store.current_book.update(|book| {
         if let Some(b) = book {
             b.span_rule = stored;
@@ -110,7 +137,6 @@ fn save_span_rule(state: BookState, store: AppStore, rule: SpanRule) {
         span_rule: Some(stored),
         ..Default::default()
     };
-    let status = state.span_rule_status;
     status.set(Some("Saving…".to_string()));
     api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
         status.set(Some(match result {

@@ -37,8 +37,13 @@
 //! (`check_push`). A node that has none and later needs one (a note the server or a
 //! device is about to write text into) is given **`note:{id}`**, by every writer
 //! ([`ensure_body`], [`update_note`] with a body): the server's REST text write and a
-//! device opening the node then name the same document, so their merge holds one body
-//! value and no push is refused with a body conflict (P7a review's note for P7b).
+//! device's first save of the note's text then name the same document, so their merge
+//! holds one body value and no push is refused with a body conflict (P7a review's note
+//! for P7b). That is the structure only: two writers that each wrote text into
+//! `note:{id}` before seeing the other made two body documents with no shared history,
+//! which sync's provenance check and the rescue keep both of. Opening a node never names
+//! anything, and a bodiless top-level node of a manuscript is given no text (REST answers
+//! 409; the client shows it read-only).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;

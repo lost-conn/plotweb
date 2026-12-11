@@ -97,6 +97,11 @@ pub(super) fn save_font_settings(
         rinch_core::clear_timeout(h);
     }
     let bid = bid_signal.get();
+    // A project-backed book (phase P, P7b): the native write above is the save, synced
+    // by its project; the server's PUT would only write the same field again.
+    if crate::local_book::is_project(&bid) {
+        return;
+    }
     // `unowned`: a debounced save must outlive the element that scheduled it. Since
     // rinch #141, a callback parked during a render is dropped if that scope is
     // disposed first — and these fire exactly when the UI is going away (the font

@@ -20,11 +20,14 @@
 //!
 //! **Body names.** A node made here gets its body when it is created: `chapter:{id}`
 //! for a chapter, `note:{id}` for a note, minted on this device ([`born_here`]). An
-//! editor opens a node's body by the name the tree gives it ([`body_doc`]); a node that
-//! has none (only a node the binder or a restore made) is given `note:{id}` — the name
-//! the server's REST text write gives such a node — in the same change, before the body
-//! is first persisted. The project change reaches the server before the body does, or
-//! the body waits for it (`crate::sync`'s "awaiting structure").
+//! editor opens a node's body by the name the tree gives it ([`body_to_open`]), and
+//! **opening never writes**. A node that names no body (only a node the binder or a
+//! restore made) is treated as the server treats it (P7a): the chapter editor shows it
+//! read-only, with a notice (REST refuses text on a bodiless top-level node with 409);
+//! the note editor edits `note:{id}` locally and names it on the node in the change
+//! that saves the note's link index ([`note_links`]), i.e. only once text is actually
+//! written, the very name the server's REST text write would give it. The body is
+//! synced only from then on.
 //!
 //! **Refusals.** `NativeError::Refused` is the edit's own refusal (a note that is gone,
 //! a move into its own subtree): logged, not shown, as the legacy path did. Anything
@@ -172,29 +175,37 @@ pub(crate) fn note_facets(book_id: &str, id: &str, facets: FacetPatch) {
 
 /// A note's link index, from the body just saved (resolved against the project's
 /// titles as they stand; an empty index removes the stored one).
+///
+/// A bodiless note is given its body name in the same change (see [`save_note_links`]);
+/// its open body then starts syncing (after the write, never under the book's borrow).
 pub(crate) fn note_links(book_id: &str, id: &str, content: &str) {
-    edit(book_id, |p| native::set_note_links(p, id, content));
+    if let Some(Some(doc_id)) = edit(book_id, |p| save_note_links(p, id, content)) {
+        crate::local_store::body_named(&doc_id, book_id);
+    }
 }
 
 // ── Book metadata ────────────────────────────────────────────────────────────
 
-pub(crate) fn set_font_settings(book_id: &str, font_settings: &FontSettings) {
+// Each says whether it was made: for a project book this write **is** the save (the
+// project carries it to the server; no REST `PUT /api/books/{id}` is sent beside it).
+
+pub(crate) fn set_font_settings(book_id: &str, font_settings: &FontSettings) -> bool {
     let json = serde_json::to_string(font_settings).unwrap_or_else(|_| "{}".to_string());
-    set_meta(book_id, MetaEdit { font_settings_json: Some(json), ..Default::default() });
+    set_meta(book_id, MetaEdit { font_settings_json: Some(json), ..Default::default() })
 }
 
-pub(crate) fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) {
+pub(crate) fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) -> bool {
     let json = calendar.and_then(|c| serde_json::to_string(c).ok());
-    set_meta(book_id, MetaEdit { calendar_json: Some(json), ..Default::default() });
+    set_meta(book_id, MetaEdit { calendar_json: Some(json), ..Default::default() })
 }
 
-pub(crate) fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) {
+pub(crate) fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) -> bool {
     let rule = rule.map(|r| r.as_str().to_string());
-    set_meta(book_id, MetaEdit { span_rule: Some(rule), ..Default::default() });
+    set_meta(book_id, MetaEdit { span_rule: Some(rule), ..Default::default() })
 }
 
-fn set_meta(book_id: &str, meta: MetaEdit) {
-    edit(book_id, |p| native::set_book_meta(p, meta));
+fn set_meta(book_id: &str, meta: MetaEdit) -> bool {
+    edit(book_id, |p| native::set_book_meta(p, meta)).is_some()
 }
 
 // ── Body names ───────────────────────────────────────────────────────────────
@@ -214,21 +225,58 @@ pub(crate) fn body_name(book_id: &str, node_id: &str, kind: BodyKind) -> String 
     local_book::named_body(book_id, node_id).unwrap_or_else(|| derived(node_id, kind))
 }
 
-/// The body document to **open** for `node_id`: [`body_name`], except that a node of
-/// the open project that names no body is given `note:{node_id}` first, in one native
-/// change on this device (`native::ensure_body`; the server's REST names the same, so
-/// the two never conflict). Call before the body is first persisted.
-pub(crate) fn body_doc(book_id: &str, node_id: &str, kind: BodyKind) -> String {
-    if let Some(named) = local_book::named_body(book_id, node_id) {
-        return named;
-    }
-    if local_book::structure_of(book_id) == Some(local_book::Structure::Project)
-        && local_book::project_node_ids(book_id).is_some_and(|ids| ids.contains(node_id))
-        && let Some(body) = edit(book_id, |p| native::ensure_body(p, node_id))
-    {
-        return body;
-    }
-    derived(node_id, kind)
+/// What an editor opens for a node (see the module docs). Never a write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BodyOpen {
+    /// The document the node names (or, off a project, the id-derived one).
+    Named(String),
+    /// A bodiless note: its text goes into this document (`note:{id}`), which the
+    /// project names on the node when the note is first saved ([`note_links`]); not
+    /// synced until then.
+    NameOnSave(String),
+    /// A bodiless node the chapter editor cannot give text to (the server refuses it
+    /// too): shown read-only, nothing persisted.
+    NoText,
+}
+
+/// What the chapter editor shows for a top-level node with no text of its own.
+pub(crate) const NO_TEXT_NOTICE: &str = "This section has no text of its own yet, so it opens read-only here; \
+     its text can be added once your PlotWeb has the new binder.";
+
+/// [`BodyOpen`] for `node_id` of the open project, as the editor of `kind` opens it
+/// (`None`: the project does not hold the node).
+pub(crate) fn open_target(p: &Project, node_id: &str, kind: BodyKind) -> Option<BodyOpen> {
+    let tree = p.tree();
+    let record = tree.record(node_id)?;
+    Some(match (&record.body, kind) {
+        (Some(body), _) => BodyOpen::Named(body.clone()),
+        (None, BodyKind::Note) if record.kind == plotweb_common::tree::Kind::Node => {
+            BodyOpen::NameOnSave(format!("note:{node_id}"))
+        }
+        (None, _) => BodyOpen::NoText,
+    })
+}
+
+/// The body to **open** for `node_id` of `book_id` (see [`BodyOpen`]): reads the open
+/// project only, never writes it.
+pub(crate) fn body_to_open(book_id: &str, node_id: &str, kind: BodyKind) -> BodyOpen {
+    local_book::with_open_project(book_id, |p| open_target(p, node_id, kind))
+        .flatten()
+        .unwrap_or_else(|| BodyOpen::Named(derived(node_id, kind)))
+}
+
+/// The note-save write: names `note:{id}` on a bodiless note first (the text is being
+/// written now), then refreshes its link index, in one change. `Some(name)` if it named
+/// the body here.
+fn save_note_links(p: &mut Project, id: &str, content: &str) -> Result<Option<String>, NativeError> {
+    let tree = p.tree();
+    let named = if native::is_note(&tree, id) && tree.record(id).is_some_and(|r| r.body.is_none()) {
+        Some(native::ensure_body(p, id)?)
+    } else {
+        None
+    };
+    native::set_note_links(p, id, content)?;
+    Ok(named)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -241,5 +289,51 @@ mod tests {
         assert_eq!(derived("n1", BodyKind::Note), "note:n1");
         // Nothing open: the id-derived name.
         assert_eq!(body_name("b", "c1", BodyKind::Chapter), "chapter:c1");
+        assert_eq!(body_to_open("b", "c1", BodyKind::Chapter), BodyOpen::Named("chapter:c1".into()));
+    }
+
+    /// A flat project plus a top-level node and a note that name no body (what the
+    /// binder or a restore can make).
+    fn with_bodiless() -> Project {
+        use plotweb_common::tree::NodeId;
+        let mut book = plotweb_crdt::BookStructure { title: "B".into(), ..Default::default() };
+        book.chapters = vec![("c1".into(), "One".into())];
+        book.add_note("n1", "Note", None, None);
+        let mut p = plotweb_crdt::project::project_from_book("b", &book).unwrap().project;
+        native::apply(&mut p, |p| {
+            native::add_chapter(p, "top", "Top")?;
+            native::create_note(p, "bare", "Bare", None, None, None)?;
+            p.set_fields(&NodeId::from("top"), |r| r.body = None)?;
+            p.set_fields(&NodeId::from("bare"), |r| r.body = None)?;
+            Ok(())
+        })
+        .unwrap();
+        p
+    }
+
+    /// Opening a node never writes the project (P7b review): a bodiless top-level node
+    /// opens read-only in the chapter editor (the server refuses its text with 409), a
+    /// bodiless note edits `note:{id}`, named only when it is saved.
+    #[test]
+    fn opening_a_bodiless_node_writes_nothing() {
+        let mut p = with_bodiless();
+        let heads = p.doc().clone().get_heads();
+        assert_eq!(open_target(&p, "top", BodyKind::Chapter), Some(BodyOpen::NoText));
+        assert_eq!(open_target(&p, "bare", BodyKind::Note), Some(BodyOpen::NameOnSave("note:bare".into())));
+        assert_eq!(open_target(&p, "c1", BodyKind::Chapter), Some(BodyOpen::Named("chapter:c1".into())));
+        assert_eq!(open_target(&p, "n1", BodyKind::Note), Some(BodyOpen::Named("note:n1".into())));
+        assert_eq!(open_target(&p, "gone", BodyKind::Note), None);
+        assert_eq!(p.doc().clone().get_heads(), heads, "opening wrote nothing");
+
+        // The first save names it, in the same change as the link index.
+        let named = native::apply(&mut p, |p| save_note_links(&mut *p, "bare", "")).unwrap();
+        assert_eq!(named.as_deref(), Some("note:bare"));
+        assert_eq!(p.tree().record("bare").unwrap().body.as_deref(), Some("note:bare"));
+        // Saving again names nothing; saving a note that has a body names nothing.
+        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "bare", "")).unwrap(), None);
+        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "n1", "")).unwrap(), None);
+        // A top-level node is never named by a note save (it is not a note).
+        assert_eq!(native::apply(&mut p, |p| save_note_links(&mut *p, "top", "")).unwrap(), None);
+        assert_eq!(p.tree().record("top").unwrap().body, None);
     }
 }

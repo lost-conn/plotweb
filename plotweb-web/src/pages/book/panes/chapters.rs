@@ -336,7 +336,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             loaded_chapter_id.set(Some(new_cid.clone()));
             // What a rescued copy is compared against (see `store.open_body`).
             store.open_body.set(Some((
-                crate::local_project::body_doc(&bid, &new_cid, crate::local_store::BodyKind::Chapter),
+                crate::local_project::body_name(&bid, &new_cid, crate::local_store::BodyKind::Chapter),
                 chapter.content.clone(),
             )));
             // Freshly loaded: nothing to save until the author changes something.

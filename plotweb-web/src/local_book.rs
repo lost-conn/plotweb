@@ -390,11 +390,10 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
 /// touched the typography panel — which is exactly what the phase-D shadow pass
 /// reported on two production books, and would have ridden into cutover as the
 /// structure document became authoritative.
-pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSettings) {
+pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSettings) -> bool {
     // A project-backed book: a native write to its project (phase P, P7b).
     if is_project(book_id) {
-        crate::local_project::set_font_settings(book_id, font_settings);
-        return;
+        return crate::local_project::set_font_settings(book_id, font_settings);
     }
     let json = serde_json::to_string(font_settings).unwrap_or_else(|_| "{}".to_string());
     with_book(book_id, |doc| {
@@ -403,15 +402,15 @@ pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSett
         };
         let _ = doc.put(&meta, "font_settings", json);
     });
+    true
 }
 
 /// Record a calendar change in the book document — the same dual-write, for the same
 /// reason, as [`set_font_settings`]. `None` returns the book to the default calendar,
 /// which the document says by holding no `calendar` at all.
-pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) {
+pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) -> bool {
     if is_project(book_id) {
-        crate::local_project::set_calendar(book_id, calendar);
-        return;
+        return crate::local_project::set_calendar(book_id, calendar);
     }
     let json = calendar.and_then(|c| serde_json::to_string(c).ok());
     with_book(book_id, |doc| {
@@ -427,15 +426,15 @@ pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) 
             }
         }
     });
+    true
 }
 
 /// Record the book's span rule (notes card 6) in the book document — the calendar's
 /// dual-write, for the calendar's reason. `None` returns the book to the default
 /// (auto-fit), which the document says by holding no `span_rule` at all.
-pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) {
+pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) -> bool {
     if is_project(book_id) {
-        crate::local_project::set_span_rule(book_id, rule);
-        return;
+        return crate::local_project::set_span_rule(book_id, rule);
     }
     with_book(book_id, |doc| {
         let Some(meta) = get_obj(doc, &ROOT, "meta") else {
@@ -450,6 +449,7 @@ pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) {
             }
         }
     });
+    true
 }
 
 /// Replace the snapshot of what REST last said about each note's facets.
@@ -1043,7 +1043,7 @@ pub(crate) fn project_contains(book_id: &str, heads: &[automerge::ChangeHash]) -
     })
 }
 
-fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R) -> Option<R> {
+pub(crate) fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R) -> Option<R> {
     BOOK.with(|b| {
         let slot = b.borrow();
         let state = slot.as_ref().filter(|s| s.book_id == book_id)?;
@@ -3019,7 +3019,7 @@ mod tests {
         assert!(plotweb_crdt::project::check_legacy(&project).is_err());
         native::apply(&mut project, |p| native::rename_chapter(p, "c2", "Renamed")).unwrap();
         assert_eq!(project.tree().record("c2").unwrap().title, "Renamed");
-        // The scene has no body yet: opening it names `note:deep`, as the server would.
+        // The scene has no body yet: a note save names `note:deep`, as the server would.
         let body = native::apply(&mut project, |p| native::ensure_body(p, "deep")).unwrap();
         assert_eq!(body, "note:deep");
         assert_eq!(project.tree().record("c1").unwrap().body.as_deref(), Some("chapter:c1"));

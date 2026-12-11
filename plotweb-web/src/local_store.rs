@@ -405,6 +405,16 @@ fn claim_surface(kind: BodyKind, doc_id: &str) {
     seed_stall_slot(kind).with(|s| *s.borrow_mut() = None);
 }
 
+/// Bind `kind`'s surface to no document and make its editor read-only: a node with no
+/// text of its own (phase P, P7b). The previous document's session is detached and
+/// dropped, so nothing typed or delivered reaches it; the next attach undoes this.
+fn hold_read_only(kind: BodyKind, handle: &EditorHandle) {
+    claim_surface(kind, "");
+    handle.stop_collaboration();
+    session_slot(kind).with(|s| *s.borrow_mut() = None);
+    handle.set_read_only(true);
+}
+
 /// Whether `doc_id` is still what `kind`'s surface is bound to.
 fn surface_holds(kind: BodyKind, doc_id: &str) -> bool {
     let slot = match kind {
@@ -525,7 +535,7 @@ async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
 // ── Public entry point wired from book.rs ────────────────────────────────────
 
 /// Attach local-first persistence to `handle` for chapter `chapter_id` (its body
-/// document as the book's structure names it: `crate::local_project::body_doc`), seeding
+/// document as the book's structure names it: `crate::local_project::body_to_open`), seeding
 /// from `seed_content` (the REST-fetched chapter body) when no local document
 /// exists yet. Schedules its async work on the main thread and returns immediately.
 ///
@@ -541,8 +551,19 @@ pub fn attach_chapter(
 ) {
     // The body the node names (phase P, P7b): never built from the id for a project
     // book, whose tree is the authority (a chapter cut to the notes keeps `chapter:X`, a
-    // nested scene has `node:X`).
-    let doc_id = crate::local_project::body_doc(&book_id, &chapter_id, BodyKind::Chapter);
+    // nested scene has `node:X`). Opening never writes the structure: a top-level node
+    // with no text of its own opens read-only, nothing persisted (the server refuses its
+    // text too).
+    use crate::local_project::BodyOpen;
+    let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
+        BodyOpen::Named(doc) | BodyOpen::NameOnSave(doc) => doc,
+        BodyOpen::NoText => {
+            hold_read_only(BodyKind::Chapter, &handle);
+            crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
+            return;
+        }
+    };
+    handle.set_read_only(false);
     claim_surface(BodyKind::Chapter, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
@@ -552,7 +573,7 @@ pub fn attach_chapter(
                 kind: BodyKind::Chapter,
                 handle,
                 sink,
-            }),
+            }, true),
             Ok(None) => {}
             Err(e) => log::warn!("local-first: {doc_id}: {e}"),
         }
@@ -585,8 +606,9 @@ fn session_slot(kind: BodyKind) -> &'static std::thread::LocalKey<RefCell<Option
     }
 }
 
-/// Publish a freshly-attached body session, and offer it to the sync engine.
-fn register_body_session(session: BodySession) {
+/// Publish a freshly-attached body session, and offer it to the sync engine if the
+/// book's structure names it (`named`; else [`body_named`] does, once it does).
+fn register_body_session(session: BodySession, named: bool) {
     // Superseded between the attach finishing and this call: drop it rather than
     // overwrite the surface's current session.
     if !surface_holds(session.kind, &session.doc_id) {
@@ -594,7 +616,20 @@ fn register_body_session(session: BodySession) {
     }
     let (kind, doc_id, book_id) = (session.kind, session.doc_id.clone(), session.book_id.clone());
     session_slot(kind).with(|s| *s.borrow_mut() = Some(session));
-    crate::sync::register_body(&doc_id, &book_id);
+    if named {
+        crate::sync::register_body(&doc_id, &book_id);
+    }
+}
+
+/// `doc_id` has just been named on its node in `book_id`'s project (a bodiless note's
+/// first save, phase P, P7b): if an editor holds it, offer it to the sync engine now.
+pub(crate) fn body_named(doc_id: &str, book_id: &str) {
+    let open = [BodyKind::Chapter, BodyKind::Note].into_iter().any(|kind| {
+        session_slot(kind).with(|s| s.borrow().as_ref().is_some_and(|s| s.doc_id == doc_id && s.book_id == book_id))
+    });
+    if open {
+        crate::sync::register_body(doc_id, book_id);
+    }
 }
 
 /// Run `f` against the open body session for `doc_id`, or `None` if that document is
@@ -1033,13 +1068,14 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
     sink.publish(generation);
     mark_body_shares_server_history(doc_id).await?;
 
+    // The server's copy: a document it holds, so one to sync.
     register_body_session(BodySession {
         doc_id: doc_id.to_string(),
         book_id,
         kind,
         handle,
         sink,
-    });
+    }, true);
     Ok(true)
 }
 
@@ -1439,8 +1475,19 @@ pub fn attach_note(
     note_id: String,
     seed_content: String,
 ) {
-    // By the node's body name, as for a chapter (phase P, P7b).
-    let doc_id = crate::local_project::body_doc(&book_id, &note_id, BodyKind::Note);
+    // By the node's body name, as for a chapter (phase P, P7b). A bodiless note edits
+    // `note:{id}` here and is given that name when it is first saved
+    // (`local_project::note_links`); it syncs from then on (`body_named`).
+    use crate::local_project::BodyOpen;
+    let (doc_id, named) = match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
+        BodyOpen::Named(doc) => (doc, true),
+        BodyOpen::NameOnSave(doc) => (doc, false),
+        BodyOpen::NoText => {
+            hold_read_only(BodyKind::Note, &handle);
+            return;
+        }
+    };
+    handle.set_read_only(false);
     claim_surface(BodyKind::Note, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Note).await {
@@ -1450,7 +1497,7 @@ pub fn attach_note(
                 kind: BodyKind::Note,
                 handle,
                 sink,
-            }),
+            }, named),
             Ok(None) => {}
             Err(e) => log::warn!("local-first: {doc_id}: {e}"),
         }

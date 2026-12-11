@@ -774,11 +774,22 @@ never a legacy edit:
   on a flat book; the native op writes only that chapter's place, so two devices dragging
   different chapters offline both land (e2e below).
 - **Body names.** An editor opens the body the node's record names
-  (`local_project::body_doc`, used by `local_store::attach_chapter`/`attach_note` and the
-  chapters pane's `open_body`; `body_name`, read only, by `find.rs`); `sync`'s
+  (`local_project::body_to_open`, used by `local_store::attach_chapter`/`attach_note`;
+  `body_name` by the chapters pane's `open_body` and `find.rs`), and **opening never
+  writes** (review round 1). A node with no body is treated as the server treats it: a
+  bodiless note edits `note:{id}` locally, and its first save names that body on the node
+  in the same change as its link index (`local_project::note_links`), after which the open
+  body starts syncing (`local_store::body_named`; it is not offered to sync before, since
+  the server would not know it); a bodiless top-level node opens read-only in the chapter
+  editor with a notice and nothing persisted (`local_store::hold_read_only`), as REST
+  refuses its text with 409. The naming write runs outside any borrow of the open book.
+  `sync`'s
   `project_names_body` and the unsent count's body set read the tree's names
   (`local_book::project_bodies`), and the rescue banner labels a body by the node that
-  names it (`node_of_body`). New chapters and notes get `chapter:{id}`/`note:{id}` in the
+  names it (`node_of_body`). Sync treats a `node:` body as a body everywhere: the sweep,
+  the delivery of closed unsent work and the unsent count ask one question
+  (`sync::is_body_label`), so a `node:` body reported as kept on this device is also
+  delivered. New chapters and notes get `chapter:{id}`/`note:{id}` in the
   op that creates them (`born_here` as before), so a flat book stays flat.
 - **`CLIENT_SCHEMA` 3** (`plotweb-common/src/client.rs`, with `NATIVE_SCHEMA` = 3, which
   `binder::REQUIRED_SCHEMA` now names). `projects::REQUIRED_SCHEMA` stays 2: a
@@ -802,7 +813,10 @@ never a legacy edit:
   both name a body on one bodiless node concurrently they write the same value, and
   `check_push`'s body-conflict check compares distinct values, so nothing is refused
   (`native::tests::a_bodiless_node_is_given_its_note_name` merges exactly that and runs
-  `check_push`). New nodes made by P7b's ops are flat-shaped anyway (`chapter:`/`note:`);
+  `check_push`). That holds for the **structure** only: if both wrote text into
+  `note:{id}` before seeing each other's naming, there are two `note:{id}` body documents
+  with no shared history; sync does not merge them (that would concatenate), and the
+  provenance handshake and the rescue keep both. New nodes made by P7b's ops are flat-shaped anyway (`chapter:`/`note:`);
   the only bodiless nodes are what the binder or a restore makes, which no production
   book has. P7c may still pick `node:{id}` for binder-made nodes **at creation**; what it
   must not do is name one later differently from the server.
@@ -815,7 +829,17 @@ never a legacy edit:
   fields, `set_manuscript_meta` on the primary manuscript for typography, as §2.1 says;
   per-manuscript choice of *which* manuscript is P7c's.
 - *Projections* (`store.binder`, word counts from `/word-counts`) are P7c's: the old panes
-  still read the shadow.
+  still read the shadow, which a native write re-projects once the write is durable
+  (`local_book::on_settled`, milliseconds later on the web, at once on the desktop store)
+  rather than synchronously as the shadow path did; the pages that add a chapter push it
+  themselves and skip an id the projection already listed.
+- *No REST beside the metadata writes.* Typography, the calendar and the span rule were
+  written to the project **and** sent as `PUT /api/books/{id}`; for a project book the
+  server's PUT only writes the same fields into the same project (`set_book_meta`; git is
+  frozen, the book list keeps no such field), so in project mode the PUT is no longer sent
+  and the pane says "Saved" when the native write landed ("Not saved" if it was refused).
+  Project settings (title, description, cover) still go through REST: the server also
+  writes the title into the account's book list (rhypedb), which no project write does.
 
 **Tests.**
 
@@ -836,7 +860,10 @@ never a legacy edit:
   `PROPTEST_CASES=600` once beside the default counts.
 - `plotweb-web` unit: the local_book project tests now drive native ops (and show a
   rename landing on a non-flat project, which the adapter refused); the schema-dependent
-  tests read `CLIENT_SCHEMA`.
+  tests read `CLIENT_SCHEMA`; `local_project::opening_a_bodiless_node_writes_nothing`
+  (opening a bodiless top-level node or note leaves the project's heads unchanged, the
+  first note save names `note:{id}`, a top-level node is never named by it); sync's
+  sweep and closed-unsent delivery tests include a `node:` body.
 - e2e: `npm run test:projects` (`PLOTWEB_E2E_PROJECTS=1` with cutover: the launch script
   flags `*`, every book project-backed from creation, as in production; the specs that
   flip books through the projects file skip themselves). New
@@ -845,7 +872,19 @@ never a legacy edit:
   on one of the two orders everywhere (the other undone; its notice is P7c); a chapter
   made offline reaches the server with its body, its first accepted body push after the
   accepted project push, no 5xx; a device reporting schema 2 and one on 3 edit one project
-  offline and converge with no 409 and no hold. (The browser's own requests keep their
+  offline and converge with no 409 and no hold. That last test is the P7b build with its
+  reported schema lowered, so it writes natively: it proves the **gate** (a schema-2
+  device is still admitted beside a schema-3 one), not coexistence with the real old
+  build. Coexistence with the old build's write path rests on the crdt-level proptests:
+  `adapter_and_native_devices_converge_with_no_refusal` and (review round 1)
+  `two_native_devices_an_old_one_and_the_server_converge`, two native devices, one on the
+  adapter and the server's own native writes, up to 60 steps, every push through
+  `check_push`, the adapter never refusing and every copy flat after every step, all on
+  one tree at the end, and the adapter device still able to rename and reorder (run with
+  `PROPTEST_CASES=500` once beside the default). `tests/native_messy.rs` runs every client
+  op on a tree with a `ParentDeleted`-recovered note, an undone cycle move and an undone
+  concurrent drag of one chapter: each lands, keeps the book flat, and leaves the adapter
+  able to write. (The browser's own requests keep their
   header; in projects mode `playwright.config.ts` gives the specs' **own** REST seeding
   through `page.request` the current client's `x-plotweb-client`, since a project book
   answers a headerless write with 426. Playwright's `extraHTTPHeaders` would not do: it

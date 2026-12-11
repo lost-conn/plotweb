@@ -4,7 +4,7 @@
 //!
 //! - **Structure** (`user:` / `book:`) — plain [`automerge::AutoCommit`]s owned by
 //!   [`crate::local_user`] / [`crate::local_book`]. Synced whenever they are open.
-//! - **Bodies** (`chapter:` / `note:`) — the CRDT lives inside the editor's
+//! - **Bodies** (`chapter:` / `note:`, and a project's `node:`) — the CRDT lives inside the editor's
 //!   collaboration session, so the protocol is driven through the `EditorHandle` seam
 //!   (rinch PR #182) and only while that body is open. Remote changes are integrated
 //!   *through the attached session*, which rebuilds the model and re-projects the
@@ -894,8 +894,15 @@ enum SweepAction {
     Deliver,
 }
 
+/// Whether `label` is a body document: `chapter:`/`note:`, or a `node:` body a project
+/// names (phase P). The sweep, the delivery of closed unsent work and the unsent count
+/// all ask this one question, so a body counted as kept is also one that is delivered.
+fn is_body_label(label: &str) -> bool {
+    ["chapter:", "note:", "node:"].iter().any(|prefix| label.starts_with(prefix))
+}
+
 fn sweep_action(doc_id: &str, open: bool, unsent: bool) -> SweepAction {
-    if !doc_id.starts_with("chapter:") && !doc_id.starts_with("note:") {
+    if !is_body_label(doc_id) {
         return SweepAction::Skip;
     }
     if open {
@@ -1513,9 +1520,7 @@ fn count_unsent(
             p.book_id == book_id
                 && match present {
                     Some(present)
-                        if label.starts_with("chapter:")
-                            || label.starts_with("note:")
-                            || label.starts_with("node:") =>
+                        if is_body_label(label) =>
                     {
                         present.contains(label.as_str())
                     }
@@ -1678,8 +1683,7 @@ fn deliver_unsent(book_id: &str) {
         p.borrow()
             .iter()
             .filter(|(label, pending)| {
-                pending.book_id == book_id
-                    && (label.starts_with("chapter:") || label.starts_with("note:"))
+                pending.book_id == book_id && is_body_label(label)
             })
             .map(|(label, _)| label.clone())
             .collect()
@@ -2862,6 +2866,9 @@ mod upgrade_tests {
         assert_eq!(sweep_action("chapter:c", false, true), SweepAction::Deliver);
         assert_eq!(sweep_action("note:n", false, true), SweepAction::Deliver);
         assert_eq!(sweep_action("chapter:c", false, false), SweepAction::Pull);
+        assert_eq!(sweep_action("node:s", false, true), SweepAction::Deliver, "a project's node: body");
+        assert_eq!(sweep_action("node:s", false, false), SweepAction::Pull);
+        assert_eq!(sweep_action("project:b", false, true), SweepAction::Skip, "a structure document");
     }
 
     #[test]
@@ -2878,7 +2885,7 @@ mod upgrade_tests {
         // another book.
         PENDING.with(|p| {
             let mut map = p.borrow_mut();
-            for (label, book) in [("chapter:k", "bk"), ("note:n", "bk"), ("chapter:o", "other")] {
+            for (label, book) in [("chapter:k", "bk"), ("note:n", "bk"), ("node:s", "bk"), ("chapter:o", "other")] {
                 map.insert(label.into(), Pending { book_id: book.into(), seq: 1 });
             }
             // The book's own structure doc is not a body; its exchange carries it.
@@ -2888,7 +2895,13 @@ mod upgrade_tests {
         deliver_unsent("bk");
         let mut sent = sent();
         sent.sort();
-        assert_eq!(sent, vec!["DELIVER chapter:k", "DELIVER note:n"], "once each, this book only");
+        // A project's `node:` body (a nested scene) is delivered like any other: the
+        // unsent count reports it kept, so it must also be sent (P7b review).
+        assert_eq!(
+            sent,
+            vec!["DELIVER chapter:k", "DELIVER node:s", "DELIVER note:n"],
+            "once each, this book only"
+        );
     }
 
     #[test]

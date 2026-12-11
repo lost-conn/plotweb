@@ -1627,3 +1627,101 @@ proptest! {
         prop_assert!(apply_legacy_edit(&mut old, &before, &after).is_ok());
     }
 }
+
+// ── Mixed versions, wider (P7b review round 1) ───────────────────────────────
+
+/// One step of [`two_native_devices_an_old_one_and_the_server_converge`].
+#[derive(Clone, Debug)]
+enum Mixed3 {
+    /// The old (adapter, P3–P6) device edits.
+    Old(LegacyOp),
+    /// One of two new (native, P7b) devices edits.
+    New(usize, LegacyOp),
+    /// The server writes natively (P7a: REST, MCP).
+    Server(LegacyOp),
+    /// Device 0, 1 (new) or 2 (old) pushes and pulls.
+    Sync(usize),
+}
+
+fn mixed3() -> impl Strategy<Value = Mixed3> {
+    prop_oneof![
+        2 => legacy_op().prop_map(Mixed3::Old),
+        4 => (0usize..2, legacy_op()).prop_map(|(d, op)| Mixed3::New(d, op)),
+        1 => legacy_op().prop_map(Mixed3::Server),
+        3 => (0usize..3).prop_map(Mixed3::Sync),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(64)))]
+
+    /// The mixed-version proof at its widest: two P7b devices, one device still on the
+    /// adapter (the real old build's write path) and the server's own native writes, on
+    /// one flat project, offline in between. After every step: no push refused
+    /// (`check_push`), the adapter never refuses, native ops refuse only on their own
+    /// terms, every copy is flat. At the end all four hold one tree, and the old device
+    /// can still rename and reorder.
+    #[test]
+    fn two_native_devices_an_old_one_and_the_server_converge(
+        start in book(),
+        steps in prop::collection::vec(mixed3(), 1..60),
+    ) {
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let mut devs: Vec<Project> = (0..3).map(|_| Project::load(&server.save()).unwrap()).collect();
+        let mut fresh = 0usize;
+        for (k, step) in steps.iter().enumerate() {
+            match step {
+                Mixed3::Old(op) => {
+                    if matches!(op, LegacyOp::Reload | LegacyOp::RestoreVersion(_)) {
+                        continue;
+                    }
+                    let old = &mut devs[2];
+                    let before = legacy_view(old);
+                    let mut after = before.clone();
+                    apply_directly(&mut after, op, &mut fresh, &[]);
+                    let wrote = apply_legacy_edit(old, &before, &after);
+                    prop_assert!(wrote.is_ok(), "old {op:?} refused: {wrote:?}");
+                    prop_assert_eq!(&legacy_view(old), &after);
+                }
+                Mixed3::New(d, op) => {
+                    let Some(result) = native_op(&mut devs[*d], op, &format!("d{d}x{k}")) else { continue };
+                    match result {
+                        Ok(()) | Err(native::NativeError::Refused(_)) => {}
+                        Err(e) => prop_assert!(false, "new{d} {op:?} refused: {e:?}"),
+                    }
+                }
+                Mixed3::Server(op) => {
+                    let Some(result) = native_op(&mut server, op, &format!("sx{k}")) else { continue };
+                    match result {
+                        Ok(()) | Err(native::NativeError::Refused(_)) => {}
+                        Err(e) => prop_assert!(false, "server {op:?} refused: {e:?}"),
+                    }
+                }
+                Mixed3::Sync(d) => push(&mut server, &mut devs[*d])?,
+            }
+            for p in devs.iter().chain(std::iter::once(&server)) {
+                prop_assert!(check_legacy(p).is_ok(), "not flat after {step:?}: {:?}", check_legacy(p));
+            }
+        }
+        for _ in 0..2 {
+            for d in devs.iter_mut() {
+                push(&mut server, d)?;
+            }
+        }
+        let book = legacy_view(&server);
+        for d in &devs {
+            prop_assert_eq!(&legacy_view(d), &book);
+            prop_assert_eq!(&d.tree(), &server.tree());
+        }
+        // The old device can still rename and reorder chapters.
+        let old = &mut devs[2];
+        let before = legacy_view(old);
+        let mut after = before.clone();
+        after.title = format!("{} again", after.title);
+        if let Some((_, t)) = after.chapters.first_mut() {
+            t.push('!');
+        }
+        after.chapters.reverse();
+        prop_assert!(apply_legacy_edit(old, &before, &after).is_ok());
+    }
+}
