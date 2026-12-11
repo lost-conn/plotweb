@@ -192,3 +192,18 @@ async fn every_manuscript_is_listed_and_a_project_with_none_still_reads() {
     let b = card(&mut app, &book).await;
     assert_eq!(b["manuscripts"], json!([]), "{b}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_before_cutover_is_one_manuscript_with_its_notes_counted() {
+    // Git live, nothing cut over (local development; every production book is cut over).
+    let mut app = TestApp::new().await;
+    app.register("author", "password123").await;
+    let book = app.create_book("Git Era").await;
+    let r = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "Cast" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let got = app.get(&format!("/api/books/{book}")).await;
+    for b in [card(&mut app, &book).await, got.json] {
+        assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Git Era", "word_count": 0 }]), "{b}");
+        assert_eq!(b["note_count"].as_u64(), Some(1), "{b}");
+    }
+}

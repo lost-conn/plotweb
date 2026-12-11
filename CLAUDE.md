@@ -64,7 +64,7 @@ and never re-project over an existing one. Property tests in `crates/plotweb-com
 All under `/api/`:
 
 - **Auth**: `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/me`
-- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript): both optional on the wire, absent from a git-era book's `note_count` and from older servers (the client reads a missing list as one manuscript holding `word_count`).
+- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript): both optional on the wire and absent from older servers (the client reads a missing list as one manuscript holding `word_count`).
 - **Chapters**: `/books/{book_id}/chapters` (CRUD + reorder)
 - **Notes**: `/books/{book_id}/notes` (CRUD + `/move` + `/tree`)
 - **Import**: `/books/{book_id}/import/preview`, `/books/{book_id}/import/confirm`

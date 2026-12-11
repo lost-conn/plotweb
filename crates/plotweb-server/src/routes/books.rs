@@ -64,7 +64,7 @@ pub async fn list(
                     span_rule: data.span_rule,
                     model: StructureModel::Book,
                     manuscripts: one_manuscript(&id, &data.title, word_count),
-                    note_count: None,
+                    note_count: git_note_count(&state, &id).await,
                     id,
                 });
             }
@@ -218,7 +218,7 @@ pub async fn get(
             let book = Book {
                 id: id.clone(),
                 manuscripts: one_manuscript(&id, &data.title, word_count),
-                note_count: None,
+                note_count: git_note_count(&state, &id).await,
                 title: data.title,
                 description: data.description,
                 created_at: data.created_at,
@@ -674,6 +674,13 @@ pub(crate) async fn canonical_book(
         note_count: Some(note_count),
         id,
     }
+}
+
+/// A book with no tree (git's, before cutover): how many notes its live repository
+/// holds, `None` when that cannot be read.
+async fn git_note_count(state: &crate::AppState, id: &str) -> Option<u64> {
+    let git = state.live_git()?;
+    git.list_notes(id).await.ok().map(|(notes, _)| notes.len() as u64)
 }
 
 /// A book with no tree (git's, before cutover) as the one manuscript it is.
