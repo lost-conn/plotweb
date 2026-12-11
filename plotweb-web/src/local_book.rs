@@ -2392,6 +2392,8 @@ mod tests {
             calendar: None,
             span_rule: None,
             model: Default::default(),
+            manuscripts: None,
+            note_count: None,
         }
     }
 

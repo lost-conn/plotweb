@@ -51,8 +51,7 @@ pub async fn list(
                 let word_count = state.books.book_word_count(&id).await;
                 let cut_over = state.cutover.is_cut_over(&id);
                 books.push(Book {
-                    id,
-                    title: data.title,
+                    title: data.title.clone(),
                     description: data.description,
                     created_at: data.created_at,
                     updated_at: data.updated_at,
@@ -64,6 +63,9 @@ pub async fn list(
                     calendar: data.calendar,
                     span_rule: data.span_rule,
                     model: StructureModel::Book,
+                    manuscripts: one_manuscript(&id, &data.title, word_count),
+                    note_count: None,
+                    id,
                 });
             }
             Err(_) => {
@@ -83,6 +85,8 @@ pub async fn list(
                     calendar: None,
                     span_rule: None,
                     model: StructureModel::Book,
+                    manuscripts: None,
+                    note_count: None,
                 });
             }
         }
@@ -154,6 +158,8 @@ pub async fn create(
 
     let cut_over = state.cutover.is_cut_over(&id);
     let model = crate::projects::model_of(&state, &id);
+    // A new project is one manuscript (the book's id is its root's), empty, no notes.
+    let manuscripts = one_manuscript(&id, &req.title, 0);
     let book = Book {
         id,
         title: req.title,
@@ -168,6 +174,8 @@ pub async fn create(
         calendar: None,
         span_rule: None,
         model,
+        manuscripts,
+        note_count: Some(0),
     };
     (StatusCode::CREATED, Json(serde_json::to_value(book).unwrap()))
 }
@@ -209,6 +217,8 @@ pub async fn get(
             // No canonical structure (not cut over, or none written yet): git's.
             let book = Book {
                 id: id.clone(),
+                manuscripts: one_manuscript(&id, &data.title, word_count),
+                note_count: None,
                 title: data.title,
                 description: data.description,
                 created_at: data.created_at,
@@ -631,6 +641,7 @@ pub(crate) async fn canonical_book(
             updated_at = Some(changed);
         }
     }
+    let (manuscripts, note_count) = project_card(state, &id, read, word_count);
     let created_at = if structure.created_at.is_empty() {
         git.as_ref().map(|g| g.created_at.clone()).unwrap_or_default()
     } else {
@@ -659,6 +670,72 @@ pub(crate) async fn canonical_book(
         // Read after `cutover_structure` served this structure, so a project-backed
         // book has been ensured (and verified) by then.
         model: crate::projects::model_of(state, &id),
+        manuscripts: Some(manuscripts),
+        note_count: Some(note_count),
         id,
     }
+}
+
+/// A book with no tree (git's, before cutover) as the one manuscript it is.
+fn one_manuscript(id: &str, title: &str, word_count: u64) -> Option<Vec<ManuscriptSummary>> {
+    Some(vec![ManuscriptSummary {
+        id: id.to_string(),
+        title: title.to_string(),
+        word_count,
+    }])
+}
+
+/// What the dashboard's project card shows beyond the book fields (phase P, P6): the
+/// project's manuscripts in its order, each with its included word count, and how many
+/// notes it holds.
+///
+/// `primary_words` is the primary manuscript's count as [`canonical_book`] computed it
+/// (git fallback included), so a one-manuscript project's only manuscript reads exactly
+/// the book's `word_count`. Another manuscript (none exists before P9) counts the
+/// cached counts of its included bodies, owner-checked like every count.
+///
+/// A `book:`-served book's tree is the one its project would have ([`ManuscriptView`]):
+/// one manuscript, its root the book's id. Notes are the live nodes under the notes
+/// root, recovered orphans included (they are shown there); a book whose notes its tree
+/// could not hold (a migration refusal, read chapters only) counts its legacy notes.
+///
+/// [`ManuscriptView`]: plotweb_crdt::project::ManuscriptView
+fn project_card(
+    state: &crate::AppState,
+    id: &str,
+    read: &crate::manuscript::Read,
+    primary_words: u64,
+) -> (Vec<ManuscriptSummary>, u64) {
+    let view = &read.view;
+    let tree = &view.tree;
+    let manuscripts = tree
+        .manuscripts()
+        .iter()
+        .map(|root| {
+            let word_count = if view.manuscript.as_ref() == Some(root) {
+                primary_words
+            } else {
+                tree.sections(root.as_str(), &view.levels)
+                    .iter()
+                    .filter_map(|s| tree.record(s.id.as_str()).and_then(|r| r.body.as_deref()))
+                    .map(|doc| super::canonical_word_count(state, id, doc).unwrap_or(0))
+                    .sum()
+            };
+            let title = tree.record(root.as_str()).map(|r| r.title.as_str()).unwrap_or_default();
+            ManuscriptSummary {
+                id: root.0.clone(),
+                title: if title.is_empty() { read.structure.title.clone() } else { title.to_string() },
+                word_count,
+            }
+        })
+        .collect();
+    let notes = tree
+        .live_nodes()
+        .filter(|placed| {
+            tree.root_of(placed.record.id.as_str())
+                .is_some_and(|root| root.as_str() == plotweb_common::tree::NOTES_ROOT)
+        })
+        .count();
+    let notes = if notes == 0 { read.structure.note_titles.len() } else { notes };
+    (manuscripts, notes as u64)
 }

@@ -135,7 +135,7 @@ test.describe("on a cut-over server", () => {
 
     const banner = page.locator(".upgrade-banner");
     await expect(banner).toBeVisible({ timeout: 20_000 });
-    await expect(banner).toContainText("This book needs a newer PlotWeb. Update to keep syncing");
+    await expect(banner).toContainText("This project needs a newer PlotWeb. Update to keep syncing");
     await expect(banner).toContainText(/unsent changes to \d+ documents? are kept on this device/);
     // "Saved" would claim the server has it.
     await expect(page.locator(".save-indicator")).toHaveText("Saved on this device", {
@@ -189,7 +189,7 @@ test.describe("on a cut-over server", () => {
     await typeInEditor(page, " Written on a project.");
     const banner = page.locator(".upgrade-banner");
     await expect(banner).toBeVisible({ timeout: 20_000 });
-    await expect(banner).toContainText("This book needs a newer PlotWeb. Update to keep syncing");
+    await expect(banner).toContainText("This project needs a newer PlotWeb. Update to keep syncing");
     // The client autosaves through REST as well as sync, and a project-backed book
     // refuses its REST writes too (426): the client takes that as the same hold, so the
     // save is "on this device", never "failed", and the banner says why.
@@ -214,7 +214,7 @@ test.describe("on a cut-over server", () => {
 
     // Still held after the reload: never "failed".
     await expect(page.getByText("Save failed")).toHaveCount(0);
-    await expect(page.locator(".upgrade-banner")).toContainText("This book needs a newer PlotWeb");
+    await expect(page.locator(".upgrade-banner")).toContainText("This project needs a newer PlotWeb");
 
     // Rollback (the flag emptied): the book is back on its `book:` document, and the work
     // held on this device reaches the server.

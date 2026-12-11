@@ -20,14 +20,14 @@ import { createBook, registerNewUser } from "./helpers";
 const jacket = (page: Page, title: string) =>
   page.locator(".shelf .bk", { has: page.locator(".bk-meta-title", { hasText: title }) }).first();
 
-/** Leave via the workspace's "All books" tool and wait for the shelf. */
+/** Leave via the workspace's "All projects" tool and wait for the shelf. */
 async function backToDashboard(page: Page) {
-  await page.locator('.ws-tools .tool[data-tip="All books"]').click();
+  await page.locator('.ws-tools .tool[data-tip="All projects"]').click();
   await expect(page.locator(".shelf .bk").first()).toBeVisible();
 }
 
 async function expectBookOpen(page: Page, title: string) {
-  await expect(page).toHaveURL(/\/book\/[0-9a-f-]{36}/);
+  await expect(page).toHaveURL(/\/project\/[0-9a-f-]{36}/);
   await expect(page.locator(".book-workspace")).toBeVisible();
   await expect(page.locator(".ws-book-title", { hasText: title })).toBeVisible();
 }

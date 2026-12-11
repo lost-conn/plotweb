@@ -328,11 +328,11 @@ where
             Sheet {
                 opened_fn: move || show_book_settings_modal.get(),
                 onclose: move || show_book_settings_modal.set(false),
-                title: "Book Settings",
+                title: "Project settings",
 
                 TextInput {
                     label: "Title",
-                    placeholder: "Book title",
+                    placeholder: "Project title",
                     value_fn: move || edit_book_title.get(),
                     oninput: move |v: String| edit_book_title.set(v),
                     onsubmit: save_book_settings,
@@ -340,7 +340,7 @@ where
                 Space { h: "md" }
                 Textarea {
                     label: "Description",
-                    placeholder: "What's this book about?",
+                    placeholder: "What's this project about?",
                     value_fn: move || edit_book_desc.get(),
                     oninput: move |v: String| edit_book_desc.set(v),
                 }

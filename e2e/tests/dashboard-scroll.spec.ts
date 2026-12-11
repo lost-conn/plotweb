@@ -39,7 +39,7 @@ test("the shelf scrolls when there are more books than fit", async ({ page, requ
     .toBeGreaterThan(100);
 
   // The body is the scroller: moving its scrollTop moves the content, and the
-  // "New book" card — always the shelf's final row, whatever order the
+  // "New project" card — always the shelf's final row, whatever order the
   // jackets sort into — comes into the body's viewport.
   await body.evaluate((el) => {
     el.scrollTop = el.scrollHeight;

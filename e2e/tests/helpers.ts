@@ -48,16 +48,16 @@ export async function login(page: Page, username: string, password: string) {
 
 /** Create a book from the dashboard and return its id (from the URL once open). */
 export async function createBook(page: Page, title: string): Promise<string> {
-  await page.getByRole("button", { name: "New Book" }).first().click();
-  await page.locator("input[placeholder='Book title']").fill(title);
-  // The visible "Create" button inside the new-book modal.
+  await page.getByRole("button", { name: "New project" }).first().click();
+  await page.locator("input[placeholder='Project title']").fill(title);
+  // The visible "Create" button inside the new-project modal.
   await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();
 
-  // Open the freshly created book card.
+  // Open the freshly created project card.
   await page.getByText(title, { exact: true }).first().click();
-  await expect(page).toHaveURL(/\/book\/[0-9a-f-]{36}/);
+  await expect(page).toHaveURL(/\/project\/[0-9a-f-]{36}/);
   const url = page.url();
-  return url.split("/book/")[1];
+  return url.split("/project/")[1];
 }
 
 /**

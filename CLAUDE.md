@@ -53,6 +53,8 @@ and never re-project over an existing one. Property tests in `crates/plotweb-com
 
 **Frontend state** — Single `AppStore` struct with `Signal` fields (rinch reactive primitives). Client-side routing via `Route` enum in `store.rs` — no URL-based router, routes are set by mutating `store.current_route`.
 
+**Projects in the chrome (phase P, P6)** — the dashboard shows *project cards* and a book is opened as `Route::Project(id)` (`/project/{id}`; an old `/book/{id}` link parses to the same route and is rewritten once the session is checked). The id is still the book id and every REST path stays `/api/books/…`; the page module is still `pages/book`. A one-manuscript project (every project until P9) opens straight into its manuscript, unchanged, and its card reads exactly like the old book card (jacket, title, `N words · M chapters`, edited) plus a footer `1 manuscript · N notes`; several manuscripts are listed one per row with their words, none shows "No manuscript yet" (`pages/dashboard.rs`, `Book::card_manuscripts`). Chrome wording says "project" for the container (New project, Project settings, All projects, the upgrade/sync banners, token scope); the manuscript's own surfaces (find, history, beta) keep theirs.
+
 **Auth** — Session-based (cookie), in-memory store (sessions lost on restart). Argon2 password hashing. The `/api/auth/me` endpoint is called on app start to check if a session exists.
 
 **Real-time** — WebSocket endpoints for live feedback updates between authors and beta readers, managed by `FeedbackBroadcaster`.
@@ -62,7 +64,7 @@ and never re-project over an existing one. Property tests in `crates/plotweb-com
 All under `/api/`:
 
 - **Auth**: `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/me`
-- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete)
+- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript): both optional on the wire, absent from a git-era book's `note_count` and from older servers (the client reads a missing list as one manuscript holding `word_count`).
 - **Chapters**: `/books/{book_id}/chapters` (CRUD + reorder)
 - **Notes**: `/books/{book_id}/notes` (CRUD + `/move` + `/tree`)
 - **Import**: `/books/{book_id}/import/preview`, `/books/{book_id}/import/confirm`

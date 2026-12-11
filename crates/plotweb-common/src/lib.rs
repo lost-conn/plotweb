@@ -109,6 +109,45 @@ pub struct Book {
     /// this far for such a book (its writes and syncs answer 426).
     #[serde(default, skip_serializing_if = "StructureModel::is_book")]
     pub model: StructureModel,
+    /// The project's manuscripts, in the project's order, each with its word count
+    /// (phase P, P6: what the dashboard's project card lists). A book served from
+    /// `book:` is one manuscript. Every project has exactly one until P9; an empty list
+    /// is a project with no manuscript yet. `None` (absent on the wire) when the server
+    /// could not tell, or from a server before P6: read it as one manuscript holding
+    /// `word_count`. Additive: older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscripts: Option<Vec<ManuscriptSummary>>,
+    /// Notes in the project: live nodes outside every manuscript (phase P, P6). `None`
+    /// when unknown (absent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_count: Option<u64>,
+}
+
+/// One manuscript of a project as the dashboard card shows it (phase P, P6) — see
+/// [`Book::manuscripts`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManuscriptSummary {
+    /// The manuscript's root node id (a migrated book's is the book's own id).
+    pub id: String,
+    pub title: String,
+    /// Words in the manuscript's **included** sections (the count P5's dashboard
+    /// shows: nothing excluded, trashed or outside the manuscript).
+    pub word_count: u64,
+}
+
+impl Book {
+    /// The manuscripts a card shows: [`Book::manuscripts`], or when the server did not
+    /// say (an older server, a list built offline), the book itself as one manuscript.
+    pub fn card_manuscripts(&self) -> Vec<ManuscriptSummary> {
+        match &self.manuscripts {
+            Some(list) => list.clone(),
+            None => vec![ManuscriptSummary {
+                id: self.id.clone(),
+                title: self.title.clone(),
+                word_count: self.word_count.unwrap_or(0),
+            }],
+        }
+    }
 }
 
 /// Where a book's structure lives — see [`Book::model`].

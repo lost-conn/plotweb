@@ -1635,7 +1635,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         }
                         div {
                             class: "tool",
-                            data-tip: "All books",
+                            data-tip: "All projects",
                             onclick: go_dashboard,
                             {render_tabler_icon(__scope, TablerIcon::Home, TablerIconStyle::Outline)}
                         }
