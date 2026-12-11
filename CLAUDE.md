@@ -153,7 +153,9 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   legacy meanings stay: `/chapters` = the primary manuscript's top level (reorder stays
   lenient), `GET /notes` = the notes tree; a "note" for the other note routes is any live
   node that is not included (chapter-local excluded nodes too), its body read by the name
-  its node gives. A server-made note body is always `note:{id}`. Flat parity:
+  its node gives (read and written: `routes::body_target`, never `note:{id}`/`chapter:{id}`
+  built from an id; a bodiless note gets `note:{id}` named in the same change, a bodiless
+  top-level node refuses text 409). A server-made note body is always `note:{id}`. Flat parity:
   `tests/native.rs`. `check_push` also refuses a node with two bodies, a renamed or removed
   body, and a new body not named after its node.
 - **Binder switch (P7a, dark; `src/binder.rs`)**: `PLOTWEB_BINDER_BOOKS` names books whose
@@ -161,6 +163,7 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   **pre-binder backup** (`{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`; P4's
   mechanism via `projects::backup::Kind`: full at boot for an uncovered named book,
   canonical-store at runtime before the project lock; a failure keeps the binder off). A
+  `*` backup covers only the books it held (a later book gets its own first). A
   switched book requires client schema 3 (sync and REST writes), reads `Book.binder = true`,
   and its card's "edited" counts note edits (Q5). Every other book is untouched. Boot lines
   `[binder] …` after `[projects]`. Tests: `tests/binder.rs`.

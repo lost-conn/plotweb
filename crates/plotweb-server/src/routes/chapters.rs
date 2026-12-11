@@ -56,6 +56,9 @@ pub(crate) async fn list_chapters_inner(
             Some(git) => git.list_chapters(book_id).await.unwrap_or_default(),
             None => Vec::new(),
         };
+        // Each body by the name its node gives (phase P, P7a; `chapter:{id}` on a book
+        // not served from a project).
+        let names = super::body_names(state, book_id).await?;
         // An unreadable body fails the whole read rather than listing a blank chapter
         // (phase F, F6): export, beta and MCP read through here too.
         return structure
@@ -64,7 +67,8 @@ pub(crate) async fn list_chapters_inner(
             .enumerate()
             .map(|(i, (id, title))| {
                 let git = git.iter().find(|c| &c.id == id).cloned();
-                super::canonical_chapter(state, book_id, i, id, title, git)
+                let doc = chapter_doc(names.as_ref(), id);
+                super::canonical_chapter_from(state, book_id, i, id, title, git, &doc)
             })
             .collect();
     }
@@ -90,6 +94,15 @@ pub(crate) async fn list_chapters_inner(
             updated_at: ch.updated_at,
         })
         .collect())
+}
+
+/// The body a chapter of the legacy list reads from: the one its node names on a
+/// project-backed book (a node without one reads from `chapter:{id}`, which it does not
+/// have: blank), else `chapter:{id}`.
+fn chapter_doc(names: Option<&std::collections::HashMap<String, Option<String>>>, id: &str) -> String {
+    names
+        .and_then(|n| n.get(id).cloned().flatten())
+        .unwrap_or_else(|| format!("chapter:{id}"))
 }
 
 pub async fn get(
@@ -141,7 +154,9 @@ pub(crate) async fn get_chapter_inner(
             Some(git) => git.get_chapter(book_id, chapter_id).await.ok(),
             None => None,
         };
-        return super::canonical_chapter(state, book_id, position, id, title, git).map(Some);
+        let names = super::body_names(state, book_id).await?;
+        let doc = chapter_doc(names.as_ref(), id);
+        return super::canonical_chapter_from(state, book_id, position, id, title, git, &doc).map(Some);
     }
     let Some(git) = state.live_git() else { return Ok(None) };
     let Ok(ch) = git.get_chapter(book_id, chapter_id).await else { return Ok(None) };
@@ -266,6 +281,9 @@ pub async fn create(
     }
 }
 
+/// A text write to a top-level node that has no body of its own (phase P, P7a).
+pub const NO_TEXT_OF_ITS_OWN: &str = "this part has no text of its own";
+
 pub async fn update(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -279,7 +297,28 @@ pub async fn update(
         );
     }
 
-    let doc_id = format!("chapter:{chapter_id}");
+    // The body is the one the chapter's node names on a project-backed book (phase P,
+    // P7a): a scene moved to the top level keeps `node:{id}`, and `chapter:{id}` there
+    // would be a document no node names (the text lost). A top-level node with no body
+    // (a part, a container) has no text to write: a request carrying some is refused
+    // (409), nothing written; the binder gives a node a body (P7c).
+    let doc_id = match super::body_target(&state, &book_id, &chapter_id, format!("chapter:{chapter_id}")).await {
+        Ok(super::BodyTarget::Doc(doc)) => doc,
+        Ok(super::BodyTarget::NoBody) if req.content.is_some() => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": NO_TEXT_OF_ITS_OWN })),
+            );
+        }
+        Ok(super::BodyTarget::NoBody) => format!("chapter:{chapter_id}"),
+        Err(e) => {
+            eprintln!("[chapters] book:{book_id}: {chapter_id} not saved: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to save chapter" })),
+            );
+        }
+    };
 
     // One writer per body. For a cut-over book the canonical document is the source of
     // truth and sync carries the edits, so a whole-state `content` here can only be a

@@ -84,6 +84,10 @@ pub struct Kind {
     /// Whether book `id` (one with a `book:` or project document) still needs a backup
     /// before the step this one guards.
     pub needs: fn(crdt_dir: &Path, id: &str) -> Result<bool, String>,
+    /// Whether a backup taken for every book ([`ALL`]) covers only the books it holds
+    /// ([`Marker::books`]), so a book created later gets its own before its step (the
+    /// pre-binder backup). `false` keeps P4's meaning: `*` covers every book, ever.
+    pub bound_all: bool,
 }
 
 /// The pre-projects backup (P4): before a book's project is created.
@@ -102,6 +106,7 @@ pub const PROJECTS: Kind = Kind {
         "Retried on the next boot.",
     ],
     needs: needs_project,
+    bound_all: false,
 };
 
 /// A flagged book needs a pre-projects backup while it has a `book:` document and no
@@ -133,11 +138,19 @@ pub struct Marker {
     /// How many `book:` documents the copied canonical store holds.
     pub book_documents: usize,
     pub millis: u64,
+    /// For a kind with [`Kind::bound_all`]: the books (a `book:` or project document)
+    /// the copy holds, which is all an [`ALL`] backup covers. Absent in P4's markers (and
+    /// in any written before P7a), where `*` covers every book.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub books: Option<Vec<String>>,
 }
 
 impl Marker {
     pub fn covers(&self, book_id: &str) -> bool {
-        self.covers.iter().any(|c| c == ALL || c == book_id)
+        self.covers.iter().any(|c| {
+            c == book_id
+                || (c == ALL && self.books.as_ref().is_none_or(|held| held.iter().any(|b| b == book_id)))
+        })
     }
 }
 
@@ -381,7 +394,24 @@ fn take(
                     .len()
             })
             .unwrap_or(0);
+        let books = if kind.bound_all {
+            let copied = staging.partial.join("crdt");
+            let mut ids = std::collections::BTreeSet::new();
+            for prefix in ["book:", "project:"] {
+                let keys = crate::sync::store_list(&copied, prefix).map_err(|e| format!("list the copy: {e}"))?;
+                ids.extend(
+                    keys.iter()
+                        .filter_map(|k| k.split('/').next())
+                        .filter_map(|d| d.strip_prefix(prefix))
+                        .map(str::to_string),
+                );
+            }
+            Some(ids.into_iter().collect())
+        } else {
+            None
+        };
         let marker = Marker {
+            books,
             completed_at: crate::sync::now_stamp(),
             dir: staging.final_dir.display().to_string(),
             covers: wanted.covers(),

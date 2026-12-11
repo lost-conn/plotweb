@@ -67,6 +67,9 @@ pub mod backup {
             "Retried on the next boot.",
         ],
         needs: any_book,
+        // A `*` backup covers the books it holds, not books created after it: each new
+        // book gets a backup of its own before its binder is on (P7a review).
+        bound_all: true,
     };
 
     /// Every named book that exists needs one (the binder is on only while covered).

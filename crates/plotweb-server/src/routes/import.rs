@@ -210,21 +210,7 @@ pub async fn confirm(
 /// and their owner records, after the import was refused. Each under its lock.
 async fn discard_bodies(state: &AppState, book_id: &str, chapter_ids: &[String]) {
     for id in chapter_ids {
-        let doc = format!("chapter:{id}");
-        let lock = state.doc_locks.for_doc(&doc);
-        let _guard = lock.lock().await;
-        let crdt_dir = state.crdt_dir.clone();
-        let (d, book) = (doc.clone(), book_id.to_string());
-        let removed = tokio::task::spawn_blocking(move || {
-            crate::sync::delete_doc(&crdt_dir, &d).map_err(|e| e.to_string())?;
-            crate::owners::release(&crdt_dir, &book, std::slice::from_ref(&d))
-        })
-        .await;
-        match removed {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("[import] {doc}: could not remove the refused import's body: {e}"),
-            Err(e) => eprintln!("[import] {doc}: remove worker failed: {e}"),
-        }
+        super::discard_body(state, book_id, &format!("chapter:{id}"), "[import]").await;
     }
 }
 

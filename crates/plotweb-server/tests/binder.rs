@@ -261,3 +261,31 @@ async fn word_counts_on_a_book_served_from_its_book_document() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(r.json[format!("chapter:{chapter}")], 4, "{}", r.json);
 }
+
+/// A `*` pre-binder backup covers the books it holds, not books created after it: a
+/// new book gets a backup of its own (taken before its project lock, on first touch)
+/// before its binder is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_created_after_an_all_books_backup_gets_its_own() {
+    let (mut app, a, b) = two_books().await;
+    let coverage = app.flag_binder("*");
+    assert_eq!(coverage.backups.len(), 1);
+    let held = coverage.backups[0].books.clone().expect("a * pre-binder backup lists its books");
+    assert!(held.contains(&a) && held.contains(&b), "{held:?}");
+    assert_eq!(binder_dirs(&app).len(), 1);
+
+    app.set_client(Some(SCHEMA_3_CLIENT));
+    let c = app.create_book("Gamma").await;
+    assert!(!held.contains(&c));
+    // Created, ensured (its project made), and covered by a runtime backup first.
+    assert_eq!(binder_dirs(&app).len(), 2, "its own backup");
+    let latest = app.state().binder.coverage().backups.last().cloned().unwrap();
+    assert_eq!(latest.covers, ["*"]);
+    assert!(latest.books.unwrap().contains(&c));
+    assert!(app.state().is_binder_book(&c));
+    assert_eq!(app.get(&format!("/api/books/{c}")).await.json["binder"], json!(true));
+
+    // The pre-projects marker keeps P4's meaning: `*` there lists no books.
+    let projects = plotweb_server::projects::backup::read(app.backup_root());
+    assert!(projects.backups.iter().all(|m| m.books.is_none()));
+}

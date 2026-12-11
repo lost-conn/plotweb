@@ -129,6 +129,13 @@ pub const PROJECT_SCHEMA: u64 = 1;
 /// of chapters.
 pub const MIGRATED_LEVELS: &[&str] = &["Chapter"];
 
+/// See [`Project::mark`].
+#[derive(Clone, Debug)]
+pub(crate) enum Mark {
+    Heads(Vec<automerge::ChangeHash>),
+    Pending(usize),
+}
+
 /// Project-wide metadata (`meta`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectMeta {
@@ -840,7 +847,10 @@ impl Project {
     ///
     /// Changes nest. The composite writes (`create_at`, `move_to`, `delete_subtree`,
     /// `restore`, [`apply_legacy_edit`]) are changes themselves; called inside `f` they
-    /// join the outer change instead of committing on their own. **A step that fails
+    /// join the outer change instead of committing on their own. None of them reads the
+    /// heads inside a change ([`Project::mark`]; [`restore_manuscript`] neither, so it
+    /// too may run inside `f`). Do not call [`Project::save`], [`Project::merge`] or
+    /// `doc_mut().get_heads()` inside `f`: each closes the open change. **A step that fails
     /// inside a change fails the whole change**, even if `f` catches the error and goes
     /// on: Automerge cannot roll back part of a change, so the outer change is rolled
     /// back and answers the first failure (`E::from` it). Propagate errors with `?`.
@@ -853,6 +863,32 @@ impl Project {
         self.run(f, |_| {
             ProjectError::Automerge("a step of this change failed".to_string())
         })
+    }
+
+    /// A point to ask [`Project::changed_since`] from. Outside a change it is the heads
+    /// (reading them commits pending single-step writes, as it always did); **inside a
+    /// change it never commits**: `AutoCommit::get_heads` would close the open
+    /// transaction, so a later failing step could no longer roll back what came before
+    /// (automerge 0.5). There it is the count of the change's pending operations, which
+    /// only grows while the change is open.
+    pub(crate) fn mark(&mut self) -> Mark {
+        if self.depth > 0 {
+            Mark::Pending(self.doc.pending_ops())
+        } else {
+            Mark::Heads(self.doc.get_heads())
+        }
+    }
+
+    /// Whether anything was written since `mark` (see [`Project::mark`]). Ask at the
+    /// depth the mark was taken at.
+    pub(crate) fn changed_since(&mut self, mark: &Mark) -> bool {
+        match mark {
+            Mark::Heads(heads) => {
+                debug_assert_eq!(self.depth, 0, "a heads mark is asked outside a change");
+                self.doc.get_heads() != *heads
+            }
+            Mark::Pending(n) => self.doc.pending_ops() != *n,
+        }
     }
 
     /// [`Project::change`]'s engine. `record` turns a nested step's error into the
@@ -2295,7 +2331,8 @@ pub fn apply_legacy_edit(
         .get(&primary)
         .map(|m| m.levels.clone())
         .unwrap_or_default();
-    let heads_before = project.doc.get_heads();
+    // Never `get_heads` here: inside an open change it would commit (Project::mark).
+    let heads_before = project.mark();
 
     // Rescued nodes a placement would put a node they still point into below.
     let mut in_the_way: Vec<NodeId> = placements
@@ -2432,7 +2469,7 @@ pub fn apply_legacy_edit(
         ProjectError::DidNotLand(_) => LegacyRefusal::DidNotLand,
         e => LegacyRefusal::Write(e.to_string()),
     })?;
-    Ok(project.doc.get_heads() != heads_before)
+    Ok(project.changed_since(&heads_before))
 }
 
 mod push;

@@ -1274,6 +1274,16 @@ async fn the_agent_organises_notes_in_a_nested_book() {
     // And the included scene is out of reach.
     call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": "s1", "title": "Renamed" })).await;
     assert_eq!(tree(&app).record("s1").unwrap().title, "Beneath");
+
+    // The excluded scene can be reordered where it is, under its included chapter
+    // (what is included does not change); it still cannot be moved into another.
+    let kids = |app: &TestApp| -> Vec<String> { tree(app).children(&ch).iter().map(|n| n.0.clone()).collect() };
+    assert_eq!(kids(&app), ["s1", "s2"]);
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": "s2", "position": 0 })).await;
+    assert_eq!(kids(&app), ["s2", "s1"]);
+    assert!(tree(&app).record("s2").unwrap().excluded && tree(&app).included("s1"));
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": "s2", "parent_id": ch, "position": 1 })).await;
+    assert_eq!(kids(&app), ["s1", "s2"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

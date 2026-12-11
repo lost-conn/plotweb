@@ -1835,6 +1835,37 @@ fn project_change_is_all_or_nothing_and_nests() {
     assert_eq!(p.doc_mut().get_changes(&heads).len(), 1, "one change");
 }
 
+/// `apply_legacy_edit` (which compares heads to say whether it changed anything) nests
+/// too: inside a change it never commits, so a later failing step still rolls back what
+/// it wrote, and it still answers whether it changed anything.
+#[test]
+fn a_legacy_edit_nests_in_a_change() {
+    let mut p = project();
+    let heads = p.doc_mut().get_heads();
+    let before = legacy_view(&p);
+    let mut after = before.clone();
+    after.note_titles.insert("n3".into(), "Places, renamed".into());
+
+    let r: Result<(), ProjectError> = p.change(|p| {
+        assert_eq!(apply_legacy_edit(p, &before, &after), Ok(true), "it says it changed");
+        assert_eq!(apply_legacy_edit(p, &after, &after), Ok(false), "and then that nothing did");
+        p.move_to(&id("n1"), &id("n1"), 0)?;
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(p.doc_mut().get_heads(), heads, "rolled back whole");
+    assert_eq!(legacy_view(&p), before);
+
+    p.change(|p| {
+        assert_eq!(apply_legacy_edit(p, &before, &after), Ok(true));
+        p.set_fields(&id("n1"), |r| r.title = "Renamed".into())?;
+        Ok::<_, ProjectError>(())
+    })
+    .unwrap();
+    assert_eq!(p.doc_mut().get_changes(&heads).len(), 1, "one change");
+    assert_eq!(legacy_view(&p).note_titles["n3"], "Places, renamed");
+}
+
 #[test]
 fn a_reserved_id_is_not_a_node() {
     let r = pushed(|p| {

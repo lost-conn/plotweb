@@ -1128,7 +1128,9 @@ impl PlotwebMcp {
                 None => current_parent.clone(),
                 Some(None) => None,
                 Some(Some(id)) => {
-                    if !existing.contains(id) {
+                    // A note, or where the note already is (a chapter-local note
+                    // reordered under its chapter: `native::move_note`).
+                    if !existing.contains(id) && current_parent.as_deref() != Some(id.as_str()) {
                         return Ok(tool_error("parent_id is not a note in this book"));
                     }
                     Some(id.clone())

@@ -627,15 +627,24 @@ pub async fn create_note_inner(
         )
         .await
     };
-    if let super::CanonicalWrite::Refused(e) = canonical {
+    // Refused (the agent rule under the lock, a parent that is not a note), failed or
+    // in conflict: nothing names the body stored above, so it goes, with its owner
+    // record (as a refused import's do). Git's copy, while git is live, is the F5
+    // mirror's to reconcile.
+    let refused = match &canonical {
+        super::CanonicalWrite::Refused(e) => Some(e.clone()),
+        super::CanonicalWrite::Failed(e) => Some(e.clone()),
+        super::CanonicalWrite::Conflict(e) => {
+            eprintln!("[projects] note {id} not created: {e}");
+            Some(super::CONFLICT_ERROR.to_string())
+        }
+        _ => None,
+    };
+    if let Some(e) = refused {
+        if stored {
+            super::discard_body(state, book_id, &format!("note:{id}"), "[notes]").await;
+        }
         return Err(e);
-    }
-    if let super::CanonicalWrite::Failed(e) = canonical {
-        return Err(e);
-    }
-    if let super::CanonicalWrite::Conflict(e) = canonical {
-        eprintln!("[projects] note {id} not created: {e}");
-        return Err(super::CONFLICT_ERROR.to_string());
     }
     if canonical.is_legacy() {
         super::apply_cutover_structure_with_note_body(state, book_id, &id, body).await;
@@ -685,7 +694,20 @@ pub(crate) async fn update_note_inner(
     // and only where the server can confirm the canonical document is one it can
     // actually read — otherwise nothing carries the edit at all. Title and colour are
     // structure, which REST still carries for every book.
-    let doc_id = format!("note:{note_id}");
+    //
+    // The body is the one the note's node names on a project-backed book (phase P,
+    // P7a): a chapter cut to the notes keeps `chapter:X`, a chapter-local note may be
+    // `node:x1`. Building `note:{id}` there would write the text into a document no node
+    // names, and it would be lost. A node with no body gets `note:{id}`, named on the
+    // node in the same structure change that takes this request (`native::update_note`).
+    let doc_id = match super::body_target(state, book_id, note_id, format!("note:{note_id}")).await {
+        Ok(super::BodyTarget::Doc(doc)) => doc,
+        Ok(super::BodyTarget::NoBody) => format!("note:{note_id}"),
+        Err(e) => {
+            eprintln!("[notes] book:{book_id}: note {note_id} not saved: {e}");
+            return Err(e);
+        }
+    };
     let cut_over = state.cutover.is_cut_over(book_id);
     let sync_owns_body = cut_over && super::canonical_is_authoritative(state, book_id, &doc_id);
     let degraded = cut_over && !sync_owns_body && req.content.is_some() && state.git_is_live();

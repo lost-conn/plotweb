@@ -615,10 +615,25 @@ decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first pat
   lists the notes tree only (its legacy meaning); `GET /notes/{id}`, the note writes and
   MCP `read_note`/`update_note` reach any note, chapter-local ones included.
 - **A note the server creates is always named `note:{id}`** (§2.2), wherever it is filed.
-- **Reads by body name**: a note's body is read from the name its node gives
-  (`routes::notes::project_note`), so a chapter cut to the notes (`chapter:X`) reads its
-  text. `GET /chapters` is unchanged (the legacy chapter list of the primary manuscript's
-  top level).
+- **Bodies by the name the node gives, read and write** (review round 1 widened this from
+  reads): on a project-backed book `routes::body_names` / `routes::body_target` resolve a
+  node's body from the tree, never from its id. A note's body is read (`project_note`) and
+  written (`PUT /notes/{id}` content, its authority check, the stale-claim clear) there, so
+  a cut chapter's `chapter:X` or a chapter-local `node:x1` is the document touched; the
+  same for `GET /chapters`, `GET /chapters/{id}` (`canonical_chapter_from`) and
+  `PUT /chapters/{id}` content on a top-level node whose body is not `chapter:{id}`. A body
+  another book owns (or whose owner is unreadable) is never written (500, nothing stored).
+  **A node with no body**: a note gets `note:{id}`, named on the node in the same native
+  change that takes the request (`native::update_note`), then the text is written there; a
+  top-level node of the chapter list (a part) refuses text with 409
+  (`chapters::NO_TEXT_OF_ITS_OWN`), since the chapter content path writes no structure; the
+  binder gives such a node a body (P7c). Body names never change (`check_push`), so a name
+  read before the write's lock still names that body. Sweep of the other sites that build
+  `chapter:{id}` / `note:{id}`: the git-era tools (F6 catch-up, backfill, shadow, audit,
+  `doc_times`) and `book:` membership read git or `book:` structures, where those names
+  are the definition; import, `native::create_note` and `add_chapter` *create* nodes with
+  exactly those names; checkpoint/aside, export, beta and the MCP read tools already read
+  by body (`manuscript.rs`, P5).
 - **Chapter reorder keeps the legacy leniency** (unknown ids dropped, duplicates collapsed,
   an omitted chapter kept at its old place) instead of §2.2's "409 unless exactly the
   top-level children": flat parity, and no P3+ client calls it for a project book.
@@ -628,7 +643,20 @@ decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first pat
   order left out; the native path relinks after. Only a stale client sends a partial order.
   (`native::tests::a_partial_reorder_no_longer_unresolves_links`.)
 - **A move to a parent that is not a note** answers as the legacy route always has (500
-  "failed to move note"), kept for parity.
+  "failed to move note"), kept for parity, **except** the note's current parent: a
+  chapter-local note is reordered among its siblings under its included chapter
+  (`native::move_note`, MCP `update_note` with `position` and/or that `parent_id`); what is
+  included does not change, and `agent_may` allows it.
+- **A refused note create leaves no body**: MCP `create_note` with a body stores and claims
+  `note:{id}` before the structure write; if that write is refused (the agent rule under
+  the lock, a parent that is not a note), fails or conflicts, the body and its owner record
+  are removed (`routes::discard_body`, shared with the refused import).
+- **`Project::change` nests truly**: `apply_legacy_edit` and `restore_manuscript` asked
+  `get_heads()` to say whether they changed anything, which closes Automerge's open
+  transaction (0.5.12) and broke all-or-nothing inside a change. They now use
+  `Project::mark` / `changed_since` (heads outside a change, the pending-op count inside
+  one). `save`/`merge`/`doc_mut().get_heads()` inside a change are documented as closing
+  it. Test: `a_legacy_edit_nests_in_a_change`.
 - **MCP**: the pre-check on a read of the tree stays (an early, specific answer), and the
   same `agent_may` rule is checked again on the tree the write changes, inside the lock
   (`routes::notes::TreeRule`, refusals prefixed `RULE_REFUSED`). A tool that makes two writes
@@ -658,6 +686,12 @@ decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first pat
   book switched off (schema 2) until the next boot. Boot lines (after `projects::boot`):
   `[binder] no books have the binder switched on (PLOTWEB_BINDER_BOOKS unset)` or
   `[binder] binder books: …` plus `[binder] book X: binder on (requires client schema 3)`.
+  **A `*` pre-binder backup covers only the books it holds** (`Kind::bound_all`;
+  `Marker::books`, the book/project documents in the copy): a book created after it is not
+  covered, so with `*` it gets its own canonical-store backup before its project lock on
+  first touch (its creation, in practice) and only then is switched; a boot that finds such
+  a book uncovered takes a full one. P4's pre-projects marker keeps `*` = every book (no
+  `books` list), so production's book creation is unchanged until the binder is named.
 - **Q5 server side**: done, and only for switched books, so every other card reads exactly
   as before: `canonical_book`'s `updated_at` also takes the latest change of every live body
   the project names outside the included sections (notes, chapter-local notes; never the
@@ -670,7 +704,16 @@ decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first pat
   from `book:` and on a project-backed one; after every step the write's answer and every
   read (`GET /books/{id}`, `/chapters`, `/notes`, each chapter and note) are equal up to ids
   and clocks. Runs in both suite modes.
-- `native::tests` (unit): adapter vs native `legacy_view` after every op on a flat project.
+- `native::tests` (unit): adapter vs native `legacy_view` after every op on a flat project,
+  and `native_ops_keep_the_trees_hidden_invariants`: after every native op on a flat
+  project (loaded as a device would), each node placed exactly once and every stored node
+  placed, nothing recovered, no move undone, no unreadable loc, `took` changed only on a
+  deleted node, no untouched node re-keyed, and every key the op wrote ends in the
+  writer's salt and is unique among its siblings (trash locs aside: P1's `delete_subtree`
+  files them all at `PosKey::first()`). Deeper checks for P7c, when non-flat writes come
+  from the binder: the `tree_props`/`project_props` property suites driven through the
+  native ops with concurrent replicas (settle stamps reused, `took` union on concurrent
+  deletes, recovered-node restore), and `check_push` run over every native write's result.
 - The whole existing suite passes in both modes; the only tests changed are the two in
   `tests/projects.rs` that asserted the adapter's refusal of a non-flat book (now: the
   writes land and the scene stays nested; the 409 and the refused-import cleanup are

@@ -436,6 +436,24 @@ async fn the_agent_rule_is_checked_again_inside_the_write_lock() {
         .await
         .expect_err("refused under the lock");
     assert!(err.starts_with(RULE_REFUSED), "{err}");
+    // With a body (stored before the structure write): refused the same way, and the
+    // body it stored goes with its owner record, so nothing is left that no node names.
+    let keys = |prefix: &str| plotweb_server::sync::store_list(app.crdt_dir(), prefix).unwrap();
+    let (bodies, owners) = (keys("note:"), keys("_owners/"));
+    let err = create_note_inner(
+        &state,
+        &book,
+        "Sneaky",
+        Some(&cast),
+        None,
+        Some("Text nobody will name."),
+        Some(create_under(cast.clone())),
+    )
+    .await
+    .expect_err("refused under the lock");
+    assert!(err.starts_with(RULE_REFUSED), "{err}");
+    assert_eq!(keys("note:"), bodies, "the body it stored is gone");
+    assert_eq!(keys("_owners/"), owners, "and its owner record");
     let err = move_note_inner(&state, &book, &three, Some(&cast), 0, Some(move_under(three.clone(), cast.clone())))
         .await
         .expect_err("refused under the lock");
@@ -443,4 +461,109 @@ async fn the_agent_rule_is_checked_again_inside_the_write_lock() {
 
     let after = plotweb_server::sync::doc_heads(app.crdt_dir(), &projects::doc_id(&book)).unwrap();
     assert_eq!(after, before, "nothing was written");
+}
+
+// ── Body writes go to the body the node names (P7a review) ──────────────────
+
+fn doc_exists(app: &TestApp, doc: &str) -> bool {
+    plotweb_server::sync::doc_exists(app.crdt_dir(), doc).unwrap()
+}
+
+fn body_text(app: &TestApp, doc: &str) -> String {
+    let bytes = plotweb_server::sync::canonical_snapshot(app.crdt_dir(), doc).unwrap().unwrap();
+    plotweb_crdt::materialize_body(&bytes).unwrap()
+}
+
+/// `PUT /notes/{id}` with text writes the body the note's node names: a cut chapter's
+/// `chapter:X`, a chapter-local note's `node:x1`. Never a `note:{id}` no node names
+/// (where the text would be lost). Both bodies exist and are readable, so on a cut-over
+/// book the text is sync's to carry (deferred, as for every note), nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_body_write_goes_to_the_body_its_node_names() {
+    let (mut app, book, [_one, _two, three, _cast]) = nested_book().await;
+    for (id, doc, text) in [(three.as_str(), format!("chapter:{three}"), "Cut words."), ("x1", "node:x1".to_string(), "Aside words.")] {
+        let r = app
+            .put(&format!("/api/books/{book}/notes/{id}"), &json!({ "content": paragraph_doc("Overwritten?") }))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["deferred_to_sync"], true, "{id}: {}", r.json);
+        assert!(!doc_exists(&app, &format!("note:{id}")), "{id}: no unnamed note: body made");
+        assert!(body_text(&app, &doc).contains(text), "{doc} untouched");
+        assert_eq!(projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree().record(id).unwrap().body.as_deref(), Some(doc.as_str()));
+    }
+
+    // A note node with no body of its own (a device's folder): the text goes to
+    // `note:{id}`, which the node names from that same write on.
+    edit_project(&app, &book, |p| {
+        let mut folder = NodeRecord::new(NodeId::new("folder"), Kind::Node);
+        folder.title = "Folder".into();
+        p.create_at(folder, &NodeId::notes_root(), 0).unwrap();
+    });
+    let r = app
+        .put(&format!("/api/books/{book}/notes/folder"), &json!({ "content": "<p>Folder words.</p>" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(tree(&app, &book).record("folder").unwrap().body.as_deref(), Some("note:folder"));
+    assert!(body_text(&app, "note:folder").contains("Folder words."));
+    let read = app.get(&format!("/api/books/{book}/notes/folder")).await;
+    assert!(read.json["content"].as_str().unwrap().contains("Folder words."), "{}", read.json);
+
+    // A body another book owns is never written.
+    let other = app.create_book("Other").await;
+    write_body(&app, &other, "node:theirs", &paragraph_doc("Their words."));
+    edit_project(&app, &book, |p| {
+        let mut n = NodeRecord::new(NodeId::new("borrowed"), Kind::Node);
+        n.title = "Borrowed".into();
+        n.body = Some("node:theirs".into());
+        p.create_at(n, &NodeId::notes_root(), 0).unwrap();
+    });
+    let r = app
+        .put(&format!("/api/books/{book}/notes/borrowed"), &json!({ "content": paragraph_doc("Mine now?") }))
+        .await;
+    assert!(!r.status.is_success(), "{} {}", r.status, r.json);
+    assert!(body_text(&app, "node:theirs").contains("Their words."));
+    assert!(!doc_exists(&app, "note:borrowed"));
+}
+
+/// The chapter routes too: `GET /chapters` reads a top-level node's text from the body
+/// it names, a text write goes there (never `chapter:{id}`), and a top-level node with
+/// no body (a part) refuses text with 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chapter_body_read_and_write_use_the_body_its_node_names() {
+    let (mut app, book, [_one, _two, _three, _cast]) = nested_book().await;
+    edit_project(&app, &book, |p| {
+        let root = NodeId::new(book.as_str());
+        let mut top = NodeRecord::new(NodeId::new("p1"), Kind::Node);
+        top.title = "A scene on top".into();
+        top.body = Some("node:p1".into());
+        p.create_at(top, &root, usize::MAX).unwrap();
+        let mut part = NodeRecord::new(NodeId::new("part"), Kind::Node);
+        part.title = "Part Two".into();
+        p.create_at(part, &root, usize::MAX).unwrap();
+    });
+    write_body(&app, &book, "node:p1", &paragraph_doc("Top scene words."));
+
+    let listed = app.get(&format!("/api/books/{book}/chapters")).await.json;
+    let p1 = listed.as_array().unwrap().iter().find(|c| c["id"] == "p1").unwrap().clone();
+    assert!(p1["content"].as_str().unwrap().contains("Top scene words."), "{p1}");
+    assert_eq!(p1["word_count"], 3);
+    let one = app.get(&format!("/api/books/{book}/chapters/p1")).await.json;
+    assert!(one["content"].as_str().unwrap().contains("Top scene words."), "{one}");
+
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/p1"), &json!({ "content": paragraph_doc("Overwritten?") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deferred_to_sync"], true, "{}", r.json);
+    assert!(!doc_exists(&app, "chapter:p1"), "no unnamed chapter: body made");
+    assert!(body_text(&app, "node:p1").contains("Top scene words."));
+
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/part"), &json!({ "content": paragraph_doc("Part words") }))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert!(!doc_exists(&app, "chapter:part"));
+    // A title alone is fine.
+    let r = app.put(&format!("/api/books/{book}/chapters/part"), &json!({ "title": "Part II" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
 }

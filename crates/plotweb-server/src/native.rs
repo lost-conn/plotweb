@@ -123,7 +123,8 @@ pub struct NoteEdit {
     pub title: Option<String>,
     pub color: Option<String>,
     pub facets: plotweb_git::note::NoteFacetPatch,
-    /// A body that came with the request: used for the note's edges only.
+    /// A body that came with the request: used for the note's edges (the caller writes
+    /// the text itself), and it names `note:{id}` as the body of a node that has none.
     pub body: Option<String>,
 }
 
@@ -135,6 +136,11 @@ pub fn update_note(p: &mut Project, id: &str, edit: NoteEdit) -> Result<(), Nati
     }
     let NoteEdit { title, color, facets, body } = edit;
     p.set_fields(&node(id), |r| {
+        // Text for a node that has no body of its own: it gets one, named after it, in
+        // this same change (the caller writes the text into `note:{id}`).
+        if body.is_some() && r.body.is_none() {
+            r.body = Some(format!("note:{id}"));
+        }
         if let Some(title) = title {
             r.title = title;
         }
@@ -176,6 +182,11 @@ pub fn delete_note(p: &mut Project, id: &str) -> Result<(), NativeError> {
 /// `PUT …/notes/move` (and MCP `update_note`'s move): `id` under `parent` (a note, or
 /// the notes root) at `index`, read the way the route always read it: in the list
 /// **before** the note leaves its old place (`BookStructure::move_note`).
+///
+/// `parent` may also be the note's **current** parent whatever it is: a chapter-local
+/// note (excluded, under an included chapter) is reordered among its siblings there,
+/// which leaves what is included exactly as it was (the agent rule allows it too). It
+/// cannot be moved *into* a node that is not a note.
 pub fn move_note(
     p: &mut Project,
     id: &str,
@@ -185,6 +196,7 @@ pub fn move_note(
     let tree = p.tree();
     if let Some(parent) = parent
         && !is_note(&tree, parent)
+        && tree.parent(id).map(NodeId::as_str) != Some(parent)
     {
         return Err(NativeError::Refused(NO_PARENT.to_string()));
     }
@@ -661,5 +673,106 @@ mod tests {
         assert_eq!(reorder_target(&cur, o(&["d", "c", "b", "a"])), o(&["d", "c", "b", "a"]));
         assert_eq!(reorder_target(&cur, o(&["c"])), o(&["a", "b", "c", "d"]));
         assert_eq!(reorder_target(&cur, o(&["d", "x", "d"])), o(&["a", "b", "c", "d"]));
+    }
+
+    // ── Hidden invariants (P7a review) ──────────────────────────────────────
+
+    /// What the client never sees but the tree's rules require, after one native op on
+    /// a flat project (`before` is the project as it was):
+    ///
+    /// - every node is placed exactly once (each id reached once walking down from the
+    ///   virtual roots, and every stored id reached), nothing recovered, no move undone,
+    ///   no unreadable loc;
+    /// - `took` changes only on a node the op deleted;
+    /// - a node whose loc the op did not write keeps its key (no neighbour re-keyed);
+    /// - every key the op wrote ends in this writer's salt (from its actor id) and is
+    ///   unique among its siblings (trash locs aside: see below).
+    #[track_caller]
+    fn invariants_hold(before: &Project, after: &mut Project, deleted: &[&str]) {
+        use plotweb_common::tree::{MANUSCRIPTS_ROOT, NOTES_ROOT, TRASH_ROOT};
+        let tree = after.tree();
+        let mut seen: Vec<String> = Vec::new();
+        let mut stack: Vec<String> =
+            [MANUSCRIPTS_ROOT, NOTES_ROOT, TRASH_ROOT].iter().map(|r| r.to_string()).collect();
+        while let Some(at) = stack.pop() {
+            for kid in tree.children(&at) {
+                seen.push(kid.0.clone());
+                stack.push(kid.0.clone());
+            }
+        }
+        let unique: BTreeSet<String> = seen.iter().cloned().collect();
+        assert_eq!(unique.len(), seen.len(), "a node placed twice: {seen:?}");
+        assert_eq!(unique, after.node_ids(), "every stored node placed once");
+        assert!(tree.recovered().is_empty(), "{:?}", tree.recovered());
+        assert!(tree.undone().is_empty(), "{:?}", tree.undone());
+
+        let was: HashMap<String, NodeRecord> =
+            before.records().into_iter().map(|r| (r.id.0.clone(), r)).collect();
+        let salt: String = {
+            let mut s: String = after.actor().chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.is_empty() { "1".into() } else { s }
+        };
+        for r in after.records() {
+            assert!(!r.loc_unreadable, "{} has an unreadable loc", r.id);
+            let old = was.get(r.id.as_str());
+            if !deleted.contains(&r.id.as_str()) {
+                assert_eq!(old.and_then(|o| o.took.clone()), r.took, "took of {} moved", r.id);
+            }
+            let (Some(loc), old_loc) = (r.loc.as_ref(), old.and_then(|o| o.loc.as_ref())) else {
+                continue;
+            };
+            if old_loc.map(|o| &o.pos) == Some(&loc.pos) && old_loc.map(|o| &o.parent) == Some(&loc.parent) {
+                continue;
+            }
+            // Written by this op: salted, and unique where it sits. (Not a trash loc:
+            // P1's `delete_subtree` files every deleted node at `PosKey::first()` and
+            // lets the tie-break order the trash; not a native-path write, unchanged.)
+            if loc.parent.as_str() == TRASH_ROOT {
+                continue;
+            }
+            assert!(
+                loc.pos.as_str().ends_with(&salt),
+                "{}'s new key {} does not end in the writer's salt {salt}",
+                r.id,
+                loc.pos
+            );
+            let clash = tree
+                .children(loc.parent.as_str())
+                .iter()
+                .filter(|k| k.as_str() != r.id.as_str())
+                .filter_map(|k| tree.get(k.as_str()).and_then(|p| p.pos.clone()))
+                .any(|k| k == loc.pos);
+            assert!(!clash, "{}'s key {} is a sibling's too", r.id, loc.pos);
+        }
+    }
+
+    /// Every native op on a flat project, each checked with [`invariants_hold`].
+    #[test]
+    fn native_ops_keep_the_trees_hidden_invariants() {
+        type Op = (&'static str, Vec<&'static str>, Box<dyn FnOnce(&mut Project) -> Result<(), NativeError>>);
+        let ops: Vec<Op> = vec![
+            ("create note", vec![], Box::new(|p| create_note(p, "n9", "New", Some("n1"), None, Some("<p>@Castle</p>")))),
+            ("create top note", vec![], Box::new(|p| create_note(p, "n9", "New", None, None, None))),
+            ("update note", vec![], Box::new(|p| update_note(p, "n2", NoteEdit { title: Some("Robert".into()), ..Default::default() }))),
+            ("move note", vec![], Box::new(|p| move_note(p, "n4", None, 0))),
+            ("move note within", vec![], Box::new(|p| move_note(p, "n4", Some("n1"), 0))),
+            ("delete note", vec!["n1", "n2", "n4"], Box::new(|p| delete_note(p, "n1"))),
+            ("add chapter", vec![], Box::new(|p| add_chapter(p, "c9", "Nine"))),
+            ("rename chapter", vec![], Box::new(|p| rename_chapter(p, "c2", "Deux"))),
+            ("reorder chapters", vec![], Box::new(|p| reorder_chapters(p, vec!["c3".into(), "c1".into(), "c2".into()]))),
+            ("delete chapter", vec!["c2"], Box::new(|p| delete_chapter(p, "c2"))),
+        ];
+        for (name, deleted, op) in ops {
+            // A loaded copy writes as a device actor would, not the seed's.
+            let mut p = Project::load(&flat_project().save()).unwrap();
+            let before = Project::load(&p.save()).unwrap();
+            native(&mut p, op).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let deleted: Vec<&str> = deleted.to_vec();
+            invariants_hold(&before, &mut p, &deleted);
+            assert!(p.tree().trash().iter().all(|t| deleted.contains(&t.as_str())), "{name}: trash");
+        }
     }
 }
