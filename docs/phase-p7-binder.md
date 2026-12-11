@@ -719,6 +719,21 @@ decision (same locks, same `claim_book_bodies` afterwards). The F5 git-first pat
   writes land and the scene stays nested; the 409 and the refused-import cleanup are
   exercised on a project with no manuscript).
 
+**Review round 2:** only a request carrying text resolves and owner-checks a body
+(`body_target`); a title, colour or facets edit answers exactly as before, even with the
+body's owner record unreadable (`tests/native.rs::a_title_edit_never_reads_the_body_owner`).
+Reusing the project `cutover_structure` already loaded, instead of the second
+`projects::current` read per chapter/note request, was left out: `cutover_structure` hands
+back the legacy view, not the project, so it would widen the seam; a candidate for P7b's
+read path.
+
+**For P7b (from review round 2):** a REST text write to a note node with no body names
+`note:{id}` on it (above). A P7b+ device may meanwhile give the same node a body of its own
+(`node:N`); after the merge the node holds two body values, and that device's next push is
+refused with `BodyConflict` and goes through the rescue. P7b must rule this out: e.g. the
+server never names a body on a node a client may also name (refuse text to a bodiless node,
+as the chapter route does), or the client always defers to a body name the server gave.
+
 **Deferred:** nothing from P7a's list. Not done here (later slices, as planned): client
 native writes and `CLIENT_SCHEMA` 3 (P7b); the binder UI (P7c). (`checkpoints.mark` and the
 F5 mirror mark run in `routes::project_write` after a changed native write, as they did after

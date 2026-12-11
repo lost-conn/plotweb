@@ -700,12 +700,19 @@ pub(crate) async fn update_note_inner(
     // `node:x1`. Building `note:{id}` there would write the text into a document no node
     // names, and it would be lost. A node with no body gets `note:{id}`, named on the
     // node in the same structure change that takes this request (`native::update_note`).
-    let doc_id = match super::body_target(state, book_id, note_id, format!("note:{note_id}")).await {
-        Ok(super::BodyTarget::Doc(doc)) => doc,
-        Ok(super::BodyTarget::NoBody) => format!("note:{note_id}"),
-        Err(e) => {
-            eprintln!("[notes] book:{book_id}: note {note_id} not saved: {e}");
-            return Err(e);
+    // Only a request carrying text resolves (and owner-checks) the body: a title, colour
+    // or facets edit touches no body and answers exactly as it always has.
+    let legacy_doc = format!("note:{note_id}");
+    let doc_id = if req.content.is_none() {
+        legacy_doc
+    } else {
+        match super::body_target(state, book_id, note_id, legacy_doc).await {
+            Ok(super::BodyTarget::Doc(doc)) => doc,
+            Ok(super::BodyTarget::NoBody) => format!("note:{note_id}"),
+            Err(e) => {
+                eprintln!("[notes] book:{book_id}: note {note_id} not saved: {e}");
+                return Err(e);
+            }
         }
     };
     let cut_over = state.cutover.is_cut_over(book_id);

@@ -567,3 +567,46 @@ async fn a_chapter_body_read_and_write_use_the_body_its_node_names() {
     let r = app.put(&format!("/api/books/{book}/chapters/part"), &json!({ "title": "Part II" })).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
 }
+
+/// A title or facets edit touches no body, so it never reads the body's owner record:
+/// with that record unreadable it answers as it always did. A request carrying text
+/// still resolves and owner-checks the body, and refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_title_edit_never_reads_the_body_owner() {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("*");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("Owners").await;
+    let chapter = app.create_chapter(&book, "One").await;
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{chapter}"), &json!({ "content": paragraph_doc("Words.") }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let note = app
+        .post(&format!("/api/books/{book}/notes"), &json!({ "title": "Cast", "parent_id": null, "color": null }))
+        .await
+        .id();
+    for doc in [format!("chapter:{chapter}"), format!("note:{note}")] {
+        plotweb_server::sync::store_put(app.crdt_dir(), &plotweb_server::owners::key(&doc), b"{not an owner record")
+            .unwrap();
+        assert!(plotweb_server::owners::owner(app.crdt_dir(), &doc).is_err(), "precondition: unreadable");
+    }
+
+    let r = app.put(&format!("/api/books/{book}/chapters/{chapter}"), &json!({ "title": "Uno" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app
+        .put(&format!("/api/books/{book}/notes/{note}"), &json!({ "title": "Players", "is_entity": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let t = tree(&app, &book);
+    assert_eq!(t.record(&chapter).unwrap().title, "Uno");
+    assert_eq!(t.record(&note).unwrap().title, "Players");
+
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{chapter}"), &json!({ "content": paragraph_doc("More.") }))
+        .await;
+    assert!(!r.status.is_success(), "{} {}", r.status, r.json);
+    let r = app.put(&format!("/api/books/{book}/notes/{note}"), &json!({ "content": "<p>More.</p>" })).await;
+    assert!(!r.status.is_success(), "{} {}", r.status, r.json);
+}

@@ -302,21 +302,27 @@ pub async fn update(
     // would be a document no node names (the text lost). A top-level node with no body
     // (a part, a container) has no text to write: a request carrying some is refused
     // (409), nothing written; the binder gives a node a body (P7c).
-    let doc_id = match super::body_target(&state, &book_id, &chapter_id, format!("chapter:{chapter_id}")).await {
-        Ok(super::BodyTarget::Doc(doc)) => doc,
-        Ok(super::BodyTarget::NoBody) if req.content.is_some() => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": NO_TEXT_OF_ITS_OWN })),
-            );
-        }
-        Ok(super::BodyTarget::NoBody) => format!("chapter:{chapter_id}"),
-        Err(e) => {
-            eprintln!("[chapters] book:{book_id}: {chapter_id} not saved: {e}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "failed to save chapter" })),
-            );
+    // Only a request carrying text resolves (and owner-checks) the body: a title-only
+    // rename touches no body and answers exactly as it always has.
+    let legacy_doc = format!("chapter:{chapter_id}");
+    let doc_id = if req.content.is_none() {
+        legacy_doc
+    } else {
+        match super::body_target(&state, &book_id, &chapter_id, legacy_doc).await {
+            Ok(super::BodyTarget::Doc(doc)) => doc,
+            Ok(super::BodyTarget::NoBody) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": NO_TEXT_OF_ITS_OWN })),
+                );
+            }
+            Err(e) => {
+                eprintln!("[chapters] book:{book_id}: {chapter_id} not saved: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "failed to save chapter" })),
+                );
+            }
         }
     };
 
