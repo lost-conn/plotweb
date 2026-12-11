@@ -20,8 +20,9 @@
 //! ungated.
 //!
 //! A book whose project would lose a document ([`MigrationRefusal`]) is refused: it is
-//! remembered for the life of the process, stays on its `book:` document, and is not
-//! gated (old clients keep working on it). Every boot tries again.
+//! remembered until the book's flag status changes (an `@file` re-read that unflags or
+//! re-flags it) or the next boot, stays on its `book:` document meanwhile, and is not
+//! gated (old clients keep working on it). Every boot tries again; so does a flag change.
 //!
 //! # Two documents, one live, kept in step (P4)
 //!
@@ -317,6 +318,15 @@ impl Projects {
         }
     }
 
+    /// Whether a runtime backup should be taken for `book_id`: none covers it, and none
+    /// failed in this process.
+    pub(crate) fn may_take_for(&self, book_id: &str) -> bool {
+        self.inner
+            .read()
+            .map(|i| !i.coverage.covers(book_id) && i.coverage.failed.is_none())
+            .unwrap_or(false)
+    }
+
     /// A catch-up copy of `book_id`'s project already made this process at `heads`.
     fn catchup_copy(&self, book_id: &str, heads: &[String]) -> Option<PathBuf> {
         let inner = self.inner.read().ok()?;
@@ -478,7 +488,22 @@ impl Projects {
                 .flat_map(|l| l.split(|c: char| c == ',' || c.is_whitespace()))
                 .filter(|e| !e.is_empty())
                 .collect();
-            *list = Cutover::parse(&entries.join(","));
+            let fresh = Cutover::parse(&entries.join(","));
+            // A refusal holds until the book's flag status changes (or the next boot):
+            // a book unflagged or flagged again is decided afresh on its next touch (a
+            // catch-up that failed on a transient error is retried; its project copy is
+            // reused while the project is unchanged).
+            let changed: Vec<String> = inner
+                .refused
+                .keys()
+                .filter(|id| list.is_cut_over(id) != fresh.is_cut_over(id))
+                .cloned()
+                .collect();
+            for id in &changed {
+                inner.refused.remove(id);
+                eprintln!("[projects] book {id}: its flag changed: the earlier refusal is cleared and it is decided again");
+            }
+            *list = fresh;
             *held = stamp;
             // A project checked under the old list must be decided again (a book that
             // was unflagged meanwhile may have been folded back and written).
@@ -869,7 +894,8 @@ pub fn ensure_blocking(ctx: &Ctx, book_id: &str) -> Result<Ensured, String> {
     if !crate::sync::doc_exists(crdt_dir, &book_doc).map_err(|e| format!("{book_doc}: {e}"))? {
         return Ok(Ensured::NoBook);
     }
-    // A backup taken before it must cover the book (taken now if none does).
+    // A backup taken before it must cover the book: normally taken before the lock
+    // ([`cover_unlocked`]); taken here only if that was skipped.
     if let Err(why) = ctx.projects.cover_blocking(book_id, crdt_dir, &ctx.backup_root) {
         return Ok(Ensured::NoBackup(why));
     }
@@ -1209,6 +1235,33 @@ impl Decision {
     }
 }
 
+/// Before taking `book_id`'s project lock: if its project may be created now and no
+/// pre-projects backup covers it, take the (runtime, canonical-store) backup here, with
+/// no lock held, so the copy never stalls the book's other requests behind the lock.
+/// Creation under the lock re-checks (and, only if this was skipped, e.g. the flag
+/// changed in between, takes it there as a last resort).
+async fn cover_unlocked(state: &AppState, book_id: &str) {
+    if !state.is_project_book(book_id) || !state.projects.may_take_for(book_id) {
+        return;
+    }
+    let (projects, crdt, root, book) = (
+        state.projects.clone(),
+        state.crdt_dir.clone(),
+        state.storage.archive_root().to_path_buf(),
+        book_id.to_string(),
+    );
+    let _ = tokio::task::spawn_blocking(move || {
+        // Only a book that would get a project now: a `book:` document and no project.
+        let has_book = crate::sync::doc_exists(&crdt, &format!("book:{book}")).unwrap_or(false);
+        let has_project = crate::sync::doc_exists(&crdt, &doc_id(&book)).unwrap_or(true);
+        if has_book && !has_project {
+            // A failure is recorded on the coverage and reported by the creation.
+            let _ = projects.cover_blocking(&book, &crdt, &root);
+        }
+    })
+    .await;
+}
+
 /// Take `book_id`'s `project:{id}` lock, decide which structure document is live (doing
 /// any create, catch-up or fold-back that needs first: see the module docs), and, when it
 /// is `book:`, take that lock too. Every writer of either structure document does its
@@ -1224,6 +1277,7 @@ pub async fn decide(state: &AppState, book_id: &str) -> Decision {
             _project: None,
         };
     }
+    cover_unlocked(state, book_id).await;
     let project = state.doc_locks.for_doc(&doc_id(book_id)).lock_owned().await;
     let mode = resolve_locked(state, book_id).await;
     let book = match mode {
@@ -1287,6 +1341,7 @@ pub async fn mode(state: &AppState, book_id: &str) -> Mode {
         Some(Known::Book) if !flagged => return Mode::Book,
         _ => {}
     }
+    cover_unlocked(state, book_id).await;
     let lock = state.doc_locks.for_doc(&doc_id(book_id));
     let _guard = lock.lock().await;
     resolve_locked(state, book_id).await
@@ -1611,6 +1666,11 @@ pub async fn boot(state: &AppState) -> BootSummary {
     let mut s = BootSummary::default();
     for book_id in all_book_ids(state).await {
         let doc = doc_id(&book_id);
+        // A boot decides afresh (see below); a flagged book's backup is taken unlocked.
+        if state.projects.is_flagged(&book_id) && state.cutover.is_cut_over(&book_id) {
+            state.projects.unrefuse(&book_id);
+            cover_unlocked(state, &book_id).await;
+        }
         let lock = state.doc_locks.for_doc(&doc);
         let _guard = lock.lock().await;
         state.projects.forget_known(&book_id);

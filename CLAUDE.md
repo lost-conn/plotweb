@@ -98,7 +98,10 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `{backups}/pre-projects-<UTC>/` only if a flagged book with a `book:` doc but no project is
   covered by none; nothing flagged (empty, or a missing/empty `@file`) takes nothing. At runtime
   (a book flagged later via `@file`, or created flagged) an uncovered book gets a
-  **canonical-store** backup first (`Projects::cover_blocking`, one at a time). So a canary flip
+  **canonical-store** backup first, taken before its project lock (`projects::cover_unlocked`
+  → `Projects::cover_blocking`, one at a time); it is best-effort (open store, checked by file
+  count and bytes only), so production flips by env var plus restart, and `@file` flips are for
+  testing. So a canary flip
   and a later `*` flip each get a fresh copy. A failed backup leaves every uncovered flagged book
   on `book:`, ungated (`AppState::is_project_book` false; project existence cached), not retried
   until the next boot. Books that already have a project need no backup: an unreadable or lost
@@ -109,7 +112,8 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   (any key under `project:{id}/`, so an unparseable manifest counts; never re-seeded), and logs
   `[projects] book X: created, N repair(s): …`. `projects::boot` decides every book before the
   server opens (after it, lazily on first touch; a new flagged book at creation). A
-  `MigrationRefusal` leaves the book on `book:`, ungated, for the life of the process.
+  `MigrationRefusal` leaves the book on `book:`, ungated, until the next boot or until its flag
+  status changes (an `@file` re-read that unflags or re-flags it; then it is decided again).
 - **In-step record** `_projects/{id}/seed` (P2's seed record, extended): `book:`'s heads and
   the project's heads at the last moment `book:` read exactly as `legacy_view(project)`, with
   `how` (seed / fold-back / catch-up / matched). `projects::has_project` (the lock-free tools)

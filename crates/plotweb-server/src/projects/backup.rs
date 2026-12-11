@@ -17,8 +17,14 @@
 //!   list, a missing or empty `@file`) **takes nothing.**
 //! - **At runtime** (a book flagged later through the `@file`, or created while
 //!   flagged, that no backup covers): a **canonical-store** backup (`crdt/` only, which is
-//!   all a project creation writes into; the others are open) covering what is flagged
-//!   then, taken under the book's project lock just before the project is created.
+//!   all a project creation writes into) covering what is flagged then, taken by the
+//!   first request that touches the book **before** it takes the book's project lock
+//!   (`projects::cover_unlocked`; one at a time per process), so the copy never holds
+//!   up the book's other requests behind the lock. **It is best-effort, not a
+//!   consistent snapshot**: the store is open and being written, and the copy is checked
+//!   only by file count and total bytes (retried three times if a write lands mid-copy).
+//!   Only the boot backup, taken before the stores open, is consistent. Runtime `@file`
+//!   flips are for testing; production flips by setting the variable and restarting.
 //! - **Durable before it counts**: built as `pre-projects-<UTC>.partial`, fsynced,
 //!   renamed, then the marker rewritten atomically (`crate::backup::Staging::finish`);
 //!   if the marker cannot be written the copy is removed.

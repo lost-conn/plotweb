@@ -64,7 +64,11 @@ Each slice is one PR, tested (`cargo test`, e2e, native desktop smoke) and deplo
 ## P4 flip runbook
 
 The flip is a deploy-config change, made by hand with the author's go-ahead; nothing in the code
-turns it on.
+turns it on. **Production flips by setting `PLOTWEB_PROJECTS_BOOKS` and restarting**, never by
+editing an `@file` at runtime: only the boot backup, taken before the stores open, is a
+consistent snapshot. A book flagged at runtime (an `@file` edit, which is for e2e and testing)
+gets a best-effort copy of the open canonical store (checked by file count and bytes only),
+taken before its project lock so it does not stall other requests.
 
 1. **Audit (dry run).** Deploy with `PLOTWEB_PROJECTS_AUDIT=on` (flag still empty). It migrates
    every book in memory and writes nothing. Expect one line per book (repairs, refusals,
@@ -95,7 +99,13 @@ turns it on.
    and `… N unflagged book(s) folded back, 0 with nodes book: cannot show, 0 fold-back(s) refused`.
    A `FOLDED BACK ONLY PARTLY` line names every node `book:` cannot show (nested under a
    chapter, in another manuscript, an unreadable location, a `node:` body): those stay in the
-   project, untouched, and come back on re-flag; nothing is deleted. A `NOT FOLDED BACK` line
+   project, untouched, and come back on re-flag; nothing is deleted. P3 clients cannot make
+   such shapes (they write flat books with `chapter:`/`note:` bodies), so this needs a client
+   from a later slice or a hand-edited project. **If such a book is then edited on `book:`
+   during the rollback, the re-flag catch-up may be refused** (the adapter cannot apply
+   `book:`'s edits over a project `book:` never showed whole): the book stays on `book:`,
+   ungated, with a `NOT switching … needs a decision` line, the project untouched (a copy is in
+   `project-catchup/`), and someone must decide by hand. A `NOT FOLDED BACK` line
    means `book:` was changed behind the project's back: nothing was overwritten, the book is
    served from `book:` as it is, and someone must decide (the project is untouched, and the
    pre-projects backup and checkpoints are there). Updated devices show the rollback notice
@@ -104,7 +114,10 @@ turns it on.
    (`[projects] book X: re-flagged after a rollback: book:'s structure edits applied to its project
    (catch-up; the project before it is kept at …/project-catchup/<id>-<UTC>)`); the others say nothing new. A
    catch-up the adapter refuses leaves that book on `book:`, ungated, with a
-   `NOT switching … needs a decision` line. No project is ever re-seeded.
+   `NOT switching … needs a decision` line. No project is ever re-seeded. A refusal holds until
+   the next boot, or until the book's flag status changes (an `@file` re-read that unflags or
+   re-flags it), when it is decided again; a retried catch-up reuses its earlier project copy
+   while the project is unchanged.
 
 ## Spikes (in parallel with P1–P4, nothing shipped)
 

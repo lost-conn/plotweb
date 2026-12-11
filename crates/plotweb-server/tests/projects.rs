@@ -1464,3 +1464,118 @@ async fn a_catch_up_never_removes_nodes_book_cannot_show() {
     assert_eq!(tree.get("ch-elsewhere").unwrap().parent.as_str(), "ms-draft");
     assert_eq!(in_step_record(&app, &book)["how"], "catch-up");
 }
+
+// ── P4 final round: backup outside the lock, refusals on a flag change ──────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runtime_backup_is_taken_without_holding_the_project_lock() {
+    let (mut app, book, _, _) = unflagged_book().await;
+    forget_backups(&app);
+    app.flag_projects_without_backup(&book);
+    // Someone else holds the book's project lock: the backup still lands, and only the
+    // creation waits for the lock.
+    let lock = app.state().doc_locks.for_doc(&projects::doc_id(&book));
+    let guard = lock.lock_owned().await;
+    let touch = app.detached("GET", &format!("/api/books/{book}/chapters"), None, None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while pre_projects_dirs(&app).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the backup was not taken while the lock was held");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!touch.is_finished(), "the creation waits for the project lock");
+    assert!(!has_project(&app, &book));
+    drop(guard);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(20), touch).await.expect("finishes").unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(has_project(&app, &book));
+    assert_eq!(pre_projects_dirs(&app).len(), 1);
+}
+
+/// A project a P3 client cannot make: a scene nested under chapter One, and a
+/// `node:`-bodied node among the chapters.
+fn add_unshowable_nodes(app: &TestApp, book: &str, chapters: &[String]) {
+    let doc = projects::doc_id(book);
+    let (mut project, _) = projects::load_blocking(app.crdt_dir(), book).unwrap().unwrap();
+    let primary = project.tree().get(&chapters[0]).unwrap().parent.clone();
+    let mut scene = NodeRecord::new(NodeId::new("scene-1"), Kind::Node);
+    scene.title = "A scene".into();
+    scene.body = Some("node:scene-1".into());
+    project.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).unwrap();
+    let mut odd = NodeRecord::new(NodeId::new("odd"), Kind::Node);
+    odd.title = "Odd one".into();
+    odd.body = Some("node:odd".into());
+    project.create_at(odd, &primary, 2).unwrap();
+    sync::save_project_doc(app.crdt_dir(), &doc, &project.save()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_up_over_unshowable_nodes_is_refused_cleanly_and_they_survive() {
+    let (mut app, book, chapters, notes) = flagged_book().await;
+    app.boot_projects().await;
+    add_unshowable_nodes(&app, &book, &chapters);
+    let doc = projects::doc_id(&book);
+
+    // Rollback (folded back partly), then legacy edits that touch neither hidden node.
+    app.flag_projects("");
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", chapters[1]), &json!({ "title": "Second" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.put(&format!("/api/books/{book}/notes/{}", notes[1]), &json!({ "title": "Heroine" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let project_doc_keys = store_keys(&app, &format!("{doc}/"));
+
+    // Re-flag: the adapter cannot apply book:'s edits over a project book: cannot show
+    // whole, so the book is refused: on book:, ungated, the project untouched, one copy.
+    app.flag_projects(&book);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    assert!(!app.state().is_project_book(&book), "refused: it needs a decision");
+    assert!(app.state().projects.is_refused(&book));
+    assert_eq!(store_keys(&app, &format!("{doc}/")), project_doc_keys, "the project is not written");
+    sync_heads_as_schema_1(&mut app, &book).await;
+    assert_eq!(catchup_dirs(&app, &book).len(), 1);
+    let tree = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+    assert!(tree.is_live("scene-1") && tree.is_live("odd"), "both survive");
+    assert_eq!(tree.get("scene-1").unwrap().parent.as_str(), chapters[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_is_cleared_when_the_flag_file_changes_the_book_and_rechecks_safely() {
+    let (mut app, book, chapters, _) = flagged_book().await;
+    app.boot_projects().await;
+    add_unshowable_nodes(&app, &book, &chapters);
+    app.flag_projects("");
+    let r = app
+        .put(&format!("/api/books/{book}/chapters/{}", chapters[1]), &json!({ "title": "Second" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    // Flagged through an `@file` (re-read on change): refused.
+    let flags = app.backup_root().join("flag-file-dir");
+    std::fs::create_dir_all(&flags).unwrap();
+    let file = flags.join("projects-books");
+    std::fs::write(&file, format!("{book}\n")).unwrap();
+    app.flag_projects(&format!("@{}", file.display()));
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    assert!(app.state().projects.is_refused(&book));
+    assert_eq!(catchup_dirs(&app, &book).len(), 1);
+    // Unchanged file: still refused, nothing re-run.
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    assert!(app.state().projects.is_refused(&book));
+
+    // Unflagged in the file: the refusal is cleared; the book is decided again (book:).
+    std::fs::write(&file, "").unwrap();
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    assert!(!app.state().projects.is_refused(&book));
+    assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Book);
+
+    // Flagged again: decided afresh — the catch-up is retried, refused again cleanly,
+    // and its project copy reused (the project did not change).
+    std::fs::write(&file, format!("{book}\n")).unwrap();
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
+    assert!(app.state().projects.is_refused(&book));
+    assert!(!app.state().is_project_book(&book));
+    assert_eq!(catchup_dirs(&app, &book).len(), 1, "one copy per project state");
+}

@@ -23,6 +23,21 @@ fn dirs(app: &TestApp) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// Puts the variable back as it was when dropped, even if an assertion fails.
+struct RestoreEnv(Option<std::ffi::OsString>);
+
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        // SAFETY: as in `set_flag`.
+        unsafe {
+            match &self.0 {
+                Some(v) => std::env::set_var(plotweb_server::projects::ENV, v),
+                None => std::env::remove_var(plotweb_server::projects::ENV),
+            }
+        }
+    }
+}
+
 fn set_flag(value: &str) {
     // SAFETY: this binary runs this one test; nothing else reads the environment
     // concurrently.
@@ -35,6 +50,7 @@ async fn boot_state_takes_the_backup_for_what_the_variable_flags() {
         // That mode flags (and projects) every book as it is made: nothing to back up.
         return;
     }
+    let _restore = RestoreEnv(std::env::var_os(plotweb_server::projects::ENV));
     let mut app = TestApp::new().await;
     app.register("author", "password123").await;
     let book = app.create_book("Canary").await;
@@ -69,5 +85,4 @@ async fn boot_state_takes_the_backup_for_what_the_variable_flags() {
     app.boot(None).await;
     assert_eq!(dirs(&app).len(), 2);
     assert!(app.state().projects.coverage().covers(&other));
-    set_flag("");
 }
