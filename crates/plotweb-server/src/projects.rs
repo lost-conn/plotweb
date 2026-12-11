@@ -588,9 +588,9 @@ fn normalized(book: &BookStructure, book_id: &str) -> BookStructure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Foldable {
     /// The structure `book:` may hold. Every chapter it lists has the body
-    /// `chapter:{id}` and every note `note:{id}`, so a legacy reader opening one opens
-    /// the right document (a node whose body is named otherwise, a `node:` scene say,
-    /// would open an empty `chapter:`/`note:` document under its id).
+    /// `chapter:{id}` and every note `note:{id}` (or none yet), so a legacy reader
+    /// opening one opens the right document (a node whose body is named otherwise, a
+    /// `node:` scene say, would open an empty `chapter:`/`note:` document under its id).
     pub view: BookStructure,
     /// `id ("title"): why` for every live node `book:` cannot show: nested under a
     /// chapter, in another manuscript, or with a body a legacy id would not open.
@@ -606,7 +606,9 @@ pub fn foldable(project: &Project) -> Foldable {
     let body = |id: &str| tree.record(id).and_then(|r| r.body.clone());
     view.chapters.retain(|(id, _)| {
         let want = format!("chapter:{id}");
-        let ok = body(id).as_deref() == Some(want.as_str());
+        // No body at all opens as the empty document it is; only a body that names
+        // another document would open the wrong one.
+        let ok = body(id).is_none_or(|b| b == want);
         if !ok {
             hidden.insert(id.clone(), format!("a chapter whose body is {:?}, not {want}", body(id)));
         }
@@ -615,7 +617,7 @@ pub fn foldable(project: &Project) -> Foldable {
     let bad_notes: Vec<String> = view
         .note_titles
         .keys()
-        .filter(|id| body(id).as_deref() != Some(format!("note:{id}").as_str()))
+        .filter(|id| body(id).is_some_and(|b| b != format!("note:{id}")))
         .cloned()
         .collect();
     for bad in bad_notes {

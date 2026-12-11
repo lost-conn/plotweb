@@ -116,7 +116,7 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   treats a project as current only while `book:` is at the recorded heads.
 - **Rollback = fold-back (P4)**: a book with a project that is not project-backed (flag emptied
   at boot or in the `@file`) gets what `book:` can show of it (`projects::foldable`:
-  `legacy_view` less nodes whose body is not `chapter:{id}`/`note:{id}`) written into `book:`
+  `legacy_view` less nodes whose body names a document other than `chapter:{id}`/`note:{id}`) written into `book:`
   (only if it differs from the normalized `book:`) before `book:` is read or written, and the
   record moves. Nodes `book:` cannot show (nested under chapters, other manuscripts, unreadable
   locs, `node:` bodies) stay in the project only, named in a `FOLDED BACK ONLY PARTLY` line
