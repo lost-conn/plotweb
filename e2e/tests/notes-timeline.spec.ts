@@ -1,5 +1,5 @@
 import { test, expect, Page, CDPSession } from "@playwright/test";
-import { openNotesPane, registerNewUser } from "./helpers";
+import { expectExitWrite, isProjectBook, openNotesPane, registerNewUser } from "./helpers";
 
 /**
  * The notes timeline — entity lanes (notes revamp, card 5).
@@ -349,7 +349,9 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   await expect(mark(page, "Letter")).toHaveClass(/is-on/);
   await expect(page.locator(".note-drag-ghost")).toBeHidden();
   await expect(page.locator("#tl-drop")).not.toHaveClass(/is-armed/);
-  expect(writes.length).toBe(1);
+  // One write on a book served from `book:`; none at all on a project-backed one, whose
+  // dates travel in the project (the server read-back below is what shows it landed).
+  expect(writes.length).toBe((await isProjectBook(page, bookId)) ? 0 : 1);
 
   // On the server: a year-precision instant somewhere inside the drawn span.
   await expect
@@ -419,7 +421,7 @@ test("opening an event from the timeline saves the note being left", async ({ pa
   await expect(page.locator("#notes-timeline")).toBeVisible();
   await hit(page, "lane", "Vess").click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
-  expect(writes, "leaving must write the note").not.toEqual([]);
+  await expectExitWrite(page, bookId, writes, "leaving must write the note");
 
   // And it is on the server.
   await page.goto(`/book/${bookId}`);

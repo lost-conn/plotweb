@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { openNotesPane, registerNewUser } from "./helpers";
+import { expectExitWrite, openNotesPane, registerNewUser } from "./helpers";
 
 /**
  * The notes workspace surface — the outline (take E), the view switcher and the
@@ -290,7 +290,7 @@ test("opening a note from a tree row saves the note being left", async ({ page }
   await page.locator(".notes-tree .note-card-title", { hasText: "Vess" }).click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
 
-  expect(writes, "leaving via a tree row must write the note").not.toEqual([]);
+  await expectExitWrite(page, bookId, writes, "leaving via a tree row must write the note");
 
   // And it really is on the server, not just in this tab's model.
   await page.goto(`/book/${bookId}`);

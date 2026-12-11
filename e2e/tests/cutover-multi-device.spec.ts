@@ -6,6 +6,7 @@ import {
   deleteChapterFromPane,
   openChapter,
   registerNewUser,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -259,6 +260,10 @@ test("a chapter added on one device appears on another without reopening the boo
   const { username, password } = await registerNewUser(a.page);
   const bookId = await createBook(a.page, "Structure Novel");
   await addChapter(a.page, "Chapter One");
+  // On a project-backed book the chapter reaches the server with A's next project sync
+  // (a 1.5s debounce). B must open after that, or its first sight of the chapter is a
+  // poll (20s) away and the check below is about something else.
+  await serverChapterId(a.page, bookId, "Chapter One");
 
   const b = await openDevice(browser, baseURL!);
   await signIn(b.page, username, password);

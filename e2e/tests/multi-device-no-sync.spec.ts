@@ -1,5 +1,5 @@
 import { test, expect, Browser, Page } from "@playwright/test";
-import { addChapter, createBook, registerNewUser } from "./helpers";
+import { addChapter, createBook, registerNewUser, serverChapterId } from "./helpers";
 
 /**
  * A second device must learn about work done on the first — *without* sync.
@@ -100,6 +100,10 @@ test("a chapter added on one device appears in a book the other had already open
   await deviceB.goto(`/book/${bookId}`);
   await expect(deviceB.getByRole("button", { name: "Add chapter" }).first()).toBeVisible();
   await addChapter(deviceB, "Chapter Two");
+  // On a project-backed book "Chapter Two" is made on B and reaches the server with B's
+  // next project sync (a 1.5s debounce). The claim is that A learns it on reopening the
+  // book, so A reopens once the server has it.
+  await serverChapterId(deviceB, bookId, "Chapter Two");
 
   await deviceA.goto(`/book/${bookId}`);
   await expect(

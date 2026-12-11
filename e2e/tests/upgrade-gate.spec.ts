@@ -8,6 +8,7 @@ import {
   openSettings,
   registerNewUser,
   returnChrome,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -124,6 +125,9 @@ test.describe("on a cut-over server", () => {
     await openChapter(page, "One");
 
     await typeInEditor(page, "Before the gate.");
+    // A project-backed book's chapter reaches the server with the device's next project
+    // sync; `chapterContent` reads it from the server's list.
+    await serverChapterId(page, bookId, "One");
     await expect
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
       .toContain("Before the gate.");
@@ -172,6 +176,7 @@ test.describe("on a cut-over server", () => {
   }) => {
     // Phase P, P2: a project-backed book requires schema 2; this device plays a build
     // from before P3 (schema 1). What a P3 build does with it is `projects.spec.ts`.
+    test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips a book onto its project: not with every book flagged");
     test.setTimeout(180_000);
     projectOff();
 
@@ -242,6 +247,7 @@ test.describe("on a cut-over server", () => {
     await addChapter(page, "Beta");
     await openChapter(page, "Alpha");
     await typeInEditor(page, "Alpha before.");
+    await serverChapterId(page, bookId, "Alpha");
     await expect
       .poll(() => chapterContent(page.request, bookId, "Alpha"), { timeout: 30_000 })
       .toContain("Alpha before.");

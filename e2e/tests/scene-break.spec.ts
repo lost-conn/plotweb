@@ -5,6 +5,7 @@ import {
   openChapter,
   registerNewUser,
   returnChrome,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -103,11 +104,9 @@ test("scene break splits two paragraphs, survives a reload, and renders in the r
   // to "Saved" off an earlier, now-superseded autosave. Polling the chapter
   // GET directly confirms the *content* the server actually has, not just
   // that some save happened.
-  const listResp = await page.request.get(`/api/books/${bookId}/chapters`);
-  const chapterId = ((await listResp.json()) as Array<{ id: string; title: string }>).find(
-    (c) => c.title === "Chapter One",
-  )?.id;
-  expect(chapterId).toBeTruthy();
+  // On a project-backed book the chapter itself reaches the server with the device's
+  // next project sync, so its id is waited for too.
+  const chapterId = await serverChapterId(page, bookId, "Chapter One");
   await expect
     .poll(
       async () => {

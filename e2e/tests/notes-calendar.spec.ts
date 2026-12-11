@@ -1,5 +1,12 @@
 import { test, expect, Page } from "@playwright/test";
-import { createBook, createNote, openNotesPane, registerNewUser } from "./helpers";
+import {
+  createBook,
+  createNote,
+  expectExitWrite,
+  openNotesPane,
+  registerNewUser,
+  serverNotes,
+} from "./helpers";
 
 /**
  * A book's calendar, and a note's time typed through it (notes revamp, card 4).
@@ -216,7 +223,27 @@ test("an invented calendar: all five time states round-trip through the server a
     "Day",
     "Bell",
   ]);
-  const byTitle = new Map((await notesJson(page, bookId)).map((n) => [n.title, n]));
+  // On a project-backed book these dates reach the server with the device's next
+  // project sync (a 1.5s debounce after the last edit), so the server is read once it
+  // holds the last of them — Amberwork undated again — rather than mid-way.
+  let notes: Array<Record<string, any>> = [];
+  await expect
+    .poll(
+      async () => {
+        notes = await notesJson(page, bookId);
+        const n = (title: string) => notes.find((x) => x.title === title) ?? {};
+        return {
+          breach: !!n("The breach").span,
+          frost: !!n("The first frost").span,
+          exile: !!n("The exile").span,
+          parley: !!n("The parley").relative,
+          amberworkUndated: n("Amberwork").span == null,
+        };
+      },
+      { message: "the server holds every date set above", timeout: 15_000 },
+    )
+    .toEqual({ breach: true, frost: true, exile: true, parley: true, amberworkUndated: true });
+  const byTitle = new Map(notes.map((n) => [n.title, n]));
   const frost = byTitle.get("The first frost")!;
   expect(frost.span.approximate).toBe(true);
   expect(frost.span.start).toEqual({ tick: 1206 * YEAR + (3 * YEAR) / 4, precision: 1 });
@@ -280,7 +307,7 @@ test("the time field's calendar link is an exit that saves the note body", async
   await page.locator("#note-facet-when").click();
   await page.locator("#note-time-calendar").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
-  expect(writes, "leaving for the calendar must write the note").not.toEqual([]);
+  await expectExitWrite(page, bookId, writes, "leaving for the calendar must write the note");
 
   await page.goto(`/book/${bookId}`);
   await openNotesPane(page);
@@ -296,8 +323,11 @@ test("a span the local document has not heard of still shows, and one it holds s
   await createNote(page, "The siege");
   await createNote(page, "The parley");
   // The book has been opened, so its local `book:` document exists and was seeded
-  // with both notes undated.
-  const ids = new Map((await notesJson(page, bookId)).map((n) => [n.title, n.id as string]));
+  // with both notes undated. (On a project-backed book the notes were made on this
+  // device and reach the server with its next project sync: waited for.)
+  const ids = new Map(
+    (await serverNotes(page, bookId, ["The siege", "The parley"])).map((n) => [n.title, n.id as string]),
+  );
 
   // 1. Written over HTTP after the first open — another device, or a script.
   const put = await page.request.put(`/api/books/${bookId}/notes/${ids.get("The siege")}`, {
@@ -316,6 +346,8 @@ test("a span the local document has not heard of still shows, and one it holds s
 
   // 2. Dated on this device while the server refuses the write. The local document
   // holds it; a tree edit then refetches the note list, which has not heard of it.
+  // (A project-backed book sends no REST note write to refuse — the date travels in the
+  // project — so there this step only shows the date surviving the refetch and reload.)
   await page.route(`**/api/books/${bookId}/notes/${ids.get("The parley")}`, (route) =>
     route.request().method() === "PUT" ? route.abort() : route.continue(),
   );

@@ -73,3 +73,28 @@ file the server re-reads when it changes; absent (the default) means nothing is 
 banner and that the edit stays on the device (and off the server) across a reload, then
 deletes the file and reloads to prove the held edit reaches the server. Its Devices-list
 test runs in both modes; the hold test needs `npm run test:cutover`.
+
+## Projects mode (production's shape)
+
+```
+cd e2e && npm run test:projects     # PLOTWEB_E2E_CUTOVER=* PLOTWEB_E2E_PROJECTS=1 playwright test
+```
+
+Every book project-backed from birth (`PLOTWEB_PROJECTS_BOOKS=*`), as in production since
+the P4 flip; the whole suite runs. The config gives the specs' own REST requests the
+client header, since a project-backed book refuses an unlabelled REST write (426). The
+specs that flip books through the projects file skip themselves.
+
+Two things are different on a project-backed book, and a spec has to allow for both:
+
+- **Structure made in the UI reaches the server later.** "Add chapter" / "Add Note" make
+  the node on the device; the server hears of it with the next project sync, on a 1.5s
+  debounce. Reading it back over REST, or opening the book on a second device, must wait
+  for it: `serverChapterId` / `serverNotes`. Seed prose with `importChapters` (or
+  `seedLongChapter`), not "Add chapter" plus a body PUT: once sync owns a body the server
+  drops a REST body write.
+- **No REST note or chapter writes.** Bodies persist per keystroke and sync; titles,
+  facets and links go into the project. A spec that counts REST PUTs to prove a save
+  happened uses `expectExitWrite` (none on a project book) and reads the result back.
+
+`isProjectBook` tells the two apart from the book itself.

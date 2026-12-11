@@ -7,7 +7,8 @@
     "test": "playwright test",
     "test:headed": "playwright test --headed",
     "report": "playwright show-report",
-    "test:cutover": "PLOTWEB_E2E_CUTOVER=* playwright test cutover-sync cutover-multi-device cutover-degraded-save cutover-inline-atoms sync-gate upgrade-gate projects project-cards"
+    "test:cutover": "PLOTWEB_E2E_CUTOVER=* playwright test cutover-sync cutover-multi-device cutover-degraded-save cutover-inline-atoms sync-gate upgrade-gate projects project-cards",
+    "test:projects": "PLOTWEB_E2E_CUTOVER=* PLOTWEB_E2E_PROJECTS=1 playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.0"

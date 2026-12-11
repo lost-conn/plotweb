@@ -1,6 +1,29 @@
 import { defineConfig, devices } from "@playwright/test";
 
 /**
+ * `npm run test:projects` (every book project-backed, as in production since the P4
+ * flip): a project-backed book refuses a REST write from a client that does not say
+ * which schema it speaks (426, phase P). The browser always says (`client_id.rs`), but
+ * the specs' own REST seeding (`page.request`, `request`) carries no such header. Give
+ * those requests the current client's header, and only those: they are made by this
+ * Node process, while the pages' requests go through the browser and keep their own
+ * header (device id, and the schema test hook). A request that sets the header itself
+ * keeps it.
+ */
+if (process.env.PLOTWEB_E2E_PROJECTS) {
+  const harness = "schema=3; version=e2e; platform=test; device=e2e-harness";
+  // The module object itself (an `import * as` would patch a copy).
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const http = require("http");
+  const request = http.request;
+  http.request = function (this: unknown, ...args: unknown[]) {
+    const req = request.apply(this, args);
+    if (!req.getHeader("x-plotweb-client")) req.setHeader("x-plotweb-client", harness);
+    return req;
+  };
+}
+
+/**
  * PlotWeb e2e config.
  *
  * Playwright owns the server lifecycle via `webServer`: it runs the launch
