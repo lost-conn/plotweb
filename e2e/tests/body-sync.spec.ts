@@ -41,7 +41,7 @@ test("body sync: a chapter edit on one device reaches another", async ({ browser
   const deviceB = await openDevice(browser, baseURL!);
   await login(deviceB, username, password);
   await deviceB.getByText("Sync Novel", { exact: true }).first().click();
-  await expect(deviceB).toHaveURL(/\/book\/[0-9a-f-]{36}/);
+  await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
   await openChapter(deviceB, "Chapter One");
   await expect(deviceB.locator("#editor-main")).toContainText("Written on device A.");
 
@@ -86,7 +86,7 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
   const deviceB = await openDevice(browser, baseURL!);
   await login(deviceB, username, password);
   await deviceB.getByText("Sweep Novel", { exact: true }).first().click();
-  await expect(deviceB).toHaveURL(/\/book\/[0-9a-f-]{36}/);
+  await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
   await openChapter(deviceB, "Front Matter");
 
   // A writes into the chapter B has never seen, and syncs it.

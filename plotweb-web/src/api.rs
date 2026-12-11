@@ -23,7 +23,7 @@ pub struct ApiError {
 /// too old for that book, which is now held exactly as a sync 426 holds it (phase P;
 /// the banner says so). An edit is in this device's store meanwhile, so an autosave
 /// counts it as saved on this device rather than failed.
-pub const HELD_MESSAGE: &str = "This book needs a newer PlotWeb. Update to keep syncing.";
+pub const HELD_MESSAGE: &str = "This project needs a newer PlotWeb. Update to keep syncing.";
 
 impl ApiError {
     /// Whether this is the 426 hold ([`HELD_MESSAGE`]).

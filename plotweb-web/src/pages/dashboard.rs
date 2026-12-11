@@ -1,7 +1,7 @@
 use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-use plotweb_common::{Book, CreateBookRequest, SharedBook};
+use plotweb_common::{Book, CreateBookRequest, ManuscriptSummary, SharedBook};
 
 use crate::api;
 use crate::components::book_jacket::{BOOK_JACKET_CSS, BookJacket};
@@ -88,6 +88,60 @@ const DASHBOARD_CSS: &str = r#"
     height: 252px;
 }
 
+/* Project card (phase P, P6): a project with one manuscript reads exactly like the
+   book card it replaced (title, words and chapters, edited); one with several lists
+   them, each with its words and a hairline bar against the longest; one with none
+   says so. The footer counts manuscripts and notes. */
+.bk-meta-empty {
+    font-style: italic;
+}
+
+.bk-mss {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 4px;
+}
+
+.bk-ms {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-text);
+}
+
+.bk-ms-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bk-ms-words {
+    color: var(--rinch-color-dimmed);
+    font-variant-numeric: tabular-nums;
+}
+
+.bk-ms-bar {
+    grid-column: 1 / -1;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--pw-hairline);
+    overflow: hidden;
+}
+
+.bk-ms-bar > i {
+    display: block;
+    height: 100%;
+    background: var(--rinch-color-teal-6);
+}
+
+.bk-meta-foot {
+    font-size: var(--pw-text-2xs);
+    color: var(--rinch-color-dimmed);
+    margin-top: 4px;
+}
+
 .shelf-rule {
     display: flex;
     align-items: center;
@@ -139,8 +193,15 @@ const DASHBOARD_CSS: &str = r#"
     .bk, .bk-new {
         width: 140px;
     }
-    .bk-jacket {
+    /* Scoped to the shelf card (`.bk .bk-jacket`) so it outranks BOOK_JACKET_CSS's
+       180px `.bk-jacket`, whose <style> comes after this one: a bare `.bk-jacket`
+       here lost on source order, so phone jackets stayed 180px in a 140px card and
+       overlapped their neighbours. */
+    .bk .bk-jacket {
         width: 140px;
+        height: 196px;
+    }
+    .bk-new {
         height: 196px;
     }
     .bk-meta-title {
@@ -164,6 +225,99 @@ fn format_book_stats(word_count: Option<u64>, chapter_count: Option<i64>) -> Str
     let words = word_count.map(format_word_count).unwrap_or_else(|| "0".to_string());
     let chapters = chapter_count.unwrap_or(0);
     format!("{words} words · {chapters} chapters")
+}
+
+/// "2 manuscripts · 8 notes" — a project card's footer (phase P, P6). The notes half
+/// is left out when the count is unknown (a list built offline, an older server)
+/// rather than shown as a made-up zero.
+fn format_project_footer(manuscripts: usize, notes: Option<u64>) -> String {
+    let ms = format!("{manuscripts} manuscript{}", if manuscripts == 1 { "" } else { "s" });
+    match notes {
+        Some(n) => format!("{ms} \u{b7} {n} note{}", if n == 1 { "" } else { "s" }),
+        None => ms,
+    }
+}
+
+/// A card's footer, or none when the server did not list the project's manuscripts (a
+/// list built offline, an older server): the card then shows the book line alone
+/// rather than inventing "1 manuscript".
+fn project_footer(book: &Book) -> Option<String> {
+    book.manuscripts
+        .as_ref()
+        .map(|manuscripts| format_project_footer(manuscripts.len(), book.note_count))
+}
+
+/// Everything a project card shows between its title and "edited …": its manuscripts
+/// ([`card_manuscripts`]) and, when known, the footer ([`project_footer`]).
+fn card_details(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
+    let manuscripts = card_manuscripts(__scope, book);
+    match project_footer(book) {
+        Some(footer) => rsx! {
+            div { class: "bk-meta-body",
+                {manuscripts}
+                div { class: "bk-meta-foot", {footer} }
+            }
+        },
+        None => rsx! {
+            div { class: "bk-meta-body", {manuscripts} }
+        },
+    }
+}
+
+/// One manuscript row of a several-manuscript card: its title, its words, and its
+/// bar's width as a percentage of the longest manuscript's (at least a sliver for a
+/// non-empty one, so a short story beside a novel still shows).
+fn manuscript_row(m: &ManuscriptSummary, longest: u64) -> (String, String, u32) {
+    let words = format!("{} words", format_word_count(m.word_count));
+    let pct = if longest == 0 || m.word_count == 0 {
+        0
+    } else {
+        ((m.word_count as f64 / longest as f64) * 100.0).round().clamp(2.0, 100.0) as u32
+    };
+    (m.title.clone(), words, pct)
+}
+
+/// What a project card shows under its title, for the manuscripts it has.
+///
+/// One manuscript (every project until P9) is today's book card line, word for word
+/// ("51.8k words · 12 chapters"). Several are listed one per row. None is the
+/// mockup's empty state (a project can have none only from P9 on; it must not crash).
+fn card_manuscripts(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
+    let manuscripts = book.card_manuscripts();
+    match manuscripts.len() {
+        0 => rsx! {
+            div { class: "bk-meta-stats bk-meta-empty", "No manuscript yet" }
+        },
+        1 => {
+            let stats = format_book_stats(book.word_count, book.chapter_count);
+            rsx! { div { class: "bk-meta-stats", {stats} } }
+        }
+        _ => {
+            let longest = manuscripts.iter().map(|m| m.word_count).max().unwrap_or(0);
+            let rows: Vec<(String, String, String, u32)> = manuscripts
+                .iter()
+                .map(|m| {
+                    let (title, words, pct) = manuscript_row(m, longest);
+                    (m.id.clone(), title, words, pct)
+                })
+                .collect();
+            rsx! {
+                div { class: "bk-mss",
+                    for row in rows.clone() {
+                        div {
+                            key: row.0.clone(),
+                            class: "bk-ms",
+                            span { class: "bk-ms-title", {row.1.clone()} }
+                            span { class: "bk-ms-words", {row.2.clone()} }
+                            div { class: "bk-ms-bar",
+                                i { style: format!("width: {}%;", row.3) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// "3 chapters unread" — omitted entirely (see the `if` around the call site)
@@ -328,7 +482,7 @@ pub fn dashboard_page() -> NodeHandle {
 
     let open_book = move |id: String| {
         move || {
-            router::navigate(Route::Book(id.clone()));
+            router::navigate(Route::Project(id.clone()));
         }
     };
 
@@ -424,13 +578,13 @@ pub fn dashboard_page() -> NodeHandle {
             div { class: "dash-body",
                 if store.books.get().is_empty() {
                     div { class: "dash-empty",
-                        Text { size: "lg", color: "dimmed", "No books yet" }
+                        Text { size: "lg", color: "dimmed", "No projects yet" }
                         Space { h: "sm" }
-                        Text { size: "sm", color: "dimmed", "Create your first book to get started" }
+                        Text { size: "sm", color: "dimmed", "Create your first project to get started" }
                         Space { h: "lg" }
                         Button {
                             onclick: open_modal,
-                            "New Book"
+                            "New project"
                         }
                     }
                 }
@@ -460,9 +614,7 @@ pub fn dashboard_page() -> NodeHandle {
 
                                 div { class: "bk-meta",
                                     div { class: "bk-meta-title", {book.title.clone()} }
-                                    div { class: "bk-meta-stats",
-                                        {format_book_stats(book.word_count, book.chapter_count)}
-                                    }
+                                    {card_details(__scope, &book)}
                                     div { class: "bk-meta-edited",
                                         {format!("edited {}", relative_time(&book.updated_at, crate::platform::now_epoch_secs()))}
                                     }
@@ -476,7 +628,7 @@ pub fn dashboard_page() -> NodeHandle {
                             dashed: true,
                             onclick: open_modal,
                             {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                            Text { size: "sm", "New book" }
+                            Text { size: "sm", "New project" }
                         }
                     }
                 }
@@ -519,11 +671,11 @@ pub fn dashboard_page() -> NodeHandle {
             Modal {
                 opened_fn: move || show_modal.get(),
                 onclose: move || show_modal.set(false),
-                title: "Create New Book",
+                title: "New project",
 
                 TextInput {
                     label: "Title",
-                    placeholder: "Book title",
+                    placeholder: "Project title",
                     value_fn: move || new_title.get(),
                     oninput: move |v: String| new_title.set(v),
                     onsubmit: create_book,
@@ -531,7 +683,7 @@ pub fn dashboard_page() -> NodeHandle {
                 Space { h: "md" }
                 Textarea {
                     label: "Description",
-                    placeholder: "What's this book about?",
+                    placeholder: "What's this project about?",
                     value_fn: move || new_desc.get(),
                     oninput: move |v: String| new_desc.set(v),
                 }
@@ -568,7 +720,9 @@ pub fn dashboard_page() -> NodeHandle {
                             .unwrap_or_default()
                     }}
                 }
-                div { class: "bk-delete-confirm-warning", "This cannot be undone." }
+                div { class: "bk-delete-confirm-warning",
+                    "Its manuscript and notes are deleted with it. This cannot be undone."
+                }
                 Space { h: "lg" }
                 Group {
                     justify: "flex-end",
@@ -585,6 +739,60 @@ pub fn dashboard_page() -> NodeHandle {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod project_card_tests {
+    use super::*;
+
+    fn book(json: serde_json::Value) -> Book {
+        let mut base = serde_json::json!({
+            "id": "b", "title": "Ashfall", "description": "", "created_at": "", "updated_at": "",
+            "chapter_count": 12, "word_count": 51800, "font_settings": null,
+        });
+        base.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn a_one_manuscript_project_reads_as_the_book_card_did() {
+        let b = book(serde_json::json!({
+            "manuscripts": [{ "id": "b", "title": "Ashfall", "word_count": 51800 }],
+            "note_count": 61,
+        }));
+        assert_eq!(b.card_manuscripts().len(), 1);
+        assert_eq!(format_book_stats(b.word_count, b.chapter_count), "51.8k words \u{b7} 12 chapters");
+        assert_eq!(project_footer(&b).as_deref(), Some("1 manuscript \u{b7} 61 notes"));
+    }
+
+    #[test]
+    fn an_older_server_or_an_offline_list_shows_the_book_line_without_a_footer() {
+        let b = book(serde_json::json!({}));
+        let ms = b.card_manuscripts();
+        assert_eq!((ms.len(), ms[0].word_count), (1, 51800));
+        // No footer: the card does not invent "1 manuscript" it was never told.
+        assert_eq!(project_footer(&b), None);
+        let b = book(serde_json::json!({ "manuscripts": [{ "id": "b", "title": "Ashfall", "word_count": 51800 }] }));
+        assert_eq!(project_footer(&b).as_deref(), Some("1 manuscript"));
+    }
+
+    #[test]
+    fn footers_count_manuscripts_and_notes() {
+        assert_eq!(format_project_footer(0, Some(34)), "0 manuscripts \u{b7} 34 notes");
+        assert_eq!(format_project_footer(2, Some(1)), "2 manuscripts \u{b7} 1 note");
+        assert_eq!(format_project_footer(4, Some(0)), "4 manuscripts \u{b7} 0 notes");
+    }
+
+    #[test]
+    fn manuscript_rows_show_words_and_a_bar_against_the_longest() {
+        let m = |words| ManuscriptSummary { id: "m".into(), title: "Tidewater".into(), word_count: words };
+        assert_eq!(manuscript_row(&m(6910), 18840), ("Tidewater".into(), "6.9k words".into(), 37));
+        assert_eq!(manuscript_row(&m(18840), 18840).2, 100);
+        // A short story beside a novel still shows a sliver; an empty one shows none.
+        assert_eq!(manuscript_row(&m(10), 88400).2, 2);
+        assert_eq!(manuscript_row(&m(0), 88400).2, 0);
+        assert_eq!(manuscript_row(&m(0), 0).2, 0);
     }
 }
 

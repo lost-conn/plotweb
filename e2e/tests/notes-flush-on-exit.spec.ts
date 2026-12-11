@@ -188,7 +188,7 @@ test("leaving the book for the dashboard saves the note", async ({ page }) => {
   const text = "Note text that must survive walking out to the dashboard.";
   const { bookId, writes } = await typeIntoFreshNote(page, "Dashboard Exit", text);
 
-  await page.locator('.ws-tools .tool[data-tip="All books"]').click();
+  await page.locator('.ws-tools .tool[data-tip="All projects"]').click();
   await expect(page).toHaveURL(/\/$/);
 
   expect(writes, "leaving for the dashboard must write the note").not.toEqual([]);

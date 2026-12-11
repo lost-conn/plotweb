@@ -342,14 +342,14 @@ fn format_date(ts: &str) -> String {
 /// made is no longer reachable by it, so it is simply left out of the list.
 fn scope_label(book_ids: &Option<Vec<String>>, books: &[Book]) -> String {
     let Some(ids) = book_ids else {
-        return "All books".to_string();
+        return "All projects".to_string();
     };
     let titles: Vec<String> = ids
         .iter()
         .filter_map(|id| books.iter().find(|b| &b.id == id).map(|b| b.title.clone()))
         .collect();
     if titles.is_empty() {
-        "No books (they have been deleted)".to_string()
+        "No projects (they have been deleted)".to_string()
     } else {
         titles.join(", ")
     }
@@ -462,7 +462,7 @@ fn desktop_app_section(__scope: &mut RenderScope) -> NodeHandle {
         div { class: "settings-section",
             h2 { class: "settings-h", "Desktop app" }
             p { class: "settings-lede",
-                "PlotWeb also runs as an app on Windows and Linux. Sign in with this same account; your books stay in sync, and the app keeps a copy on your computer."
+                "PlotWeb also runs as an app on Windows and Linux. Sign in with this same account; your projects stay in sync, and the app keeps a copy on your computer."
             }
             div { class: "desktop-dl",
                 for os in order.clone() {
@@ -501,7 +501,7 @@ fn this_app_section(__scope: &mut RenderScope) -> NodeHandle {
             h2 { class: "settings-h", "Desktop app" }
             p { class: "settings-lede",
                 {format!(
-                    "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your books stay on this computer and sync again once you sign in.",
+                    "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your projects stay on this computer and sync again once you sign in.",
                     crate::client_id::VERSION,
                     crate::client_id::schema(),
                 )}
@@ -660,7 +660,7 @@ pub fn settings_page() -> NodeHandle {
                 .map(|b| b.id.clone())
                 .collect();
             if chosen.is_empty() {
-                form_error.set(Some("Tick at least one book, or allow all books.".into()));
+                form_error.set(Some("Tick at least one project, or allow all projects.".into()));
                 return;
             }
             Some(chosen)
@@ -742,7 +742,7 @@ pub fn settings_page() -> NodeHandle {
                     div { class: "settings-section devices-section",
                         h2 { class: "settings-h", "Devices" }
                         p { class: "settings-lede",
-                            "Every device that has synced with this account, and the version of PlotWeb it last used. Some updates change how books are stored and need every device on the new version first; this is where you check. Forget a device you no longer use; one still in use reappears the next time it syncs."
+                            "Every device that has synced with this account, and the version of PlotWeb it last used. Some updates change how projects are stored and need every device on the new version first; this is where you check. Forget a device you no longer use; one still in use reappears the next time it syncs."
                         }
 
                         div { class: "settings-rule",
@@ -799,7 +799,7 @@ pub fn settings_page() -> NodeHandle {
                     div { class: "settings-section",
                     h2 { class: "settings-h", "Agent access" }
                     p { class: "settings-lede",
-                        "Access tokens let an AI assistant read your books, organise your notes and leave review comments. They can never edit your manuscript. Give each assistant its own token, and revoke it when you stop using it."
+                        "Access tokens let an AI assistant read your projects, organise your notes and leave review comments. They can never edit your manuscript. Give each assistant its own token, and revoke it when you stop using it."
                     }
 
                     if let Some(raw) = revealed.get() {
@@ -891,8 +891,8 @@ pub fn settings_page() -> NodeHandle {
                             onsubmit: create,
                         }
                         Switch {
-                            label: "All books",
-                            description: "Include every book you have now and any you create later.",
+                            label: "All projects",
+                            description: "Include every project you have now and any you create later.",
                             checked_fn: move || all_books.get(),
                             onchange: move || all_books.update(|v| *v = !*v),
                         }
@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn scope_names_books_or_says_all() {
         let books = vec![book("a", "Alpha"), book("b", "Beta")];
-        assert_eq!(scope_label(&None, &books), "All books");
+        assert_eq!(scope_label(&None, &books), "All projects");
         assert_eq!(scope_label(&Some(vec!["b".into()]), &books), "Beta");
         assert_eq!(
             scope_label(&Some(vec!["a".into(), "gone".into(), "b".into()]), &books),
@@ -988,7 +988,7 @@ mod tests {
         );
         assert_eq!(
             scope_label(&Some(vec!["gone".into()]), &books),
-            "No books (they have been deleted)"
+            "No projects (they have been deleted)"
         );
     }
     #[test]

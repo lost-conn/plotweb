@@ -820,7 +820,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 div {
                     class: "tl-order",
                     id: "tl-rule",
-                    title: "How a nested event is drawn against the event it is in \u{2014} set in the book's Calendar",
+                    title: "How a nested event is drawn against the event it is in \u{2014} set in the project's Calendar",
                     // Leaves the timeline for the calendar pane: an exit, which
                     // `open_calendar` flushes.
                     onclick: move || super::calendar::open_calendar(state, store),

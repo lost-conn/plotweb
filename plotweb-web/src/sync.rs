@@ -1242,13 +1242,13 @@ pub(crate) fn rollback_notice(
 
 /// The book was moved back on the server while this device held project changes.
 pub(crate) const ROLLBACK_UNSENT_NOTICE: &str =
-    "This book was moved back to its earlier format on the server. Changes this device made \
+    "This project was moved back to its earlier format on the server. Changes this device made \
      to its chapters or notes since it moved are kept on this device, but cannot sync until \
      it moves forward again.";
 
 /// The book was moved back on the server; this device has nothing unsent.
 pub(crate) const ROLLBACK_NOTICE: &str =
-    "This book was moved back to its earlier format on the server. Reload it before changing \
+    "This project was moved back to its earlier format on the server. Reload it before changing \
      its chapters or notes.";
 
 // ── The upgrade hold (phase P, P0) ───────────────────────────────────────────

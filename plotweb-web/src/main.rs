@@ -64,7 +64,7 @@ fn app() -> NodeHandle {
 
     // The account's custom spellcheck words, brought up the moment there *is* an
     // account — on the session check at startup, and again after a login or a
-    // register. Deliberately not on the dashboard: opening `/book/{id}` directly (a
+    // register. Deliberately not on the dashboard: opening `/project/{id}` directly (a
     // bookmark, a reload while writing) never renders the dashboard, and an
     // author's own words have to survive that. `enter_user` is idempotent, so
     // re-running it on any `current_user` change is free.

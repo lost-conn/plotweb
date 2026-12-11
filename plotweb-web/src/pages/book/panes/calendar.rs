@@ -205,7 +205,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     Title { order: 3, "Calendar" }
                 }
                 p { class: "calendar-lede",
-                    "A base unit and the units it divides into. Every date in this book's notes is read through it; nothing needs setting up for an ordinary contemporary calendar."
+                    "A base unit and the units it divides into. Every date in this project's notes is read through it; nothing needs setting up for an ordinary contemporary calendar."
                 }
 
                 label { class: "cal-field calendar-name",

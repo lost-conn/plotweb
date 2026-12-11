@@ -243,7 +243,7 @@ pub fn edit_structure(book_id: &str, f: impl FnOnce(&mut BookStructure) -> Resul
     let Some(before) = project_view(book_id) else {
         if structure_of(book_id) == Some(Structure::Waiting) {
             notice(
-                "This book has moved to a new format and has not finished loading on this \
+                "This project has moved to a new format and has not finished loading on this \
                  device; connect to the internet and reload before changing its chapters or \
                  notes.",
             );
@@ -359,7 +359,7 @@ pub(crate) fn notice(text: impl Into<String>) {
 
 /// The line a refused structure edit shows.
 pub(crate) const CONFLICT_NOTICE: &str =
-    "That change could not be made: the book changed on another device (a sync conflict). \
+    "That change could not be made: the project changed on another device (a sync conflict). \
      Try again after it has synced.";
 
 thread_local! {
@@ -596,7 +596,7 @@ fn with_book(book_id: &str, f: impl FnOnce(&mut AutoCommit)) {
                     &materialize_book_structure(&state.doc.save()).unwrap_or_default(),
                 );
                 Edit::Refused(
-                    "This book has moved to a new format and has not finished loading on this \
+                    "This project has moved to a new format and has not finished loading on this \
                      device; connect to the internet and reload before changing its chapters \
                      or notes."
                         .to_string(),
@@ -741,7 +741,7 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                             n => format!(" (and {} more)", n - 1),
                         };
                         notice(format!(
-                            "Some changes to this book's chapters or notes could not be synced and \
+                            "Some changes to this project's chapters or notes could not be synced and \
                              were left out: {first}{more}. Everything else was kept, and this \
                              device keeps a copy of how it was."
                         ));
@@ -752,8 +752,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                     *project = fresh;
                     // Never silent.
                     notice(
-                        "Some changes to this book's chapters or notes could not be synced (the \
-                         book changed on another device) and were set aside; this device keeps a \
+                        "Some changes to this project's chapters or notes could not be synced (the \
+                         project changed on another device) and were set aside; this device keeps a \
                          copy. Try them again now that it has synced.",
                     );
                 }
@@ -934,7 +934,7 @@ pub(crate) fn skip_existing_adds(
     for (id, title) in re_added {
         after.chapters.retain(|(c, _)| c != &id);
         skipped.push(format!(
-            "the chapter \"{title}\" is already in this book (or its trash), so it was not added again"
+            "the chapter \"{title}\" is already in this project (or its trash), so it was not added again"
         ));
     }
     let re_added: Vec<(String, String)> = after
@@ -945,7 +945,7 @@ pub(crate) fn skip_existing_adds(
         .collect();
     for (id, title) in re_added {
         skipped.push(format!(
-            "the note \"{title}\" is already in this book (or its trash), so it was not added again"
+            "the note \"{title}\" is already in this project (or its trash), so it was not added again"
         ));
         skipped.extend(drop_note(after, &id));
     }
@@ -2392,6 +2392,8 @@ mod tests {
             calendar: None,
             span_rule: None,
             model: Default::default(),
+            manuscripts: None,
+            note_count: None,
         }
     }
 

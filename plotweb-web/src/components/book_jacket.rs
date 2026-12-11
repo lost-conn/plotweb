@@ -145,6 +145,11 @@ pub const BOOK_JACKET_CSS: &str = r#"
     letter-spacing: .14em;
     text-transform: uppercase;
     color: var(--rinch-color-placeholder);
+    /* A long name (one unbroken word, e.g. a username) ends in "…" inside the plate's
+       hairline instead of running out of the jacket (the 140px phone jacket). */
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .bk-cover {

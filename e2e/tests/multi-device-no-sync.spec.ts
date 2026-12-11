@@ -32,12 +32,12 @@ async function signIn(page: Page, username: string, password: string) {
 
 /** Create a book from a dashboard that already has one.
  *
- * The shared `createBook` helper clicks a `button` labelled "New Book", which only
- * exists in the empty state; once there are books the control is a dashed `Card`
- * tile instead (`class: "bk-new"`, `dashboard.rs`), labelled "New book". */
+ * The shared `createBook` helper clicks a `button` labelled "New project", which only
+ * exists in the empty state; once there are projects the control is a dashed `Card`
+ * tile instead (`class: "bk-new"`, `dashboard.rs`), labelled "New project". */
 async function createSecondBook(page: Page, title: string) {
   await page.locator(".bk-new").click();
-  await page.locator("input[placeholder='Book title']").fill(title);
+  await page.locator("input[placeholder='Project title']").fill(title);
   await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();
   await expect(page.getByText(title, { exact: true }).first()).toBeVisible();
 }

@@ -22,16 +22,16 @@ test("create a scoped token, use it once, revoke it", async ({ page }) => {
   await registerNewUser(page);
   const alphaId = await createBook(page, "Alpha manuscript");
   await page.goto("/");
-  // With a book on the shelf, "New Book" becomes the shelf's "New book" tile.
+  // With a project on the shelf, "New project" becomes the shelf's "New project" tile.
   await page.locator(".bk-new").click();
-  await page.locator("input[placeholder='Book title']").fill("Beta manuscript");
+  await page.locator("input[placeholder='Project title']").fill("Beta manuscript");
   await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();
   await expect(page.locator(".bk-meta-title", { hasText: "Beta manuscript" })).toBeVisible();
 
   await openSettings(page);
   await expect(page.getByText("No tokens yet.")).toBeVisible();
 
-  // Scope it to Alpha only: switch "All books" off and tick one book.
+  // Scope it to Alpha only: switch "All projects" off and tick one project.
   await page.locator("input[placeholder='e.g. Claude on my laptop']").fill("Claude on my laptop");
   await page.locator(".token-form .rinch-switch__input").click();
   await expect(page.locator(".token-form .rinch-switch")).not.toHaveClass(/rinch-switch--checked/);

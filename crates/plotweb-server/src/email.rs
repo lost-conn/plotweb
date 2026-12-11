@@ -81,7 +81,7 @@ impl EmailService {
         book_id: &str,
     ) {
         let subject = format!("New feedback on \"{}\"", book_title);
-        let link = format!("{}/book/{}", self.app_url, book_id);
+        let link = project_link(&self.app_url, book_id);
         let html = format!(
             r#"<p><strong>{reader_name}</strong> left feedback on chapter "<strong>{chapter_title}</strong>" in <em>{book_title}</em>:</p>
 <blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{comment}</blockquote>
@@ -100,7 +100,7 @@ impl EmailService {
         book_id: &str,
     ) {
         let subject = format!("{} replied to feedback on \"{}\"", reader_name, book_title);
-        let link = format!("{}/book/{}", self.app_url, book_id);
+        let link = project_link(&self.app_url, book_id);
         let html = format!(
             r#"<p><strong>{reader_name}</strong> replied to feedback on <em>{book_title}</em>:</p>
 <blockquote style="border-left: 3px solid #ccc; padding-left: 12px; color: #555;">{reply_content}</blockquote>
@@ -126,5 +126,22 @@ impl EmailService {
 <p><a href="{link}">View in PlotWeb</a></p>"#
         );
         self.send_email(to, &subject, &html).await;
+    }
+}
+
+/// The author's link to a project in the app (phase P, P6: `/project/{id}`; the old
+/// `/book/{id}` still opens it, so links in emails already sent keep working).
+fn project_link(app_url: &str, book_id: &str) -> String {
+    format!("{app_url}/project/{book_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn emails_link_to_the_project() {
+        assert_eq!(
+            super::project_link("https://pw.example", "b1"),
+            "https://pw.example/project/b1"
+        );
     }
 }

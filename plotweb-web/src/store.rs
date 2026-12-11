@@ -114,7 +114,11 @@ pub enum Route {
     Dashboard,
     /// Account settings (`/settings`) — currently agent access tokens.
     Settings,
-    Book(String),
+    /// A project (phase P, P6), by its id (the book id: the REST API keeps `/api/books`).
+    /// A one-manuscript project — every project until P9 — opens straight into its
+    /// manuscript, exactly as a book did. `/project/{id}`; the old `/book/{id}` still
+    /// opens it (bookmarks) and is rewritten to the new path once the session is checked.
+    Project(String),
     Reader(String),
     /// Author "preview as reader" for a book (by book_id), using the improved
     /// paginated reader without feedback/progress persistence.
@@ -135,7 +139,7 @@ impl Route {
             Route::Register => "/register".into(),
             Route::ForgotPassword => "/forgot-password".into(),
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
-            Route::Book(id) => format!("/book/{}", id),
+            Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
             Route::ReaderPreview(book_id) => format!("/preview/{}", book_id),
             Route::ThemePreview => "/theme".into(),
@@ -163,12 +167,15 @@ impl Route {
                     Route::ResetPassword(token.to_string())
                 }
             }
-            _ if path.starts_with("/book/") => {
-                let id = &path[6..];
+            _ if path.starts_with("/project/") || path.starts_with("/book/") => {
+                let id = path
+                    .strip_prefix("/project/")
+                    .or_else(|| path.strip_prefix("/book/"))
+                    .unwrap_or_default();
                 if id.is_empty() {
                     Route::Dashboard
                 } else {
-                    Route::Book(id.to_string())
+                    Route::Project(id.to_string())
                 }
             }
             _ if path.starts_with("/read/") => {
@@ -189,5 +196,22 @@ impl Route {
             }
             _ => Route::Dashboard,
         }
+    }
+}
+
+#[cfg(test)]
+mod route_paths {
+    use super::Route;
+
+    #[test]
+    fn a_project_has_its_own_path_and_the_old_book_path_still_opens_it() {
+        let id = "0b5c47aa-1f3a-4b33-9c00-000000000001";
+        assert_eq!(Route::Project(id.into()).to_path(), format!("/project/{id}"));
+        assert_eq!(Route::from_path(&format!("/project/{id}")), Route::Project(id.into()));
+        assert_eq!(Route::from_path(&format!("/project/{id}/")), Route::Project(id.into()));
+        // Bookmarks from before P6.
+        assert_eq!(Route::from_path(&format!("/book/{id}")), Route::Project(id.into()));
+        assert_eq!(Route::from_path("/project/"), Route::Dashboard);
+        assert_eq!(Route::from_path("/book/"), Route::Dashboard);
     }
 }

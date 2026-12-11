@@ -364,7 +364,7 @@ fn rescue_label(store: &AppStore, doc_id: &str) -> String {
         return format!("a note ({})", &id[..id.len().min(8)]);
     }
     if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
-        return "a book's chapters and notes".to_string();
+        return "a project's chapters and notes".to_string();
     }
     doc_id.to_string()
 }
@@ -572,7 +572,7 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                             return String::new();
                         };
                         if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
-                            return "This device's chapters and notes for the book, as they were \
+                            return "This device's chapters and notes for the project, as they were \
                                     when its changes could not be synced. Redo what is missing."
                                 .to_string();
                         }
@@ -716,7 +716,7 @@ fn sync_off_banner() -> NodeHandle {
     rsx! {
         div {
             style: "background: #4A3B22; color: #FFF4DF; padding: 8px 16px; font-size: 13px; display: flex; align-items: center; gap: 10px;",
-            span { "This book syncs, and sync is switched off on this device — anything you write here stays on this device until it is turned back on." }
+            span { "This project syncs, and sync is switched off on this device — anything you write here stays on this device until it is turned back on." }
         }
     }
 }
@@ -729,7 +729,7 @@ pub(crate) fn upgrade_message(unsent: usize) -> String {
         1 => "unsent changes to 1 document are kept on this device.".to_string(),
         n => format!("unsent changes to {n} documents are kept on this device."),
     };
-    format!("This book needs a newer PlotWeb. Update to keep syncing \u{2014} {kept}")
+    format!("This project needs a newer PlotWeb. Update to keep syncing \u{2014} {kept}")
 }
 
 /// Shown while the open book is held for an upgrade (`sync`'s upgrade hold): the
@@ -868,7 +868,7 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
                         {crate::pages::settings::settings_page(__scope)}
                     },
-                    Route::Book(_id) => div {
+                    Route::Project(_id) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::book::book_page(__scope, _id)}
@@ -897,7 +897,7 @@ mod upgrade_banner_text {
     #[test]
     fn it_says_update_and_that_the_work_is_kept() {
         let one = upgrade_message(1);
-        assert!(one.starts_with("This book needs a newer PlotWeb. Update to keep syncing"));
+        assert!(one.starts_with("This project needs a newer PlotWeb. Update to keep syncing"));
         assert!(one.contains("unsent changes to 1 document are kept on this device"), "{one}");
         assert!(upgrade_message(3).contains("3 documents"));
         assert!(upgrade_message(0).contains("kept on this device"));

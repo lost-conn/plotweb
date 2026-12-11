@@ -277,7 +277,7 @@ fn replay(
             give_up(book_id, token, false);
             if crate::sync::label_has_unsent(&label) {
                 crate::local_book::notice(
-                    "Changes this device made to this book's chapters or notes before the \
+                    "Changes this device made to this project's chapters or notes before the \
                      update could not be carried over; they are kept on this device.",
                 );
             }
@@ -338,8 +338,8 @@ fn replay(
                     log::warn!("replay {label}: refused: {why}");
                     give_up(book_id, token, false);
                     crate::local_book::notice(
-                        "Changes this device made to this book's chapters or notes before the \
-                         update could not be replayed (the book changed elsewhere); they are \
+                        "Changes this device made to this project's chapters or notes before the \
+                         update could not be replayed (the project changed elsewhere); they are \
                          kept on this device and will be tried again.",
                     );
                 }
