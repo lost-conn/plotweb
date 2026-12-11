@@ -27,6 +27,11 @@ pub struct ManuscriptView {
     /// The manuscript's level stack (heading levels come from it).
     pub levels: Vec<String>,
     pub tree: Tree,
+    /// The tree holds the book's chapters only: a `book:`-served book a migration
+    /// refuses is read without its notes ([`Self::of_book`]'s fallback), so the tree
+    /// says nothing about them and a caller counting notes must ask the book itself.
+    /// False for a project and for every book a migration accepts.
+    pub notes_left_out: bool,
 }
 
 impl ManuscriptView {
@@ -45,6 +50,7 @@ impl ManuscriptView {
             manuscript,
             levels: settings.levels,
             tree,
+            notes_left_out: false,
         }
     }
 
@@ -57,8 +63,8 @@ impl ManuscriptView {
     /// reading surface loses anything. Refused only when even the chapters cannot be
     /// held (an empty or reserved chapter id, or one equal to the book's).
     pub fn of_book(book_id: &str, book: &BookStructure) -> Result<ManuscriptView, MigrationRefusal> {
-        let normalized = match normalize_book(book, book_id) {
-            Ok((normalized, _)) => normalized,
+        let (normalized, notes_left_out) = match normalize_book(book, book_id) {
+            Ok((normalized, _)) => (normalized, false),
             Err(_) => {
                 let chapters_only = BookStructure {
                     chapters: book.chapters.clone(),
@@ -71,7 +77,7 @@ impl ManuscriptView {
                     span_rule: book.span_rule.clone(),
                     ..BookStructure::default()
                 };
-                normalize_book(&chapters_only, book_id)?.0
+                (normalize_book(&chapters_only, book_id)?.0, true)
             }
         };
         let manuscript = NodeId::from(book_id);
@@ -92,6 +98,7 @@ impl ManuscriptView {
             manuscript: Some(manuscript),
             levels,
             tree: tree::materialize(records),
+            notes_left_out,
         })
     }
 

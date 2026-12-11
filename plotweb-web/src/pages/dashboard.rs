@@ -193,8 +193,15 @@ const DASHBOARD_CSS: &str = r#"
     .bk, .bk-new {
         width: 140px;
     }
-    .bk-jacket {
+    /* Scoped to the shelf card (`.bk .bk-jacket`) so it outranks BOOK_JACKET_CSS's
+       180px `.bk-jacket`, whose <style> comes after this one: a bare `.bk-jacket`
+       here lost on source order, so phone jackets stayed 180px in a 140px card and
+       overlapped their neighbours. */
+    .bk .bk-jacket {
         width: 140px;
+        height: 196px;
+    }
+    .bk-new {
         height: 196px;
     }
     .bk-meta-title {
@@ -228,6 +235,32 @@ fn format_project_footer(manuscripts: usize, notes: Option<u64>) -> String {
     match notes {
         Some(n) => format!("{ms} \u{b7} {n} note{}", if n == 1 { "" } else { "s" }),
         None => ms,
+    }
+}
+
+/// A card's footer, or none when the server did not list the project's manuscripts (a
+/// list built offline, an older server): the card then shows the book line alone
+/// rather than inventing "1 manuscript".
+fn project_footer(book: &Book) -> Option<String> {
+    book.manuscripts
+        .as_ref()
+        .map(|manuscripts| format_project_footer(manuscripts.len(), book.note_count))
+}
+
+/// Everything a project card shows between its title and "edited …": its manuscripts
+/// ([`card_manuscripts`]) and, when known, the footer ([`project_footer`]).
+fn card_details(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
+    let manuscripts = card_manuscripts(__scope, book);
+    match project_footer(book) {
+        Some(footer) => rsx! {
+            div { class: "bk-meta-body",
+                {manuscripts}
+                div { class: "bk-meta-foot", {footer} }
+            }
+        },
+        None => rsx! {
+            div { class: "bk-meta-body", {manuscripts} }
+        },
     }
 }
 
@@ -581,10 +614,7 @@ pub fn dashboard_page() -> NodeHandle {
 
                                 div { class: "bk-meta",
                                     div { class: "bk-meta-title", {book.title.clone()} }
-                                    {card_manuscripts(__scope, &book)}
-                                    div { class: "bk-meta-foot",
-                                        {format_project_footer(book.card_manuscripts().len(), book.note_count)}
-                                    }
+                                    {card_details(__scope, &book)}
                                     div { class: "bk-meta-edited",
                                         {format!("edited {}", relative_time(&book.updated_at, crate::platform::now_epoch_secs()))}
                                     }
@@ -733,15 +763,18 @@ mod project_card_tests {
         }));
         assert_eq!(b.card_manuscripts().len(), 1);
         assert_eq!(format_book_stats(b.word_count, b.chapter_count), "51.8k words \u{b7} 12 chapters");
-        assert_eq!(format_project_footer(1, b.note_count), "1 manuscript \u{b7} 61 notes");
+        assert_eq!(project_footer(&b).as_deref(), Some("1 manuscript \u{b7} 61 notes"));
     }
 
     #[test]
-    fn an_older_server_or_an_offline_list_is_one_manuscript_without_a_note_count() {
+    fn an_older_server_or_an_offline_list_shows_the_book_line_without_a_footer() {
         let b = book(serde_json::json!({}));
         let ms = b.card_manuscripts();
         assert_eq!((ms.len(), ms[0].word_count), (1, 51800));
-        assert_eq!(format_project_footer(ms.len(), b.note_count), "1 manuscript");
+        // No footer: the card does not invent "1 manuscript" it was never told.
+        assert_eq!(project_footer(&b), None);
+        let b = book(serde_json::json!({ "manuscripts": [{ "id": "b", "title": "Ashfall", "word_count": 51800 }] }));
+        assert_eq!(project_footer(&b).as_deref(), Some("1 manuscript"));
     }
 
     #[test]

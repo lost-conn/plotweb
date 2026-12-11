@@ -703,8 +703,9 @@ fn one_manuscript(id: &str, title: &str, word_count: u64) -> Option<Vec<Manuscri
 ///
 /// A `book:`-served book's tree is the one its project would have ([`ManuscriptView`]):
 /// one manuscript, its root the book's id. Notes are the live nodes under the notes
-/// root, recovered orphans included (they are shown there); a book whose notes its tree
-/// could not hold (a migration refusal, read chapters only) counts its legacy notes.
+/// root, recovered orphans included (they are shown there); a `book:`-served book whose
+/// notes its tree could not hold (a migration refusal, read chapters only:
+/// `ManuscriptView::notes_left_out`) counts its legacy notes.
 ///
 /// [`ManuscriptView`]: plotweb_crdt::project::ManuscriptView
 fn project_card(
@@ -743,6 +744,8 @@ fn project_card(
                 .is_some_and(|root| root.as_str() == plotweb_common::tree::NOTES_ROOT)
         })
         .count();
-    let notes = if notes == 0 { read.structure.note_titles.len() } else { notes };
+    // A tree read chapters-only (a refused migration) holds no notes at all: the book's
+    // own note list is the count, never a guess from an empty tree.
+    let notes = if view.notes_left_out { read.structure.note_titles.len() } else { notes };
     (manuscripts, notes as u64)
 }

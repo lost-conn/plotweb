@@ -1974,6 +1974,11 @@ fn a_book_a_migration_refuses_is_read_by_its_chapters() {
     let view = ManuscriptView::of_book(BOOK, &b).unwrap();
     let ids: Vec<String> = view.sections().into_iter().map(|s| s.id.0).collect();
     assert_eq!(ids, ["c1", "c2", "c3", "n3"]);
+    // And says so: its notes are not in the tree (P6's card counts them from the book).
+    assert!(view.notes_left_out);
+    assert!(!view.tree.live_nodes().any(|p| view.tree.root_of(p.record.id.as_str())
+        .is_some_and(|r| r.as_str() == plotweb_common::tree::NOTES_ROOT)));
+    assert!(!ManuscriptView::of_book(BOOK, &book()).unwrap().notes_left_out);
     // Nothing can hold a chapter with a reserved id.
     let mut b = book();
     b.chapters.push(("~trash".into(), "x".into()));

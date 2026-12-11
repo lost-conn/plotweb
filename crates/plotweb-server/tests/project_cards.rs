@@ -194,6 +194,48 @@ async fn every_manuscript_is_listed_and_a_project_with_none_still_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_whose_notes_were_all_deleted_counts_none() {
+    let (mut app, book, _) = flat_book(true).await;
+    let notes = app.get(&format!("/api/books/{book}/notes")).await;
+    let roots: Vec<String> = notes.json["tree"]["root_order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    edit_project(&app, &book, |p| {
+        for id in &roots {
+            p.delete_subtree(&NodeId::new(id.as_str())).unwrap();
+        }
+    });
+    let b = card(&mut app, &book).await;
+    assert_eq!(b["note_count"].as_u64(), Some(0), "{b}");
+    assert_eq!(b["manuscripts"][0]["word_count"].as_u64(), Some(5), "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_its_tree_reads_chapters_only_counts_its_own_notes() {
+    // A damaged `book:`-served book a migration refuses (a chapter id that is also a
+    // note) is read by its chapters alone; its notes are counted from the book itself.
+    let (mut app, book, chapters) = flat_book(false).await;
+    let dup = chapters[0].clone();
+    common::edit_structure_as_device(&app, &book, move |s| {
+        s.note_titles.insert(dup.clone(), "Also a note".into());
+        s.root_order.push(dup);
+        Ok::<_, String>(Vec::new())
+    });
+    let structure = common::canonical_structure(&app, &book);
+    assert_eq!(structure.note_titles.len(), 3);
+    assert!(plotweb_crdt::project::project_from_book(&book, &structure).is_err(), "a migration refuses it");
+    let view = plotweb_crdt::project::ManuscriptView::of_book(&book, &structure).unwrap();
+    assert!(view.notes_left_out);
+
+    let b = card(&mut app, &book).await;
+    assert_eq!(b["note_count"].as_u64(), Some(3), "{b}");
+    assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Card Book", "word_count": 5 }]), "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_book_before_cutover_is_one_manuscript_with_its_notes_counted() {
     // Git live, nothing cut over (local development; every production book is cut over).
     let mut app = TestApp::new().await;
