@@ -566,3 +566,22 @@ goes away with the notes Tree view.
 *Recommendation: (a)* in P7c, reusing `notes_filter.rs` as is. The filter is how a large
 notes tree stays usable, and (b) would take that away from the place notes are opened.
 Filtering the manuscript is a different feature (scene card status and POV, P8).
+
+## 8. Decisions (the author, 2026-12-11)
+
+1. **Level stack (Q1): leave it.** Migrated books keep `["Chapter"]`; nothing is rewritten on the
+   first nest. The author sets each manuscript's level stack themselves, so P7 must make the
+   stack editable (manuscript view) and reachable from the binder; a nest beyond the stack gets
+   `default_role` as the tree defines it, and the binder should make that visible rather than
+   silently surprising (e.g. a hint pointing at the level stack).
+2. **Editor (Q2): by role, and plan to merge the editors.** A node with a role (chapter, scene,
+   part, a cut scene) opens in the manuscript editor wherever it sits; a role-less note keeps the
+   note editor (sigils, facets). A **merged editor** is planned as its own slice after P7 (not in
+   P7); P7 must not entrench the split further than it is today.
+3. **Delete (Q3): trash + Undo toast.** Collapsed Trash section at the bottom of the binder with
+   Restore and drag-out; delete is immediate with an Undo toast, no confirm dialog.
+4. **Old panes (Q4): removed in P7d.** The per-book switch is the trial period.
+5. **Card "edited …" (Q5): notes count.** Any body the project names (not the trash) moves it;
+   the card's word count stays the manuscript's.
+6. **Notes filter (Q6): top of the binder's Notes section**, notes only, ancestors kept visible,
+   Timeline shares the filter state; reuse `notes_filter.rs`.
