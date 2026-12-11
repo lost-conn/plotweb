@@ -8,8 +8,9 @@
 //! seconds behind a book someone is writing in), pinned links from the commit hash in
 //! `BetaLink.pinned_commit`. Git is going away (F6), so:
 //!
-//! - **Live** links read the canonical store through the same paths the author's own
-//!   views use (`list_chapters_inner`, `get_chapter_inner`, the canonical structure).
+//! - **Live** links read the canonical store through the manuscript walk every reading
+//!   surface shares (`crate::manuscript`, phase P, P5): the included sections in tree
+//!   order, which for a flat book are exactly its chapters (`list_chapters_inner`).
 //! - **Pinned** links read a **frozen copy**: the whole reader-facing book (title,
 //!   description, typography, cover, every chapter's title, position and body) written
 //!   once, when the pin is made, under `_frozen/beta/{link_id}` in the canonical store.
@@ -21,6 +22,8 @@
 //! A new pin's `pinned_commit` is the SHA-256 of its frozen copy (40 hex characters,
 //! the width of a commit hash), so the author's "Pinned: abc1234" badge keeps working
 //! and still identifies the version.
+
+use std::collections::BTreeMap;
 
 use plotweb_common::{Chapter, FontSettings};
 use serde::{Deserialize, Serialize};
@@ -48,19 +51,35 @@ pub struct ReaderBook {
     pub cover_image: Option<String>,
     /// In reading order; `sort_order` is each chapter's position.
     pub chapters: Vec<Chapter>,
+    /// What a reader's chapter limit counts a section as, where that is not its
+    /// `sort_order` (phase P, P5: [`crate::manuscript::Part::limit`], for a section
+    /// of a nested manuscript or one after an excluded chapter). Empty for a flat book
+    /// and for every copy frozen before P5 (all flat).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, i64>,
 }
 
 impl ReaderBook {
+    /// What a reader's chapter limit counts `chapter` as.
+    pub fn limit_of(&self, chapter: &Chapter) -> i64 {
+        self.limits.get(&chapter.id).copied().unwrap_or(chapter.sort_order)
+    }
+
     /// The chapters a reader limited to `max_chapter_index` may open, in order.
     pub fn accessible(&self, max_chapter_index: Option<i64>) -> Vec<&Chapter> {
         let mut chapters: Vec<&Chapter> = self
             .chapters
             .iter()
-            .filter(|c| max_chapter_index.is_none_or(|max| c.sort_order <= max))
+            .filter(|c| within(self.limit_of(c), max_chapter_index))
             .collect();
         chapters.sort_by_key(|c| c.sort_order);
         chapters
     }
+}
+
+/// Whether a section a reader's limit counts as `limit` is within `max_chapter_index`.
+pub fn within(limit: i64, max_chapter_index: Option<i64>) -> bool {
+    max_chapter_index.is_none_or(|max| limit <= max)
 }
 
 fn frozen_key(link_id: &str) -> String {
@@ -72,11 +91,22 @@ fn frozen_key(link_id: &str) -> String {
 pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderBook>, String> {
     // A chapter that cannot be read fails the view (and refuses a pin) rather than
     // showing the reader, or freezing, a blank chapter (phase F, F6).
-    let chapters = crate::routes::chapters::list_chapters_inner(state, book_id).await?;
-    Ok(live_book_with(state, book_id, chapters).await)
+    let parts = crate::manuscript::parts(state, book_id).await?;
+    let limits = parts
+        .iter()
+        .filter(|p| p.limit != p.chapter.sort_order)
+        .map(|p| (p.chapter.id.clone(), p.limit))
+        .collect();
+    let chapters = parts.into_iter().map(|p| p.chapter).collect();
+    Ok(live_book_with(state, book_id, chapters, limits).await)
 }
 
-async fn live_book_with(state: &AppState, book_id: &str, chapters: Vec<Chapter>) -> Option<ReaderBook> {
+async fn live_book_with(
+    state: &AppState,
+    book_id: &str,
+    chapters: Vec<Chapter>,
+    limits: BTreeMap<String, i64>,
+) -> Option<ReaderBook> {
     let (title, description, font_settings, cover_image) =
         match crate::routes::cutover_structure(state, book_id).await {
             Some(s) => {
@@ -103,6 +133,7 @@ async fn live_book_with(state: &AppState, book_id: &str, chapters: Vec<Chapter>)
         font_settings,
         cover_image,
         chapters,
+        limits,
     })
 }
 
@@ -135,6 +166,7 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         font_settings: book.font_settings,
         cover_image: book.cover_image,
         chapters,
+        limits: BTreeMap::new(),
     })
 }
 
@@ -230,20 +262,25 @@ pub async fn reader_book(
 }
 
 /// One chapter as the reader behind a link sees it, without reading every body for a
-/// live link.
+/// live link, with what a reader's chapter limit counts it as ([`within`]).
 pub async fn reader_chapter(
     state: &AppState,
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
     chapter_id: &str,
-) -> Result<Option<Chapter>, String> {
+) -> Result<Option<(Chapter, i64)>, String> {
     if pinned.is_none_or(|p| p.is_empty()) {
-        return crate::routes::chapters::get_chapter_inner(state, book_id, chapter_id).await;
+        // Its place (`sort_order`) is its place in the manuscript's reading order, as
+        // in the live book; its limit, its top-level node's place in the chapter list.
+        return Ok(crate::manuscript::part(state, book_id, chapter_id)
+            .await?
+            .map(|p| (p.chapter, p.limit)));
     }
-    Ok(reader_book(state, book_id, link_id, pinned)
-        .await?
-        .and_then(|b| b.chapters.into_iter().find(|c| c.id == chapter_id)))
+    Ok(reader_book(state, book_id, link_id, pinned).await?.and_then(|b| {
+        let limit = b.chapters.iter().find(|c| c.id == chapter_id).map(|c| b.limit_of(c))?;
+        b.chapters.into_iter().find(|c| c.id == chapter_id).map(|c| (c, limit))
+    }))
 }
 
 /// Counts from one conversion pass, for the boot log and tests.

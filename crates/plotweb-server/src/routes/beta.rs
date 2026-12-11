@@ -458,11 +458,9 @@ pub async fn reader_chapter(
     };
 
     match ch_result {
-        Some(ch) => {
-            if let Some(max) = max_chapter_index {
-                if ch.sort_order > max {
-                    return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
-                }
+        Some((ch, limit)) => {
+            if !crate::beta_frozen::within(limit, max_chapter_index) {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
             }
 
             // Rewrite image URLs so beta readers can access them via their token
@@ -508,7 +506,7 @@ async fn reader_can_access_chapter(
     )
     .await;
     match ch {
-        Ok(Some(ch)) => max_chapter_index.map(|max| ch.sort_order <= max).unwrap_or(true),
+        Ok(Some((_, limit))) => crate::beta_frozen::within(limit, max_chapter_index),
         _ => false,
     }
 }
@@ -723,18 +721,16 @@ pub async fn reader_create_feedback(
         &req.chapter_id,
     )
     .await;
-    let chapter = match ch_result {
-        Ok(Some(ch)) => ch,
+    let (chapter, limit) = match ch_result {
+        Ok(Some(found)) => found,
         Err(e) => {
             eprintln!("[beta] {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "this chapter could not be read" })));
         }
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     };
-    if let Some(max) = max_chapter_index {
-        if chapter.sort_order > max {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
-        }
+    if !crate::beta_frozen::within(limit, max_chapter_index) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
     }
     let chapter_title = chapter.title.clone();
 

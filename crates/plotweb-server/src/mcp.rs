@@ -11,7 +11,15 @@
 //! Write manuscript prose. That is a product principle, and it is enforced the
 //! simplest way there is: **no tool here writes chapter content or titles, reorders
 //! chapters, deletes anything, or touches tokens.** `tests/mcp.rs` asserts the exact
-//! tool list, so adding one fails CI and has to be argued for. Note *bodies* are also
+//! tool list, so adding one fails CI and has to be argued for.
+//!
+//! Since phase P (P5) the ban is **anything inside a manuscript**, checked on the
+//! book's tree before every write ([`plotweb_common::tree::agent_may`]): no rename,
+//! body or move of an included node, no move or create that would make a node
+//! included, no toggling `excluded`. Notes outside every manuscript stay writable as
+//! before. The read tools walk the same tree (`crate::manuscript`): included sections
+//! in reading order, so nested scenes and `node:` bodies are read, searched and counted,
+//! and nothing excluded, trashed or recovered ever is. Note *bodies* are also
 //! out of reach after creation — see [`PlotwebMcp::update_note`] — because for a
 //! cut-over book the sync engine is the only writer of a body, and a REST-shaped write
 //! there is silently dropped (see `routes::notes::update_note_inner`).
@@ -61,8 +69,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use plotweb_common::tree::{agent_may, AgentEdit, NOTES_ROOT};
+
 use crate::rhype::quote;
-use crate::routes::{beta, chapters, notes};
+use crate::routes::{beta, notes};
 use crate::token_auth::TokenAuth;
 use crate::AppState;
 
@@ -364,13 +374,28 @@ fn check_len(what: &str, value: &str, max: usize) -> Result<(), CallToolResult> 
     Ok(())
 }
 
-/// A chapter as the tools see it: served content (canonical for a cut-over book),
-/// as plain-text blocks.
+/// A section of the manuscript as the tools see it (a chapter of a flat book): served
+/// content (canonical for a cut-over book), as plain-text blocks.
 struct ChapterText {
     id: String,
     title: String,
     blocks: Vec<TextBlock>,
     word_count: u64,
+    /// Edges below the manuscript root (1 for a chapter).
+    depth: usize,
+}
+
+/// How a section's stored text reads when it is not editor JSON. A chapter's own body
+/// is Markdown, as the chapter tools always read it. Any other body is never branched
+/// on by its name: legacy HTML (a note's, moved into the manuscript) starts with a tag,
+/// anything else is read as Markdown.
+fn legacy_format(part: &crate::manuscript::Part) -> Legacy {
+    let own = part.body.as_deref() == Some(format!("chapter:{}", part.chapter.id).as_str());
+    if !own && part.chapter.content.trim_start().starts_with('<') {
+        Legacy::Html
+    } else {
+        Legacy::Markdown
+    }
 }
 
 /// Case-insensitive substring search over `haystack`, returning the char offsets
@@ -455,25 +480,79 @@ impl PlotwebMcp {
         }
     }
 
-    /// Every chapter of a book, in order, with its served body as plain text.
+    /// Every included section of a book's manuscript, in reading order, with its
+    /// served body as plain text (a flat book: its chapters).
     async fn manuscript(&self, book_id: &str) -> Result<Vec<ChapterText>, CallToolResult> {
-        let listed = chapters::list_chapters_inner(&self.state, book_id)
+        let listed = crate::manuscript::parts(&self.state, book_id)
             .await
             .map_err(|e| {
-                eprintln!("[mcp] list chapters for {book_id}: {e}");
+                eprintln!("[mcp] read the manuscript of {book_id}: {e}");
                 tool_error("could not read the book's chapters")
             })?;
-        // `list_chapters_inner` already serves a cut-over book's bodies from the
+        // The manuscript walk already serves a cut-over book's bodies from the
         // canonical store (F3); this only splits them into text blocks.
         Ok(listed
             .into_iter()
-            .map(|ch| ChapterText {
-                word_count: ch.word_count,
-                blocks: text::text_blocks(&ch.content, Legacy::Markdown),
-                id: ch.id,
-                title: ch.title,
+            .map(|part| ChapterText {
+                word_count: part.chapter.word_count,
+                blocks: text::text_blocks(&part.chapter.content, legacy_format(&part)),
+                depth: part.depth,
+                id: part.chapter.id,
+                title: part.chapter.title,
             })
             .collect())
+    }
+
+    /// One included section (a chapter of a flat book), or the tool's answer.
+    async fn section(
+        &self,
+        book_id: &str,
+        id: &str,
+        what: &str,
+    ) -> Result<crate::manuscript::Part, CallToolResult> {
+        match crate::manuscript::part(&self.state, book_id, id).await {
+            Ok(Some(part)) => Ok(part),
+            Ok(None) => Err(tool_error("chapter not found")),
+            Err(e) => {
+                eprintln!("[mcp] {what}: {e}");
+                Err(tool_error("this chapter's stored text could not be read"))
+            }
+        }
+    }
+
+    /// The agent rule ([`agent_may`]) for one write, on the book's tree.
+    async fn allowed(&self, book_id: &str, edit: AgentEdit<'_>) -> Result<(), CallToolResult> {
+        self.allowed_by(book_id, |tree| agent_may(tree, edit)).await
+    }
+
+    /// The agent rule, as `check` applies it to one read of the book's tree. It
+    /// **fails closed**: a cut-over book whose tree cannot be read (a store error, an
+    /// unreadable project) refuses every write. A book with no tree at all (not cut
+    /// over, or no structure document yet) has only notes for these tools to reach,
+    /// which the callers' own checks already confine them to.
+    ///
+    /// The check reads the tree, then the write runs through the notes routes, which
+    /// take the book's structure lock themselves: an author's edit landing in between
+    /// (making the target parent part of a manuscript, say) is not seen by the check.
+    /// That window is the one any two writers to the notes tree share, and the most it
+    /// lets through is a note filed where the author has just made things count, in
+    /// the author's own tree; closing it would mean running the notes routes under
+    /// this check's lock.
+    async fn allowed_by(
+        &self,
+        book_id: &str,
+        check: impl FnOnce(&plotweb_common::tree::Tree) -> Result<(), plotweb_common::tree::AgentRefusal>,
+    ) -> Result<(), CallToolResult> {
+        match crate::manuscript::read_checked(&self.state, book_id).await {
+            Ok(Some(read)) => check(&read.view.tree).map_err(|refusal| tool_error(refusal.to_string())),
+            Ok(None) => Ok(()),
+            Err(e) => {
+                eprintln!("[mcp] book {book_id}: the write rule cannot read the tree: {e}");
+                Err(tool_error(
+                    "this book's structure could not be read just now, so nothing was changed; try again",
+                ))
+            }
+        }
     }
 
     /// Validate a facets patch against the book's notes and turn it into the REST
@@ -616,10 +695,17 @@ impl PlotwebMcp {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
+        // A nested section also says how deep it sits (a flat book has none).
         let chapters: Vec<Value> = manuscript
             .iter()
             .enumerate()
-            .map(|(i, c)| json!({ "id": c.id, "title": c.title, "position": i, "word_count": c.word_count }))
+            .map(|(i, c)| {
+                let mut entry = json!({ "id": c.id, "title": c.title, "position": i, "word_count": c.word_count });
+                if c.depth != 1 {
+                    entry["depth"] = json!(c.depth);
+                }
+                entry
+            })
             .collect();
 
         let notes = match notes::list_notes_checked(&self.state, &p.book_id).await {
@@ -683,15 +769,12 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let ch = match chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await {
-            Ok(Some(ch)) => ch,
-            Ok(None) => return Ok(tool_error("chapter not found")),
-            Err(e) => {
-                eprintln!("[mcp] read_chapter: {e}");
-                return Ok(tool_error("this chapter's stored text could not be read"));
-            }
+        let part = match self.section(&p.book_id, &p.chapter_id, "read_chapter").await {
+            Ok(part) => part,
+            Err(e) => return Ok(e),
         };
-        let body = text::readable_text(&ch.content, Legacy::Markdown);
+        let body = text::readable_text(&part.chapter.content, legacy_format(&part));
+        let ch = part.chapter;
         let meta = json!({
             "id": ch.id,
             "title": ch.title,
@@ -879,6 +962,10 @@ impl PlotwebMcp {
                 return Ok(tool_error("parent_id is not a note in this book"));
             }
         }
+        let parent = p.parent_id.as_deref().unwrap_or(NOTES_ROOT);
+        if let Err(e) = self.allowed(&p.book_id, AgentEdit::Create { parent }).await {
+            return Ok(e);
+        }
         let facets = match Self::facets_patch(p.facets.unwrap_or_default(), None, &existing) {
             Ok(f) => f,
             Err(e) => return Ok(e),
@@ -997,6 +1084,41 @@ impl PlotwebMcp {
             ));
         }
 
+        // Nothing inside a manuscript (P5), checked on one read of the tree before
+        // anything is written.
+        let node = p.note_id.as_str();
+        let renaming = req.title.is_some();
+        let facets = req.color.is_some()
+            || req.span.is_some()
+            || req.relative.is_some()
+            || req.is_entity.is_some()
+            || req.event_parent.is_some()
+            || req.pinned.is_some();
+        let check = self
+            .allowed_by(&p.book_id, |tree| {
+                if renaming {
+                    agent_may(tree, AgentEdit::Rename { node })?;
+                }
+                if moving {
+                    let parent = match &p.parent_id {
+                        Some(Some(id)) => id.as_str(),
+                        Some(None) => NOTES_ROOT,
+                        // Same parent: a move among its siblings, under whatever holds
+                        // it now.
+                        None => tree.parent(node).map_or(NOTES_ROOT, |p| p.as_str()),
+                    };
+                    agent_may(tree, AgentEdit::Move { node, parent })?;
+                }
+                if facets {
+                    agent_may(tree, AgentEdit::SetFacets { node })?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(e) = check {
+            return Ok(e);
+        }
+
         if moving {
             let Some((current_parent, current_index)) =
                 self.tree_position(&p.book_id, &p.note_id).await
@@ -1093,18 +1215,15 @@ impl PlotwebMcp {
         if let Err(e) = check_len("quote", &quote_text, MAX_QUOTE_CHARS) {
             return Ok(e);
         }
-        let ch = match chapters::get_chapter_inner(&self.state, &p.book_id, &p.chapter_id).await {
-            Ok(Some(ch)) => ch,
-            Ok(None) => return Ok(tool_error("chapter not found")),
-            Err(e) => {
-                eprintln!("[mcp] add_review_comment: {e}");
-                return Ok(tool_error("this chapter's stored text could not be read"));
-            }
+        let part = match self.section(&p.book_id, &p.chapter_id, "add_review_comment").await {
+            Ok(part) => part,
+            Err(e) => return Ok(e),
         };
+        let blocks = text::text_blocks(&part.chapter.content, legacy_format(&part));
+        let ch = part.chapter;
 
         // Find the passage: inside one block first (the usual case), then across block
         // boundaries the way the rail does — blocks joined by a single space.
-        let blocks = text::text_blocks(&ch.content, Legacy::Markdown);
         let normalized: Vec<String> = blocks.iter().map(|b| normalize_ws(&b.text)).collect();
         let containing = normalized.iter().position(|b| b.contains(&quote_text)).or_else(|| {
             let joined = normalized.join(" ");
@@ -1166,7 +1285,7 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let titles: HashMap<String, String> = chapters::list_chapters_inner(&self.state, &p.book_id)
+        let titles: HashMap<String, String> = crate::manuscript::chapters(&self.state, &p.book_id)
             .await
             .unwrap_or_default()
             .into_iter()

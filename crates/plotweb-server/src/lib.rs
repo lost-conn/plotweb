@@ -18,6 +18,7 @@ pub mod doc_times;
 pub mod email;
 pub mod f6;
 pub mod line_diff;
+pub mod manuscript;
 pub mod mcp;
 pub mod mirror;
 pub mod owners;
@@ -413,6 +414,10 @@ pub fn api_router(state: AppState) -> Router {
         .route(
             "/api/books/{book_id}/history/{commit}/chapters/{id}",
             get(routes::history::get_chapter),
+        )
+        .route(
+            "/api/books/{book_id}/history/{commit}/aside",
+            get(routes::history::list_aside),
         )
         .route(
             "/api/books/{book_id}/history/{commit}/restore",

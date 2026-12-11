@@ -585,11 +585,7 @@ async fn a_device_edit_waiting_on_a_restore_is_never_lost() {
         let state = state.clone();
         let (book, ch) = (book.clone(), ch.clone());
         async move {
-            let target = vec![checkpoint::RestoreChapter {
-                id: ch,
-                title: "One".into(),
-                content: first_text,
-            }];
+            let target = vec![checkpoint::RestoreChapter::chapter(ch, "One".into(), first_text)];
             checkpoint::restore(&state, &book, target, "first").await
         }
     });
@@ -628,11 +624,7 @@ async fn a_chapter_added_during_a_restore_is_not_dropped() {
         let state = state.clone();
         let (book, ch) = (book.clone(), ch.clone());
         async move {
-            let target = vec![checkpoint::RestoreChapter {
-                id: ch,
-                title: "One".into(),
-                content: first_text,
-            }];
+            let target = vec![checkpoint::RestoreChapter::chapter(ch, "One".into(), first_text)];
             checkpoint::restore(&state, &book, target, "first").await
         }
     });

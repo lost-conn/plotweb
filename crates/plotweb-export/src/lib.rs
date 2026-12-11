@@ -68,11 +68,36 @@ pub enum ExportError {
     Render(String),
 }
 
-/// A single chapter to render, already in book order.
+/// One section of the manuscript to render, already in reading order (phase P, P5:
+/// the manuscript tree walked title -> body -> children). A flat book's sections are
+/// its chapters, each at level 1 with a body, which renders exactly as chapters always
+/// did.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportChapter {
     pub title: String,
-    /// Raw stored Markdown (HTML entities not yet decoded).
-    pub content: String,
+    /// Raw stored content (HTML entities not yet decoded); `None` for a section with no
+    /// body of its own (a part that only holds chapters), which prints its heading only.
+    pub content: Option<String>,
+    /// Heading level from the section's role: 1 for a chapter of a flat book, deeper
+    /// for nested sections (capped at 6). 0: no heading at all (the manuscript root's
+    /// own body, whose title is the book's).
+    pub level: u8,
+}
+
+impl ExportChapter {
+    /// A top-level chapter with a body: what every section of a flat book is.
+    pub fn chapter(title: impl Into<String>, content: impl Into<String>) -> Self {
+        ExportChapter {
+            title: title.into(),
+            content: Some(content.into()),
+            level: 1,
+        }
+    }
+}
+
+/// The heading level a format prints for `level` (1-6).
+pub(crate) fn capped_level(level: u8) -> usize {
+    level.clamp(1, 6) as usize
 }
 
 /// Everything an exporter needs about the book being exported.

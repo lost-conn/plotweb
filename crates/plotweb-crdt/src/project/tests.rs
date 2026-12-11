@@ -1908,3 +1908,341 @@ fn deleting_a_note_never_takes_a_child_added_elsewhere() {
     }
     assert!(view.root_order.contains(&"n-theirs".to_string()), "{:?}", view.root_order);
 }
+
+// ── The reading view (P5) ───────────────────────────────────────────────────
+
+fn section_list(view: &ManuscriptView) -> Vec<(String, usize, usize, Option<String>)> {
+    view.sections()
+        .into_iter()
+        .map(|s| {
+            let body = view.body(s.id.as_str()).map(str::to_string);
+            (s.id.0, s.depth, s.heading, body)
+        })
+        .collect()
+}
+
+/// A `book:`-served book reads exactly as its project would: same tree, same sections.
+#[test]
+fn a_book_and_its_project_read_the_same() {
+    let shapes: Vec<BookStructure> = vec![
+        book(),
+        BookStructure::default(),
+        BookStructure {
+            chapters: vec![("only".into(), "Only".into())],
+            ..BookStructure::default()
+        },
+        {
+            let mut b = book();
+            b.chapters.clear();
+            b
+        },
+        {
+            // Damaged but repairable: a chapter listed twice keeps its first listing.
+            let mut b = book();
+            b.chapters.push(("c1".into(), "Opening".into()));
+            b
+        },
+    ];
+    for b in shapes {
+        let from_book = ManuscriptView::of_book(BOOK, &b).unwrap();
+        let mut project = project_from_book(BOOK, &b).unwrap().project;
+        let project = reload(&mut project);
+        let from_project = ManuscriptView::of_project(&project);
+        assert_eq!(from_book.tree, from_project.tree, "{b:?}");
+        assert_eq!(from_book.meta, from_project.meta);
+        assert_eq!(from_book.levels, from_project.levels);
+        assert_eq!(from_book.font_settings_json, from_project.font_settings_json);
+        assert_eq!(section_list(&from_book), section_list(&from_project));
+        assert!(from_book.is_flat() && from_project.is_flat());
+        // A flat book's sections are its chapters, in order, at level 1, with their
+        // own `chapter:` bodies: what the chapter list shows.
+        let view = legacy_view(&project);
+        let expected: Vec<(String, usize, usize, Option<String>)> = view
+            .chapters
+            .iter()
+            .map(|(id, _)| (id.clone(), 1, 1, Some(format!("chapter:{id}"))))
+            .collect();
+        assert_eq!(section_list(&from_project), expected);
+    }
+}
+
+#[test]
+fn a_book_a_migration_refuses_is_read_by_its_chapters() {
+    let mut b = book();
+    b.chapters.push(("n3".into(), "Both a chapter and a note".into()));
+    assert!(project_from_book(BOOK, &b).is_err());
+    let view = ManuscriptView::of_book(BOOK, &b).unwrap();
+    let ids: Vec<String> = view.sections().into_iter().map(|s| s.id.0).collect();
+    assert_eq!(ids, ["c1", "c2", "c3", "n3"]);
+    // Nothing can hold a chapter with a reserved id.
+    let mut b = book();
+    b.chapters.push(("~trash".into(), "x".into()));
+    assert!(ManuscriptView::of_book(BOOK, &b).is_err());
+}
+
+#[test]
+fn a_nested_project_is_not_flat_and_reads_in_tree_order() {
+    let mut p = project();
+    let book_root = id(BOOK);
+    let mut scene = NodeRecord::new(id("s1"), Kind::Node);
+    scene.title = "A scene".into();
+    scene.body = Some("node:s1".into());
+    scene.role = Some(plotweb_common::tree::Role("Scene".into()));
+    p.create_at(scene, &id("c1"), 0).unwrap();
+    let view = ManuscriptView::of_project(&p);
+    assert!(!view.is_flat());
+    assert_eq!(
+        section_list(&view),
+        [
+            ("c1".to_string(), 1, 1, Some("chapter:c1".to_string())),
+            // "Scene" is not in the migrated level stack: its depth decides.
+            ("s1".to_string(), 2, 2, Some("node:s1".to_string())),
+            ("c2".to_string(), 1, 1, Some("chapter:c2".to_string())),
+            ("c3".to_string(), 1, 1, Some("chapter:c3".to_string())),
+        ]
+    );
+    // Excluding c2 drops it (and anything under it) from the sections only.
+    p.set_fields(&id("c2"), |r| r.excluded = true).unwrap();
+    let view = ManuscriptView::of_project(&p);
+    let ids: Vec<String> = view.sections().into_iter().map(|s| s.id.0).collect();
+    assert_eq!(ids, ["c1", "s1", "c3"]);
+    assert_eq!(
+        view.manuscript_nodes().iter().map(|n| n.0.as_str()).collect::<Vec<_>>(),
+        ["c1", "s1", "c2", "c3"],
+        "a checkpoint still records the excluded chapter"
+    );
+    assert_eq!(view.manuscript.as_ref(), Some(&book_root));
+}
+
+// ── P5: restoring a recorded manuscript shape ────────────────────────────────
+
+/// What a checkpoint would record of `p`'s manuscript, as restore input.
+fn recorded(p: &Project) -> (Option<String>, Vec<super::RestoreNode>) {
+    let view = ManuscriptView::of_project(p);
+    let root = view.manuscript.clone().unwrap();
+    let nodes = view
+        .manuscript_nodes()
+        .into_iter()
+        .map(|n| {
+            let r = view.record(n.as_str()).unwrap().clone();
+            let parent = view.tree.parent(n.as_str()).filter(|p| **p != root).cloned();
+            super::RestoreNode {
+                id: n,
+                parent,
+                title: r.title,
+                role: r.role,
+                numbered: r.numbered,
+                excluded: r.excluded,
+                body: r.body,
+            }
+        })
+        .collect();
+    (view.body(root.as_str()).map(str::to_string), nodes)
+}
+
+fn nested() -> Project {
+    let mut p = project();
+    let mut scene = NodeRecord::new(id("s1"), Kind::Node);
+    scene.title = "A scene".into();
+    scene.body = Some("node:s1".into());
+    p.create_at(scene, &id("c1"), 0).unwrap();
+    let mut part = NodeRecord::new(id("part"), Kind::Node);
+    part.title = "Part One".into();
+    p.create_at(part, &id(BOOK), 0).unwrap();
+    p.move_to(&id("c2"), &id("part"), 0).unwrap();
+    p.set_fields(&id("c3"), |r| r.excluded = true).unwrap();
+    p.set_fields(&id(BOOK), |r| r.body = Some("node:front".into())).unwrap();
+    p
+}
+
+#[test]
+fn a_recorded_shape_comes_back_exactly() {
+    let mut p = nested();
+    let (root_body, version) = recorded(&p);
+    // Reshape everything: flatten, rename, include, add a chapter, drop the root body.
+    p.move_to(&id("c2"), &id(BOOK), 0).unwrap();
+    p.move_to(&id("s1"), &id(BOOK), 0).unwrap();
+    p.set_fields(&id("c1"), |r| r.title = "Renamed".into()).unwrap();
+    p.set_fields(&id("c3"), |r| r.excluded = false).unwrap();
+    p.set_fields(&id(BOOK), |r| r.body = None).unwrap();
+    p.delete_subtree(&id("part")).unwrap();
+    let mut extra = NodeRecord::new(id("new"), Kind::Node);
+    extra.body = Some("node:new".into());
+    p.create_at(extra, &id(BOOK), 1).unwrap();
+    let notes_before = p.tree().top_notes().to_vec();
+
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    assert!(report.changed);
+    assert_eq!(ids(&report.removed), ["new"]);
+    assert_eq!(recorded(&p), (root_body.clone(), version.clone()));
+    assert_eq!(p.tree().top_notes(), notes_before.as_slice(), "notes untouched");
+    assert!(p.tree().is_deleted("new"));
+
+    // Again: nothing to do.
+    let again =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    assert_eq!(again, super::RestoreReport::default());
+}
+
+#[test]
+fn without_a_kept_copy_nothing_current_is_removed() {
+    let mut p = nested();
+    let (root_body, version) = recorded(&p);
+    let mut extra = NodeRecord::new(id("new"), Kind::Node);
+    extra.body = Some("node:new".into());
+    p.create_at(extra, &id("part"), 0).unwrap();
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, false, &Default::default()).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(p.tree().is_live("new"));
+    assert!(p.tree().included("new"));
+}
+
+#[test]
+fn a_flat_version_flattens_a_nested_manuscript() {
+    let flat = project();
+    let (root_body, version) = recorded(&flat);
+    let mut p = nested();
+    super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    let view = ManuscriptView::of_project(&p);
+    assert!(view.is_flat());
+    assert_eq!(legacy_view(&p).chapters, legacy_view(&flat).chapters);
+    // The nodes the flat version never had went to the trash, with their bodies named.
+    assert!(p.tree().is_deleted("s1") && p.tree().is_deleted("part"));
+}
+
+#[test]
+fn a_version_that_names_a_manuscript_or_an_unplaced_parent_is_refused() {
+    let mut p = nested();
+    let (root_body, mut version) = recorded(&p);
+    let saved = p.save();
+    version.reverse();
+    assert!(super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).is_err());
+    let mut bad = recorded(&p).1;
+    bad[0].id = id(BOOK);
+    assert!(super::restore_manuscript(&mut p, &id(BOOK), None, &bad, true, &Default::default()).is_err());
+    assert_eq!(p.save(), saved, "a refused version writes nothing");
+}
+
+#[test]
+fn a_view_derives_the_same_legacy_view_from_its_one_tree() {
+    for p in [project(), nested()] {
+        assert_eq!(ManuscriptView::of_project(&p).legacy_view(), legacy_view(&p));
+    }
+}
+
+/// A note `research` (with a body) under `under`.
+fn file_research(p: &mut Project, under: &str) {
+    let mut note = NodeRecord::new(id("research"), Kind::Node);
+    note.title = "Research".into();
+    note.body = Some("note:research".into());
+    p.create_at(note, &id(under), 0).unwrap();
+}
+
+#[test]
+fn a_chapter_cut_to_the_notes_comes_back_alone() {
+    for kept in [true, false] {
+        let mut p = project();
+        let (root_body, version) = recorded(&p);
+        // The author cuts c1 to the notes and files a note under it.
+        p.move_to(&id("c1"), &NodeId::notes_root(), 0).unwrap();
+        file_research(&mut p, "c1");
+        let report =
+            super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, kept, &Default::default()).unwrap();
+        assert_eq!(recorded(&p), (root_body.clone(), version.clone()), "kept={kept}");
+        let tree = p.tree();
+        assert_eq!(ids(&report.detached), ["research"], "kept={kept}");
+        assert!(report.removed.is_empty(), "never trashed: kept={kept}");
+        assert_eq!(tree.parent("research").map(|n| n.as_str()), Some(NOTES_ROOT));
+        assert!(tree.is_live("research") && !tree.included("research"), "kept={kept}");
+    }
+}
+
+#[test]
+fn a_trashed_chapter_comes_back_without_what_it_took() {
+    let mut p = project();
+    let (root_body, version) = recorded(&p);
+    file_research(&mut p, "c2");
+    p.delete_subtree(&id("c2")).unwrap();
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    assert_eq!(recorded(&p), (root_body, version));
+    // What was in the trash with it stays in the trash.
+    assert!(report.detached.is_empty());
+    assert_eq!(ids(&report.left_in_trash), ["research"]);
+    assert!(p.tree().is_deleted("research"));
+}
+
+#[test]
+fn a_chapter_deep_in_the_trash_comes_back_and_what_it_held_stays_there() {
+    let mut p = project();
+    let (root_body, version) = recorded(&p);
+    // c2 is filed under a note with a note of its own; the folder note is deleted.
+    let mut folder = NodeRecord::new(id("folder"), Kind::Node);
+    folder.title = "Folder".into();
+    p.create_at(folder, &NodeId::notes_root(), 0).unwrap();
+    p.move_to(&id("c2"), &id("folder"), 0).unwrap();
+    file_research(&mut p, "c2");
+    p.delete_subtree(&id("folder")).unwrap();
+    assert!(p.tree().is_deleted("c2") && !p.tree().trash().contains(&id("c2")));
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    assert_eq!(recorded(&p), (root_body, version));
+    assert_eq!(ids(&report.left_in_trash), ["research"]);
+    let tree = p.tree();
+    assert!(tree.is_deleted("research") && tree.is_deleted("folder"), "nothing else came back");
+}
+
+#[test]
+fn the_root_keeps_its_body_and_another_books_body_is_not_kept() {
+    let mut p = project();
+    let (_, version) = recorded(&p);
+    // The root has a body now; the version names another.
+    p.set_fields(&id(BOOK), |r| r.body = Some("node:preface".into())).unwrap();
+    let report = super::restore_manuscript(&mut p, &id(BOOK), Some("node:old-preface"), &version, true, &Default::default())
+        .unwrap();
+    assert_eq!(report.kept_bodies, [(id(BOOK), "node:preface".to_string())]);
+    assert_eq!(p.tree().record(BOOK).unwrap().body.as_deref(), Some("node:preface"));
+    // A body another book owns is not kept: the version's name comes back.
+    p.set_fields(&id("c1"), |r| r.body = Some("node:theirs".into())).unwrap();
+    let foreign: std::collections::BTreeSet<String> = ["node:theirs".to_string()].into();
+    let report = super::restore_manuscript(&mut p, &id(BOOK), Some("node:preface"), &version, true, &foreign).unwrap();
+    assert!(report.kept_bodies.is_empty(), "{:?}", report.kept_bodies);
+    assert_eq!(p.tree().record("c1").unwrap().body.as_deref(), Some("chapter:c1"));
+}
+
+#[test]
+fn without_a_kept_copy_nothing_becomes_manuscript_text() {
+    let mut p = project();
+    let (root_body, version) = recorded(&p);
+    // A chapter-local note under c3, which the author then excludes.
+    file_research(&mut p, "c3");
+    p.set_fields(&id("c3"), |r| r.excluded = true).unwrap();
+    assert!(!p.tree().included("research"));
+    // The version has c3 included: the note must not become included with it.
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, false, &Default::default()).unwrap();
+    assert_eq!(ids(&report.detached), ["research"]);
+    let tree = p.tree();
+    assert!(tree.included("c3") && !tree.included("research") && tree.is_live("research"));
+    // An already included extra stays where it was (it was text before the restore).
+    let mut q = project();
+    let (root_body, version) = recorded(&q);
+    file_research(&mut q, "c1");
+    let report =
+        super::restore_manuscript(&mut q, &id(BOOK), root_body.as_deref(), &version, false, &Default::default()).unwrap();
+    assert!(report.detached.is_empty());
+    assert!(q.tree().included("research"));
+}
+
+#[test]
+fn a_node_keeps_a_body_the_version_does_not_name() {
+    let mut p = project();
+    let (root_body, version) = recorded(&p);
+    p.set_fields(&id("c1"), |r| r.body = Some("node:rewrite".into())).unwrap();
+    let report =
+        super::restore_manuscript(&mut p, &id(BOOK), root_body.as_deref(), &version, true, &Default::default()).unwrap();
+    assert_eq!(report.kept_bodies, [(id("c1"), "node:rewrite".to_string())]);
+    assert_eq!(p.tree().record("c1").unwrap().body.as_deref(), Some("node:rewrite"));
+}

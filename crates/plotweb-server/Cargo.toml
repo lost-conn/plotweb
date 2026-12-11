@@ -64,3 +64,5 @@ automerge = "0.5"
 yrs = "0.27"
 # Tests inspect repositories directly (HEADs, tags) to prove nothing wrote them.
 git2 = "0.20"
+# Export parity tests unzip DOCX/EPUB output (the same line plotweb-export tests with).
+zip = { version = "2", default-features = false, features = ["deflate"] }

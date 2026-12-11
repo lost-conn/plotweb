@@ -719,3 +719,208 @@ fn roles_come_from_the_level_stack() {
     assert_eq!(default_role(&levels, 7), Some(Role("Scene".into())));
     assert_eq!(default_role(&[], 1), None);
 }
+
+// ── Reading a manuscript, and the agent rule (P5) ────────────────────────────
+
+fn levels(names: &[&str]) -> Vec<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+fn with_body(mut r: NodeRecord, body: &str) -> NodeRecord {
+    r.body = Some(body.to_string());
+    r
+}
+
+fn with_role(mut r: NodeRecord, role: &str) -> NodeRecord {
+    r.role = Some(Role(role.into()));
+    r
+}
+
+fn section_ids(tree: &Tree, root: &str, lv: &[String]) -> Vec<(String, usize, usize, bool)> {
+    tree.sections(root, lv)
+        .into_iter()
+        .map(|s| (s.id.0, s.depth, s.heading, s.has_body))
+        .collect()
+}
+
+/// A migrated book: chapters with `chapter:` bodies and role "Chapter", one level.
+fn flat_book() -> Vec<NodeRecord> {
+    vec![
+        manuscript("m"),
+        with_role(with_body(node("c1", loc("m", "V", 1, "seed")), "chapter:c1"), "Chapter"),
+        with_role(with_body(node("c2", loc("m", "W", 1, "seed")), "chapter:c2"), "Chapter"),
+        with_role(with_body(node("c3", loc("m", "X", 1, "seed")), "chapter:c3"), "Chapter"),
+        with_body(node("n1", loc(NOTES_ROOT, "V", 1, "seed")), "note:n1"),
+    ]
+}
+
+#[test]
+fn a_flat_book_reads_as_its_chapters_in_order_at_level_one() {
+    let tree = materialize(flat_book());
+    let got = section_ids(&tree, "m", &levels(&["Chapter"]));
+    assert_eq!(
+        got,
+        [
+            ("c1".to_string(), 1, 1, true),
+            ("c2".to_string(), 1, 1, true),
+            ("c3".to_string(), 1, 1, true),
+        ]
+    );
+    // Exactly the manuscript's children: what the chapter list always showed.
+    let children: Vec<String> = tree.children("m").iter().map(|c| c.0.clone()).collect();
+    let from_sections: Vec<String> = got.into_iter().map(|s| s.0).collect();
+    assert_eq!(children, from_sections);
+}
+
+#[test]
+fn sections_walk_title_body_children_and_take_headings_from_roles() {
+    let lv = levels(&["Part", "Chapter", "Scene"]);
+    let mut records = vec![
+        manuscript("m"),
+        // A part with no body, holding two chapters; the first has scenes.
+        with_role(node("p1", loc("m", "V", 1, "s")), "Part"),
+        with_role(with_body(node("c1", loc("p1", "V", 1, "s")), "chapter:c1"), "Chapter"),
+        with_role(with_body(node("s1", loc("c1", "V", 1, "s")), "node:s1"), "Scene"),
+        with_role(with_body(node("s2", loc("c1", "W", 1, "s")), "node:s2"), "Scene"),
+        with_role(with_body(node("c2", loc("p1", "W", 1, "s")), "node:c2"), "Chapter"),
+        // A chapter moved straight under the root keeps its role, so its heading.
+        with_role(with_body(node("c3", loc("m", "W", 1, "s")), "chapter:c3"), "Chapter"),
+        // No role at all: the depth decides.
+        with_body(node("x", loc("c3", "V", 1, "s")), "node:x"),
+    ];
+    // The root has a body of its own: a section at depth 0, no heading.
+    records[0].body = Some("node:front".into());
+    let tree = materialize(records);
+    assert_eq!(
+        section_ids(&tree, "m", &lv),
+        [
+            ("m".to_string(), 0, 0, true),
+            ("p1".to_string(), 1, 1, false),
+            ("c1".to_string(), 2, 2, true),
+            ("s1".to_string(), 3, 3, true),
+            ("s2".to_string(), 3, 3, true),
+            ("c2".to_string(), 2, 2, true),
+            ("c3".to_string(), 1, 2, true),
+            ("x".to_string(), 2, 2, true),
+        ]
+    );
+}
+
+#[test]
+fn excluded_trashed_and_recovered_nodes_are_never_sections() {
+    let lv = levels(&["Chapter", "Scene"]);
+    let mut records = flat_book();
+    // An excluded chapter-local note under c1, with a child of its own.
+    let mut local = with_body(node("local", loc("c1", "V", 1, "s")), "note:local");
+    local.excluded = true;
+    records.push(local);
+    records.push(with_body(node("under-local", loc("local", "V", 1, "s")), "node:ul"));
+    // c2 excluded whole (parked), with a scene.
+    records.iter_mut().find(|r| r.id.as_str() == "c2").unwrap().excluded = true;
+    records.push(with_body(node("s2", loc("c2", "V", 1, "s")), "node:s2"));
+    // c3 deleted, with its scene.
+    records.push(with_body(node("s3", loc("c3", "V", 1, "s")), "node:s3"));
+    delete(&mut records, "c3", 4, "x", &["c3", "s3"]);
+    // An orphan whose parent was never written, and one rescued from the trash.
+    records.push(with_body(node("orphan", loc("ghost", "V", 2, "y")), "node:o"));
+    records.push(with_body(node("late", loc("c3", "W", 3, "y")), "node:late"));
+    let tree = materialize(records);
+    assert!(tree.is_recovered("orphan") && tree.is_recovered("late"));
+    assert_eq!(section_ids(&tree, "m", &lv), [("c1".to_string(), 1, 1, true)]);
+    // Notes and the trash are not manuscripts.
+    assert!(tree.sections(NOTES_ROOT, &lv).is_empty());
+    assert!(tree.sections("n1", &lv).is_empty());
+    assert!(tree.sections("c3", &lv).is_empty());
+}
+
+#[test]
+fn heading_levels_follow_the_role_then_the_depth() {
+    let lv = levels(&["Part", "Chapter", "Scene"]);
+    let role = |s: &str| Role(s.into());
+    assert_eq!(heading_level(&lv, Some(&role("Part")), 3), 1);
+    assert_eq!(heading_level(&lv, Some(&role("Scene")), 1), 3);
+    assert_eq!(heading_level(&lv, Some(&role("Interlude")), 2), 2);
+    assert_eq!(heading_level(&lv, None, 4), 4);
+    assert_eq!(heading_level(&lv, Some(&role("Part")), 0), 0, "the root has no heading");
+    assert_eq!(heading_level(&[], None, 1), 1);
+}
+
+fn agent_tree() -> Tree {
+    let mut records = flat_book();
+    records.push(with_body(node("n2", loc("n1", "V", 1, "s")), "note:n2"));
+    let mut local = with_body(node("local", loc("c1", "V", 1, "s")), "note:local");
+    local.excluded = true;
+    records.push(local);
+    records.push(with_body(node("in-local", loc("local", "V", 1, "s")), "note:il"));
+    records.push(with_body(node("s1", loc("c2", "V", 1, "s")), "node:s1"));
+    records.push(with_body(node("orphan", loc("ghost", "V", 2, "y")), "node:o"));
+    materialize(records)
+}
+
+#[test]
+fn an_agent_may_organise_notes() {
+    let tree = agent_tree();
+    for edit in [
+        AgentEdit::Create { parent: NOTES_ROOT },
+        AgentEdit::Create { parent: "n1" },
+        AgentEdit::Rename { node: "n1" },
+        AgentEdit::WriteBody { node: "n2" },
+        AgentEdit::Move { node: "n2", parent: NOTES_ROOT },
+        AgentEdit::Move { node: "n1", parent: "orphan" },
+        AgentEdit::SetFacets { node: "n2" },
+        // Excluded nodes inside a manuscript are notes to a reader.
+        AgentEdit::Rename { node: "local" },
+        AgentEdit::WriteBody { node: "in-local" },
+        AgentEdit::Create { parent: "local" },
+        AgentEdit::Move { node: "n2", parent: "local" },
+        AgentEdit::Move { node: "local", parent: NOTES_ROOT },
+        AgentEdit::Move { node: "local", parent: "c2" },
+        // A recovered orphan is not included.
+        AgentEdit::Rename { node: "orphan" },
+        // Facets are planning data even on a chapter.
+        AgentEdit::SetFacets { node: "c1" },
+    ] {
+        assert_eq!(agent_may(&tree, edit), Ok(()), "{edit:?}");
+    }
+}
+
+#[test]
+fn an_agent_may_not_touch_anything_a_reader_sees() {
+    let tree = agent_tree();
+    let included = |id: &str| AgentRefusal::Included(id.to_string());
+    let changes = |id: &str| AgentRefusal::ChangesManuscript(id.to_string());
+    for (edit, why) in [
+        // Titles, bodies and places of included nodes.
+        (AgentEdit::Rename { node: "c1" }, included("c1")),
+        (AgentEdit::Rename { node: "s1" }, included("s1")),
+        (AgentEdit::Rename { node: "m" }, included("m")),
+        (AgentEdit::WriteBody { node: "c2" }, included("c2")),
+        (AgentEdit::WriteBody { node: "s1" }, included("s1")),
+        (AgentEdit::Move { node: "c1", parent: "m" }, included("c1")),
+        (AgentEdit::Move { node: "s1", parent: "c1" }, included("s1")),
+        (AgentEdit::Move { node: "c2", parent: NOTES_ROOT }, included("c2")),
+        // Becoming included.
+        (AgentEdit::Move { node: "n2", parent: "m" }, changes("n2")),
+        (AgentEdit::Move { node: "n1", parent: "c1" }, changes("n1")),
+        (AgentEdit::Move { node: "in-local", parent: "c1" }, changes("in-local")),
+        (AgentEdit::Move { node: "orphan", parent: "s1" }, changes("orphan")),
+        (AgentEdit::Create { parent: "m" }, changes("a new node")),
+        (AgentEdit::Create { parent: "c1" }, changes("a new node")),
+        // Excluding or including anything.
+        (AgentEdit::SetExcluded { node: "n1" }, AgentRefusal::Exclusion("n1".into())),
+        (AgentEdit::SetExcluded { node: "local" }, AgentRefusal::Exclusion("local".into())),
+        (AgentEdit::SetExcluded { node: "c1" }, AgentRefusal::Exclusion("c1".into())),
+        // Unknown nodes and the virtual manuscripts root fail closed.
+        (AgentEdit::Rename { node: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
+        (AgentEdit::Move { node: "n1", parent: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
+        (AgentEdit::Move { node: "n1", parent: MANUSCRIPTS_ROOT }, changes("n1")),
+        // An excluded node too: nothing but a manuscript root goes there.
+        (AgentEdit::Move { node: "local", parent: MANUSCRIPTS_ROOT }, changes("local")),
+        (
+            AgentEdit::Create { parent: MANUSCRIPTS_ROOT },
+            AgentRefusal::NoSuchNode(MANUSCRIPTS_ROOT.into()),
+        ),
+    ] {
+        assert_eq!(agent_may(&tree, edit), Err(why), "{edit:?}");
+    }
+}

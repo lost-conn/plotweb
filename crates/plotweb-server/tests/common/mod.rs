@@ -781,3 +781,43 @@ impl TestApp {
         r.id()
     }
 }
+
+// ── Phase P, P5: non-flat manuscripts ────────────────────────────────────────
+
+/// Edit a project-backed book's stored project in place, as a schema-2 device whose
+/// change has synced would leave it (the book must already have its project).
+pub fn edit_project(app: &TestApp, book_id: &str, edit: impl FnOnce(&mut plotweb_crdt::project::Project)) {
+    let (mut project, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), book_id)
+        .expect("store read")
+        .expect("the book has a project");
+    edit(&mut project);
+    plotweb_server::sync::save_project_doc(
+        app.crdt_dir(),
+        &plotweb_server::projects::doc_id(book_id),
+        &project.save(),
+    )
+    .expect("save project");
+}
+
+/// Write a body document of `book_id` (any name: `chapter:`, `node:`, …) as a device's
+/// first push would leave it: claimed for the book, holding `content`.
+pub fn write_body(app: &TestApp, book_id: &str, doc_id: &str, content: &str) {
+    assert!(
+        plotweb_server::owners::claim(app.crdt_dir(), doc_id, book_id, "test").expect("claim"),
+        "{doc_id} belongs to another book"
+    );
+    plotweb_server::sync::apply_body_content(
+        app.crdt_dir(),
+        doc_id,
+        "chapter",
+        content,
+        plotweb_crdt::BodyKind::Chapter,
+    )
+    .expect("write body");
+}
+
+/// A one-paragraph editor document, in the key order the store gives it back in.
+pub fn paragraph_doc(text: &str) -> String {
+    let text = serde_json::to_string(text).expect("a JSON string");
+    format!(r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":{text}}}]}}]}}"#)
+}

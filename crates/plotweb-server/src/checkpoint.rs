@@ -58,6 +58,25 @@
 //! round and REST save takes. So no device change can land in the middle and be
 //! overwritten without being in either checkpoint.
 //!
+//! # Snapshot versions (phase P, P5)
+//!
+//! A version 1 snapshot is a flat chapter list. Version 2 records the manuscript
+//! **tree**: every node below the manuscript root, depth first, excluded ones included,
+//! each with its parent, exclusion, role, numbering and body document (fields left out
+//! when they are a flat chapter's: no parent, included, numbered, body `chapter:{id}`),
+//! and the root's own body as an entry named by the snapshot's `root`. A flat book's
+//! version 2 snapshot holds exactly what version 1 held, so a version 1 snapshot is read
+//! as a flat version 2 one and moving to version 2 records no spurious checkpoint.
+//!
+//! Restoring a flat version (any version 1 snapshot, a git commit, or a flat version 2
+//! one) onto a book whose current shape is flat takes the path it always took (the
+//! chapter list through the legacy adapter or `book:`). A version with nesting,
+//! exclusion or other body documents onto a project-backed book, or any version onto a
+//! project that is no longer flat, is written as tree operations
+//! ([`plotweb_crdt::project::restore_manuscript`], checked, saved once). A version with
+//! a shape a `book:`-served book cannot hold is refused ([`RestoreError::Unexpressible`],
+//! 409): nothing is written and no node is dropped.
+//!
 //! # Storage
 //!
 //! Blobs are gzip-compressed on disk and named by the SHA-256 of their *uncompressed*
@@ -86,7 +105,7 @@ pub const MAX_WAIT: Duration = Duration::from_secs(300);
 /// How often the background pass looks for due books.
 const TICK: Duration = Duration::from_secs(10);
 
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Label of a book's first checkpoint when it already had content.
 pub const BASELINE_LABEL: &str = "Version history begins";
@@ -162,11 +181,23 @@ pub struct Snapshot {
     #[serde(default)]
     pub book_heads: Vec<String>,
     pub title: String,
-    /// In reading order.
+    /// The manuscript's root (version 2); an entry with this id is the root's own body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Every node of the manuscript, depth first in sibling order (version 1: the
+    /// chapters, in reading order).
     pub chapters: Vec<SnapChapter>,
+    /// Text kept from outside the manuscript (phase P, P5): every body document a
+    /// restore was about to write that no manuscript entry holds (a node brought back
+    /// from the notes or the trash, a version body the node no longer names), recorded
+    /// in the checkpoint taken just before it so no text it overwrites is lost. Not
+    /// part of the manuscript: never restored, never compared, not in the version's
+    /// chapter list; read through `GET …/history/{cp}/aside`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aside: Vec<SnapChapter>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SnapChapter {
     pub id: String,
     pub title: String,
@@ -178,24 +209,116 @@ pub struct SnapChapter {
     pub content: String,
     #[serde(default)]
     pub words: u64,
+    /// Version 2: the parent node, `None` directly under the manuscript root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Version 2: parked (it and its subtree are not read).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded: bool,
+    /// Version 2: the body document when it is not `chapter:{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Version 2: the node has no body document (a part holding chapters).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub container: bool,
+    /// Version 2: the node's role. `None` with [`Self::no_role`] unset: not recorded
+    /// (version 1), so whatever role the node has is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Version 2: the node had no role (as opposed to a role not recorded).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_role: bool,
+    /// Version 2: left out of the manuscript's numbering.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unnumbered: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl SnapChapter {
+    /// The body document it records, `None` for a node without one.
+    pub fn body_doc(&self) -> Option<String> {
+        if self.container {
+            None
+        } else {
+            Some(self.body.clone().unwrap_or_else(|| format!("chapter:{}", self.id)))
+        }
+    }
+
+    /// Whether it records the same node as `other` (heads and word counts aside). A
+    /// role recorded on one side only (a version 1 snapshot records none) is not a
+    /// difference; two recorded roles (none being one) must match.
+    fn same_node(&self, other: &SnapChapter) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.content == other.content
+            && self.parent == other.parent
+            && self.excluded == other.excluded
+            && self.body_doc() == other.body_doc()
+            && self.unnumbered == other.unnumbered
+            && (!self.role_recorded() || !other.role_recorded() || self.role == other.role)
+    }
+
+    /// Whether the entry records the node's role (version 2), with or without one.
+    pub fn role_recorded(&self) -> bool {
+        self.role.is_some() || self.no_role
+    }
 }
 
 impl Snapshot {
-    fn chapter(&self, id: &str) -> Option<&SnapChapter> {
+    pub fn chapter(&self, id: &str) -> Option<&SnapChapter> {
         self.chapters.iter().find(|c| c.id == id)
     }
 
-    /// Whether the two record the same manuscript: title, chapter order, titles and
-    /// content. Heads are deliberately not compared — a document can move without its
-    /// text changing.
+    /// Whether the two record the same manuscript: title, node order, places, titles,
+    /// fields and content. Heads are deliberately not compared — a document can move
+    /// without its text changing. [`Self::aside`] is not compared: it is never state a
+    /// restore brings back.
     fn same_manuscript(&self, other: &Snapshot) -> bool {
         self.title == other.title
             && self.chapters.len() == other.chapters.len()
-            && self
-                .chapters
-                .iter()
-                .zip(&other.chapters)
-                .all(|(a, b)| a.id == b.id && a.title == b.title && a.content == b.content)
+            && self.chapters.iter().zip(&other.chapters).all(|(a, b)| a.same_node(b))
+    }
+
+    /// Whether `self` keeps aside nothing `prev` did not already keep.
+    fn aside_kept_by(&self, prev: &Snapshot) -> bool {
+        self.aside
+            .iter()
+            .all(|a| prev.aside.iter().any(|b| b.same_node(a) && b.content == a.content))
+    }
+
+    /// Whether `entry` is the manuscript root's own body.
+    pub fn is_root(&self, entry: &SnapChapter) -> bool {
+        self.root.as_deref() == Some(entry.id.as_str())
+    }
+
+    /// The entries a reader sees, in reading order: neither excluded nor under an
+    /// excluded node (a version 1 snapshot: every chapter).
+    pub fn included(&self) -> Vec<&SnapChapter> {
+        let mut out: Vec<&SnapChapter> = Vec::new();
+        let mut parked: BTreeSet<&str> = BTreeSet::new();
+        for ch in &self.chapters {
+            let under_parked = ch.parent.as_deref().is_some_and(|p| parked.contains(p));
+            if ch.excluded || under_parked {
+                parked.insert(ch.id.as_str());
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// Whether it records exactly a flat chapter list: what today's chapter list (and a
+    /// `book:` document) can hold.
+    pub fn is_flat(&self) -> bool {
+        self.chapters.iter().all(|c| {
+            !self.is_root(c)
+                && c.parent.is_none()
+                && !c.excluded
+                && c.body_doc() == Some(format!("chapter:{}", c.id))
+        })
     }
 }
 
@@ -469,7 +592,15 @@ enum Live {
 pub async fn record(state: &AppState, book_id: &str, trigger: Trigger) -> Result<Option<String>, String> {
     let lock = history_lock(state, book_id);
     let _guard = lock.lock().await;
-    record_locked(state, book_id, trigger, Locks::Take).await
+    record_locked(state, book_id, trigger, Locks::Take, &[]).await
+}
+
+/// A body outside the manuscript a checkpoint keeps ([`Snapshot::aside`]).
+#[derive(Debug, Clone)]
+struct Aside {
+    id: String,
+    title: String,
+    doc: String,
 }
 
 async fn record_locked(
@@ -477,6 +608,7 @@ async fn record_locked(
     book_id: &str,
     trigger: Trigger,
     locks: Locks,
+    aside: &[Aside],
 ) -> Result<Option<String>, String> {
     if !state.cutover.is_cut_over(book_id) {
         return Ok(None);
@@ -491,14 +623,16 @@ async fn record_locked(
         None => None,
     };
 
-    let Some(current) = capture(state, book_id, prev.as_ref(), locks).await? else {
+    let Some(current) = capture(state, book_id, prev.as_ref(), locks, aside).await? else {
         return Ok(None);
     };
-    if prev.as_ref().is_some_and(|p| p.same_manuscript(&current)) {
+    // Unchanged, unless it keeps text aside the previous checkpoint did not (a
+    // BeforeRestore record must hold it even when the manuscript itself is the same).
+    if prev.as_ref().is_some_and(|p| p.same_manuscript(&current) && current.aside_kept_by(p)) {
         return Ok(None);
     }
     // A first checkpoint of an empty book records nothing worth listing.
-    if latest.is_none() && current.chapters.is_empty() {
+    if latest.is_none() && current.chapters.is_empty() && current.aside.is_empty() {
         return Ok(None);
     }
 
@@ -531,30 +665,48 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
+/// A book's structure as a capture or restore reads it.
+struct Current {
+    /// Today's chapter-list shape (the project's legacy view, or `book:` itself).
+    structure: plotweb_crdt::BookStructure,
+    /// The heads of the structure document read.
+    heads: Vec<String>,
+    /// The manuscript tree (phase P, P5): the project's, or the one a `book:` book's
+    /// project would have.
+    view: plotweb_crdt::project::ManuscriptView,
+}
+
 /// The canonical structure of a book, with the heads of the generation it was read
-/// from; `None` when the store holds no structure for it. **The caller holds a
-/// [`crate::projects::Decision`]** and passes what it named (phase P, P4): nothing here
-/// decides, and the locks it needs are already held.
+/// from and its manuscript tree; `None` when the store holds no structure for it.
+/// **The caller holds a [`crate::projects::Decision`]** and passes what it named
+/// (phase P, P4): nothing here decides, and the locks it needs are already held.
 ///
-/// For a project-backed book (phase P, P2) this is the project's legacy view and the
-/// project's heads (recorded as `book_heads`; the snapshot format is unchanged, version
-/// 1, and comparisons ignore heads).
-async fn read_structure(
-    state: &AppState,
-    book_id: &str,
-    live: Live,
-) -> Result<Option<(plotweb_crdt::BookStructure, Vec<String>)>, String> {
-    if live == Live::Project {
-        return crate::projects::read_project(state, book_id).await.map(Some);
-    }
-    let doc = format!("book:{book_id}");
+/// For a project-backed book (phase P, P2) the heads are the project's (recorded as
+/// `book_heads`; comparisons ignore heads).
+async fn read_structure(state: &AppState, book_id: &str, live: Live) -> Result<Option<Current>, String> {
     let crdt_dir = state.crdt_dir.clone();
-    tokio::task::spawn_blocking(move || match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
-        Ok(Some((bytes, heads))) => plotweb_crdt::materialize_book_structure(&bytes)
-            .map(|s| Some((s, heads)))
-            .map_err(|e| format!("{doc}: unreadable: {e}")),
-        Ok(None) => Ok(None),
-        Err(e) => Err(format!("{doc}: {e}")),
+    let book = book_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        if live == Live::Project {
+            return match crate::projects::load_blocking(&crdt_dir, &book)? {
+                Some((project, heads)) => {
+                    let view = plotweb_crdt::project::ManuscriptView::of_project(&project);
+                    Ok(Some(Current { structure: view.legacy_view(), heads, view }))
+                }
+                None => Err(format!("{}: no project document", crate::projects::doc_id(&book))),
+            };
+        }
+        let doc = format!("book:{book}");
+        match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+            Ok(Some((bytes, heads))) => {
+                let structure = plotweb_crdt::materialize_book_structure(&bytes)
+                    .map_err(|e| format!("{doc}: unreadable: {e}"))?;
+                let view = crate::manuscript::book_view(&book, &structure)?;
+                Ok(Some(Current { structure, heads, view }))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(format!("{doc}: {e}")),
+        }
     })
     .await
     .map_err(|e| format!("worker: {e}"))?
@@ -569,16 +721,52 @@ fn live_of(mode: &crate::projects::Mode) -> Result<Live, String> {
     }
 }
 
-/// The manuscript as it is now. A chapter whose body document has not moved since
-/// `prev` reuses `prev`'s content hash without being opened. Any document that cannot
-/// be read fails the capture: a checkpoint never holds text that was not really there.
+/// Every node of the manuscript as a snapshot entry without its content: the root's
+/// own body first (if it has one), then every node below the root, depth first,
+/// excluded ones included. A flat book's entries are exactly its chapters, each
+/// recorded as version 1 recorded it.
+fn shape(view: &plotweb_crdt::project::ManuscriptView) -> Vec<SnapChapter> {
+    let Some(root) = &view.manuscript else {
+        return Vec::new();
+    };
+    let entry = |id: &str, parent: Option<String>| {
+        let r = view.record(id);
+        let body = r.and_then(|r| r.body.clone());
+        SnapChapter {
+            id: id.to_string(),
+            title: view.title(id).to_string(),
+            parent,
+            excluded: r.is_some_and(|r| r.excluded),
+            container: body.is_none(),
+            body: body.filter(|b| *b != format!("chapter:{id}")),
+            role: r.and_then(|r| r.role.as_ref()).map(|role| role.0.clone()),
+            no_role: r.is_some_and(|r| r.role.is_none()),
+            unnumbered: r.is_some_and(|r| !r.numbered),
+            ..SnapChapter::default()
+        }
+    };
+    let mut out = Vec::new();
+    if view.body(root.as_str()).is_some() {
+        out.push(entry(root.as_str(), None));
+    }
+    for id in view.manuscript_nodes() {
+        let parent = view.tree.parent(id.as_str()).filter(|p| *p != root).map(|p| p.0.clone());
+        out.push(entry(id.as_str(), parent));
+    }
+    out
+}
+
+/// The manuscript as it is now. A body document that has not moved since `prev`
+/// reuses `prev`'s content hash without being opened. Any document that cannot be
+/// read fails the capture: a checkpoint never holds text that was not really there.
 async fn capture(
     state: &AppState,
     book_id: &str,
     prev: Option<&Snapshot>,
     locks: Locks,
+    aside: &[Aside],
 ) -> Result<Option<Snapshot>, String> {
-    let structure = match locks {
+    let current = match locks {
         Locks::Held(live) => read_structure(state, book_id, live).await?,
         Locks::Take => {
             // One decision, held for the read only.
@@ -587,13 +775,19 @@ async fn capture(
             decision.scope(read_structure(state, book_id, live)).await?
         }
     };
-    let Some((structure, book_heads)) = structure else {
+    let Some(current) = current else {
         return Ok(None);
     };
 
-    let mut chapters = Vec::with_capacity(structure.chapters.len());
-    for (id, title) in &structure.chapters {
-        let doc_id = format!("chapter:{id}");
+    let entries = shape(&current.view);
+    let mut chapters = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(doc_id) = entry.body_doc() else {
+            // No body: nothing to read, the empty text recorded.
+            let (content, _, words) = store_content(state, book_id, String::new(), Vec::new()).await?;
+            chapters.push(SnapChapter { content, words, ..entry });
+            continue;
+        };
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let book = book_id.to_string();
@@ -609,43 +803,80 @@ async fn capture(
         .map_err(|e| format!("{doc_id}: {e}"))?
         .unwrap_or_default();
         if !heads.is_empty()
-            && let Some(was) = prev.and_then(|p| p.chapter(id))
+            && let Some(was) = prev.and_then(|p| p.chapter(&entry.id))
             && was.heads == heads
+            && was.body_doc().as_deref() == Some(doc_id.as_str())
         {
             chapters.push(SnapChapter {
-                title: title.clone(),
-                ..was.clone()
+                heads: was.heads.clone(),
+                content: was.content.clone(),
+                words: was.words,
+                ..entry
             });
             continue;
         }
-        chapters.push(capture_chapter(state, book_id, id, title, locks).await?);
+        let (content, heads, words) = capture_chapter(state, book_id, &entry.id, &doc_id, locks).await?;
+        chapters.push(SnapChapter { content, heads, words, ..entry });
+    }
+
+    // Bodies outside the manuscript a restore is about to overwrite: read whole (no
+    // reuse), and only those the store holds.
+    let mut kept = Vec::new();
+    for a in aside {
+        let crdt_dir = state.crdt_dir.clone();
+        let doc = a.doc.clone();
+        let book = book_id.to_string();
+        // Only this book's documents (another book's is never written by a restore of
+        // this one), and only those the store holds.
+        let keep = tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
+            crate::owners::Ownership::Foreign => Ok(false),
+            crate::owners::Ownership::Unreadable(e) => Err(format!("its owner cannot be read: {e}")),
+            crate::owners::Ownership::Mine => crate::sync::doc_exists(&crdt_dir, &doc).map_err(|e| e.to_string()),
+        })
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map_err(|e| format!("{}: {e}", a.doc))?;
+        if !keep {
+            continue;
+        }
+        let (content, heads, words) = capture_chapter(state, book_id, &a.id, &a.doc, locks).await?;
+        kept.push(SnapChapter {
+            id: a.id.clone(),
+            title: a.title.clone(),
+            heads,
+            content,
+            words,
+            body: Some(a.doc.clone()).filter(|d| *d != format!("chapter:{}", a.id)),
+            ..SnapChapter::default()
+        });
     }
 
     Ok(Some(Snapshot {
         version: SNAPSHOT_VERSION,
-        book_heads,
-        title: structure.title,
+        book_heads: current.heads,
+        title: current.structure.title,
+        root: current.view.manuscript.map(|m| m.0),
         chapters,
+        aside: kept,
     }))
 }
 
-/// Read one chapter's content and store it. The canonical body is the text; a chapter
-/// with no canonical body yet is served from git, so git's text is what it holds, and
-/// a chapter in neither (created, never written) is empty. An unreadable canonical
-/// body, or a git read that fails for any other reason, fails the capture — it is
-/// retried on the next change or boot rather than recorded as stale or empty text a
-/// restore would then write back.
+/// Read one body's content and store it: `(content hash, heads, words)`. The canonical
+/// body is the text; a chapter's own body (`chapter:{id}`) with no canonical copy yet
+/// is served from git, so git's text is what it holds, and a body in neither (created,
+/// never written) is empty. An unreadable canonical body, or a git read that fails for
+/// any other reason, fails the capture — it is retried on the next change or boot
+/// rather than recorded as stale or empty text a restore would then write back.
 async fn capture_chapter(
     state: &AppState,
     book_id: &str,
     id: &str,
-    title: &str,
+    doc_id: &str,
     locks: Locks,
-) -> Result<SnapChapter, String> {
-    let doc_id = format!("chapter:{id}");
+) -> Result<(String, Vec<String>, u64), String> {
     let read = || {
         let crdt_dir = state.crdt_dir.clone();
-        let doc = doc_id.clone();
+        let doc = doc_id.to_string();
         let book = book_id.to_string();
         tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
             // Another book's body (`owners`): this book has no canonical text for it.
@@ -663,14 +894,17 @@ async fn capture_chapter(
     let canonical = match locks {
         Locks::Held(_) => read().await,
         Locks::Take => {
-            let lock = state.doc_locks.for_doc(&doc_id);
+            let lock = state.doc_locks.for_doc(doc_id);
             let _guard = lock.lock().await;
             read().await
         }
     }
     .map_err(|e| format!("worker: {e}"))??;
+    let own_chapter = doc_id == format!("chapter:{id}");
     let (content, heads) = match canonical {
         Some(found) => found,
+        // Any other body has no git copy.
+        None if !own_chapter => (String::new(), Vec::new()),
         // No canonical body: git's copy while git is live. Once it is frozen (F6) git
         // is no copy of the chapter, and a body no store holds is empty.
         None => match state.live_git().map(|git| git.get_chapter(book_id, id)) {
@@ -685,19 +919,23 @@ async fn capture_chapter(
             },
         },
     };
+    store_content(state, book_id, content, heads).await
+}
+
+/// Store `content` as a blob: `(content hash, heads, words)`.
+async fn store_content(
+    state: &AppState,
+    book_id: &str,
+    content: String,
+    heads: Vec<String>,
+) -> Result<(String, Vec<String>, u64), String> {
     let words = plotweb_git::chapter::count_words(&content);
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let sha = tokio::task::spawn_blocking(move || put_blob(&crdt_dir, &book, content.as_bytes()))
         .await
         .map_err(|e| format!("worker: {e}"))??;
-    Ok(SnapChapter {
-        id: id.to_string(),
-        title: title.to_string(),
-        heads,
-        content: sha,
-        words,
-    })
+    Ok((sha, heads, words))
 }
 
 // ── Describing and diffing ──────────────────────────────────────────────────
@@ -709,7 +947,9 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
         version: SNAPSHOT_VERSION,
         book_heads: Vec::new(),
         title: next.title.clone(),
+        root: None,
         chapters: Vec::new(),
+        aside: Vec::new(),
     };
     let prev = prev.unwrap_or(&empty);
 
@@ -717,6 +957,7 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
         phrases.push(format!("Renamed the book to “{}”", next.title));
     }
     let mut edited = Vec::new();
+    let mut moved = false;
     for ch in &next.chapters {
         match prev.chapter(&ch.id) {
             None => phrases.push(format!("Added “{}”", ch.title)),
@@ -726,6 +967,14 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
                 }
                 if was.content != ch.content {
                     edited.push(ch.title.clone());
+                }
+                if was.parent != ch.parent {
+                    moved = true;
+                }
+                match (was.excluded, ch.excluded) {
+                    (false, true) => phrases.push(format!("Excluded “{}”", ch.title)),
+                    (true, false) => phrases.push(format!("Included “{}”", ch.title)),
+                    _ => {}
                 }
             }
         }
@@ -752,7 +1001,14 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
         .filter(|c| prev.chapter(&c.id).is_some())
         .map(|c| c.id.as_str())
         .collect();
-    if kept_prev != kept_next {
+    for ch in &next.aside {
+        if !prev.aside.iter().any(|was| was.same_node(ch) && was.content == ch.content) {
+            phrases.push(format!("Kept “{}” from outside the manuscript", ch.title));
+        }
+    }
+    if moved {
+        phrases.push("Reorganised the manuscript".to_string());
+    } else if kept_prev != kept_next {
         phrases.push("Reordered chapters".to_string());
     }
 
@@ -836,13 +1092,75 @@ fn diff_blocking(
 
 // ── Restore ─────────────────────────────────────────────────────────────────
 
-/// One chapter of the manuscript a restore brings back.
+/// One node of the manuscript a restore brings back (a chapter, for a flat version).
 #[derive(Debug, Clone)]
 pub struct RestoreChapter {
     pub id: String,
     pub title: String,
+    /// Its body's text ("" for a node without a body).
     pub content: String,
+    /// Its parent, `None` directly under the manuscript root.
+    pub parent: Option<String>,
+    /// Its body document, `None` for a node without one.
+    pub body: Option<String>,
+    pub excluded: bool,
+    /// The role the version recorded (`None`: no role), if [`Self::role_recorded`].
+    pub role: Option<String>,
+    /// The version recorded the node's role (version 2). A version 1 snapshot or a git
+    /// commit did not: the node keeps the role it has.
+    pub role_recorded: bool,
+    pub numbered: bool,
+    /// The manuscript root's own body, not a node below it.
+    pub root: bool,
 }
+
+impl RestoreChapter {
+    /// A top-level chapter with its own `chapter:{id}` body: every node of a flat
+    /// version (a version 1 snapshot, a git commit).
+    pub fn chapter(id: String, title: String, content: String) -> Self {
+        RestoreChapter {
+            body: Some(format!("chapter:{id}")),
+            id,
+            title,
+            content,
+            parent: None,
+            excluded: false,
+            role: None,
+            role_recorded: false,
+            numbered: true,
+            root: false,
+        }
+    }
+
+    /// The entry `entry` of `snapshot`, with its text.
+    pub fn of_snapshot(snapshot: &Snapshot, entry: &SnapChapter, content: String) -> Self {
+        RestoreChapter {
+            id: entry.id.clone(),
+            title: entry.title.clone(),
+            content,
+            parent: entry.parent.clone(),
+            body: entry.body_doc(),
+            excluded: entry.excluded,
+            role: entry.role.clone(),
+            role_recorded: entry.role_recorded(),
+            numbered: !entry.unnumbered,
+            root: snapshot.is_root(entry),
+        }
+    }
+
+    fn is_flat_chapter(&self) -> bool {
+        !self.root
+            && self.parent.is_none()
+            && !self.excluded
+            && self.body.as_deref() == Some(format!("chapter:{}", self.id).as_str())
+    }
+}
+
+/// What a restore answers when a `book:`-served book is asked to take a version it
+/// cannot hold.
+pub const UNEXPRESSIBLE_ON_BOOK: &str = "this version has parts, scenes or excluded \
+    chapters, which this book cannot hold until it is served as a project; nothing was \
+    restored";
 
 /// Why a restore did not (fully) happen.
 #[derive(Debug)]
@@ -855,6 +1173,11 @@ pub enum RestoreError {
     /// change from another device, or a shape the old structure cannot express).
     /// Nothing was written; the route answers 409.
     Conflict(String),
+    /// The version has a shape this book cannot hold (phase P, P5: nesting, exclusion
+    /// or other body documents, onto a book served from `book:`; or a version of
+    /// another manuscript). Nothing was written and nothing dropped; the route answers
+    /// 409 with this message.
+    Unexpressible(String),
     /// The chapter list was written but these chapters' text was not. The state
     /// reached is recorded as an ordinary checkpoint, not as the restore.
     Partial(Vec<String>),
@@ -866,6 +1189,7 @@ impl std::fmt::Display for RestoreError {
             RestoreError::NoCanonical => write!(f, "the book has no canonical copy"),
             RestoreError::Failed(e) => write!(f, "{e}"),
             RestoreError::Conflict(e) => write!(f, "{e}"),
+            RestoreError::Unexpressible(e) => write!(f, "{e}"),
             RestoreError::Partial(titles) => {
                 write!(f, "could not restore the text of: {}", titles.join(", "))
             }
@@ -877,10 +1201,10 @@ impl std::fmt::Display for RestoreError {
 /// docs). `label` names the version, for the checkpoint recorded afterwards.
 ///
 /// Holds the `project:{id}` lock (and the `book:` lock, for a book served from it) and
-/// the lock of every chapter in the current structure or the target for the whole run.
-/// Every other path takes at most those two structure locks, in that order, and never a
-/// chapter lock while holding one, so taking several here cannot deadlock with them;
-/// two restores of one book are serialized by the history lock, taken first.
+/// the lock of every body document in the current manuscript or the target for the
+/// whole run. Every other path takes at most those two structure locks, in that order,
+/// and never a body lock while holding one, so taking several here cannot deadlock
+/// with them; two restores of one book are serialized by the history lock, taken first.
 pub async fn restore(
     state: &AppState,
     book_id: &str,
@@ -891,9 +1215,9 @@ pub async fn restore(
     let _history = history.lock().await;
 
     // Which structure is live, decided under the project's lock held for the whole run
-    // (phase P, P4): a project-backed book's restore is written through the legacy
-    // adapter like any other structure edit (P2); any other book's goes to `book:`, under
-    // its lock too.
+    // (phase P, P4): a project-backed book's restore is written to the project (through
+    // the legacy adapter when both shapes are flat, P2; as tree operations otherwise,
+    // P5); any other book's goes to `book:`, under its lock too.
     // Made once: everything below (both captures included) works on this decision and
     // never decides again, so a flag change mid-restore waits for the restore to finish.
     let decision = crate::projects::decide(state, book_id).await;
@@ -916,23 +1240,83 @@ async fn restore_decided(
         format!("book:{book_id}")
     };
     let current = match read_structure(state, book_id, live).await {
-        Ok(Some((structure, _))) => structure,
+        Ok(Some(current)) => current,
         Ok(None) => return Err(RestoreError::NoCanonical),
         Err(e) => return Err(RestoreError::Failed(e)),
     };
-    let mut involved: BTreeSet<String> = current.chapters.iter().map(|(id, _)| id.clone()).collect();
-    involved.extend(chapters.iter().map(|c| c.id.clone()));
-    let mut _chapter_guards = Vec::with_capacity(involved.len());
-    for id in &involved {
-        _chapter_guards.push(state.doc_locks.for_doc(&format!("chapter:{id}")).lock_owned().await);
+    let flat = chapters.iter().all(RestoreChapter::is_flat_chapter);
+    // `book:` holds a chapter list and nothing else: refused before anything is
+    // written (or even kept), so the book is exactly as it was.
+    if !is_project && !flat {
+        return Err(RestoreError::Unexpressible(UNEXPRESSIBLE_ON_BOOK.to_string()));
+    }
+
+    // The nodes of the manuscript now (what the kept checkpoint records).
+    let recorded: BTreeSet<String> = shape(&current.view).into_iter().map(|c| c.id).collect();
+    // Version nodes the restore brings back from outside the manuscript (the notes, the
+    // trash, a deleted chapter's body): their current text is kept aside first, since
+    // the restore writes over it and no manuscript checkpoint holds it.
+    let mut aside: Vec<Aside> = chapters
+        .iter()
+        .filter(|c| !c.root && !recorded.contains(&c.id))
+        .filter_map(|c| {
+            let doc = match current.view.record(&c.id) {
+                Some(r) => r.body.clone(),
+                None => c.body.clone(),
+            }?;
+            Some(Aside {
+                id: c.id.clone(),
+                title: current.view.record(&c.id).map_or_else(|| c.title.clone(), |r| r.title.clone()),
+                doc,
+            })
+        })
+        .collect();
+
+    // Every other body document the version names and the restore may write (a node
+    // that has no body now or a different one, a container, the root): kept too.
+    let mut captured: BTreeSet<String> = shape(&current.view)
+        .iter()
+        .filter_map(SnapChapter::body_doc)
+        .chain(aside.iter().map(|a| a.doc.clone()))
+        .collect();
+    for c in &chapters {
+        if let Some(doc) = &c.body
+            && captured.insert(doc.clone())
+        {
+            aside.push(Aside { id: c.id.clone(), title: c.title.clone(), doc: doc.clone() });
+        }
+    }
+
+    // Every body the current manuscript, the version or the nodes it names hold now,
+    // locked in one order.
+    let mut involved: BTreeSet<String> = current
+        .structure
+        .chapters
+        .iter()
+        .map(|(id, _)| format!("chapter:{id}"))
+        .collect();
+    involved.extend(shape(&current.view).iter().filter_map(SnapChapter::body_doc));
+    involved.extend(chapters.iter().filter_map(|c| c.body.clone()));
+    involved.extend(aside.iter().map(|a| a.doc.clone()));
+    let mut _body_guards = Vec::with_capacity(involved.len());
+    for doc in &involved {
+        _body_guards.push(state.doc_locks.for_doc(doc).lock_owned().await);
     }
 
     // Keep the version being replaced, including edits the debounce has not yet
     // recorded: once restored over, yrs keeps no copy of that text. If it cannot be
     // captured (an unreadable document) the restore still goes ahead — but then no
-    // current chapter is removed, since its text would be kept nowhere.
-    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held(live)).await {
+    // current chapter is removed, since its text would be kept nowhere. Text from
+    // outside the manuscript the restore writes over has no other copy: if it cannot
+    // be kept, nothing is restored.
+    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held(live), &aside).await {
         Ok(_) => true,
+        Err(e) if !aside.is_empty() => {
+            return Err(RestoreError::Failed(format!(
+                "could not keep the current text of what the version brings back ({e}); \
+                 nothing was restored"
+            )));
+        }
         Err(e) => {
             eprintln!(
                 "[history] book:{book_id}: could not keep the version being restored over \
@@ -942,10 +1326,28 @@ async fn restore_decided(
         }
     };
 
+    // The chapter-list path (P2/P4) only where it is exact: a flat version onto a flat
+    // book, bringing nothing back from outside the manuscript but childless chapters
+    // from the trash.
+    let legacy = flat
+        && current.view.is_flat()
+        && chapters.iter().all(|c| {
+            let tree = &current.view.tree;
+            recorded.contains(&c.id)
+                || !tree.contains(&c.id)
+                || (tree.trash().iter().any(|t| t.as_str() == c.id) && tree.children(&c.id).is_empty())
+        });
+    if is_project && !legacy {
+        let chapters = restore_tree(state, book_id, &current, chapters, kept).await?;
+        return finish_restore(state, book_id, &chapters, label, live).await;
+    }
+
     let want: Vec<(String, String)> = chapters
         .iter()
         .map(|c| (c.id.clone(), c.title.clone()))
         .collect();
+    // Only a chapter the kept checkpoint recorded is ever removed: one the tree cannot
+    // hold (a damaged `book:`: a reserved or empty id) stays, at the end.
     let replace = move |s: &mut plotweb_crdt::BookStructure| {
         let mut next = want;
         let mut removed = Vec::new();
@@ -953,7 +1355,7 @@ async fn restore_decided(
             if next.iter().any(|(w, _)| w == id) {
                 continue;
             }
-            if kept {
+            if kept && recorded.contains(id) {
                 removed.push(id.clone());
             } else {
                 next.push((id.clone(), title.clone()));
@@ -999,7 +1401,129 @@ async fn restore_decided(
     finish_restore(state, book_id, &chapters, label, live).await
 }
 
-/// The rest of [`restore`] once the structure is written: every chapter's text, then
+/// A project-backed book's restore as tree operations (phase P, P5): the version's
+/// nodes put back where it had them ([`plotweb_crdt::project::restore_manuscript`]) on
+/// a copy of the project, checked, and saved once. The caller holds the project's lock.
+async fn restore_tree(
+    state: &AppState,
+    book_id: &str,
+    current: &Current,
+    mut chapters: Vec<RestoreChapter>,
+    kept: bool,
+) -> Result<Vec<RestoreChapter>, RestoreError> {
+    use plotweb_common::tree::{NodeId, Role, default_role};
+    let doc = crate::projects::doc_id(book_id);
+    let Some(manuscript) = current.view.manuscript.clone() else {
+        return Err(RestoreError::Unexpressible(
+            "this book has no manuscript to restore the version into; nothing was restored".into(),
+        ));
+    };
+    if chapters.iter().any(|c| c.root && c.id != manuscript.as_str()) {
+        return Err(RestoreError::Unexpressible(
+            "this version is of another manuscript; nothing was restored".into(),
+        ));
+    }
+    let root_body = chapters.iter().find(|c| c.root).and_then(|c| c.body.clone());
+    // A version that recorded no role (version 1) keeps the role a node has, and gives
+    // a node it brings back the one its depth has in the manuscript's levels; a
+    // version 2 role (none included) is restored exactly.
+    let mut depth: HashMap<&str, usize> = HashMap::new();
+    let mut nodes = Vec::new();
+    for c in chapters.iter().filter(|c| !c.root) {
+        let d = c.parent.as_deref().and_then(|p| depth.get(p)).map_or(1, |d| d + 1);
+        depth.insert(c.id.as_str(), d);
+        let role = if c.role_recorded {
+            c.role.clone().map(Role)
+        } else {
+            match current.view.record(&c.id) {
+                Some(r) => r.role.clone(),
+                None => default_role(&current.view.levels, d),
+            }
+        };
+        nodes.push(plotweb_crdt::project::RestoreNode {
+            id: NodeId::from(c.id.as_str()),
+            parent: c.parent.as_deref().map(NodeId::from),
+            title: c.title.clone(),
+            role,
+            numbered: c.numbered,
+            excluded: c.excluded,
+            body: c.body.clone(),
+        });
+    }
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let written = tokio::task::spawn_blocking(move || {
+        let Some((mut project, _)) =
+            crate::projects::load_blocking(&crdt_dir, &book).map_err(RestoreError::Failed)?
+        else {
+            return Err(RestoreError::Failed(format!("{}: no project document", crate::projects::doc_id(&book))));
+        };
+        // A body document a node may keep only if it is this book's (or nobody's):
+        // the version's text could not be written into another book's.
+        let tree = project.tree();
+        let mut foreign = BTreeSet::new();
+        for id in nodes.iter().map(|n| &n.id).chain(std::iter::once(&manuscript)) {
+            let Some(doc) = tree.record(id.as_str()).and_then(|r| r.body.clone()) else {
+                continue;
+            };
+            match crate::owners::ownership(&crdt_dir, &doc, &book) {
+                crate::owners::Ownership::Mine => {}
+                crate::owners::Ownership::Foreign => {
+                    foreign.insert(doc);
+                }
+                crate::owners::Ownership::Unreadable(e) => {
+                    return Err(RestoreError::Failed(format!("{doc}: its owner cannot be read: {e}")));
+                }
+            }
+        }
+        let report = plotweb_crdt::project::restore_manuscript(
+            &mut project,
+            &manuscript,
+            root_body.as_deref(),
+            &nodes,
+            kept,
+            &foreign,
+        )
+        .map_err(|e| match e {
+            plotweb_crdt::project::ProjectError::Automerge(e) => RestoreError::Failed(e),
+            refusal => RestoreError::Conflict(refusal.to_string()),
+        })?;
+        if report.changed {
+            crate::sync::save_project_doc(&crdt_dir, &crate::projects::doc_id(&book), &project.save())
+                .map_err(|e| RestoreError::Failed(e.to_string()))?;
+        }
+        if !report.detached.is_empty() || !report.left_in_trash.is_empty() {
+            eprintln!(
+                "[history] book:{book}: restore detached to the notes: {:?}; left in the trash: {:?}",
+                report.detached, report.left_in_trash
+            );
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|e| RestoreError::Failed(format!("worker: {e}")))?
+    .map_err(|e| match e {
+        RestoreError::Conflict(e) => RestoreError::Conflict(format!("{doc}: {e}")),
+        RestoreError::Failed(e) => RestoreError::Failed(format!("{doc}: {e}")),
+        other => other,
+    })?;
+    if written.changed {
+        state.mirror.mark(book_id, &doc, crate::mirror::Target::Structure);
+    }
+    // A node that kept a body the version does not name: the version's text goes into
+    // the body it kept (its current text is in the checkpoint just taken), and a node
+    // the version had without a body keeps its text as it is.
+    for (id, body) in written.kept_bodies {
+        if let Some(c) = chapters.iter_mut().find(|c| c.id == id.as_str()) {
+            if c.body.is_some() {
+                c.body = Some(body);
+            }
+        }
+    }
+    Ok(chapters)
+}
+
+/// The rest of [`restore`] once the structure is written: every body's text, then
 /// the checkpoint naming the restored version. The caller still holds every lock.
 async fn finish_restore(
     state: &AppState,
@@ -1010,7 +1534,9 @@ async fn finish_restore(
 ) -> Result<(), RestoreError> {
     let mut failed = Vec::new();
     for ch in chapters {
-        let doc_id = format!("chapter:{}", ch.id);
+        let Some(doc_id) = ch.body.clone() else {
+            continue;
+        };
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let content = ch.content.clone();
@@ -1035,12 +1561,17 @@ async fn finish_restore(
         .await;
         match applied {
             // Marked even when the text did not change: a chapter brought back may have
-            // no git file yet, and the mirror's body pass is what fills it.
-            Ok(Ok(_)) => state.mirror.mark(
-                book_id,
-                &doc_id,
-                crate::mirror::Target::Body(plotweb_crdt::BodyKind::Chapter),
-            ),
+            // no git file yet, and the mirror's body pass is what fills it. Only a
+            // `chapter:` body has a git file.
+            Ok(Ok(_)) => {
+                if crate::mirror::target_of_doc(&doc_id).is_some() {
+                    state.mirror.mark(
+                        book_id,
+                        &doc_id,
+                        crate::mirror::Target::Body(plotweb_crdt::BodyKind::Chapter),
+                    )
+                }
+            }
             Ok(Err(e)) => {
                 eprintln!("[history] {doc_id}: restore write failed: {e}");
                 failed.push(ch.title.clone());
@@ -1059,7 +1590,7 @@ async fn finish_restore(
     } else {
         Trigger::Quiet
     };
-    if let Err(e) = record_locked(state, book_id, after, Locks::Held(live)).await {
+    if let Err(e) = record_locked(state, book_id, after, Locks::Held(live), &[]).await {
         eprintln!("[history] book:{book_id}: could not record the restored version: {e}");
         // The background pass tries again once the book is quiet.
         state.checkpoints.mark(book_id);
@@ -1154,6 +1685,83 @@ pub async fn run_boot(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A version 1 snapshot exactly as F5 wrote it.
+    const V1: &str = r#"{"version":1,"book_heads":["aa"],"title":"Book","chapters":[
+        {"id":"c1","title":"One","heads":["h1"],"content":"s1","words":3},
+        {"id":"c2","title":"Two","heads":[],"content":"s2","words":0}]}"#;
+
+    fn v2_of_the_same_flat_book() -> Snapshot {
+        let mut s: Snapshot = serde_json::from_str(V1).unwrap();
+        s.version = SNAPSHOT_VERSION;
+        s.root = Some("book".into());
+        for c in &mut s.chapters {
+            c.role = Some("Chapter".into());
+            c.heads = vec!["moved".into()];
+        }
+        s
+    }
+
+    #[test]
+    fn a_version_1_snapshot_reads_as_a_flat_tree() {
+        let v1: Snapshot = serde_json::from_str(V1).unwrap();
+        assert!(v1.is_flat());
+        assert_eq!(v1.included().len(), 2);
+        assert_eq!(v1.chapters[0].body_doc().as_deref(), Some("chapter:c1"));
+        // Moving to version 2 records no spurious change for a flat book.
+        let v2 = v2_of_the_same_flat_book();
+        assert!(v1.same_manuscript(&v2) && v2.same_manuscript(&v1));
+        assert_eq!(describe(Some(&v1), &v2), "No changes to the manuscript");
+        // And a flat version 2 snapshot writes nothing a version 1 reader lacks.
+        let json = serde_json::to_value(&v2).unwrap();
+        let entry = json["chapters"][0].as_object().unwrap();
+        let keys: BTreeSet<&str> = entry.keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["id", "title", "heads", "content", "words", "role"]));
+    }
+
+    #[test]
+    fn a_tree_snapshot_records_shape_changes() {
+        let flat = v2_of_the_same_flat_book();
+        let mut nested = flat.clone();
+        nested.chapters[1].parent = Some("c1".into());
+        assert!(!nested.is_flat());
+        assert!(!flat.same_manuscript(&nested));
+        assert_eq!(describe(Some(&flat), &nested), "Reorganised the manuscript");
+        let mut parked = flat.clone();
+        parked.chapters[0].excluded = true;
+        parked.chapters[1].parent = Some("c1".into());
+        assert_eq!(parked.included().len(), 0, "under an excluded node is excluded too");
+        let mut container = flat.clone();
+        container.chapters[1].container = true;
+        assert_eq!(container.chapters[1].body_doc(), None);
+        assert!(!flat.same_manuscript(&container));
+        let mut root = flat.clone();
+        root.chapters.insert(0, SnapChapter { id: "book".into(), ..flat.chapters[0].clone() });
+        assert!(!root.is_flat(), "a body on the root is not a chapter list");
+        // A role on one side only is not a change; two different roles are.
+        let mut v1: Snapshot = serde_json::from_str(V1).unwrap();
+        assert!(v1.same_manuscript(&flat));
+        v1.chapters[0].role = Some("Scene".into());
+        assert!(!v1.same_manuscript(&flat));
+        // Version 2 against version 2: losing a role is a change, and "no role" is
+        // recorded as such (a restore gives the node no role, not its old one).
+        let mut roleless = flat.clone();
+        roleless.chapters[0].role = None;
+        roleless.chapters[0].no_role = true;
+        assert!(roleless.chapters[0].role_recorded());
+        assert!(!flat.same_manuscript(&roleless) && !roleless.same_manuscript(&flat));
+        let v1: Snapshot = serde_json::from_str(V1).unwrap();
+        assert!(!v1.chapters[0].role_recorded());
+        assert!(v1.same_manuscript(&roleless), "version 1 records no role to differ by");
+        // Text kept aside is never restorable state: not a difference in the
+        // manuscript, not in the version's chapters, but recorded when it is new.
+        let mut aside = flat.clone();
+        aside.aside.push(SnapChapter { id: "n1".into(), title: "Cut".into(), ..SnapChapter::default() });
+        assert!(flat.same_manuscript(&aside) && aside.same_manuscript(&flat));
+        assert_eq!(aside.included().len(), 2);
+        assert!(!aside.aside_kept_by(&flat) && aside.aside_kept_by(&aside) && flat.aside_kept_by(&aside));
+        assert_eq!(describe(Some(&flat), &aside), "Kept “Cut” from outside the manuscript");
+    }
 
     #[test]
     fn blobs_are_compressed_and_old_plain_blobs_still_read() {
