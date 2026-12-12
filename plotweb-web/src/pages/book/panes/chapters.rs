@@ -299,8 +299,17 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         }
     }
 
-    // Switch pane
+    // Switch pane. The title field follows at once: until the fetch below lands it would
+    // hold the title of the chapter being left, and typing in it would save that.
     let new_cid = new_chapter_id.to_string();
+    let device_title = {
+        let (bid, cid) = (bid.to_string(), new_cid.clone());
+        move || {
+            crate::local_project::node_title(&bid, &cid)
+                .or_else(|| store.chapters.with(|cs| cs.iter().find(|c| c.id == cid).map(|c| c.title.clone())))
+        }
+    };
+    chapter_title.set(device_title().unwrap_or_default());
     active_pane.set(BookPane::Editor(new_cid.clone()));
     save_status.set("saved");
     store.sidebar_open.set(false);
@@ -334,7 +343,12 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             if active_pane.get() != BookPane::Editor(new_cid.clone()) {
                 return;
             }
-            chapter_title.set(chapter.title.clone());
+            // This device's copy of the book is the truth for titles: the server may not
+            // have heard of a rename made here yet. And if the author is already typing
+            // a new one, that stays.
+            if chapter_title_save_timer_id.get().is_none() {
+                chapter_title.set(device_title().unwrap_or_else(|| chapter.title.clone()));
+            }
             editor_word_count.set(chapter.word_count);
 
             // Load into the editor model (synchronous). Legacy-tolerant: DocNode JSON

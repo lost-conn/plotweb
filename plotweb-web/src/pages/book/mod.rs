@@ -201,6 +201,34 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     });
 
+    // The open chapter's or note's title follows its row when it is renamed elsewhere (the
+    // binder, another device), unless the author is typing one here.
+    __scope.create_effect(move || {
+        store.binder.with(|_| ());
+        rinch_core::untracked(|| {
+            let bid = bid_signal.get();
+            match active_pane.get() {
+                BookPane::Editor(id) if chapter_title_save_timer_id.get().is_none() => {
+                    if let Some(title) = crate::local_project::node_title(&bid, &id)
+                        && title != chapter_title.get()
+                    {
+                        chapter_title.set(title);
+                    }
+                }
+                BookPane::NoteEditor(id) => {
+                    let shown = (state.note_editor_title.get(), state.note_editor_color.get());
+                    if shown == state.note_heading_saved.get()
+                        && let Some((title, color)) = crate::local_project::note_heading(&bid, &id)
+                        && shown != (title.clone(), color.clone())
+                    {
+                        state.show_note_heading(title, color);
+                    }
+                }
+                _ => {}
+            }
+        });
+    });
+
     // ── Keep the spellchecker's word lists current ───────────────
     // The book's entity notes are its proper nouns; feeding their titles to the
     // speller is what stops a character's name being underlined on every page.
@@ -829,6 +857,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         chapter_title_save_timer_id.set(Some(rinch_core::reactive::unowned(|| rinch_core::set_timeout(1000, move || {
             // Bail if this page instance is stale (user navigated away and back)
             bail_if_stale!();
+            // Done waiting: left set, a later switch would take it for a title still to
+            // save and write the field back over a rename made since.
+            chapter_title_save_timer_id.set(None);
             if let BookPane::Editor(ref current_cid) = active_pane.get() {
                 if *current_cid != captured_cid { return; }
             } else { return; }

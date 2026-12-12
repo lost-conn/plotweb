@@ -435,3 +435,44 @@ test("the project card counts chapters, not parts or scenes", async ({ page }) =
   await page.goto("/");
   await expect(page.locator(".bk", { hasText: "Glass Tide" }).locator(".bk-meta-stats")).toHaveText(/ · 2 chapters$/);
 });
+
+test("a scene or note just renamed opens under its new title, and no save puts the old one back", async ({ page }) => {
+  test.setTimeout(180_000);
+  const bookId = await binderBook(page, "Reed Marsh", BOOK);
+  await addNote(page, "Cast");
+  const notes = async () =>
+    ((await (await page.request.get(`/api/books/${bookId}/notes`)).json()).notes as { title: string }[]).map((n) => n.title);
+  await expect.poll(notes, { timeout: 30_000 }).toEqual(["Cast"]);
+
+  // The server does not hear of a rename: its replies still carry the old titles.
+  await page.route(/\/sync\//, (r) => r.abort());
+  const rename = async (from: string, to: string) => {
+    await menu(page, from, "Rename");
+    await typeTitle(page, to);
+  };
+  await rename("One", "Landfall");
+  await rename("Cast", "The crew");
+
+  const title = page.locator(".editor-title-input input");
+  await row(page, "Landfall").locator(".brow").click();
+  await expect(page.locator("#editor-main")).toContainText("first chapter");
+  await expect(title).toHaveValue("Landfall");
+  await typeInEditor(page, "More. ");
+  await chrome(page);
+
+  // A note's save writes its title with its text.
+  await row(page, "The crew").locator(".brow").click();
+  const note = page.locator("#note-editor-main [data-pm-editor]");
+  await expect(note).toBeVisible();
+  await expect(page.locator(".note-editor-topbar-left")).toContainText("The crew");
+  await note.click();
+  await page.keyboard.type("Ann, Bo.");
+  await row(page, "Two").locator(".brow").click();
+  await expect(title).toHaveValue("Two");
+  await expect(row(page, "The crew")).toBeVisible();
+
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.reload();
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Landfall", "Two", "Three"]);
+  await expect.poll(notes, { timeout: 30_000 }).toEqual(["The crew"]);
+});

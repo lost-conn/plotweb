@@ -231,10 +231,20 @@ fn commit_rename(state: BookState, store: AppStore) {
     }
     let b = bid(state);
     crate::local_project::binder_rename(&b, &id, &title);
-    // The open editor's title follows.
+    // The open editor's title follows, and a title typed there a moment ago, its save
+    // still waiting, is not written over this one.
     match state.active_pane.get() {
-        BookPane::Editor(open) if open == id => state.chapter_title.set(title),
-        BookPane::NoteEditor(open) if open == id => state.note_editor_title.set(title),
+        BookPane::Editor(open) if open == id => {
+            if let Some(h) = state.chapter_title_save_timer_id.get() {
+                rinch_core::clear_timeout(h);
+                state.chapter_title_save_timer_id.set(None);
+            }
+            state.chapter_title.set(title);
+        }
+        BookPane::NoteEditor(open) if open == id => {
+            state.note_editor_title.set(title.clone());
+            state.note_heading_saved.update(|saved| saved.0 = title);
+        }
         _ => {}
     }
     let _ = store;

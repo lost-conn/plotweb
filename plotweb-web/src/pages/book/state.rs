@@ -254,6 +254,11 @@ pub(super) struct BookState {
     pub note_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
     pub note_editor_title: Signal<String>,
     pub note_editor_color: Signal<Option<String>>,
+    /// The title and colour the open note was given when it was loaded or last saved. A
+    /// save writes each only if the author has changed it since: what the fields hold
+    /// otherwise may be older than the note (it was renamed in the binder, or on another
+    /// device), and writing it would put the old title back.
+    pub note_heading_saved: Signal<(String, Option<String>)>,
     /// The sigil token the caret is sitting at the end of, and where the caret is, so
     /// the completion menu can hang off it. `None` closes the menu — which is also what
     /// typing a space does, since the token ends there.
@@ -368,6 +373,13 @@ pub(super) struct BookState {
 }
 
 impl BookState {
+    /// Show `title` and `color` as the open note's, as it holds them now.
+    pub fn show_note_heading(&self, title: String, color: Option<String>) {
+        self.note_editor_title.set(title.clone());
+        self.note_editor_color.set(color.clone());
+        self.note_heading_saved.set((title, color));
+    }
+
     pub fn new(book_id: &str) -> Self {
         Self {
             active_pane: Signal::new(BookPane::Chapters),
@@ -463,6 +475,7 @@ impl BookState {
             note_save_timer_id: Signal::new(None),
             note_editor_title: Signal::new(String::new()),
             note_editor_color: Signal::new(None),
+            note_heading_saved: Signal::new((String::new(), None)),
             sigil_active: Signal::new(None),
             sigil_caret: Signal::new(None),
             sigil_rows: Signal::new(Vec::new()),

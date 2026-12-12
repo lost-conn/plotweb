@@ -299,8 +299,11 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
                 other => other.map_err(|_| ()),
             };
             if let Ok(note) = result {
-                state.note_editor_title.set(note.title);
-                state.note_editor_color.set(note.color);
+                // This device's project is the truth for both: the server may not have
+                // heard of a rename made here yet.
+                let (title, color) = crate::local_project::note_heading(&bid_open, &note_id)
+                    .unwrap_or((note.title, note.color));
+                state.show_note_heading(title, color);
                 state.active_pane.set(BookPane::NoteEditor(note_id.clone()));
 
                 // Load into the note editor model (synchronous). Legacy-tolerant:

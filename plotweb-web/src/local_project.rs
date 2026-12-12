@@ -251,7 +251,8 @@ pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
 /// need, kept until the book is next opened with its project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QueuedNoteSave {
-    pub title: String,
+    /// The title, if the author changed it ([`crate::pages::book`]'s `flush`).
+    pub title: Option<String>,
     pub color: Option<String>,
     pub content: String,
 }
@@ -266,7 +267,7 @@ impl QueuedNoteSave {
     fn decode(bytes: &[u8]) -> Option<QueuedNoteSave> {
         let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         Some(QueuedNoteSave {
-            title: v.get("title")?.as_str()?.to_string(),
+            title: v.get("title")?.as_str().map(str::to_string),
             color: v.get("color").and_then(|c| c.as_str()).map(str::to_string),
             content: v.get("content")?.as_str()?.to_string(),
         })
@@ -306,7 +307,7 @@ pub(crate) fn apply_queued_note_saves(book_id: &str) {
         };
         for (note_id, bytes) in saves {
             let outcome = match QueuedNoteSave::decode(&bytes) {
-                Some(save) => note_meta(&book, &note_id, Some(&save.title), save.color.as_deref())
+                Some(save) => note_meta(&book, &note_id, save.title.as_deref(), save.color.as_deref())
                     .and(note_links(&book, &note_id, &save.content)),
                 None => NoteSave::Refused,
             };
@@ -467,6 +468,23 @@ pub(crate) fn give_text(book_id: &str, id: &str) -> Option<String> {
     edit(book_id, |p| native::ensure_body(p, id))
 }
 
+// ── Titles ───────────────────────────────────────────────────────────────────
+
+/// `node_id`'s title on this device's project (`None`: the project is not open here, or
+/// does not hold the node). The truth an editor shows: the server's reply still carries
+/// the old title of a node renamed here a moment ago.
+pub(crate) fn node_title(book_id: &str, node_id: &str) -> Option<String> {
+    local_book::with_open_project(book_id, |p| p.tree().record(node_id).map(|r| r.title.clone())).flatten()
+}
+
+/// [`node_title`] for a note, with its colour.
+pub(crate) fn note_heading(book_id: &str, note_id: &str) -> Option<(String, Option<String>)> {
+    local_book::with_open_project(book_id, |p| {
+        p.tree().record(note_id).map(|r| (r.title.clone(), r.facets.color.clone()))
+    })
+    .flatten()
+}
+
 // ── Body names ───────────────────────────────────────────────────────────────
 
 /// The id-derived body name a `book:` book uses (and the fallback for a node this
@@ -599,9 +617,9 @@ mod tests {
     /// text) and dropped only once it no longer waits.
     #[test]
     fn a_queued_note_save_round_trips_and_is_kept_only_while_waiting() {
-        let save = QueuedNoteSave { title: "Cast".into(), color: Some("teal".into()), content: "{\"x\":1}".into() };
+        let save = QueuedNoteSave { title: Some("Cast".into()), color: Some("teal".into()), content: "{\"x\":1}".into() };
         assert_eq!(QueuedNoteSave::decode(&save.encode()), Some(save));
-        let plain = QueuedNoteSave { title: "T".into(), color: None, content: String::new() };
+        let plain = QueuedNoteSave { title: None, color: None, content: String::new() };
         assert_eq!(QueuedNoteSave::decode(&plain.encode()), Some(plain));
         assert_eq!(QueuedNoteSave::decode(b"not json"), None);
         assert!(keep_queued(NoteSave::Waiting));

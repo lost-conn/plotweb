@@ -141,6 +141,17 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     );
 }
 
+/// The title and colour a note save writes: each only if it is not what the note was
+/// `saved` (or loaded) with.
+fn heading_edits(
+    saved: &(String, Option<String>),
+    title: &str,
+    color: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let changed = |now: Option<&str>, was: Option<&str>| now.filter(|n| was != Some(*n)).map(str::to_string);
+    (changed(Some(title), Some(&saved.0)), changed(color, saved.1.as_deref()))
+}
+
 /// The note half — the arm that did not exist, and whose absence meant every exit
 /// except the back arrow discarded the last ~800ms of a note.
 ///
@@ -171,9 +182,11 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     let title_val = state.note_editor_title.get();
     let color_val = state.note_editor_color.get();
 
-    // Local-first: mirror the rename/recolor into the `book:` doc's note titles/colors
-    // Maps (structure decoupled), beside the REST PUT below.
-    let meta = crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
+    // The title and colour go into the book's structure, and only those the author changed
+    // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
+    let (title_edit, color_edit) =
+        heading_edits(&state.note_heading_saved.get(), &title_val, color_val.as_deref());
+    let meta = crate::local_book::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
     // And the link index derived from the body just serialized. It lives in the `book:`
     // doc so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
@@ -182,7 +195,7 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     // they came to.
     use crate::local_project::NoteSave;
     match meta.and(links) {
-        NoteSave::Saved => {}
+        NoteSave::Saved => state.note_heading_saved.set((title_val.clone(), color_val.clone())),
         // The project has not loaded here yet (`Structure::Waiting`, which lasts the
         // session): nothing failed and nothing could be written. The save is kept on
         // this device and made when the book is next opened with its project
@@ -193,7 +206,7 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
             crate::local_project::queue_note_save(
                 &bid,
                 &note_id,
-                crate::local_project::QueuedNoteSave { title: title_val, color: color_val, content },
+                crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content },
             );
             state.note_save_status.set("queued");
             return;
@@ -232,8 +245,19 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
 /// chapter arm calls, so they pin the behaviour for every prose surface at once.
 #[cfg(test)]
 mod claim_write_tests {
-    use super::claim_write;
+    use super::{claim_write, heading_edits};
     use rinch_core::Signal;
+
+    /// A save writes a title or colour only if the author changed it here: the field may
+    /// hold one older than the note's.
+    #[test]
+    fn an_unchanged_title_is_not_saved_back() {
+        let saved = ("Cast".to_string(), Some("teal".to_string()));
+        assert_eq!(heading_edits(&saved, "Cast", Some("teal")), (None, None));
+        assert_eq!(heading_edits(&saved, "The crew", Some("teal")), (Some("The crew".into()), None));
+        assert_eq!(heading_edits(&saved, "Cast", Some("red")), (None, Some("red".into())));
+        assert_eq!(heading_edits(&("Cast".into(), None), "Cast", None), (None, None));
+    }
 
     fn open(id: &str, dirty: bool) -> (Signal<Option<String>>, Signal<bool>) {
         (Signal::new(Some(id.to_string())), Signal::new(dirty))

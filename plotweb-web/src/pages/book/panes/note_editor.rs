@@ -771,8 +771,9 @@ pub(in crate::pages::book) fn open_note_by_id(
             other => other.map_err(|_| ()),
         };
         let Ok(note) = result else { return };
-        state.note_editor_title.set(note.title.clone());
-        state.note_editor_color.set(note.color.clone());
+        let (title, color) = crate::local_project::note_heading(&book_id, &note.id)
+            .unwrap_or((note.title.clone(), note.color.clone()));
+        state.show_note_heading(title, color);
         close_sigil_menu(state);
         state.active_pane.set(BookPane::NoteEditor(note.id.clone()));
         // Opening a note is the one moment it is known-clean: the model now holds
