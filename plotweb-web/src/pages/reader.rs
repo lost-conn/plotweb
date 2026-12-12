@@ -217,6 +217,11 @@ const READER_CSS: &str = r#"
     break-inside: avoid;
 }
 .reader-content .rd-title-page h1 { margin: 0; overflow-wrap: anywhere; }
+/* On a short screen (a phone on its side) the space above could leave a long title no
+   room, and it would go to the next screen, after a blank one. */
+@media (max-height: 560px) {
+    .reader-content .rd-title-page { padding: 0 0 16px; }
+}
 
 .reader-content strong { font-weight: 700; }
 .reader-content em { font-style: italic; }
@@ -680,6 +685,16 @@ fn apply_page_transform(page: i32) {
     }
 }
 
+/// Run `f` in a browser callback of its own, `ms` from now. It may outlive the page.
+#[cfg(target_arch = "wasm32")]
+fn later(ms: i32, f: impl FnOnce() + 'static) {
+    let closure = wasm_bindgen::closure::Closure::once(f);
+    if let Some(w) = crate::platform::window() {
+        w.set_timeout_with_callback_and_timeout_and_arguments_0(closure.as_ref().unchecked_ref(), ms).ok();
+    }
+    closure.forget();
+}
+
 /// The reader state the desktop pager reads and writes (all `Copy` handles).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
@@ -709,7 +724,7 @@ fn native_repaginate(
     pager: NativePager,
     generation: u32,
     target: Place,
-    on_placed: impl Fn() + Copy + 'static,
+    on_placed: impl Fn(&Place) + Copy + 'static,
     attempt: u32,
 ) {
     use crate::pages::reader_pager;
@@ -755,7 +770,7 @@ fn native_repaginate(
         pager.spans.set(spans);
         pager.total_pages.set(total);
         pager.current_page.set(page);
-        on_placed();
+        on_placed(&target);
     });
 }
 
@@ -872,69 +887,8 @@ fn selection_in_section(
 // Web-only: there is no DOM to walk on native.
 #[cfg(target_arch = "wasm32")]
 mod feedback_marks {
+    use crate::pages::quote_match::{byte_offset_to_node, find_quote, utf8_byte_to_utf16};
     use wasm_bindgen::JsCast;
-
-    /// Collapse runs of whitespace into a single space and trim (mirrors the
-    /// editor's copy in `book/panes/editor.rs` — kept local rather than shared
-    /// across a module boundary for two call sites with different node-walk
-    /// needs).
-    fn normalize_whitespace(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut last_was_space = true;
-        for c in s.chars() {
-            if c.is_whitespace() {
-                if !last_was_space {
-                    result.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                result.push(c);
-                last_was_space = false;
-            }
-        }
-        if result.ends_with(' ') {
-            result.pop();
-        }
-        result
-    }
-
-    fn utf8_byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
-        let clamped = byte_offset.min(text.len());
-        text[..clamped].encode_utf16().count() as u32
-    }
-
-    /// Like `normalize_whitespace`, but also returns a mapping from each byte
-    /// offset in the normalized output back to the corresponding byte offset in
-    /// the original input — needed because matches are found in normalized text
-    /// but `wrap_range` must operate on offsets into the raw DOM-collected text.
-    fn normalize_whitespace_map(s: &str) -> (String, Vec<usize>) {
-        let mut result = String::with_capacity(s.len());
-        let mut mapping = Vec::with_capacity(s.len());
-        let mut last_was_space = true;
-        for (byte_idx, c) in s.char_indices() {
-            if c.is_whitespace() {
-                if !last_was_space {
-                    mapping.push(byte_idx);
-                    result.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                let start = result.len();
-                result.push(c);
-                let added = result.len() - start;
-                for i in 0..added {
-                    mapping.push(byte_idx + i);
-                }
-                last_was_space = false;
-            }
-        }
-        if result.ends_with(' ') {
-            result.pop();
-            mapping.pop();
-        }
-        mapping.push(s.len());
-        (result, mapping)
-    }
 
     /// Recursively collect text nodes under `node`, inserting a space at
     /// block-element boundaries (so cross-paragraph quotes still match) and
@@ -975,71 +929,9 @@ mod feedback_marks {
         }
     }
 
-    fn byte_offset_to_node(node_offsets: &[(usize, usize)], byte_offset: usize) -> Option<(usize, usize)> {
-        node_offsets
-            .iter()
-            .position(|&(start, end)| byte_offset >= start && byte_offset <= end)
-            .map(|i| (i, byte_offset - node_offsets[i].0))
-    }
-
-    /// Find the best-matching byte range for `needle` (normalized) in `haystack`
-    /// (already normalized), disambiguating multiple hits with `context`. Mirrors
-    /// the editor's disambiguation but without the fuzzy-prefix fallback — a
-    /// feedback quote that no longer appears verbatim (the author edited the
-    /// prose) simply isn't marked, rather than guessing at a partial match.
-    fn find_best_match(haystack: &str, needle: &str, context: &str) -> Option<(usize, usize)> {
-        if needle.is_empty() {
-            return None;
-        }
-        let mut matches = Vec::new();
-        let mut search_start = 0;
-        while let Some(pos) = haystack[search_start..].find(needle) {
-            matches.push(search_start + pos);
-            search_start += pos + 1;
-        }
-        if matches.is_empty() {
-            return None;
-        }
-        let best = if matches.len() == 1 || context.is_empty() {
-            matches[0]
-        } else {
-            *matches.iter().min_by_key(|&&pos| {
-                let ctx_start = pos.saturating_sub(context.len());
-                let ctx_end = (pos + needle.len() + context.len()).min(haystack.len());
-                let surrounding = &haystack[ctx_start..ctx_end];
-                let overlap = longest_common_substring(surrounding, context);
-                context.len().saturating_sub(overlap)
-            }).unwrap()
-        };
-        Some((best, best + needle.len()))
-    }
-
-    fn longest_common_substring(a: &str, b: &str) -> usize {
-        let a_bytes = a.as_bytes();
-        let b_bytes = b.as_bytes();
-        let mut max_len = 0;
-        let mut prev = vec![0usize; b_bytes.len() + 1];
-        let mut curr = vec![0usize; b_bytes.len() + 1];
-        for i in 1..=a_bytes.len() {
-            for j in 1..=b_bytes.len() {
-                if a_bytes[i - 1] == b_bytes[j - 1] {
-                    curr[j] = prev[j - 1] + 1;
-                    max_len = max_len.max(curr[j]);
-                } else {
-                    curr[j] = 0;
-                }
-            }
-            std::mem::swap(&mut prev, &mut curr);
-            curr.iter_mut().for_each(|v| *v = 0);
-        }
-        max_len
-    }
-
     /// Wrap the byte range `[start, end)` of the raw text collected by
-    /// `collect_text_nodes` (i.e. offsets into `full_text`/`node_offsets`, not
-    /// the whitespace-normalized text matches are found against — callers map
-    /// back first) in one or more `<mark class="rd-mark" data-feedback-id>`
-    /// elements inside the live DOM. A quote spanning multiple text nodes (e.g.
+    /// `collect_text_nodes` (offsets into `full_text`/`node_offsets`) in one or more
+    /// `<mark class="rd-mark" data-feedback-id>` elements inside the live DOM. A quote spanning multiple text nodes (e.g.
     /// crossing inline `<em>`/`<strong>` boundaries) gets one mark per covered
     /// node, all sharing the same id; the first is returned for the caller to
     /// attach a click listener / read a bounding rect from.
@@ -1121,17 +1013,10 @@ mod feedback_marks {
             let mut node_offsets = Vec::new();
             collect_text_nodes(&root.clone().into(), &mut text_nodes, &mut full_text, &mut node_offsets);
 
-            // Matches are found in whitespace-normalized text; map the match back
-            // to raw byte offsets (into `full_text`, which `node_offsets` indexes)
-            // via `norm_to_raw` before wrapping.
-            let (norm_text, norm_to_raw) = normalize_whitespace_map(&full_text);
-            let norm_needle = normalize_whitespace(&fb.selected_text);
-            let norm_context = normalize_whitespace(&fb.context_block);
-            let Some((norm_start, norm_end)) = find_best_match(&norm_text, &norm_needle, &norm_context) else {
+            // A quote that no longer appears (the author edited the prose) is not marked.
+            let Some((start, end)) = find_quote(&full_text, &fb.selected_text, &fb.context_block) else {
                 continue;
             };
-            let start = norm_to_raw[norm_start];
-            let end = if norm_end < norm_to_raw.len() { norm_to_raw[norm_end] } else { full_text.len() };
 
             let fb_id = fb.id.clone();
             if let Some(mark) = wrap_range(&doc, &text_nodes, &node_offsets, start, end, &fb_id) {
@@ -1490,11 +1375,13 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         Signal::new(std::collections::HashMap::new());
 
     // ── Auto last-page: persist reading position, debounced (beta only) ──────
-    let save_progress = move || {
+    // Called when the reader goes somewhere (opens a page, turns one), never because the
+    // page was laid out again: a wider window or a late font has fewer screens, and where
+    // it clamps them to is not where they stopped reading.
+    let save_progress = move |(chapter_id, page): (String, i32)| {
         if is_preview {
             return;
         }
-        let Some((chapter_id, page)) = here(current_chapter, spans, current_page) else { return };
         let window = match crate::platform::window() {
             Some(w) => w,
             None => return,
@@ -1530,8 +1417,22 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // the single column vertically instead — `native_repaginate` waits for
     // rinch to lay the chapter out, then cuts it into page-tall slices between
     // lines (`reader_pager`).
-    let repaginate = move |target: Place| {
+    // `opened`: the reader came here, rather than the page being laid out again.
+    let repaginate = move |target: Place, opened: bool| {
         place.set(Some(target.clone()));
+        let on_placed = move |target: &Place| {
+            if !opened {
+                return;
+            }
+            // The place they asked for, even when this layout has no such screen.
+            let reached = match target {
+                Place::Section { section, screen } => Some((section.clone(), *screen)),
+                Place::End => here(current_chapter, spans, current_page),
+            };
+            if let Some(reached) = reached {
+                save_progress(reached);
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
         {
             let generation = pager_generation.get().wrapping_add(1);
@@ -1548,7 +1449,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 },
                 generation,
                 target,
-                save_progress,
+                on_placed,
                 0,
             );
         }
@@ -1565,7 +1466,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 spans.set(laid_out);
                 current_page.set(screen);
                 apply_page_transform(screen);
-                save_progress();
+                on_placed(&target);
             });
             if let Some(w) = crate::platform::window() {
                 w.request_animation_frame(closure.as_ref().unchecked_ref()).ok();
@@ -1574,11 +1475,11 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         }
     };
 
-    // Lay the page out again where the reader is (a resize, an image arriving).
+    // Lay the page out again where the reader is (a resize, a font or an image arriving).
     let reflow = move || {
         // `try_get`: the listeners and timers that call this outlive the page.
         if let Some(Some(target)) = place.try_get() {
-            repaginate(target);
+            repaginate(target, false);
         }
     };
 
@@ -1639,7 +1540,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let open_page = move |section: String, target: Place| {
         // A section that is on no page (cut from the book since a bookmark was made)
         // opens nothing.
-        let Some(cid) = reader_place::page_holding(&pages.get(), &section).map(|p| p.id.clone())
+        // `try_get`: the view this resumes from can arrive after the reader left.
+        let Some(cid) = pages
+            .try_get()
+            .and_then(|pages| reader_place::page_holding(&pages, &section).map(|p| p.id.clone()))
         else {
             return;
         };
@@ -1677,23 +1581,16 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             rinch_core::reactive::flush_pending_effects();
             let Some(el) = content_el.get() else { return };
             el.set_inner_html(&html);
-            // Marks before measuring columns, so pagination accounts for the final
-            // DOM (the wrap only changes text-node boundaries, not visible layout,
-            // but keeping the order avoids any doubt about it).
-            mark_feedback();
-            repaginate(target.clone());
-            // A second pass catches late reflow (e.g. images loading). Web-only:
-            // native `repaginate` already waits for layout itself.
-            crate::web_only! {
-                let closure = wasm_bindgen::closure::Closure::once(reflow);
-                if let Some(w) = crate::platform::window() {
-                    w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                        closure.as_ref().unchecked_ref(),
-                        250,
-                    ).ok();
-                }
-                closure.forget();
-            }
+            repaginate(target.clone(), true);
+            // Marks in a callback of their own: whatever goes wrong painting one cannot
+            // take the pagination with it. A mark only underlines, so the page measures
+            // the same with and without.
+            #[cfg(target_arch = "wasm32")]
+            later(0, mark_feedback);
+            // A second pass catches late reflow. Web-only: native `repaginate` already
+            // waits for layout itself.
+            #[cfg(target_arch = "wasm32")]
+            later(250, reflow);
         };
         if view_data.get().is_some_and(|v| v.pages.is_some()) {
             let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
@@ -1754,9 +1651,9 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             crate::pages::reader_pager::show_page(&el, range);
         }
         if let Some((section, screen)) = here(current_chapter, spans, current_page) {
-            place.set(Some(Place::Section { section, screen }));
+            place.set(Some(Place::Section { section: section.clone(), screen }));
+            save_progress((section, screen));
         }
-        save_progress();
     };
 
     // ── Bookmarks (beta only) ────────────────────────────────────────────────
@@ -1831,6 +1728,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             api::get::<Vec<BetaFeedback>>(&format!("/api/beta/{}/feedback", tokf), move |result| {
                 if let Ok(fb) = result {
                     feedback_list.set(fb);
+                    // The page may be open by now.
+                    refresh_marks();
                 }
             });
 
@@ -1890,7 +1789,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             // Its mark and any open popover pointing at it will
                             // be stale until the next chapter (re)load; at minimum
                             // don't leave the popover open on a deleted item.
-                            if popover_feedback_id.get().as_deref() == Some(feedback_id.as_str()) {
+                            if popover_feedback_id.try_get().flatten().as_deref() == Some(feedback_id.as_str()) {
                                 popover_feedback_id.set(None);
                             }
                         }
@@ -1931,6 +1830,11 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // range rect isn't available (defensive; shouldn't happen with a live
     // selection).
     let handle_selection = std::rc::Rc::new(move |client_x: i32, client_y: i32| {
+        // The listeners below (and the touch one's timer) outlive the page, and fire for
+        // whatever reader is open now; a freed signal panics when read.
+        if !current_chapter.is_alive() {
+            return;
+        }
         let Some(doc) = crate::platform::document() else { return; };
         let sel = match doc.get_selection().ok().flatten() {
             Some(s) => s,
@@ -2170,16 +2074,35 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             }
         });
     }
+    // Web: a resize, and what arrives after the page was measured and changes its
+    // layout: a web font, an image. Without this the count of screens is the old one's,
+    // and the last screens of a page that grew cannot be reached.
     crate::web_only! {
-        let resize_closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |_event: web_sys::Event| {
-            reflow();
+        let relayout = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+            let elsewhere = event.type_() == "load"
+                && event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .is_none_or(|el| el.closest("#reader-content").ok().flatten().is_none());
+            if !elsewhere {
+                reflow();
+            }
         }) as Box<dyn FnMut(_)>);
+        let on = relayout.as_ref().unchecked_ref();
         if let Some(window) = crate::platform::window() {
-            window
-                .add_event_listener_with_callback("resize", resize_closure.as_ref().unchecked_ref())
-                .ok();
+            window.add_event_listener_with_callback("resize", on).ok();
         }
-        resize_closure.forget();
+        if let Some(document) = crate::platform::document() {
+            // An image's `load` does not bubble, but it can be captured.
+            document.add_event_listener_with_callback_and_bool("load", on, true).ok();
+            if let Some(fonts) = js_sys::Reflect::get(&document, &"fonts".into())
+                .ok()
+                .and_then(|f| f.dyn_into::<web_sys::EventTarget>().ok())
+            {
+                fonts.add_event_listener_with_callback("loadingdone", on).ok();
+            }
+        }
+        relayout.forget();
     }
 
     // Submit feedback
@@ -2423,10 +2346,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                     span {
                                         {move || {
                                             let pages = pages.get();
-                                            let total = reader_place::chapter_total(&pages);
+                                            let total = plotweb_common::reader_chapter_total(&pages);
                                             // A part's title page is between chapters.
                                             active_chapter_id.get()
-                                                .and_then(|id| reader_place::chapter_number(&pages, &id))
+                                                .and_then(|id| plotweb_common::reader_chapter_number(&pages, &id))
                                                 .map(|n| format!("CH {n} OF {total}"))
                                                 .unwrap_or_default()
                                         }}
@@ -2459,12 +2382,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         div { class: "reader-contents-header",
                             "Contents"
                             span {
-                                {move || format!("{}", reader_place::chapter_total(&pages.get()))}
+                                {move || format!("{}", plotweb_common::reader_chapter_total(&pages.get()))}
                             }
                         }
                         div { class: "reader-contents-chapters",
                             for page in pages.get() {
-                                {reader_chapter_item(__scope, page.clone(), reader_place::chapter_number(&pages.get(), &page.id), active_chapter_id, load_chapter)}
+                                {reader_chapter_item(__scope, page.clone(), plotweb_common::reader_chapter_number(&pages.get(), &page.id), active_chapter_id, load_chapter)}
                             }
                         }
                         if !is_preview && (!bookmarks.get().is_empty() || !feedback_list.get().is_empty()) {

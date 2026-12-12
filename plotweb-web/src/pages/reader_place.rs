@@ -35,17 +35,6 @@ pub fn page_holding<'a>(pages: &'a [ReaderPage], id: &str) -> Option<&'a ReaderP
     pages.iter().find(|p| p.sections.iter().any(|s| s == id))
 }
 
-/// The number a page goes by in the contents: its place among the chapters. A part's
-/// title page has none.
-pub fn chapter_number(pages: &[ReaderPage], id: &str) -> Option<usize> {
-    let at = pages.iter().position(|p| p.id == id && p.kind == PageKind::Text)?;
-    Some(pages[..=at].iter().filter(|p| p.kind == PageKind::Text).count())
-}
-
-pub fn chapter_total(pages: &[ReaderPage]) -> usize {
-    pages.iter().filter(|p| p.kind == PageKind::Text).count()
-}
-
 /// A chapter served on its own, as the page it makes.
 pub fn single(chapter: Chapter) -> ReaderPageContent {
     ReaderPageContent {
@@ -128,6 +117,18 @@ pub struct Span {
     pub empty: bool,
 }
 
+/// The screens section `i` is on. The page's first starts where the page does: what
+/// stands above its text (a part's title, which can fill a short screen by itself) is
+/// part of it, and opening the page shows that.
+fn span_of(spans: &[Span], i: usize) -> Option<Span> {
+    let span = *spans.get(i)?;
+    Some(match (i, span.empty) {
+        (0, true) => Span { first: 0, last: 0, ..span },
+        (0, false) => Span { first: 0, ..span },
+        _ => span,
+    })
+}
+
 /// The screen `place` is on, among `total`.
 pub fn screen_of(place: &Place, page: &ReaderPageContent, spans: &[Span], total: i32) -> i32 {
     let end = (total - 1).max(0);
@@ -139,22 +140,21 @@ pub fn screen_of(place: &Place, page: &ReaderPageContent, spans: &[Span], total:
         return screen.min(end);
     }
     let Some(span) =
-        page.sections.iter().position(|s| &s.id == section).and_then(|i| spans.get(i))
+        page.sections.iter().position(|s| &s.id == section).and_then(|i| span_of(spans, i))
     else {
         return 0;
     };
-    let at = span.first.saturating_add(screen);
-    // Past the section's end the number means nothing here (it was saved when the
-    // section was longer, or on a smaller screen): its start.
-    (if at <= span.last { at } else { span.first }).clamp(0, end)
+    // Past the section's end (it was read on a smaller screen, or was longer then): its
+    // last screen, as for a chapter.
+    span.first.saturating_add(screen).min(span.last).clamp(0, end)
 }
 
 /// Where the reader is on `screen`: in the section at the top of it.
 pub fn place_at(screen: i32, page: &ReaderPageContent, spans: &[Span]) -> Option<Place> {
-    let holds = |s: &Span| s.first <= screen && screen <= s.last;
+    let spans: Vec<Span> = (0..spans.len()).filter_map(|i| span_of(spans, i)).collect();
     let at = spans
         .iter()
-        .position(|s| !s.empty && holds(s))
+        .position(|s| !s.empty && s.first <= screen && screen <= s.last)
         .or_else(|| spans.iter().rposition(|s| s.first <= screen))
         .unwrap_or(0);
     let section = page.sections.get(at)?.id.clone();
@@ -214,25 +214,34 @@ mod tests {
         .expect("what an older server sends");
         let pages = pages_of(&view);
         assert_eq!(pages, [page("c1", PageKind::Text, 0, &["c1"]), page("c2", PageKind::Text, 0, &["c2"])]);
-        assert_eq!((chapter_number(&pages, "c2"), chapter_total(&pages)), (Some(2), 2));
+        assert_eq!(page_holding(&pages, "c2").map(|p| p.id.as_str()), Some("c2"));
+        assert!(page_holding(&pages, "gone").is_none());
         view.pages = Some(vec![page("c1", PageKind::Text, 0, &["c1", "c2"])]);
         assert_eq!(pages_of(&view).len(), 1);
     }
 
     #[test]
-    fn title_pages_are_listed_but_not_counted() {
-        let pages = [
-            page("p1", PageKind::Title, 0, &["p1"]),
-            page("c1", PageKind::Text, 1, &["c1", "s1"]),
-            page("p2", PageKind::Title, 0, &["p2"]),
-            page("c2", PageKind::Text, 1, &["c2"]),
-        ];
-        assert_eq!(chapter_number(&pages, "p1"), None);
-        assert_eq!(chapter_number(&pages, "c1"), Some(1));
-        assert_eq!(chapter_number(&pages, "c2"), Some(2));
-        assert_eq!(chapter_total(&pages), 2);
-        assert_eq!(page_holding(&pages, "s1").map(|p| p.id.as_str()), Some("c1"));
-        assert!(page_holding(&pages, "gone").is_none());
+    fn a_part_opens_on_its_title() {
+        // On a short screen the title fills the first by itself, so everything in a
+        // section is on later ones. With and without text of the part's own.
+        let page = content(PageKind::Title, &[("p", Opening::Plain, "a"), ("s", Opening::Break, "b")]);
+        let full = [span(1, 2), span(2, 4)];
+        let bare = [Span { first: 1, last: 1, empty: true }, span(1, 4)];
+        for (spans, places) in [
+            (full, [at("p", 0), at("p", 1), at("p", 2), at("s", 1), at("s", 2)]),
+            (bare, [at("p", 0), at("s", 0), at("s", 1), at("s", 2), at("s", 3)]),
+        ] {
+            for (screen, place) in places.into_iter().enumerate() {
+                assert_eq!(screen_of(&place, &page, &spans, 5), screen as i32);
+                assert_eq!(place_at(screen as i32, &page, &spans), Some(place));
+            }
+            // The page it had to itself before its scenes flowed onto it.
+            assert!(screen_of(&at("p", 9), &page, &spans, 5) <= 2);
+        }
+        // With room for both, the screen with the title is also where the scene starts.
+        let spans = [Span { first: 0, last: 0, empty: true }, span(0, 1)];
+        assert_eq!(place_at(0, &page, &spans), Some(at("s", 0)));
+        assert_eq!(screen_of(&at("s", 0), &page, &spans, 2), 0);
     }
 
     #[test]
@@ -278,8 +287,9 @@ mod tests {
         assert_eq!(go(at("c", 0)), 0);
         assert_eq!(go(at("s1", 0)), 2);
         assert_eq!(go(at("s1", 2)), 4);
-        assert_eq!(go(at("s1", 9)), 2, "a number from before: the section's start");
-        assert_eq!(go(at("s2", i32::MAX)), 5);
+        assert_eq!(go(at("s1", 9)), 5, "saved on a smaller screen: the section's end");
+        assert_eq!(go(at("s2", i32::MAX)), 6);
+        assert_eq!(go(at("c", 9)), 2);
         assert_eq!(go(at("gone", 3)), 0);
         assert_eq!(go(Place::End), 6);
         assert_eq!(go(at("s1", -4)), 2);

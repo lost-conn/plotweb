@@ -1,6 +1,6 @@
 //! Editor pane: the chapter prose surface, its topbar (title, word count, save
 //! status), the save-alert banner, and the feedback sidebar. Also home to
-//! `scroll_to_text_in_editor` and its text-matching helpers, shared with the
+//! `scroll_to_text_in_editor` (which finds the words with `quote_match`), shared with the
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
 use rinch::prelude::*;
@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::pages::editor_utils;
+use crate::pages::quote_match::{self, normalize_whitespace, normalize_whitespace_map, utf8_byte_to_utf16};
 use crate::rinch_backend::Editor;
 
 use super::super::sigils;
@@ -83,12 +84,7 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
     }
 
     // Find all matches of the normalized needle in the normalized text
-    let mut matches: Vec<usize> = Vec::new();
-    let mut search_start = 0;
-    while let Some(pos) = norm_text[search_start..].find(&norm_needle) {
-        matches.push(search_start + pos);
-        search_start += pos + 1;
-    }
+    let mut matches = quote_match::occurrences(&norm_text, &norm_needle);
 
     // Fuzzy fallback: if no exact match, try progressively shorter prefixes
     // (the author may have edited the text after feedback was left)
@@ -102,11 +98,7 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
             }
             if try_len == 0 { break; }
             let prefix = &norm_needle[..try_len];
-            search_start = 0;
-            while let Some(pos) = norm_text[search_start..].find(prefix) {
-                matches.push(search_start + pos);
-                search_start += pos + 1;
-            }
+            matches = quote_match::occurrences(&norm_text, prefix);
             if !matches.is_empty() {
                 log::info!("scroll_to_text: fuzzy match with {}/{} chars", try_len, norm_needle.len());
                 break;
@@ -125,7 +117,7 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
     let effective_needle_len = if matches.is_empty() { norm_needle.len() } else {
         // Check if first match is an exact-length match
         let first = matches[0];
-        if first + norm_needle.len() <= norm_text.len() && &norm_text[first..first + norm_needle.len()] == norm_needle.as_str() {
+        if norm_text[first..].starts_with(&norm_needle) {
             norm_needle.len()
         } else {
             // Fuzzy: find the prefix length that matched
@@ -142,19 +134,10 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
 
     // Pick the best match using context_block for disambiguation
     let norm_context = normalize_whitespace(context_block);
-    let norm_match_start = if matches.len() == 1 || norm_context.is_empty() {
-        matches[0]
-    } else {
-        // Find the match whose surrounding text best matches context_block
-        // by looking for the longest common substring between context and surrounding text
-        *matches.iter().min_by_key(|&&pos| {
-            let ctx_start = pos.saturating_sub(norm_context.len());
-            let ctx_end = (pos + effective_needle_len + norm_context.len()).min(norm_text.len());
-            let surrounding = &norm_text[ctx_start..ctx_end];
-            // Score: length of longest contiguous overlap with context
-            let score = longest_common_substring(surrounding, &norm_context);
-            norm_context.len().saturating_sub(score)
-        }).unwrap()
+    let Some(norm_match_start) =
+        quote_match::best_match(&norm_text, &matches, effective_needle_len, &norm_context)
+    else {
+        return;
     };
 
     // Map normalized offsets back to original byte offsets
@@ -291,14 +274,6 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
     }
 }
 
-/// Convert a UTF-8 byte offset within a string to a UTF-16 code unit offset.
-/// DOM APIs (Range.setStart, Text.splitText) use UTF-16 offsets,
-/// but Rust's str::find returns UTF-8 byte positions.
-fn utf8_byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
-    let clamped = byte_offset.min(text.len());
-    text[..clamped].encode_utf16().count() as u32
-}
-
 /// Recursively collect text nodes under `node`, inserting a space at block-element
 /// boundaries so that cross-paragraph selections can be matched.
 fn collect_text_nodes_spaced(
@@ -331,86 +306,6 @@ fn collect_text_nodes_spaced(
             collect_text_nodes_spaced(&child, text_nodes, full_text, node_offsets);
         }
     }
-}
-
-/// Collapse runs of whitespace into a single space and trim.
-fn normalize_whitespace(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut last_was_space = true; // true to trim leading
-    for c in s.chars() {
-        if c.is_whitespace() {
-            if !last_was_space {
-                result.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            result.push(c);
-            last_was_space = false;
-        }
-    }
-    if result.ends_with(' ') {
-        result.pop();
-    }
-    result
-}
-
-/// Normalize whitespace and return a mapping from each normalized byte offset
-/// to the corresponding original byte offset.
-fn normalize_whitespace_map(s: &str) -> (String, Vec<usize>) {
-    let mut result = String::with_capacity(s.len());
-    let mut mapping = Vec::with_capacity(s.len());
-    let mut last_was_space = true;
-    for (byte_idx, c) in s.char_indices() {
-        if c.is_whitespace() {
-            if !last_was_space {
-                mapping.push(byte_idx);
-                result.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            // For multi-byte chars, push the byte_idx for each byte of the output char
-            let start = result.len();
-            result.push(c);
-            let added = result.len() - start;
-            for i in 0..added {
-                mapping.push(byte_idx + i);
-            }
-            last_was_space = false;
-        }
-    }
-    if result.ends_with(' ') {
-        result.pop();
-        mapping.pop();
-    }
-    // Sentinel: map one past the end
-    mapping.push(s.len());
-    (result, mapping)
-}
-
-/// Find the length of the longest common substring between two strings.
-fn longest_common_substring(a: &str, b: &str) -> usize {
-    // Simple O(n*m) approach, fine for short context blocks (<= 200 chars)
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let mut max_len = 0;
-    // Use a single-row DP to save memory
-    let mut prev = vec![0usize; b_bytes.len() + 1];
-    let mut curr = vec![0usize; b_bytes.len() + 1];
-    for i in 1..=a_bytes.len() {
-        for j in 1..=b_bytes.len() {
-            if a_bytes[i - 1] == b_bytes[j - 1] {
-                curr[j] = prev[j - 1] + 1;
-                if curr[j] > max_len {
-                    max_len = curr[j];
-                }
-            } else {
-                curr[j] = 0;
-            }
-        }
-        std::mem::swap(&mut prev, &mut curr);
-        curr.iter_mut().for_each(|v| *v = 0);
-    }
-    max_len
 }
 
 /// Map a byte offset in the concatenated full text back to a (node_index, offset_within_node).

@@ -413,6 +413,40 @@ proptest! {
                 }
             }
             prop_assert_eq!(next, sections.len(), "every section is on a page");
+
+            // What is below the page level reads on with its nearest listed ancestor,
+            // as long as no other page came in between.
+            let on = |i: usize| pages.iter().position(|p| p.sections.contains(&i)).unwrap();
+            for (i, s) in sections.iter().enumerate().filter(|(_, s)| s.heading > page_level) {
+                let nearest =
+                    s.ancestors.iter().find_map(|a| sections.iter().position(|o| o.id == *a));
+                if let Some(a) = nearest
+                    && on(a) == on(i - 1)
+                {
+                    prop_assert_eq!(on(i), on(a), "a scene joins its chapter");
+                }
+            }
+
+            // Every page is a chapter to read but the parts that head others.
+            let listed: Vec<plotweb_common::ReaderPage> = pages
+                .iter()
+                .map(|p| plotweb_common::ReaderPage {
+                    id: sections[p.lead()].id.to_string(),
+                    title: String::new(),
+                    kind: p.kind,
+                    depth: p.depth,
+                    sections: sections[p.sections.clone()].iter().map(|s| s.id.to_string()).collect(),
+                })
+                .collect();
+            let chapters = plotweb_common::reader_chapters(&listed);
+            for (page, is_chapter) in pages.iter().zip(&chapters) {
+                let lead = &sections[page.lead()].id;
+                let heads = pages.iter().any(|p| {
+                    sections[p.lead()].id != *lead && sections[p.lead()].ancestors.contains(lead)
+                });
+                prop_assert_eq!(*is_chapter, page.kind == tree::PageKind::Text || !heads);
+            }
+            prop_assert_eq!(listed.is_empty(), plotweb_common::reader_chapter_total(&listed) == 0);
         }
     }
 }

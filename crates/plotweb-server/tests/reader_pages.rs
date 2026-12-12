@@ -325,6 +325,41 @@ async fn places_saved_by_section_and_the_unread_count_hold_in_pages() {
     assert_eq!(shelf(&mut app).await, (json!(3), json!(3)));
 }
 
+/// A part whose scenes stand straight in it has no chapter of its own: it is one, on the
+/// shelf as in the contents, and shows as unread until it is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_holding_only_scenes_is_a_chapter_to_read() {
+    let (mut app, book) = novel().await;
+    let (token, _) = link(&mut app, &book, json!({ "username": "author" })).await;
+    // s4 stays in Part Two; its chapter goes.
+    edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new("s4"), &NodeId::new("p2"), 0).map(|_| ()).unwrap();
+        p.delete_subtree(&NodeId::new("c3")).map(|_| ()).unwrap();
+    });
+    let numbers = |view: &Value| -> (Vec<Option<usize>>, usize) {
+        let pages: Vec<plotweb_common::ReaderPage> = serde_json::from_value(view["pages"].clone()).unwrap();
+        let number = |p: &plotweb_common::ReaderPage| plotweb_common::reader_chapter_number(&pages, &p.id);
+        (pages.iter().map(number).collect(), plotweb_common::reader_chapter_total(&pages))
+    };
+    let view = ok(&mut app, &format!("/api/beta/{token}")).await;
+    assert_eq!(contents(&view).last().unwrap(), "title 0 Part Two: p2 s4");
+    assert_eq!(numbers(&view), (vec![None, Some(1), Some(2), Some(3)], 3));
+    for (section, unread) in [("s3", 1), ("s4", 0)] {
+        app.put(&format!("/api/beta/{token}/progress"), &json!({ "chapter_id": section, "page": 0 })).await;
+        assert_eq!(shelf(&mut app).await, (json!(3), json!(unread)), "after {section}");
+    }
+    // Nothing but parts: as many chapters as parts.
+    edit_project(&app, &book, |p| {
+        for id in ["c1", "c2"] {
+            p.delete_subtree(&NodeId::new(id)).map(|_| ()).unwrap();
+        }
+    });
+    let view = ok(&mut app, &format!("/api/beta/{token}")).await;
+    assert_eq!(numbers(&view), (vec![Some(1), Some(2)], 2));
+    app.put(&format!("/api/beta/{token}/progress"), &json!({ "chapter_id": "p1", "page": 0 })).await;
+    assert_eq!(shelf(&mut app).await, (json!(2), json!(1)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_copy_pinned_before_pages_reads_as_it_did() {
     let (mut app, book) = novel().await;

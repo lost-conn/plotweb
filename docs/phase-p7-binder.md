@@ -1355,18 +1355,40 @@ Additive:
 Everything stays keyed by **section**. The reader wraps each section's text, sanitised by
 itself, in its own element; marks are painted and selections resolved inside it. A selection
 that runs over a scene break is cut back to its first section, visibly, before the comment
-box opens. Progress and bookmarks store the section at the top of the screen and the screen
-counted from where that section starts (`plotweb-web/src/pages/reader_place.rs`): the same
-fields as before, so an old value (a scene and its page when it stood alone) opens at that
-scene inside its chapter, at its start when the number is past its end. The dashboard's
-chapter and unread counts are of text pages (`reader_chapter_counts`): a part's title page
-is not a chapter to read.
+box opens. Quotes are found again by `pages/quote_match.rs` (host-tested, shared with the
+editor's jump to a comment). Marks are painted in a callback of their own, after the page is
+cut into screens, so nothing that goes wrong with one can cost the reader the page.
+
+Progress and bookmarks store the section at the top of the screen and the screen counted from
+where that section starts (`plotweb-web/src/pages/reader_place.rs`): the same fields as
+before, so an old value (a scene and its page when it stood alone) opens at that scene inside
+its chapter. The number depends on the layout it was counted in:
+
+- past the section's end on this one (it was read on a phone, this is a desktop), the place is
+  the section's **last** screen, never its start;
+- progress is saved when the reader goes somewhere (opens a page, turns one), and opening
+  saves the place asked for, not the screen it was clamped to. Laying the page out again (a
+  resize, a web font or a picture arriving late) saves nothing and comes back to the same
+  place, so a wider window and back is where they were. It counts the screens again, so the
+  last ones of a page that grew can be reached;
+- a page's first section starts where the page does, title included, so a part opens on its
+  title even where that fills the screen.
+
+**What is a chapter to read** is one rule (`plotweb_common::reader_chapters`), behind the
+numbers and the total in the contents, the folio's "CH 2 OF 9", and the dashboard's chapter
+and unread counts: every page, except a title page with other pages listed under it. That one
+is a heading. So a part holding only scenes is a chapter, numbered, and unread until it is
+opened (its text is on its title page); a book of nothing but parts has as many chapters as
+parts; and a part with nothing in it yet counts as an empty chapter always did. Text that a
+part with chapters has on its own title page does not count by itself.
 
 ### 10.6 Export
 
 `ExportChapter::opening` says how a section opens. Markdown prints a break as `---`, DOCX as
 its centred `* * *`, EPUB as `<hr/>`, and EPUB writes a document a page with parts nesting
-chapters in the contents. Shown titles are headings at their own level. Choosing a top-level
+chapters in the contents. Each is XML, so every void element (a picture's `<img>` above all)
+is closed and its attributes quoted (`coerce_void_elements_xhtml`): one left open would cost
+the whole chapter. Shown titles are headings at their own level. Choosing a top-level
 section still takes everything in it. Flat books are byte-identical
 (`crates/plotweb-export/tests/flat_golden.rs`, whose fixtures the exporter before this wrote).
 
@@ -1379,8 +1401,12 @@ shown, each came back as a chapter.
 ### 10.7 Tests
 
 `tree::pages` unit tests (each rule) and `tree_props::pages_hold_every_section_once_in_order`
-(any tree, any limit: every section on exactly one page, in order);
+(any tree, any limit: every section on exactly one page, in order, a scene with its chapter
+unless a page came in between, and what counts as a chapter);
 `project::binder` tests for the settings (stored only once chosen, garbage, older writers,
 convergence) and the binder proptest's two new ops; `plotweb-server/tests/reader_pages.rs`
 (preview, live and pinned links, limits, old pins, places, unread, flat responses, exports,
-restore); `reader_place` unit tests; e2e `binder-reader-pages.spec.ts`.
+restore); `plotweb-export/tests/epub_xml.rs` (chapters with pictures, read back with an XML
+parser); `reader_place` and `quote_match` unit tests; e2e `binder-reader-pages.spec.ts` and
+`binder-reader-places.spec.ts` (another width, a resize, a late font or picture, a comment on a
+line of dialogue, a part of scenes, a closed reader's listeners).
