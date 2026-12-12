@@ -14,6 +14,74 @@ use crate::api;
 use super::super::BookPane;
 use super::super::state::BookState;
 
+/// One passage a restore kept aside (`GET …/history/{cp}/aside`, phase P, P5): text
+/// that was outside the manuscript when a version was restored over it. Read-only.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(in crate::pages::book) struct AsidePassage {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub word_count: u64,
+}
+
+/// "1 passage kept aside" / "3 passages kept aside".
+pub(in crate::pages::book) fn aside_label(n: usize) -> String {
+    if n == 1 { "1 passage kept aside".to_string() } else { format!("{n} passages kept aside") }
+}
+
+/// The read-only lines of a kept passage.
+fn aside_text(content: &str) -> String {
+    plotweb_common::note_links::note_plain_text(content)
+}
+
+fn render_aside(__scope: &mut RenderScope, oid: Signal<String>, history_aside: Signal<Option<(String, Vec<AsidePassage>)>>) -> NodeHandle {
+    let open = Signal::new(false);
+    let passages = move || {
+        history_aside
+            .get()
+            .filter(|(cp, _)| *cp == oid.get())
+            .map(|(_, p)| p)
+            .unwrap_or_default()
+    };
+    rsx! {
+        div { class: "history-aside",
+            if !passages().is_empty() {
+                div {
+                    class: "history-aside-toggle",
+                    onclick: move || open.update(|o| *o = !*o),
+                    {move || format!("{} {}", if open.get() { "\u{25be}" } else { "\u{25b8}" }, aside_label(passages().len()))}
+                }
+                if open.get() {
+                    for passage in passages() {
+                        div {
+                            key: passage.id.clone(),
+                            class: "history-aside-passage",
+                            div { class: "history-aside-head",
+                                Text { size: "sm", weight: "500", {passage.title.clone()} }
+                                Text { size: "xs", color: "dimmed", {format!("{} words", passage.word_count)} }
+                                Button {
+                                    variant: "subtle",
+                                    size: "xs",
+                                    onclick: {
+                                        let text = aside_text(&passage.content);
+                                        move || {
+                                            crate::platform::copy_text(&text);
+                                        }
+                                    },
+                                    "Copy text"
+                                }
+                            }
+                            div { class: "history-aside-text", {aside_text(&passage.content)} }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Entries the server returns per page.
 const PAGE: usize = 50;
 
@@ -116,6 +184,7 @@ fn render_history_commit(
     show_restore_confirm: Signal<Option<String>>,
     bid_signal: Signal<String>,
     history_diff: Signal<Option<CommitDiff>>,
+    history_aside: Signal<Option<(String, Vec<AsidePassage>)>>,
 ) -> NodeHandle {
     let oid_signal = Signal::new(commit.oid.clone());
     // A checkpoint's id (`cp-…`) means nothing to an author; a git hash is how the
@@ -168,6 +237,19 @@ fn render_history_commit(
                                         }
                                     },
                                 );
+                                // A binder book (P7c) also shows what a restore kept
+                                // aside: the checkpoint taken just before it.
+                                if crate::local_book::is_binder(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
+                                    let cp = oid2.clone();
+                                    api::get::<Vec<AsidePassage>>(
+                                        &format!("/api/books/{}/history/{}/aside", bid2, oid2),
+                                        move |result| {
+                                            if let Ok(passages) = result {
+                                                history_aside.set(Some((cp, passages)));
+                                            }
+                                        },
+                                    );
+                                }
                                 api::get::<CommitDiff>(
                                     &format!("/api/books/{}/history/{}/diff", bid2, oid2),
                                     move |result| {
@@ -195,6 +277,8 @@ fn render_history_commit(
             if is_expanded() {
                 div {
                     style: "margin-top: 12px; border-top: 1px solid var(--rinch-color-border); padding-top: 12px;",
+
+                    {render_aside(__scope, oid_signal, history_aside)}
 
                     // Show diff hunks for each changed chapter
                     for ch_diff in history_diff.get().map(|d| d.changed_chapters).unwrap_or_default() {
@@ -373,6 +457,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         show_restore_confirm,
         bid_signal,
         history_diff,
+        history_aside,
         ..
     } = state;
     let HistoryLists {
@@ -413,6 +498,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         show_restore_confirm,
                         bid_signal,
                         history_diff,
+                        history_aside,
                     )}
                 }
 
@@ -463,6 +549,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                             show_restore_confirm,
                             bid_signal,
                             history_diff,
+                            history_aside,
                         )}
                     }
 

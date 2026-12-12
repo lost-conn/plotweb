@@ -962,3 +962,88 @@ never a legacy edit:
   once, so the re-projection had already shown the new chapter before the page pushed it
   again; the push now skips an id already listed (`pages/book/mod.rs`), and a rebuilt
   run showed one row.
+
+### P7c: the binder, behind the switch
+
+**What changed.** A book whose binder is switched on (`Book.binder = true`, P7a's
+`PLOTWEB_BINDER_BOOKS`) gets the binder as its sidebar; every other book renders exactly as
+before (the old chapter list, chapters pane and notes Tree view stay until P7d).
+
+- **Ops** (`crates/plotweb-crdt/src/project/binder.rs`, shared by client and server like
+  P7b's `native`): `create` (a section or a note under any live node, a manuscript root or
+  the notes root; a section inside a manuscript takes `default_role` of its depth, a note
+  made inside a manuscript is excluded and role-less, decision 4's chapter-local note),
+  `move_node` (refused before writing by `validate_move`; a role-less node that becomes
+  included takes the role of its new depth **in the same change**; a trashed node moved to
+  a live parent is restored there; returns `Moved` for the toast), `cut_to_notes`,
+  `keep_here` (a move to where it already is: a fresh `loc`, which clears a recovered
+  badge), `set_excluded` (manuscript nodes only), `set_role`, `set_numbered`, `rename`
+  (any node; P7b's `rename_chapter` stays top level), `set_collapsed`, `delete`,
+  `restore`, `set_levels` (trimmed, deduplicated, at least one; re-roles nothing,
+  decision Q1), `set_numbering`, plus the pure `numerals` and `role_counts`. Client
+  wrappers `local_project::binder_*` run each through `native::apply` (one change with
+  the relink), exactly as P7b's writes.
+- **Projection** (`plotweb-web/src/binder_model.rs`, pure and host-tested):
+  `build(project) -> BinderView` (one row per visible node: area, depth, title, role,
+  numeral, included/excluded/dimmed, recovered reason, facets, which editor it opens,
+  the bodies it counts, `beyond_stack`), the drop geometry (`zone_at`, the notes tree's
+  28/44/28 split), `plan_drop` (every §1.6 row, refusals mapped to the table's words by
+  `refusal_text`), `move_message`, `undone_notices`, roman numerals and the numbering
+  label. `store.binder` holds the view; `local_book` rebuilds it after every write and
+  every merge.
+- **UI** (`plotweb-web/src/pages/book/binder.rs`, CSS in `css.rs::BINDER_CSS`): the
+  Manuscript, Notes (with Q6's filter bar from `notes_filter.rs` at its top) and Trash
+  sections; rows with twist, icon, numeral, title, recovered pill, facet marks and word
+  count; a ⋯ menu per row (Open, Rename, New *level* inside, New note here, Move to…, Cut
+  to notes, Exclude/Include, the role list with None, Number/Don't number, Keep here,
+  Delete); drag with a drop highlight; the toast with Undo for moves and deletes (no
+  confirm dialog, Q3); a Move to… dialog listing every destination (the ones `plan_drop` refuses are
+  greyed and not clickable); the trash with Restore per row. On ≤768px the sidebar is a
+  bottom sheet (72% high, grab handle, 40px rows) opened by the topbar's menu button; a
+  long press starts a drag (rinch's touch DnD), and Move to… needs no gesture.
+- **Editors** (Q2): a node with a role opens in the chapter editor (the server's
+  `GET /chapters/{id}` serves any live node with a body on a binder book), a role-less
+  one in the note editor. The chapter editor carries a banner when the open node is
+  excluded ("Include it"), inside an excluded node, cut to the notes, bodiless ("Add
+  text", which names `note:{id}` through `native::ensure_body`, the server's name), or
+  nested beyond the level stack; children of the open node are listed under it.
+- **Manuscript view** (clicking the manuscript row; reuses `BookPane::Chapters`, whose old
+  list is hidden on a binder book): word and role counts, the level stack shown and
+  editable ("Chapter › Scene", with the hint that nothing written is renamed), numbering
+  (across the manuscript / restart in each part), and the contents.
+- **Reads.** New `GET /api/books/{id}/sections` (owner-checked, read-only, any book):
+  `manuscript::chapters`, the included sections in reading order with their content.
+  For a binder book `store.chapters` is those sections (titles from the device's tree),
+  so Find and the export list cover nested scenes; Preview reads `/sections` too. Word
+  counts come from `/word-counts`, overlaid with the open editor's live count.
+- **Undone notice** (decision 1): a merge that adds a node to `Tree::undone()` shows
+  "*X* was moved on two devices at once; the later move was undone." once, in the
+  `structure-notice` banner (`BookState::undone_seen`, seeded when the book opens).
+- **History** (§4 gaps): on a binder book a refused restore keeps the dialog open with
+  the server's 409 text, or "This version could not be restored. Nothing was changed;
+  try again in a moment." for anything else (`ApiError` now carries `status`); a
+  BeforeRestore checkpoint lists "*N passages kept aside*", expandable, read-only, each
+  with **Copy text**.
+- **Refusal messages**: `local_project::edit` maps `NativeError::Project(Move(why))` to
+  §1.6's words instead of the generic conflict notice (into-itself refusals say nothing).
+
+**Departures.**
+
+- *Phone sheet breakpoint.* The bottom sheet appears at ≤768px, where today's drawer
+  appears, not at decision 4's 1440px: that width is about three columns, which do not
+  exist until P10.
+- *Bodies at creation.* Every binder-made node gets its body at creation
+  (`binder::body_for_new`: `note:{id}` in the notes, `chapter:{id}` directly under a
+  manuscript root, `node:{id}` deeper), as §2.1 asks; the only later naming is the
+  explicit "Add text" (P7b's `note:{id}` rule, same as the server), never on open.
+- *Front matter.* The manuscript root's own body is read by every surface (P5) but the
+  binder offers no way to write one; deferred to P7d.
+- *Container placeholder.* A container's empty body shows the ordinary empty editor with
+  its children listed below, not a placeholder text inside the editor.
+- *Manuscript view* lists the top-level contents only (nested ones are in the binder).
+- *Metadata.* Typography stays on the primary manuscript (P7b); the level stack and
+  numbering are edited for the manuscript whose view is open (every project has one until
+  P9).
+- *Beta reader limit* stays a number (the place in the top-level list, the server's rule).
+
+**Tests.** RESULTS-TBD

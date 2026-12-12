@@ -45,6 +45,15 @@ pub(in crate::pages::book) fn record_chapter_word_count(
             }
         });
     }
+    // A binder book's per-body counts (P7c): the open body's live count wins.
+    if store.binder.with(|b| b.is_some()) {
+        let doc = crate::local_project::body_name(bid, chapter_id, crate::local_store::BodyKind::Chapter);
+        if store.word_counts.with(|w| w.get(&doc) != Some(&count)) {
+            store.word_counts.update(|w| {
+                w.insert(doc, count);
+            });
+        }
+    }
     // The projection's snapshot too. For a project-backed book that includes a chapter
     // REST never listed (made here or learned from the project), which the project-mode
     // chapter list would otherwise paint back to 0.
@@ -313,6 +322,9 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
                 .get()
                 .into_iter()
                 .find(|c| c.id == new_cid)
+                // A binder book's node outside the section list (cut to the notes,
+                // excluded) made here: from the project (P7c).
+                .or_else(|| crate::local_book::node_as_chapter(&bid, &new_cid))
                 .ok_or(()),
             other => other.map_err(|_| ()),
         };
@@ -398,7 +410,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
 /// sets `pending_new_chapter` and switches pane). `set_timeout(0)` because the
 /// node is not in the document until the `if` branch that holds it has been
 /// inserted, which happens after this returns.
-fn inline_title_input(
+pub(in crate::pages::book) fn inline_title_input(
     __scope: &mut RenderScope,
     placeholder: &'static str,
     title: Signal<String>,
@@ -524,7 +536,7 @@ where
     rsx! {
         div {
             class: "book-main-scroll",
-            style: {move || if matches!(active_pane.get(), BookPane::Chapters) { "" } else { "display:none;" }},
+            style: {move || if matches!(active_pane.get(), BookPane::Chapters) && store.binder.with(|b| b.is_none()) { "" } else { "display:none;" }},
 
             div { class: "chapters-pane",
                 PaneHeader {

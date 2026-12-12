@@ -1725,3 +1725,175 @@ proptest! {
         prop_assert!(apply_legacy_edit(old, &before, &after).is_ok());
     }
 }
+
+// ── The binder's ops (P7c) ───────────────────────────────────────────────────
+
+/// One binder step: an op picked by index from what the device can see, so the same
+/// generated step means something on any tree.
+#[derive(Clone, Debug)]
+enum BinderOp {
+    /// Make a section or a note under a live node, a manuscript root or the notes root.
+    Create(Index, Index, bool),
+    /// Move a live or trashed node under a live node or root (a drag, or Move to…).
+    Move(Index, Index, Index),
+    CutToNotes(Index),
+    KeepHere(Index),
+    Exclude(Index, bool),
+    Role(Index, Option<u8>),
+    Numbered(Index, bool),
+    Rename(Index, String),
+    Delete(Index),
+    Restore(Index),
+    Levels(u8),
+}
+
+fn binder_op() -> impl Strategy<Value = BinderOp> {
+    prop_oneof![
+        3 => (any::<Index>(), any::<Index>(), any::<bool>()).prop_map(|(p, i, s)| BinderOp::Create(p, i, s)),
+        5 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::Move(n, p, i)),
+        1 => any::<Index>().prop_map(BinderOp::CutToNotes),
+        1 => any::<Index>().prop_map(BinderOp::KeepHere),
+        1 => (any::<Index>(), any::<bool>()).prop_map(|(n, b)| BinderOp::Exclude(n, b)),
+        1 => (any::<Index>(), proptest::option::of(0u8..3)).prop_map(|(n, r)| BinderOp::Role(n, r)),
+        1 => (any::<Index>(), any::<bool>()).prop_map(|(n, b)| BinderOp::Numbered(n, b)),
+        1 => (any::<Index>(), text()).prop_map(|(n, t)| BinderOp::Rename(n, t)),
+        2 => any::<Index>().prop_map(BinderOp::Delete),
+        1 => any::<Index>().prop_map(BinderOp::Restore),
+        1 => (0u8..3).prop_map(BinderOp::Levels),
+    ]
+}
+
+/// Run a binder op on `p`, the way the client does (`native::apply`, one change with
+/// the relink). Refusals the binder answers with a message are fine; anything else is
+/// a failure.
+fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), TestCaseError> {
+    use plotweb_crdt::project::binder::{self, NewNode};
+    let tree = p.tree();
+    let live: Vec<String> = tree
+        .live_nodes()
+        .filter(|n| n.record.kind != Kind::Manuscript)
+        .map(|n| n.record.id.0.clone())
+        .collect();
+    let mut parents: Vec<String> = live.clone();
+    parents.push(NOTES_ROOT.to_string());
+    parents.extend(tree.manuscripts().iter().map(|m| m.0.clone()));
+    let trashed: Vec<String> = tree.trash().iter().map(|n| n.0.clone()).collect();
+    let any_node: Vec<String> = live.iter().chain(trashed.iter()).cloned().collect();
+    let root = tree.manuscripts().first().map(|m| m.0.clone());
+    let pick = |i: &Index, v: &[String]| (!v.is_empty()).then(|| i.get(v).clone());
+    let count = |parent: &str| tree.children(parent).len();
+    let result: Result<(), native::NativeError> = match op {
+        BinderOp::Create(at, i, section) => {
+            let parent = at.get(&parents).clone();
+            let index = i.index(count(&parent) + 1);
+            let what = if *section { NewNode::Section } else { NewNode::Note };
+            let id = format!("b{fresh}");
+            native::apply(p, |p| binder::create(p, &id, "New", &parent, index, what).map(|_| ()))
+        }
+        BinderOp::Move(n, at, i) => {
+            let Some(id) = pick(n, &any_node) else { return Ok(()) };
+            let parent = at.get(&parents).clone();
+            let index = i.index(count(&parent) + 1);
+            native::apply(p, |p| binder::move_node(p, &id, &parent, index).map(|_| ()))
+        }
+        BinderOp::CutToNotes(n) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::cut_to_notes(p, &id).map(|_| ()))
+        }
+        BinderOp::KeepHere(n) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::keep_here(p, &id))
+        }
+        BinderOp::Exclude(n, on) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::set_excluded(p, &id, *on))
+        }
+        BinderOp::Role(n, r) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            let role = r.map(|r| ["part", "chapter", "scene"][r as usize]);
+            native::apply(p, |p| binder::set_role(p, &id, role))
+        }
+        BinderOp::Numbered(n, on) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::set_numbered(p, &id, *on))
+        }
+        BinderOp::Rename(n, t) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::rename(p, &id, t))
+        }
+        BinderOp::Delete(n) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            native::apply(p, |p| binder::delete(p, &id))
+        }
+        BinderOp::Restore(n) => {
+            let Some(id) = pick(n, &trashed) else { return Ok(()) };
+            native::apply(p, |p| binder::restore(p, &id).map(|_| ()))
+        }
+        BinderOp::Levels(k) => {
+            let Some(root) = root else { return Ok(()) };
+            let stacks: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
+            let levels: Vec<String> = stacks[*k as usize].iter().map(|s| s.to_string()).collect();
+            native::apply(p, |p| binder::set_levels(p, &root, &levels))
+        }
+    };
+    match result {
+        Ok(()) | Err(native::NativeError::Refused(_)) => Ok(()),
+        Err(native::NativeError::Project(plotweb_crdt::project::ProjectError::Move(_))) => Ok(()),
+        Err(e) => Err(TestCaseError::fail(format!("{op:?} failed: {e:?}"))),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BinderStep {
+    /// Device 0 or 1 (or 2: the server) runs a binder op.
+    Op(usize, BinderOp),
+    /// Device 0 or 1 pushes and pulls.
+    Sync(usize),
+}
+
+fn binder_step() -> impl Strategy<Value = BinderStep> {
+    prop_oneof![
+        6 => (0usize..3, binder_op()).prop_map(|(d, op)| BinderStep::Op(d, op)),
+        2 => (0usize..2).prop_map(BinderStep::Sync),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(48)))]
+
+    /// The binder's ops (P7c: nesting, cutting, excluding, roles, trash and restore,
+    /// level stacks) on two devices and the server, offline in between: every push
+    /// passes `check_push`, no op fails except with a refusal the binder words for the
+    /// author, every copy keeps the tree's invariants (`check_tree`: every node placed
+    /// once, no cycle, recovered nodes at the notes root and never included) after
+    /// every step, and all three end on one tree, undone moves and recoveries included.
+    #[test]
+    fn binder_ops_on_two_devices_converge_and_every_push_is_accepted(
+        start in book(),
+        steps in prop::collection::vec(binder_step(), 1..50),
+    ) {
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let mut devs: Vec<Project> = (0..2).map(|_| Project::load(&server.save()).unwrap()).collect();
+        for (k, step) in steps.iter().enumerate() {
+            match step {
+                BinderStep::Op(2, op) => run_binder_op(&mut server, op, &format!("s{k}"))?,
+                BinderStep::Op(d, op) => run_binder_op(&mut devs[*d], op, &format!("d{d}x{k}"))?,
+                BinderStep::Sync(d) => push(&mut server, &mut devs[*d])?,
+            }
+            for p in devs.iter().chain(std::iter::once(&server)) {
+                check_tree(p, &p.tree())?;
+            }
+        }
+        for _ in 0..2 {
+            for d in devs.iter_mut() {
+                push(&mut server, d)?;
+            }
+        }
+        let tree = server.tree();
+        for d in &devs {
+            prop_assert_eq!(&d.tree(), &tree);
+            prop_assert_eq!(d.meta(), server.meta());
+        }
+        check_tree(&server, &tree)?;
+    }
+}

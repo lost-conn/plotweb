@@ -64,7 +64,7 @@ and never re-project over an existing one. Property tests in `crates/plotweb-com
 All under `/api/`:
 
 - **Auth**: `/auth/register`, `/auth/login`, `/auth/logout`, `/auth/me`
-- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete), `/books/{id}/word-counts` (P7a: `{doc_id: words}` for every body the book's structure names, trashed ones included; cached counts, owner-checked). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript; for a `book:`-served book a migration refuses, whose tree is read chapters only, `ManuscriptView::notes_left_out`, its legacy note list): both optional on the wire and absent from older servers (the client reads a missing list as one manuscript holding `word_count`).
+- **Books**: `/books` (list/create), `/books/{id}` (get/update/delete), `/books/{id}/word-counts` (P7a: `{doc_id: words}` for every body the book's structure names, trashed ones included; cached counts, owner-checked), `/books/{id}/sections` (P7c: the included sections in reading order, nested ones too, as `Chapter`s with their content; owner-checked, read-only). A book (list, get, create reply) also carries, since P6, `manuscripts: [{id, title, word_count}]` (the project's manuscripts in order, each with its included word count; a `book:`-served book is one manuscript whose root id is the book's; `word_count` stays the primary manuscript's) and `note_count` (live nodes outside every manuscript; for a `book:`-served book a migration refuses, whose tree is read chapters only, `ManuscriptView::notes_left_out`, its legacy note list): both optional on the wire and absent from older servers (the client reads a missing list as one manuscript holding `word_count`).
 - **Chapters**: `/books/{book_id}/chapters` (CRUD + reorder)
 - **Notes**: `/books/{book_id}/notes` (CRUD + `/move` + `/tree`)
 - **Import**: `/books/{book_id}/import/preview`, `/books/{book_id}/import/confirm`
@@ -167,6 +167,23 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   switched book requires client schema 3 (sync and REST writes), reads `Book.binder = true`,
   and its card's "edited" counts note edits (Q5). Every other book is untouched. Boot lines
   `[binder] …` after `[projects]`. Tests: `tests/binder.rs`.
+- **The binder UI (P7c, behind the same switch)**: a book with `Book.binder = true` gets the
+  binder as its sidebar (`plotweb-web/src/pages/book/binder.rs`; a bottom sheet at ≤768px)
+  in place of the chapter list and notes Tree view, which stay for every other book until
+  P7d. Rows, the drop table, numbering and refusal texts are pure code in
+  `plotweb-web/src/binder_model.rs` (`store.binder: Option<BinderView>`, rebuilt from the
+  device's project after every write); the ops are `plotweb_crdt::project::binder`
+  (create with the body named at creation, move taking a role on entry in the same
+  change, cut, keep here, exclude, role, numbered, delete/restore, level stack,
+  numbering), called through `local_project::binder_*`. A role-ful node opens in the
+  chapter editor (`GET /chapters/{id}` serves any live node with a body on a binder book),
+  a role-less one in the note editor. `store.chapters` for a binder book is the included
+  sections (`GET /api/books/{id}/sections`, any owned book: `manuscript::chapters`), so
+  Find, export's list and Preview see nested scenes; word counts come from
+  `/word-counts`. History shows restore errors in the dialog and a BeforeRestore
+  checkpoint's aside passages (binder books only). Tests: `binder::tests` (crdt),
+  `project_props::binder_ops_on_two_devices_converge_and_every_push_is_accepted`,
+  `binder_model` unit tests, e2e `binder*.spec.ts` (cutover and projects modes).
 - **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
   `None`, never the stale `book:`); `routes::edit_cutover_structure` runs the edit through
   `plotweb_crdt::prepare_book_edit` (same relink/keep-unmentioned rules as `book:`) and

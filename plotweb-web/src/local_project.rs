@@ -64,6 +64,15 @@ pub(crate) fn edit<T>(book_id: &str, op: impl FnOnce(&mut Project) -> Result<T, 
             log::warn!("local-first project: edit not made: {why}");
             None
         }
+        Native::Refused(NativeError::Project(plotweb_crdt::project::ProjectError::Move(why))) => {
+            // A move the tree refuses has a reason the author can act on (P7c): said in
+            // its own words, not as a sync conflict. Into itself says nothing.
+            log::warn!("local-first project: move refused: {why}");
+            if let Some(text) = crate::binder_model::refusal_text(why) {
+                local_book::notice(text);
+            }
+            None
+        }
         Native::Refused(e) => {
             log::warn!("local-first project: edit refused: {e}");
             local_book::notice(local_book::CONFLICT_NOTICE);
@@ -109,6 +118,11 @@ pub(crate) fn add_chapter(book_id: &str, title: &str) -> Option<Chapter> {
 }
 
 pub(crate) fn rename_chapter(book_id: &str, id: &str, title: &str) -> bool {
+    // A binder book opens nested and cut nodes in the chapter editor too (P7c): their
+    // title is the node's.
+    if local_book::is_binder(book_id) && !local_book::with_open_project(book_id, |p| native::chapter_ids(p).iter().any(|c| c == id)).unwrap_or(false) {
+        return binder_rename(book_id, id, title);
+    }
     edit(book_id, |p| native::rename_chapter(p, id, title)).is_some()
 }
 
@@ -325,6 +339,87 @@ pub(crate) fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule
 
 fn set_meta(book_id: &str, meta: MetaEdit) -> bool {
     edit(book_id, |p| native::set_book_meta(p, meta)).is_some()
+}
+
+// ── The binder (P7c) ─────────────────────────────────────────────────────────
+// Each is one `plotweb_crdt::project::binder` op in one native change (see that module
+// for what they mean). Only a book whose binder is switched on calls these.
+
+/// A new node under `parent` (a node, a manuscript root, or the notes root) at `index`,
+/// its body named by where it is made, minted here. Its id, if it was made.
+pub(crate) fn binder_create(
+    book_id: &str,
+    parent: &str,
+    index: usize,
+    title: &str,
+    what: plotweb_crdt::project::binder::NewNode,
+) -> Option<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    edit(book_id, |p| plotweb_crdt::project::binder::create(p, &id, title, parent, index, what))?;
+    if let Some(body) = local_book::named_body(book_id, &id) {
+        born_here(body);
+    }
+    Some(id)
+}
+
+/// Move `id` to `index` among `parent`'s children (counted without it); what it did.
+pub(crate) fn binder_move(
+    book_id: &str,
+    id: &str,
+    parent: &str,
+    index: usize,
+) -> Option<plotweb_crdt::project::binder::Moved> {
+    edit(book_id, |p| plotweb_crdt::project::binder::move_node(p, id, parent, index))
+}
+
+pub(crate) fn binder_keep_here(book_id: &str, id: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::keep_here(p, id)).is_some()
+}
+
+pub(crate) fn binder_set_excluded(book_id: &str, id: &str, excluded: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_excluded(p, id, excluded)).is_some()
+}
+
+pub(crate) fn binder_set_role(book_id: &str, id: &str, role: Option<&str>) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_role(p, id, role)).is_some()
+}
+
+pub(crate) fn binder_set_numbered(book_id: &str, id: &str, numbered: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_numbered(p, id, numbered)).is_some()
+}
+
+pub(crate) fn binder_rename(book_id: &str, id: &str, title: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::rename(p, id, title)).is_some()
+}
+
+pub(crate) fn binder_set_collapsed(book_id: &str, id: &str, collapsed: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_collapsed(p, id, collapsed)).is_some()
+}
+
+/// `id` and its subtree to the trash (restorable: [`binder_restore`]).
+pub(crate) fn binder_delete(book_id: &str, id: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::delete(p, id)).is_some()
+}
+
+pub(crate) fn binder_restore(book_id: &str, id: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::restore(p, id)).is_some()
+}
+
+pub(crate) fn binder_set_levels(book_id: &str, root: &str, levels: &[String]) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_levels(p, root, levels)).is_some()
+}
+
+pub(crate) fn binder_set_numbering(book_id: &str, root: &str, numbering: plotweb_common::tree::Numbering) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_numbering(p, root, numbering)).is_some()
+}
+
+/// Give a bodiless node text of its own, on the author's explicit ask (never on open):
+/// `note:{id}`, the one name anything gives a node after its creation (the server's REST
+/// note write gives the same), so two devices can never name it two ways.
+pub(crate) fn give_text(book_id: &str, id: &str) -> Option<String> {
+    // Not `born_here`: another device may name the same document concurrently (that is
+    // the point of one name), so this copy is not the only one there will be.
+    edit(book_id, |p| native::ensure_body(p, id))
 }
 
 // ── Body names ───────────────────────────────────────────────────────────────

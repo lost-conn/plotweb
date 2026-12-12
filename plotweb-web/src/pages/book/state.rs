@@ -336,6 +336,29 @@ pub(super) struct BookState {
     pub history_preview_content: Signal<Option<Chapter>>,
     pub history_diff: Signal<Option<CommitDiff>>,
     pub show_restore_confirm: Signal<Option<String>>,
+    /// Why the last restore did not happen (a binder book's restore dialog says so,
+    /// P7c), and whether one is in flight.
+    pub restore_error: Signal<Option<String>>,
+    pub restore_busy: Signal<bool>,
+    /// Passages a restore kept aside, by checkpoint (`GET …/history/{cp}/aside`):
+    /// fetched when the author expands them.
+    pub history_aside: Signal<Option<(String, Vec<super::panes::history::AsidePassage>)>>,
+
+    // ── The binder (phase P, P7c) ────────────────────────────────
+    pub binder_drag: Signal<Option<String>>,
+    pub binder_drop: Signal<Option<crate::binder_model::Target>>,
+    /// The row whose ⋯ menu is open.
+    pub binder_menu: Signal<Option<String>>,
+    /// The node the Move to… dialog is moving.
+    pub binder_move_to: Signal<Option<String>>,
+    pub binder_toast: Signal<Option<super::binder::Toast>>,
+    pub binder_toast_gen: Signal<u64>,
+    pub binder_trash_open: Signal<bool>,
+    /// The row being renamed inline, and its text.
+    pub binder_renaming: Signal<Option<String>>,
+    pub binder_rename_text: Signal<String>,
+    /// The manuscript view's level-stack field.
+    pub binder_levels_text: Signal<String>,
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
@@ -478,6 +501,20 @@ impl BookState {
             history_preview_content: Signal::new(None),
             history_diff: Signal::new(None),
             show_restore_confirm: Signal::new(None),
+            restore_error: Signal::new(None),
+            restore_busy: Signal::new(false),
+            history_aside: Signal::new(None),
+
+            binder_drag: Signal::new(None),
+            binder_drop: Signal::new(None),
+            binder_menu: Signal::new(None),
+            binder_move_to: Signal::new(None),
+            binder_toast: Signal::new(None),
+            binder_toast_gen: Signal::new(0),
+            binder_trash_open: Signal::new(false),
+            binder_renaming: Signal::new(None),
+            binder_rename_text: Signal::new(String::new()),
+            binder_levels_text: Signal::new(String::new()),
 
             show_book_settings_modal: Signal::new(false),
             edit_book_title: Signal::new(String::new()),

@@ -191,6 +191,9 @@ struct BookState {
     rest_facets: HashMap<String, Facets>,
     /// Which document carries the structure — see the module docs.
     mode: Mode,
+    /// The undone moves already told (phase P, P7c): those the project held when it
+    /// opened, and every one told since. See [`crate::binder_model::undone_notices`].
+    undone_seen: std::collections::BTreeSet<String>,
 }
 
 /// What `BookState::doc` is.
@@ -716,6 +719,7 @@ pub(crate) fn with_project_doc<R>(book_id: &str, f: impl FnOnce(&mut AutoCommit)
 /// Persist the open project as it now stands (after a sync merge) and rebuild the
 /// shadow from it.
 pub(crate) fn persist_project(book_id: &str) {
+    let mut told: Vec<String> = Vec::new();
     BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut() else { return };
@@ -725,8 +729,18 @@ pub(crate) fn persist_project(book_id: &str) {
         if let Mode::Project(project) = &mut state.mode {
             state.persister.persist(project.save());
             state.doc = shadow_of(project);
+            // A merge that undid a move (two devices moved one node at once, P1's
+            // later-loses rule) is told once, on a binder book (decision 1, P7c).
+            if is_binder(book_id) {
+                for line in crate::binder_model::undone_notices(&project.tree(), &mut state.undone_seen) {
+                    told.push(line);
+                }
+            }
         }
     });
+    if let Some(line) = told.into_iter().next_back() {
+        notice(line);
+    }
 }
 
 /// Replace the open project with the server's canonical copy (a 409: the server
@@ -1159,6 +1173,7 @@ pub fn enter(
 ) {
     VIEW.with(|v| *v.borrow_mut() = Some(store));
     store.structure_notice.set(None);
+    store.binder.set(None);
     let doc_id = format!("book:{book_id}");
     // Before anything is registered: whether this book is cut over is what decides
     // whether sync carries it, and this REST payload is the server's answer.
@@ -1229,6 +1244,7 @@ pub fn enter(
                 rest: chapters,
                 rest_facets: facets_of(&notes),
                 mode: Mode::Book,
+                undone_seen: Default::default(),
             });
         });
 
@@ -1405,7 +1421,10 @@ fn enter_project(
     });
 }
 
-fn open_project(book_id: String, mut project: Project, ds: DocStore, chapters: Vec<Chapter>, store: AppStore) {
+fn open_project(book_id: String, mut project: Project, ds: DocStore, mut chapters: Vec<Chapter>, store: AppStore) {
+    if let Some((_, sections)) = PENDING_SECTIONS.with(|p| p.borrow_mut().take()).filter(|(b, _)| *b == book_id) {
+        merge_sections(&mut chapters, sections);
+    }
     let persister = Persister::new(ds);
     persister.persist(project.save());
     let doc = shadow_of(&project);
@@ -1416,6 +1435,7 @@ fn open_project(book_id: String, mut project: Project, ds: DocStore, chapters: V
             persister,
             rest: chapters,
             rest_facets: HashMap::new(),
+            undone_seen: crate::binder_model::undone_keys(&project.tree()),
             mode: Mode::Project(project),
         });
     });
@@ -1444,6 +1464,7 @@ fn open_waiting(
             rest: chapters,
             rest_facets: facets_of(&notes),
             mode: Mode::Waiting,
+            undone_seen: Default::default(),
         });
     });
     project_into(store);
@@ -1885,8 +1906,172 @@ fn write_facets(
 
 /// Project the open book's doc into the chapter + note signals.
 pub fn project(store: AppStore) {
+    if project_binder(store) {
+        project_notes(store);
+        // The note list only ever grows above (a REST record or one learned from the
+        // tree); on a binder book a note moved into a manuscript stops being a note, so
+        // the list keeps exactly the notes tree's nodes (the filter's count reads it).
+        let in_tree: std::collections::HashSet<String> = store
+            .note_tree
+            .get()
+            .map(|t| t.root_order.iter().chain(t.children.values().flatten()).cloned().collect())
+            .unwrap_or_default();
+        if store.notes.with(|ns| ns.iter().any(|n| !in_tree.contains(&n.id))) {
+            store.notes.update(|ns| ns.retain(|n| in_tree.contains(&n.id)));
+        }
+        return;
+    }
+    if store.binder.with(|b| b.is_some()) {
+        store.binder.set(None);
+    }
     project_chapters(store);
     project_notes(store);
+}
+
+/// Whether `book_id` is the open book and its binder is switched on (phase P, P7c;
+/// `Book::binder`, the server's answer).
+pub(crate) fn is_binder(book_id: &str) -> bool {
+    view_store()
+        .and_then(|s| s.current_book.get())
+        .is_some_and(|b| b.id == book_id && b.binder == Some(true))
+}
+
+/// A binder book's projections (phase P, P7c; `docs/phase-p7-binder.md` §2.1):
+/// `store.binder` from the project's tree, and `store.chapters` = the manuscripts'
+/// **included sections** in reading order (nested scenes too, excluded and cut ones
+/// not), which Find, the sidebar total and the export list read. Each keeps the text
+/// and counts REST last gave it (`/sections` at entry). `false` (nothing written) for
+/// any other book.
+fn project_binder(store: AppStore) -> bool {
+    BOOK.with(|b| {
+        let slot = b.borrow();
+        let Some(state) = slot.as_ref() else { return false };
+        let Mode::Project(project) = &state.mode else { return false };
+        if !store.current_book.get().is_some_and(|b| b.id == state.book_id && b.binder == Some(true)) {
+            return false;
+        }
+        let view = crate::binder_model::build(project);
+        let tree = project.tree();
+        let by_id: HashMap<&str, &Chapter> = state.rest.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut out = Vec::new();
+        for (root, meta) in &view.manuscripts {
+            for section in tree.sections(root, &meta.levels) {
+                if section.depth == 0 {
+                    continue;
+                }
+                let id = section.id.as_str();
+                let title = tree.record(id).map(|r| r.title.clone()).unwrap_or_default();
+                let mut chapter = by_id.get(id).map(|c| (*c).clone()).unwrap_or_else(|| Chapter {
+                    id: id.to_string(),
+                    book_id: state.book_id.clone(),
+                    title: String::new(),
+                    content: String::new(),
+                    sort_order: 0,
+                    word_count: 0,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                });
+                chapter.title = title;
+                chapter.sort_order = out.len() as i64;
+                out.push(chapter);
+            }
+        }
+        if store.chapters.with(|c| *c != out) {
+            store.chapters.set(out);
+        }
+        if store.binder.with(|b| b.as_ref() != Some(&view)) {
+            store.binder.set(Some(view));
+        }
+        true
+    })
+}
+
+/// Node `id` of the open project as a chapter row, for the chapter editor to open when
+/// neither the server nor `store.chapters` has it yet (made here, or cut to the notes).
+pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
+    let rest = BOOK.with(|b| {
+        b.borrow()
+            .as_ref()
+            .filter(|s| s.book_id == book_id)
+            .and_then(|s| s.rest.iter().find(|c| c.id == id).cloned())
+    });
+    with_open_project(book_id, |p| {
+        let tree = p.tree();
+        let record = tree.record(id).filter(|_| tree.is_live(id))?;
+        let mut chapter = rest.unwrap_or_else(|| Chapter {
+            id: id.to_string(),
+            book_id: book_id.to_string(),
+            title: String::new(),
+            content: String::new(),
+            sort_order: 0,
+            word_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+        chapter.title = record.title.clone();
+        Some(chapter)
+    })
+    .flatten()
+}
+
+/// Node `id` of the open project as a note, for the note editor to open when the server
+/// does not have it yet (a chapter-local note made here, say).
+pub(crate) fn node_as_note(book_id: &str, id: &str) -> Option<Note> {
+    with_open_project(book_id, |p| {
+        let tree = p.tree();
+        let record = tree.record(id).filter(|_| tree.is_live(id))?;
+        Some(Note {
+            id: id.to_string(),
+            book_id: book_id.to_string(),
+            title: record.title.clone(),
+            content: String::new(),
+            color: record.facets.color.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            span: record.facets.span.clone(),
+            relative: record.facets.relative.clone(),
+            is_entity: record.facets.entity,
+            event_parent: record.facets.event_parent.clone(),
+            pinned: record.facets.pinned,
+            links: record.facets.links.clone().unwrap_or_default(),
+        })
+    })
+    .flatten()
+}
+
+/// Add the sections REST serves (`/sections`: nested ones included) to the open book's
+/// REST snapshot, so the projection can give each its text (phase P, P7c). Rows already
+/// there are left as they are.
+pub(crate) fn add_rest_sections(book_id: &str, sections: Vec<Chapter>) {
+    let added = BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id && matches!(s.mode, Mode::Project(_))) else {
+            return false;
+        };
+        merge_sections(&mut state.rest, sections.clone());
+        true
+    });
+    if added {
+        if let Some(store) = view_store() {
+            project(store);
+        }
+    } else {
+        // Not open as a project yet (it opens asynchronously): kept for when it is.
+        PENDING_SECTIONS.with(|p| *p.borrow_mut() = Some((book_id.to_string(), sections)));
+    }
+}
+
+fn merge_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
+    for section in sections {
+        if !rest.iter().any(|c| c.id == section.id) {
+            rest.push(section);
+        }
+    }
+}
+
+thread_local! {
+    /// `/sections` rows that arrived before their book's project opened.
+    static PENDING_SECTIONS: RefCell<Option<(String, Vec<Chapter>)>> = const { RefCell::new(None) };
 }
 
 /// Reorder + retitle `store.chapters` from the doc's `chapters` List + titles Map,

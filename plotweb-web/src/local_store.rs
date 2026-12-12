@@ -563,7 +563,10 @@ pub fn attach_chapter(
         BodyOpen::Named(doc) | BodyOpen::NameOnSave(doc) => doc,
         BodyOpen::NoText => {
             hold_read_only(BodyKind::Chapter, &handle);
-            crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
+            // A binder book says so in the editor, with an "Add text" (P7c).
+            if !crate::local_book::is_binder(&book_id) {
+                crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
+            }
             return;
         }
     };

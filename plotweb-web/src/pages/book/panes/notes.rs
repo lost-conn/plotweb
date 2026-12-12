@@ -288,9 +288,14 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
             // A note made on this device (its project not pushed yet), or the server out
             // of reach: open it from what this device has (phase P, P3).
             let result = match result {
-                Err(_) if crate::local_book::is_project(&bid_open) => {
-                    store.notes.get().into_iter().find(|n| n.id == note_id).ok_or(())
-                }
+                Err(_) if crate::local_book::is_project(&bid_open) => store
+                    .notes
+                    .get()
+                    .into_iter()
+                    .find(|n| n.id == note_id)
+                    // A chapter-local note (a binder book's, P7c) made here.
+                    .or_else(|| crate::local_book::node_as_note(&bid_open, &note_id))
+                    .ok_or(()),
                 other => other.map_err(|_| ()),
             };
             if let Ok(note) = result {
@@ -624,7 +629,7 @@ fn filter_summary(state: BookState, store: AppStore) -> String {
     out
 }
 
-fn render_filter_bar(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+pub(in crate::pages::book) fn render_filter_bar(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     rsx! {
         div { class: "notes-filter",
             div { class: "notes-filter-chips",

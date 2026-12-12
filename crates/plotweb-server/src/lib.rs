@@ -444,6 +444,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{id}", put(routes::books::update))
         .route("/api/books/{id}", delete(routes::books::delete))
         .route("/api/books/{id}/word-counts", get(routes::books::word_counts))
+        .route("/api/books/{id}/sections", get(routes::books::sections))
         .route("/api/books/{book_id}/chapters", get(routes::chapters::list))
         .route("/api/books/{book_id}/chapters", post(routes::chapters::create))
         .route(

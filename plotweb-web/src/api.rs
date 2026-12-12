@@ -17,6 +17,8 @@ use rinch_http::{fetch, HttpError, Request, Response};
 #[derive(Debug)]
 pub struct ApiError {
     pub message: String,
+    /// The HTTP status the server answered with (0: no answer, or not an HTTP error).
+    pub status: u16,
 }
 
 /// What a REST call reports when the server answered 426 for its book: this build is
@@ -99,6 +101,7 @@ fn ours(req: Request) -> Request {
 /// its body, so we surface the server's `{ "error": ... }` message when present.
 fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) -> Result<T, ApiError> {
     let resp = result.map_err(|e| ApiError {
+        status: 0,
         message: e.to_string(),
     })?;
     let status = resp.status;
@@ -106,19 +109,21 @@ fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) ->
 
     if status == 426 && let Some(book_id) = book_of(url) {
         crate::sync::hold_book_for_rest(book_id, &text);
-        return Err(ApiError { message: HELD_MESSAGE.to_string() });
+        return Err(ApiError { status: 0, message: HELD_MESSAGE.to_string() });
     }
 
     if status >= 400 {
         if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
-            return Err(ApiError { message: err.error });
+            return Err(ApiError { status, message: err.error });
         }
         return Err(ApiError {
+            status,
             message: format!("HTTP {}: {}", status, text),
         });
     }
 
     serde_json::from_str(&text).map_err(|e| ApiError {
+        status: 0,
         message: format!(
             "JSON parse error: {} (body: {})",
             e,
@@ -328,20 +333,23 @@ mod web_files {
         let text = JsFuture::from(resp.text().unwrap())
             .await
             .map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?;
         let text = text.as_string().unwrap_or_default();
 
         if status >= 400 {
             if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
-                return Err(ApiError { message: err.error });
+                return Err(ApiError { status: 0, message: err.error });
             }
             return Err(ApiError {
+                status: 0,
                 message: format!("HTTP {}: {}", status, text),
             });
         }
 
         serde_json::from_str(&text).map_err(|e| ApiError {
+            status: 0,
             message: format!(
                 "JSON parse error: {} (body: {})",
                 e,
@@ -361,6 +369,7 @@ mod web_files {
             init.set_headers(&headers);
         }
         let request = Request::new_with_str_and_init(url, &init).map_err(|e| ApiError {
+            status: 0,
             message: format!("{:?}", e),
         })?;
 
@@ -368,9 +377,11 @@ mod web_files {
         let resp_value = JsFuture::from(window.fetch_with_request(&request))
             .await
             .map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?;
         let resp: Response = resp_value.dyn_into().map_err(|_| ApiError {
+            status: 0,
             message: "response is not a Response".into(),
         })?;
 
@@ -382,9 +393,10 @@ mod web_files {
                 .and_then(|t| t.as_string())
                 .unwrap_or_default();
             if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
-                return Err(ApiError { message: err.error });
+                return Err(ApiError { status: 0, message: err.error });
             }
             return Err(ApiError {
+                status: 0,
                 message: format!("HTTP {}", status),
             });
         }
@@ -398,17 +410,21 @@ mod web_files {
             .unwrap_or_else(|| fallback_name.to_string());
 
         let blob_promise = resp.blob().map_err(|e| ApiError {
+            status: 0,
             message: format!("{:?}", e),
         })?;
         let blob_value = JsFuture::from(blob_promise).await.map_err(|e| ApiError {
+            status: 0,
             message: format!("{:?}", e),
         })?;
         let blob: web_sys::Blob = blob_value.dyn_into().map_err(|_| ApiError {
+            status: 0,
             message: "response body is not a Blob".into(),
         })?;
 
         let object_url =
             web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?;
 
@@ -416,10 +432,12 @@ mod web_files {
         let anchor: web_sys::HtmlAnchorElement = document
             .create_element("a")
             .map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?
             .dyn_into()
             .map_err(|_| ApiError {
+                status: 0,
                 message: "failed to create anchor".into(),
             })?;
         anchor.set_href(&object_url);
@@ -461,11 +479,13 @@ mod web_files {
         file: &web_sys::File,
     ) -> Result<T, ApiError> {
         let form_data = web_sys::FormData::new().map_err(|e| ApiError {
+            status: 0,
             message: format!("{:?}", e),
         })?;
         form_data
             .append_with_blob_and_filename("file", file, &file.name())
             .map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?;
 
@@ -480,6 +500,7 @@ mod web_files {
         }
 
         let request = Request::new_with_str_and_init(url, &init).map_err(|e| ApiError {
+            status: 0,
             message: format!("{:?}", e),
         })?;
 
@@ -487,9 +508,11 @@ mod web_files {
         let resp_value = JsFuture::from(window.fetch_with_request(&request))
             .await
             .map_err(|e| ApiError {
+                status: 0,
                 message: format!("{:?}", e),
             })?;
         let resp: Response = resp_value.dyn_into().map_err(|_| ApiError {
+            status: 0,
             message: "response is not a Response".into(),
         })?;
 
@@ -510,6 +533,7 @@ mod native_files {
 
     pub async fn download_file(_url: &str, _fallback_name: &str) -> Result<(), ApiError> {
         Err(ApiError {
+            status: 0,
             message: "file download is not supported on native yet".into(),
         })
     }
@@ -519,6 +543,7 @@ mod native_files {
         _file: &web_sys::File,
     ) -> Result<plotweb_common::ImageUploadResponse, ApiError> {
         Err(ApiError {
+            status: 0,
             message: "image upload is not supported on native yet".into(),
         })
     }
@@ -528,6 +553,7 @@ mod native_files {
         _file: &web_sys::File,
     ) -> Result<T, ApiError> {
         Err(ApiError {
+            status: 0,
             message: "file upload is not supported on native yet".into(),
         })
     }

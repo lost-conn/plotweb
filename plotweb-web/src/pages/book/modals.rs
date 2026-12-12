@@ -203,14 +203,28 @@ where
             // ── Tier 2 — Dialog: restore a version ──────────────────────
             Dialog {
                 opened_fn: move || show_restore_confirm.get().is_some(),
-                onclose: move || show_restore_confirm.set(None),
+                onclose: move || {
+                    show_restore_confirm.set(None);
+                    state.restore_error.set(None);
+                },
                 title: "Restore this version?",
                 danger: false,
                 confirm_label: "Restore",
                 onconfirm: move || {
                     if let Some(oid) = show_restore_confirm.get() {
                         let bid = bid_signal.get();
-                        show_restore_confirm.set(None);
+                        // A binder book (P7c) keeps the dialog open until the server
+                        // answers, and says there why a restore did not happen.
+                        let binder = crate::local_book::is_binder(&bid);
+                        if binder {
+                            if state.restore_busy.get() {
+                                return;
+                            }
+                            state.restore_busy.set(true);
+                            state.restore_error.set(None);
+                        } else {
+                            show_restore_confirm.set(None);
+                        }
                         let bid_book = bid.clone();
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
@@ -219,6 +233,17 @@ where
                             &format!("/api/books/{}/history/{}/restore", bid, oid),
                             &serde_json::json!({}),
                             move |result| {
+                                if binder {
+                                    state.restore_busy.set(false);
+                                    match &result {
+                                        Ok(_) => show_restore_confirm.set(None),
+                                        Err(e) => {
+                                            state.restore_error.set(Some(restore_error_text(e)));
+                                            return;
+                                        }
+                                    }
+                                    crate::local_book::pull_soon(&bid_book);
+                                }
                                 if result.is_ok() {
                                     // Refresh book data
                                     api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
@@ -254,6 +279,9 @@ where
 
                 Text { size: "sm",
                     "Your current version will be preserved in history."
+                }
+                if let Some(why) = state.restore_error.get() {
+                    div { class: "restore-error", role: "alert", {why} }
                 }
             }
 
@@ -807,5 +835,18 @@ where
                 }
             }
         }
+    }
+}
+
+/// What a binder book's restore dialog says when the server did not restore (P7c): the
+/// server's own words for a refusal (409: a version this project cannot take, or a
+/// conflict), and a plain line for anything else.
+pub(super) fn restore_error_text(e: &crate::api::ApiError) -> String {
+    if e.status == 409 && !e.message.is_empty() {
+        e.message.clone()
+    } else if e.is_held() {
+        e.message.clone()
+    } else {
+        "This version could not be restored. Nothing was changed; try again in a moment.".to_string()
     }
 }

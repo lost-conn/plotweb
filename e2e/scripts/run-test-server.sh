@@ -66,6 +66,11 @@ if [[ -n "${PLOTWEB_E2E_PROJECTS:-}" ]]; then
   export PLOTWEB_PROJECTS_BOOKS="*"
 fi
 
+# The binder switch (phase P, P7a/P7c) the same way: a file in the state dir, re-read when
+# it changes, absent (no book switched, production's default) unless a spec writes a
+# book id there (binder.spec.ts). A named book also needs to be project-backed.
+export PLOTWEB_BINDER_BOOKS="@${E2E_STATE}/binder-books"
+
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it
 # cannot read — has no other way to find it, and guessing `data/crdt` would quietly

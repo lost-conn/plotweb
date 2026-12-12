@@ -324,3 +324,41 @@ async fn a_binder_book_serves_a_nested_node_to_the_chapter_editor() {
     assert_eq!(app.get(&format!("/api/books/{a}/chapters/{root}")).await.status, StatusCode::NOT_FOUND);
     assert_eq!(app.get(&format!("/api/books/{a}/chapters/nope")).await.status, StatusCode::NOT_FOUND);
 }
+
+/// P7c: `/sections` is the manuscript's included sections in reading order, nested ones
+/// included, excluded ones not; a flat book reads exactly as its chapter list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sections_are_the_included_sections_in_reading_order() {
+    let (mut app, a, b) = two_books().await;
+    let flat_chapters = app.get(&format!("/api/books/{b}/chapters")).await.json;
+    let flat_sections = app.get(&format!("/api/books/{b}/sections")).await;
+    assert_eq!(flat_sections.status, StatusCode::OK);
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&flat_sections.json), ids(&flat_chapters));
+
+    let one = app.get(&format!("/api/books/{a}/chapters")).await.json[0]["id"].as_str().unwrap().to_string();
+    let two = app.create_chapter(&a, "Two").await;
+    let one_id = NodeId::new(one.as_str());
+    let two_id = NodeId::new(two.as_str());
+    edit_project(&app, &a, |p| {
+        let mut s = NodeRecord::new(NodeId::new("s1"), Kind::Node);
+        s.title = "A scene".into();
+        s.body = Some("node:s1".into());
+        p.create_at(s, &one_id, 0).unwrap();
+        let mut x = NodeRecord::new(NodeId::new("x1"), Kind::Node);
+        x.title = "Aside".into();
+        x.body = Some("node:x1".into());
+        x.excluded = true;
+        p.create_at(x, &one_id, 1).unwrap();
+        p.set_fields(&two_id, |r| r.excluded = true).unwrap();
+    });
+    write_body(&app, &a, "node:s1", &paragraph_doc("Hidden words here."));
+    let r = app.get(&format!("/api/books/{a}/sections")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json), vec![one.clone(), "s1".to_string()]);
+    assert!(r.json[1]["content"].as_str().unwrap().contains("Hidden words here."));
+    // Another user's book is not found.
+    app.logout_local();
+    app.register("other", "password123").await;
+    assert_eq!(app.get(&format!("/api/books/{a}/sections")).await.status, StatusCode::NOT_FOUND);
+}

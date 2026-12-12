@@ -1,0 +1,615 @@
+//! The binder's view of a project (phase P, P7c; `docs/phase-p7-binder.md` §1).
+//!
+//! Pure: rows from a [`Project`], where a drop lands, what a refusal or a move is told
+//! as, and the undone-move notices. The page (`pages::book::binder`) renders these and
+//! `crate::local_project` writes the moves; nothing here touches a signal, so all of it
+//! is tested on the host.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use plotweb_common::tree::{
+    Kind, ManuscriptMeta, MoveRefusal, NOTES_ROOT, NodeId, Numbering, Recovery, TRASH_ROOT, Tree,
+};
+use plotweb_crdt::project::{Project, binder};
+
+/// Which part of the binder a row is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Area {
+    /// Under manuscript root `.0` (the root row itself too).
+    Manuscript(String),
+    Notes,
+    Trash,
+}
+
+/// Which editor a row opens in (decision 2, Q2: by role).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opens {
+    /// The manuscript view (a manuscript root).
+    Manuscript,
+    /// The manuscript (chapter) editor: the node has a role.
+    Chapter,
+    /// The note editor: no role.
+    Note,
+}
+
+/// One visible row of the binder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinderRow {
+    pub id: String,
+    pub area: Area,
+    /// Indent: 0 for a manuscript root, a top-level note or a trashed item.
+    pub depth: usize,
+    pub title: String,
+    pub role: Option<String>,
+    /// The number shown before the title (§1.3).
+    pub numeral: Option<u32>,
+    /// Counted as manuscript text.
+    pub included: bool,
+    /// Its own `excluded` flag (a dimmed row whose subtree follows).
+    pub excluded: bool,
+    /// Inside a manuscript but not counted (its own flag or an ancestor's).
+    pub dimmed: bool,
+    pub numbered: bool,
+    /// Why the tree put it at the notes root, in plain words.
+    pub recovered: Option<String>,
+    pub has_children: bool,
+    pub collapsed: bool,
+    pub body: Option<String>,
+    /// Facet glyphs (notes).
+    pub entity: bool,
+    pub event: bool,
+    pub color: Option<String>,
+    pub opens: Opens,
+    /// The body documents counted for this row's word count: its own and every included
+    /// one below it, for an included row; none for an excluded row or a note (§1.2).
+    pub counted: Vec<String>,
+    /// Its role is the stack's last level, reached by nesting deeper than the stack
+    /// goes (Q1: shown, not silently surprising).
+    pub beyond_stack: bool,
+}
+
+/// Everything the binder renders.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinderView {
+    pub rows: Vec<BinderRow>,
+    /// Manuscript roots, in order, with their settings.
+    pub manuscripts: Vec<(String, ManuscriptMeta)>,
+    /// Body documents of the included sections of every manuscript (the header total).
+    pub included_bodies: Vec<String>,
+    pub trash_count: usize,
+    /// How many live notes the notes root holds (top level).
+    pub notes_count: usize,
+}
+
+impl BinderView {
+    pub fn row(&self, id: &str) -> Option<&BinderRow> {
+        self.rows.iter().find(|r| r.id == id)
+    }
+
+    /// The level stack of the manuscript `id` belongs to (the first manuscript's for a
+    /// note).
+    pub fn levels_for(&self, id: &str) -> Vec<String> {
+        let root = match self.row(id).map(|r| &r.area) {
+            Some(Area::Manuscript(root)) => Some(root.clone()),
+            _ => None,
+        };
+        self.manuscripts
+            .iter()
+            .find(|(m, _)| root.as_deref().is_none_or(|r| r == m))
+            .map(|(_, meta)| meta.levels.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Plain words for a recovery reason (§1.2), naming the deleted parent when known.
+pub fn recovery_text(why: Recovery) -> &'static str {
+    match why {
+        Recovery::ParentDeleted => "was moved into something on another device while that was being deleted",
+        Recovery::ParentMissing => "its place was never synced here",
+        Recovery::NoLocation | Recovery::UnreadableLocation => "its place could not be read",
+        Recovery::InvalidParent => "its place was not a valid one",
+        Recovery::NoFallback => "two moves on two devices crossed, and neither place was left",
+        Recovery::TooDeep => "it would have been nested too deeply",
+    }
+}
+
+/// The rows of `project`'s binder: each manuscript's tree, the notes tree, and the
+/// trash's own items (not their contents). Children of a collapsed row are left out.
+pub fn build(project: &Project) -> BinderView {
+    let tree = project.tree();
+    let metas = project.manuscripts();
+    let mut view = BinderView::default();
+    for root in tree.manuscripts() {
+        let meta = metas.get(root).cloned().unwrap_or_default();
+        let numerals = binder::numerals(&tree, root.as_str(), &meta);
+        let deepest_hidden = meta.levels.len() > 1;
+        let deepest = meta.levels.last().cloned();
+        let ctx = Ctx {
+            tree: &tree,
+            area: Area::Manuscript(root.0.clone()),
+            numerals: &numerals,
+            hide_numeral_of: if deepest_hidden { deepest } else { None },
+            levels: meta.levels.clone(),
+        };
+        push(&ctx, root, 0, &mut view.rows);
+        for section in tree.sections(root.as_str(), &meta.levels) {
+            if let Some(body) = tree.record(section.id.as_str()).and_then(|r| r.body.clone()) {
+                view.included_bodies.push(body);
+            }
+        }
+        view.manuscripts.push((root.0.clone(), meta));
+    }
+    let none = BTreeMap::new();
+    let ctx = Ctx { tree: &tree, area: Area::Notes, numerals: &none, hide_numeral_of: None, levels: Vec::new() };
+    for note in tree.top_notes() {
+        push(&ctx, note, 0, &mut view.rows);
+    }
+    view.notes_count = tree.top_notes().len();
+    for gone in tree.trash() {
+        if let Some(mut row) = row_of(&Ctx { area: Area::Trash, ..ctx.clone() }, gone, 0) {
+            row.has_children = false;
+            row.dimmed = true;
+            view.rows.push(row);
+        }
+    }
+    view.trash_count = tree.trash().len();
+    view
+}
+
+#[derive(Clone)]
+struct Ctx<'a> {
+    tree: &'a Tree,
+    area: Area,
+    numerals: &'a BTreeMap<NodeId, u32>,
+    hide_numeral_of: Option<String>,
+    levels: Vec<String>,
+}
+
+fn push(ctx: &Ctx, id: &NodeId, depth: usize, out: &mut Vec<BinderRow>) {
+    let Some(row) = row_of(ctx, id, depth) else { return };
+    let open = !row.collapsed;
+    out.push(row);
+    if open {
+        for child in ctx.tree.children(id.as_str()) {
+            push(ctx, child, depth + 1, out);
+        }
+    }
+}
+
+fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
+    let tree = ctx.tree;
+    let record = tree.record(id.as_str())?;
+    let in_manuscript = matches!(ctx.area, Area::Manuscript(_));
+    let is_root = record.kind == Kind::Manuscript;
+    let included = in_manuscript && tree.included(id.as_str());
+    let role = record.role.as_ref().map(|r| r.0.clone());
+    let numeral = ctx.numerals.get(id).copied().filter(|_| {
+        ctx.hide_numeral_of.is_none() || role.as_deref() != ctx.hide_numeral_of.as_deref()
+    });
+    let counted = if included || is_root {
+        let mut docs = Vec::new();
+        collect_counted(tree, id, &mut docs);
+        docs
+    } else {
+        Vec::new()
+    };
+    let tree_depth = tree.depth(id.as_str()).unwrap_or(0);
+    let beyond_stack = in_manuscript
+        && !is_root
+        && !ctx.levels.is_empty()
+        && tree_depth > ctx.levels.len()
+        && role.as_deref() == ctx.levels.last().map(|s| s.as_str());
+    Some(BinderRow {
+        id: id.0.clone(),
+        area: ctx.area.clone(),
+        depth,
+        title: record.title.clone(),
+        role: role.clone(),
+        numeral,
+        included,
+        excluded: record.excluded,
+        dimmed: in_manuscript && !is_root && !included,
+        numbered: record.numbered,
+        recovered: tree.recovered().get(id).map(|why| recovery_text(*why).to_string()),
+        has_children: !tree.children(id.as_str()).is_empty(),
+        collapsed: record.facets.collapsed,
+        body: record.body.clone(),
+        entity: record.facets.entity,
+        event: record.facets.span.is_some() || record.facets.relative.is_some(),
+        color: record.facets.color.clone(),
+        opens: if is_root {
+            Opens::Manuscript
+        } else if role.is_some() {
+            Opens::Chapter
+        } else {
+            Opens::Note
+        },
+        counted,
+        beyond_stack,
+    })
+}
+
+/// `id`'s own body and every included body below it.
+fn collect_counted(tree: &Tree, id: &NodeId, out: &mut Vec<String>) {
+    if let Some(body) = tree.record(id.as_str()).and_then(|r| r.body.clone()) {
+        out.push(body);
+    }
+    for child in tree.children(id.as_str()) {
+        if tree.included(child.as_str()) {
+            collect_counted(tree, child, out);
+        }
+    }
+}
+
+/// The sum of `docs`' counts in `counts`.
+pub fn words_of(docs: &[String], counts: &HashMap<String, u64>) -> u64 {
+    docs.iter().filter_map(|d| counts.get(d)).sum()
+}
+
+// ── Drops ────────────────────────────────────────────────────────────────────
+
+/// Where on a row a drag is over (the notes tree's geometry: top 28% before, bottom
+/// 28% after, the middle into).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Before,
+    After,
+    Into,
+}
+
+/// The zone for a pointer `y` within a row `height` tall.
+pub fn zone_at(y: f64, height: f64) -> Zone {
+    if height <= 0.0 {
+        return Zone::Into;
+    }
+    let f = y / height;
+    if f < 0.28 {
+        Zone::Before
+    } else if f > 0.72 {
+        Zone::After
+    } else {
+        Zone::Into
+    }
+}
+
+/// What a drag is dropped on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Row(String, Zone),
+    /// The Notes header: the end of the notes root.
+    NotesHeader,
+    /// The Trash header: delete.
+    TrashHeader,
+}
+
+/// What a drop does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Drop {
+    /// Move to `index` among `parent`'s children (counted without the node).
+    Move { parent: String, index: usize },
+    Delete,
+}
+
+/// Why a drop is not made: `None` text means no highlight and nothing said (into itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoDrop(pub Option<&'static str>);
+
+/// What the author is told for a refused move (§1.6).
+pub fn refusal_text(why: MoveRefusal) -> Option<&'static str> {
+    match why {
+        MoveRefusal::IntoItself | MoveRefusal::IntoOwnSubtree => None,
+        MoveRefusal::ManuscriptRootsDoNotMove => Some("Manuscripts stay at the top level of a project."),
+        MoveRefusal::NotAManuscript => Some("Only manuscripts sit at the top."),
+        MoveRefusal::ParentDeleted => Some("That is in the trash. Restore it first."),
+        MoveRefusal::IntoTrash => Some("Delete it to put it in the trash."),
+        MoveRefusal::TooDeep => Some("That would nest it too deeply."),
+        MoveRefusal::NoSuchNode | MoveRefusal::NoSuchParent => {
+            Some("That is no longer in this project (it changed on another device).")
+        }
+    }
+}
+
+/// Where dropping `dragged` on `target` puts it, checked by `validate_move` first.
+pub fn plan_drop(tree: &Tree, dragged: &str, target: &Target) -> Result<Drop, NoDrop> {
+    let (parent, index) = match target {
+        Target::TrashHeader => {
+            if tree.is_deleted(dragged) {
+                return Err(NoDrop(None));
+            }
+            if tree.record(dragged).is_some_and(|r| r.kind == Kind::Manuscript) {
+                return Err(NoDrop(refusal_text(MoveRefusal::ManuscriptRootsDoNotMove)));
+            }
+            return Ok(Drop::Delete);
+        }
+        Target::NotesHeader => (NOTES_ROOT.to_string(), usize::MAX),
+        Target::Row(id, zone) => {
+            if id == dragged {
+                return Err(NoDrop(None));
+            }
+            if tree.is_deleted(id) {
+                return Err(NoDrop(None));
+            }
+            match zone {
+                Zone::Into => (id.clone(), usize::MAX),
+                Zone::Before | Zone::After => {
+                    let Some(parent) = tree.parent(id).cloned() else {
+                        return Err(NoDrop(refusal_text(MoveRefusal::NoSuchParent)));
+                    };
+                    let siblings: Vec<&NodeId> =
+                        tree.children(parent.as_str()).iter().filter(|c| c.as_str() != dragged).collect();
+                    let at = siblings.iter().position(|c| c.as_str() == id).unwrap_or(siblings.len());
+                    (parent.0.clone(), if *zone == Zone::Before { at } else { at + 1 })
+                }
+            }
+        }
+    };
+    if parent == TRASH_ROOT {
+        return Err(NoDrop(None));
+    }
+    plotweb_common::tree::validate_move(tree, dragged, &parent)
+        .map_err(|why| NoDrop(refusal_text(why)))?;
+    Ok(Drop::Move { parent, index })
+}
+
+/// The toast for a move that landed (§1.6), given the moved node's title, the counted
+/// words it carried, and the titles of the manuscripts involved.
+pub fn move_message(
+    moved: &binder::Moved,
+    words: u64,
+    manuscript_title: impl Fn(&NodeId) -> String,
+) -> Option<String> {
+    if moved.restored && !moved.was_included {
+        return Some("Restored.".to_string());
+    }
+    match (moved.was_included, moved.now_included) {
+        (true, false) => {
+            let from = moved.from_manuscript.as_ref().map(&manuscript_title).unwrap_or_default();
+            Some(format!(
+                "Moved out of {from}. {} stop counting and beta readers won't see it. Nothing is deleted.",
+                words_phrase(words)
+            ))
+        }
+        (false, true) => {
+            let to = moved.to_manuscript.as_ref().map(&manuscript_title).unwrap_or_default();
+            let role = moved
+                .role_taken
+                .as_ref()
+                .map(|r| format!(" It takes the role {} from the level stack.", r.0))
+                .unwrap_or_default();
+            Some(format!("Now part of {to}: counted, exported, and in the next beta snapshot.{role}"))
+        }
+        _ if moved.restored => Some("Restored.".to_string()),
+        _ => None,
+    }
+}
+
+fn words_phrase(words: u64) -> String {
+    match words {
+        1 => "1 word".to_string(),
+        n => format!("{} words", group(n)),
+    }
+}
+
+/// `1980` → `1,980`.
+pub fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+// ── Undone moves ─────────────────────────────────────────────────────────────
+
+/// The undone-move notices for moves in `tree` not already in `seen` (decision 1): one
+/// line per node, and `seen` grows by them. A merge that undoes nothing says nothing.
+pub fn undone_notices(tree: &Tree, seen: &mut BTreeSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for undone in tree.undone() {
+        let key = format!("{}@{:?}", undone.node.0, undone.attempted);
+        if !seen.insert(key) {
+            continue;
+        }
+        let title = tree
+            .record(undone.node.as_str())
+            .map(|r| r.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Something".to_string());
+        out.push(format!("{title} was moved on two devices at once; the later move was undone."));
+    }
+    out
+}
+
+/// Every undone move in `tree`, as [`undone_notices`] keys them (what a book opens with:
+/// those were there before this session and are not news).
+pub fn undone_keys(tree: &Tree) -> BTreeSet<String> {
+    tree.undone().iter().map(|u| format!("{}@{:?}", u.node.0, u.attempted)).collect()
+}
+
+// ── The manuscript view ──────────────────────────────────────────────────────
+
+/// Numbering in words, for the manuscript view's setting.
+pub fn numbering_label(n: Numbering) -> &'static str {
+    match n {
+        Numbering::Continuous => "Across the manuscript",
+        Numbering::PerParent => "Restart in each part",
+    }
+}
+
+/// Roman numerals for "Part I" (1..=3999; beyond that, digits).
+pub fn roman(mut n: u32) -> String {
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+        (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for (v, s) in TABLE {
+        while n >= v {
+            out.push_str(s);
+            n -= v;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plotweb_crdt::BookStructure;
+    use plotweb_crdt::project::native::apply;
+    use plotweb_crdt::project::binder::NewNode;
+    use plotweb_crdt::project::project_from_book;
+
+    fn book() -> Project {
+        let mut b = BookStructure { title: "Salt".into(), ..Default::default() };
+        b.chapters = vec![("c1".into(), "One".into()), ("c2".into(), "Two".into()), ("c3".into(), "Three".into())];
+        b.add_note("n1", "Cast", None, None);
+        project_from_book("b", &b).unwrap().project
+    }
+
+    fn root(p: &Project) -> String {
+        p.tree().manuscripts()[0].0.clone()
+    }
+
+    #[test]
+    fn a_migrated_book_reads_as_its_chapter_list_and_notes() {
+        let p = book();
+        let v = build(&p);
+        let ids: Vec<&str> = v.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec![root(&p).as_str(), "c1", "c2", "c3", "n1"]);
+        let nums: Vec<Option<u32>> = v.rows.iter().map(|r| r.numeral).collect();
+        assert_eq!(nums, vec![None, Some(1), Some(2), Some(3), None], "a one-level stack numbers 1..n");
+        assert_eq!(v.rows[0].opens, Opens::Manuscript);
+        assert_eq!(v.rows[1].opens, Opens::Chapter);
+        assert_eq!(v.rows[4].opens, Opens::Note);
+        assert_eq!(v.rows[4].area, Area::Notes);
+        assert!(v.rows[1].included && !v.rows[4].included);
+        assert_eq!(v.rows[1].counted, vec!["chapter:c1"]);
+        assert!(v.rows[4].counted.is_empty(), "notes show no count");
+        assert_eq!(v.included_bodies, vec!["chapter:c1", "chapter:c2", "chapter:c3"]);
+    }
+
+    #[test]
+    fn nesting_cutting_excluding_and_the_trash_show_in_the_rows() {
+        let mut p = book();
+        let m = root(&p);
+        apply(&mut p, |p| binder::set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
+        apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
+        apply(&mut p, |p| binder::set_excluded(p, "c2", true)).unwrap();
+        apply(&mut p, |p| binder::cut_to_notes(p, "c3")).unwrap();
+        apply(&mut p, |p| binder::delete(p, "n1")).unwrap();
+        let v = build(&p);
+        let s1 = v.row("s1").unwrap();
+        assert_eq!((s1.depth, s1.numeral, s1.role.as_deref()), (2, None, Some("Scene")), "scenes are not numbered");
+        assert_eq!(v.row("c1").unwrap().counted, vec!["chapter:c1", "node:s1"]);
+        let c2 = v.row("c2").unwrap();
+        assert!(c2.excluded && c2.dimmed && !c2.included && c2.numeral.is_none());
+        let c3 = v.row("c3").unwrap();
+        assert_eq!(c3.area, Area::Notes);
+        assert_eq!(c3.opens, Opens::Chapter, "a cut scene stays prose");
+        let n1 = v.row("n1").unwrap();
+        assert_eq!(n1.area, Area::Trash);
+        assert_eq!(v.trash_count, 1);
+        assert_eq!(v.row("c1").unwrap().numeral, Some(1));
+        assert_eq!(v.included_bodies, vec!["chapter:c1", "node:s1"]);
+    }
+
+    #[test]
+    fn a_nest_beyond_the_stack_is_flagged() {
+        let mut p = book();
+        apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
+        let v = build(&p);
+        assert!(v.row("s1").unwrap().beyond_stack, "a Chapter under a Chapter (Q1)");
+        assert!(!v.row("c1").unwrap().beyond_stack);
+    }
+
+    #[test]
+    fn collapsed_rows_hide_their_children() {
+        let mut p = book();
+        apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
+        apply(&mut p, |p| binder::set_collapsed(p, "c1", true)).unwrap();
+        let v = build(&p);
+        assert!(v.row("s1").is_none());
+        assert!(v.row("c1").unwrap().has_children && v.row("c1").unwrap().collapsed);
+    }
+
+    #[test]
+    fn drops_follow_the_table() {
+        let mut p = book();
+        apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
+        let t = p.tree();
+        let m = root(&p);
+        let row = |id: &str, z| Target::Row(id.to_string(), z);
+        // Into itself or its own subtree: nothing.
+        assert_eq!(plan_drop(&t, "c1", &row("c1", Zone::Into)), Err(NoDrop(None)));
+        assert_eq!(plan_drop(&t, "c1", &row("s1", Zone::Into)), Err(NoDrop(None)));
+        // A manuscript root anywhere.
+        assert_eq!(
+            plan_drop(&t, &m, &Target::NotesHeader),
+            Err(NoDrop(Some("Manuscripts stay at the top level of a project.")))
+        );
+        // Beside the manuscript root.
+        assert_eq!(plan_drop(&t, "c1", &row(&m, Zone::Before)), Err(NoDrop(Some("Only manuscripts sit at the top."))));
+        // Before/after count without the dragged node.
+        assert_eq!(plan_drop(&t, "c1", &row("c3", Zone::Before)), Ok(Drop::Move { parent: m.clone(), index: 1 }));
+        assert_eq!(plan_drop(&t, "c3", &row("c1", Zone::After)), Ok(Drop::Move { parent: m.clone(), index: 1 }));
+        assert_eq!(plan_drop(&t, "n1", &row("c2", Zone::Into)), Ok(Drop::Move { parent: "c2".into(), index: usize::MAX }));
+        assert_eq!(plan_drop(&t, "s1", &Target::NotesHeader), Ok(Drop::Move { parent: NOTES_ROOT.into(), index: usize::MAX }));
+        assert_eq!(plan_drop(&t, "c2", &Target::TrashHeader), Ok(Drop::Delete));
+        assert_eq!(zone_at(1.0, 30.0), Zone::Before);
+        assert_eq!(zone_at(15.0, 30.0), Zone::Into);
+        assert_eq!(zone_at(29.0, 30.0), Zone::After);
+    }
+
+    #[test]
+    fn move_messages_say_what_changed() {
+        let title = |_: &NodeId| "The Salt Road".to_string();
+        let out = binder::Moved {
+            was_included: true,
+            from_manuscript: Some(NodeId::from("m")),
+            ..Default::default()
+        };
+        assert_eq!(
+            move_message(&out, 1980, title).unwrap(),
+            "Moved out of The Salt Road. 1,980 words stop counting and beta readers won't see it. Nothing is deleted."
+        );
+        let into = binder::Moved {
+            now_included: true,
+            to_manuscript: Some(NodeId::from("m")),
+            role_taken: Some(plotweb_common::tree::Role("Scene".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            move_message(&into, 0, title).unwrap(),
+            "Now part of The Salt Road: counted, exported, and in the next beta snapshot. It takes the role Scene from the level stack."
+        );
+        let within = binder::Moved { was_included: true, now_included: true, ..Default::default() };
+        assert_eq!(move_message(&within, 10, title), None);
+        let restored = binder::Moved { restored: true, ..Default::default() };
+        assert_eq!(move_message(&restored, 0, title).unwrap(), "Restored.");
+        assert_eq!(roman(1994), "MCMXCIV");
+    }
+
+    #[test]
+    fn an_undone_move_is_told_once() {
+        let mut a = book();
+        let mut b = Project::load(&a.save()).unwrap();
+        b.doc_mut().set_actor(automerge::ActorId::random());
+        apply(&mut a, |p| binder::move_node(p, "c3", "c1", 0)).unwrap();
+        apply(&mut b, |p| binder::move_node(p, "c1", "c3", 0)).unwrap();
+        let mut seen = undone_keys(&a.tree());
+        assert!(undone_notices(&a.tree(), &mut seen).is_empty(), "nothing new before the merge");
+        a.merge(&mut b).unwrap();
+        let notices = undone_notices(&a.tree(), &mut seen);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].ends_with("was moved on two devices at once; the later move was undone."));
+        assert!(undone_notices(&a.tree(), &mut seen).is_empty(), "told once");
+    }
+}
