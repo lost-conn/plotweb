@@ -2590,8 +2590,9 @@ pub(super) const BINDER_CSS: &str = r#"
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
 @media (hover: none) { .bmore { opacity: .8; } }
+.bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {
-    position: absolute; right: 4px; top: 28px; z-index: 50; min-width: 180px;
+    position: absolute; right: 4px; top: 28px; z-index: calc(var(--pw-z-popover) + 1); min-width: 180px;
     background: var(--rinch-color-body); border: 1px solid var(--rinch-color-border);
     border-radius: 8px; box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0,0,0,.25)); padding: 4px;
 }

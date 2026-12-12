@@ -187,7 +187,6 @@ test("a note moved into a chapter takes its role on entry and opens as prose", a
   await row(page, "Idea").locator(".bmore").click();
   await expect(page.locator("#binder .bmenu .bmi.on", { hasText: "Scene" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await row(page, "Idea").locator(".bmore").click();
   await row(page, "Idea").locator(".brow").click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Idea");
 });
@@ -311,7 +310,7 @@ test("an included note takes a role and opens as prose; Undo takes a given role 
     const items = page.locator("#binder .bmenu .bmi");
     const shown = (await items.allTextContents()).map((t) => t.trim());
     const on = (await page.locator("#binder .bmenu .bmi.on").allTextContents()).map((t) => t.trim());
-    await row(page, title).locator(".bmore").click();
+    await page.keyboard.press("Escape");
     return { shown, on };
   };
 
@@ -360,4 +359,46 @@ test("an included note takes a role and opens as prose; Undo takes a given role 
   await row(page, "Idea").locator(".brow").click();
   await expect(noteEditor).toContainText("Pending words.");
   await expect(page.locator(".structure-notice")).toBeHidden();
+});
+
+test("a row's menu closes on Escape and on a press outside it", async ({ page }) => {
+  await binderBook(page, "Tin Harbour", BOOK);
+  const open = async (title: string) => {
+    await row(page, title).hover();
+    await row(page, title).locator(".bmore").click();
+    await expect(page.locator("#binder .bmenu")).toBeVisible();
+  };
+  const closed = () => expect(page.locator("#binder .bmenu")).toHaveCount(0);
+
+  await open("One");
+  await page.keyboard.press("Escape");
+  await closed();
+
+  // With the chapter editor focused: the menu's Escape, not the editor's.
+  await row(page, "Two").locator(".brow").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Two");
+  await page.locator("#editor-main").click();
+  await open("One");
+  await page.keyboard.press("Escape");
+  await closed();
+
+  // A press over the page, over another row and on the menu's own button: each only
+  // closes it, and opens nothing underneath.
+  await open("One");
+  await page.mouse.click(900, 500);
+  await closed();
+  await open("One");
+  const three = (await row(page, "Three").locator(".brow").boundingBox())!;
+  await page.mouse.click(three.x + 6, three.y + three.height / 2);
+  await closed();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Two");
+  await open("One");
+  const more = (await row(page, "One").locator(".bmore").boundingBox())!;
+  await page.mouse.click(more.x + more.width / 2, more.y + more.height / 2);
+  await closed();
+
+  // And it still works afterwards.
+  await menu(page, "One", "Exclude");
+  await closed();
+  await expect(row(page, "One")).toHaveClass(/\bex\b/);
 });

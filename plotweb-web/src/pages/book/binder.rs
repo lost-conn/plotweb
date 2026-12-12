@@ -485,7 +485,7 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     } else {
         "New note inside".to_string()
     };
-    rsx! {
+    let menu = rsx! {
         div { class: "bmenu", role: "menu",
             if !is_root {
                 div { class: "bmi", onclick: move || { close(); open_row(state, store, &rid.get(), opens); }, "Open" }
@@ -598,6 +598,28 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
                     "Delete"
                 }
             }
+        }
+    };
+    // Escape and a press anywhere else close it, as rinch's own menus do: an entry on
+    // the dismiss stack for as long as the menu is mounted, and an invisible backdrop
+    // over the window, under the menu. The menu is mounted only while it is open, but
+    // the binder around it can be hidden (the phone sheet): then Escape is not its.
+    let shown = menu.clone();
+    let on_escape = rinch_core::push_dismiss_handler_within(&menu, move || {
+        if !state.binder_menu.is_alive() || !shown.is_rendered() {
+            return false;
+        }
+        state.binder_menu.set(None);
+        true
+    });
+    __scope.on_cleanup(move || drop(on_escape));
+    let backdrop = rsx! { div { class: "bmenu-backdrop", onclick: close } };
+    // A press of any button outside closes it, not only a left one.
+    backdrop.set_attribute(rinch_core::events::BACKDROP_ATTRIBUTE, "");
+    rsx! {
+        Fragment {
+            {backdrop}
+            {menu}
         }
     }
 }
