@@ -571,3 +571,60 @@ test("P4: after a rollback, a device's replayed book: copy is not pushed again",
   await chaptersPane(page, bookId);
   await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
 });
+
+test("a replay delivered with the book closed is not made again when it is next opened", async ({ browser, baseURL }) => {
+  test.setTimeout(240_000);
+  const { page } = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Replayed Then Closed");
+  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+  const ids = await chapterIds(page.request, bookId);
+
+  // Offline on book:: a reorder only this device's book: copy holds.
+  await goOffline(page);
+  await chaptersPane(page, bookId);
+  await dragChapter(page, "Three", "One");
+  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
+  await page.waitForTimeout(2000);
+
+  // The flip. The reorder is replayed into the project here, and the network goes before
+  // the push.
+  projectOn(bookId);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.route(/\/sync\/book:/, (route) => route.abort());
+  let cut = false;
+  await page.route(/\/sync\/frozen-book/, (route) => {
+    cut = true;
+    return route.continue();
+  });
+  await page.route(/\/sync\/project:/, (route) => (cut ? route.abort() : route.continue()));
+  await page.reload();
+  await expect.poll(() => cut, { timeout: 30_000 }).toBe(true);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+  await page.waitForTimeout(3000);
+  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+  // The dashboard sends it.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.goto("/");
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+
+  // Another device puts the order back.
+  const back = await page.request.put(`/api/books/${bookId}/chapters/reorder`, {
+    headers: { "x-plotweb-client": SCHEMA_2 },
+    data: { chapter_ids: ["One", "Two", "Three"].map((t) => ids[t]) },
+  });
+  expect(back.ok()).toBeTruthy();
+  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+  // Opened again (later than the two minutes a closed tab's replay lease lasts), that
+  // stands.
+  await page.evaluate((id) => window.localStorage.removeItem(`plotweb_replay_lock/${id}`), bookId);
+  await chaptersPane(page, bookId);
+  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+  await page.waitForTimeout(8000);
+  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+  expect(await chapterPaneTitles(page)).toEqual(["One", "Two", "Three"]);
+  await expect(page.locator(".structure-notice")).toHaveCount(0);
+});
