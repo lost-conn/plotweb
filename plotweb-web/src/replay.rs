@@ -60,10 +60,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use automerge::{AutoCommit, ChangeHash};
+use automerge::{AutoCommit, ChangeHash, ReadDoc as _};
 use plotweb_crdt::project::{local_work, replay_plan};
 
-use crate::local_store::{DocStore, spawn};
+use crate::local_store::{AppliedReplay, DocStore, spawn};
 
 /// How long a tab's replay lease lasts if it is never released (a closed tab).
 pub const LOCK_TTL_MS: f64 = 120_000.0;
@@ -121,7 +121,7 @@ pub fn project_synced(book_id: &str, all_sent: bool) {
     }
     let run = RUNS.with(|r| r.borrow().get(book_id).cloned());
     match run {
-        None => start(book_id),
+        None => start(book_id, all_sent),
         Some(Run::Awaiting(waiting)) => {
             let contains = crate::local_book::project_contains(book_id, &waiting.project_heads);
             match ack(contains, all_sent) {
@@ -154,6 +154,85 @@ fn rolled_back(book_id: &str, token: &str) {
     log::warn!("replay book:{book_id}: the server refused the replayed changes; not marked");
     lock::release(book_id, token);
     set(book_id, Run::Over);
+    let book = book_id.to_string();
+    spawn(async move { forget_applied(&book).await });
+}
+
+async fn forget_applied(book_id: &str) {
+    if let Err(e) = crate::local_store::forget_applied_replay(book_id).await {
+        log::warn!("replay book:{book_id}: could not forget the applied replay: {e}");
+    }
+}
+
+/// What an earlier session's applied replay ([`AppliedReplay`]) means for this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Resume {
+    /// There is none, or the project does not hold it (it never landed, or was replaced
+    /// after a refusal): replay as if it had not been made.
+    Replay,
+    /// It is in the project, which this round confirmed: these `book:` heads are replayed.
+    Confirmed(Vec<String>),
+    /// It is in the project, but not all of that is confirmed: wait, as the session that
+    /// applied it did.
+    Await(Vec<ChangeHash>, Vec<String>),
+    /// The book closed meanwhile: later.
+    Later,
+}
+
+fn resume(
+    applied: Option<AppliedReplay>,
+    contains: impl FnOnce(&[ChangeHash]) -> Option<bool>,
+    all_sent: bool,
+) -> Resume {
+    let Some(applied) = applied else { return Resume::Replay };
+    let Some(heads) = applied.heads() else { return Resume::Replay };
+    match contains(&heads) {
+        None => Resume::Later,
+        Some(false) => Resume::Replay,
+        Some(true) if all_sent => Resume::Confirmed(applied.book_heads),
+        Some(true) => Resume::Await(heads, applied.book_heads),
+    }
+}
+
+impl AppliedReplay {
+    /// The project heads, if every one parses (and there is one: no heads prove nothing).
+    fn heads(&self) -> Option<Vec<ChangeHash>> {
+        let heads: Option<Vec<ChangeHash>> =
+            self.project_heads.iter().map(|h| h.parse().ok()).collect();
+        heads.filter(|heads| !heads.is_empty())
+    }
+}
+
+/// The server holds `delivered`, a project sent while its book was closed (`sync.rs`,
+/// "Delivering a closed book's project"). If a replay this device applied is in it, that
+/// replay is done: mark it now, as [`project_synced`] does for an open book. Left for the
+/// next open, it would be made again over what other devices have done meanwhile.
+pub(crate) async fn delivered_closed(book_id: &str, delivered: &plotweb_crdt::project::Project) {
+    let applied = match crate::local_store::applied_replay(book_id).await {
+        Ok(Some(applied)) => applied,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("replay book:{book_id}: the applied replay cannot be read: {e}");
+            return;
+        }
+    };
+    let held = applied
+        .heads()
+        .is_some_and(|heads| heads.iter().all(|h| delivered.doc().get_change_by_hash(h).is_some()));
+    if !held {
+        return;
+    }
+    // This session may be the one that applied it, its book left before the round.
+    let waiting = RUNS.with(|r| match r.borrow().get(book_id) {
+        Some(Run::Awaiting(w)) => Some(w.token.clone()),
+        _ => None,
+    });
+    if let Some(token) = waiting {
+        lock::release(book_id, &token);
+        set(book_id, Run::Over);
+    }
+    log::info!("replay book:{book_id}: delivered with the book closed");
+    mark_now(book_id, &applied.book_heads).await;
 }
 
 fn set(book_id: &str, run: Run) {
@@ -175,7 +254,9 @@ fn give_up(book_id: &str, token: &str, retry: bool) {
 }
 
 /// Replay `book_id`'s left-over `book:` work into its open project, if there is any.
-fn start(book_id: &str) {
+///
+/// `all_sent`: the round that started this confirmed everything the project holds here.
+fn start(book_id: &str, all_sent: bool) {
     let token = uuid::Uuid::new_v4().to_string();
     if !lock::acquire(book_id, &token) {
         log::info!("replay book:{book_id}: another tab is replaying this book; later");
@@ -220,6 +301,29 @@ fn start(book_id: &str) {
                 log::warn!("replay {label}: the replay marker cannot be read: {e}");
                 return give_up(&book_id, &token, false);
             }
+        };
+        let applied = match crate::local_store::applied_replay(&book_id).await {
+            Ok(applied) => applied,
+            Err(e) => {
+                log::warn!("replay {label}: the applied replay cannot be read: {e}");
+                return give_up(&book_id, &token, false);
+            }
+        };
+        // Edits made while the store was read are not what that round confirmed, but they
+        // are not the replay either: it was in the project before this session began.
+        let contains = |h: &[ChangeHash]| crate::local_book::project_contains(&book_id, h);
+        let replayed = match resume(applied, contains, all_sent) {
+            Resume::Replay => replayed,
+            Resume::Confirmed(book_heads) => {
+                log::info!("replay {label}: an earlier session's replay has landed");
+                mark_now(&book_id, &book_heads).await;
+                Some(book_heads)
+            }
+            Resume::Await(project_heads, book_heads) => {
+                let waiting = Awaiting { token, project_heads, book_heads };
+                return set(&book_id, Run::Awaiting(waiting));
+            }
+            Resume::Later => return give_up(&book_id, &token, true),
         };
         let heads = heads_of(&local);
         if replayed.as_ref() == Some(&heads) {
@@ -332,14 +436,29 @@ fn replay(
                     }
                     match crate::local_book::project_heads(book_id).filter(|_| changed) {
                         // Marked only once the server holds it (`project_synced`).
-                        Some(project_heads) => set(
-                            book_id,
-                            Run::Awaiting(Awaiting {
-                                token: token.to_string(),
-                                project_heads,
-                                book_heads: heads,
-                            }),
-                        ),
+                        Some(project_heads) => {
+                            // And durably, for a session that ends before that.
+                            let applied = AppliedReplay {
+                                project_heads: project_heads.iter().map(ToString::to_string).collect(),
+                                book_heads: heads.clone(),
+                            };
+                            let book = book_id.to_string();
+                            spawn(async move {
+                                if let Err(e) =
+                                    crate::local_store::remember_applied_replay(&book, &applied).await
+                                {
+                                    log::warn!("replay book:{book}: could not note the applied replay: {e}");
+                                }
+                            });
+                            set(
+                                book_id,
+                                Run::Awaiting(Awaiting {
+                                    token: token.to_string(),
+                                    project_heads,
+                                    book_heads: heads,
+                                }),
+                            );
+                        }
                         // Nothing was written: nothing to wait for.
                         None => {
                             give_up(book_id, token, false);
@@ -385,13 +504,16 @@ fn set_aside(book_id: &str, token: &str, local: &AutoCommit, heads: Vec<String>,
 /// reached the server through the project.
 fn mark(book_id: &str, heads: Vec<String>) {
     let book = book_id.to_string();
-    spawn(async move {
-        if let Err(e) = crate::local_store::remember_replayed(&book, &heads).await {
-            log::warn!("replay book:{book}: could not record the replay: {e}");
-            return;
-        }
-        settle_unsent(&book);
-    });
+    spawn(async move { mark_now(&book, &heads).await });
+}
+
+async fn mark_now(book_id: &str, heads: &[String]) {
+    if let Err(e) = crate::local_store::remember_replayed(book_id, heads).await {
+        log::warn!("replay book:{book_id}: could not record the replay: {e}");
+        return;
+    }
+    forget_applied(book_id).await;
+    settle_unsent(book_id);
 }
 
 fn settle_unsent(book_id: &str) {
@@ -474,6 +596,33 @@ mod tests {
         assert_eq!(ack(Some(false), false), Ack::RolledBack);
         // The book closed: nothing is known.
         assert_eq!(ack(None, true), Ack::Wait);
+    }
+
+    /// What an earlier session's replay, applied but never seen confirmed, means now.
+    #[test]
+    fn an_applied_replay_is_settled_from_the_project_not_made_again() {
+        use automerge::transaction::Transactable as _;
+        let mut doc = AutoCommit::new();
+        doc.put(automerge::ROOT, "k", 1).unwrap();
+        let heads = doc.get_heads();
+        let applied = AppliedReplay {
+            project_heads: heads.iter().map(ToString::to_string).collect(),
+            book_heads: vec!["b1".into()],
+        };
+        let some = || Some(applied.clone());
+        let book = || vec!["b1".to_string()];
+        // In the project and confirmed (a courier sent it, or this round did).
+        assert_eq!(resume(some(), |h| Some(h == heads), true), Resume::Confirmed(book()));
+        assert_eq!(resume(some(), |_| Some(true), false), Resume::Await(heads.clone(), book()));
+        // It never landed, or a refusal replaced the project: replayed afresh.
+        assert_eq!(resume(some(), |_| Some(false), true), Resume::Replay);
+        assert_eq!(resume(some(), |_| None, true), Resume::Later);
+        assert_eq!(resume(None, |_| Some(true), true), Resume::Replay);
+        // Heads that prove nothing are no proof.
+        for project_heads in [vec![], vec!["garbage".to_string()]] {
+            let unreadable = AppliedReplay { project_heads, book_heads: book() };
+            assert_eq!(resume(Some(unreadable), |_| Some(true), true), Resume::Replay);
+        }
     }
 
     #[test]

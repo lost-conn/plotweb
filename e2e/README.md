@@ -111,4 +111,3 @@ only on these is clean; anything else is new.
 - **Projects** (`npm run test:projects`): `cutover-degraded-save.spec.ts:61`,
   `cutover-inline-atoms.spec.ts:112`, `notes-sigils.spec.ts:208` (fails on main 2e1af57,
   4 of 4), `sync-single-writer.spec.ts:65` and `:104`, `text-alignment.spec.ts:78`.
-  `project-leave-delivery` is an expected failure (`test.fail`), not counted.
