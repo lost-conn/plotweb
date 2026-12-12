@@ -1046,4 +1046,61 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   P9).
 - *Beta reader limit* stays a number (the place in the top-level list, the server's rule).
 
-**Tests.** RESULTS-TBD
+**Tests.**
+
+- `plotweb-crdt`: `project::binder::tests` (8: body naming by where a node is made, the
+  level stack naming new depths without re-roling, a move keeping its role and a note
+  taking one on entry, refused moves with their reason, numbering closing up after a
+  cut, exclusion only inside a manuscript, delete and restore in place, Keep here
+  clearing a recovered badge) and the property test
+  `binder_ops_on_two_devices_converge_and_every_push_is_accepted` (two devices and the
+  server run random binder ops offline in between: every push passes `check_push`, no op
+  fails except with a worded refusal, `check_tree` holds on every copy after every step,
+  all end on one tree; also run once with `PROPTEST_CASES=400`).
+- `plotweb-server`: `tests/binder.rs` gains `a_binder_book_serves_a_nested_node_to_the_chapter_editor`
+  and `sections_are_the_included_sections_in_reading_order`.
+- `plotweb-web` unit: `binder_model` (7: a migrated book's rows, nesting/cutting/excluding/
+  trash in the rows, the beyond-stack flag, collapsed rows, drops following the §1.6
+  table, move messages, an undone move told once) and `panes::manuscript` (level stack parsing).
+- e2e (cutover and projects modes; `binder` added to `npm run test:cutover`):
+  `binder.spec.ts` — every row of §1.6 (into itself, a manuscript root, beside the root,
+  within, out to the notes, a note in taking its role, onto the Trash, out of the Trash,
+  with Undo), cut a scene and restore it through Move to…, numbering after a cut and
+  back, excluding a chapter (counts, export, numbering, the editor banner's Include), a
+  note taking the Scene role on entry and opening as prose, delete with Undo and Restore,
+  a recovered orphan from two devices (badge, notes root, Keep here), crossed moves on
+  two devices (the undone notice); `binder-hidden-text.spec.ts` — a nested scene found by
+  Find, listed by Preview, counted on the dashboard card; `binder-phone.spec.ts` — 390 and
+  360 wide: the bottom sheet's geometry, a long-press drag, Move to… out and back, opening
+  a row closes the sheet; `binder-history.spec.ts` — a refused restore shows the 409 text
+  and the 500 line in the dialog, then a real restore keeps a cut chapter's text aside,
+  shown as "1 passage kept aside" with its text and Copy text.
+
+**Results.** `cargo test --workspace`: 734 passed, 0 failed (51 test binaries).
+`PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server`: 403 passed, 0 failed.
+`plotweb-web` unit (`cargo test --bin plotweb-web`): 368 passed. `trunk build`: clean.
+e2e default: 107 passed, 45 skipped, 1 failed (text-alignment:78, known); the binder specs
+skip there. Cutover: 145 passed, 2 skipped, 6 failed (the known six: cutover-degraded-save:61,
+cutover-inline-atoms:112, sync-single-writer:65 and :104, text-alignment:78,
+notes-sigils:208). Projects: 134 passed, 14 skipped, 5 failed (cutover-degraded-save:61,
+cutover-inline-atoms:112, sync-single-writer:65 and :104, text-alignment:78, all on the
+known list; `project-leave-delivery` is still its expected failure). The 11 binder tests
+pass in both cutover and projects modes. No new failures in any mode.
+
+**Desktop smoke** (native build `--features debug-mcp`, `RINCH_DEBUG=1`, scratch
+`XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CONFIG_HOME`, `PLOTWEB_SERVER` at a scratch server
+with every book cut over, project-backed and binder-switched), driven through rinch MCP:
+signed in, opened the book (binder shown), **dragged** a chapter into another (nested,
+beyond-stack hint shown, numbers recomputed), **dragged** it onto the Notes header (cut,
+toast with Undo), restored it with **Move to…** into the manuscript (toast "Now part of
+…"), opened a row in the chapter editor; each step read back from the server's
+`/sections`. Desktop drag works; nothing shipped menu-only. Screenshots under the
+scratchpad's `p7c-shots/` (`native-desktop-*.png`).
+
+**Found and fixed on the way.** The notes filter's count kept a note that had moved into
+the manuscript (the client's note list only ever grew); a binder book now keeps exactly
+the notes tree's nodes in it.
+
+**Left to P7d.** Turning the switch on for every book; deleting the old panes; front
+matter (the root's own body) editing; a "make it a note" action for aside passages;
+a placeholder inside a container's empty editor.
