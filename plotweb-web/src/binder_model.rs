@@ -319,6 +319,17 @@ pub fn refusal_text(why: MoveRefusal) -> Option<&'static str> {
     }
 }
 
+/// What the author is told when the binder refuses to take the role off a part that
+/// counts (the row changed under its menu; the menu offers no "None" for it).
+pub const NEEDS_ROLE_NOTICE: &str =
+    "A part that counts needs a role. Exclude it or cut it to the notes first, then take its role off.";
+
+/// What the author is told for a binder op's own refusal (`NativeError::Refused`), when
+/// it is one they can act on: `None` for the rest, which are only logged.
+pub fn op_refusal_text(why: &str) -> Option<&'static str> {
+    (why == binder::INCLUDED_NEEDS_ROLE).then_some(NEEDS_ROLE_NOTICE)
+}
+
 /// Where dropping `dragged` on `target` puts it, checked by `validate_move` first.
 pub fn plan_drop(tree: &Tree, dragged: &str, target: &Target) -> Result<Drop, NoDrop> {
     let (parent, index) = match target {
@@ -717,4 +728,16 @@ mod tests {
         assert_eq!(undone_notice(&a.tree(), &mut seen), None);
     }
 
+
+    #[test]
+    fn taking_the_role_off_a_part_that_counts_has_its_own_words() {
+        let mut p = book();
+        let refused = apply(&mut p, |p| binder::set_role(p, "c1", None)).unwrap_err();
+        let plotweb_crdt::project::native::NativeError::Refused(why) = refused else {
+            panic!("an op refusal, not {refused:?}")
+        };
+        assert_eq!(op_refusal_text(&why), Some(NEEDS_ROLE_NOTICE));
+        assert_ne!(NEEDS_ROLE_NOTICE, crate::local_book::CONFLICT_NOTICE);
+        assert_eq!(op_refusal_text("no such node"), None);
+    }
 }

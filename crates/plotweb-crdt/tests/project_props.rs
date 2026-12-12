@@ -1755,6 +1755,9 @@ enum BinderOp {
     UndoMove(Index, Index, Index),
     /// A delete, then its Undo (restore in place).
     UndoDelete(Index),
+    /// A restore, then its Undo (`delete_back`: back to the trash, the roles it gave
+    /// taken off).
+    UndoRestore(Index),
 }
 
 fn binder_op() -> impl Strategy<Value = BinderOp> {
@@ -1775,6 +1778,7 @@ fn binder_op() -> impl Strategy<Value = BinderOp> {
         1 => any::<bool>().prop_map(BinderOp::Numbering),
         2 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::UndoMove(n, p, i)),
         1 => any::<Index>().prop_map(BinderOp::UndoDelete),
+        1 => any::<Index>().prop_map(BinderOp::UndoRestore),
     ]
 }
 
@@ -1987,7 +1991,72 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             prop_assert_eq!(after.parent(&id), Some(&was_parent), "restored in place");
             Ok(())
         }
+        BinderOp::UndoRestore(n) => {
+            let Some(id) = pick(n, &trashed) else { return Ok(()) };
+            let r = native::apply(p, |p| binder::restore(p, &id));
+            judge(op, &r, &Expect::Land)?;
+            let restored = r.unwrap();
+            let back = native::apply(p, |p| binder::delete_back(p, &id, &restored.roles_given));
+            judge(op, &back, &Expect::Land)?;
+            let after = p.tree();
+            prop_assert!(after.is_deleted(&id), "back in the trash");
+            for (n, _) in &restored.roles_given {
+                prop_assert_eq!(after.record(n.as_str()).and_then(|r| r.role.clone()), None, "{}'s given role", n);
+            }
+            Ok(())
+        }
     }
+}
+
+/// A move on device `dev`, a sync with the server (which may carry another device's
+/// edits in), then the move's Undo: the Undo lands or is refused exactly as the tree it
+/// now runs on says, and takes off only the given roles still held as given.
+fn run_move_sync_undo(
+    server: &mut Project,
+    dev: &mut Project,
+    (n, at, i): (&Index, &Index, &Index),
+) -> Result<(), TestCaseError> {
+    use plotweb_crdt::project::binder;
+    let op = BinderOp::UndoMove(n.clone(), at.clone(), i.clone());
+    let tree = dev.tree();
+    let live: Vec<String> = tree
+        .live_nodes()
+        .filter(|n| n.record.kind != Kind::Manuscript)
+        .map(|n| n.record.id.0.clone())
+        .collect();
+    if live.is_empty() {
+        return Ok(());
+    }
+    let mut parents: Vec<String> = live.clone();
+    parents.push(NOTES_ROOT.to_string());
+    parents.extend(tree.manuscripts().iter().map(|m| m.0.clone()));
+    let id = n.get(&live).clone();
+    let parent = at.get(&parents).clone();
+    let index = i.index(tree.children(&parent).len() + 1);
+    let was_parent = tree.parent(&id).cloned().unwrap();
+    let was_index = tree.children(was_parent.as_str()).iter().position(|c| c.as_str() == id).unwrap();
+    let r = native::apply(dev, |p| binder::move_node(p, &id, &parent, index));
+    judge(&op, &r, &placement(&tree, &id, &parent))?;
+    let Ok(moved) = r else { return Ok(()) };
+    push(server, dev)?;
+    let mid = dev.tree();
+    let back = native::apply(dev, |p| binder::move_back(p, &id, was_parent.as_str(), was_index, &moved.roles_given));
+    judge(&op, &back, &placement(&mid, &id, was_parent.as_str()))?;
+    if back.is_err() {
+        return Ok(());
+    }
+    let after = dev.tree();
+    prop_assert_eq!(after.parent(&id), Some(&was_parent), "back under its parent");
+    for (n, given) in &moved.roles_given {
+        let before = mid.record(n.as_str()).and_then(|r| r.role.clone());
+        let now = after.record(n.as_str()).and_then(|r| r.role.clone());
+        if before.as_ref() == Some(given) && !after.included(n.as_str()) {
+            prop_assert_eq!(now, None, "{}: still as given, taken off", n);
+        } else if before.is_some() && before.as_ref() != Some(given) {
+            prop_assert_eq!(now, before, "{}: changed since the move, kept", n);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1996,12 +2065,16 @@ enum BinderStep {
     Op(usize, BinderOp),
     /// Device 0 or 1 pushes and pulls.
     Sync(usize),
+    /// Device 0 or 1 moves, syncs, then undoes the move ([`run_move_sync_undo`]).
+    MoveSyncUndo(usize, Index, Index, Index),
 }
 
 fn binder_step() -> impl Strategy<Value = BinderStep> {
     prop_oneof![
         6 => (0usize..3, binder_op()).prop_map(|(d, op)| BinderStep::Op(d, op)),
         2 => (0usize..2).prop_map(BinderStep::Sync),
+        1 => (0usize..2, any::<Index>(), any::<Index>(), any::<Index>())
+            .prop_map(|(d, n, p, i)| BinderStep::MoveSyncUndo(d, n, p, i)),
     ]
 }
 
@@ -2026,6 +2099,7 @@ proptest! {
                 BinderStep::Op(2, op) => run_binder_op(&mut server, op, &format!("s{k}"))?,
                 BinderStep::Op(d, op) => run_binder_op(&mut devs[*d], op, &format!("d{d}x{k}"))?,
                 BinderStep::Sync(d) => push(&mut server, &mut devs[*d])?,
+                BinderStep::MoveSyncUndo(d, n, at, i) => run_move_sync_undo(&mut server, &mut devs[*d], (n, at, i))?,
             }
             for p in devs.iter().chain(std::iter::once(&server)) {
                 check_tree(p, &p.tree())?;

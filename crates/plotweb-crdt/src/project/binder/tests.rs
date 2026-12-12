@@ -167,7 +167,7 @@ fn delete_goes_to_the_trash_and_restore_brings_it_back_in_place() {
     assert!(t.trash().iter().any(|n| n.as_str() == "c2"));
     assert!(t.is_deleted("s1"), "its subtree goes with it");
     let back = on_device(&mut p, |p| restore(p, "c2")).unwrap();
-    assert_eq!(back.as_str(), root(&p));
+    assert_eq!(back.to.as_str(), root(&p));
     let t = p.tree();
     assert_eq!(t.children(&root(&p))[1].as_str(), "c2");
     assert!(t.included("s1"));
@@ -261,7 +261,10 @@ fn a_moved_subtree_takes_roles_and_undo_takes_them_back_with_the_move() {
     on_device(&mut p, |p| create(p, "n2", "Under", "n1", usize::MAX, NewNode::Note)).unwrap();
     let moved = on_device(&mut p, |p| move_node(p, "n1", "c1", 0)).unwrap();
     assert_eq!(moved.role_taken, Some(Role("Scene".into())));
-    assert_eq!(moved.roles_given, vec![NodeId::from("n1"), NodeId::from("n2")]);
+    assert_eq!(
+        moved.roles_given,
+        vec![(NodeId::from("n1"), Role("Scene".into())), (NodeId::from("n2"), Role("Beat".into()))]
+    );
     assert_eq!(p.tree().record("n2").unwrap().role, Some(Role("Beat".into())));
     let heads = p.doc().clone().get_heads();
     on_device(&mut p, |p| move_back(p, "n1", NOTES_ROOT, 0, &moved.roles_given)).unwrap();
@@ -274,4 +277,52 @@ fn a_moved_subtree_takes_roles_and_undo_takes_them_back_with_the_move() {
     assert!(moved.roles_given.is_empty());
     on_device(&mut p, |p| move_back(p, "c3", &m, 2, &moved.roles_given)).unwrap();
     assert_eq!(p.tree().record("c3").unwrap().role, Some(Role("Chapter".into())));
+}
+
+#[test]
+fn undo_keeps_a_role_the_author_changed_after_the_move() {
+    let mut p = book();
+    let m = root(&p);
+    on_device(&mut p, |p| set_levels(p, &m, &["Chapter".into(), "Scene".into(), "Beat".into()])).unwrap();
+    on_device(&mut p, |p| create(p, "n2", "Under", "n1", usize::MAX, NewNode::Note)).unwrap();
+    let moved = on_device(&mut p, |p| move_node(p, "n1", "c1", 0)).unwrap();
+    // Within the Undo window the author makes the moved note an Interlude.
+    on_device(&mut p, |p| set_role(p, "n1", Some("Interlude"))).unwrap();
+    on_device(&mut p, |p| move_back(p, "n1", NOTES_ROOT, 0, &moved.roles_given)).unwrap();
+    let t = p.tree();
+    assert_eq!(t.record("n1").unwrap().role, Some(Role("Interlude".into())), "changed since: kept");
+    assert!(t.record("n2").unwrap().role.is_none(), "still the role given: taken back");
+}
+
+#[test]
+fn undoing_a_restore_takes_back_the_roles_it_gave_in_the_same_change() {
+    let mut p = book();
+    let m = root(&p);
+    on_device(&mut p, |p| set_levels(p, &m, &["Chapter".into(), "Scene".into(), "Beat".into()])).unwrap();
+    on_device(&mut p, |p| create(p, "n2", "Under", "n1", usize::MAX, NewNode::Note)).unwrap();
+    // n1 (and n2) into an excluded chapter: nothing counts, so no roles.
+    on_device(&mut p, |p| set_excluded(p, "c1", true)).unwrap();
+    let moved = on_device(&mut p, |p| move_node(p, "n1", "c1", 0)).unwrap();
+    assert!(moved.roles_given.is_empty());
+    // Deleted from there, and the chapter included again while n1 is in the trash.
+    on_device(&mut p, |p| delete(p, "n1")).unwrap();
+    on_device(&mut p, |p| set_excluded(p, "c1", false)).unwrap();
+    // Restore (the Trash's Restore) puts it back where it now counts: roles on entry.
+    let restored = on_device(&mut p, |p| restore(p, "n1")).unwrap();
+    assert_eq!(restored.to.as_str(), "c1");
+    let given = vec![(NodeId::from("n1"), Role("Scene".into())), (NodeId::from("n2"), Role("Beat".into()))];
+    assert_eq!(restored.roles_given, given);
+    let heads = p.doc().clone().get_heads();
+    on_device(&mut p, |p| delete_back(p, "n1", &restored.roles_given)).unwrap();
+    assert_eq!(changes_since(&p, &heads), 1, "back to the trash and the roles in one change");
+    let t = p.tree();
+    assert!(t.is_deleted("n1"));
+    assert!(t.record("n1").unwrap().role.is_none() && t.record("n2").unwrap().role.is_none());
+    // Restore by a drag out of the trash: the same take-back.
+    let moved = on_device(&mut p, |p| move_node(p, "n1", "c1", 0)).unwrap();
+    assert!(moved.restored);
+    assert_eq!(moved.roles_given, given);
+    on_device(&mut p, |p| delete_back(p, "n1", &moved.roles_given)).unwrap();
+    let t = p.tree();
+    assert!(t.is_deleted("n1") && t.record("n1").unwrap().role.is_none());
 }

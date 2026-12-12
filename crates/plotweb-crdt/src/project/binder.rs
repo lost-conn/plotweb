@@ -133,9 +133,9 @@ pub struct Moved {
     pub to_manuscript: Option<NodeId>,
     /// The role it took on entering the manuscript (it had none).
     pub role_taken: Option<Role>,
-    /// Every node of the moved subtree (it included) that took a role on entering: what
-    /// [`move_back`] takes back.
-    pub roles_given: Vec<NodeId>,
+    /// Every node of the moved subtree (it included) that took a role on entering, with
+    /// the role: what [`move_back`] takes back.
+    pub roles_given: Vec<(NodeId, Role)>,
     /// It came out of the trash.
     pub restored: bool,
 }
@@ -165,7 +165,7 @@ pub fn move_node(p: &mut Project, id: &str, parent: &str, index: usize) -> Resul
     if record.role.is_none() {
         moved.role_taken = given.iter().find(|(n, _)| n.as_str() == id).map(|(_, r)| r.clone());
     }
-    moved.roles_given = given.into_iter().map(|(n, _)| n).collect();
+    moved.roles_given = given;
     Ok(moved)
 }
 
@@ -192,24 +192,32 @@ fn give_roles(p: &mut Project, id: &str) -> Result<Vec<(NodeId, Role)>, NativeEr
 }
 
 /// Undo a binder move: `id` back to `index` under `parent`, and the roles that move gave
-/// (`roles_given`, [`Moved::roles_given`]) taken off again, in the same change. A role is
-/// taken off only from a node that is not included after the move back (an included node
-/// keeps one, [`set_role`]).
+/// (`roles_given`, [`Moved::roles_given`]) taken off again, in the same change
+/// ([`take_back_roles`]).
 pub fn move_back(
     p: &mut Project,
     id: &str,
     parent: &str,
     index: usize,
-    roles_given: &[NodeId],
+    roles_given: &[(NodeId, Role)],
 ) -> Result<Moved, NativeError> {
     let moved = move_node(p, id, parent, index)?;
+    take_back_roles(p, roles_given)?;
+    Ok(moved)
+}
+
+/// Take off the roles an edit gave (`given`), now that it is undone: only from a node
+/// that still holds **the role it was given** (one the author changed since keeps its
+/// new role) and that does not count (an included node keeps one, [`set_role`]).
+fn take_back_roles(p: &mut Project, given: &[(NodeId, Role)]) -> Result<(), NativeError> {
     let tree = p.tree();
-    for n in roles_given {
-        if tree.is_live(n.as_str()) && !tree.included(n.as_str()) {
+    for (n, role) in given {
+        let still = tree.record(n.as_str()).is_some_and(|r| r.role.as_ref() == Some(role));
+        if still && !tree.included(n.as_str()) {
             p.set_fields(n, |r| r.role = None)?;
         }
     }
-    Ok(moved)
+    Ok(())
 }
 
 /// `id` to the end of the notes root: "Cut to notes". Keeps its role and `numbered`.
@@ -308,13 +316,30 @@ pub fn delete(p: &mut Project, id: &str) -> Result<(), NativeError> {
     Ok(())
 }
 
+/// What a [`restore`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// Where it went.
+    pub to: NodeId,
+    /// The roles it gave (roles on entry), what [`delete_back`] takes back.
+    pub roles_given: Vec<(NodeId, Role)>,
+}
+
 /// Take `id` (held by the trash directly) back to where it was deleted from, or the
-/// end of the notes if that place is gone. Where it went.
-/// Roles on entry apply: a role-less node that counts again takes one.
-pub fn restore(p: &mut Project, id: &str) -> Result<NodeId, NativeError> {
+/// end of the notes if that place is gone. Roles on entry apply: a role-less node that
+/// counts again takes one.
+pub fn restore(p: &mut Project, id: &str) -> Result<Restored, NativeError> {
     let to = p.restore(&node(id))?;
-    give_roles(p, id)?;
-    Ok(to)
+    let roles_given = give_roles(p, id)?;
+    Ok(Restored { to, roles_given })
+}
+
+/// Undo a restore (by Restore, or by a drag out of the trash): `id` back to the trash,
+/// and the roles the restore gave (`roles_given`) taken off again, in the same change
+/// ([`take_back_roles`]).
+pub fn delete_back(p: &mut Project, id: &str, roles_given: &[(NodeId, Role)]) -> Result<(), NativeError> {
+    delete(p, id)?;
+    take_back_roles(p, roles_given)
 }
 
 /// Manuscript `root`'s level stack. Names are trimmed; empty ones and repeats are

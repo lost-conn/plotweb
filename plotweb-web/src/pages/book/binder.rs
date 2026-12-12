@@ -35,12 +35,14 @@ pub(super) struct Toast {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Undo {
     /// Move `id` back to `index` under `parent`, and take off the roles the move gave
-    /// (`roles`: [`plotweb_crdt::project::binder::Moved::roles_given`]), in one change.
-    MoveBack { id: String, parent: String, index: usize, roles: Vec<String> },
+    /// (`roles`: [`plotweb_crdt::project::binder::Moved::roles_given`]; only those still
+    /// held as given), in one change.
+    MoveBack { id: String, parent: String, index: usize, roles: crate::local_project::GivenRoles },
     /// Bring `id` back out of the trash.
     Restore { id: String },
-    /// Put `id` back in the trash (it was restored by a drag).
-    Delete { id: String },
+    /// Put `id` back in the trash (it was restored, by Restore or a drag), and take off
+    /// the roles the restore gave (still held as given), in one change.
+    Delete { id: String, roles: crate::local_project::GivenRoles },
 }
 
 const TOAST_MS: u32 = 8000;
@@ -73,8 +75,8 @@ fn run_undo(state: BookState, undo: Undo) {
         Undo::Restore { id } => {
             crate::local_project::binder_restore(&b, &id);
         }
-        Undo::Delete { id } => {
-            crate::local_project::binder_delete(&b, &id);
+        Undo::Delete { id, roles } => {
+            crate::local_project::binder_delete_back(&b, &id, &roles);
         }
     }
 }
@@ -119,10 +121,10 @@ pub(super) fn move_and_tell(state: BookState, store: AppStore, id: &str, parent:
     let Some(moved) = crate::local_project::binder_move(&b, id, parent, index) else {
         return;
     };
+    let roles = crate::local_project::given_roles(&moved.roles_given);
     let undo = if was_trashed {
-        Some(Undo::Delete { id: id.to_string() })
+        Some(Undo::Delete { id: id.to_string(), roles })
     } else {
-        let roles: Vec<String> = moved.roles_given.iter().map(|n| n.0.clone()).collect();
         before.map(|(parent, index)| Undo::MoveBack { id: id.to_string(), parent, index, roles })
     };
     // A move within the manuscript says nothing (§1.6).
@@ -156,8 +158,8 @@ pub(super) fn delete_and_tell(state: BookState, store: AppStore, id: &str) {
 
 fn restore_and_tell(state: BookState, id: &str) {
     let b = bid(state);
-    if crate::local_project::binder_restore(&b, id) {
-        toast(state, "Restored.".to_string(), Some(Undo::Delete { id: id.to_string() }));
+    if let Some(roles) = crate::local_project::binder_restore(&b, id) {
+        toast(state, "Restored.".to_string(), Some(Undo::Delete { id: id.to_string(), roles }));
     }
 }
 

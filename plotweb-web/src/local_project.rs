@@ -62,6 +62,11 @@ pub(crate) fn edit<T>(book_id: &str, op: impl FnOnce(&mut Project) -> Result<T, 
         }
         Native::Refused(NativeError::Refused(why)) => {
             log::warn!("local-first project: edit not made: {why}");
+            // Taking the role off a part that counts (the row changed under the menu):
+            // said in its own words (P7c review).
+            if let Some(text) = crate::binder_model::op_refusal_text(&why) {
+                local_book::notice(text);
+            }
             None
         }
         Native::Refused(NativeError::Project(plotweb_crdt::project::ProjectError::Move(why))) => {
@@ -372,11 +377,33 @@ pub(crate) fn binder_move(
     edit(book_id, |p| plotweb_crdt::project::binder::move_node(p, id, parent, index))
 }
 
+/// Roles an edit gave, as (node, role) pairs of plain strings, for an Undo to hold.
+pub(crate) type GivenRoles = Vec<(String, String)>;
+
+/// [`GivenRoles`] from what an op reports.
+pub(crate) fn given_roles(given: &[(plotweb_common::tree::NodeId, plotweb_common::tree::Role)]) -> GivenRoles {
+    given.iter().map(|(n, r)| (n.0.clone(), r.0.clone())).collect()
+}
+
+fn roles_of(given: &[(String, String)]) -> Vec<(plotweb_common::tree::NodeId, plotweb_common::tree::Role)> {
+    given
+        .iter()
+        .map(|(n, r)| (plotweb_common::tree::NodeId::from(n.as_str()), plotweb_common::tree::Role(r.clone())))
+        .collect()
+}
+
 /// Undo a binder move: `id` back to `index` under `parent`, and the roles that move gave
-/// taken off again, in one change.
-pub(crate) fn binder_move_back(book_id: &str, id: &str, parent: &str, index: usize, roles: &[String]) -> bool {
-    let roles: Vec<plotweb_common::tree::NodeId> = roles.iter().map(|r| plotweb_common::tree::NodeId::from(r.as_str())).collect();
+/// (still held as given) taken off again, in one change.
+pub(crate) fn binder_move_back(book_id: &str, id: &str, parent: &str, index: usize, roles: &[(String, String)]) -> bool {
+    let roles = roles_of(roles);
     edit(book_id, |p| plotweb_crdt::project::binder::move_back(p, id, parent, index, &roles)).is_some()
+}
+
+/// Undo a restore: `id` back to the trash, and the roles the restore gave (still held as
+/// given) taken off again, in one change.
+pub(crate) fn binder_delete_back(book_id: &str, id: &str, roles: &[(String, String)]) -> bool {
+    let roles = roles_of(roles);
+    edit(book_id, |p| plotweb_crdt::project::binder::delete_back(p, id, &roles)).is_some()
 }
 
 pub(crate) fn binder_keep_here(book_id: &str, id: &str) -> bool {
@@ -408,8 +435,9 @@ pub(crate) fn binder_delete(book_id: &str, id: &str) -> bool {
     edit(book_id, |p| plotweb_crdt::project::binder::delete(p, id)).is_some()
 }
 
-pub(crate) fn binder_restore(book_id: &str, id: &str) -> bool {
-    edit(book_id, |p| plotweb_crdt::project::binder::restore(p, id)).is_some()
+/// `id` out of the trash; the roles it gave, for the Undo ([`binder_delete_back`]).
+pub(crate) fn binder_restore(book_id: &str, id: &str) -> Option<GivenRoles> {
+    edit(book_id, |p| plotweb_crdt::project::binder::restore(p, id)).map(|r| given_roles(&r.roles_given))
 }
 
 pub(crate) fn binder_set_levels(book_id: &str, root: &str, levels: &[String]) -> bool {
