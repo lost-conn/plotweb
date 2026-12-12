@@ -289,3 +289,38 @@ async fn a_book_created_after_an_all_books_backup_gets_its_own() {
     let projects = plotweb_server::projects::backup::read(app.backup_root());
     assert!(projects.backups.iter().all(|m| m.books.is_none()));
 }
+
+/// P7c: the chapter editor opens any node with a role, wherever it sits, so on a binder
+/// book `GET …/chapters/{id}` reads a nested scene (and a scene cut to the notes) by its
+/// body. Any other book still answers 404 for a node that is not a top-level chapter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binder_book_serves_a_nested_node_to_the_chapter_editor() {
+    let (mut app, a, b) = two_books().await;
+    for book in [&a, &b] {
+        let one = app.get(&format!("/api/books/{book}/chapters")).await.json[0]["id"].as_str().unwrap().to_string();
+        let one_id = NodeId::new(one.as_str());
+        edit_project(&app, book, |p| {
+            let mut r = NodeRecord::new(NodeId::new("s1"), Kind::Node);
+            r.title = "A scene".into();
+            r.body = Some(format!("node:s1-{book}"));
+            p.create_at(r, &one_id, 0).unwrap();
+        });
+        write_body(&app, book, &format!("node:s1-{book}"), &paragraph_doc("Scene words."));
+    }
+    app.flag_binder(&a);
+    app.set_client(Some(SCHEMA_3_CLIENT));
+
+    let r = app.get(&format!("/api/books/{a}/chapters/s1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["title"], json!("A scene"));
+    assert_eq!(r.json["word_count"], json!(2));
+    assert!(r.json["content"].as_str().unwrap().contains("Scene words."));
+
+    // Not switched: unchanged.
+    let r = app.get(&format!("/api/books/{b}/chapters/s1")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    // A manuscript root or an unknown id is not a chapter.
+    let root = app.get(&format!("/api/books/{a}")).await.json["manuscripts"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters/{root}")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters/nope")).await.status, StatusCode::NOT_FOUND);
+}

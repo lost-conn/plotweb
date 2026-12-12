@@ -105,6 +105,25 @@ fn chapter_doc(names: Option<&std::collections::HashMap<String, Option<String>>>
         .unwrap_or_else(|| format!("chapter:{id}"))
 }
 
+/// A live node below a manuscript or in the notes of a binder book, as a chapter (its
+/// body read by the name its node gives; position 0, which no caller of a nested node
+/// reads). `None` for a node that is not there, is in the trash, is a manuscript root, or
+/// has no body (the chapter editor opens that one read-only).
+async fn binder_node(state: &AppState, book_id: &str, id: &str) -> Result<Option<Chapter>, String> {
+    let project = match crate::projects::current(state, book_id).await {
+        crate::projects::Current::Project(project) => project,
+        crate::projects::Current::NotProject => return Ok(None),
+        crate::projects::Current::Unavailable(e) => return Err(e),
+    };
+    let tree = project.tree();
+    let Some(record) = tree.record(id).filter(|r| tree.is_live(id) && r.kind == plotweb_common::tree::Kind::Node)
+    else {
+        return Ok(None);
+    };
+    let Some(doc) = record.body.clone() else { return Ok(None) };
+    super::canonical_chapter_from(state, book_id, 0, id, &record.title, None, &doc).map(Some)
+}
+
 pub async fn get(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -148,6 +167,12 @@ pub(crate) async fn get_chapter_inner(
             .enumerate()
             .find(|(_, (id, _))| id == chapter_id)
         else {
+            // A book with its binder on (phase P, P7c): the chapter editor opens any
+            // node that has a role, wherever it sits (a nested scene, a scene cut to
+            // the notes, an excluded one), so it reads any live node by its body.
+            if state.is_binder_book(book_id) {
+                return binder_node(state, book_id, chapter_id).await;
+            }
             return Ok(None);
         };
         let git = match state.live_git() {
