@@ -860,13 +860,15 @@ async fn nothing_flagged_takes_no_backup() {
     let (mut app, _book, _, _) = unflagged_book().await;
     forget_backups(&app);
     app.flag_projects("");
-    let missing = app.backup_root().join("no-such-flag-file");
-    app.flag_projects(&format!("@{}", missing.display()));
     std::fs::create_dir_all(app.backup_root()).unwrap();
-    let empty = app.backup_root().join("empty-flag-file");
-    std::fs::write(&empty, "").unwrap();
-    app.flag_projects(&format!("@{}", empty.display()));
+    let off = app.backup_root().join("flag-file");
+    std::fs::write(&off, "off\n").unwrap();
+    app.flag_projects(&format!("@{}", off.display()));
     assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
+    // A file that goes missing is a flag nobody set: every book (P7d), so a backup.
+    std::fs::remove_file(&off).unwrap();
+    app.flag_projects(&format!("@{}", off.display()));
+    assert_eq!(pre_projects_dirs(&app).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1596,7 +1598,7 @@ async fn a_refusal_is_cleared_when_the_flag_file_changes_the_book_and_rechecks_s
     assert!(app.state().projects.is_refused(&book));
 
     // Unflagged in the file: the refusal is cleared; the book is decided again (book:).
-    std::fs::write(&file, "").unwrap();
+    std::fs::write(&file, "off").unwrap();
     assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
     assert!(!app.state().projects.is_refused(&book));
     assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Book);

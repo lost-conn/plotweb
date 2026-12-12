@@ -1,41 +1,49 @@
-//! The per-book binder switch (phase P, P7a; `docs/phase-p7-binder.md` §3.3).
+//! The binder switch (phase P, P7a; every book since P7d: `docs/phase-p7-binder.md` §3.3
+//! and §9).
 //!
-//! `PLOTWEB_BINDER_BOOKS=<ids>|*|@file`, parsed like `PLOTWEB_PROJECTS_BOOKS` (`@file` is
-//! re-read when it changes), names the books whose binder is switched on. **Empty in
-//! production** until P7c/P7d. In P7a the switch is dark: it only
+//! `PLOTWEB_BINDER_BOOKS` (blank, `*`, `<ids>`, `off` or `@file`, the file re-read when it
+//! changes) names the books whose binder is switched on. Since P7d that is **every
+//! project-backed book**, whatever the variable says, unless it says `off`: the client has
+//! no other sidebar, so a list of ids (production's, from P7c) is not a limit any more
+//! ([`crate::cutover::parse_switch`]; `off,<ids>` is, for tests). For a switched book the
+//! server
 //!
-//! - raises the client schema such a book requires to [`REQUIRED_SCHEMA`] (4 since P7c;
-//!   3 in P7a/P7b), through
+//! - requires client schema [`REQUIRED_SCHEMA`] (4 since P7c), through
 //!   `client_gate::required_schema` (sync 426) and `client_gate::rest_gate` (REST writes),
-//!   so a P3–P6 build, which would show a nested book as its legacy view with the nested
-//!   text missing, is held behind the upgrade banner instead (§2.4);
-//! - sets `Book::binder` on REST (`Some(true)`; absent otherwise), which a P7c client
-//!   reads to show the binder;
-//! - counts note-body edits in the dashboard card's "edited …" (decision Q5, §8), only
-//!   for switched books so nothing changes for the others.
+//!   so an older build, which would show a nested book with the nested text missing, is
+//!   held behind the upgrade banner instead (§2.4);
+//! - sets `Book::binder` on REST (`Some(true)`; absent otherwise), which the client reads
+//!   to show the binder. Without it the client opens the book read-only (P7d).
 //!
 //! A book is **switched** ([`crate::AppState::is_binder_book`]) only when it is named,
 //! project-backed, and covered by a **pre-binder backup**: the newest recovery point
 //! taken right before the rollback window can close (§3.1). [`backup`] is the P4
 //! mechanism with its own marker (`{backups}/pre-binder.json`) and directories
-//! (`{backups}/pre-binder-<UTC>/`): a **full** backup at the boot that finds a named book
-//! no backup covers (from `crate::boot_state`, before the stores open), or a
-//! canonical-store one at runtime for a book named later through the `@file` (taken
-//! before the book's project lock, like P4's; best-effort, for testing). A backup that
-//! fails leaves the uncovered books switched off (schema 2, no binder) for the rest of
-//! the process, unless they are no longer flat (below), and is retried at the next boot.
+//! (`{backups}/pre-binder-<UTC>/`):
+//!
+//! - **at boot** a **full** backup, if a book that exists is covered by none (from
+//!   `crate::boot_state`, before the stores open). If it fails, the uncovered books stay
+//!   off for the rest of the process, unless they are no longer flat (below), and the next
+//!   boot tries again;
+//! - **at runtime** a copy of **one book's documents** ([`Kind::one_book`]), for a book no
+//!   backup covers: one created since the boot, or named later through the `@file`. Taken
+//!   before the book's project lock. If it fails, the book stays off and its next request
+//!   tries again.
+//!
+//! [`Kind::one_book`]: crate::projects::backup::Kind::one_book
 //!
 //! **A book switched on once stays on while it is not flat** (§3.2, the guard). The
 //! first time a book is on by name (named, covered, project-backed) the server writes a
 //! record in the canonical store, `_binder/{id}` (`{"since", "how"}`, [`record_key`]). A
 //! book is a binder book iff it is **named and covered**, or it **has that record and its
 //! project is not flat** (`check_legacy` refuses: nested, excluded, a `node:` body…):
-//! dropped from the list, or its backup lost or failed, such a book keeps its binder,
-//! because the old panes would hide its text, and says so loudly
+//! switched `off`, or its backup lost or failed, such a book keeps its binder, because
+//! nothing else shows all of its text, and says so loudly
 //! (`[binder] book X stays on: not flat (…)`) at boot and after every re-read of the list.
-//! A book that was **never** switched on is never held, however it came to be not flat
-//! (an unreadable loc, a recovered chapter, MCP or adapter edits): the boot lines name
-//! it, and it stays off.
+//! The same record and the same test keep it project-backed
+//! ([`crate::AppState::is_project_book`], P7d). A book that was **never** switched on is
+//! never held, however it came to be not flat (an unreadable loc, a recovered chapter, MCP
+//! or adapter edits): the boot lines name it, and it stays off.
 //!
 //! The decision is cheap: the record is read once per book per process, and flatness is
 //! checked once per write of the project ([`crate::sync::project_writes`], counted on the
@@ -49,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-use crate::cutover::Cutover;
+use crate::cutover::{parse_switch, BareList, Cutover};
 use crate::projects::backup::{Coverage, Wanted};
 
 /// The variable naming the switched books.
@@ -117,13 +125,15 @@ pub mod backup {
                            before its binder is switched on.",
         failed: &[
             "NO BINDER WILL BE SWITCHED ON for a book no backup covers: the pre-binder backup did not complete: {why}",
-            "Those books keep the old panes and require client schema 2 (one that is no longer flat keeps its binder: §3.2).",
-            "Retried on the next boot.",
+            "Those books open read-only (one that was switched on before and is no longer flat keeps its binder: §3.2).",
+            "Fix the cause (usually disk space) and restart: the next boot tries again.",
         ],
         needs: any_book,
         // A `*` backup covers the books it holds, not books created after it: each new
         // book gets a backup of its own before its binder is on (P7a review).
         bound_all: true,
+        // So such a backup is that book's documents, not the whole store (P7d).
+        one_book: true,
     };
 
     /// Every named book that exists needs one (the binder is on only while covered).
@@ -156,6 +166,8 @@ struct Inner {
     /// Each checked project's flatness, at the write count it was checked at
     /// ([`crate::sync::project_writes`]): `Some(why)` when it is not flat.
     flat: BTreeMap<String, (u64, Option<String>)>,
+    /// Why each book's runtime backup last failed (tried again on its next request).
+    failed: BTreeMap<String, String>,
     /// Books already logged as kept on by the guard (again after each re-read).
     held_logged: BTreeSet<String>,
     /// Books whose record or project could not be read, logged once each.
@@ -172,17 +184,17 @@ pub struct Binder {
 
 impl Default for Binder {
     fn default() -> Self {
-        Self::parse("")
+        Self::parse("off")
     }
 }
 
 impl Binder {
-    /// From `PLOTWEB_BINDER_BOOKS`; unset or empty switches nothing on.
+    /// From `PLOTWEB_BINDER_BOOKS`; unset or empty names every book.
     pub fn from_env() -> Self {
         Self::parse(&std::env::var(ENV).unwrap_or_default())
     }
 
-    /// A list (`id,id`, `*`) or `@path` to a file holding one.
+    /// What to name (see the module docs), or `@path` to a file saying it.
     pub fn parse(spec: &str) -> Self {
         Binder {
             inner: Arc::new(RwLock::new(Inner {
@@ -192,6 +204,7 @@ impl Binder {
                 warned: BTreeSet::new(),
                 recorded: BTreeMap::new(),
                 flat: BTreeMap::new(),
+                failed: BTreeMap::new(),
                 held_logged: BTreeSet::new(),
                 unreadable_logged: BTreeSet::new(),
             })),
@@ -293,8 +306,9 @@ impl Binder {
                 .unwrap_or(false)
     }
 
-    /// Take a canonical-store pre-binder backup covering what is named now (and
-    /// `book_id`), unless one covers it already or one failed in this process. Blocking.
+    /// Copy `book_id`'s documents into a pre-binder backup of their own, unless one
+    /// covers it already or the boot's failed. A failure here holds only until the
+    /// book's next request. Blocking.
     pub fn cover_blocking(&self, book_id: &str, crdt_dir: &Path, backup_root: &Path) -> Result<(), String> {
         let check = |c: &Coverage| -> Option<Result<(), String>> {
             if c.covers(book_id) {
@@ -309,26 +323,25 @@ impl Binder {
         if let Some(answer) = check(&self.coverage()) {
             return answer;
         }
-        let mut wanted = self.wanted();
-        if let Wanted::Books(ids) = &mut wanted
-            && !ids.iter().any(|i| i == book_id)
-        {
-            ids.push(book_id.to_string());
-        }
         let reserve = self.inner.read().map(|i| i.reserve).unwrap_or(crate::f6::DEFAULT_RESERVE);
-        println!("[binder] book {book_id}: no pre-binder backup covers it: taking one of the canonical store");
+        let wanted = Wanted::Books(vec![book_id.to_string()]);
         let taken = crate::projects::backup::take_runtime_kind(&backup::BINDER, backup_root, crdt_dir, &wanted, reserve);
         let Ok(mut inner) = self.inner.write() else {
             return Err("the binder state is poisoned".into());
         };
         match taken {
             Ok(marker) => {
+                inner.failed.remove(book_id);
                 inner.coverage.backups.push(marker);
                 Ok(())
             }
             Err(why) => {
-                crate::projects::backup::log_failed_kind(&backup::BINDER, &why);
-                inner.coverage.failed = Some(why.clone());
+                if inner.failed.insert(book_id.to_string(), why.clone()).as_ref() != Some(&why) {
+                    eprintln!(
+                        "[binder] book {book_id}: NO BINDER: its pre-binder backup did not complete: {why}. \
+                         It opens read-only until one does (tried again on each request)."
+                    );
+                }
                 Err(format!("the pre-binder backup failed: {why}"))
             }
         }
@@ -360,7 +373,7 @@ impl Binder {
         let key = record_key(book_id);
         let record = Record {
             since: crate::sync::now_stamp(),
-            how: "named in PLOTWEB_BINDER_BOOKS and covered by a pre-binder backup".into(),
+            how: "named by PLOTWEB_BINDER_BOOKS and covered by a pre-binder backup".into(),
         };
         let written = serde_json::to_vec(&record)
             .map_err(|e| e.to_string())
@@ -377,7 +390,7 @@ impl Binder {
                 &format!(
                     "its binder is on, but its record {key} could not be written: {why}. Until it \
                      is (tried again on each request), the guard (§3.2) would not keep it on if \
-                     it were dropped from the list."
+                     it were switched off."
                 ),
             ),
         }
@@ -440,8 +453,8 @@ impl Binder {
             .unwrap_or(false);
         if first {
             eprintln!(
-                "[binder] book {book_id} stays on: not flat ({why}). {off_because}, but the old panes would \
-                 hide its text (docs/phase-p7-binder.md §3.2). Restore a flat checkpoint to make it \
+                "[binder] book {book_id} stays on: not flat ({why}). {off_because}, but nothing else shows \
+                 all of its text (docs/phase-p7-binder.md §3.2). Restore a flat checkpoint to make it \
                  flat again before switching it off."
             );
         }
@@ -455,7 +468,7 @@ impl Binder {
             .map(|mut i| i.warned.insert(book_id.to_string()))
             .unwrap_or(false);
         if first {
-            eprintln!("[binder] book {book_id}: named for the binder, but it stays off: {why}");
+            eprintln!("[binder] book {book_id}: NO BINDER, it opens read-only: {why}");
         }
     }
 
@@ -465,21 +478,20 @@ impl Binder {
         let Ok(inner) = self.inner.read() else {
             return "unreadable".into();
         };
-        let list = |c: &Cutover| {
-            if c.is_all() {
-                "every book (*)".to_string()
-            } else if c.is_empty() {
-                "no books".to_string()
-            } else {
-                let mut ids: Vec<&String> = c.book_ids().collect();
-                ids.sort();
-                ids.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-            }
+        let (list, from) = match &inner.source {
+            Source::Inline(c) => (c, String::new()),
+            Source::File { path, list, .. } => (list, format!(" (from {})", path.display())),
         };
-        match &inner.source {
-            Source::Inline(c) => list(c),
-            Source::File { path, list: c, .. } => format!("{} (from {})", list(c), path.display()),
-        }
+        let what = if list.is_all() {
+            "every project-backed book".to_string()
+        } else if list.is_empty() {
+            "no books (off): a book without it opens read-only in this build".to_string()
+        } else {
+            let mut ids: Vec<&str> = list.book_ids().map(String::as_str).collect();
+            ids.sort();
+            ids.join(", ")
+        };
+        format!("{what}{from}")
     }
 
     fn refresh(&self) {
@@ -503,7 +515,7 @@ impl Binder {
                 Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
                 None => String::new(),
             };
-            *list = parse_list(&text);
+            *list = parse_switch(&text, BareList::EveryBook);
             *held = stamp;
             eprintln!("[binder] binder books from {}: {list:?}", path.display());
             // A re-read says again which books the guard keeps on.
@@ -518,21 +530,10 @@ fn source_of(spec: &str) -> Source {
         Some(path) => Source::File {
             path: PathBuf::from(path.trim()),
             stamp: None,
-            list: Cutover::parse(""),
+            list: parse_switch("", BareList::EveryBook),
         },
-        None => Source::Inline(Cutover::parse(spec)),
+        None => Source::Inline(parse_switch(spec, BareList::EveryBook)),
     }
-}
-
-/// A list file: ids separated by commas, whitespace or lines; `#` starts a comment.
-fn parse_list(text: &str) -> Cutover {
-    let entries: Vec<&str> = text
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .flat_map(|l| l.split(|c: char| c == ',' || c.is_whitespace()))
-        .filter(|e| !e.is_empty())
-        .collect();
-    Cutover::parse(&entries.join(","))
 }
 
 /// What the boot scan found for one book (§3.2).
@@ -578,65 +579,86 @@ async fn scan_at_boot(state: &crate::AppState, book_ids: &[String]) -> Vec<(Stri
     .unwrap_or_default()
 }
 
-/// The boot lines: what is named, and each named book's state (a named book that stays
-/// off says why, once), every book the guard keeps on, and every book that is not flat
-/// but was never switched on (left off) (§3.2). Call after `projects::boot`, so
-/// "project-backed" is decided.
+/// The boot lines: what is named, each book's state (one without the binder says why,
+/// once), every book the guard keeps on, every book that is not flat but was never
+/// switched on (left off) (§3.2), and last the count to check after a deploy. Call after
+/// `projects::boot`, so "project-backed" is decided.
 pub async fn log_boot(state: &crate::AppState) {
     let book_ids = crate::projects::all_book_ids(state).await;
-    if state.binder.is_off() {
-        println!("[binder] no books have the binder switched on ({ENV} unset)");
-    } else {
-        println!("[binder] binder books: {}", state.binder.describe());
+    println!("[binder] the binder is on for: {}", state.binder.describe());
+    let spec = std::env::var(ENV).unwrap_or_default();
+    let listed = Cutover::parse(&spec);
+    if state.binder.wanted() == Wanted::All && !spec.trim().starts_with('@') && !listed.is_all() && !listed.is_empty() {
+        println!(
+            "[binder] {ENV} lists {} book(s). Since P7d a list is not a limit: every project-backed \
+             book has the binder. Set it to * (or `off` to switch it off).",
+            listed.book_ids().count()
+        );
     }
     let coverage = state.binder.coverage();
     if let Some(why) = &coverage.failed {
         eprintln!("[binder] the pre-binder backup failed this boot: {why}");
     }
+    let mut with = 0;
     for (id, scanned) in scan_at_boot(state, &book_ids).await {
         match scanned {
             Scanned::OnByName => {
+                with += 1;
                 println!("[binder] book {id}: binder on (requires client schema {REQUIRED_SCHEMA})");
             }
             // Says `stays on: not flat` (once per re-read).
             Scanned::Held => {
-                state.is_binder_book(&id);
+                with += state.is_binder_book(&id) as usize;
             }
             Scanned::NeverOn(why) => eprintln!(
                 "[binder] book {id} is not flat ({why}) but its binder was never switched on \
-                 (no {}): left off. The old panes do not show all of it; name it in {ENV} to \
-                 give it the binder (docs/phase-p7-binder.md §3.2).",
+                 (no {}): left off, so it opens read-only (docs/phase-p7-binder.md §3.2).",
                 record_key(&id)
             ),
             Scanned::Other => {}
         }
     }
+    // A book that is not project-backed, or not covered, says why.
+    for id in &book_ids {
+        state.is_binder_book(id);
+    }
+    println!(
+        "[binder] boot: {with} of {} book(s) have the binder; {} open read-only",
+        book_ids.len(),
+        book_ids.len() - with
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every book, whatever the variable says, unless it says `off` (P7d).
     #[test]
-    fn the_list_parses_like_the_projects_flag() {
-        let b = Binder::parse("a, b");
-        assert!(b.is_named("a") && b.is_named("b") && !b.is_named("c"));
-        assert!(Binder::parse("*").is_named("anything"));
-        assert!(Binder::parse("").is_off());
-        assert!(!Binder::parse("").is_named("a"));
+    fn a_list_is_not_a_limit_and_only_off_switches_off() {
+        for every in ["", "*", "a, b"] {
+            let b = Binder::parse(every);
+            assert!(b.is_named("a") && b.is_named("anything"), "{every:?}");
+            assert_eq!(b.wanted(), Wanted::All);
+        }
+        assert!(!Binder::parse("off").is_named("a"));
+        let some = Binder::parse("off,a");
+        assert!(some.is_named("a") && !some.is_named("b"));
     }
 
     #[test]
-    fn a_list_file_is_re_read_and_missing_means_none() {
+    fn a_list_file_is_re_read_and_missing_means_every_book() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binder.txt");
         let b = Binder::parse(&format!("@{}", path.display()));
-        assert!(!b.is_named("a"), "missing file: nothing named");
-        std::fs::write(&path, "a # the canary\nb\n").unwrap();
-        assert!(b.is_named("a") && b.is_named("b"));
-        std::fs::write(&path, "b").unwrap();
+        assert!(b.is_named("a"), "missing file: as if unset");
+        std::fs::write(&path, "off\na # the canary\n").unwrap();
+        assert!(b.is_named("a") && !b.is_named("b"));
+        std::fs::write(&path, "off").unwrap();
         // A different length is a change even within the same mtime tick.
-        assert!(!b.is_named("a") && b.is_named("b"));
+        assert!(!b.is_named("a"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(b.is_named("a") && b.is_named("b"));
     }
 
     #[test]

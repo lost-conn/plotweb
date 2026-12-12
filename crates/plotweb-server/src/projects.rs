@@ -1,6 +1,7 @@
 //! Project documents for flagged books (phase P, slices P2 and P4).
 //!
-//! For a book named in `PLOTWEB_PROJECTS_BOOKS` (and cut over, which every book is once
+//! For a book flagged by `PLOTWEB_PROJECTS_BOOKS` (since P7d every book unless the
+//! variable lists some, or says `off`) and cut over (which every book is once
 //! git is frozen), the live structure is its `project:{id}` document
 //! ([`plotweb_crdt::project`]) instead of its `book:{id}` document. Every existing
 //! caller keeps working unchanged through the two seams in [`crate::routes`]:
@@ -35,7 +36,9 @@
 //! project's legacy view.
 //!
 //! - **Rollback = fold-back.** When a book that has a project stops being project-backed
-//!   (the flag emptied at boot, or the `@file` re-read at runtime), and the project moved
+//!   (the flag set to `off` at boot, or the `@file` re-read at runtime; a book whose
+//!   binder was switched on and that `book:` can no longer show whole does not stop, see
+//!   `AppState::is_project_book`), and the project moved
 //!   since the in-step point, what `book:` can show of it ([`foldable`]: `legacy_view`
 //!   less any node whose body a legacy id would not open) is written into `book:` (only if
 //!   it differs from the normalized `book:`) before `book:` is served or written again, so
@@ -102,7 +105,7 @@ use plotweb_crdt::project::{
 };
 use plotweb_crdt::BookStructure;
 
-use crate::cutover::Cutover;
+use crate::cutover::{parse_switch, BareList, Cutover};
 use crate::sync::DocLocks;
 use crate::AppState;
 
@@ -169,6 +172,8 @@ struct Inner {
     /// The catch-up copy made this process per book, with the project heads it holds:
     /// a retried catch-up of an unchanged project reuses it.
     catchup_copies: HashMap<String, (Vec<String>, PathBuf)>,
+    /// Books logged as kept project-backed by the guard.
+    held_logged: std::collections::BTreeSet<String>,
 }
 
 /// Which books are project-backed. Shared by every clone of the app state.
@@ -188,24 +193,26 @@ impl Default for Projects {
 impl Projects {
     /// Nothing flagged: every book stays on its `book:` document.
     pub fn off() -> Self {
-        Self::parse("")
+        Self::parse("off")
     }
 
-    /// From `PLOTWEB_PROJECTS_BOOKS`; unset or empty is [`Self::off`].
+    /// From `PLOTWEB_PROJECTS_BOOKS`; unset or empty flags **every book** (P7d: emptying
+    /// it must not roll anything back; `off` does, see [`parse_switch`]).
     pub fn from_env() -> Self {
         Self::parse(&std::env::var(ENV).unwrap_or_default())
     }
 
-    /// A list (`id,id`, `*`) or `@path` to a file holding one.
+    /// Blank or `*` (every book), `off` (none), a list (`id,id`: those books), or `@path`
+    /// to a file saying one of these (missing: blank).
     pub fn parse(spec: &str) -> Self {
         let spec = spec.trim();
         let source = match spec.strip_prefix('@') {
             Some(path) => Source::File {
                 path: PathBuf::from(path.trim()),
                 stamp: None,
-                list: Cutover::parse(""),
+                list: parse_switch("", BareList::Only),
             },
-            None => Source::Inline(Cutover::parse(spec)),
+            None => Source::Inline(parse_switch(spec, BareList::Only)),
         };
         Projects {
             inner: Arc::new(RwLock::new(Inner {
@@ -217,6 +224,7 @@ impl Projects {
                 no_backup_logged: false,
                 exists: HashMap::new(),
                 catchup_copies: HashMap::new(),
+                held_logged: Default::default(),
             })),
             taking: Arc::new(std::sync::Mutex::new(())),
         }
@@ -234,6 +242,7 @@ impl Projects {
             inner.source = source;
             inner.refused.clear();
             inner.known.clear();
+            inner.held_logged.clear();
         }
     }
 
@@ -435,6 +444,19 @@ impl Projects {
         }
     }
 
+    /// Log, once per book per process, that the guard keeps `book_id` project-backed
+    /// although the flag leaves it out ([`AppState::is_flagged_book`]).
+    pub(crate) fn log_held(&self, book_id: &str, why: &str) {
+        let first = self.inner.write().map(|mut i| i.held_logged.insert(book_id.to_string())).unwrap_or(false);
+        if first {
+            eprintln!(
+                "[projects] book {book_id} stays project-backed: its binder was switched on and it is \
+                 not flat ({why}), so book: could show only part of it. {ENV} does not roll it back; \
+                 restore a flat checkpoint first (docs/phase-p7-binder.md §9, P7d)."
+            );
+        }
+    }
+
     /// For the boot log.
     pub fn describe(&self) -> String {
         self.refresh();
@@ -445,7 +467,7 @@ impl Projects {
             if c.is_all() {
                 "every book (*)".to_string()
             } else if c.is_empty() {
-                "no books".to_string()
+                "no books (off)".to_string()
             } else {
                 let mut ids: Vec<&String> = c.book_ids().collect();
                 ids.sort();
@@ -482,13 +504,7 @@ impl Projects {
                 Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
                 None => String::new(),
             };
-            let entries: Vec<&str> = text
-                .lines()
-                .map(|l| l.split('#').next().unwrap_or(""))
-                .flat_map(|l| l.split(|c: char| c == ',' || c.is_whitespace()))
-                .filter(|e| !e.is_empty())
-                .collect();
-            let fresh = Cutover::parse(&entries.join(","));
+            let fresh = parse_switch(&text, BareList::Only);
             // A refusal holds until the book's flag status changes (or the next boot):
             // a book unflagged or flagged again is decided afresh on its next touch (a
             // catch-up that failed on a transient error is retried; its project copy is
@@ -1263,9 +1279,9 @@ async fn cover_unlocked(state: &AppState, book_id: &str) {
 }
 
 /// Before taking `book_id`'s project lock: if it is named for the binder (phase P, P7a)
-/// and no pre-binder backup covers it, take one (runtime, canonical store) here, with no
-/// lock held — the same pattern as [`cover_unlocked`]. A failure is recorded on the
-/// binder's coverage (the book stays switched off) and logged.
+/// and no pre-binder backup covers it, take one (runtime, that book's documents) here,
+/// with no lock held — the same pattern as [`cover_unlocked`]. A failure is logged and the
+/// book stays switched off; its next request tries again.
 async fn cover_binder_unlocked(state: &AppState, book_id: &str) {
     if !state.binder.may_take_for(book_id) || !state.is_project_book(book_id) {
         return;
@@ -1781,7 +1797,7 @@ pub async fn boot(state: &AppState) -> BootSummary {
     for book_id in all_book_ids(state).await {
         let doc = doc_id(&book_id);
         // A boot decides afresh (see below); a flagged book's backup is taken unlocked.
-        if state.projects.is_flagged(&book_id) && state.cutover.is_cut_over(&book_id) {
+        if state.is_flagged_book(&book_id) {
             state.projects.unrefuse(&book_id);
             cover_unlocked(state, &book_id).await;
         }
@@ -1790,7 +1806,7 @@ pub async fn boot(state: &AppState) -> BootSummary {
         state.projects.forget_known(&book_id);
         // A boot decides afresh: a refusal remembered from earlier in this process (tests
         // boot a running state) is tried again, as a real boot would.
-        let flagged = state.projects.is_flagged(&book_id) && state.cutover.is_cut_over(&book_id);
+        let flagged = state.is_flagged_book(&book_id);
         if flagged {
             state.projects.unrefuse(&book_id);
             s.flagged += 1;
@@ -2014,7 +2030,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_flag_parses_like_cutover_and_is_empty_by_default() {
+    fn a_list_flags_those_books_and_a_blank_flag_every_book() {
+        assert!(Projects::parse("").is_flagged("b") && !Projects::parse("").is_off());
+        assert_eq!(Projects::parse("").wanted(), backup::Wanted::All);
         assert!(Projects::off().is_off());
         assert!(!Projects::off().is_flagged("b"));
         let p = Projects::parse(" b1 , b2 ");
@@ -2023,16 +2041,18 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_file_is_re_read_and_missing_means_none() {
+    fn a_flag_file_is_re_read_and_missing_means_every_book() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("projects");
         let p = Projects::parse(&format!("@{}", path.display()));
         assert!(!p.is_off(), "a file source is not 'off', even while it is missing");
-        assert!(!p.is_flagged("b1"));
+        assert!(p.is_flagged("b1"));
         std::fs::write(&path, "b1\n# comment\nb2, b3").unwrap();
-        assert!(p.is_flagged("b1") && p.is_flagged("b3"));
-        std::fs::remove_file(&path).unwrap();
+        assert!(p.is_flagged("b1") && p.is_flagged("b3") && !p.is_flagged("b4"));
+        std::fs::write(&path, "off").unwrap();
         assert!(!p.is_flagged("b1"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(p.is_flagged("b1"));
     }
 
     #[test]

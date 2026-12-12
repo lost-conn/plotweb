@@ -778,25 +778,22 @@ pub(crate) async fn canonical_book(
             updated_at = Some(changed);
         }
     }
-    // Decision Q5 (P7): a note edit counts as an edit. Only for a book whose binder is
-    // switched on (P7a), so the card of every other book reads exactly as before:
-    // every live body outside the manuscript's included sections (notes, chapter-local
-    // notes, cut text parked in place); nothing in the trash.
-    let binder = state.is_binder_book(&id);
-    if binder {
-        let counted: std::collections::BTreeSet<String> =
-            crate::manuscript::body_docs(&read.view).into_iter().map(|(_, doc)| doc).collect();
-        let tree = &read.view.tree;
-        for placed in tree.live_nodes() {
-            let Some(doc_id) = placed.record.body.as_deref() else { continue };
-            if counted.contains(doc_id) {
-                continue;
-            }
-            if let (_, Some(changed)) = super::canonical_times(state, &id, doc_id)
-                && updated_at.as_ref().is_none_or(|u| &changed > u)
-            {
-                updated_at = Some(changed);
-            }
+    // Decision Q5 (P7; every book since P7d): a note edit counts as an edit. Every live
+    // body outside the manuscript's included sections (notes, chapter-local notes, cut
+    // text parked in place); nothing in the trash.
+    let counted: std::collections::BTreeSet<String> =
+        crate::manuscript::body_docs(&read.view).into_iter().map(|(_, doc)| doc).collect();
+    let mut others: Vec<String> =
+        read.view.tree.live_nodes().into_iter().filter_map(|placed| placed.record.body.clone()).collect();
+    if read.view.notes_left_out {
+        // A refused migration's tree holds the chapters only.
+        others.extend(read.structure.note_titles.keys().map(|note| format!("note:{note}")));
+    }
+    for doc_id in others.iter().filter(|doc| !counted.contains(*doc)) {
+        if let (_, Some(changed)) = super::canonical_times(state, &id, doc_id)
+            && updated_at.as_ref().is_none_or(|u| &changed > u)
+        {
+            updated_at = Some(changed);
         }
     }
     let (manuscripts, note_count) = project_card(state, &id, read, word_count);
@@ -830,7 +827,7 @@ pub(crate) async fn canonical_book(
         model: crate::projects::model_of(state, &id),
         manuscripts: Some(manuscripts),
         note_count: Some(note_count),
-        binder: binder.then_some(true),
+        binder: state.is_binder_book(&id).then_some(true),
         id,
     }
 }

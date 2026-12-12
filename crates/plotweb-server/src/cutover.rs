@@ -80,9 +80,59 @@ impl Cutover {
     }
 }
 
+/// What a bare list of ids means in a variable whose blank value means every book
+/// (`PLOTWEB_PROJECTS_BOOKS`, `PLOTWEB_BINDER_BOOKS`; `docs/phase-p7-binder.md` §9, P7d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BareList {
+    /// Those books only.
+    Only,
+    /// No limit: every book all the same.
+    EveryBook,
+}
+
+/// Read such a variable's value, or the text of the file it names: entries separated by
+/// commas, whitespace or lines, `#` starting a comment.
+///
+/// - blank, or `*`: every book;
+/// - `off`: none; followed by ids, those books only;
+/// - ids alone: as `bare` says.
+pub fn parse_switch(text: &str, bare: BareList) -> Cutover {
+    let mut entries: Vec<&str> = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .flat_map(|l| l.split(|c: char| c == ',' || c.is_whitespace()))
+        .filter(|e| !e.is_empty())
+        .collect();
+    let named = entries.len();
+    entries.retain(|e| !e.eq_ignore_ascii_case("off"));
+    let off = entries.len() < named;
+    if off || (named > 0 && bare == BareList::Only) {
+        Cutover::parse(&entries.join(","))
+    } else {
+        Cutover::every_book()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_switch_means_every_book_and_only_off_means_none() {
+        for bare in [BareList::Only, BareList::EveryBook] {
+            for every in ["", "  \n", "# nothing named\n", "*", "a, *"] {
+                assert!(parse_switch(every, bare).is_all(), "{every:?}");
+            }
+            assert!(parse_switch("off", bare).is_empty());
+            assert!(parse_switch(" OFF # for now", bare).is_empty());
+            let some = parse_switch("off\na # the canary\nb", bare);
+            assert!(some.is_cut_over("a") && some.is_cut_over("b") && !some.is_cut_over("c"));
+        }
+        // A bare list is a limit for one variable and not for the other.
+        assert!(!parse_switch("a, b", BareList::Only).is_cut_over("c"));
+        assert!(parse_switch("a, b", BareList::Only).is_cut_over("b"));
+        assert!(parse_switch("a, b", BareList::EveryBook).is_all());
+    }
 
     #[test]
     fn an_absent_or_empty_list_cuts_nothing_over() {

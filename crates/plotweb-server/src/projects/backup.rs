@@ -88,6 +88,11 @@ pub struct Kind {
     /// ([`Marker::books`]), so a book created later gets its own before its step (the
     /// pre-binder backup). `false` keeps P4's meaning: `*` covers every book, ever.
     pub bound_all: bool,
+    /// Whether a runtime backup copies only the documents of the one book it is for
+    /// ([`copy_book`]) instead of the whole canonical store. Goes with `bound_all`: every
+    /// book created since the last boot needs one, and a copy of the store for each
+    /// would grow with the square of their number.
+    pub one_book: bool,
 }
 
 /// The pre-projects backup (P4): before a book's project is created.
@@ -107,6 +112,7 @@ pub const PROJECTS: Kind = Kind {
     ],
     needs: needs_project,
     bound_all: false,
+    one_book: false,
 };
 
 /// A flagged book needs a pre-projects backup while it has a `book:` document and no
@@ -125,8 +131,8 @@ pub struct Marker {
     /// The books it was taken for: ids, or [`ALL`].
     #[serde(default)]
     pub covers: Vec<String>,
-    /// `full` (boot: canonical store, rhypedb, SQLite) or `canonical` (runtime: the
-    /// canonical store only).
+    /// `full` (boot: canonical store, rhypedb, SQLite), `canonical` (runtime: the
+    /// canonical store only) or `book` (runtime: one book's documents, [`Kind::one_book`]).
     #[serde(default)]
     pub scope: String,
     pub crdt_files: usize,
@@ -375,16 +381,26 @@ fn take(
     let started = Instant::now();
     std::fs::create_dir_all(backup_root)
         .map_err(|e| format!("cannot create the backup directory {}: {e}", backup_root.display()))?;
-    let estimate = match full {
-        Some((rhype, sqlite)) => crate::backup::stores_size(crdt_dir, rhype, sqlite),
-        None => crate::backup::tree_size(crdt_dir).1,
+    // The book a runtime backup of one book is for.
+    let one = match (kind.one_book, full, wanted) {
+        (true, None, Wanted::Books(ids)) if ids.len() == 1 => Some(ids[0].as_str()),
+        _ => None,
+    };
+    let estimate = match (full, one) {
+        (Some((rhype, sqlite)), _) => crate::backup::stores_size(crdt_dir, rhype, sqlite),
+        // Small beside the space kept free.
+        (None, Some(_)) => 0,
+        (None, None) => crate::backup::tree_size(crdt_dir).1,
     };
     crate::backup::check_space(backup_root, estimate, reserve)?;
     let staging = Staging::begin(backup_root, kind.prefix, kind.tag)?;
     let filled = (|| -> Result<Marker, String> {
-        let (copies, scope) = match full {
-            Some((rhype, sqlite)) => (crate::backup::copy_stores(crdt_dir, rhype, sqlite, &staging.partial)?, "full"),
-            None => (copy_canonical(crdt_dir, &staging.partial)?, "canonical"),
+        let (copies, scope) = match (full, one) {
+            (Some((rhype, sqlite)), _) => {
+                (crate::backup::copy_stores(crdt_dir, rhype, sqlite, &staging.partial)?, "full")
+            }
+            (None, Some(book)) => (copy_book(crdt_dir, &staging.partial, book)?, "book"),
+            (None, None) => (copy_canonical(crdt_dir, &staging.partial)?, "canonical"),
         };
         let book_documents = crate::sync::store_list(&staging.partial.join("crdt"), "book:")
             .map(|keys| {
@@ -474,6 +490,65 @@ fn copy_canonical(crdt_dir: &Path, dest: &Path) -> Result<crate::backup::StoreCo
         }
     }
     Err(last)
+}
+
+/// One book's documents alone, into `dest/crdt` in the store's own layout: its `book:` and
+/// project documents, every body either names that is not another book's, their owner
+/// records, its project and binder records, and its checkpoint history. The store is open
+/// and being written, so every copied document is read back from the copy, and the lot is
+/// copied again (three times at most) if one does not read.
+fn copy_book(crdt_dir: &Path, dest: &Path, book_id: &str) -> Result<crate::backup::StoreCopies, String> {
+    let target = dest.join("crdt");
+    let mut last = String::new();
+    for _ in 0..3 {
+        if target.exists() {
+            std::fs::remove_dir_all(&target).map_err(|e| format!("clear the copy: {e}"))?;
+        }
+        std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        match copy_book_once(crdt_dir, &target, book_id) {
+            Ok(()) => {
+                let (files, bytes) = crate::backup::tree_size(&target);
+                return Ok(crate::backup::StoreCopies { crdt_files: files, crdt_bytes: bytes, ..Default::default() });
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn copy_book_once(crdt_dir: &Path, target: &Path, book_id: &str) -> Result<(), String> {
+    let (book_doc, project_doc) = (format!("book:{book_id}"), super::doc_id(book_id));
+    let mut docs = std::collections::BTreeSet::from([book_doc.clone(), project_doc]);
+    if let Some(bytes) = crate::sync::canonical_snapshot(crdt_dir, &book_doc).map_err(|e| format!("{book_doc}: {e}"))? {
+        let structure =
+            plotweb_crdt::materialize_book_structure(&bytes).map_err(|e| format!("{book_doc}: unreadable: {e}"))?;
+        docs.extend(crate::owners::structure_bodies(&structure));
+    }
+    if let Some((project, _)) = super::load_blocking(crdt_dir, book_id)? {
+        docs.extend(super::bodies(&project).into_keys());
+    }
+    docs.retain(|doc| crate::owners::ownership(crdt_dir, doc, book_id) != crate::owners::Ownership::Foreign);
+    let mut keys = vec![super::seed_key(book_id), crate::binder::record_key(book_id)];
+    for doc in &docs {
+        keys.push(crate::owners::key(doc));
+        keys.extend(crate::sync::store_list(crdt_dir, &format!("{doc}/")).map_err(|e| format!("{doc}: {e}"))?);
+    }
+    for key in keys {
+        // A key that is not there is a record the book never had, or a generation swept
+        // since the listing (the check below finds out whether it was needed).
+        if let Some(bytes) = crate::sync::store_get(crdt_dir, &key).map_err(|e| format!("{key}: {e}"))? {
+            crate::sync::store_put(target, &key, &bytes).map_err(|e| format!("copy {key}: {e}"))?;
+        }
+    }
+    for doc in &docs {
+        let held = crate::sync::doc_exists(crdt_dir, doc).map_err(|e| format!("{doc}: {e}"))?;
+        let copied = crate::sync::canonical_snapshot(target, doc).map_err(|e| format!("the copy of {doc}: {e}"))?;
+        if held && copied.is_none() {
+            return Err(format!("the copy of {doc} is missing"));
+        }
+    }
+    crate::backup::copy_tree(&crdt_dir.join("_history").join(book_id), &target.join("_history").join(book_id))?;
+    Ok(())
 }
 
 /// The marker file's new bytes: what it lists now, plus `marker`. An unreadable marker is

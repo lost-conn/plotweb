@@ -105,11 +105,11 @@ fn chapter_doc(names: Option<&std::collections::HashMap<String, Option<String>>>
         .unwrap_or_else(|| format!("chapter:{id}"))
 }
 
-/// A live node below a manuscript or in the notes of a binder book, as a chapter (its
+/// A live node below a manuscript or in the notes of a project, as a chapter (its
 /// body read by the name its node gives; position 0, which no caller of a nested node
 /// reads). `None` for a node that is not there, is in the trash, is a manuscript root, or
 /// has no body (the chapter editor opens that one read-only).
-async fn binder_node(state: &AppState, book_id: &str, id: &str) -> Result<Option<Chapter>, String> {
+async fn project_node(state: &AppState, book_id: &str, id: &str) -> Result<Option<Chapter>, String> {
     let project = match crate::projects::current(state, book_id).await {
         crate::projects::Current::Project(project) => project,
         crate::projects::Current::NotProject => return Ok(None),
@@ -167,13 +167,11 @@ pub(crate) async fn get_chapter_inner(
             .enumerate()
             .find(|(_, (id, _))| id == chapter_id)
         else {
-            // A book with its binder on (phase P, P7c): the chapter editor opens any
-            // node that has a role, wherever it sits (a nested scene, a scene cut to
-            // the notes, an excluded one), so it reads any live node by its body.
-            if state.is_binder_book(book_id) {
-                return binder_node(state, book_id, chapter_id).await;
-            }
-            return Ok(None);
+            // The chapter editor opens any node that has a role, wherever it sits (a
+            // nested scene, a scene cut to the notes, an excluded one), so it reads any
+            // live node of a project by its body (phase P, P7c; since P7d with the
+            // binder or without, so a book that opens read-only shows all its text).
+            return project_node(state, book_id, chapter_id).await;
         };
         let git = match state.live_git() {
             Some(git) => git.get_chapter(book_id, chapter_id).await.ok(),
