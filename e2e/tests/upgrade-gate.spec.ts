@@ -11,6 +11,7 @@ import {
   serverChapterId,
   typeInEditor,
 } from "./helpers";
+import { stateDir } from "./switches";
 
 /**
  * Phase P, slice P0: the upgrade gate and the devices list.
@@ -25,11 +26,6 @@ import {
  * one book created at runtime and off again without restarting the server.
  */
 
-/** The throwaway state directory the launch script published. */
-function stateDir(): string {
-  return fs.readFileSync(path.join(__dirname, "..", ".e2e-state"), "utf8").trim();
-}
-
 function gateFile(): string {
   return path.join(stateDir(), "require-schema");
 }
@@ -41,16 +37,6 @@ function gateOn(bookId: string) {
 
 function gateOff() {
   fs.rmSync(gateFile(), { force: true });
-}
-
-/** Flag `bookId` as a project-backed book (phase P, P2): it then requires schema 2. */
-function projectOn(bookId: string) {
-  fs.writeFileSync(path.join(stateDir(), "projects-books"), `${bookId}\n`);
-}
-
-/** Empty the flag again: the book is back on its `book:` document (the rollback). */
-function projectOff() {
-  fs.rmSync(path.join(stateDir(), "projects-books"), { force: true });
 }
 
 async function chapterContent(
@@ -98,18 +84,8 @@ test("Settings lists this device with its version and schema", async ({ page, ba
   await expect(section).toContainText("Every device is on the current version.");
 });
 
-test.describe("on a cut-over server", () => {
-  // The hold only matters where sync is the one writer of a body, which is a cut-over
-  // book; run with `npm run test:cutover`.
-  test.skip(
-    !process.env.PLOTWEB_E2E_CUTOVER,
-    "requires a cut-over server — run `npm run test:cutover`",
-  );
-
-  test.afterEach(() => {
-    gateOff();
-    projectOff();
-  });
+test.describe("a held book", () => {
+  test.afterEach(() => gateOff());
 
   test("a book that needs a newer PlotWeb is held: banner, nothing lost, synced after the update", async ({
     browser,
@@ -125,7 +101,7 @@ test.describe("on a cut-over server", () => {
     await openChapter(page, "One");
 
     await typeInEditor(page, "Before the gate.");
-    // A project-backed book's chapter reaches the server with the device's next project
+    // The chapter reaches the server with the device's next project
     // sync; `chapterContent` reads it from the server's list.
     await serverChapterId(page, bookId, "One");
     await expect
@@ -170,65 +146,65 @@ test.describe("on a cut-over server", () => {
     await expect(page.locator(".upgrade-banner")).toHaveCount(0);
   });
 
-  test("a book flagged as a project holds today's client: banner, edits kept, REST writes refused", async ({
+  test("a build from before the binder is held on every book: banner, readable, edits kept, REST writes refused", async ({
     browser,
     baseURL,
   }) => {
-    // Phase P, P2: a project-backed book requires schema 2; this device plays a build
-    // from before P3 (schema 1). What a P3 build does with it is `projects.spec.ts`.
-    test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips a book onto its project: not with every book flagged");
+    // No rules file here: an ordinary book requires the client that has the binder
+    // (schema 4, P7d). The device writes, then plays a build that reports schema 3.
     test.setTimeout(180_000);
-    projectOff();
+    gateOff();
 
-    const page = await openSyncingDevice(browser, baseURL!, true);
+    const page = await openSyncingDevice(browser, baseURL!);
     await registerNewUser(page);
-    const bookId = await createBook(page, "Project Novel");
+    const bookId = await createBook(page, "Older Build");
     await addChapter(page, "One");
     await openChapter(page, "One");
-    await typeInEditor(page, "Before the flag.");
+    await typeInEditor(page, "Before the older build.");
+    await serverChapterId(page, bookId, "One");
     await expect
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
-      .toContain("Before the flag.");
+      .toContain("Before the older build.");
 
-    projectOn(bookId);
-    await typeInEditor(page, " Written on a project.");
+    await page.evaluate(() => window.localStorage.setItem("plotweb_client_schema", "3"));
+    await page.reload();
+    await openChapter(page, "One");
+    await expect(page.locator("#editor-main")).toContainText("Before the older build.");
     const banner = page.locator(".upgrade-banner");
     await expect(banner).toBeVisible({ timeout: 20_000 });
     await expect(banner).toContainText("This project needs a newer PlotWeb. Update to keep syncing");
-    // The client autosaves through REST as well as sync, and a project-backed book
-    // refuses its REST writes too (426): the client takes that as the same hold, so the
-    // save is "on this device", never "failed", and the banner says why.
+    await typeInEditor(page, " Written while held.");
+    // The save is "on this device", never "failed", and the banner says why.
     await expect(page.locator(".save-indicator")).toHaveText("Saved on this device", {
       timeout: 15_000,
     });
     await expect(page.getByText("Save failed")).toHaveCount(0);
     await page.waitForTimeout(4000);
-    expect(await chapterContent(page.request, bookId, "One")).not.toContain("Written on a project.");
+    expect(await chapterContent(page.request, bookId, "One")).not.toContain("Written while held.");
 
     // An old client's REST writes are refused too; its reads still answer.
-    const write = await page.request.post(`/api/books/${bookId}/chapters`, { data: { title: "No" } });
+    const write = await page.request.post(`/api/books/${bookId}/chapters`, {
+      data: { title: "No" },
+      headers: { "x-plotweb-client": "schema=3; version=old; platform=test; device=e2e-old" },
+    });
     expect(write.status()).toBe(426);
-    expect((await write.json()).required_schema).toBe(2);
+    expect((await write.json()).required_schema).toBe(4);
     expect((await page.request.get(`/api/books/${bookId}/chapters`)).ok()).toBeTruthy();
 
-    // A reload: still held, the edit still on this device.
+    // A reload: still held, the edit still on this device, never "failed".
     await page.reload();
     await openChapter(page, "One");
-    await expect(page.locator("#editor-main")).toContainText("Written on a project.");
+    await expect(page.locator("#editor-main")).toContainText("Written while held.");
     await expect(page.locator(".upgrade-banner")).toBeVisible({ timeout: 20_000 });
-
-    // Still held after the reload: never "failed".
     await expect(page.getByText("Save failed")).toHaveCount(0);
-    await expect(page.locator(".upgrade-banner")).toContainText("This project needs a newer PlotWeb");
 
-    // Rollback (the flag emptied): the book is back on its `book:` document, and the work
-    // held on this device reaches the server.
-    projectOff();
+    // The update: the work held on this device reaches the server.
+    await page.evaluate(() => window.localStorage.removeItem("plotweb_client_schema"));
     await page.reload();
     await openChapter(page, "One");
     await expect
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
-      .toContain("Written on a project.");
+      .toContain("Written while held.");
     await expect(page.locator(".upgrade-banner")).toHaveCount(0);
   });
 

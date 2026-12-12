@@ -7,11 +7,7 @@ import { createBook, registerNewUser } from "./helpers";
  * Two things it got wrong in production (2026-12-12), neither of them about a book's
  * contents: a browser signing in for the first time said it "kept a copy of work that
  * never reached the server", and a book deleted long ago still had a card.
- *
- *     cd e2e && npm run test:cutover      # the list syncs only on a cut-over server
  */
-
-const CUTOVER = !!process.env.PLOTWEB_E2E_CUTOVER;
 
 const banner = (page: Page) => page.getByText("never reached the server");
 const card = (page: Page, title: string) =>
@@ -67,7 +63,7 @@ async function accountWithDeletedBook(page: Page) {
   await createSecondBook(page, "Dead Book");
   await page.reload();
   await expect(card(page, "Dead Book")).toBeVisible();
-  if (CUTOVER) await serverListNames(page, "Dead Book");
+  await serverListNames(page, "Dead Book");
 
   const books = await (await page.request.get("/api/books")).json();
   const dead = books.find((b: { title: string }) => b.title === "Dead Book").id;
@@ -128,7 +124,6 @@ test("a first sign-in on an empty browser takes the server's list and announces 
   page,
   browser,
 }) => {
-  test.skip(!CUTOVER, "the list syncs only on a cut-over server");
   test.setTimeout(120_000);
   const { username, password } = await accountWithDeletedBook(page);
 
@@ -163,7 +158,6 @@ test("a list built from REST gives way to the server's without a banner", async 
   page,
   browser,
 }) => {
-  test.skip(!CUTOVER, "the list syncs only on a cut-over server");
   test.setTimeout(120_000);
   const { username, password } = await accountWithDeletedBook(page);
 

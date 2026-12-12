@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createBetaLink } from "./helpers";
-import { NEEDS_CUTOVER, binderReset, menu, moveTo, typeTitle } from "./binder-helpers";
+import { menu, moveTo, typeTitle } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
 
 /**
@@ -9,8 +9,6 @@ import { BOOK, asReader, comment, contents, novel, openContents, openPage, passa
  * left on the page, and nothing of a closed reader answers for the next.
  */
 
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 // How many screens a chapter takes depends on the font, so Google's are left out: whether
 // they arrive in time is not what is tested (a late one is played below).
 test.use({

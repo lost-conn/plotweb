@@ -33,12 +33,12 @@ test("editor: switching chapters after editing a title updates the title field",
   await expect(page.locator(titleInput)).toHaveValue("Beta");
 
   // Switching flushes the pending (debounced) title save, so Alpha's edit
-  // persists: switching back shows the edited title, not the original.
-  await openChapter(page, "Alpha");
+  // persists: its row and its editor both show the edited title, not the original.
+  await openChapter(page, "Alpha EDITED");
   await expect(page.locator(titleInput)).toHaveValue("Alpha EDITED");
 
   // And it really hit the server: a fresh load resumes the edited title.
   await page.reload();
-  await openChapter(page, "Alpha");
+  await openChapter(page, "Alpha EDITED");
   await expect(page.locator(titleInput)).toHaveValue("Alpha EDITED");
 });

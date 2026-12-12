@@ -1,0 +1,110 @@
+import { execFileSync } from "child_process";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { Page } from "@playwright/test";
+
+/**
+ * Unsent work from a PlotWeb older than P7d, put into this browser's store.
+ *
+ * Those builds edited a book on its `book:` document, offline too, so a device can hold
+ * such an edit it never sent; this build must still carry it into the book's project (the
+ * replay). It shows a book on `book:` read-only, though, so a spec cannot make the edit
+ * by clicking. It takes the stored document out of IndexedDB instead, edits it with the
+ * functions the old client ran (`crates/plotweb-crdt/examples/legacy_edit.rs`, built by
+ * `scripts/run-test-server.sh`), and puts it back marked unsent.
+ *
+ * Leaves the page on `/health`, which is this origin without the app; go on from there.
+ */
+
+const TOOL = path.join(__dirname, "..", "..", "target", "debug", "examples", "legacy_edit");
+
+/** The stored pieces of `doc`: its live generation's snapshot, then its deltas. */
+async function stored(page: Page, doc: string): Promise<{ generation: string; pieces: Array<[string, string]> }> {
+  return page.evaluate(
+    (doc) =>
+      new Promise((resolve, reject) => {
+        const open = indexedDB.open("plotweb");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const docs = open.result.transaction("docs").objectStore("docs");
+          const got: Array<[string, Uint8Array]> = [];
+          const cursor = docs.openCursor(IDBKeyRange.bound(`${doc}/`, `${doc}/￿`));
+          cursor.onerror = () => reject(cursor.error);
+          cursor.onsuccess = () => {
+            const at = cursor.result;
+            if (at) {
+              got.push([String(at.key), new Uint8Array(at.value)]);
+              at.continue();
+              return;
+            }
+            open.result.close();
+            const manifest = got.find(([k]) => k === `${doc}/manifest`);
+            if (!manifest) return reject(new Error(`${doc} is not on this device: ${got.map(([k]) => k)}`));
+            const generation = new TextDecoder().decode(manifest[1]);
+            const base64 = (b: Uint8Array) => btoa(Array.from(b, (c) => String.fromCharCode(c)).join(""));
+            resolve({
+              generation,
+              pieces: got
+                .filter(([k]) => k === `${doc}/${generation}/snapshot` || k.startsWith(`${doc}/${generation}/delta/`))
+                .map(([k, v]) => [k, base64(v)] as [string, string]),
+            });
+          };
+        };
+      }),
+    doc,
+  );
+}
+
+/** Replace `doc` with `bytes` as one snapshot, and mark it unsent. */
+async function putUnsent(page: Page, bookId: string, doc: string, generation: string, bytes: string) {
+  await page.evaluate(
+    ({ bookId, doc, generation, bytes }) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("plotweb");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("docs", "readwrite");
+          const docs = tx.objectStore("docs");
+          const raw = Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0));
+          docs.delete(IDBKeyRange.bound(`${doc}/${generation}/delta/`, `${doc}/${generation}/delta/￿`));
+          docs.put(raw, `${doc}/${generation}/snapshot`);
+          docs.put(new TextEncoder().encode(bookId), `_unsent/${doc}`);
+          tx.onerror = () => reject(tx.error);
+          tx.oncomplete = () => {
+            open.result.close();
+            resolve();
+          };
+        };
+      }),
+    { bookId, doc, generation, bytes },
+  );
+}
+
+async function edit(page: Page, bookId: string, doc: string, args: string[]) {
+  await page.goto("/health");
+  const { generation, pieces } = await stored(page, doc);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "plotweb-legacy-"));
+  try {
+    let n = 0;
+    for (const [key, bytes] of pieces) {
+      const name = key.endsWith("/snapshot") ? "snapshot" : `delta-${String(n++).padStart(6, "0")}`;
+      fs.writeFileSync(path.join(dir, name), Buffer.from(bytes, "base64"));
+    }
+    execFileSync(TOOL, [dir, ...args], { stdio: ["ignore", "ignore", "pipe"] });
+    const out = fs.readFileSync(path.join(dir, "out")).toString("base64");
+    await putUnsent(page, bookId, doc, generation, out);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** An unsent reorder of a book on `book:`: its chapters, by id, in their new order. */
+export async function legacyReorder(page: Page, bookId: string, chapterIds: string[]) {
+  await edit(page, bookId, `book:${bookId}`, ["order", ...chapterIds]);
+}
+
+/** An unsent paragraph at the end of a chapter this device has opened. */
+export async function legacyParagraph(page: Page, bookId: string, chapterId: string, text: string) {
+  await edit(page, bookId, `chapter:${chapterId}`, ["append", text]);
+}

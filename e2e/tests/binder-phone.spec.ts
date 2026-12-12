@@ -1,5 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
-import { NEEDS_CUTOVER, binderBook, binderReset, moveTo, row, serverSections, titlesIn, toast } from "./binder-helpers";
+import { openSheet } from "./helpers";
+import { binderBook, moveTo, row, serverSections, titlesIn, toast } from "./binder-helpers";
 
 /**
  * Phase P, P7c: the binder on a phone (`docs/phase-p7-binder.md` §1.1). At phone width
@@ -7,9 +8,6 @@ import { NEEDS_CUTOVER, binderBook, binderReset, moveTo, row, serverSections, ti
  * touch DnD), and every row's ⋯ menu has Move to…, so nothing needs the gesture.
  * Run at 390 and 360 CSS px wide.
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 const BOOK = [
   { title: "One", paragraphs: ["First chapter words."] },
@@ -44,14 +42,6 @@ async function touch(page: Page, type: "pointerdown" | "pointermove" | "pointeru
   );
 }
 
-async function openSheet(page: Page) {
-  const sheet = page.locator(".book-sidebar.binder-on");
-  if (!/\bopen\b/.test((await sheet.getAttribute("class")) ?? "")) {
-    await page.locator(".mobile-topbar .rinch-action-icon").first().click();
-  }
-  await expect(sheet).toHaveClass(/\bopen\b/);
-}
-
 for (const width of [390, 360]) {
   test.describe(`phone ${width}`, () => {
     test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
@@ -62,12 +52,12 @@ for (const width of [390, 360]) {
       await openSheet(page);
 
       // A bottom sheet: full width, flush with the bottom, short of the top.
-      const box = await page.locator(".book-sidebar.binder-on").boundingBox();
+      const box = await page.locator(".book-sidebar").boundingBox();
       expect(box).not.toBeNull();
       expect(Math.round(box!.width)).toBe(width);
       expect(Math.round(box!.y + box!.height)).toBe(800);
       expect(box!.y).toBeGreaterThan(100);
-      await expect(page.locator(".book-sidebar.binder-on .sheet-grab")).toBeVisible();
+      await expect(page.locator(".book-sidebar .sheet-grab")).toBeVisible();
 
       // Long press on Three, then drag it before One.
       await touch(page, "pointerdown", "Three", 0.5);
@@ -86,7 +76,7 @@ for (const width of [390, 360]) {
 
       // Opening a row closes the sheet onto the document.
       await row(page, "One").locator(".brow").click();
-      await expect(page.locator(".book-sidebar.binder-on")).not.toHaveClass(/\bopen\b/);
+      await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
       await expect(page.locator(".editor-title-input input")).toHaveValue("One");
     });
   });

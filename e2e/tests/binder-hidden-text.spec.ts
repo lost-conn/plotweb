@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { typeInEditor } from "./helpers";
-import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, serverWords, setLevels, typeTitle } from "./binder-helpers";
+import { binderBook, menu, row, serverSections, serverWords, setLevels, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P7c: the hidden-text audit (`docs/phase-p7-binder.md` §2.1, §7 "Hidden
@@ -8,9 +8,6 @@ import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, serv
  * finds it, the reader preview shows it, and the dashboard counts it. A surface that
  * read the top-level chapter list would miss all three.
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 const WORD = "zephyrine";
 

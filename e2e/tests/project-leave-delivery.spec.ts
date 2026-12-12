@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { createBook, createNote, isProjectBook, registerNewUser } from "./helpers";
+import { createBook, createNote, registerNewUser } from "./helpers";
 
 /**
  * A structure edit on a project-backed book must reach the server even if the page
@@ -20,8 +20,6 @@ import { createBook, createNote, isProjectBook, registerNewUser } from "./helper
  *
  * Offline makes the window deterministic: the push meets the network and backs off,
  * and the author reloads onto the dashboard before the retry.
- *
- * Project-backed books only: elsewhere the note is a REST create, which offline refuses.
  */
 test("a note made just before the page reloads reaches the server without reopening the book", async ({
   page,
@@ -29,8 +27,6 @@ test("a note made just before the page reloads reaches the server without reopen
   test.setTimeout(90_000);
   await registerNewUser(page);
   const bookId = await createBook(page, "Leaving Early");
-  const project = await isProjectBook(page, bookId);
-  test.skip(!project, "the note travels in the project only on a project-backed book");
   test.fail(true, "known gap: a project's unsent changes wait for its book to be reopened");
 
   await page.context().setOffline(true);

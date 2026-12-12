@@ -1,6 +1,4 @@
 import { expect, Locator, Page } from "@playwright/test";
-import * as fs from "fs";
-import * as path from "path";
 import { createBook, importChapters, registerNewUser } from "./helpers";
 
 /** Bring the chrome back if typing collapsed it (the binder is the sidebar). */
@@ -12,31 +10,7 @@ export async function chrome(page: Page) {
   }
 }
 
-/**
- * Shared by the binder specs (phase P, P7c). A binder book is project-backed and named
- * in the binder file (`PLOTWEB_BINDER_BOOKS=@<state>/binder-books`, see
- * `scripts/run-test-server.sh`). These run on a cut-over server only: `npm run
- * test:cutover` flags each book through the projects file, `npm run test:projects`
- * has every book project-backed from birth.
- */
-
-export const NEEDS_CUTOVER = "requires a cut-over server — run `npm run test:cutover` or `npm run test:projects`";
-
-function stateFile(name: string): string {
-  const state = fs.readFileSync(path.join(__dirname, "..", ".e2e-state"), "utf8").trim();
-  return path.join(state, name);
-}
-
-/** Switch the binder on for `bookId` (and make it project-backed, unless every book is). */
-export function binderOn(bookId: string) {
-  if (!process.env.PLOTWEB_E2E_PROJECTS) fs.appendFileSync(stateFile("projects-books"), `${bookId}\n`);
-  fs.appendFileSync(stateFile("binder-books"), `${bookId}\n`);
-}
-
-export function binderReset() {
-  if (!process.env.PLOTWEB_E2E_PROJECTS) fs.rmSync(stateFile("projects-books"), { force: true });
-  fs.rmSync(stateFile("binder-books"), { force: true });
-}
+/** Shared by the binder specs (phase P, P7c). */
 
 /** A new user's book holding `chapters`, its binder on, open. */
 export async function binderBook(
@@ -47,12 +21,8 @@ export async function binderBook(
   await registerNewUser(page);
   const bookId = await createBook(page, name);
   if (chapters.length) await importChapters(page, bookId, chapters);
-  binderOn(bookId);
-  await expect
-    .poll(async () => (await (await page.request.get(`/api/books/${bookId}`)).json()).binder ?? false, { timeout: 30_000 })
-    .toBe(true);
   await page.goto(`/project/${bookId}`);
-  await expect(page.locator("#binder")).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator("#binder")).toBeAttached({ timeout: 30_000 });
   if (chapters.length) await expect(row(page, chapters[chapters.length - 1].title)).toBeVisible({ timeout: 30_000 });
   return bookId;
 }

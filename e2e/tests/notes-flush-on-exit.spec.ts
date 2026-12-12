@@ -2,9 +2,11 @@ import { test, expect, Page } from "@playwright/test";
 import {
   addChapter,
   createBook,
+  chapterRow,
   createNote,
-  expectExitWrite,
-  openNotesPane,
+  expectNoRestWrite,
+  openNote,
+  openTimeline,
   registerNewUser,
   serverNotes,
 } from "./helpers";
@@ -17,8 +19,8 @@ import {
  * *before* it changes `active_pane` — the debounce callback checks the pane and skips
  * the save once it has moved on.
  *
- * Only the back arrow did. Leaving through the sidebar's "Notes" entry (or a chapter,
- * or the dashboard, or sign-out) silently discarded the last ~800ms, so whether an
+ * Only the back arrow did. Leaving through the sidebar (or a chapter, or the dashboard,
+ * or sign-out) silently discarded the last ~800ms, so whether an
  * author's words survived depended on which exit they happened to take, with no
  * feedback either way. Worse, the debounced save cleared the dirty flag *before*
  * checking the pane, so a skipped save still marked the note clean and the text became
@@ -59,13 +61,7 @@ async function typeInNote(page: Page, text: string) {
   await expect(surface).toContainText(text);
 }
 
-/** Open a note from the notes tree by title and wait for its editor. */
-async function openNoteFromTree(page: Page, title: string) {
-  await page.locator(".notes-tree .note-card-title", { hasText: title }).click();
-  await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
-}
-
-/** Record every note-body PUT, so "did the exit write?" is a network fact. */
+/** Record every note-body PUT: a note's text never goes over REST, so there is none. */
 function watchNoteWrites(page: Page): string[] {
   const writes: string[] = [];
   page.on("request", (r) => {
@@ -83,38 +79,27 @@ function watchNoteWrites(page: Page): string[] {
  */
 async function expectNoteContains(page: Page, bookId: string, title: string, text: string) {
   await page.goto(`/book/${bookId}`);
-  await openNotesPane(page);
-  await openNoteFromTree(page, title);
+  await openNote(page, title);
   await expect(page.locator(NOTE_EDITOR)).toContainText(text);
 }
 
 /**
- * The exit wrote the note, and the text survives a reload. On a project-backed book,
- * where the exit makes no REST write (`expectExitWrite`), the text is also followed to
- * the server's copy of the body, which the reopened book delivers.
+ * The note survives a reload, and its text reaches the server's copy of the body, which
+ * the reopened book delivers.
  */
-async function expectExitSaved(
-  page: Page,
-  bookId: string,
-  writes: string[],
-  title: string,
-  text: string,
-  message: string,
-) {
-  const project = await expectExitWrite(page, bookId, writes, message);
+async function expectExitSaved(page: Page, bookId: string, writes: string[], title: string, text: string) {
+  expectNoRestWrite(writes);
   await expectNoteContains(page, bookId, title, text);
-  if (project) {
-    const id = (await serverNotes(page, bookId, [title])).find((n) => n.title === title)!.id;
-    await expect
-      .poll(
-        async () => {
-          const r = await page.request.get(`/api/books/${bookId}/notes/${id}`);
-          return ((await r.json()) as { content?: string }).content ?? "";
-        },
-        { message: `the server's copy of "${title}"`, timeout: 30_000 },
-      )
-      .toContain(text);
-  }
+  const id = (await serverNotes(page, bookId, [title])).find((n) => n.title === title)!.id;
+  await expect
+    .poll(
+      async () => {
+        const r = await page.request.get(`/api/books/${bookId}/notes/${id}`);
+        return ((await r.json()) as { content?: string }).content ?? "";
+      },
+      { message: `the server's copy of "${title}"`, timeout: 30_000 },
+    )
+    .toContain(text);
 }
 
 /**
@@ -128,8 +113,7 @@ async function typeIntoFreshNote(page: Page, bookTitle: string, text: string) {
   await createNote(page, "The siege");
   await createNote(page, "Vess");
 
-  await openNotesPane(page);
-  await openNoteFromTree(page, "The siege");
+  await openNote(page, "The siege");
 
   const writes = watchNoteWrites(page);
   await typeInNote(page, text);
@@ -139,15 +123,15 @@ async function typeIntoFreshNote(page: Page, bookTitle: string, text: string) {
   return { bookId, writes };
 }
 
-test("the sidebar's Notes entry saves the note it is leaving", async ({ page }) => {
-  // The reported bug, exactly: type, then leave through the sidebar rather than the
-  // back arrow. `open_notes_pane` flushed the *chapter* editor and nothing else.
+test("the sidebar's Timeline tool saves the note it is leaving", async ({ page }) => {
+  // The reported bug's shape: type, then leave through the sidebar rather than the back
+  // arrow. (It was the old "Notes" entry, which the binder replaced.)
   const text = "Words typed just before reaching for the sidebar.";
   const { bookId, writes } = await typeIntoFreshNote(page, "Sidebar Exit", text);
 
-  await openNotesPane(page);
+  await openTimeline(page);
 
-  await expectExitSaved(page, bookId, writes, "The siege", text, "leaving via the sidebar must write the note");
+  await expectExitSaved(page, bookId, writes, "The siege", text);
 });
 
 test("opening a chapter saves the note it is leaving", async ({ page }) => {
@@ -156,12 +140,12 @@ test("opening a chapter saves the note it is leaving", async ({ page }) => {
   const text = "Note text that must survive opening a chapter.";
   const { bookId, writes } = await typeIntoFreshNote(page, "Chapter Exit", text);
 
-  await page.locator(".sidebar-chapter-item", { hasText: "Somewhere Else" }).click();
+  await chapterRow(page, "Somewhere Else").locator(".brow").click();
   await page
     .locator("#editor-main [data-pm-editor]")
     .waitFor({ state: "visible", timeout: 15_000 });
 
-  await expectExitSaved(page, bookId, writes, "The siege", text, "opening a chapter must write the note");
+  await expectExitSaved(page, bookId, writes, "The siege", text);
 });
 
 test("following a rail link straight to another note saves the one being left", async ({
@@ -176,7 +160,7 @@ test("following a rail link straight to another note saves the one being left", 
   const bookId = await createBook(page, "Rail Exit");
   // Both notes and the outbound edge are seeded server-side, so the rail has a row to
   // click without depending on the sigil menu (that is `notes-sigils.spec.ts`'s job).
-  // Made over REST rather than "Add Note": a note made on a project-backed book's device
+  // Made over REST rather than in the binder: a note made on a project-backed book's device
   // reaches the server only with its next sync, and once its body exists there a REST
   // body write is dropped (sync owns it), so the edge would race and then not land.
   for (const title of ["Vess", "The siege"]) {
@@ -197,8 +181,7 @@ test("following a rail link straight to another note saves the one being left", 
   });
 
   await page.goto(`/book/${bookId}`);
-  await openNotesPane(page);
-  await openNoteFromTree(page, "The siege");
+  await openNote(page, "The siege");
 
   const writes = watchNoteWrites(page);
   const text = "Typed, then abandoned by following the rail.";
@@ -209,19 +192,11 @@ test("following a rail link straight to another note saves the one being left", 
   await page.locator(".note-rail-group.is-out .note-rail-row").first().click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
 
-  await expectExitSaved(
-    page,
-    bookId,
-    writes,
-    "The siege",
-    text,
-    "following a rail link must write the note being left",
-  );
+  await expectExitSaved(page, bookId, writes, "The siege", text);
 
   // And Vess was not overwritten with the siege's prose on the way past — the
   // crosstalk the shared editor model makes possible.
-  await openNotesPane(page);
-  await openNoteFromTree(page, "Vess");
+  await openNote(page, "Vess");
   await expect(page.locator(NOTE_EDITOR)).not.toContainText("Typed, then abandoned");
 });
 
@@ -232,7 +207,7 @@ test("leaving the book for the dashboard saves the note", async ({ page }) => {
   await page.locator('.ws-tools .tool[data-tip="All projects"]').click();
   await expect(page).toHaveURL(/\/$/);
 
-  await expectExitSaved(page, bookId, writes, "The siege", text, "leaving for the dashboard must write the note");
+  await expectExitSaved(page, bookId, writes, "The siege", text);
 });
 
 test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
@@ -243,7 +218,7 @@ test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
 
   await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
 
-  await expectExitSaved(page, bookId, writes, "The siege", text, "opening Typography must write the note");
+  await expectExitSaved(page, bookId, writes, "The siege", text);
 });
 
 test("a note merely opened and left is never written", async ({ page }) => {
@@ -256,18 +231,30 @@ test("a note merely opened and left is never written", async ({ page }) => {
   await createNote(page, "The siege");
   await createNote(page, "Vess");
 
-  await openNotesPane(page);
-  await openNoteFromTree(page, "The siege");
+  await openNote(page, "The siege");
   await page.waitForTimeout(1500);
 
   // From here on, any PUT to a note is a write nobody asked for.
   const writes = watchNoteWrites(page);
 
-  await openNotesPane(page);
-  await openNoteFromTree(page, "Vess");
+  await openNote(page, "Vess");
   await page.waitForTimeout(1500);
   await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
   await page.waitForTimeout(1500);
 
   expect(writes, `no note should be written when nothing was edited: ${writes}`).toEqual([]);
+});
+
+test("opening another note from its row saves the one being left", async ({ page }) => {
+  // The binder's own exit: the row click changes `active_pane`, so it must flush the
+  // note editor's pending debounce before the pane moves.
+  const text = "Typed, then abandoned by clicking another row.";
+  const { bookId, writes } = await typeIntoFreshNote(page, "Row Exit", text);
+
+  await openNote(page, "Vess");
+
+  await expectExitSaved(page, bookId, writes, "The siege", text);
+  // And Vess did not take it on the way past.
+  await openNote(page, "Vess");
+  await expect(page.locator(NOTE_EDITOR)).not.toContainText(text);
 });

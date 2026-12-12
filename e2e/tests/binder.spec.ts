@@ -1,10 +1,8 @@
 import { test, expect, Browser, Page } from "@playwright/test";
 import { login, typeInEditor } from "./helpers";
 import {
-  NEEDS_CUTOVER,
   binderBook,
   chrome,
-  binderReset,
   dismissToast,
   drag,
   menu,
@@ -25,9 +23,6 @@ import {
  * toggle in counts and export, a note taking its role on entry, numbering after a cut,
  * the trash with Undo and Restore, and an orphan recovered from two devices.
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 const BOOK = [
   { title: "One", paragraphs: ["The first chapter has seven words here."] },
@@ -405,10 +400,7 @@ test("a row's menu closes on Escape and on a press outside it", async ({ page })
 
 test("the manuscript's title and its level names use the project's heading font", async ({ page }) => {
   const bookId = await binderBook(page, "Salt Type", BOOK);
-  // A binder book takes a REST write only from a client that says it speaks schema 4
-  // (`test:cutover` does not label the specs' own requests, `test:projects` does).
   const put = await page.request.put(`/api/books/${bookId}`, {
-    headers: { "x-plotweb-client": "schema=4; version=e2e; platform=test; device=e2e-harness" },
     data: { font_settings: { h1: "Lora", body: "Jost" } },
   });
   expect(put.ok()).toBe(true);
