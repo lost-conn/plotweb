@@ -135,3 +135,20 @@ test("body font choice via the picker persists across reload", async ({ page }) 
     page.locator(".font-picker[data-font-slot='body'] input"),
   ).toHaveValue("Lora");
 });
+
+test("the project's title in the sidebar uses its heading font", async ({ page }) => {
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Heading Font Novel");
+  const title = page.locator(".ws-book-title");
+  await waitBookLoaded(page, "Heading Font Novel");
+  // Nothing chosen: the app's own display face.
+  await expect(title).toHaveCSS("font-family", /Macondo Swash Caps/);
+
+  const put = await page.request.put(`/api/books/${bookId}`, {
+    data: { font_settings: { h1: "Lora", body: "Jost" } },
+  });
+  expect(put.ok()).toBe(true);
+  await page.goto(`/project/${bookId}`);
+  await waitBookLoaded(page, "Heading Font Novel");
+  await expect(title).toHaveCSS("font-family", /^"?Lora"?,/);
+});
