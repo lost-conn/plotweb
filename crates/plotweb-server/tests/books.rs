@@ -40,6 +40,33 @@ async fn book_crud_lifecycle() {
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }
 
+/// What lets a device stop showing a deleted book: only ids with no book at all are
+/// missing. Another account's book is not, and neither is one that still exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_names_only_books_that_do_not_exist() {
+    let mut app = TestApp::new().await;
+    app.register("other", "password123").await;
+    let theirs = app.create_book("Theirs").await;
+    app.logout_local();
+    app.register("author", "password123").await;
+    let kept = app.create_book("Kept").await;
+    let deleted = app.create_book("Deleted").await;
+    assert_eq!(app.delete(&format!("/api/books/{deleted}")).await.status, StatusCode::OK);
+
+    let ids = json!({ "ids": [kept, deleted, theirs, "never-was"] });
+    let r = app.post("/api/books/missing", &ids).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json["missing"], json!([deleted, "never-was"]));
+
+    let many: Vec<String> = (0..501).map(|n| format!("b{n}")).collect();
+    let r = app.post("/api/books/missing", &json!({ "ids": many })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    app.logout_local();
+    let r = app.post("/api/books/missing", &ids).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_book_requires_auth() {
     let mut app = TestApp::new().await;
