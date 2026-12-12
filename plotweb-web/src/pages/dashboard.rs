@@ -224,7 +224,7 @@ fn format_word_count(count: u64) -> String {
 fn format_book_stats(word_count: Option<u64>, chapter_count: Option<i64>) -> String {
     let words = word_count.map(format_word_count).unwrap_or_else(|| "0".to_string());
     let chapters = chapter_count.unwrap_or(0);
-    format!("{words} words · {chapters} chapters")
+    format!("{words} words · {chapters} chapter{}", if chapters == 1 { "" } else { "s" })
 }
 
 /// "2 manuscripts · 8 notes" — a project card's footer (phase P, P6). The notes half
@@ -763,6 +763,7 @@ mod project_card_tests {
         }));
         assert_eq!(b.card_manuscripts().len(), 1);
         assert_eq!(format_book_stats(b.word_count, b.chapter_count), "51.8k words \u{b7} 12 chapters");
+        assert_eq!(format_book_stats(Some(5), Some(1)), "5 words \u{b7} 1 chapter");
         assert_eq!(project_footer(&b).as_deref(), Some("1 manuscript \u{b7} 61 notes"));
     }
 

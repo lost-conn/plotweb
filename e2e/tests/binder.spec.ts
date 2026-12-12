@@ -405,7 +405,10 @@ test("a row's menu closes on Escape and on a press outside it", async ({ page })
 
 test("the manuscript's title and its level names use the project's heading font", async ({ page }) => {
   const bookId = await binderBook(page, "Salt Type", BOOK);
+  // A binder book takes a REST write only from a client that says it speaks schema 4
+  // (`test:cutover` does not label the specs' own requests, `test:projects` does).
   const put = await page.request.put(`/api/books/${bookId}`, {
+    headers: { "x-plotweb-client": "schema=4; version=e2e; platform=test; device=e2e-harness" },
     data: { font_settings: { h1: "Lora", body: "Jost" } },
   });
   expect(put.ok()).toBe(true);
@@ -417,4 +420,18 @@ test("the manuscript's title and its level names use the project's heading font"
   await expect(page.locator(".manuscript-view .mv-stack")).toHaveCSS("font-family", lora);
   // The rows under it keep the body font.
   await expect(row(page, "One").locator(".btitle")).toHaveCSS("font-family", /^"?Jost"?,/);
+});
+
+test("the project card counts chapters, not parts or scenes", async ({ page }) => {
+  const bookId = await binderBook(page, "Glass Tide", BOOK);
+  await setLevels(page, "Glass Tide", "Part › Chapter › Scene");
+  await menu(page, "One", "Part");
+  // Two and Three under it: one part, two chapters.
+  await moveTo(page, "Two", "One");
+  await moveTo(page, "Three", "One");
+  await expect
+    .poll(async () => (await (await page.request.get(`/api/books/${bookId}`)).json()).chapter_count, { timeout: 30_000 })
+    .toBe(2);
+  await page.goto("/");
+  await expect(page.locator(".bk", { hasText: "Glass Tide" }).locator(".bk-meta-stats")).toHaveText(/ · 2 chapters$/);
 });

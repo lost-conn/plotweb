@@ -1,10 +1,15 @@
 name: Deploy to jkbase
-# Pushes this repo's default branch to jkbase, which builds + deploys it.
-# Triggers on main OR master; HEAD is always pushed to jkbase's `main`
-# (the branch jkbase builds), so a master-default repo still deploys.
+# Pushes the `release` branch to jkbase, which builds and deploys it.
+#
+# Merging to `main` does NOT deploy: a deploy costs about 20 of the project's monthly
+# build minutes, so work collects on main and goes live when main is merged into
+# `release`. See DEPLOY.md, "Deploy workflow".
+#
+# jkbase builds its own branch called `main`, hence HEAD:main below. A green run only
+# means jkbase took the push: check the build itself.
 on:
   push:
-    branches: [main, master]
+    branches: [release]
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -13,4 +18,11 @@ jobs:
         with:
           fetch-depth: 0   # full history so the push to jkbase isn't shallow
       - name: Push to jkbase
-        run: git push https://jkbase:${{ secrets.JKBASE_GIT_TOKEN }}@api.jkbase.app/git/plotweb HEAD:main
+        shell: bash
+        run: |
+          git push https://jkbase:${{ secrets.JKBASE_GIT_TOKEN }}@api.jkbase.app/git/plotweb HEAD:main 2>&1 | tee push.log
+          # jkbase builds only when the push moves its branch, so a re-run builds nothing.
+          if grep -q "Everything up-to-date" push.log; then
+            echo "::error::jkbase already has this commit, so it will not build it. See DEPLOY.md, 'Deploy workflow'."
+            exit 1
+          fi
