@@ -473,6 +473,8 @@ fn load_persisted(persisted: &PersistedDoc) -> Option<AutoCommit> {
 /// server sets it), nor does an entry `ours` lacks (a delete reaches the server first).
 /// A title the server has since changed does not either, as long as this device never
 /// changed it: it still reads as it did when the entry was written ([`as_first_cached`]).
+///
+/// Every `books` map in `ours` is read, not just the one that shows ([`book_maps`]).
 fn holds_own_work(
     ours: &mut AutoCommit,
     canonical: &AutoCommit,
@@ -481,12 +483,15 @@ fn holds_own_work(
     if ours.keys(ROOT).any(|key| key != "books") {
         return true;
     }
-    let Some(books) = get_obj(ours, &ROOT, "books") else {
-        return false;
-    };
     let canonical_books = get_obj(canonical, &ROOT, "books");
-    let ids: Vec<String> = ours.keys(&books).collect();
-    ids.into_iter().any(|id| {
+    let entries: Vec<(ObjId, String)> = book_maps(ours)
+        .into_iter()
+        .flat_map(|books| {
+            let ids: Vec<String> = ours.keys(&books).collect();
+            ids.into_iter().map(move |id| (books.clone(), id))
+        })
+        .collect();
+    entries.into_iter().any(|(books, id)| {
         let Some(entry) = get_obj(ours, &books, &id) else {
             return true;
         };
@@ -515,6 +520,19 @@ fn holds_own_work(
             && Some(&mine) != server.as_ref()
             && Some(mine) != as_first_cached(ours, &entry)
     })
+}
+
+/// Every `books` map the document holds. One, except in a copy the server refused: the
+/// refusal comes after a reply that already merged the server's document into ours, and
+/// two unrelated documents each bring a map. Automerge shows one of them (which, depends
+/// on the actor ids, so on chance) and keeps the other as a conflict; ours may be either.
+fn book_maps(doc: &AutoCommit) -> Vec<ObjId> {
+    doc.get_all(ROOT, "books")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(value, _)| value.is_object())
+        .map(|(_, id)| id)
+        .collect()
 }
 
 /// An entry's title and cover as the change that created it left them, which is what the
@@ -584,11 +602,19 @@ async fn drop_false_rescues(user_id: String, store: AppStore) {
     }
 }
 
-/// A rescued copy of the list as lines to read: the books it named, newest first.
+/// A rescued copy of the list as lines to read: the books it named, newest first, from
+/// every map it holds ([`book_maps`]).
 pub(crate) fn rescued_list_lines(copy: &PersistedDoc) -> Option<Vec<String>> {
     let doc = load_persisted(copy)?;
+    let mut entries: Vec<Entry> =
+        book_maps(&doc).iter().flat_map(|books| read_entries(&doc, books)).collect();
+    newest_first(&mut entries);
     let mut lines = vec!["Projects, as this device listed them:".to_string()];
-    for entry in sorted_entries(&doc) {
+    let mut named = HashSet::new();
+    for entry in entries {
+        if !named.insert((entry.id, entry.title.clone())) {
+            continue;
+        }
         lines.push(if entry.title.is_empty() { "untitled".to_string() } else { entry.title });
     }
     Some(lines)
@@ -778,14 +804,18 @@ struct Entry {
     unpushed: bool,
 }
 
-/// The doc's entries, newest first; the id tie-break keeps equal timestamps in a stable
-/// order.
+/// The doc's entries, newest first.
 fn sorted_entries(doc: &AutoCommit) -> Vec<Entry> {
     let mut entries = get_obj(doc, &ROOT, "books")
         .map(|books| read_entries(doc, &books))
         .unwrap_or_default();
-    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    newest_first(&mut entries);
     entries
+}
+
+/// The id tie-break keeps equal timestamps in a stable order.
+fn newest_first(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
 }
 
 fn read_entries(doc: &AutoCommit, books_obj: &ObjId) -> Vec<Entry> {
@@ -1045,6 +1075,45 @@ mod tests {
         let mut stray = built(&rest);
         stray.put(ROOT, "later", 1).unwrap();
         assert!(holds_own_work(&mut stray, &canonical, &server));
+    }
+
+    /// By the time the server refuses our document it has merged its own into it, and
+    /// which of the two lists then shows is chance. The answer must not be: a book only
+    /// this device named is found when the server's list is the one showing, and a list
+    /// with nothing of its own is not kept when ours is.
+    #[test]
+    fn a_refused_list_is_judged_the_same_whichever_side_the_merge_shows() {
+        let rest = [book("b1", "Moon Over Water", "2026-12-12 08:00:00", None)];
+        let as_actor = |actor: u8, books: &[Book]| {
+            let mut doc = AutoCommit::new().with_actor(vec![actor; 16].into());
+            build_doc(&mut doc, books);
+            doc.commit();
+            doc
+        };
+        let mut ours_showed = HashSet::new();
+        for (mine, theirs) in [(1, 2), (2, 1)] {
+            let mut canonical = as_actor(
+                theirs,
+                &[rest[0].clone(), book("dead", "Self-Less", "2026-06-01 10:00:00", None)],
+            );
+            let mut plain = as_actor(mine, &rest);
+            plain.merge(&mut canonical).unwrap();
+            assert_eq!(book_maps(&plain).len(), 2, "the case under test");
+            ours_showed.insert(read_sorted(&plain).len() == 1);
+            assert!(!holds_own_work(&mut plain, &canonical, &listed(&rest)));
+
+            let offline = book("new", "Offline", "2026-12-12 09:00:00", None);
+            let mut extra = as_actor(mine, &[rest[0].clone(), offline]);
+            extra.merge(&mut canonical).unwrap();
+            assert!(holds_own_work(&mut extra, &canonical, &listed(&rest)));
+            // And the kept copy shows it, each book once.
+            let copy = PersistedDoc { snapshot: extra.save(), deltas: vec![] };
+            assert_eq!(
+                rescued_list_lines(&copy).unwrap()[1..],
+                ["Offline".to_string(), "Moon Over Water".to_string(), "Self-Less".to_string()]
+            );
+        }
+        assert_eq!(ours_showed.len(), 2, "both outcomes of the merge were tried");
     }
 
     fn ids(books: &[Book]) -> Vec<&str> {
