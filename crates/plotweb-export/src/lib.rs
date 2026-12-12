@@ -68,10 +68,24 @@ pub enum ExportError {
     Render(String),
 }
 
+/// How a section opens, as the page composition (`plotweb_common::tree::compose`) has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    /// It starts a page: its heading, then its text. `depth` is how many title pages it
+    /// is listed under, for a format with a contents list.
+    Page { depth: usize },
+    /// It flows on from the section before it, under its own heading.
+    Title,
+    /// It flows on after a scene break; its title is not printed.
+    Break,
+    /// It flows on with nothing in between; its title is not printed.
+    Plain,
+}
+
 /// One section of the manuscript to render, already in reading order (phase P, P5:
 /// the manuscript tree walked title -> body -> children). A flat book's sections are
-/// its chapters, each at level 1 with a body, which renders exactly as chapters always
-/// did.
+/// its chapters, each a page at level 1 with a body, which renders exactly as chapters
+/// always did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportChapter {
     pub title: String,
@@ -82,6 +96,7 @@ pub struct ExportChapter {
     /// for nested sections (capped at 6). 0: no heading at all (the manuscript root's
     /// own body, whose title is the book's).
     pub level: u8,
+    pub opening: Opening,
 }
 
 impl ExportChapter {
@@ -91,7 +106,13 @@ impl ExportChapter {
             title: title.into(),
             content: Some(content.into()),
             level: 1,
+            opening: Opening::Page { depth: 0 },
         }
+    }
+
+    /// Whether its heading is printed.
+    pub(crate) fn headed(&self) -> bool {
+        self.level > 0 && matches!(self.opening, Opening::Page { .. } | Opening::Title)
     }
 }
 

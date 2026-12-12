@@ -1,8 +1,8 @@
 //! The manuscript view (phase P, P7c; `docs/phase-p7-binder.md` §1.1, §1.3): what a
 //! click on a binder book's manuscript row opens, the chapters pane grown up. Title,
 //! words, how many of each role, the **level stack** and the numbering rule (both the
-//! author's, decision 1: nothing rewrites them), and the top level as a list. Shown in
-//! place of the chapters pane (`BookPane::Chapters`) when the binder is on.
+//! author's, decision 1: nothing rewrites them), how readers see it in pages (§10), and
+//! the top level as a list. Shown in place of the chapters pane (`BookPane::Chapters`) when the binder is on.
 
 use rinch::prelude::*;
 
@@ -60,6 +60,19 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             crate::local_project::binder_set_numbering(&state.bid_signal.get(), &root, n);
         }
     };
+    let page_level = move || manuscript(store).map_or(1, |(_, m)| m.page_level());
+    let set_page_level = move |level: &str| {
+        if let Some((root, _)) = manuscript(store) {
+            crate::local_project::binder_set_page_level(&state.bid_signal.get(), &root, level);
+        }
+    };
+    let show_titles = move || manuscript(store).is_some_and(|(_, m)| m.show_titles);
+    let toggle_titles = move || {
+        if let Some((root, meta)) = manuscript(store) {
+            crate::local_project::binder_set_show_titles(&state.bid_signal.get(), &root, !meta.show_titles);
+        }
+    };
+    let below = move || titles_below(&levels(), page_level());
     let save_levels = move || {
         let wanted = parse_stack(&binder_levels_text.get());
         if let Some((root, _)) = manuscript(store)
@@ -122,6 +135,43 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     }
                 }
 
+                // With a single level there is nothing to choose: each of it is a page.
+                if levels().len() > 1 {
+                    div { class: "mv-section", id: "reader-pages",
+                        div { class: "mv-label", "Reader pages" }
+                        div { class: "mv-help",
+                            "How Preview, beta readers and exports divide the manuscript. What sits below the level you pick reads on within the page; what sits above it gets a title page."
+                        }
+                        div { class: "mv-radio", id: "page-level",
+                            span { "Each" }
+                            for (i, level) in levels().into_iter().enumerate() {
+                                div {
+                                    key: format!("{i}-{level}"),
+                                    class: {move || if page_level() == i + 1 { "mv-opt on" } else { "mv-opt" }},
+                                    onclick: {
+                                        let level = level.clone();
+                                        move || set_page_level(&level)
+                                    },
+                                    {level.clone()}
+                                }
+                            }
+                            span { "starts a new page" }
+                        }
+                        if below().is_some() {
+                            div { class: "mv-switch", id: "show-titles",
+                                Switch {
+                                    size: "sm",
+                                    checked_fn: show_titles,
+                                    onchange: toggle_titles,
+                                }
+                                span { onclick: toggle_titles,
+                                    {move || format!("Show {} titles to readers", below().unwrap_or_default())}
+                                }
+                            }
+                        }
+                    }
+                }
+
                 div { class: "mv-section",
                     div { class: "mv-label", "Numbering" }
                     div { class: "mv-radio",
@@ -161,6 +211,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
     }
 }
 
+/// What flows inside a page, by its names: "scene", "scene and beat"; `None` when the
+/// page level is the deepest.
+fn titles_below(levels: &[String], page_level: usize) -> Option<String> {
+    let names: Vec<String> = levels.iter().skip(page_level).map(|l| l.to_lowercase()).collect();
+    let (last, rest) = names.split_last()?;
+    Some(if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) })
+}
+
 /// "12 chapters · 31 scenes".
 fn binder_model_counts(tree: &plotweb_common::tree::Tree, root: &str, meta: &plotweb_common::tree::ManuscriptMeta) -> String {
     plotweb_crdt::project::binder::role_counts(tree, root, meta)
@@ -181,6 +239,16 @@ fn plural(word: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_titles_toggle_names_what_is_below_the_page_level() {
+        let stack = parse_stack("Part, Chapter, Scene, Beat");
+        assert_eq!(titles_below(&stack, 2).as_deref(), Some("scene and beat"));
+        assert_eq!(titles_below(&stack, 3).as_deref(), Some("beat"));
+        assert_eq!(titles_below(&stack, 1).as_deref(), Some("chapter, scene and beat"));
+        assert_eq!(titles_below(&stack, 4), None);
+        assert_eq!(titles_below(&[], 1), None);
+    }
 
     #[test]
     fn a_level_stack_reads_from_any_separator() {

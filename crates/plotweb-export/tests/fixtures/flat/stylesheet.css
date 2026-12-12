@@ -1,0 +1,7 @@
+hr {
+  border: none;
+  border-top: 1px solid currentColor;
+  width: 30%;
+  margin: 2em auto;
+  opacity: .5;
+}

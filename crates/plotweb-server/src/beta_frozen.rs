@@ -25,11 +25,15 @@
 
 use std::collections::BTreeMap;
 
-use plotweb_common::{Chapter, FontSettings};
+use plotweb_common::tree::{self, FlowSection, PageKind, TextEdges};
+use plotweb_common::{
+    Chapter, FontSettings, ReaderPage, ReaderPageContent, ReaderPageSection,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
+use crate::manuscript::{PageRead, PageRules, Part};
 
 /// The format version written into every frozen copy.
 const FROZEN_VERSION: u32 = 1;
@@ -57,9 +61,154 @@ pub struct ReaderBook {
     /// and for every copy frozen before P5 (all flat).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, i64>,
+    /// What its pages are composed from: the manuscript's page settings and where each
+    /// section sits. `None` when every section is a page of its own: a flat book, and
+    /// every copy frozen before there were pages, which stays as its reader knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<ReaderStructure>,
+}
+
+/// See [`ReaderBook::structure`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderStructure {
+    pub page_level: usize,
+    pub show_titles: bool,
+    /// By section id.
+    pub sections: BTreeMap<String, SectionPlace>,
+}
+
+/// Where a section sits, as [`tree::compose`] needs it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SectionPlace {
+    pub heading: usize,
+    /// Nearest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
+}
+
+impl ReaderStructure {
+    /// `None` when the parts compose to a page each ([`tree::is_plain`]).
+    fn of(parts: &[Part], rules: PageRules) -> Option<ReaderStructure> {
+        let flows: Vec<FlowSection> = parts.iter().map(Part::flow).collect();
+        if tree::is_plain(&tree::compose(&flows, rules.page_level)) {
+            return None;
+        }
+        Some(ReaderStructure {
+            page_level: rules.page_level,
+            show_titles: rules.show_titles,
+            sections: parts
+                .iter()
+                .map(|p| {
+                    let place = SectionPlace { heading: p.heading, ancestors: p.ancestors.clone() };
+                    (p.chapter.id.clone(), place)
+                })
+                .collect(),
+        })
+    }
+}
+
+/// One page's text, from its sections `(level, section)` in order.
+fn page_content(
+    kind: PageKind,
+    sections: Vec<(usize, Chapter)>,
+    page_level: usize,
+    show_titles: bool,
+) -> ReaderPageContent {
+    let openings = tree::openings(
+        sections.iter().map(|(_, c)| (c.title.as_str(), TextEdges::of(&c.content))),
+        show_titles,
+    );
+    let (id, title) = sections
+        .first()
+        .map(|(_, c)| (c.id.clone(), c.title.clone()))
+        .unwrap_or_default();
+    ReaderPageContent {
+        id,
+        title,
+        kind,
+        sections: sections
+            .into_iter()
+            .zip(openings)
+            .map(|((heading, c), opening)| ReaderPageSection {
+                id: c.id,
+                opening,
+                title: (opening == tree::Opening::Title).then_some(c.title),
+                level: heading.saturating_sub(page_level),
+                content: c.content,
+            })
+            .collect(),
+    }
 }
 
 impl ReaderBook {
+    /// The pages a reader limited to `max_chapter_index` turns through, each with the
+    /// chapters on it. Composed from the sections that reader may open and nothing
+    /// else, so nothing about the others can reach them.
+    fn compose(&self, max_chapter_index: Option<i64>) -> Vec<(tree::Page, Vec<&Chapter>)> {
+        let shown = self.accessible(max_chapter_index);
+        let flows: Vec<FlowSection> = shown
+            .iter()
+            .map(|c| {
+                let place = self.structure.as_ref().and_then(|s| s.sections.get(&c.id));
+                FlowSection {
+                    id: c.id.as_str().into(),
+                    ancestors: place
+                        .map(|p| p.ancestors.iter().map(|a| a.as_str().into()).collect())
+                        .unwrap_or_default(),
+                    heading: place.map_or(1, |p| p.heading),
+                }
+            })
+            .collect();
+        tree::compose(&flows, self.page_level())
+            .into_iter()
+            .map(|page| {
+                let chapters = shown[page.sections.clone()].to_vec();
+                (page, chapters)
+            })
+            .collect()
+    }
+
+    fn page_level(&self) -> usize {
+        self.structure.as_ref().map_or(1, |s| s.page_level)
+    }
+
+    /// The contents a reader limited to `max_chapter_index` is given.
+    pub fn pages(&self, max_chapter_index: Option<i64>) -> Vec<ReaderPage> {
+        self.compose(max_chapter_index)
+            .into_iter()
+            .map(|(page, chapters)| ReaderPage {
+                id: chapters[0].id.clone(),
+                title: chapters[0].title.clone(),
+                kind: page.kind,
+                depth: page.depth,
+                sections: chapters.iter().map(|c| c.id.clone()).collect(),
+            })
+            .collect()
+    }
+
+    /// The page section `id` is on, for a reader limited to `max_chapter_index`.
+    fn page(&self, id: &str, max_chapter_index: Option<i64>) -> ReaderPageRead {
+        if !self.chapters.iter().any(|c| c.id == id) {
+            return ReaderPageRead::Unknown;
+        }
+        let found = self
+            .compose(max_chapter_index)
+            .into_iter()
+            .find(|(_, chapters)| chapters.iter().any(|c| c.id == id));
+        let Some((page, chapters)) = found else {
+            return ReaderPageRead::Closed;
+        };
+        let heading = |id: &str| {
+            self.structure.as_ref().and_then(|s| s.sections.get(id)).map_or(1, |p| p.heading)
+        };
+        ReaderPageRead::Page(page_content(
+            page.kind,
+            chapters.into_iter().map(|c| (heading(&c.id), c.clone())).collect(),
+            self.page_level(),
+            self.structure.as_ref().is_some_and(|s| s.show_titles),
+        ))
+    }
+
     /// What a reader's chapter limit counts `chapter` as.
     pub fn limit_of(&self, chapter: &Chapter) -> i64 {
         self.limits.get(&chapter.id).copied().unwrap_or(chapter.sort_order)
@@ -77,6 +226,15 @@ impl ReaderBook {
     }
 }
 
+/// What [`reader_page`] found.
+pub enum ReaderPageRead {
+    Page(ReaderPageContent),
+    /// Not a section of the book.
+    Unknown,
+    /// A section beyond the reader's limit.
+    Closed,
+}
+
 /// Whether a section a reader's limit counts as `limit` is within `max_chapter_index`.
 pub fn within(limit: i64, max_chapter_index: Option<i64>) -> bool {
     max_chapter_index.is_none_or(|max| limit <= max)
@@ -91,14 +249,15 @@ fn frozen_key(link_id: &str) -> String {
 pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderBook>, String> {
     // A chapter that cannot be read fails the view (and refuses a pin) rather than
     // showing the reader, or freezing, a blank chapter (phase F, F6).
-    let parts = crate::manuscript::parts(state, book_id).await?;
+    let (parts, rules) = crate::manuscript::manuscript(state, book_id).await?;
+    let structure = ReaderStructure::of(&parts, rules);
     let limits = parts
         .iter()
         .filter(|p| p.limit != p.chapter.sort_order)
         .map(|p| (p.chapter.id.clone(), p.limit))
         .collect();
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
-    Ok(live_book_with(state, book_id, chapters, limits).await)
+    Ok(live_book_with(state, book_id, chapters, limits, structure).await)
 }
 
 async fn live_book_with(
@@ -106,6 +265,7 @@ async fn live_book_with(
     book_id: &str,
     chapters: Vec<Chapter>,
     limits: BTreeMap<String, i64>,
+    structure: Option<ReaderStructure>,
 ) -> Option<ReaderBook> {
     let (title, description, font_settings, cover_image) =
         match crate::routes::cutover_structure(state, book_id).await {
@@ -134,6 +294,7 @@ async fn live_book_with(
         cover_image,
         chapters,
         limits,
+        structure,
     })
 }
 
@@ -167,6 +328,7 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         cover_image: book.cover_image,
         chapters,
         limits: BTreeMap::new(),
+        structure: None,
     })
 }
 
@@ -281,6 +443,45 @@ pub async fn reader_chapter(
         let limit = b.chapters.iter().find(|c| c.id == chapter_id).map(|c| b.limit_of(c))?;
         b.chapters.into_iter().find(|c| c.id == chapter_id).map(|c| (c, limit))
     }))
+}
+
+/// The page section `section_id` is on as the reader behind a link sees it, without
+/// reading any other page's text for a live link.
+pub async fn reader_page(
+    state: &AppState,
+    book_id: &str,
+    link_id: &str,
+    pinned: Option<&str>,
+    max_chapter_index: Option<i64>,
+    section_id: &str,
+) -> Result<ReaderPageRead, String> {
+    if pinned.is_some_and(|p| !p.is_empty()) {
+        return Ok(match reader_book(state, book_id, link_id, pinned).await? {
+            Some(book) => book.page(section_id, max_chapter_index),
+            None => ReaderPageRead::Unknown,
+        });
+    }
+    live_page(state, book_id, max_chapter_index, section_id).await
+}
+
+/// [`reader_page`] of the book as it is now: a live link's, and the author's preview.
+pub async fn live_page(
+    state: &AppState,
+    book_id: &str,
+    max_chapter_index: Option<i64>,
+    section_id: &str,
+) -> Result<ReaderPageRead, String> {
+    let readable = |limit| within(limit, max_chapter_index);
+    Ok(match crate::manuscript::page(state, book_id, section_id, readable).await? {
+        PageRead::Unknown => ReaderPageRead::Unknown,
+        PageRead::Closed => ReaderPageRead::Closed,
+        PageRead::Page(found) => ReaderPageRead::Page(page_content(
+            found.kind,
+            found.parts.into_iter().map(|p| (p.heading, p.chapter)).collect(),
+            found.rules.page_level,
+            found.rules.show_titles,
+        )),
+    })
 }
 
 /// Counts from one conversion pass, for the boot log and tests.

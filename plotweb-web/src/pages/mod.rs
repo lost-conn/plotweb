@@ -10,6 +10,7 @@ pub mod reader;
 // Desktop-only vertical pagination for the reader (rinch-dom has no CSS columns).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reader_pager;
+pub mod reader_place;
 pub mod theme_preview;
 pub mod editor_spike;
 pub mod opfs_spike;

@@ -7,7 +7,7 @@
 //! seeds, written nowhere. So there is one tree-walking path per surface, not a tree
 //! path beside a chapter-list path, and a flat book reads identically either way.
 
-use plotweb_common::tree::{self, Kind, NodeId, NodeRecord, Section, Tree};
+use plotweb_common::tree::{self, FlowSection, Kind, NodeId, NodeRecord, Section, Tree};
 
 use super::{
     MIGRATED_LEVELS, MigrationRefusal, Project, ProjectMeta, normalize_book, primary_manuscript,
@@ -26,6 +26,10 @@ pub struct ManuscriptView {
     pub manuscript: Option<NodeId>,
     /// The manuscript's level stack (heading levels come from it).
     pub levels: Vec<String>,
+    /// The level (a 1-based place in `levels`) that starts a new page for a reader.
+    pub page_level: usize,
+    /// Whether readers see the titles of what flows inside a page.
+    pub show_titles: bool,
     pub tree: Tree,
     /// The tree holds the book's chapters only: a `book:`-served book a migration
     /// refuses is read without its notes ([`Self::of_book`]'s fallback), so the tree
@@ -46,6 +50,8 @@ impl ManuscriptView {
             .unwrap_or_default();
         ManuscriptView {
             meta,
+            page_level: settings.page_level(),
+            show_titles: settings.show_titles,
             font_settings_json: settings.font_settings_json,
             manuscript,
             levels: settings.levels,
@@ -96,6 +102,8 @@ impl ManuscriptView {
             },
             font_settings_json: normalized.font_settings_json.clone(),
             manuscript: Some(manuscript),
+            page_level: tree::page_level(&levels, None),
+            show_titles: false,
             levels,
             tree: tree::materialize(records),
             notes_left_out,
@@ -119,6 +127,20 @@ impl ManuscriptView {
         match &self.manuscript {
             Some(root) => self.tree.sections(root.as_str(), &self.levels),
             None => Vec::new(),
+        }
+    }
+
+    /// A section as [`tree::compose`] takes it, with its ancestors below the root.
+    pub fn flow_section(&self, section: &Section) -> FlowSection {
+        FlowSection {
+            id: section.id.clone(),
+            ancestors: self
+                .tree
+                .ancestry(section.id.as_str())
+                .into_iter()
+                .filter(|a| self.manuscript.as_ref() != Some(a))
+                .collect(),
+            heading: section.heading,
         }
     }
 

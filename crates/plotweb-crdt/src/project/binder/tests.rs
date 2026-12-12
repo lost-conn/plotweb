@@ -6,6 +6,7 @@ use super::*;
 use crate::BookStructure;
 use crate::project::native::apply;
 use crate::project::{check_legacy, check_push, project_from_book};
+use automerge::{ReadDoc as _, transaction::Transactable as _};
 use plotweb_common::tree::{MoveRefusal, NOTES_ROOT};
 
 fn book() -> Project {
@@ -325,4 +326,118 @@ fn undoing_a_restore_takes_back_the_roles_it_gave_in_the_same_change() {
     on_device(&mut p, |p| delete_back(p, "n1", &moved.roles_given)).unwrap();
     let t = p.tree();
     assert!(t.is_deleted("n1") && t.record("n1").unwrap().role.is_none());
+}
+
+// ── How readers see it in pages ──────────────────────────────────────────────
+
+fn settings(p: &Project) -> plotweb_common::tree::ManuscriptMeta {
+    p.manuscripts().remove(&NodeId::from(root(p).as_str())).unwrap()
+}
+
+/// The manuscript's stored object, for what the typed reads do not show.
+fn stored(p: &Project, key: &str) -> Option<automerge::Value<'static>> {
+    let (_, all) = p.doc().get(automerge::ROOT, "manuscripts").unwrap().unwrap();
+    let (_, m) = p.doc().get(&all, root(p)).unwrap().unwrap();
+    p.doc().get(&m, key).unwrap().map(|(v, _)| v.into_owned())
+}
+
+#[test]
+fn page_settings_are_stored_only_once_chosen() {
+    let mut p = book();
+    let m = root(&p);
+    assert_eq!((stored(&p, "page_level"), stored(&p, "show_titles")), (None, None));
+    assert_eq!((settings(&p).page_level(), settings(&p).show_titles), (1, false));
+    on_device(&mut p, |p| set_levels(p, &m, &["Part".into(), "Chapter".into(), "Scene".into()])).unwrap();
+    assert_eq!(settings(&p).page_level(), 2, "the Chapter by default");
+
+    // Asking for what already is writes nothing.
+    let heads = p.doc().clone().get_heads();
+    on_device(&mut p, |p| set_page_level(p, &m, None)).unwrap();
+    on_device(&mut p, |p| set_show_titles(p, &m, false)).unwrap();
+    assert_eq!(changes_since(&p, &heads), 0);
+
+    on_device(&mut p, |p| set_page_level(p, &m, Some("Scene"))).unwrap();
+    assert_eq!(changes_since(&p, &heads), 1, "one change");
+    on_device(&mut p, |p| set_show_titles(p, &m, true)).unwrap();
+    assert_eq!((settings(&p).page_level(), settings(&p).show_titles), (3, true));
+    assert!(on_device(&mut p, |p| set_page_level(p, &m, Some("Act"))).is_err(), "not in the stack");
+    assert!(on_device(&mut p, |p| set_page_level(p, "c1", None)).is_err(), "not a manuscript");
+    assert!(on_device(&mut p, |p| set_show_titles(p, "c1", true)).is_err());
+
+    // The stack loses the chosen level: the default, until it has it again.
+    on_device(&mut p, |p| set_levels(p, &m, &["Part".into(), "Chapter".into()])).unwrap();
+    assert_eq!(settings(&p).page_level(), 2);
+    on_device(&mut p, |p| set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
+    assert_eq!(settings(&p).page_level(), 2, "Scene is the second now");
+    // Back to the default.
+    on_device(&mut p, |p| set_page_level(p, &m, None)).unwrap();
+    on_device(&mut p, |p| set_show_titles(p, &m, false)).unwrap();
+    assert_eq!(stored(&p, "page_level"), None);
+    assert_eq!((settings(&p).page_level, settings(&p).show_titles), (None, false));
+}
+
+#[test]
+fn values_this_build_cannot_read_are_the_default_and_survive_every_other_edit() {
+    let mut p = book();
+    let m = root(&p);
+    // A key a later build might add, and garbage in the two this one knows.
+    let before = p.doc().clone();
+    let (_, all) = p.doc().get(automerge::ROOT, "manuscripts").unwrap().unwrap();
+    let (_, obj) = p.doc().get(&all, m.as_str()).unwrap().unwrap();
+    p.doc_mut().put(&obj, "page_level", 7_i64).unwrap();
+    p.doc_mut().put(&obj, "show_titles", "yes").unwrap();
+    p.doc_mut().put(&obj, "from_later", "kept").unwrap();
+    p.doc_mut().commit();
+    let after = p.doc().clone();
+    check_push(&before, &after, |_| false).expect("accepted by the server's check");
+
+    let mut p = Project::load(&p.save()).unwrap();
+    assert_eq!((settings(&p).page_level(), settings(&p).show_titles), (1, false));
+    assert_eq!(settings(&p).page_level, None);
+    // What an older build does with the manuscript's settings: it writes the fields it
+    // knows, and the ones it does not stay as they are.
+    on_device(&mut p, |p| set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
+    on_device(&mut p, |p| set_numbering(p, &m, Numbering::PerParent)).unwrap();
+    on_device(&mut p, |p| rename(p, "c1", "Uno")).unwrap();
+    assert_eq!(stored(&p, "page_level").and_then(|v| v.to_i64()), Some(7));
+    assert_eq!(stored(&p, "show_titles").and_then(|v| v.into_string().ok()), Some("yes".into()));
+    assert_eq!(stored(&p, "from_later").and_then(|v| v.into_string().ok()), Some("kept".into()));
+    // A real choice replaces it.
+    on_device(&mut p, |p| set_page_level(p, &m, Some("Scene"))).unwrap();
+    on_device(&mut p, |p| set_show_titles(p, &m, true)).unwrap();
+    assert_eq!((settings(&p).page_level(), settings(&p).show_titles), (2, true));
+}
+
+#[test]
+fn page_settings_do_not_stop_the_legacy_view_or_adapter() {
+    // A schema-2 device (P3 to P6) writes structure through the adapter.
+    let mut p = book();
+    let m = root(&p);
+    on_device(&mut p, |p| set_show_titles(p, &m, true)).unwrap();
+    on_device(&mut p, |p| set_page_level(p, &m, Some("Chapter"))).unwrap();
+    assert!(check_legacy(&p).is_ok(), "still a flat book");
+    let before = crate::project::legacy_view(&p);
+    let mut after = before.clone();
+    after.chapters[0].1 = "Renamed".into();
+    crate::project::apply_legacy_edit(&mut p, &before, &after).unwrap();
+    assert_eq!(p.tree().record("c1").unwrap().title, "Renamed");
+    assert!(settings(&p).show_titles);
+    assert_eq!(settings(&p).page_level.as_deref(), Some("Chapter"));
+}
+
+#[test]
+fn page_settings_chosen_on_two_devices_converge() {
+    let mut a = book();
+    let m = root(&a);
+    on_device(&mut a, |p| set_levels(p, &m, &["Part".into(), "Chapter".into(), "Scene".into()])).unwrap();
+    let mut b = Project::load(&a.save()).unwrap();
+    on_device(&mut a, |p| set_page_level(p, &m, Some("Part"))).unwrap();
+    on_device(&mut a, |p| set_show_titles(p, &m, true)).unwrap();
+    on_device(&mut b, |p| set_page_level(p, &m, Some("Scene"))).unwrap();
+    let (mut a2, mut b2) = (Project::load(&a.save()).unwrap(), Project::load(&b.save()).unwrap());
+    a.merge(&mut b2).unwrap();
+    b.merge(&mut a2).unwrap();
+    assert_eq!(settings(&a), settings(&b));
+    assert!(settings(&a).show_titles, "the untouched choice is kept");
+    assert!(["Part", "Scene"].contains(&settings(&a).page_level.as_deref().unwrap()));
 }

@@ -345,3 +345,74 @@ proptest! {
         }
     }
 }
+
+// ── Reader pages ─────────────────────────────────────────────────────────────
+
+/// `records_strategy`'s trees, read with roles that need not match their depth.
+fn manuscripts_strategy() -> impl Strategy<Value = (Vec<NodeRecord>, Vec<Option<usize>>, usize)> {
+    (
+        records_strategy(),
+        prop::collection::vec(prop::option::of(0usize..4), 16),
+        0usize..5,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(512)))]
+
+    /// Whatever the tree: the pages hold every section exactly once and in order, what
+    /// shares a page is the lead and things below the page level, and everything else
+    /// is a page of its own kind.
+    #[test]
+    fn pages_hold_every_section_once_in_order(
+        (mut records, roles, page_level) in manuscripts_strategy(),
+        hidden in prop::collection::btree_set(0usize..14, 0..4),
+    ) {
+        let stack: Vec<String> =
+            ["Part", "Chapter", "Scene", "Beat"].iter().map(|s| s.to_string()).collect();
+        for (r, role) in records.iter_mut().zip(&roles) {
+            r.role = role.map(|i| tree::Role(stack[i].clone()));
+        }
+        let tree = tree::materialize(records);
+        for root in ["m0", "m1"] {
+            // Some sections are kept from this reader, as a chapter limit does.
+            let sections: Vec<tree::FlowSection> = tree
+                .sections(root, &stack)
+                .into_iter()
+                .filter(|s| !hidden.iter().any(|h| s.id.as_str() == format!("n{h}")))
+                .map(|s| tree::FlowSection {
+                    ancestors: tree
+                        .ancestry(s.id.as_str())
+                        .into_iter()
+                        .filter(|a| a.as_str() != root)
+                        .collect(),
+                    id: s.id,
+                    heading: s.heading,
+                })
+                .collect();
+            let pages = tree::compose(&sections, page_level);
+
+            let mut next = 0;
+            for page in &pages {
+                prop_assert_eq!(page.sections.start, next, "consecutive and complete");
+                prop_assert!(page.sections.end > page.sections.start, "no empty page");
+                next = page.sections.end;
+
+                let lead = &sections[page.lead()];
+                let above = lead.heading > 0 && lead.heading < page_level;
+                prop_assert_eq!(page.kind == tree::PageKind::Title, above);
+                let grouped = lead.ancestors.iter().filter(|a| {
+                    pages.iter().any(|p| {
+                        p.kind == tree::PageKind::Title && &sections[p.lead()].id == *a
+                    })
+                });
+                prop_assert_eq!(page.depth, grouped.count());
+                for s in &sections[page.sections.clone()][1..] {
+                    prop_assert!(s.heading > page_level, "only what is below the page level flows");
+                    prop_assert!(!s.ancestors.is_empty());
+                }
+            }
+            prop_assert_eq!(next, sections.len(), "every section is on a page");
+        }
+    }
+}

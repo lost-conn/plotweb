@@ -380,15 +380,7 @@ pub async fn reader_view(
             );
         }
     };
-    let summaries: Vec<BetaChapterSummary> = book
-        .accessible(max_chapter_index)
-        .into_iter()
-        .map(|ch| BetaChapterSummary {
-            id: ch.id.clone(),
-            title: ch.title.clone(),
-            sort_order: ch.sort_order,
-        })
-        .collect();
+    let (summaries, pages) = contents(&book, max_chapter_index);
 
     // Improved reader mode: resume position + bookmarks. Only surface a saved
     // position/bookmark for a chapter this reader can still access (mirrors the
@@ -414,9 +406,144 @@ pub async fn reader_view(
         last_chapter_id,
         last_page,
         bookmarks,
+        pages,
     };
 
     (StatusCode::OK, Json(serde_json::to_value(view).unwrap()))
+}
+
+/// What a reader limited to `max_chapter_index` finds in the contents: the sections one
+/// by one, and the pages they compose into unless each is simply a page of its own.
+fn contents(
+    book: &crate::beta_frozen::ReaderBook,
+    max_chapter_index: Option<i64>,
+) -> (Vec<BetaChapterSummary>, Option<Vec<ReaderPage>>) {
+    let summaries = book
+        .accessible(max_chapter_index)
+        .into_iter()
+        .map(|ch| BetaChapterSummary {
+            id: ch.id.clone(),
+            title: ch.title.clone(),
+            sort_order: ch.sort_order,
+        })
+        .collect();
+    let pages = book.structure.is_some().then(|| book.pages(max_chapter_index));
+    (summaries, pages)
+}
+
+/// `GET /api/books/{id}/reader`: the author's preview, exactly what a beta reader with
+/// no limit is shown of the book as it is now. Owner only; nothing is recorded.
+pub async fn preview_view(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path(book_id): Path<String>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &book_id, &user_id).await {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+    }
+    let book = match crate::beta_frozen::live_book(&state, &book_id).await {
+        Ok(Some(book)) => book,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
+        Err(e) => {
+            eprintln!("[preview] book:{book_id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "a chapter of this book could not be read" })),
+            );
+        }
+    };
+    let (chapters, pages) = contents(&book, None);
+    let view = BetaReaderView {
+        book_title: book.title,
+        book_description: book.description,
+        reader_name: "Preview".to_string(),
+        chapters,
+        font_settings: book.font_settings,
+        cover_image: book.cover_image,
+        last_chapter_id: None,
+        last_page: 0,
+        bookmarks: Vec::new(),
+        pages,
+    };
+    (StatusCode::OK, Json(json!(view)))
+}
+
+/// `GET /api/books/{id}/reader/pages/{section}`: one page of the preview, the one
+/// `section` is on.
+pub async fn preview_page(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path((book_id, section_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &book_id, &user_id).await {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+    }
+    let read = crate::beta_frozen::live_page(&state, &book_id, None, &section_id).await;
+    page_answer(read, |content| content)
+}
+
+/// `GET /api/beta/{token}/pages/{section}`: one page of the book, the one `section` is
+/// on, composed from the sections this reader may open.
+pub async fn reader_page(
+    State(state): State<AppState>,
+    Path((token, section_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let link = match link_by_token(&state, &token).await {
+        Some(l) => l,
+        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    };
+    if !link.bool("active").unwrap_or(false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
+    }
+    let book_id = link.string("book_id").unwrap_or_default();
+    let read = crate::beta_frozen::reader_page(
+        &state,
+        &book_id,
+        &link.string("uuid").unwrap_or_default(),
+        link.string("pinned_commit").as_deref(),
+        link.i64("max_chapter_index"),
+        &section_id,
+    )
+    .await;
+    page_answer(read, |content| images_for_reader(content, &book_id, &token))
+}
+
+/// Answer a page read, each section's text passed through `text`.
+fn page_answer(
+    read: Result<crate::beta_frozen::ReaderPageRead, String>,
+    text: impl Fn(String) -> String,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::beta_frozen::ReaderPageRead;
+    match read {
+        Ok(ReaderPageRead::Page(mut page)) => {
+            for section in &mut page.sections {
+                section.content = text(std::mem::take(&mut section.content));
+            }
+            (StatusCode::OK, Json(json!(page)))
+        }
+        Ok(ReaderPageRead::Unknown) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" })))
+        }
+        Ok(ReaderPageRead::Closed) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })))
+        }
+        Err(e) => {
+            eprintln!("[reader] {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "this chapter could not be read" })),
+            )
+        }
+    }
+}
+
+/// Point a book's image URLs at the token's copy, which a reader without the author's
+/// session can fetch.
+fn images_for_reader(content: String, book_id: &str, token: &str) -> String {
+    content.replace(
+        &format!("/api/books/{book_id}/images/"),
+        &format!("/api/beta/{token}/images/"),
+    )
 }
 
 /// Get a specific chapter for a beta reader.
@@ -464,10 +591,7 @@ pub async fn reader_chapter(
             }
 
             // Rewrite image URLs so beta readers can access them via their token
-            let content = ch.content.replace(
-                &format!("/api/books/{}/images/", book_id),
-                &format!("/api/beta/{}/images/", token),
-            );
+            let content = images_for_reader(ch.content, &book_id, &token);
             let chapter = Chapter {
                 id: ch.id,
                 book_id,
@@ -512,15 +636,10 @@ async fn reader_can_access_chapter(
 }
 
 /// Chapter count and unread count for a beta link, for the dashboard's shared
-/// shelf. Mirrors the accessible-chapter-list logic in `reader_view`: the
-/// chapters this link can actually reach, respecting `max_chapter_index` and
-/// `pinned_commit`.
-///
-/// `unread_count` is `chapter_count` minus (the 0-based index of
-/// `last_chapter_id` within that list, plus 1), clamped at 0. If
-/// `last_chapter_id` is absent *or* no longer resolves in the accessible list
-/// (deleted/renumbered chapter), everything is treated as unread rather than
-/// panicking or going negative.
+/// shelf: the pages this link can actually reach (respecting `max_chapter_index` and
+/// `pinned_commit`), a chapter with its scenes being one, and those after the page that
+/// holds `last_chapter_id` ([`plotweb_common::reader_chapter_counts`]). If that is
+/// absent or on no page any more (deleted, cut), everything is unread.
 async fn read_progress_for_link(
     state: &AppState,
     link: &crate::rhype::RhypeObject,
@@ -535,23 +654,9 @@ async fn read_progress_for_link(
     else {
         return (None, None);
     };
-    let accessible = book.accessible(max_chapter_index);
-
-    let chapter_count = accessible.len() as i64;
-    let last_chapter_id = link.string("last_chapter_id").filter(|cid| !cid.is_empty());
-
-    let unread_count = match last_chapter_id {
-        Some(cid) => match accessible.iter().position(|c| c.id == cid) {
-            // Read through index `idx` (0-based) → idx + 1 chapters read.
-            Some(idx) => (chapter_count - (idx as i64 + 1)).max(0),
-            // Stale/renumbered last_chapter_id that no longer resolves: fall
-            // back to "all unread" rather than guessing or going negative.
-            None => chapter_count,
-        },
-        None => chapter_count,
-    };
-
-    (Some(chapter_count), Some(unread_count))
+    let last = link.string("last_chapter_id").filter(|id| !id.is_empty());
+    let (total, unread) = reader_chapter_counts(&book.pages(max_chapter_index), last.as_deref());
+    (Some(total as i64), Some(unread as i64))
 }
 
 /// Update the reader's last-read position (auto last-page). Idempotent.

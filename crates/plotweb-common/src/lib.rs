@@ -452,9 +452,74 @@ pub struct BetaReaderView {
     pub last_page: i64,
     #[serde(default)]
     pub bookmarks: Vec<BetaBookmark>,
+    /// The manuscript composed into pages ([`tree::compose`]): chapters with their
+    /// scenes in them, title pages for parts. Absent when each entry of `chapters` is a
+    /// page of its own (a flat book, a copy pinned before pages existed) and from older
+    /// servers: read it as that, each section fetched from `…/chapters/{id}`. `chapters`
+    /// always stays the section list older readers open one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<ReaderPage>>,
 }
 
-/// A reader's saved bookmark (chapter + page in the paginated reader).
+/// One page of a manuscript as a reader turns through it: an entry of the contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPage {
+    /// The id of the section the page opens with.
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: tree::PageKind,
+    /// How many title pages it is listed under.
+    #[serde(default)]
+    pub depth: usize,
+    /// Every section on the page, in order, the first being `id`: where a bookmark, a
+    /// reading position or a comment (all kept by section) is found.
+    pub sections: Vec<String>,
+}
+
+/// A page's text (`GET /api/beta/{token}/pages/{id}`, `GET /api/books/{id}/reader/pages/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPageContent {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: tree::PageKind,
+    pub sections: Vec<ReaderPageSection>,
+}
+
+/// One section's text on a page. Feedback, marks and reading positions name its `id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPageSection {
+    pub id: String,
+    /// What comes before the text.
+    #[serde(default)]
+    pub opening: tree::Opening,
+    /// The section's title, only when `opening` shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The heading level of that title below the page's own (1: one level down).
+    #[serde(default)]
+    pub level: usize,
+    /// Stored content, as [`Chapter::content`].
+    pub content: String,
+}
+
+/// The pages that count as chapters (parts' title pages do not, unless there is nothing
+/// else), and how many of them come after the one holding section `last_read`; all of
+/// them when nothing was read or it is on no page.
+pub fn reader_chapter_counts(pages: &[ReaderPage], last_read: Option<&str>) -> (usize, usize) {
+    let any_text = pages.iter().any(|p| p.kind == tree::PageKind::Text);
+    let counts = |p: &&ReaderPage| !any_text || p.kind == tree::PageKind::Text;
+    let total = pages.iter().filter(counts).count();
+    let unread = last_read
+        .and_then(|id| pages.iter().position(|p| p.sections.iter().any(|s| s == id)))
+        .map_or(total, |at| pages[at + 1..].iter().filter(counts).count());
+    (total, unread)
+}
+
+/// A reader's saved bookmark (chapter + page in the paginated reader). `chapter_id` is
+/// the section at the top of the marked page and `page` counts from where that section
+/// starts, so it holds when the sections around it change.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BetaBookmark {
     pub id: String,
@@ -498,11 +563,11 @@ pub struct SharedBook {
     #[serde(default)]
     pub cover_image: Option<String>,
     /// Chapters this link can actually reach (respects `max_chapter_index` /
-    /// `pinned_commit`). `None` if it could not be computed.
+    /// `pinned_commit`), counted as the reader sees them: a chapter with its scenes is
+    /// one ([`reader_chapter_counts`]). `None` if it could not be computed.
     #[serde(default)]
     pub chapter_count: Option<i64>,
-    /// `chapter_count` minus how far into the accessible list `last_chapter_id`
-    /// reaches, clamped at 0. `None` if it could not be computed; everything is
+    /// How many of those come after the one the reader last had open. `None` if it could not be computed; everything is
     /// unread when there is no `last_chapter_id` yet.
     #[serde(default)]
     pub unread_count: Option<i64>,

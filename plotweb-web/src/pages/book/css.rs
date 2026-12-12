@@ -2649,7 +2649,9 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view .mv-stack-edit { display: flex; gap: 8px; align-items: center; }
 .manuscript-view .mv-input { flex: 1; max-width: 320px; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; }
 .manuscript-view .mv-hint { margin-top: 8px; font-size: 12px; color: var(--rinch-color-orange-7); }
-.manuscript-view .mv-radio { display: flex; gap: 6px; }
+.manuscript-view .mv-radio { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.manuscript-view .mv-switch { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+.manuscript-view .mv-switch > span { cursor: pointer; }
 .manuscript-view .mv-opt { padding: 5px 12px; border-radius: 14px; border: 1px solid var(--rinch-color-border); cursor: pointer; font-size: 13px; }
 .manuscript-view .mv-opt.on { border-color: var(--rinch-color-teal-6); background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
 .manuscript-view .mv-row { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid var(--pw-hairline); cursor: pointer; }

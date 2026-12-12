@@ -380,6 +380,38 @@ pub fn set_numbering(p: &mut Project, root: &str, numbering: Numbering) -> Resul
     Ok(())
 }
 
+/// The level that starts a new page for manuscript `root`'s readers: one of its stack's
+/// names, or `None` for the default ([`tree::page_level`]).
+pub fn set_page_level(p: &mut Project, root: &str, level: Option<&str>) -> Result<(), NativeError> {
+    if !p.tree().record(root).is_some_and(|r| r.kind == Kind::Manuscript) {
+        return Err(NativeError::Refused("not a manuscript".to_string()));
+    }
+    let mut meta = p.manuscripts().remove(&node(root)).unwrap_or_default();
+    if let Some(name) = level
+        && !meta.levels.iter().any(|l| l == name)
+    {
+        return Err(NativeError::Refused(format!("{name} is not in the level stack")));
+    }
+    if meta.page_level.as_deref() != level {
+        meta.page_level = level.map(str::to_string);
+        p.set_manuscript_meta(&node(root), &meta)?;
+    }
+    Ok(())
+}
+
+/// Whether manuscript `root`'s readers see the titles of what flows inside a page.
+pub fn set_show_titles(p: &mut Project, root: &str, show: bool) -> Result<(), NativeError> {
+    if !p.tree().record(root).is_some_and(|r| r.kind == Kind::Manuscript) {
+        return Err(NativeError::Refused("not a manuscript".to_string()));
+    }
+    let mut meta = p.manuscripts().remove(&node(root)).unwrap_or_default();
+    if meta.show_titles != show {
+        meta.show_titles = show;
+        p.set_manuscript_meta(&node(root), &meta)?;
+    }
+    Ok(())
+}
+
 /// The numbers of manuscript `root`'s nodes: every **included** node with a role and
 /// `numbered` set, counted per role in reading order, across the whole manuscript
 /// ([`Numbering::Continuous`]) or restarting under each parent ([`Numbering::PerParent`]).

@@ -16,6 +16,8 @@
 
 use rinch::prelude::NodeHandle;
 
+use crate::pages::reader_place::Span;
+
 /// The reader's body text size and line height (`.reader-content` in
 /// `READER_CSS`). Only a first guess at a paragraph's line pitch: [`line_pitch`]
 /// snaps it to the paragraph's measured height.
@@ -183,6 +185,28 @@ fn collect(parent: &NodeHandle, origin_y: f64, depth: usize, out: &mut Vec<FlowB
     }
 }
 
+/// The pages each section of the open chapter is on (its `.rd-section` wrappers, direct
+/// children of the column), given the column's `ranges`.
+pub fn section_spans(el: &NodeHandle, ranges: &[(f64, f64)]) -> Vec<Span> {
+    el.children()
+        .iter()
+        .filter(|c| c.get_attribute("data-section").is_some())
+        .map(|c| {
+            let (top, h) = c.get_layout_bounds().map_or((0.0, 0.0), |(_, y, _, h)| (y as f64, h as f64));
+            span_of(top, top + h, ranges)
+        })
+        .collect()
+}
+
+/// The pages the slice `[top, bottom)` of the column is on.
+pub fn span_of(top: f64, bottom: f64, ranges: &[(f64, f64)]) -> Span {
+    // A page starts where its first block does, so the last one starting at or above a
+    // point holds it.
+    let holding = |y: f64| ranges.iter().rposition(|r| r.0 <= y).unwrap_or(0) as i32;
+    let first = holding(top + EPS);
+    Span { first, last: holding((bottom - EPS).max(top + EPS)).max(first), empty: bottom - top <= EPS }
+}
+
 /// Show one page: clip `#reader-content` to the page's slice of the column and
 /// scroll it to the slice's top. `overflow: hidden` still scrolls when told to
 /// (as in a browser), and keeps the next page's first line out of view.
@@ -201,6 +225,15 @@ mod tests {
 
     fn text(top: f64, lines: usize, lh: f64) -> FlowBlock {
         FlowBlock { top, bottom: top + lines as f64 * lh, line: Some(lh) }
+    }
+
+    #[test]
+    fn sections_are_placed_on_the_pages_that_show_them() {
+        let pages = [(0.0, 90.0), (106.0, 196.0), (196.0, 250.0)];
+        assert_eq!(span_of(0.0, 90.0, &pages), Span { first: 0, last: 0, empty: false });
+        assert_eq!(span_of(106.0, 250.0, &pages), Span { first: 1, last: 2, empty: false });
+        assert_eq!(span_of(40.0, 196.0, &pages), Span { first: 0, last: 1, empty: false });
+        assert_eq!(span_of(106.0, 106.0, &pages), Span { first: 1, last: 1, empty: true });
     }
 
     #[test]

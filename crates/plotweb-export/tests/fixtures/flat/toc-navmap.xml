@@ -1,0 +1,21 @@
+<navMap>
+    <navPoint playOrder="1" id="navPoint-1">
+      <navLabel>
+       <text>One: Dawn</text>
+      </navLabel>
+      <content src="chapter_1.xhtml"/>
+    </navPoint>
+    <navPoint playOrder="2" id="navPoint-2">
+      <navLabel>
+       <text>Two</text>
+      </navLabel>
+      <content src="chapter_2.xhtml"/>
+    </navPoint>
+    <navPoint playOrder="3" id="navPoint-3">
+      <navLabel>
+       <text>Three &amp; last</text>
+      </navLabel>
+      <content src="chapter_3.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>

@@ -487,6 +487,11 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{id}", delete(routes::books::delete))
         .route("/api/books/{id}/word-counts", get(routes::books::word_counts))
         .route("/api/books/{id}/sections", get(routes::books::sections))
+        .route("/api/books/{id}/reader", get(routes::beta::preview_view))
+        .route(
+            "/api/books/{book_id}/reader/pages/{id}",
+            get(routes::beta::preview_page),
+        )
         .route("/api/books/{book_id}/chapters", get(routes::chapters::list))
         .route("/api/books/{book_id}/chapters", post(routes::chapters::create))
         .route(
@@ -585,6 +590,10 @@ pub fn api_router(state: AppState) -> Router {
         .route(
             "/api/beta/{token}/chapters/{id}",
             get(routes::beta::reader_chapter),
+        )
+        .route(
+            "/api/beta/{token}/pages/{id}",
+            get(routes::beta::reader_page),
         )
         .route(
             "/api/beta/{token}/feedback",

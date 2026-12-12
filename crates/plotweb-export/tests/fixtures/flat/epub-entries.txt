@@ -1,0 +1,11 @@
+META-INF/com.apple.ibooks.display-options.xml
+META-INF/container.xml
+OEBPS/chapter_1.xhtml
+OEBPS/chapter_2.xhtml
+OEBPS/chapter_3.xhtml
+OEBPS/chapter_4.xhtml
+OEBPS/content.opf
+OEBPS/nav.xhtml
+OEBPS/stylesheet.css
+OEBPS/toc.ncx
+mimetype
