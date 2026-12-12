@@ -5,17 +5,14 @@
 //! and an import wizard got the same centred dialog treatment. They're now
 //! three tiers:
 //!
-//! - **Tier 1 — in place.** Rename and Add-chapter no longer open anything;
-//!   they edit the chapters-pane row directly (`panes/chapters.rs`).
+//! - **Tier 1 — in place.** Naming and renaming no longer open anything;
+//!   they edit the binder row directly (`binder.rs`).
 //! - **Tier 2 — [`Dialog`](crate::components::dialog::Dialog).** Small,
-//!   centred, reserved for destructive/irreversible confirms: restore a
-//!   version, delete a chapter.
+//!   centred, reserved for confirms: restore a version. (Deleting something in the
+//!   binder asks nothing: it goes to the trash, with an Undo.)
 //! - **Tier 3 — [`Sheet`](crate::components::sheet::Sheet).** A right-hand
 //!   slide-over (bottom sheet under 768px) for long or multi-step work:
 //!   Import, Export, Book settings, Create/Edit beta link.
-//!
-//! Add Note keeps Tier 2's chrome but not its weight-class reasoning — the
-//! task was chrome-only, since Notes as a surface is being rebuilt later.
 //!
 //! Create/Edit beta link were ~95% identical, including duplicated one-off
 //! inline styles; `beta_link_sheet_fields` is now the one body both render,
@@ -109,30 +106,44 @@ fn beta_link_sheet_fields(
     }
 }
 
-/// Render the book page's overlays: two `Dialog`s (restore, delete-chapter),
-/// one chrome-only `Dialog` (add note), and four `Sheet`s (import, export,
-/// book settings, beta link — the last covering both create and edit).
+/// Open the import sheet, empty.
+pub(super) fn open_import(state: BookState) {
+    state.import_preview.set(Vec::new());
+    state.import_full_chapters.set(Vec::new());
+    state.import_error.set(None);
+    state.import_filename.set(String::new());
+    state.show_import_modal.set(true);
+}
+
+/// Open the export sheet with the whole manuscript chosen.
+pub(super) fn open_export(state: BookState, store: AppStore) {
+    let all = crate::local_book::export_choices(&state.bid_signal.get(), &store.chapters.get())
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    state.export_selected.set(all);
+    state.export_format.set("md");
+    state.export_error.set(None);
+    state.export_loading.set(false);
+    state.show_export_modal.set(true);
+}
+
+/// Render the book page's overlays: one `Dialog` (restore) and four `Sheet`s (import,
+/// export, book settings, beta link — the last covering both create and edit).
 ///
 /// Takes the handful of closures the overlays invoke on submit — everything
-/// else comes off `state`/`store`. `add_chapter`/`save_rename_chapter` moved
-/// to `panes::chapters` with Tier 1; this only keeps what still opens an
-/// overlay.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render<AN, SBS, CDC, ABL, UBL>(
+/// else comes off `state`/`store`.
+pub(super) fn render<SBS, ABL, UBL>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
     book_id: String,
-    add_note: AN,
     save_book_settings: SBS,
-    confirm_delete_chapter: CDC,
     add_beta_link: ABL,
     update_beta_link: UBL,
 ) -> NodeHandle
 where
-    AN: Fn() + 'static + Copy,
     SBS: Fn() + 'static + Copy,
-    CDC: Fn() + 'static + Copy,
     ABL: Fn() + 'static + Copy,
     UBL: Fn() + 'static + Copy,
 {
@@ -145,10 +156,6 @@ where
         history_preview_content,
         history_diff,
         active_pane,
-        delete_chapter_target,
-        show_note_modal,
-        new_note_title,
-        new_note_color,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -213,18 +220,14 @@ where
                 onconfirm: move || {
                     if let Some(oid) = show_restore_confirm.get() {
                         let bid = bid_signal.get();
-                        // A binder book (P7c) keeps the dialog open until the server
-                        // answers, and says there why a restore did not happen.
-                        let binder = crate::local_book::is_binder(&bid);
-                        if binder {
-                            if state.restore_busy.get() {
-                                return;
-                            }
-                            state.restore_busy.set(true);
-                            state.restore_error.set(None);
-                        } else {
-                            show_restore_confirm.set(None);
+                        // The dialog stays open until the server answers, and says there
+                        // why a restore did not happen.
+                        if state.restore_busy.get() {
+                            return;
                         }
+                        state.restore_busy.set(true);
+                        state.restore_error.set(None);
+                        let project = crate::local_book::is_project(&bid);
                         let bid_book = bid.clone();
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
@@ -233,37 +236,30 @@ where
                             &format!("/api/books/{}/history/{}/restore", bid, oid),
                             &serde_json::json!({}),
                             move |result| {
-                                if binder {
-                                    state.restore_busy.set(false);
-                                    match &result {
-                                        Ok(_) => show_restore_confirm.set(None),
-                                        Err(e) => {
-                                            state.restore_error.set(Some(restore_error_text(e)));
-                                            return;
-                                        }
-                                    }
-                                    crate::local_book::pull_soon(&bid_book);
+                                state.restore_busy.set(false);
+                                if let Err(e) = &result {
+                                    state.restore_error.set(Some(restore_error_text(e)));
+                                    return;
                                 }
-                                if result.is_ok() {
-                                    // Refresh book data
-                                    api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
-                                        if let Ok(book) = book_result {
-                                            store.current_book.set(Some(book));
-                                        }
-                                        // A binder book's snapshot is its included sections,
-                                        // nested ones too (`/chapters` is only the top level,
-                                        // and taking it would leave Find blind to nested text).
-                                        let list = if binder { "sections" } else { "chapters" };
-                                        if binder {
-                                            crate::local_book::refresh_word_counts(&bid_ch, store);
-                                        }
-                                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
-                                            if binder {
-                                                if let Ok(sections) = ch_result {
-                                                    crate::local_book::fresh_rest_sections(&bid_rest, sections);
-                                                    crate::local_book::pull_soon(&bid_rest);
-                                                }
-                                            } else if let Ok(chapters) = ch_result {
+                                show_restore_confirm.set(None);
+                                crate::local_book::pull_soon(&bid_book);
+                                // Refresh book data
+                                api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
+                                    if let Ok(book) = book_result {
+                                        store.current_book.set(Some(book));
+                                    }
+                                    // A project's list is its included sections, nested
+                                    // ones too (`/chapters` is only the top level, and
+                                    // taking it would leave Find blind to nested text).
+                                    let list = if project { "sections" } else { "chapters" };
+                                    if project {
+                                        crate::local_book::refresh_word_counts(&bid_ch, store);
+                                    }
+                                    api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                        if let Ok(chapters) = ch_result {
+                                            if project {
+                                                crate::local_book::fresh_rest_sections(&bid_rest, chapters);
+                                            } else {
                                                 // A restore is a fresh REST answer about which
                                                 // chapters exist, so the projection's snapshot
                                                 // takes it too — otherwise the next projection
@@ -271,19 +267,19 @@ where
                                                 crate::local_book::rest_chapters(&bid_rest, |ch| {
                                                     *ch = chapters.clone()
                                                 });
-                                                crate::local_book::pull_soon(&bid_rest);
                                                 store.chapters.set(chapters);
                                             }
-                                            // Refresh history
-                                            history.reload(&bid_hist);
-                                            history_preview_commit.set(None);
-                                            history_preview_chapters.set(Vec::new());
-                                            history_preview_content.set(None);
-                                            history_diff.set(None);
-                                            active_pane.set(BookPane::Chapters);
-                                        });
+                                            crate::local_book::pull_soon(&bid_rest);
+                                        }
+                                        // Refresh history
+                                        history.reload(&bid_hist);
+                                        history_preview_commit.set(None);
+                                        history_preview_chapters.set(Vec::new());
+                                        history_preview_content.set(None);
+                                        history_diff.set(None);
+                                        active_pane.set(BookPane::Chapters);
                                     });
-                                }
+                                });
                             },
                         );
                     }
@@ -294,73 +290,6 @@ where
                 }
                 if let Some(why) = state.restore_error.get() {
                     div { class: "restore-error", role: "alert", {why} }
-                }
-            }
-
-            // ── Tier 2 — Dialog: delete a chapter ───────────────────────
-            // Previously had no confirmation at all — one misclick removed a
-            // chapter outright. Matches the dashboard's book-delete confirm:
-            // names the thing, states the word count, "This cannot be undone."
-            Dialog {
-                opened_fn: move || delete_chapter_target.get().is_some(),
-                onclose: move || delete_chapter_target.set(None),
-                title: {move || {
-                    delete_chapter_target.get()
-                        .map(|(_, title, _)| format!("Delete \"{title}\"?"))
-                        .unwrap_or_default()
-                }},
-                danger: true,
-                confirm_label: "Delete",
-                onconfirm: confirm_delete_chapter,
-
-                div {
-                    {move || {
-                        delete_chapter_target.get()
-                            .map(|(_, _, wc)| format!("{} words.", super::panes::chapters::format_word_count_full(wc)))
-                            .unwrap_or_default()
-                    }}
-                }
-                span { class: "pw-dialog-warning", "This cannot be undone." }
-            }
-
-            // ── Tier 2 — Dialog (chrome only): Add Note ─────────────────
-            // Notes as a surface is being rebuilt later — this keeps its
-            // current behaviour and adopts Dialog's chrome, nothing else.
-            Dialog {
-                opened_fn: move || show_note_modal.get(),
-                onclose: move || show_note_modal.set(false),
-                title: "Add Note",
-                confirm_label: "Add",
-                onconfirm: add_note,
-
-                TextInput {
-                    label: "Note Title",
-                    placeholder: "Enter note title",
-                    value_fn: move || new_note_title.get(),
-                    oninput: move |v: String| new_note_title.set(v),
-                    onsubmit: add_note,
-                }
-                Space { h: "sm" }
-                Text { size: "sm", weight: "500", "Color" }
-                Space { h: "xs" }
-                div { class: "note-color-picker",
-                    for color in ["teal", "blue", "violet", "pink", "red", "orange", "yellow", "green", "gray"] {
-                        div {
-                            key: color,
-                            class: {
-                                let c = color.to_string();
-                                move || if new_note_color.get() == c { "note-color-dot selected" } else { "note-color-dot" }
-                            },
-                            style: {
-                                let c = color.to_string();
-                                move || format!("background: var(--rinch-color-{}-6);", c)
-                            },
-                            onclick: {
-                                let c = color.to_string();
-                                move || new_note_color.set(c.clone())
-                            },
-                        }
-                    }
                 }
             }
 
@@ -652,6 +581,10 @@ where
                         Button {
                             onclick: move || {
                                 let bid = bid_signal.get();
+                                if !crate::local_book::can_edit(&bid) {
+                                    import_error.set(Some(crate::local_project::READ_ONLY_NOTICE.to_string()));
+                                    return;
+                                }
                                 let file = match import_file.get() {
                                     Some(f) => f,
                                     None => return,
@@ -759,7 +692,7 @@ where
                 Space { h: "xs" }
                 div {
                     style: "max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;",
-                    // A binder book offers its top-level sections: a nested scene goes
+                    // Its top-level sections: a nested scene goes
                     // with its chapter (the server's export selects by part).
                     for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get()) {
                         Checkbox {
@@ -854,7 +787,7 @@ where
     }
 }
 
-/// What a binder book's restore dialog says when the server did not restore (P7c): the
+/// What the restore dialog says when the server did not restore (P7c): the
 /// server's own words for a refusal (409: a version this project cannot take, or a
 /// conflict), and a plain line for anything else.
 pub(super) fn restore_error_text(e: &crate::api::ApiError) -> String {

@@ -412,6 +412,9 @@ fn claim_surface(kind: BodyKind, doc_id: &str) {
 /// Bind `kind`'s surface to no document and make its editor read-only: a node with no
 /// text of its own (phase P, P7b). The previous document's session is detached and
 /// dropped, so nothing typed or delivered reaches it; the next attach undoes this.
+///
+/// Also what a book whose structure is not open here shows ([`structure_is_open`]): the
+/// text the server sent, with no document behind it.
 fn hold_read_only(kind: BodyKind, handle: &EditorHandle) {
     claim_surface(kind, "");
     handle.stop_collaboration();
@@ -538,6 +541,15 @@ async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
 
 // ── Public entry point wired from book.rs ────────────────────────────────────
 
+/// Whether this device knows which body document each of `book_id`'s nodes names: its
+/// `book:` document or its project is open. While it is opening, or when the project
+/// could not be fetched, the id-derived guess can be wrong (a nested scene, a chapter
+/// cut to the notes), and an attach would keep this text under another node's document.
+fn structure_is_open(book_id: &str) -> bool {
+    use crate::local_book::Structure;
+    matches!(crate::local_book::structure_of(book_id), Some(Structure::Book | Structure::Project))
+}
+
 /// Attach local-first persistence to `handle` for chapter `chapter_id` (its body
 /// document as the book's structure names it: `crate::local_project::body_to_open`), seeding
 /// from `seed_content` (the REST-fetched chapter body) when no local document
@@ -559,12 +571,16 @@ pub fn attach_chapter(
     // with no text of its own opens read-only, nothing persisted (the server refuses its
     // text too).
     use crate::local_project::BodyOpen;
+    if !structure_is_open(&book_id) {
+        hold_read_only(BodyKind::Chapter, &handle);
+        return;
+    }
     let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
         BodyOpen::Named(doc) | BodyOpen::NameOnSave(doc) => doc,
         BodyOpen::NoText => {
             hold_read_only(BodyKind::Chapter, &handle);
-            // A binder book says so in the editor, with an "Add text" (P7c).
-            if !crate::local_book::is_binder(&book_id) {
+            // The binder says so in the editor, with an "Add text" (P7c).
+            if !crate::local_book::can_edit(&book_id) {
                 crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
             }
             return;
@@ -572,7 +588,10 @@ pub fn attach_chapter(
     };
     // The author opened something with text: the no-text line is about something else.
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
-    handle.set_read_only(false);
+    // A book without a binder (P7d) is read, not written: its body document is attached
+    // all the same, so what this device holds is what is shown, and text typed here in
+    // an earlier session is still delivered.
+    handle.set_read_only(!crate::local_book::can_edit(&book_id));
     claim_surface(BodyKind::Chapter, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
@@ -1776,6 +1795,11 @@ pub fn attach_note(
     // `note:{id}` here and is given that name when text is first written into it
     // (`name_pending`); it syncs from then on.
     use crate::local_project::BodyOpen;
+    if !structure_is_open(&book_id) {
+        drop_unwritten_names();
+        hold_read_only(BodyKind::Note, &handle);
+        return;
+    }
     match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
         BodyOpen::Named(doc) => {
             drop_unwritten_names();
@@ -1795,7 +1819,7 @@ pub fn attach_note(
 fn attach_note_body(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
     STRANDED.with(|s| s.borrow_mut().remove(&doc_id));
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
-    handle.set_read_only(false);
+    handle.set_read_only(!crate::local_book::can_edit(&book_id));
     claim_surface(BodyKind::Note, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Note).await {

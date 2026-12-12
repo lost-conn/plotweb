@@ -62,20 +62,24 @@ fn spellchecked_editor() -> EditorHandle {
     // Distinct `PluginKey`s, so neither displaces the other, and a decoration
     // from each over the same word lands as one span carrying both classes.
     crate::find::plugin::register(&handle);
+    // And the empty-editor prompt, for the same reason: its first non-empty text is what
+    // installs it. Nothing shows until `book_page` gives it a text to show.
+    handle.set_placeholder(CONTAINER_PLACEHOLDER);
+    handle.set_placeholder("");
     handle
 }
+
+/// What a container's empty editor says: its body is optional, and comes before what it
+/// contains.
+pub(super) const CONTAINER_PLACEHOLDER: &str =
+    "Text before what this contains: an epigraph, an introduction (optional)";
 
 #[derive(Clone, Copy)]
 pub(super) struct BookState {
     // ── Book / chapter editor state ─────────────────────────────
     pub active_pane: Signal<BookPane>,
-    pub chapters_collapsed: Signal<bool>,
     pub chapter_title: Signal<String>,
     pub save_status: Signal<&'static str>,
-    /// The author-facing half of a save that didn't fully land: the status indicator is
-    /// four words in a header, which is not enough to notice that writing is not being
-    /// stored. Set from the server's receipt; cleared by the next clean save.
-    pub save_alert: Signal<Option<String>>,
     pub editor_word_count: Signal<u64>,
     /// The chapter id whose content is currently loaded in the editor model. `None`
     /// during the fetch window of a chapter switch — save-on-leave / autosave only
@@ -157,40 +161,24 @@ pub(super) struct BookState {
 
     pub bid_signal: Signal<String>,
 
-    // ── Chapter inline rename / add (Tier 1 — no overlay) ────────
-    /// The chapter row currently in its inline rename state (title becomes a
-    /// text field in place), or `None` when no row is being renamed.
-    pub editing_chapter_id: Signal<Option<String>>,
-    /// Draft text for whichever row is being edited — the rename row above, or
-    /// the empty draft row appended by "Add chapter" (see `pending_new_chapter`).
-    pub editing_chapter_title: Signal<String>,
-    /// Set the instant "Add chapter" is clicked: the chapters pane appends one
-    /// empty row and focuses its title field instead of opening a dialog to ask
-    /// for a title. Cleared once that row commits (Enter/blur) or is cancelled
-    /// (Escape, which discards the still-uncreated chapter entirely).
-    pub pending_new_chapter: Signal<bool>,
-    /// Inline chapter title save timer
-    pub chapter_title_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
-    /// The chapter targeted by the Tier-2 delete confirm dialog — (id, title,
-    /// word count), or `None` when it's closed. Mirrors the dashboard's book
-    /// delete confirm (`pages/dashboard.rs`'s `delete_target`).
-    pub delete_chapter_target: Signal<Option<(String, String, u64)>>,
+    // ── Opening the book (`plain_list`, P7d) ─────────────────────
+    /// Nothing in this book can be changed here: its binder is not on screen (still
+    /// opening, or the book has none). Starts true, so nothing is editable before the
+    /// book's structure is known. A signal of its own, not a read of `AppStore::binder`,
+    /// because an editor drawn under that would be redrawn by every change to the tree.
+    pub read_only: Signal<bool>,
+    /// The server did not send the book or its chapters.
+    pub load_failed: Signal<bool>,
+    /// The book has been opening for longer than `plain_list::SLOW_MS`.
+    pub load_slow: Signal<bool>,
+    /// The server did not send the notes (the list says so rather than "No notes").
+    pub notes_failed: Signal<bool>,
 
-    // ── Chapters pane: drag-to-reorder + the `⋯` overflow menu ──────
-    /// The chapter id currently being dragged, `None` when no drag is active.
-    /// Mirrors `dragging_note_id` (see `panes/notes.rs`) — same native-drag
-    /// approach, applied to a flat list instead of a tree.
-    pub dragging_chapter_id: Signal<Option<String>>,
-    /// Row index the dragged chapter would land on if dropped now.
-    pub chapter_drop_target: Signal<Option<usize>>,
-    /// Whether the chapters pane header's `⋯` (Import/Export) menu is open.
-    pub show_chapters_menu: Signal<bool>,
+    /// The inline chapter title's save timer.
+    pub chapter_title_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
 
     // ── Typography state ─────────────────────────────────────────
     pub font_settings: Signal<FontSettings>,
-    /// Debounce handle for font-settings saves, written by the reactive Typography
-    /// picker (cross-platform — see `font_picker` / `save_font_settings`).
-    pub font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
     /// What the last typography save came to (`panes::calendar::status_text`).
     pub font_status: Signal<Option<String>>,
     /// Which font slot's dropdown is currently open ("" = none). Shared across the
@@ -246,10 +234,6 @@ pub(super) struct BookState {
     pub export_error: Signal<Option<String>>,
 
     // ── Notes state ───────────────────────────────────────────────
-    pub show_note_modal: Signal<bool>,
-    pub new_note_title: Signal<String>,
-    pub new_note_parent_id: Signal<Option<String>>,
-    pub new_note_color: Signal<String>,
     pub note_save_status: Signal<&'static str>,
     pub note_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
     pub note_editor_title: Signal<String>,
@@ -271,13 +255,6 @@ pub(super) struct BookState {
     /// The document handle `caret_anchor` needs, captured from the render scope — an
     /// event handler has no render scope of its own to ask.
     pub sigil_doc: Signal<Option<crate::pages::editor_utils::DocRef>>,
-    /// Which notes view is on screen. Card 5 adds the timeline beside the tree.
-    ///
-    /// This and the two below sit here — on the page's state, *above* the view switcher
-    /// — rather than inside the notes surface, which is the whole reason the switcher
-    /// can be a re-render instead of a navigation: changing view keeps the narrowing and
-    /// the selected note (`design/04-notes-wireframes.html`, "Placement and the phone").
-    pub notes_view: Signal<super::panes::notes::NotesView>,
     // ── Time and the calendar (notes card 4) ────────────────────
     /// The note whose time is open for editing in the facet strip. An id rather than a
     /// flag, so opening another note closes the editor by no longer matching.
@@ -297,28 +274,27 @@ pub(super) struct BookState {
     /// The span rule's save state, beside the calendar's.
     pub span_rule_status: Signal<Option<String>>,
     /// Where the calendar screen's back arrow goes: the note it was opened from, or the
-    /// notes surface.
+    /// timeline.
     pub calendar_return: Signal<BookPane>,
+    /// Where the note editor's back arrow goes: the timeline if the note was opened from
+    /// there, else the manuscript.
+    pub note_return: Signal<BookPane>,
     /// The shared filter: chips cycling off / must / any of / without, applied
     /// identically by every notes view. See [`super::notes_filter`].
     pub notes_filter: Signal<super::notes_filter::Filter>,
-    /// The note the tree is highlighting. Distinct from `BookPane::NoteEditor`'s id: a
-    /// selection survives leaving the editor, and card 5's timeline highlights the same
-    /// note without opening it.
+    /// The note the timeline is highlighting. Distinct from `BookPane::NoteEditor`'s id: a
+    /// selection survives leaving the editor.
     pub notes_selected: Signal<Option<String>>,
-    pub dragging_note_id: Signal<Option<String>>,
-    pub drop_target: Signal<Option<(Option<String>, usize)>>,
-    /// Floating drag ghost, positioned from ondragmove (see `panes::notes`).
+    /// Floating drag ghost, positioned from ondragmove (see `panes::timeline`).
     pub ghost_visible: Signal<bool>,
     pub ghost_pos: Signal<(f32, f32)>,
     pub ghost_label: Signal<String>,
     pub ghost_color: Signal<String>,
     // ── The timeline (notes card 5) ─────────────────────────────
     /// How the entity lanes are stacked. Here rather than in the timeline so it survives
-    /// switching to the tree and back, like the filter.
+    /// leaving it and coming back, like the filter.
     pub timeline_order: Signal<super::timeline_layout::LaneOrder>,
-    /// The holding-rail note being dragged onto the line. Separate from
-    /// `dragging_note_id`, which the tree's drop zones answer to.
+    /// The holding-rail note being dragged onto the line.
     pub timeline_dragging: Signal<Option<String>>,
     /// Where on the plot a drag is hovering, as a fraction of its width — what a drop
     /// turns into a date. `None` off the plot.
@@ -383,10 +359,8 @@ impl BookState {
     pub fn new(book_id: &str) -> Self {
         Self {
             active_pane: Signal::new(BookPane::Chapters),
-            chapters_collapsed: Signal::new(false),
             chapter_title: Signal::new(String::new()),
             save_status: Signal::new("saved"),
-            save_alert: Signal::new(None),
             editor_word_count: Signal::new(0),
             loaded_chapter_id: Signal::new(None),
             chapter_dirty: Signal::new(false),
@@ -415,18 +389,14 @@ impl BookState {
 
             bid_signal: Signal::new(book_id.to_string()),
 
-            editing_chapter_id: Signal::new(None),
-            editing_chapter_title: Signal::new(String::new()),
-            pending_new_chapter: Signal::new(false),
-            chapter_title_save_timer_id: Signal::new(None),
-            delete_chapter_target: Signal::new(None),
+            read_only: Signal::new(true),
+            load_failed: Signal::new(false),
+            load_slow: Signal::new(false),
+            notes_failed: Signal::new(false),
 
-            dragging_chapter_id: Signal::new(None),
-            chapter_drop_target: Signal::new(None),
-            show_chapters_menu: Signal::new(false),
+            chapter_title_save_timer_id: Signal::new(None),
 
             font_settings: Signal::new(FontSettings::default()),
-            font_save_timer_id: Signal::new(None),
             font_status: Signal::new(None),
             open_slot: Signal::new(""),
 
@@ -467,10 +437,6 @@ impl BookState {
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
 
-            show_note_modal: Signal::new(false),
-            new_note_title: Signal::new(String::new()),
-            new_note_parent_id: Signal::new(None),
-            new_note_color: Signal::new("teal".to_string()),
             note_save_status: Signal::new("saved"),
             note_save_timer_id: Signal::new(None),
             note_editor_title: Signal::new(String::new()),
@@ -481,7 +447,6 @@ impl BookState {
             sigil_rows: Signal::new(Vec::new()),
             sigil_highlight: Signal::new(0),
             sigil_doc: Signal::new(None),
-            notes_view: Signal::new(super::panes::notes::NotesView::Tree),
             time_editing: Signal::new(None),
             time_draft: Signal::new(String::new()),
             time_error: Signal::new(None),
@@ -490,7 +455,8 @@ impl BookState {
             calendar_row_ids: Signal::new(Vec::new()),
             calendar_status: Signal::new(None),
             span_rule_status: Signal::new(None),
-            calendar_return: Signal::new(BookPane::Notes),
+            calendar_return: Signal::new(BookPane::Timeline),
+            note_return: Signal::new(BookPane::Chapters),
             notes_filter: Signal::new(super::notes_filter::Filter::default()),
             notes_selected: Signal::new(None),
             timeline_order: Signal::new(Default::default()),
@@ -501,8 +467,6 @@ impl BookState {
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
             ribbon_refusal: Signal::new(None),
-            dragging_note_id: Signal::new(None),
-            drop_target: Signal::new(None),
             ghost_visible: Signal::new(false),
             ghost_pos: Signal::new((0.0, 0.0)),
             ghost_label: Signal::new(String::new()),

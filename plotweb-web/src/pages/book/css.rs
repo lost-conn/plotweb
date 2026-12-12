@@ -1,4 +1,4 @@
-//! CSS for the book workspace: typography settings, notes tree, and overall layout.
+//! CSS for the book workspace: typography settings, the binder, and overall layout.
 //! Extracted verbatim from the pre-split `book.rs` — no visual changes.
 
 /// CSS for the typography settings section.
@@ -189,35 +189,8 @@ pub(super) const NOTES_CSS: &str = r#"
     flex-shrink: 0;
 }
 
-/* ── View switcher ──
-   Tree and Timeline: two renderings of the same filtered, selected notes. */
-.notes-views {
-    display: flex;
-    gap: var(--pw-space-md);
-    padding: var(--pw-space-sm) var(--pw-space-lg) 0 var(--pw-space-lg);
-    border-bottom: 1px solid var(--pw-hairline);
-    flex-shrink: 0;
-}
-.notes-viewtab {
-    font-size: var(--pw-text-sm);
-    color: var(--rinch-color-dimmed);
-    padding: 0 0 6px 0;
-    margin-bottom: -1px;
-    border-bottom: 2px solid transparent;
-    cursor: pointer;
-    transition: color var(--pw-dur-fast) var(--pw-ease);
-}
-.notes-viewtab:hover {
-    color: var(--rinch-color-text);
-}
-.notes-viewtab.is-on {
-    color: var(--rinch-color-text);
-    border-bottom-color: var(--rinch-color-teal-6);
-}
-
 /* ── Filter bar ──
-   Shared by every notes view, which is why it is a sibling of the tree rather
-   than part of it. A chip cycles off -> must -> any of -> without -> off. */
+   The binder's Notes and the timeline share it. A chip cycles off -> must -> any of -> without -> off. */
 .notes-filter {
     display: flex;
     flex-direction: column;
@@ -288,143 +261,11 @@ pub(super) const NOTES_CSS: &str = r#"
     color: var(--rinch-color-dimmed);
 }
 
-/* ── The outline ── */
-.notes-tree {
-    display: flex;
-    flex-direction: column;
-    padding: var(--pw-space-xs) var(--pw-space-lg) var(--pw-space-2xl) var(--pw-space-lg);
-}
 .notes-empty {
     display: flex;
     align-items: center;
     justify-content: center;
     padding: var(--pw-space-2xl) var(--pw-space-lg);
-}
-.note-branch {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-}
-.note-row {
-    display: flex;
-    align-items: center;
-    gap: var(--pw-space-3xs);
-    border-radius: var(--pw-radius-sm);
-    min-width: 0;
-}
-.note-row:hover {
-    background: var(--pw-hairline);
-}
-.note-row.is-selected {
-    background: var(--pw-hairline);
-}
-.note-row.is-selected .note-card-title {
-    font-weight: 600;
-}
-/* Shown only because something below it matched: a path to a result, not a
-   result. Dimmed rather than dropped, or a match filed three levels down would
-   take its ancestors off the screen with it. */
-.note-row.is-muted {
-    opacity: 0.45;
-}
-.note-twist {
-    width: 16px;
-    flex: none;
-    align-self: stretch;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 9px;
-    line-height: 1;
-    color: var(--rinch-color-placeholder);
-    cursor: pointer;
-}
-.note-card {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: var(--pw-space-xs);
-    padding: 6px var(--pw-space-2xs);
-    cursor: pointer;
-    border-radius: var(--pw-radius-sm);
-}
-.note-glyph {
-    width: 14px;
-    flex: none;
-    text-align: center;
-    font-size: 11px;
-    line-height: 1;
-    color: var(--note-color, var(--rinch-color-teal-6));
-}
-.note-glyph.is-lore {
-    color: var(--rinch-color-placeholder);
-}
-.note-card-title {
-    flex: 1;
-    min-width: 0;
-    font-size: var(--pw-text-md);
-    color: var(--rinch-color-text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.note-when {
-    flex: none;
-    margin-left: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: var(--pw-text-2xs);
-    font-variant-numeric: tabular-nums;
-    color: var(--rinch-color-dimmed);
-    /* An invented calendar writes longer dates than a bare year ("yr 1206, dry,
-       day 12, bell 9"), so the gutter gives way before the title does. The full
-       reading stays in the row's tooltip and the note's facet strip. */
-    max-width: 45%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.note-row-actions {
-    display: flex;
-    gap: 2px;
-    flex: none;
-    opacity: 0;
-    transition: opacity var(--pw-dur-fast) var(--pw-ease);
-}
-.note-row:hover .note-row-actions {
-    opacity: 1;
-}
-.note-children {
-    display: flex;
-    flex-direction: column;
-    margin-left: 15px;
-    padding-left: var(--pw-space-xs);
-    border-left: 1px solid var(--pw-hairline);
-    min-width: 0;
-}
-/* The gap opens instantly. It used to grow over 100ms, which on the old 48px+
-   cards was decoration and on these ~35px rows is a moving target: every row
-   below the cursor slides down while you are aiming at one, and a third of a
-   row is all the difference between "insert before" and "nest inside". */
-.note-drop-zone {
-    height: 0;
-    border-radius: 2px;
-    transition: background 0.1s;
-    flex-shrink: 0;
-}
-.note-drop-zone.visible {
-    height: 8px;
-}
-.note-drop-zone.active {
-    height: 8px;
-    background: var(--rinch-color-teal-6);
-}
-.note-card.dragging {
-    opacity: 0.4;
-    pointer-events: none;
-}
-.note-card.drop-child {
-    box-shadow: inset 0 0 0 1px var(--rinch-color-teal-6);
 }
 .note-editor-pane {
     display: flex;
@@ -742,34 +583,14 @@ pub(super) const NOTES_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 
-/* ── Phone ──
-   The outline is already vertical, so nothing has to change shape: only the
-   page gutter shrinks, and the row actions stop being hover-only. */
+/* ── Phone ── */
 @media (max-width: 768px) {
     .notes-pane-header,
-    .notes-views,
     .notes-filter {
         padding-left: var(--pw-space-md);
         padding-right: var(--pw-space-md);
     }
-    .notes-tree {
-        padding-left: var(--pw-space-md);
-        padding-right: var(--pw-space-md);
-    }
-    .note-children {
-        margin-left: 10px;
-    }
-    .note-row-actions {
-        opacity: 1;
-    }
 }
-/* Coarse pointers (touch) can't hover — always reveal the row actions. */
-@media (hover: none) {
-    .note-row-actions {
-        opacity: 1;
-    }
-}
-
 /* ── Time and the calendar (notes card 4) ─────────────────────────────────
    The time field opens under the facet strip, in the flow of the note rather
    than over it; the calendar is a pane of its own, one card per unit. */
@@ -979,9 +800,6 @@ pub(super) const NOTES_CSS: &str = r#"
 @media (max-width: 420px) {
     .cal-row-fields {
         grid-template-columns: minmax(0, 1fr);
-    }
-    .note-when {
-        max-width: 38%;
     }
 }
 
@@ -1467,7 +1285,7 @@ pub(super) const NOTES_CSS: &str = r#"
     border-color: var(--rinch-color-teal-6);
 }
 /* Drawn only because it contains a match — the tree's "path to a result" rule,
-   applied here exactly as `.note-row.is-muted` and `.tl-event.is-muted` apply it. */
+   applied here exactly as `.is-muted .brow` and `.tl-event.is-muted` apply it. */
 .spine-card.is-muted {
     opacity: 0.5;
 }
@@ -1600,10 +1418,8 @@ pub(super) const NOTES_CSS: &str = r#"
 /// CSS for the book workspace layout.
 ///
 /// Stage 4b (`design/02-screens.html` `#chapters`): content up, tools down.
-/// The sidebar's `.ws-*` classes are the mockup's own names; `.sidebar-*`
-/// class names on the DOM nodes themselves predate this pass and are kept so
-/// this diff doesn't also have to touch every call site that toggles
-/// `.active`/`.open`.
+/// The sidebar's `.ws-*` classes are the mockup's own names. What it lists is the
+/// binder, styled by [`BINDER_CSS`].
 pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .book-workspace {
     display: flex;
@@ -1611,8 +1427,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 }
 
 .book-sidebar {
-    width: 250px;
-    min-width: 250px;
+    width: 276px;
+    min-width: 276px;
     background: var(--pw-color-deep);
     border-right: 1px solid var(--rinch-color-border);
     display: flex;
@@ -1660,67 +1476,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-placeholder);
     margin-top: 2px;
-}
-
-.book-sidebar-nav {
-    flex: 1;
-    overflow-y: auto;
-    padding: var(--pw-space-2xs) var(--pw-space-2xs) var(--pw-space-xs);
-}
-
-.sidebar-chapter-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    padding: var(--pw-space-3xs) 0 var(--pw-space-2xs);
-}
-
-.sidebar-chapter-item {
-    display: flex;
-    align-items: center;
-    gap: var(--pw-space-xs);
-    padding: 6px var(--pw-space-xs);
-    border-radius: var(--pw-radius-sm);
-    cursor: pointer;
-    font-size: var(--pw-text-sm);
-    color: var(--rinch-color-dimmed);
-    position: relative;
-    transition: background var(--pw-dur-fast) var(--pw-ease), color var(--pw-dur-fast) var(--pw-ease);
-}
-
-.sidebar-chapter-item:hover {
-    background: var(--pw-hairline);
-    color: var(--rinch-color-text);
-}
-
-.sidebar-chapter-item.active {
-    background: var(--pw-hairline);
-    color: var(--rinch-color-text);
-}
-
-.sidebar-chapter-item.active::before {
-    content: '';
-    position: absolute;
-    left: -6px;
-    top: 6px;
-    bottom: 6px;
-    width: 2px;
-    background: var(--rinch-color-teal-6);
-    border-radius: 0 2px 2px 0;
-}
-
-.sidebar-chapter-name {
-    flex: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.sidebar-chapter-wc {
-    font-size: var(--pw-text-2xs);
-    color: var(--rinch-color-placeholder);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
 }
 
 /* ── Tools footer strip ──────────────────────────────── */
@@ -1823,7 +1578,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
             opacity var(--pw-dur-slow) var(--pw-ease);
     }
     .book-sidebar > div {
-        min-width: 250px;
+        min-width: 276px;
         flex-shrink: 0;
     }
     .book-workspace.is-writing .book-sidebar {
@@ -1835,119 +1590,14 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     }
 }
 
-/* ── Chapters pane: hairline rows, not cards ─────────── */
+/* ── The manuscript view, typography, calendar: one centred column ── */
 
 .chapters-pane {
     max-width: var(--pw-pane-max);
     margin: 0 auto;
 }
 
-.chapters-menu {
-    display: flex;
-    flex-direction: column;
-    min-width: 140px;
-}
-
-.chapters-menu-item {
-    display: flex;
-    align-items: center;
-    gap: var(--pw-space-xs);
-    font: inherit;
-    font-size: var(--pw-text-sm);
-    background: transparent;
-    border: none;
-    border-radius: var(--pw-radius-sm);
-    padding: 7px var(--pw-space-sm);
-    color: var(--rinch-color-text);
-    cursor: pointer;
-    text-align: left;
-    transition: background var(--pw-dur-fast) var(--pw-ease);
-}
-
-.chapters-menu-item:hover {
-    background: var(--pw-hairline);
-}
-
-.chapter-rows {
-    display: flex;
-    flex-direction: column;
-}
-
-.crow {
-    display: flex;
-    align-items: center;
-    gap: var(--pw-space-sm);
-    padding: 11px var(--pw-space-xs);
-    border-bottom: 1px solid var(--pw-hairline);
-    cursor: pointer;
-    position: relative;
-}
-
-.crow:hover {
-    background: var(--pw-hairline);
-}
-
-.crow.dragging {
-    opacity: 0.4;
-}
-
-.crow.drop-target {
-    box-shadow: inset 0 2px 0 var(--rinch-color-teal-6);
-}
-
-.crow .grip {
-    color: var(--rinch-color-placeholder);
-    cursor: grab;
-    opacity: 0;
-    display: flex;
-    transition: opacity var(--pw-dur-fast) var(--pw-ease);
-}
-
-.crow:hover .grip {
-    opacity: 1;
-}
-
-.crow .n {
-    width: 22px;
-    font-size: var(--pw-text-xs);
-    color: var(--rinch-color-placeholder);
-    font-variant-numeric: tabular-nums;
-    text-align: right;
-    flex-shrink: 0;
-}
-
-.crow .t {
-    flex: 1;
-    font-size: var(--pw-text-md);
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.crow .m {
-    font-size: var(--pw-text-xs);
-    color: var(--rinch-color-dimmed);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-}
-
-.crow .acts {
-    display: flex;
-    gap: 2px;
-    opacity: 0;
-    flex-shrink: 0;
-    transition: opacity var(--pw-dur-fast) var(--pw-ease);
-}
-
-.crow:hover .acts {
-    opacity: 1;
-}
-
-/* Tier 1 (design/01-language.html#overlays): the chapter row's title cell
-   in its inline-edit state — rename, or the draft row from "Add chapter".
-   Same box as the static `.crow .t` span so the row doesn't reflow when it
-   switches between the two. */
+/* A binder row's title while it is being named or renamed. */
 .crow-edit-input {
     font: inherit;
     color: inherit;
@@ -1983,15 +1633,22 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 }
 
 @media (max-width: 768px) {
+    /* A bottom sheet over the open document (phase P, P7c), opened from the topbar's
+       menu button. */
     .book-sidebar {
         display: none;
         position: fixed;
-        top: 0;
         left: 0;
+        right: 0;
         bottom: 0;
         z-index: 200;
-        width: 280px;
-        min-width: 280px;
+        width: 100%;
+        min-width: 100%;
+        height: 72%;
+        border-radius: 18px 18px 0 0;
+        border-right: none;
+        border-top: 1px solid var(--rinch-color-border);
+        box-shadow: 0 -8px 30px rgba(0, 0, 0, .3);
     }
     .book-sidebar.open {
         display: flex;
@@ -2534,9 +2191,8 @@ pub(super) const FIND_CSS: &str = r#"
 "#;
 
 /// The binder (phase P, P7c; mockup `design/06-projects-mockup.html` `.binder`, `.row`,
-/// `.sheet`). Only a binder book's sidebar carries `.binder-on`.
+/// `.sheet`), and the plain list of a book that has none (`plain_list`).
 pub(super) const BINDER_CSS: &str = r#"
-.book-sidebar.binder-on { width: 276px; min-width: 276px; }
 .binder { flex: 1; overflow-y: auto; padding: 4px 4px 8px; position: relative; }
 .bsec {
     display: flex; align-items: center; gap: 6px;
@@ -2561,6 +2217,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .brow-wrap.da { box-shadow: inset 0 -2px 0 var(--rinch-color-teal-6); }
 .brow-wrap.di { background: var(--rinch-color-teal-light, rgba(32,201,151,.18)); outline: 1px solid var(--rinch-color-teal-6); }
 .brow-wrap.ex .brow { opacity: .55; font-style: italic; }
+.is-muted .brow { opacity: .55; }
 .brow-wrap.ex .bico { border: 1px dashed currentColor; border-radius: 3px; }
 .brow-wrap.gone .brow { opacity: .6; }
 .brow-wrap.ms .btitle { font-family: var(--pw-font-display); font-size: var(--pw-text-md, 15px); }
@@ -2665,22 +2322,43 @@ pub(super) const BINDER_CSS: &str = r#"
 .history-aside-text { white-space: pre-wrap; font-size: 13px; margin-top: 6px; max-height: 240px; overflow-y: auto; user-select: text; }
 .restore-error { margin-top: 10px; font-size: 13px; color: var(--rinch-color-red-6); }
 
+.chapters-pane-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.chapters-pane-actions { display: flex; gap: 4px; flex-shrink: 0; }
+
+/* A book without a binder (`plain_list`): what it holds, to read. */
+.plain-list { flex: 1; overflow-y: auto; padding: 4px 4px 8px; }
+.plain-opening { padding: 14px 12px; font-size: 13px; color: var(--rinch-color-placeholder); }
+.plain-why {
+    margin: 8px 6px 4px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+    border: 1px solid var(--rinch-color-border); color: var(--rinch-color-text);
+}
+.plain-row {
+    padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.plain-row:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
+.plain-row.sel { background: var(--pw-selected, rgba(32,201,151,.14)); }
+.plain-notice {
+    margin-top: 12px; padding: 12px 14px; border-radius: 8px; font-size: 14px; line-height: 1.5;
+    border: 1px solid var(--rinch-color-border);
+}
+.plain-notice-title { font-weight: 600; margin-bottom: 4px; }
+.plain-actions { margin-top: 14px; }
+.editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
+.note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
+/* Nothing to write with where nothing can be written. */
+.book-workspace.is-read-only .editor-layout .toolbar,
+.book-workspace.is-read-only .note-edit-tools { display: none; }
+
 .sheet-grab { display: none; }
 
-/* Phone: the binder is a bottom sheet over the open document (§1.1), opened from the
-   topbar's menu button, which on any other book opens the drawer. */
 @media (max-width: 768px) {
-    .book-sidebar.binder-on {
-        top: auto; bottom: 0; left: 0; right: 0; width: 100%; min-width: 100%;
-        height: 72%; border-radius: 18px 18px 0 0; border-right: none;
-        border-top: 1px solid var(--rinch-color-border);
-        box-shadow: 0 -8px 30px rgba(0,0,0,.3);
-    }
-    .book-sidebar.binder-on .sheet-grab {
+    .sheet-grab {
         display: block; width: 40px; height: 4px; border-radius: 2px; margin: 8px auto 2px;
         background: var(--rinch-color-border); flex-shrink: 0;
     }
-    .book-sidebar.binder-on .ws-tools { padding-bottom: env(safe-area-inset-bottom, 0); }
+    .ws-tools { padding-bottom: env(safe-area-inset-bottom, 0); }
+    .plain-row { padding-top: 10px; padding-bottom: 10px; font-size: 15px; }
     .brow { height: 40px; font-size: 15px; }
     .brow-wrap { min-height: 40px; }
     .bmore { width: 36px; height: 36px; }

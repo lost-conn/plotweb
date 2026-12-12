@@ -1,7 +1,9 @@
 //! Save-on-leave for every prose surface in the book workspace.
 //!
 //! Both editors autosave on a debounce (3s for a chapter, 800ms for a note), so at any
-//! moment up to that much typing exists only in the editor model. Whatever ends the
+//! moment up to that much typing is not settled: the note's title, colour and links are
+//! not in the project yet, and the chapter's word count is behind. (The prose itself is in
+//! its own document, edit by edit; see `crate::local_store`.) Whatever ends the
 //! editing session — a sidebar entry, a back arrow, opening another document, signing
 //! out — has to write that pending text out *before* it changes `active_pane`, because
 //! both debounce callbacks check the pane and skip the save once it has moved on. Miss
@@ -43,15 +45,6 @@ use super::stall;
 use super::state::BookState;
 use super::BookPane;
 
-/// Whether this book's bodies travel by sync rather than by this PUT.
-///
-/// Mirrors `book_page`'s `sends_body_content`, inverted: a cut-over book's canonical
-/// document is the source of truth and a whole-state PUT could only be a stale duplicate
-/// of the ops sync already sent.
-fn cut_over(store: AppStore) -> bool {
-    store.current_book.get().map(|b| b.cutover).unwrap_or(false)
-}
-
 /// Decide whether `target` may be written from the shared editor model, and if so mark
 /// the surface clean. Returns `true` exactly when the caller should go on to write.
 ///
@@ -87,12 +80,12 @@ fn claim_write(loaded: Signal<Option<String>>, dirty: Signal<bool>, target: &str
 pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
     match state.active_pane.get() {
         BookPane::Editor(id) => flush_chapter(state, store, id),
-        BookPane::NoteEditor(id) => flush_note(state, store, id),
+        BookPane::NoteEditor(id) => flush_note(state, id),
         _ => {}
     }
 }
 
-/// The chapter half — PR #62's `flush_editor_if_active`, plus the dirty guard that
+/// The chapter half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that
 /// `do_switch_chapter_inner` already applied to the very same save-on-leave write.
 fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     if let Some(h) = state.auto_save_timer_id.get() {
@@ -100,7 +93,7 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
         state.auto_save_timer_id.set(None);
     }
     // Step 2.5, between "may this be written" and "write it": *can* it be written?
-    // In a cut-over book the PUT below carries no body, so with sync stalled this
+    // Sync alone carries the body, so with sync stalled this
     // would report a save that persisted nothing. Asked before `claim_write` so the
     // surface stays dirty — this is exactly the "a refused write never marks the
     // surface clean" rule the module header is about, applied to a new refusal.
@@ -115,10 +108,6 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     if !claim_write(state.loaded_chapter_id, state.chapter_dirty, &chapter_id) {
         return;
     }
-    let Some(content) = crate::pages::editor_utils::editor_content_json(&state.chapter_handle.get())
-    else {
-        return;
-    };
     // The debounced count may not have fired for the last few edits; the list must
     // not keep the pre-edit number after the author leaves.
     panes::chapters::record_chapter_word_count(
@@ -127,18 +116,9 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
         &chapter_id,
         crate::pages::editor_utils::editor_word_count(&state.chapter_handle.get()),
     );
-    state.save_status.set("saving");
-    panes::chapters::save_chapter_body(
-        format!(
-            "/api/books/{}/chapters/{}",
-            state.bid_signal.get(),
-            chapter_id
-        ),
-        content,
-        cut_over(store),
-        state.save_status,
-        state.save_alert,
-    );
+    // Every edit is already in the body's own document on this device, which sync
+    // carries: there is nothing else to send.
+    state.save_status.set("saved");
 }
 
 /// The title and colour a note save writes: each only if it is not what the note was
@@ -159,7 +139,7 @@ fn heading_edits(
 /// straight through), so the timer path and the leave path cannot drift apart: there is
 /// one place that decides whether a note may be written, and one place that clears
 /// `note_dirty`.
-fn flush_note(state: BookState, store: AppStore, note_id: String) {
+fn flush_note(state: BookState, note_id: String) {
     if let Some(h) = state.note_save_timer_id.get() {
         rinch_core::clear_timeout(h);
         state.note_save_timer_id.set(None);
@@ -186,16 +166,18 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
     let (title_edit, color_edit) =
         heading_edits(&state.note_heading_saved.get(), &title_val, color_val.as_deref());
-    let meta = crate::local_book::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
-    // And the link index derived from the body just serialized. It lives in the `book:`
-    // doc so the timeline can be drawn without opening every note, and it is refreshed
+    let meta = crate::local_project::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
+    // And the link index derived from the body just serialized. It lives in the
+    // project so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
-    let links = crate::local_book::note_links(&bid, &note_id, &content);
-    // A project-backed book's native writes (phase P, P7b) are the save; say only what
-    // they came to.
+    let links = crate::local_project::note_links(&bid, &note_id, &content);
+    // These native writes (phase P, P7b) are the save; say only what they came to.
     use crate::local_project::NoteSave;
     match meta.and(links) {
-        NoteSave::Saved => state.note_heading_saved.set((title_val.clone(), color_val.clone())),
+        NoteSave::Saved => {
+            state.note_heading_saved.set((title_val, color_val));
+            state.note_save_status.set("saved");
+        }
         // The project has not loaded here yet (`Structure::Waiting`, which lasts the
         // session): nothing failed and nothing could be written. The save is kept on
         // this device and made when the book is next opened with its project
@@ -209,32 +191,18 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
                 crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content },
             );
             state.note_save_status.set("queued");
-            return;
         }
         // Refused: nothing written; stays dirty for the next save.
         NoteSave::Refused => {
             state.note_dirty.set(true);
             state.note_save_status.set("error");
-            return;
         }
         // The text could not be given its body name: it is kept as a rescued copy, not
         // in the note, and the editor is held read-only. Nothing more to save here.
         NoteSave::Stranded => {
             state.note_save_status.set("stranded");
-            return;
         }
     }
-
-    state.note_save_status.set("saving");
-    panes::note_editor::save_note_body(
-        format!("/api/books/{}/notes/{}", bid, note_id),
-        title_val,
-        content,
-        color_val,
-        cut_over(store),
-        state.note_save_status,
-        state.save_alert,
-    );
 }
 
 /// `claim_write` is the whole of the fix that can be tested without a browser: the two

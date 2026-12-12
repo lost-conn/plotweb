@@ -1,8 +1,9 @@
 //! The manuscript view (phase P, P7c; `docs/phase-p7-binder.md` §1.1, §1.3): what a
-//! click on a binder book's manuscript row opens, the chapters pane grown up. Title,
+//! click on the binder's manuscript row opens. Title,
 //! words, how many of each role, the **level stack** and the numbering rule (both the
 //! author's, decision 1: nothing rewrites them), how readers see it in pages (§10), and
-//! the top level as a list. Shown in place of the chapters pane (`BookPane::Chapters`) when the binder is on.
+//! the top level as a list, with Import and Export. It is what `BookPane::Chapters` shows
+//! (without a binder, `plain_list`'s page is).
 
 use rinch::prelude::*;
 
@@ -99,6 +100,10 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             div { class: "chapters-pane manuscript-view",
                 div { class: "chapters-pane-header",
                     Title { order: 3, {move || title()} }
+                    div { class: "chapters-pane-actions",
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state), "Import" }
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_export(state, store), "Export" }
+                    }
                 }
                 div { class: "mv-stats",
                     span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }

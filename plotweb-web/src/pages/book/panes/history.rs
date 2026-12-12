@@ -238,9 +238,9 @@ fn render_history_commit(
                                         }
                                     },
                                 );
-                                // A binder book (P7c) also shows what a restore kept
+                                // A project (P7c) also shows what a restore kept
                                 // aside: the checkpoint taken just before it.
-                                if crate::local_book::is_binder(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
+                                if crate::local_book::is_project(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
                                     let cp = oid2.clone();
                                     api::get::<Vec<AsidePassage>>(
                                         &format!("/api/books/{}/history/{}/aside", bid2, oid2),

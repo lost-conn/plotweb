@@ -38,16 +38,16 @@
 //! inline chapter/note **title field** is a plain text control bound to the title
 //! `Map` — it is not part of any rich-text CRDT.
 //!
-//! # Read vs mutate (dual-write)
+//! # Read vs mutate
 //!
 //! - **Read:** [`enter`] seeds the doc from REST (first open) or loads the local doc
 //!   (subsequent opens), then *projects* it back into the existing [`AppStore`]
 //!   signals — so the sidebar chapter list, titles, and notes tree render from the
 //!   local doc. On divergence, the **local doc wins** the projection.
-//! - **Mutate:** every structural edit ([`sync_chapters`], [`sync_notes`],
-//!   [`note_meta`]) applies to the local doc immediately and persists it, **beside**
-//!   the untouched REST calls in `book.rs` (dual-write). The `AppStore` signals stay
-//!   the render source; they are now fed from the doc (falling back to the REST seed).
+//! - **Mutate:** nothing here writes a `book:` document any more (phase P, P7d). It was
+//!   the old sidebar's write path; the binder edits a project, and a book that has no
+//!   binder opens read-only ([`can_edit`]). Work an older build left in this device's
+//!   copy is still synced, and replayed into the project (`crate::replay`).
 //!
 //! # Project-backed books (phase P, P3)
 //!
@@ -62,7 +62,8 @@
 //! change with the relink, under every P1 rule), never a legacy edit, so it works on a
 //! book that is not flat too; the shadow is then rebuilt from the project. A refused
 //! edit leaves the project untouched and says so ([`AppStore::structure_notice`]) —
-//! never silently. `with_book`'s `book:`-shaped writes are a no-op for an open project.
+//! never silently. A book whose binder is not on (`Book::binder`) is refused too: it
+//! opens read-only, whichever document it lives in ([`can_edit`]).
 //! The legacy adapter is left to the replay and to a 409's rescue, whose input is a
 //! legacy diff. The old local `book:` document is not touched in project mode: it is
 //! the record the legacy replay (`crate::replay`) reads.
@@ -81,7 +82,7 @@ use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc};
 
 use plotweb_common::{Book, Chapter, Note, NoteTree};
 use plotweb_crdt::project::{Project, apply_legacy_edit, legacy_view};
-use plotweb_crdt::{BookStructure, book_doc_from_structure, materialize_book_structure};
+use plotweb_crdt::{BookStructure, book_doc_from_structure};
 
 use crate::local_store::{DocStore, spawn};
 use crate::store::AppStore;
@@ -209,7 +210,7 @@ enum Mode {
 
 /// Which document an open book's structure lives in (`None`: that book is not open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Structure {
+pub enum Structure {
     Book,
     Project,
     Waiting,
@@ -401,96 +402,6 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
     })
 }
 
-/// Record a typography change in the book document.
-///
-/// Font settings used to reach only REST: the `book:` document took them once, when it
-/// was seeded, and never again. So the two copies parted company the moment an author
-/// touched the typography panel — which is exactly what the phase-D shadow pass
-/// reported on two production books, and would have ridden into cutover as the
-/// structure document became authoritative.
-pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSettings) -> bool {
-    // A project-backed book: a native write to its project (phase P, P7b).
-    if is_project(book_id) {
-        return crate::local_project::set_font_settings(book_id, font_settings);
-    }
-    let json = serde_json::to_string(font_settings).unwrap_or_else(|_| "{}".to_string());
-    with_book(book_id, |doc| {
-        let Some(meta) = get_obj(doc, &ROOT, "meta") else {
-            return;
-        };
-        let _ = doc.put(&meta, "font_settings", json);
-    });
-    true
-}
-
-/// Record a calendar change in the book document — the same dual-write, for the same
-/// reason, as [`set_font_settings`]. `None` returns the book to the default calendar,
-/// which the document says by holding no `calendar` at all.
-pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) -> bool {
-    if is_project(book_id) {
-        return crate::local_project::set_calendar(book_id, calendar);
-    }
-    let json = calendar.and_then(|c| serde_json::to_string(c).ok());
-    with_book(book_id, |doc| {
-        let Some(meta) = get_obj(doc, &ROOT, "meta") else {
-            return;
-        };
-        match json {
-            Some(json) => put_if_changed(doc, &meta, "calendar", &json),
-            None => {
-                if doc.get(&meta, "calendar").ok().flatten().is_some() {
-                    let _ = doc.delete(&meta, "calendar");
-                }
-            }
-        }
-    });
-    true
-}
-
-/// Record the book's span rule (notes card 6) in the book document — the calendar's
-/// dual-write, for the calendar's reason. `None` returns the book to the default
-/// (auto-fit), which the document says by holding no `span_rule` at all.
-pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) -> bool {
-    if is_project(book_id) {
-        return crate::local_project::set_span_rule(book_id, rule);
-    }
-    with_book(book_id, |doc| {
-        let Some(meta) = get_obj(doc, &ROOT, "meta") else {
-            return;
-        };
-        match rule {
-            Some(rule) => put_if_changed(doc, &meta, "span_rule", rule.as_str()),
-            None => {
-                if doc.get(&meta, "span_rule").ok().flatten().is_some() {
-                    let _ = doc.delete(&meta, "span_rule");
-                }
-            }
-        }
-    });
-    true
-}
-
-/// Replace the snapshot of what REST last said about each note's facets.
-///
-/// Call it wherever a fresh note list arrives **from REST** — never with `store.notes`,
-/// which is this module's own projection output (see [`BookState::rest_facets`]).
-/// No-op unless that book is open.
-pub fn rest_notes(book_id: &str, notes: &[Note]) {
-    BOOK.with(|b| {
-        let mut slot = b.borrow_mut();
-        let Some(state) = slot.as_mut() else { return };
-        if state.book_id != book_id {
-            return;
-        }
-        // A project is the whole truth about its notes: a facet it does not hold is
-        // cleared, never filled in from REST (see `resolve_facets`).
-        if !matches!(state.mode, Mode::Book) {
-            return;
-        }
-        state.rest_facets = facets_of(notes);
-    });
-}
-
 /// Edit the REST chapter snapshot the projection reads.
 ///
 /// Every local change to *which chapters exist* — create, import, delete — belongs here
@@ -530,65 +441,6 @@ pub fn record_word_count(book_id: &str, chapter: &Chapter, count: u64) {
     });
 }
 
-/// Run `f` against the open book's doc iff it matches `book_id`, then persist the
-/// resulting full snapshot. No-op if no matching book is open (REST still persists).
-fn with_book(book_id: &str, f: impl FnOnce(&mut AutoCommit)) {
-    let outcome = BOOK.with(|b| {
-        let mut slot = b.borrow_mut();
-        let Some(state) = slot.as_mut() else { return Edit::NotOpen };
-        if state.book_id != book_id {
-            return Edit::NotOpen;
-        }
-        match &mut state.mode {
-            Mode::Book => {
-                f(&mut state.doc);
-                let bytes = state.doc.save();
-                state.persister.persist(bytes);
-                Edit::Landed
-            }
-            // Never through the legacy adapter (phase P, P7b): every write to a project is a
-            // native operation (`crate::local_project`). A `book:`-shaped write that arrives
-            // here anyway is a REST answer for a book that has since switched to its project
-            // (the server holds that write, and the project brings it): nothing to do.
-            Mode::Project(_) => {
-                log::info!("local-first project: {book_id}: a book-shaped write after the switch; the project carries it");
-                Edit::Unchanged
-            }
-            Mode::Waiting => {
-                state.doc = shadow_from(
-                    &materialize_book_structure(&state.doc.save()).unwrap_or_default(),
-                );
-                Edit::Refused(
-                    "This project has moved to a new format and has not finished loading on this \
-                     device; connect to the internet and reload before changing its chapters \
-                     or notes."
-                        .to_string(),
-                )
-            }
-        }
-    });
-    match outcome {
-        Edit::NotOpen | Edit::Unchanged => {}
-        // Local change → push it soon (debounced; no-op unless sync is enabled).
-        Edit::Landed => crate::sync::nudge(book_id, true),
-        Edit::Refused(why) => {
-            notice(why);
-            // Put the view back: the page already showed the change optimistically.
-            if let Some(store) = VIEW.with(|v| *v.borrow()) {
-                project(store);
-            }
-        }
-    }
-}
-
-/// How a structure edit went.
-enum Edit {
-    NotOpen,
-    Unchanged,
-    Landed,
-    Refused(String),
-}
-
 // ── Project mode: native writes (phase P, P7b) ───────────────────────────────
 
 /// How a native write to the open project went ([`edit_native`]).
@@ -597,6 +449,8 @@ pub(crate) enum Native<T> {
     NotOpen,
     /// Project-backed, but the project has not loaded on this device.
     Waiting,
+    /// The book has no binder here ([`can_edit`]), so it is read-only. Nothing written.
+    ReadOnly,
     /// Made (`changed`: anything was written), persisted and queued for sync.
     Landed { value: T, changed: bool },
     /// Not made; nothing was written.
@@ -608,17 +462,23 @@ pub(crate) enum Native<T> {
 /// project is persisted, the shadow rebuilt from it, sync nudged, and the view
 /// re-projected once the write is durable here ([`on_settled`]: a visible change must
 /// not race a reload). A refusal re-projects too, so an optimistic change the page
-/// already showed is put back. The caller decides what to say (see
+/// already showed is put back. A book without a binder is refused here, the one place
+/// every structure write goes through. The caller decides what to say (see
 /// `crate::local_project`).
 pub(crate) fn edit_native<T>(
     book_id: &str,
     op: impl FnOnce(&mut Project) -> Result<T, plotweb_crdt::project::native::NativeError>,
 ) -> Native<T> {
+    // Asked before the borrow below: `is_binder` reads the page's store.
+    let read_only = !is_binder(book_id);
     let outcome = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id) else {
             return Native::NotOpen;
         };
+        if read_only && matches!(state.mode, Mode::Project(_)) {
+            return Native::ReadOnly;
+        }
         let project = match &mut state.mode {
             Mode::Project(project) => project,
             Mode::Waiting => return Native::Waiting,
@@ -645,7 +505,7 @@ pub(crate) fn edit_native<T>(
                 on_settled(book_id, move || project(store));
             }
         }
-        Native::Refused(_) | Native::Waiting => {
+        Native::Refused(_) | Native::Waiting | Native::ReadOnly => {
             if let Some(store) = store {
                 project(store);
             }
@@ -1132,8 +992,8 @@ pub(crate) fn apply_to_project(
 /// Run `f` once the open book's most recently queued local-doc write has settled,
 /// or immediately if no matching book is open to wait on.
 ///
-/// The reload race this closes: `sync_chapters` / `sync_notes` / `note_meta` queue
-/// their publish and return before it lands (it's a real IndexedDB round trip on
+/// The reload race this closes: a structure write ([`edit_native`]) queues
+/// its publish and returns before it lands (it's a real IndexedDB round trip on
 /// web), so a caller that flips a DOM-visible `AppStore` signal right after them —
 /// the optimistic swap — is racing an immediate page reload. Lose that race and the
 /// reload's [`enter`] loads the *previous* generation; because the local doc wins
@@ -1173,6 +1033,7 @@ pub fn enter(
     VIEW.with(|v| *v.borrow_mut() = Some(store));
     store.structure_notice.set(None);
     store.binder.set(None);
+    store.opened.set(None);
     let doc_id = format!("book:{book_id}");
     // Before anything is registered: whether this book is cut over is what decides
     // whether sync carries it, and this REST payload is the server's answer.
@@ -1501,6 +1362,21 @@ pub(crate) fn switch_to_project(book_id: &str) {
         collapsed: Vec::new(),
     });
     enter_project(book_id.to_string(), chapters, (book, notes, tree), store);
+    // The book as it was loaded knew no project, so it says nothing about a binder: ask
+    // again, or it would stay read-only until a reload.
+    load_tree_extras(book_id, store);
+    let bid = book_id.to_string();
+    crate::api::get::<Book>(&format!("/api/books/{book_id}"), move |r| {
+        if let Ok(fresh) = r
+            && fresh.model.is_project()
+            && store.current_book.get().is_some_and(|b| b.id == bid)
+        {
+            store.current_book.set(Some(fresh));
+            if open_project_id().as_deref() == Some(bid.as_str()) {
+                project(store);
+            }
+        }
+    });
 }
 
 /// Build a fresh `book:` doc from REST data and publish its first snapshot.
@@ -1633,7 +1509,7 @@ fn write_notes(doc: &mut AutoCommit, notes_obj: &ObjId, notes: &[Note], tree: &N
 /// the list is not evidence of anything newer:
 ///
 /// - The document is where this device's own facet writes land first
-///   ([`note_facets`]). If the REST write beside one failed, the list simply has not
+///   ([`crate::local_project::note_facets`]). If the REST write beside one failed, the list simply has not
 ///   heard of it, and on a cut-over book sync will still carry it to the server — so
 ///   letting the list delete it here would destroy the only copy. This was a real
 ///   data-loss path before card 4: a list fetched by any tree edit (create, move,
@@ -1705,95 +1581,7 @@ fn write_note_facets(doc: &mut AutoCommit, notes_obj: &ObjId, notes: &[Note]) {
 /// without resurrecting a span somebody cleared.
 const FACET_TOMBSTONE: &str = "null";
 
-// ── Mutations (dual-write; called beside the existing REST PUTs) ─────────────
-
-/// Sync chapter **order** (the `chapters` List) and **titles** (the `chapter_titles`
-/// Map) from the current chapter list. Covers create / delete / reorder / rename.
-pub fn sync_chapters(book_id: &str, chapters: &[Chapter]) {
-    let ids: Vec<String> = chapters.iter().map(|c| c.id.clone()).collect();
-    with_book(book_id, |doc| {
-        let chs = ensure_obj(doc, &ROOT, "chapters", ObjType::List);
-        set_list(doc, &chs, &ids);
-        let titles = ensure_obj(doc, &ROOT, "chapter_titles", ObjType::Map);
-        retain_keys(doc, &titles, &ids);
-        for c in chapters {
-            put_if_changed(doc, &titles, c.id.as_str(), c.title.as_str());
-        }
-    });
-}
-
-/// Full lossless sync of the notes sub-object (structure + titles + colors +
-/// collapse). Covers create / delete / move / nest / reorder / collapse whenever a
-/// full note list + tree is on hand.
-pub fn sync_notes(book_id: &str, notes: &[Note], tree: &NoteTree) {
-    with_book(book_id, |doc| {
-        let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
-        write_notes(doc, &notes_obj, notes, tree);
-    });
-}
-
-/// Targeted rename / recolor: put into the note `titles` / `colors` Maps without
-/// touching structure. Used by the note-editor save path (which has no fresh full
-/// note list).
-///
-/// What it came to (a project-backed book's native write can be refused, or wait for
-/// the project to load).
-pub(crate) fn note_meta(
-    book_id: &str,
-    note_id: &str,
-    title: Option<&str>,
-    color: Option<&str>,
-) -> crate::local_project::NoteSave {
-    if is_project(book_id) {
-        return crate::local_project::note_meta(book_id, note_id, title, color);
-    }
-    with_book(book_id, |doc| {
-        let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
-        if let Some(t) = title {
-            let titles = ensure_obj(doc, &notes_obj, "titles", ObjType::Map);
-            let _ = doc.put(&titles, note_id, t);
-        }
-        if let Some(c) = color {
-            let colors = ensure_obj(doc, &notes_obj, "colors", ObjType::Map);
-            let _ = doc.put(&colors, note_id, c);
-        }
-    });
-    crate::local_project::NoteSave::Saved
-}
-
-/// Refresh one note's link index from the body just saved.
-///
-/// Called beside the REST save rather than derived on read, and derived from the body
-/// in hand rather than from the note list, because this device is the only one that has
-/// the new text yet: on a cut-over book the server's copy arrives through sync, and
-/// until it does a server-side derivation would rebuild the index from the previous
-/// draft.
-///
-/// An empty index is written as a **removal** — a note whose last `$ref` was deleted has
-/// no edges, and leaving the old entry would keep a character in a scene they were
-/// written out of.
-///
-/// What it came to (see [`note_meta`]; also `Stranded` for a bodiless note's text that
-/// could not be given its body name).
-pub(crate) fn note_links(book_id: &str, note_id: &str, content: &str) -> crate::local_project::NoteSave {
-    if is_project(book_id) {
-        return crate::local_project::note_links(book_id, note_id, content);
-    }
-    let links = plotweb_common::extract_note_links_in(content, &link_index(book_id));
-    with_book(book_id, |doc| {
-        let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
-        let links_obj = ensure_obj(doc, &notes_obj, "links", ObjType::Map);
-        match serde_json::to_string(&links) {
-            Ok(json) if !links.is_empty() => put_if_changed(doc, &links_obj, note_id, &json),
-            _ => {
-                if doc.get(&links_obj, note_id).ok().flatten().is_some() {
-                    let _ = doc.delete(&links_obj, note_id);
-                }
-            }
-        }
-    });
-    crate::local_project::NoteSave::Saved
-}
+// ── The link index ──────────────────────────────────────────────────────────
 
 /// The titles a `@` or `$` in this book can name, read out of the open document.
 ///
@@ -1823,35 +1611,9 @@ pub fn link_index(book_id: &str) -> plotweb_common::LinkIndex {
     index
 }
 
-/// Targeted facet write for one note: span, relative constraint, entity mark and
-/// containment in time, as a patch. `None` leaves the stored value alone; `Some(None)`
-/// clears it.
-///
-/// `event_parent` is written exactly as given and is never derived from spans
-/// overlapping — see `plotweb_common::Note::event_parent`. Setting it does not touch
-/// the note's place in `root_order` / `children`, and moving it in the tree does not
-/// touch this.
-pub fn note_facets(
-    book_id: &str,
-    note_id: &str,
-    span: Option<Option<plotweb_common::TimeSpan>>,
-    relative: Option<Option<plotweb_common::RelativeTime>>,
-    is_entity: Option<bool>,
-    event_parent: Option<Option<String>>,
-    pinned: Option<bool>,
-) {
-    if is_project(book_id) {
-        let facets = plotweb_crdt::project::native::FacetPatch { span, relative, is_entity, event_parent, pinned };
-        crate::local_project::note_facets(book_id, note_id, facets);
-        return;
-    }
-    with_book(book_id, |doc| {
-        write_facets(doc, note_id, span, relative, is_entity, event_parent, pinned);
-    });
-}
-
-/// The document half of [`note_facets`], apart from the open-book plumbing so it can be
-/// tested on the host.
+/// A facet write as a `book:` document takes it (the server's, and older builds'): what
+/// [`resolve_facets`] is tested against.
+#[cfg(test)]
 fn write_facets(
     doc: &mut AutoCommit,
     note_id: &str,
@@ -1905,11 +1667,11 @@ fn write_facets(
 
 /// Project the open book's doc into the chapter + note signals.
 pub fn project(store: AppStore) {
-    if project_binder(store) {
+    if project_tree(store) {
         project_notes(store);
         // The note list only ever grows above (a REST record or one learned from the
-        // tree); on a binder book a note moved into a manuscript stops being a note, so
-        // the list keeps exactly the notes tree's nodes (the filter's count reads it).
+        // tree); a note moved into a manuscript stops being a note, so the list keeps
+        // exactly the notes tree's nodes (the filter's count reads it).
         let in_tree: std::collections::HashSet<String> = store
             .note_tree
             .get()
@@ -1918,13 +1680,16 @@ pub fn project(store: AppStore) {
         if store.notes.with(|ns| ns.iter().any(|n| !in_tree.contains(&n.id))) {
             store.notes.update(|ns| ns.retain(|n| in_tree.contains(&n.id)));
         }
-        return;
+    } else {
+        if store.binder.with(|b| b.is_some()) {
+            store.binder.set(None);
+        }
+        project_chapters(store);
+        project_notes(store);
     }
-    if store.binder.with(|b| b.is_some()) {
-        store.binder.set(None);
-    }
-    project_chapters(store);
-    project_notes(store);
+    let opened = BOOK.with(|b| b.borrow().as_ref().map(|s| s.book_id.clone()))
+        .and_then(|id| structure_of(&id).map(|structure| (id, structure)));
+    store.opened.set(opened);
 }
 
 /// Whether `book_id` is the open book and its binder is switched on (phase P, P7c;
@@ -1935,20 +1700,26 @@ pub(crate) fn is_binder(book_id: &str) -> bool {
         .is_some_and(|b| b.id == book_id && b.binder == Some(true))
 }
 
-/// A binder book's projections (phase P, P7c; `docs/phase-p7-binder.md` §2.1):
-/// `store.binder` from the project's tree, and `store.chapters` = the manuscripts'
+/// Whether the author can change `book_id` here: its binder is on and its project is
+/// open on this device. Anything else (the server has no binder for it, it is served
+/// from its `book:` document, its project has not loaded) opens read-only, with its
+/// text readable and a notice (`pages::book::plain_list`; phase P, P7d).
+pub(crate) fn can_edit(book_id: &str) -> bool {
+    structure_of(book_id) == Some(Structure::Project) && is_binder(book_id)
+}
+
+/// A project's projections (phase P, P7c; `docs/phase-p7-binder.md` §2.1):
+/// `store.binder` from its tree (only if its binder is on), and `store.chapters` = the manuscripts'
 /// **included sections** in reading order (nested scenes too, excluded and cut ones
 /// not), which Find, the sidebar total and the export list read. Each keeps the text
 /// and counts REST last gave it (`/sections` at entry). `false` (nothing written) for
-/// any other book.
-fn project_binder(store: AppStore) -> bool {
+/// a book that is not open as a project.
+fn project_tree(store: AppStore) -> bool {
     BOOK.with(|b| {
         let slot = b.borrow();
         let Some(state) = slot.as_ref() else { return false };
         let Mode::Project(project) = &state.mode else { return false };
-        if !store.current_book.get().is_some_and(|b| b.id == state.book_id && b.binder == Some(true)) {
-            return false;
-        }
+        let on = store.current_book.get().is_some_and(|b| b.id == state.book_id && b.binder == Some(true));
         let view = crate::binder_model::build(project);
         let tree = project.tree();
         let by_id: HashMap<&str, &Chapter> = state.rest.iter().map(|c| (c.id.as_str(), c)).collect();
@@ -1978,8 +1749,9 @@ fn project_binder(store: AppStore) -> bool {
         if store.chapters.with(|c| *c != out) {
             store.chapters.set(out);
         }
-        if store.binder.with(|b| b.as_ref() != Some(&view)) {
-            store.binder.set(Some(view));
+        let view = on.then_some(view);
+        if store.binder.with(|b| *b != view) {
+            store.binder.set(view);
         }
         true
     })
@@ -1987,11 +1759,7 @@ fn project_binder(store: AppStore) -> bool {
 
 /// Node `id` of the open project as a chapter row, for the chapter editor to open when
 /// neither the server nor `store.chapters` has it yet (made here, or cut to the notes).
-/// Binder books only: every other book opens what REST serves.
 pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
-    if !is_binder(book_id) {
-        return None;
-    }
     let rest = BOOK.with(|b| {
         b.borrow()
             .as_ref()
@@ -2018,11 +1786,8 @@ pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
 }
 
 /// Node `id` of the open project as a note, for the note editor to open when the server
-/// does not have it yet (a chapter-local note made here, say). Binder books only.
+/// does not have it yet (a chapter-local note made here, say).
 pub(crate) fn node_as_note(book_id: &str, id: &str) -> Option<Note> {
-    if !is_binder(book_id) {
-        return None;
-    }
     with_open_project(book_id, |p| {
         let tree = p.tree();
         let record = tree.record(id).filter(|_| tree.is_live(id))?;
@@ -2067,29 +1832,22 @@ pub(crate) fn add_rest_sections(book_id: &str, sections: Vec<Chapter>) {
     }
 }
 
-/// The chapters the export dialog offers (by id, in reading order): every row of
-/// `store.chapters` for a book without the binder; for a binder book only the top-level
-/// sections ([`crate::binder_model::export_choices`]: a nested scene goes with its
-/// chapter, as the server's export does).
+/// The chapters the export dialog offers (by id, in reading order): a project's
+/// top-level sections ([`crate::binder_model::export_choices`]: a nested scene goes with
+/// its chapter, as the server's export does), every chapter of a `book:` book.
 pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter]) -> Vec<Chapter> {
-    if !is_binder(book_id) {
-        return chapters.to_vec();
-    }
     let keep = with_open_project(book_id, |p| {
         crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()))
-    })
-    .unwrap_or_default();
+    });
+    let Some(keep) = keep else { return chapters.to_vec() };
     chapters.iter().filter(|c| keep.contains(&c.id)).cloned().collect()
 }
 
 /// A fresh `/sections` answer after the server changed the text (a history restore):
 /// every row it carries replaces the snapshot's row of that id (or is added), so Find and
 /// the counts read the restored text, nested sections included. Rows it does not carry
-/// (cut, excluded or trashed nodes) are kept. Binder books only.
+/// (cut, excluded or trashed nodes) are kept. Project-backed books only.
 pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
-    if !is_binder(book_id) {
-        return;
-    }
     let done = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id && matches!(s.mode, Mode::Project(_))) else {
@@ -2103,10 +1861,41 @@ pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
     }
 }
 
+/// What a book's page reads besides its document: its included sections (nested ones too,
+/// with their text) and every body's word count. (An older server has neither: the page
+/// then shows the chapters alone.)
+pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
+    store.word_counts.set(Default::default());
+    store.sections.set(Vec::new());
+    let bid = book_id.to_string();
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/sections"), move |r| {
+        if let Ok(sections) = r {
+            if store.current_book.get().is_some_and(|b| b.id == bid) {
+                store.sections.set(
+                    sections.iter().map(|c| Chapter { content: String::new(), ..c.clone() }).collect(),
+                );
+            }
+            add_rest_sections(&bid, sections);
+        }
+    });
+    let bid = book_id.to_string();
+    crate::api::get::<HashMap<String, u64>>(&format!("/api/books/{book_id}/word-counts"), move |r| {
+        if let Ok(counts) = r
+            && store.current_book.get().is_some_and(|b| b.id == bid)
+        {
+            store.word_counts.update(|w| {
+                for (doc, n) in counts {
+                    w.entry(doc).or_insert(n);
+                }
+            });
+        }
+    });
+}
+
 /// Every body's word count from the server, replacing what the page holds (after a
-/// history restore changed the text). Binder books only.
+/// history restore changed the text). Project-backed books only.
 pub(crate) fn refresh_word_counts(book_id: &str, store: AppStore) {
-    if !is_binder(book_id) {
+    if !is_project(book_id) {
         return;
     }
     crate::api::get::<std::collections::HashMap<String, u64>>(
@@ -2383,7 +2172,7 @@ fn held_json<T: serde::de::DeserializeOwned>(doc: &AutoCommit, notes_obj: &ObjId
 /// makes writing spans routine, so it is fixed here. An absent key falls back to what
 /// REST last served ([`BookState::rest_facets`]).
 ///
-/// That is only safe because a **clear** is not absent: [`note_facets`] and the server
+/// That is only safe because a **clear** is not absent: an older build's write and the server
 /// both write a tombstone instead of deleting the key, so an author's "undated" beats a
 /// stale REST copy that still carries the old span. A document that does hold a value
 /// still wins over REST, as every other structural field does here.
@@ -2647,6 +2436,7 @@ fn put_if_changed(doc: &mut AutoCommit, obj: &ObjId, key: &str, value: &str) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use plotweb_crdt::materialize_book_structure;
     use crate::local_store::DocStore;
     use rinch_storage::{FsStore, Store};
     use std::future::Future;
@@ -3254,7 +3044,7 @@ mod tests {
 
     /// What `crate::local_project` runs for a rename, a drag and a local create (phase P,
     /// P7b: native operations, never the legacy adapter), read back through the shadow
-    /// the old panes show.
+    /// every reader of chapters and notes uses.
     #[test]
     fn a_native_edit_reads_back_through_the_shadow() {
         use plotweb_crdt::project::native;

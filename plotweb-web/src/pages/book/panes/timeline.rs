@@ -4,8 +4,7 @@
 //!
 //! * **follow** an entity (the chip row): selects it, which lights its lane, every event
 //!   it takes part in, and those events' bars on the ribbon. Selection is
-//!   `BookState::notes_selected`, the same one the tree highlights, so it survives
-//!   switching view.
+//!   `BookState::notes_selected`, so it survives leaving the timeline and coming back.
 //! * **open** a note (a bar or its label, a tie, a caption, a lane's name, a held note):
 //!   an **exit** from whatever was being edited, through [`super::notes::open_note_row`],
 //!   which calls `flush_pending_edits` before `active_pane` moves.
@@ -15,7 +14,7 @@
 //!   tree parent, never a span. A drop that would make a loop is refused.
 //! * **date** a held note by dragging it from the holding rail onto the line, which
 //!   writes a span through [`super::note_editor::write_note_time`] — the time field's own
-//!   write path, tombstone-aware, not a second one.
+//!   write path, not a second one.
 //!
 //! Every rule of the drawing lives in `timeline_layout` and `ribbon`, host-tested;
 //! nothing here decides anything, it only places what the layout says. The layout reads
@@ -86,6 +85,7 @@ fn toggle_follow(state: BookState, id: &str) {
 
 /// Open a note from the drawing. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
+    state.note_return.set(super::super::BookPane::Timeline);
     super::notes::open_note_row(state, store, id.to_string());
 }
 
@@ -100,7 +100,6 @@ fn drop_on_line(state: BookState, store: AppStore) {
     // Only the span: a relative constraint the note already carries ("after the
     // siege") is the author's and stays — a note may hold both.
     super::note_editor::write_note_time(
-        state,
         store,
         &bid,
         &id,
@@ -160,11 +159,11 @@ fn drop_nest(state: BookState, store: AppStore, target: Option<String>) {
     let bid = state.bid_signal.get();
     match decision {
         Some(Nest::Under(parent)) => {
-            super::note_editor::write_event_parent(state, store, &bid, &dragged, Some(parent));
+            super::note_editor::write_event_parent(store, &bid, &dragged, Some(parent));
             state.notes_selected.set(Some(dragged));
         }
         Some(Nest::Out) => {
-            super::note_editor::write_event_parent(state, store, &bid, &dragged, None);
+            super::note_editor::write_event_parent(store, &bid, &dragged, None);
             state.notes_selected.set(Some(dragged));
         }
         Some(Nest::Refused) => {

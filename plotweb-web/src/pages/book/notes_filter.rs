@@ -40,31 +40,12 @@ pub enum Facet {
 }
 
 impl Facet {
-    /// The gutter glyph, shared with the note editor's facet strip and the sigil menu
-    /// (`panes::note_editor`) so one vocabulary covers every surface.
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Facet::Event => "◇",
-            Facet::Entity => "◆",
-            Facet::Lore => "○",
-        }
-    }
-
-    /// The word the chip and the row title use.
+    /// The word the chip uses.
     pub fn label(self) -> &'static str {
         match self {
             Facet::Event => "event",
             Facet::Entity => "entity",
             Facet::Lore => "lore",
-        }
-    }
-
-    /// The CSS modifier for the glyph, so a stylesheet can draw the three shapes.
-    pub fn css(self) -> &'static str {
-        match self {
-            Facet::Event => "is-event",
-            Facet::Entity => "is-entity",
-            Facet::Lore => "is-lore",
         }
     }
 
@@ -76,21 +57,6 @@ impl Facet {
             Facet::Entity => note.is_entity,
             Facet::Lore => !note.is_event() && !note.is_entity,
         }
-    }
-}
-
-/// The facet a note is *drawn* as in the gutter, where only one glyph fits.
-///
-/// Entity wins over event because the entity is the durable thing — a character with a
-/// lifespan is a character first — and lore is what is left. The filter never uses this:
-/// it asks [`Facet::held_by`], which lets both answer true.
-pub fn shown_facet(note: &Note) -> Facet {
-    if note.is_entity {
-        Facet::Entity
-    } else if note.is_event() {
-        Facet::Event
-    } else {
-        Facet::Lore
     }
 }
 
@@ -391,14 +357,13 @@ pub fn chips_for(notes: &[Note]) -> Vec<Term> {
     terms
 }
 
-/// What the right-hand gutter says about when a note happens, read through the book's
+/// When a note happens (a binder row's event mark says it), read through the book's
 /// calendar — `1206`, `1817 Mar 4 – 1817 Apr`, `yr 1198 –`, `~yr 1206, low`, `after The
 /// Siege`. It is exactly the text the facet strip's field would hold for this note
-/// ([`super::time_entry::format_entry`]), so the gutter never says something the author
-/// could not have typed.
+/// ([`super::time_entry::format_entry`]), so it never says something the author could
+/// not have typed.
 ///
-/// `None` means the note is undated and the gutter stays empty rather than carrying a
-/// word like "undated" on every row of a mostly-lore tree.
+/// `None` means the note is undated.
 pub fn span_label(note: &Note, notes: &[Note], calendar: &Calendar) -> Option<String> {
     let label = super::time_entry::format_entry(
         note.span.as_ref(),
@@ -736,10 +701,11 @@ mod tests {
     }
 
     #[test]
-    fn the_gutter_glyph_shows_one_facet_but_the_filter_sees_both() {
+    fn the_filter_sees_both_facets_of_one_note() {
         let mut character = entity("vess");
         character.span = Some(TimeSpan::at(TimePoint::base_unit(1181)));
-        assert_eq!(shown_facet(&character), Facet::Entity);
+        assert!(Facet::Entity.held_by(&character));
         assert!(Facet::Event.held_by(&character), "and it is still an event");
+        assert!(!Facet::Lore.held_by(&character));
     }
 }

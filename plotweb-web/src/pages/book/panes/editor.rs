@@ -1,5 +1,5 @@
 //! Editor pane: the chapter prose surface, its topbar (title, word count, save
-//! status), the save-alert banner, and the feedback sidebar. Also home to
+//! status) and the feedback sidebar. Also home to
 //! `scroll_to_text_in_editor` (which finds the words with `quote_match`), shared with the
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
@@ -354,7 +354,7 @@ fn notes_on_this_chapter(state: BookState, store: AppStore) -> Vec<sigils::RailL
     sigils::notes_mentioning_chapter(&chapter_id, &store.notes.get())
 }
 
-pub(in crate::pages::book) fn render<GB, ST, SC, SA, AR, RF, DF, ARO, RFO, DFO, ON>(
+pub(in crate::pages::book) fn render<GB, ST, SC, AR, RF, DF, ARO, RFO, DFO, ON>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
@@ -364,7 +364,6 @@ pub(in crate::pages::book) fn render<GB, ST, SC, SA, AR, RF, DF, ARO, RFO, DFO, 
     go_back_to_chapters: GB,
     save_chapter_title_inline: ST,
     schedule_chapter_autosave: SC,
-    save_content: SA,
     author_reply: AR,
     resolve_feedback: RF,
     delete_feedback: DF,
@@ -373,7 +372,6 @@ where
     GB: Fn() + 'static + Copy,
     ST: Fn(String) + 'static + Copy,
     SC: Fn() + 'static + Copy,
-    SA: Fn(String) + 'static + Copy,
     AR: Fn(String) -> ARO + 'static + Copy,
     RF: Fn(String) -> RFO + 'static + Copy,
     DF: Fn(String) -> DFO + 'static + Copy,
@@ -387,7 +385,6 @@ where
         chapter_title,
         editor_word_count,
         save_status,
-        save_alert,
         beta_feedback,
         show_feedback_sidebar,
         chapter_handle,
@@ -423,7 +420,7 @@ where
     let close_spell_menu = move || spell_menu.set(None);
 
     let open_spell_menu = move || {
-        if !store.spellcheck_enabled.get() {
+        if !store.spellcheck_enabled.get() || state.read_only.get() {
             spell_menu.set(None);
             return;
         }
@@ -530,10 +527,14 @@ where
                         onclick: go_back_to_chapters,
                         {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
                     }
-                    TextInput {
-                        class: "editor-title-input",
-                        value_fn: move || chapter_title.get(),
-                        oninput: move |v: String| save_chapter_title_inline(v),
+                    if state.read_only.get() {
+                        div { class: "editor-title-read", {move || chapter_title.get()} }
+                    } else {
+                        TextInput {
+                            class: "editor-title-input",
+                            value_fn: move || chapter_title.get(),
+                            oninput: move |v: String| save_chapter_title_inline(v),
+                        }
                     }
                 }
                 if !current_chapter_feedback().is_empty() {
@@ -546,44 +547,11 @@ where
                 }
             }
 
-            // A save that didn't land says so here rather than only in the
-            // four-word status indicator in the footer. `if` (not a reactive
-            // text node) so the whole block swaps in and out. Deliberately NOT
-            // faded by the typing collapse (task 4 covers ambient chrome, not
-            // an active data-loss warning the author needs to see).
-            if save_alert.get().is_some() {
-                div {
-                    style: "padding: 8px 16px 0;",
-                    Alert {
-                        color: "orange",
-                        title: "Your writing isn't reaching the server",
-                        {move || save_alert.get().unwrap_or_default()}
-                        Space { h: "xs" }
-                        div {
-                            style: "display: flex; gap: 8px;",
-                            Button {
-                                variant: "light",
-                                size: "xs",
-                                onclick: move || {
-                                    if let BookPane::Editor(ref cid) = active_pane.get() {
-                                        save_content(cid.clone());
-                                    }
-                                },
-                                "Retry save"
-                            }
-                            Button {
-                                variant: "subtle",
-                                size: "xs",
-                                onclick: move || save_alert.set(None),
-                                "Dismiss"
-                            }
-                        }
-                    }
-                }
-            }
-
-            // A binder book's banners (P7c): excluded, cut, no text yet, beyond the stack.
-            if store.binder.with(|b| b.is_some()) {
+            // The binder's banners (P7c): excluded, cut, no text yet, beyond the stack. Or,
+            // without a binder, that this can only be read.
+            if state.read_only.get() {
+                {super::super::plain_list::render_editor_notice(__scope, state, store)}
+            } else {
                 {super::super::binder::render_editor_banner(__scope, state, store)}
             }
 
@@ -593,6 +561,7 @@ where
             // notification for is a selection changing, which is exactly the moment a
             // selection popover would need to appear. The toolbar fades with the rest
             // of the chrome instead, via the shared `is-writing` class.
+            // Hidden (CSS, `.is-read-only`) in a book that can only be read.
             {editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave)}
 
             // Which notes say this chapter dramatises them — the `@` edges read from
