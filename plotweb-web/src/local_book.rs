@@ -192,7 +192,7 @@ struct BookState {
     /// Which document carries the structure — see the module docs.
     mode: Mode,
     /// The undone moves already told (phase P, P7c): those the project held when it
-    /// opened, and every one told since. See [`crate::binder_model::undone_notices`].
+    /// opened, and every one told since. See [`crate::binder_model::undone_notice`].
     undone_seen: std::collections::BTreeSet<String>,
 }
 
@@ -719,7 +719,7 @@ pub(crate) fn with_project_doc<R>(book_id: &str, f: impl FnOnce(&mut AutoCommit)
 /// Persist the open project as it now stands (after a sync merge) and rebuild the
 /// shadow from it.
 pub(crate) fn persist_project(book_id: &str) {
-    let mut told: Vec<String> = Vec::new();
+    let mut told: Option<String> = None;
     BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut() else { return };
@@ -731,14 +731,13 @@ pub(crate) fn persist_project(book_id: &str) {
             state.doc = shadow_of(project);
             // A merge that undid a move (two devices moved one node at once, P1's
             // later-loses rule) is told once, on a binder book (decision 1, P7c).
+            // Every move the merge undid is named, in one notice.
             if is_binder(book_id) {
-                for line in crate::binder_model::undone_notices(&project.tree(), &mut state.undone_seen) {
-                    told.push(line);
-                }
+                told = crate::binder_model::undone_notice(&project.tree(), &mut state.undone_seen);
             }
         }
     });
-    if let Some(line) = told.into_iter().next_back() {
+    if let Some(line) = told {
         notice(line);
     }
 }
@@ -1988,7 +1987,11 @@ fn project_binder(store: AppStore) -> bool {
 
 /// Node `id` of the open project as a chapter row, for the chapter editor to open when
 /// neither the server nor `store.chapters` has it yet (made here, or cut to the notes).
+/// Binder books only: every other book opens what REST serves.
 pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
+    if !is_binder(book_id) {
+        return None;
+    }
     let rest = BOOK.with(|b| {
         b.borrow()
             .as_ref()
@@ -2015,8 +2018,11 @@ pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
 }
 
 /// Node `id` of the open project as a note, for the note editor to open when the server
-/// does not have it yet (a chapter-local note made here, say).
+/// does not have it yet (a chapter-local note made here, say). Binder books only.
 pub(crate) fn node_as_note(book_id: &str, id: &str) -> Option<Note> {
+    if !is_binder(book_id) {
+        return None;
+    }
     with_open_project(book_id, |p| {
         let tree = p.tree();
         let record = tree.record(id).filter(|_| tree.is_live(id))?;
@@ -2058,6 +2064,67 @@ pub(crate) fn add_rest_sections(book_id: &str, sections: Vec<Chapter>) {
     } else {
         // Not open as a project yet (it opens asynchronously): kept for when it is.
         PENDING_SECTIONS.with(|p| *p.borrow_mut() = Some((book_id.to_string(), sections)));
+    }
+}
+
+/// The chapters the export dialog offers (by id, in reading order): every row of
+/// `store.chapters` for a book without the binder; for a binder book only the top-level
+/// sections ([`crate::binder_model::export_choices`]: a nested scene goes with its
+/// chapter, as the server's export does).
+pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter]) -> Vec<Chapter> {
+    if !is_binder(book_id) {
+        return chapters.to_vec();
+    }
+    let keep = with_open_project(book_id, |p| {
+        crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()))
+    })
+    .unwrap_or_default();
+    chapters.iter().filter(|c| keep.contains(&c.id)).cloned().collect()
+}
+
+/// A fresh `/sections` answer after the server changed the text (a history restore):
+/// every row it carries replaces the snapshot's row of that id (or is added), so Find and
+/// the counts read the restored text, nested sections included. Rows it does not carry
+/// (cut, excluded or trashed nodes) are kept. Binder books only.
+pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
+    if !is_binder(book_id) {
+        return;
+    }
+    let done = BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id && matches!(s.mode, Mode::Project(_))) else {
+            return false;
+        };
+        replace_sections(&mut state.rest, sections);
+        true
+    });
+    if done && let Some(store) = view_store() {
+        project(store);
+    }
+}
+
+/// Every body's word count from the server, replacing what the page holds (after a
+/// history restore changed the text). Binder books only.
+pub(crate) fn refresh_word_counts(book_id: &str, store: AppStore) {
+    if !is_binder(book_id) {
+        return;
+    }
+    crate::api::get::<std::collections::HashMap<String, u64>>(
+        &format!("/api/books/{}/word-counts", book_id),
+        move |r| {
+            if let Ok(counts) = r {
+                store.word_counts.update(|w| w.extend(counts));
+            }
+        },
+    );
+}
+
+fn replace_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
+    for section in sections {
+        match rest.iter_mut().find(|c| c.id == section.id) {
+            Some(row) => *row = section,
+            None => rest.push(section),
+        }
     }
 }
 
@@ -2598,6 +2665,23 @@ mod tests {
             Poll::Ready(v) => v,
             Poll::Pending => panic!("fs-backed storage future unexpectedly pended"),
         }
+    }
+
+    #[test]
+    fn a_fresh_sections_answer_replaces_the_rows_it_carries_and_keeps_the_rest() {
+        let with = |id: &str, text: &str| Chapter { content: text.into(), ..chapter(id, id, 0) };
+        // Before a restore: a chapter, its nested scene, and a chapter cut to the notes.
+        let mut rest = vec![with("c1", "new"), with("s1", "new scene"), with("cut", "kept")];
+        // The restored version's sections: c1 and s1 with their old text, and a scene
+        // the version had that the snapshot never held.
+        replace_sections(&mut rest, vec![with("c1", "old"), with("s1", "old scene"), with("s2", "back")]);
+        let got: Vec<(&str, &str)> = rest.iter().map(|c| (c.id.as_str(), c.content.as_str())).collect();
+        assert_eq!(got, vec![("c1", "old"), ("s1", "old scene"), ("cut", "kept"), ("s2", "back")]);
+        // At entry the first answer only fills in (the snapshot may hold fresher text).
+        let mut rest = vec![with("c1", "typed")];
+        merge_sections(&mut rest, vec![with("c1", "server"), with("s1", "scene")]);
+        assert_eq!(rest[0].content, "typed");
+        assert_eq!(rest.len(), 2);
     }
 
     fn chapter(id: &str, title: &str, order: i64) -> Chapter {

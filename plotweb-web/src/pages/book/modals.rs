@@ -250,8 +250,20 @@ where
                                         if let Ok(book) = book_result {
                                             store.current_book.set(Some(book));
                                         }
-                                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid_ch), move |ch_result| {
-                                            if let Ok(chapters) = ch_result {
+                                        // A binder book's snapshot is its included sections,
+                                        // nested ones too (`/chapters` is only the top level,
+                                        // and taking it would leave Find blind to nested text).
+                                        let list = if binder { "sections" } else { "chapters" };
+                                        if binder {
+                                            crate::local_book::refresh_word_counts(&bid_ch, store);
+                                        }
+                                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                            if binder {
+                                                if let Ok(sections) = ch_result {
+                                                    crate::local_book::fresh_rest_sections(&bid_rest, sections);
+                                                    crate::local_book::pull_soon(&bid_rest);
+                                                }
+                                            } else if let Ok(chapters) = ch_result {
                                                 // A restore is a fresh REST answer about which
                                                 // chapters exist, so the projection's snapshot
                                                 // takes it too — otherwise the next projection
@@ -728,7 +740,10 @@ where
                             variant: "subtle",
                             onclick: move || {
                                 let all: std::collections::HashSet<String> =
-                                    store.chapters.get().iter().map(|c| c.id.clone()).collect();
+                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get())
+                                        .iter()
+                                        .map(|c| c.id.clone())
+                                        .collect();
                                 export_selected.set(all);
                             },
                             "All"
@@ -744,7 +759,9 @@ where
                 Space { h: "xs" }
                 div {
                     style: "max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;",
-                    for ch in store.chapters.get() {
+                    // A binder book offers its top-level sections: a nested scene goes
+                    // with its chapter (the server's export selects by part).
+                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get()) {
                         Checkbox {
                             key: ch.id.clone(),
                             label: ch.title.clone(),
@@ -792,14 +809,13 @@ where
                             }
                             let bid = bid_signal.get();
                             let fmt = export_format.get();
-                            let total = store.chapters.get().len();
+                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get());
+                            let total = offered.len();
                             // Whole book → omit the chapters param entirely.
                             let url = if sel.len() >= total {
                                 format!("/api/books/{}/export?format={}", bid, fmt)
                             } else {
-                                let ids: Vec<String> = store
-                                    .chapters
-                                    .get()
+                                let ids: Vec<String> = offered
                                     .iter()
                                     .filter(|c| sel.contains(&c.id))
                                     .map(|c| c.id.clone())

@@ -26,10 +26,26 @@ pub enum Area {
 pub enum Opens {
     /// The manuscript view (a manuscript root).
     Manuscript,
-    /// The manuscript (chapter) editor: the node has a role.
+    /// The manuscript (chapter) editor: the node has a role, or counts as manuscript
+    /// text without one (a merge can leave that; the ops never do).
     Chapter,
-    /// The note editor: no role.
+    /// The note editor: no role, and not included.
     Note,
+}
+
+/// Which editor node `id` opens in: the manuscript view for a manuscript root, the
+/// chapter editor for a node with a role **or** an included one, the note editor only
+/// for a role-less node that does not count (an included node's text is manuscript
+/// text: the note editor would refuse its saves).
+pub fn opens_of(tree: &Tree, id: &str) -> Option<Opens> {
+    let record = tree.record(id)?;
+    Some(if record.kind == Kind::Manuscript {
+        Opens::Manuscript
+    } else if record.role.is_some() || tree.included(id) {
+        Opens::Chapter
+    } else {
+        Opens::Note
+    })
 }
 
 /// One visible row of the binder.
@@ -217,13 +233,7 @@ fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
         entity: record.facets.entity,
         event: record.facets.span.is_some() || record.facets.relative.is_some(),
         color: record.facets.color.clone(),
-        opens: if is_root {
-            Opens::Manuscript
-        } else if role.is_some() {
-            Opens::Chapter
-        } else {
-            Opens::Note
-        },
+        opens: opens_of(tree, id.as_str()).unwrap_or(Opens::Note),
         counted,
         beyond_stack,
     })
@@ -403,28 +413,57 @@ pub fn group(n: u64) -> String {
     out
 }
 
+// ── Export ───────────────────────────────────────────────────────────────────
+
+/// Which of a binder book's sections (`ids`, the included sections in reading order)
+/// the export dialog offers a checkbox for: the top-level ones only (direct children of
+/// a manuscript root). The server's export selects by part, and **selecting a section
+/// selects everything nested in it** (P5), so a nested scene comes with its chapter and
+/// is never offered alone: a checkbox that could be unticked without effect would
+/// promise what the export does not do.
+pub fn export_choices<'a>(tree: &Tree, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    ids.into_iter()
+        .filter(|id| {
+            tree.parent(id)
+                .and_then(|p| tree.record(p.as_str()))
+                .is_some_and(|r| r.kind == Kind::Manuscript)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 // ── Undone moves ─────────────────────────────────────────────────────────────
 
-/// The undone-move notices for moves in `tree` not already in `seen` (decision 1): one
-/// line per node, and `seen` grows by them. A merge that undoes nothing says nothing.
-pub fn undone_notices(tree: &Tree, seen: &mut BTreeSet<String>) -> Vec<String> {
-    let mut out = Vec::new();
+/// The undone-move notice for moves in `tree` not already in `seen` (decision 1): **one**
+/// notice naming every node whose move this merge undid, and `seen` grows by exactly
+/// those it names (so what is marked told is what was shown). A merge that undoes
+/// nothing new says nothing.
+pub fn undone_notice(tree: &Tree, seen: &mut BTreeSet<String>) -> Option<String> {
+    let mut titles: Vec<String> = Vec::new();
     for undone in tree.undone() {
         let key = format!("{}@{:?}", undone.node.0, undone.attempted);
         if !seen.insert(key) {
             continue;
         }
-        let title = tree
-            .record(undone.node.as_str())
-            .map(|r| r.title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Something".to_string());
-        out.push(format!("{title} was moved on two devices at once; the later move was undone."));
+        titles.push(
+            tree.record(undone.node.as_str())
+                .map(|r| r.title.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Something".to_string()),
+        );
     }
-    out
+    match titles.len() {
+        0 => None,
+        1 => Some(format!("{} was moved on two devices at once; the later move was undone.", titles[0])),
+        n => Some(format!(
+            "{} and {} were moved on two devices at once; the later moves were undone.",
+            titles[..n - 1].join(", "),
+            titles[n - 1]
+        )),
+    }
 }
 
-/// Every undone move in `tree`, as [`undone_notices`] keys them (what a book opens with:
+/// Every undone move in `tree`, as [`undone_notice`] keys them (what a book opens with:
 /// those were there before this session and are not news).
 pub fn undone_keys(tree: &Tree) -> BTreeSet<String> {
     tree.undone().iter().map(|u| format!("{}@{:?}", u.node.0, u.attempted)).collect()
@@ -522,6 +561,35 @@ mod tests {
     }
 
     #[test]
+    fn an_included_node_opens_in_the_chapter_editor_with_or_without_a_role() {
+        let mut p = book();
+        let m = root(&p);
+        apply(&mut p, |p| binder::set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
+        // "New note here" is a role-less excluded note: the note editor.
+        apply(&mut p, |p| binder::create(p, "l1", "Local", "c1", 0, NewNode::Note)).unwrap();
+        assert_eq!(build(&p).row("l1").unwrap().opens, Opens::Note);
+        // Include: it takes the role of its depth, and opens as prose.
+        apply(&mut p, |p| binder::set_excluded(p, "l1", false)).unwrap();
+        let row = build(&p).row("l1").cloned().unwrap();
+        assert_eq!((row.opens, row.role.as_deref()), (Opens::Chapter, Some("Scene")));
+        // An included node a merge left role-less still opens in the chapter editor
+        // (the note editor would refuse every save of manuscript text).
+        apply(&mut p, |p| Ok::<_, plotweb_crdt::project::native::NativeError>(
+            p.set_fields(&NodeId::from("c2"), |r| r.role = None)?,
+        ))
+        .unwrap();
+        let t = p.tree();
+        assert!(t.included("c2") && t.record("c2").unwrap().role.is_none());
+        assert_eq!(build(&p).row("c2").unwrap().opens, Opens::Chapter);
+        assert_eq!(opens_of(&t, "c2"), Some(Opens::Chapter));
+        // Excluded and role-less: a note.
+        apply(&mut p, |p| binder::set_excluded(p, "c3", true)).unwrap();
+        apply(&mut p, |p| binder::set_role(p, "c3", None)).unwrap();
+        assert_eq!(build(&p).row("c3").unwrap().opens, Opens::Note);
+        assert_eq!(opens_of(&p.tree(), &m), Some(Opens::Manuscript));
+    }
+
+    #[test]
     fn a_nest_beyond_the_stack_is_flagged() {
         let mut p = book();
         apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
@@ -598,6 +666,18 @@ mod tests {
     }
 
     #[test]
+    fn the_export_offers_top_level_sections_only() {
+        let mut p = book();
+        let m = root(&p);
+        apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
+        let v = build(&p);
+        let sections: Vec<&str> = v.rows.iter().filter(|r| r.included && r.id != m).map(|r| r.id.as_str()).collect();
+        assert_eq!(sections, vec!["c1", "s1", "c2", "c3"]);
+        assert_eq!(export_choices(&p.tree(), sections), vec!["c1", "c2", "c3"], "the scene comes with One");
+        assert!(export_choices(&p.tree(), [m.as_str()]).is_empty(), "never the root itself");
+    }
+
+    #[test]
     fn an_undone_move_is_told_once() {
         let mut a = book();
         let mut b = Project::load(&a.save()).unwrap();
@@ -605,11 +685,36 @@ mod tests {
         apply(&mut a, |p| binder::move_node(p, "c3", "c1", 0)).unwrap();
         apply(&mut b, |p| binder::move_node(p, "c1", "c3", 0)).unwrap();
         let mut seen = undone_keys(&a.tree());
-        assert!(undone_notices(&a.tree(), &mut seen).is_empty(), "nothing new before the merge");
+        assert_eq!(undone_notice(&a.tree(), &mut seen), None, "nothing new before the merge");
         a.merge(&mut b).unwrap();
-        let notices = undone_notices(&a.tree(), &mut seen);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].ends_with("was moved on two devices at once; the later move was undone."));
-        assert!(undone_notices(&a.tree(), &mut seen).is_empty(), "told once");
+        let notice = undone_notice(&a.tree(), &mut seen).unwrap();
+        assert!(notice.ends_with("was moved on two devices at once; the later move was undone."), "{notice}");
+        assert_eq!(undone_notice(&a.tree(), &mut seen), None, "told once");
     }
+
+    #[test]
+    fn every_move_one_merge_undoes_is_told_in_one_notice() {
+        let mut a = book();
+        let m = root(&a);
+        apply(&mut a, |p| binder::create(p, "c4", "Four", &m, usize::MAX, NewNode::Section)).unwrap();
+        let mut b = Project::load(&a.save()).unwrap();
+        b.doc_mut().set_actor(automerge::ActorId::random());
+        // Two crossed pairs: one move of each pair is undone by the merge.
+        apply(&mut a, |p| binder::move_node(p, "c1", "c2", 0)).unwrap();
+        apply(&mut a, |p| binder::move_node(p, "c3", "c4", 0)).unwrap();
+        apply(&mut b, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+        apply(&mut b, |p| binder::move_node(p, "c4", "c3", 0)).unwrap();
+        let mut seen = undone_keys(&a.tree());
+        a.merge(&mut b).unwrap();
+        let undone = a.tree().undone().len();
+        assert!(undone >= 2, "both pairs crossed: {undone}");
+        let notice = undone_notice(&a.tree(), &mut seen).unwrap();
+        assert!(notice.ends_with("were moved on two devices at once; the later moves were undone."), "{notice}");
+        let named = ["One", "Two", "Three", "Four"].iter().filter(|t| notice.contains(*t)).count();
+        assert_eq!(named, undone, "every undone move named: {notice}");
+        // Every one shown is marked told; nothing more is said.
+        assert_eq!(seen.len(), undone_keys(&a.tree()).len());
+        assert_eq!(undone_notice(&a.tree(), &mut seen), None);
+    }
+
 }

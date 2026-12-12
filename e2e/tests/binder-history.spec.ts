@@ -1,12 +1,14 @@
 import { test, expect, Page } from "@playwright/test";
-import { NEEDS_CUTOVER, binderBook, binderReset, menu, serverSections, toast } from "./binder-helpers";
+import { typeInEditor } from "./helpers";
+import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, toast, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P7c, §4's History gaps on a binder book: a restore the server refuses says
  * why in the dialog (its 409 text, or a plain line for anything else) and the dialog
  * stays open; and a restore that keeps text aside (here a chapter cut to the notes)
  * shows "1 passage kept aside" on the checkpoint taken before it, read-only, with Copy
- * text.
+ * text. After a restore, Find still searches a nested scene's text (the page re-reads
+ * `/sections`, not `/chapters`).
  */
 
 test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
@@ -32,6 +34,13 @@ async function openHistory(page: Page) {
 test("a refused restore says why in the dialog; a restore's aside text is shown", async ({ page }) => {
   test.setTimeout(300_000);
   const bookId = await binderBook(page, "Restore Bay", BOOK);
+  // A nested scene with text, in every version.
+  await menu(page, "One", "New chapter inside");
+  await typeTitle(page, "Tidewrack");
+  await row(page, "Tidewrack").locator(".brow").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Tidewrack");
+  await typeInEditor(page, "A kittiwake on the groyne.");
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Tidewrack", "Two"]);
   // The first checkpoint lands once the book has been idle (checkpoint::IDLE).
   await expect.poll(async () => (await history(page, bookId)).length, { timeout: 120_000, intervals: [3_000] }).toBeGreaterThan(0);
   const first = (await history(page, bookId))[0].oid;
@@ -39,7 +48,7 @@ test("a refused restore says why in the dialog; a restore's aside text is shown"
   // Cut Two to the notes, and wait for that to be checkpointed too.
   await menu(page, "Two", "Cut to notes");
   await expect(toast(page)).toContainText("Moved out of Restore Bay.");
-  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One"]);
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Tidewrack"]);
   await expect.poll(async () => (await history(page, bookId))[0]?.oid, { timeout: 120_000, intervals: [3_000] }).not.toBe(first);
 
   // Refusals, answered by the server's stand-in: 409 shows its text, 500 a plain line.
@@ -63,7 +72,17 @@ test("a refused restore says why in the dialog; a restore's aside text is shown"
   // the notes is kept aside on the checkpoint taken just before.
   await confirm().click();
   await expect(page.locator(".restore-error")).toHaveCount(0);
-  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Two"]);
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Tidewrack", "Two"]);
+
+  // Without a reload, Find searches the nested scene's text.
+  await row(page, "Two").locator(".brow").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Two");
+  await page.keyboard.press("Control+Shift+F");
+  await expect(page.locator(".find-panel")).toBeVisible();
+  await page.locator("#find-query").fill("kittiwake");
+  await expect(
+    page.locator(".find-panel .find-group").filter({ has: page.locator(".find-group-title", { hasText: "Tidewrack" }) }),
+  ).toBeVisible({ timeout: 15_000 });
 
   await page.reload();
   await openHistory(page);

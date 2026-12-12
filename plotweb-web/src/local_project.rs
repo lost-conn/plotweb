@@ -372,6 +372,13 @@ pub(crate) fn binder_move(
     edit(book_id, |p| plotweb_crdt::project::binder::move_node(p, id, parent, index))
 }
 
+/// Undo a binder move: `id` back to `index` under `parent`, and the roles that move gave
+/// taken off again, in one change.
+pub(crate) fn binder_move_back(book_id: &str, id: &str, parent: &str, index: usize, roles: &[String]) -> bool {
+    let roles: Vec<plotweb_common::tree::NodeId> = roles.iter().map(|r| plotweb_common::tree::NodeId::from(r.as_str())).collect();
+    edit(book_id, |p| plotweb_crdt::project::binder::move_back(p, id, parent, index, &roles)).is_some()
+}
+
 pub(crate) fn binder_keep_here(book_id: &str, id: &str) -> bool {
     edit(book_id, |p| plotweb_crdt::project::binder::keep_here(p, id)).is_some()
 }

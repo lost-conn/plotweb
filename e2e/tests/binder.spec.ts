@@ -298,3 +298,64 @@ test("crossed moves on two devices: one is undone, and the author is told once",
   await a.context.close();
   await b.context.close();
 });
+
+test("an included note takes a role and opens as prose; Undo takes a given role back; deleting the open note saves it first", async ({ page }) => {
+  test.setTimeout(180_000);
+  const bookId = await binderBook(page, "Rook Bank", BOOK);
+  await setLevels(page, "Rook Bank", "Chapter › Scene");
+  const noteEditor = page.locator("#note-editor-main [data-pm-editor]");
+  const roleMenu = async (title: string) => {
+    await row(page, title).hover();
+    await row(page, title).locator(".bmore").click();
+    const items = page.locator("#binder .bmenu .bmi");
+    const shown = (await items.allTextContents()).map((t) => t.trim());
+    const on = (await page.locator("#binder .bmenu .bmi.on").allTextContents()).map((t) => t.trim());
+    await row(page, title).locator(".bmore").click();
+    return { shown, on };
+  };
+
+  // "New note here" is a chapter-local note: role-less, excluded, the note editor.
+  await menu(page, "One", "New note here");
+  await typeTitle(page, "Aside");
+  await row(page, "Aside").locator(".brow").click();
+  await expect(noteEditor).toBeVisible();
+  // Include: it takes the role of its depth and opens in the chapter editor, where its
+  // text saves as manuscript text; an included row offers no "None (a note)".
+  await menu(page, "Aside", "Include");
+  let m = await roleMenu("Aside");
+  expect(m.on).toContain("Scene");
+  expect(m.shown).not.toContain("None (a note)");
+  await row(page, "Aside").locator(".brow").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Aside");
+  await typeInEditor(page, "Rain on the slates.");
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Aside", "Two", "Three"]);
+  await expect
+    .poll(async () => (await (await page.request.get(`/api/books/${bookId}/export?format=markdown`)).text()), { timeout: 30_000 })
+    .toContain("Rain on the slates.");
+  await expect(page.locator(".structure-notice")).toBeHidden();
+
+  // A note dragged in takes a role; Undo moves it back and takes the role off with it.
+  await addNote(page, "Idea");
+  await drag(page, "Idea", { title: "Two", frac: 0.5 });
+  await expect(toast(page)).toContainText("It takes the role Scene from the level stack.");
+  await toast(page).locator(".binder-toast-undo").click();
+  await expect.poll(() => titlesIn(page, 1)).toEqual(["Idea"]);
+  m = await roleMenu("Idea");
+  expect(m.on).toContain("None (a note)");
+  await row(page, "Idea").locator(".brow").click();
+  await expect(noteEditor).toBeVisible();
+
+  // Delete the open note inside its save window: its text is saved before it goes,
+  // nothing is refused, and Undo brings it back with the text.
+  await noteEditor.click();
+  await page.keyboard.type("Pending words.", { delay: 10 });
+  await expect(noteEditor).toContainText("Pending words.");
+  await menu(page, "Idea", "Delete");
+  await expect(toast(page)).toContainText("Idea moved to the trash.");
+  await expect(noteEditor).toBeHidden();
+  await toast(page).locator(".binder-toast-undo").click();
+  await expect.poll(() => titlesIn(page, 1)).toEqual(["Idea"]);
+  await row(page, "Idea").locator(".brow").click();
+  await expect(noteEditor).toContainText("Pending words.");
+  await expect(page.locator(".structure-notice")).toBeHidden();
+});

@@ -34,8 +34,9 @@ pub(super) struct Toast {
 /// How to take back the last binder edit.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Undo {
-    /// Move `id` back to `index` under `parent`.
-    MoveBack { id: String, parent: String, index: usize },
+    /// Move `id` back to `index` under `parent`, and take off the roles the move gave
+    /// (`roles`: [`plotweb_crdt::project::binder::Moved::roles_given`]), in one change.
+    MoveBack { id: String, parent: String, index: usize, roles: Vec<String> },
     /// Bring `id` back out of the trash.
     Restore { id: String },
     /// Put `id` back in the trash (it was restored by a drag).
@@ -66,8 +67,8 @@ fn run_undo(state: BookState, undo: Undo) {
     let b = bid(state);
     state.binder_toast.set(None);
     match undo {
-        Undo::MoveBack { id, parent, index } => {
-            crate::local_project::binder_move(&b, &id, &parent, index);
+        Undo::MoveBack { id, parent, index, roles } => {
+            crate::local_project::binder_move_back(&b, &id, &parent, index, &roles);
         }
         Undo::Restore { id } => {
             crate::local_project::binder_restore(&b, &id);
@@ -121,7 +122,8 @@ pub(super) fn move_and_tell(state: BookState, store: AppStore, id: &str, parent:
     let undo = if was_trashed {
         Some(Undo::Delete { id: id.to_string() })
     } else {
-        before.map(|(parent, index)| Undo::MoveBack { id: id.to_string(), parent, index })
+        let roles: Vec<String> = moved.roles_given.iter().map(|n| n.0.clone()).collect();
+        before.map(|(parent, index)| Undo::MoveBack { id: id.to_string(), parent, index, roles })
     };
     // A move within the manuscript says nothing (§1.6).
     if let Some(text) = binder_model::move_message(&moved, words, manuscript_title(store)) {
@@ -138,9 +140,16 @@ pub(super) fn delete_and_tell(state: BookState, store: AppStore, id: &str) {
         .and_then(|v| v.row(id).map(|r| r.title.clone()))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Untitled".to_string());
+    // Whatever is open from inside it is saved first (its pending text would otherwise
+    // be written after its node is in the trash), then closed with it.
+    let leaving = open_inside(state, id);
+    if leaving {
+        super::flush::flush_pending_edits(state, store);
+    }
     if crate::local_project::binder_delete(&b, id) {
-        // Whatever was open from inside it is closed with it.
-        leave_if_open(state, store, id);
+        if leaving {
+            state.active_pane.set(BookPane::Chapters);
+        }
         toast(state, format!("{title} moved to the trash."), Some(Undo::Restore { id: id.to_string() }));
     }
 }
@@ -152,18 +161,14 @@ fn restore_and_tell(state: BookState, id: &str) {
     }
 }
 
-/// If the open editor shows `id` or something under it that just went to the trash,
-/// go back to the manuscript view.
-fn leave_if_open(state: BookState, store: AppStore, id: &str) {
+/// Whether the open editor shows `id` or something under it.
+fn open_inside(state: BookState, id: &str) -> bool {
     let open = match state.active_pane.get() {
         BookPane::Editor(open) | BookPane::NoteEditor(open) => open,
-        _ => return,
+        _ => return false,
     };
-    let gone = crate::local_book::with_open_project(&bid(state), |p| p.tree().is_deleted(&open)).unwrap_or(false);
-    if gone || open == id {
-        super::flush::flush_pending_edits(state, store);
-        state.active_pane.set(BookPane::Chapters);
-    }
+    open == id
+        || crate::local_book::with_open_project(&bid(state), |p| p.tree().is_descendant(&open, id)).unwrap_or(false)
 }
 
 /// Open a row: the manuscript view, the chapter editor (a node with a role) or the note
@@ -465,6 +470,8 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     let number_label = if numbered { "Don't number" } else { "Number" };
     let none_class = if role.is_none() { "bmi sub on" } else { "bmi sub" };
     let has_role = role.is_some();
+    // An included node always has a role (the ops refuse to take it off): no "None".
+    let may_drop_role = !row.included;
     let role_items: Vec<(String, bool)> = levels
         .iter()
         .map(|l| (l.clone(), role.as_deref() == Some(l.as_str())))
@@ -548,13 +555,15 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
                         {item.0.clone()}
                     }
                 }
-                div {
-                    class: none_class,
-                    onclick: move || {
-                        close();
-                        crate::local_project::binder_set_role(&bid(state), &rid.get(), None);
-                    },
-                    "None (a note)"
+                if may_drop_role {
+                    div {
+                        class: none_class,
+                        onclick: move || {
+                            close();
+                            crate::local_project::binder_set_role(&bid(state), &rid.get(), None);
+                        },
+                        "None (a note)"
+                    }
                 }
             }
             if in_manuscript && !is_root && has_role {
@@ -987,7 +996,7 @@ pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store
                 .iter()
                 .filter_map(|c| {
                     let r = tree.record(c.as_str())?;
-                    let opens = if r.role.is_some() { Opens::Chapter } else { Opens::Note };
+                    let opens = binder_model::opens_of(&tree, c.as_str())?;
                     Some((c.0.clone(), if r.title.is_empty() { "Untitled".to_string() } else { r.title.clone() }, opens))
                 })
                 .collect()

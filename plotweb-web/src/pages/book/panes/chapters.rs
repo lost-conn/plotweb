@@ -585,8 +585,12 @@ where
                                     onclick: move || {
                                         show_chapters_menu.set(false);
                                         // Default to exporting the whole book.
+                                        let bid = store.current_book.get().map(|b| b.id).unwrap_or_default();
                                         let all: std::collections::HashSet<String> =
-                                            store.chapters.get().iter().map(|c| c.id.clone()).collect();
+                                            crate::local_book::export_choices(&bid, &store.chapters.get())
+                                                .iter()
+                                                .map(|c| c.id.clone())
+                                                .collect();
                                         export_selected.set(all);
                                         export_format.set("md");
                                         export_error.set(None);

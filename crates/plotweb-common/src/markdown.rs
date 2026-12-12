@@ -11,8 +11,16 @@
 //! converter). That paragraph fidelity is the whole point — real books store one
 //! paragraph per line — so this logic must stay exactly as-is.
 //!
-//! Pure `std` string work: no dependencies, compiles on every target (incl.
-//! `wasm32`).
+//! Pure string work (the converter is `std` only; [`decode_entities`] uses the
+//! `html-escape` tables): compiles on every target (incl. `wasm32`).
+
+/// Decode the HTML entities the old contenteditable editor baked into stored content as
+/// literal text (`&period;` → `.`, `&rsquor;` → `’`, `&ldquo;` → `“`, …). The one decoder
+/// for every reader of old bodies: the export (`plotweb-export`) and the client (a
+/// history restore's kept-aside passages).
+pub fn decode_entities(s: &str) -> String {
+    html_escape::decode_html_entities(s).into_owned()
+}
 
 /// Append a `</ul>` or `</ol>` closing tag without allocating a temporary.
 fn push_close_list(html: &mut String, list_type: &str) {

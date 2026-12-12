@@ -119,8 +119,9 @@ pub fn export(input: &ExportInput, format: ExportFormat) -> Result<Vec<u8>, Expo
 
 /// Decode HTML entities the contenteditable editor bakes into stored content
 /// as literal text (`&period;` → `.`, `&rsquor;` → `’`, `&ldquo;` → `“`, …).
+/// The shared decoder ([`plotweb_common::markdown::decode_entities`]).
 pub(crate) fn decode_entities(s: &str) -> String {
-    html_escape::decode_html_entities(s).into_owned()
+    plotweb_common::markdown::decode_entities(s)
 }
 
 /// Parse stored content as a rinch-editor `DocNode` if it looks like one.

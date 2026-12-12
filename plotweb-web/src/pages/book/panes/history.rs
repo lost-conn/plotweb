@@ -31,9 +31,10 @@ pub(in crate::pages::book) fn aside_label(n: usize) -> String {
     if n == 1 { "1 passage kept aside".to_string() } else { format!("{n} passages kept aside") }
 }
 
-/// The read-only lines of a kept passage.
+/// The read-only lines of a kept passage. An older body carries HTML entities as literal
+/// text: decoded with the export's decoder.
 fn aside_text(content: &str) -> String {
-    plotweb_common::note_links::note_plain_text(content)
+    plotweb_common::markdown::decode_entities(&plotweb_common::note_links::note_plain_text(content))
 }
 
 fn render_aside(__scope: &mut RenderScope, oid: Signal<String>, history_aside: Signal<Option<(String, Vec<AsidePassage>)>>) -> NodeHandle {
@@ -569,6 +570,13 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kept_passage_from_an_older_body_reads_without_entities() {
+        // Older bodies carry the old editor's entities as literal text.
+        assert_eq!(super::aside_text("<p>Salt&comma; and the sea&period;</p>").trim(), "Salt, and the sea.");
+        assert_eq!(super::aside_text("<p>It&rsquor;s &ldquo;late&rdquo;</p>").trim(), "It\u{2019}s \u{201c}late\u{201d}");
+    }
+
     use super::*;
 
     #[test]

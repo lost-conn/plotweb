@@ -8,6 +8,9 @@ serde.workspace = true
 # Note bodies are stored as the editor's DocNode JSON; the link index reads them
 # structurally rather than pulling the editor schema into the shared types crate.
 serde_json.workspace = true
+# HTML entities older bodies carry as literal text (`&period;`, `&rsquor;`):
+# `markdown::decode_entities`, shared by the export and the client.
+html-escape = "0.2"
 
 [dev-dependencies]
 # Property tests for the tree core (`tree`): fractional keys stay ordered and short,
