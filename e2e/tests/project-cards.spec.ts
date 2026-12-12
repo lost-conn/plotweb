@@ -80,7 +80,7 @@ test("a new project is a one-manuscript card and opens straight into its manuscr
   const c = card(page, "Ashfall");
   await expectCardText(page, "Ashfall", ".bk-meta-foot", "1 manuscript · 1 note");
   // Word for word today's book card.
-  await expect(c.locator(".bk-meta-stats")).toHaveText("5 words · 1 chapters");
+  await expect(c.locator(".bk-meta-stats")).toHaveText("5 words · 1 chapter");
   await expect(c.locator(".bk-meta-edited")).toHaveText(/^edited /);
   await expect(c.locator(".bk-mss")).toHaveCount(0);
 
@@ -123,7 +123,7 @@ test("a project-backed project's card reads exactly as its book card did", async
     await typeInEditor(page, "Three words here.");
     await expect.poll(async () => (await serverBook(page.request, id)).word_count, { timeout: 30_000 }).toBe(3);
     await backToDashboard(page);
-    await expectCardText(page, "Flagged", ".bk-meta-stats", "3 words · 1 chapters");
+    await expectCardText(page, "Flagged", ".bk-meta-stats", "3 words · 1 chapter");
     // Title, words and chapters, the footer ("edited" may tick over meanwhile).
     const lines = async () =>
       Promise.all(
@@ -132,7 +132,7 @@ test("a project-backed project's card reads exactly as its book card did", async
         ),
       );
     const before = await lines();
-    expect(before).toEqual(["Flagged", "3 words · 1 chapters", "1 manuscript · 0 notes"]);
+    expect(before).toEqual(["Flagged", "3 words · 1 chapter", "1 manuscript · 0 notes"]);
 
     fs.appendFileSync(projectsFile, `${id}\n`);
     await expect.poll(async () => (await serverBook(page.request, id)).model ?? "book", { timeout: 15_000 }).toBe(

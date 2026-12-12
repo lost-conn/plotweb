@@ -10,7 +10,8 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{SCHEMA_2_CLIENT, TestApp, edit_project, paragraph_doc, write_body};
-use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey};
+use plotweb_crdt::project::binder;
+use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey, Role};
 use plotweb_server::projects;
 use serde_json::{Value, json};
 
@@ -248,4 +249,68 @@ async fn a_book_before_cutover_is_one_manuscript_with_its_notes_counted() {
         assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Git Era", "word_count": 0 }]), "{b}");
         assert_eq!(b["note_count"].as_u64(), Some(1), "{b}");
     }
+}
+
+/// Chapters are counted by what they are, wherever they sit: a manuscript of parts
+/// counts neither its parts nor its scenes, nor an excluded chapter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manuscript_of_parts_counts_its_chapters() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    assert_eq!(card(&mut app, &book).await["chapter_count"], json!(3));
+    let root = NodeId::new(book.as_str());
+    let set_levels = |app: &TestApp, names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        edit_project(app, &book, |p| binder::set_levels(p, &book, &names).unwrap());
+    };
+    set_levels(&app, &["Part", "Chapter", "Scene"]);
+    edit_project(&app, &book, |p| {
+        let mut part = node("part", "Part One", None);
+        part.role = Some(Role("Part".into()));
+        p.create_at(part, &root, 0).unwrap();
+        for (i, ch) in chapters.iter().enumerate() {
+            p.move_to(&NodeId::new(ch.as_str()), &NodeId::new("part"), i).unwrap();
+        }
+        let mut scene = node("s1", "A scene", Some("node:s1"));
+        scene.role = Some(Role("Scene".into()));
+        p.create_at(scene, &NodeId::new(chapters[0].as_str()), 0).unwrap();
+    });
+    assert_eq!(card(&mut app, &book).await["chapter_count"], json!(3));
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new(chapters[2].as_str()), |r| r.excluded = true).unwrap();
+    });
+    assert_eq!(card(&mut app, &book).await["chapter_count"], json!(2));
+
+    // No level called Chapter: the top-level list, as before.
+    set_levels(&app, &["Act", "Beat"]);
+    assert_eq!(card(&mut app, &book).await["chapter_count"], json!(1));
+}
+
+/// Set a document's `updated_at` (and `created_at`, if given), as time passing would.
+fn age(app: &TestApp, doc_id: &str, updated: &str, created: Option<&str>) {
+    let path = app.crdt_dir().join(format!("{doc_id}/manifest").replace(':', "%3A").replace('/', "%2F"));
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).expect("manifest file")).unwrap();
+    manifest["updated_at"] = json!(updated);
+    if let Some(created) = created {
+        manifest["created_at"] = json!(created);
+    }
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// The server making a book's project is not the author editing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn making_the_project_does_not_read_as_an_edit() {
+    let (mut app, book, chapters) = flat_book(true).await;
+    age(&app, &format!("book:{book}"), "2026-03-01 10:00:00", None);
+    for ch in [&chapters[0], &chapters[2]] {
+        age(&app, &format!("chapter:{ch}"), "2026-02-01 10:00:00", None);
+    }
+    let project = projects::doc_id(&book);
+    age(&app, &project, "2026-06-01 10:00:00", Some("2026-06-01 10:00:00"));
+    assert_eq!(card(&mut app, &book).await["updated_at"], json!("2026-03-01 10:00:00"));
+
+    // A body written since is an edit, and so is the first change to the project.
+    age(&app, &format!("chapter:{}", chapters[0]), "2026-04-01 10:00:00", None);
+    assert_eq!(card(&mut app, &book).await["updated_at"], json!("2026-04-01 10:00:00"));
+    age(&app, &project, "2026-07-01 10:00:00", None);
+    assert_eq!(card(&mut app, &book).await["updated_at"], json!("2026-07-01 10:00:00"));
 }
