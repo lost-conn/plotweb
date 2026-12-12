@@ -353,15 +353,28 @@ tree, and `agent_may` forbids the agent every shape-changing move.
   (`[binder] book X stays on: not flat (…)`) at boot and again whenever a re-read of the
   `@file` list drops it. The old panes would hide text. The same holds when the book's
   pre-binder backup is lost (an unreadable marker) or a later backup fails. *As built in
-  P7c* (`AppState::is_binder_book`, `binder::Binder::not_flat`): "not flat" is
-  `check_legacy`'s refusal, cached by the project's heads; the guard looks only at a book
-  that could have been nested (named now, covered by a pre-binder backup, on earlier in
-  this process, or found not flat by the boot scan, which reads every project-backed book
-  once), because no other client nests a project. A book made flat again (a flat
-  checkpoint restored, the nesting undone) follows the switch again. A project that
-  cannot be read counts as not flat (the binder stays on). Emptying the projects flag
-  still turns it off (the book is no longer project-backed): that is the partial rollback
-  above, not a binder switch.
+  P7c, review round 2* (`AppState::is_binder_book`, `binder::Binder`):
+  - The first time a book is on by name (named, covered by a pre-binder backup,
+    project-backed) the server writes a **record** in the canonical store,
+    `_binder/{id}` = `{"since", "how"}`. The record is never removed by the switch.
+  - A book is a binder book **iff** it is named and covered, **or** it has that record
+    and its project is not flat (`check_legacy` refuses it).
+  - A book that was **never** switched on (no record) is never held, however it came to
+    be not flat: an unreadable loc, a recovered chapter, MCP or adapter edits. The boot
+    lines name each such book (`[binder] book X is not flat (…) but its binder was never
+    switched on …: left off`), and it stays off.
+  - Cost: the record is read once per book per process. Flatness is checked once per
+    write of the project (the server counts every manifest write of a `project:`
+    document on its own write and sync paths, `sync::project_writes`): for every
+    project-backed book at boot, off the async threads, and afterwards only for a book
+    that has the record and is not on by name, on the first ask after a write.
+  - A project that cannot be read keeps the last decision. With no decision yet, the
+    record alone decides (on that path it is present: on), logged. A record that cannot
+    be read counts as absent (off), logged. A read error never switches on a book that
+    has no record.
+  - A book made flat again (a flat checkpoint restored, the nesting undone) follows the
+    switch again. Emptying the projects flag still turns it off (the book is no longer
+    project-backed): that is the partial rollback above, not a binder switch.
 - **Clients below schema 4**: held on that book (§2.4).
 - **The legacy replay** of pre-P3 `book:` work held on a schema-1 device: `apply_legacy_edit`
   refuses on a non-flat project. Today a refusal says the changes "will be tried again"
@@ -400,7 +413,8 @@ Recommended rollout:
 |---|---|---|
 | P7a, P7b deploys | Yes: redeploy the previous build | — |
 | A book's binder switched on, still flat | Yes: switch it off | — |
-| That book's first non-flat write | **No** for rollback; the binder stays on while the book is not flat, whatever the list or the backups say (§3.2's guard) | Restore a checkpoint from before (P5's `restore_manuscript` takes a flat version onto a nested book, keeping text from outside the version aside); the trash; the pre-binder backup |
+| A book never switched on (no record) that is not flat anyway | Not affected: it stays off whatever its shape, named at boot | Name it to give it the binder |
+| That book's first non-flat write | **No** for rollback; the binder stays on while the book is not flat, whatever the list or the backups say, because it has its `_binder/{id}` record (§3.2's guard) | Restore a checkpoint from before (P5's `restore_manuscript` takes a flat version onto a nested book, keeping text from outside the version aside); the trash; the pre-binder backup |
 | That book made flat again (a flat checkpoint restored, the nesting undone) | Yes: switch it off | — |
 | P7d (`*`) | Per book, as above | As above |
 
@@ -1163,7 +1177,7 @@ the notes tree's nodes in it.
    `a_switched_book_requires_schema_4_…` (a schema-3 client held on sync and REST writes,
    served on the other book), the Devices unit tests, `upgrade-gate.spec.ts`'s
    "schema 4" row.
-6. *§3.2's guard*, as §3.2 now describes it. Tests: `a_nested_book_stays_a_binder_book_when_it_is_dropped_from_the_list`
+6. *§3.2's guard* (replaced in round 2 by the record, below). Tests: `a_nested_book_stays_a_binder_book_when_it_is_dropped_from_the_list`
    (and turns off once flat again), `a_nested_book_stays_on_when_its_backup_is_lost_or_a_later_one_fails`,
    `the_boot_scan_keeps_a_nested_book_on_with_nothing_naming_or_covering_it`.
 7. *Deleting the open note* flushes its pending edit before `binder_delete` (the save
@@ -1191,6 +1205,62 @@ code outside the binder changed): default 106 passed, 46 skipped, 2 failed
 had collapsed the chrome: the spec now restores the chrome first, and it passed 2 of 2 in cutover); projects
 134 passed, 14 skipped, 6 failed (the known five plus notes-sigils:208, on the cutover
 known list; it fails the same way at e342971, before round 1). The 12 binder tests pass in projects mode.
+
+**Review round 2.** Each fix has a regression test.
+
+1. *The guard never switches a book on.* Round 1 held any project-backed book found not
+   flat, so a book nobody named could get the binder (and a schema-3 hold) from an
+   unreadable loc, a recovered chapter or an MCP or adapter edit. Now a book switched on
+   by name gets its `_binder/{id}` record (`binder::record_key`, written by
+   `Binder::record_on` from `is_binder_book` and the boot scan), and only a book with the
+   record is held (§3.2). The boot lines name every non-flat book that was never switched
+   on, and leave it off. Tests (`tests/binder.rs`):
+   `a_book_never_switched_on_is_never_held_however_it_is_nested` (nested by a direct
+   project edit, then `log_boot`: off, no record, schema 3 not held, also after a
+   restart), `the_record_survives_a_restart_and_keeps_a_nested_book_on_with_nothing_naming_or_covering_it`
+   (the record's fields, then a restart with the list emptied and the marker gone), and the
+   dropped-from-list and lost-backup tests from round 1, unchanged except that the
+   lost-backup test now switches the books on before nesting (the binder is the only
+   client that nests).
+2. *Guard cost.* `is_binder_book` no longer opens the store on every call. The record is
+   read once per book per process. Flatness is cached against
+   `sync::project_writes(doc)`, an in-memory count of manifest writes of each `project:`
+   document, bumped by the one manifest writer (`sync::put_manifest`) that every save,
+   sync round, adoption, disown and rebuild goes through. `check_legacy` runs at boot in
+   `spawn_blocking` for every project-backed book, then only on the first ask after a
+   write, and only for a book with the record that is not on by name. Test:
+   `a_decided_book_is_not_read_again_until_its_project_is_written` (a flat project put
+   back behind the server's back is not seen until the server writes the project).
+3. *Read errors.* An unreadable project keeps the last decision. With none, the record
+   decides (present: on), logged once. An unreadable record counts as absent (off),
+   logged once. Test: `an_unreadable_project_keeps_the_last_decision_and_without_one_only_the_record_decides`.
+4. *e2e harness schema.* `e2e/playwright.config.ts` reads `CLIENT_SCHEMA` from
+   `crates/plotweb-common/src/client.rs` (one place), instead of a literal 3.
+5. *Roles.* `Moved::roles_given` and the new `binder::Restored::roles_given` carry
+   `(node, role)`. `move_back` and the new `delete_back` (the Undo of a restore, by Restore
+   or by a drag out of the trash) take off only the roles still held as given, and only
+   from nodes that do not count, in the same change (`take_back_roles`). A refused
+   `set_role(None)` on an included node is told as `binder_model::NEEDS_ROLE_NOTICE`
+   (`op_refusal_text`), not the conflict notice. The proptest gains `UndoRestore` and a
+   step that moves, syncs with the server, then undoes (`run_move_sync_undo`: the Undo
+   lands or is refused exactly as `validate_move` says on the merged tree, and a role
+   changed by another device in between is kept). Tests:
+   `undo_keeps_a_role_the_author_changed_after_the_move`,
+   `undoing_a_restore_takes_back_the_roles_it_gave_in_the_same_change` (both restore paths,
+   one change), `binder_model::taking_the_role_off_a_part_that_counts_has_its_own_words`.
+6. *Known e2e failures* are now listed in `e2e/README.md` ("Known failures"), with
+   notes-sigils:208 on the projects list (it fails on main 2e1af57 in projects mode, 4 of
+   4, and at e342971).
+
+**Round 2 results.** `cargo test --workspace`: 746 passed, 0 failed (51 binaries).
+`PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server`: 409 passed. `plotweb-web` unit:
+374 passed. `trunk build`: clean. `tests/binder.rs`: 17. Crdt binder unit tests: 14. The
+binder proptest passed with `PROPTEST_CASES=500`. e2e cutover (`binder*`,
+`upgrade-gate`): 16 passed. e2e projects (the whole suite): 134 passed, 14 skipped, 6
+failed, exactly the projects known list in `e2e/README.md`; every binder test passes. No
+client code outside the binder changed (the harness change only relabels the specs' own
+REST requests with schema 4, which no book without the binder treats differently), so
+the default and full cutover suites were not rerun.
 
 **Left to P7d.** Turning the switch on for every book; deleting the old panes; front
 matter (the root's own body) editing; a "make it a note" action for aside passages;
