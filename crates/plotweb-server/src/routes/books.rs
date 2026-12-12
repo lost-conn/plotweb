@@ -97,6 +97,45 @@ pub async fn list(
     Json(serde_json::to_value(books).unwrap())
 }
 
+/// `POST /api/books/missing`: which of these ids have no book on this server.
+///
+/// The client's own book list (`user:{id}`) can name a book that was deleted elsewhere,
+/// and it hides such a card only on this answer. So it has to be a reliable one, which
+/// neither [`list`] nor [`get`] gives: a failed lookup reads as an empty list there and
+/// as a 404 here. This looks the rows up and says 500 if it cannot. A book that exists
+/// is never missing, whoever owns it and whatever state its documents are in.
+pub async fn missing(
+    State(state): State<AppState>,
+    AuthSession(_user_id): AuthSession,
+    Json(req): Json<MissingBooksRequest>,
+) -> impl IntoResponse {
+    if req.ids.len() > MAX_MISSING_BOOK_IDS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "too many ids" })),
+        );
+    }
+    let mut missing = Vec::new();
+    for id in req.ids {
+        let q = format!("Book.filter(.uuid == {}).limit(1)", quote(&id));
+        match state.rhype.exists(q).await {
+            Ok(true) => {}
+            Ok(false) => missing.push(id),
+            Err(e) => {
+                eprintln!("[books] could not look up {id}: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "could not look the books up" })),
+                );
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(MissingBooksResponse { missing }).unwrap()),
+    )
+}
+
 pub async fn create(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,

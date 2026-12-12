@@ -486,6 +486,40 @@ pub fn register_user(user_id: &str, store: AppStore) {
     register(Doc::User(user_id.to_string()), store);
 }
 
+/// The server's canonical `user:` document, for a device that has none of its own yet
+/// ([`crate::local_user::enter_user`]). `None` when there is nothing to take: the index
+/// does not sync here, the server holds none, or it could not be fetched.
+pub(crate) fn fetch_user_index(on_done: impl FnOnce(Option<CanonicalDoc>) + 'static) {
+    if !enabled_for_user() {
+        on_done(None);
+        return;
+    }
+    detached(|| {
+        // The url is the signed-in account's own whoever asks; the id is not in it.
+        send_get_canonical(&Doc::User(String::new()).url(), move |result| match result {
+            Ok(canonical) => on_done(canonical.bytes.is_some().then_some(canonical)),
+            Err(e) => {
+                log::warn!("sync user: could not fetch the server's copy: {}", e.message);
+                on_done(None);
+            }
+        })
+    });
+}
+
+/// Every book this device holds work for that the server has not confirmed: what this
+/// session counted, plus what the store kept from earlier ones. An error means it cannot
+/// be told.
+pub(crate) async fn books_with_unsent()
+-> rinch_storage::StorageResult<std::collections::HashSet<String>> {
+    let mut books: std::collections::HashSet<String> = crate::local_store::unsent_docs()
+        .await?
+        .into_iter()
+        .map(|(_, book_id)| book_id)
+        .collect();
+    PENDING.with(|p| books.extend(p.borrow().values().map(|pending| pending.book_id.clone())));
+    Ok(books)
+}
+
 /// Register the open book's `book:` doc and sync it now.
 ///
 /// Also registers the account's `user:` index. Under [`Gate::ByBook`] the index's own
@@ -2761,6 +2795,22 @@ mod upgrade_tests {
         let b2 = add(Doc::Book("b2".into()), Phase::Idle);
         let c2 = add(body("chapter:c2", "b2"), Phase::Idle);
         (b1, c1, b2, c2)
+    }
+
+    /// A device with no list of its own asks for the server's, once the index syncs here
+    /// at all; until a cut-over book is known there is nothing to take.
+    #[test]
+    fn a_new_device_fetches_the_servers_list() {
+        CUTOVER.with(|c| c.borrow_mut().clear());
+        let answered = Rc::new(std::cell::Cell::new(None));
+        let seen = answered.clone();
+        fetch_user_index(move |canonical| seen.set(Some(canonical.is_some())));
+        assert_eq!(answered.get(), Some(false));
+        assert!(sent().iter().all(|s| !s.ends_with("/api/sync/user")));
+
+        CUTOVER.with(|c| c.borrow_mut().insert("b1".to_string()));
+        fetch_user_index(|_| {});
+        assert!(sent().contains(&"GET /api/sync/user".to_string()));
     }
 
     #[test]

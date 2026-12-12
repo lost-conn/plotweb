@@ -1151,6 +1151,9 @@ pub async fn materialize_rescued_copy(doc_id: &str, slot: &str) -> StorageResult
     if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
         return Ok(structure_listing(&doc));
     }
+    if doc_id.starts_with("user:") {
+        return Ok(crate::local_user::rescued_list_lines(&doc).and_then(paragraphs));
+    }
     Ok(project_rescue(&doc))
 }
 
@@ -1185,6 +1188,11 @@ pub(crate) fn structure_listing(doc: &PersistedDoc) -> Option<String> {
         }
     }
     walk(&view, &view.root_order, 0, &mut lines);
+    paragraphs(lines)
+}
+
+/// `lines` as the `DocNode` JSON of a document with one paragraph each.
+fn paragraphs(lines: Vec<String>) -> Option<String> {
     let content: Vec<serde_json::Value> = lines
         .into_iter()
         .map(|text| {

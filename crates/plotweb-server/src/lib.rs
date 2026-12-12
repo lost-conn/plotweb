@@ -482,6 +482,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/devices/{device_id}", delete(routes::devices::forget))
         .route("/api/books", get(routes::books::list))
         .route("/api/books", post(routes::books::create))
+        .route("/api/books/missing", post(routes::books::missing))
         .route("/api/books/{id}", get(routes::books::get))
         .route("/api/books/{id}", put(routes::books::update))
         .route("/api/books/{id}", delete(routes::books::delete))

@@ -373,6 +373,9 @@ fn rescue_label(store: &AppStore, doc_id: &str) -> String {
     if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
         return "a project's chapters and notes".to_string();
     }
+    if doc_id.starts_with("user:") {
+        return "your list of projects".to_string();
+    }
     doc_id.to_string()
 }
 
@@ -581,6 +584,11 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                         if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
                             return "This device's chapters and notes for the project, as they were \
                                     when its changes could not be synced. Redo what is missing."
+                                .to_string();
+                        }
+                        if doc_id.starts_with("user:") {
+                            return "This device's list of projects, as it was when the \
+                                    server's replaced it."
                                 .to_string();
                         }
                         let live = live_paragraphs(&store, &doc_id);

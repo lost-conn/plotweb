@@ -402,3 +402,19 @@ test("a row's menu closes on Escape and on a press outside it", async ({ page })
   await closed();
   await expect(row(page, "One")).toHaveClass(/\bex\b/);
 });
+
+test("the manuscript's title and its level names use the project's heading font", async ({ page }) => {
+  const bookId = await binderBook(page, "Salt Type", BOOK);
+  const put = await page.request.put(`/api/books/${bookId}`, {
+    data: { font_settings: { h1: "Lora", body: "Jost" } },
+  });
+  expect(put.ok()).toBe(true);
+  await page.goto(`/project/${bookId}`);
+  const lora = /^"?Lora"?,/;
+  await expect(page.locator(".ws-book-title")).toHaveCSS("font-family", lora);
+  await expect(page.locator("#binder .brow-wrap.ms .btitle")).toHaveCSS("font-family", lora);
+  await page.locator("#binder .brow-wrap.ms .brow").click();
+  await expect(page.locator(".manuscript-view .mv-stack")).toHaveCSS("font-family", lora);
+  // The rows under it keep the body font.
+  await expect(row(page, "One").locator(".btitle")).toHaveCSS("font-family", /^"?Jost"?,/);
+});
