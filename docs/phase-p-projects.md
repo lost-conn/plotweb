@@ -63,6 +63,21 @@ Each slice is one PR, tested (`cargo test`, e2e, native desktop smoke) and deplo
 
 ## P4 flip runbook
 
+**Done in production on 2026-12-11, and changed by P7d. Read this first:**
+
+- **An unset or empty `PLOTWEB_PROJECTS_BOOKS` now means every book**, as `*` does. It is
+  never to be emptied to roll back: emptying it does nothing.
+- **The rollback is `PLOTWEB_PROJECTS_BOOKS=off`** (or `off,<id>,<id>`: only those stay
+  projects), and it is no longer a recovery plan. It folds back only books that are flat. A
+  book that had its binder and is no longer flat stays a project, with a log line. And this
+  build shows a book on `book:` **read-only**: to write in one, an older build (P6 or
+  earlier) has to be deployed as well.
+- What to use instead: a checkpoint restore (it takes a book back to any recorded shape),
+  the trash, and the pre-binder and pre-projects backups. `docs/phase-p7-binder.md` §3.4,
+  and its "P7d release steps" for what a release does and how to undo it.
+
+The steps below are the record of the flip. Where they say "empty", read `off`.
+
 The flip is a deploy-config change, made by hand with the author's go-ahead; nothing in the code
 turns it on. **Production flips by setting `PLOTWEB_PROJECTS_BOOKS` and restarting**, never by
 editing an `@file` at runtime: only the boot backup, taken before the stores open, is a

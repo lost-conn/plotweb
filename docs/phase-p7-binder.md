@@ -334,7 +334,8 @@ conditions:
 - every notes-tree node has body `note:{id}`;
 - no `loc` is unreadable.
 
-A rollback (`PLOTWEB_PROJECTS_BOOKS` emptied) of a flat book is lossless today. Once a book
+A rollback (`PLOTWEB_PROJECTS_BOOKS` emptied; since P7d, set to `off`) of a flat book is
+lossless today. Once a book
 is not flat, the same rollback is a **partial fold-back**: `FOLDED BACK ONLY PARTLY` names
 each node `book:` cannot show. Nothing is deleted, but those nodes are invisible to the
 P6-era client served from `book:`. If `book:` is then edited, the re-flag catch-up may be
@@ -348,7 +349,9 @@ tree, and `agent_may` forbids the agent every shape-changing move.
 ### 3.2 What stops working, per book, after that point
 
 - **Rollback by emptying the projects flag**: partial, as above. It stays available as an
-  emergency switch but is no longer a recovery plan.
+  emergency switch but is no longer a recovery plan. *Since P7d* an empty flag means every
+  book, the rollback is spelled `off`, and a book with a `_binder/{id}` record that is not
+  flat is left out of it (it stays a project, with its binder).
 - **Turning the binder off for that book**: ignored, with a loud log line
   (`[binder] book X stays on: not flat (…)`) at boot and again whenever a re-read of the
   `@file` list drops it. The old panes would hide text. The same holds when the book's
@@ -387,7 +390,8 @@ tree, and `agent_may` forbids the agent every shape-changing move.
 P7 ships **behind a per-book server switch**: `PLOTWEB_BINDER_BOOKS=<ids>|*|@file`, parsed
 like `PLOTWEB_PROJECTS_BOOKS`. REST `Book` gains `binder: Option<bool>`. A client shows the
 binder only when it is set, and otherwise the old panes, which run on native ops after
-P7b. A switched-on book requires schema 3 (4 since P7c, §2.4).
+P7b. A switched-on book requires schema 3 (4 since P7c, §2.4). *Since P7d* there are no old
+panes and a list of ids is no longer a limit: §9, "P7d".
 
 **A pre-binder backup goes first.** The boot that finds a binder-switched book not covered
 by any backup takes a full backup: `{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`,
@@ -406,6 +410,7 @@ Recommended rollout:
    pre-binder backup is taken). Nest, exclude, cut, restore a checkpoint, and use two
    devices. Then switch on one real book.
 5. **P7d**: `*` + restart. The old panes and the client's shadow write path are deleted.
+   (Steps: "P7d release steps" in §9.)
 
 **What is irreversible, and when:**
 
@@ -1262,9 +1267,9 @@ client code outside the binder changed (the harness change only relabels the spe
 REST requests with schema 4, which no book without the binder treats differently), so
 the default and full cutover suites were not rerun.
 
-**Left to P7d.** Turning the switch on for every book; deleting the old panes; front
-matter (the root's own body) editing; a "make it a note" action for aside passages;
-a placeholder inside a container's empty editor.
+**Left to P7d.** Turning the switch on for every book; deleting the old panes; a
+placeholder inside a container's empty editor (all done there). Still open after P7d:
+front matter (the root's own body) editing; a "make it a note" action for aside passages.
 
 ### P7d: the binder for every book (design)
 
@@ -1336,6 +1341,101 @@ its project has not reached this device.
 is not flat cannot, by anything but restoring a checkpoint. Redeploying the P7c build is
 possible at any time: it reads the five ids as a limit again, and the guard keeps the
 binder on every other book that is no longer flat.
+
+### P7d as built
+
+**Server.** `cutover.rs` reads all three variables with one parser (`parse_switch`); what a
+bare list of ids means is the variable's own (`BareList`: a limit for the projects list, not
+for the binder's). `binder.rs` and `projects.rs` hold the rest of the design above.
+`tests/switches_boot.rs` boots a server for each value of the table.
+
+**Client, removed.** The sidebar's chapter list, the chapters pane's list, the notes page
+with its Tree view, and everything that wrote structure over REST or into the shadow
+(`pages/book/sidebar.rs`, the section and pane headers, the list drag and drop, the `book:`
+writers in `local_book.rs`), with their state, CSS and API calls. The shadow itself stays:
+it is what every reader of chapters and notes reads, and it is written only from the project.
+
+**Client, what took their place.**
+- The workspace tools under the binder have a **Timeline** entry: the notes' timeline, its
+  filter bar and the calendar button are a page of their own (`#timeline-pane`). The filter
+  is one signal, so it is the same in the binder's Notes and on the timeline.
+- With the notes filter on, a note kept only as the way to a match is drawn faint, and the
+  mark of a dated note says the date on hover. Both were the Tree view's.
+- On a phone the sidebar is always the bottom sheet.
+- The manuscript's page (the binder's first row) is what "Chapters" was: the word count,
+  Import and Export, the level stack, what starts a reader page, and the top level's contents.
+- A container's empty editor says "Text before what this contains: an epigraph, an
+  introduction (optional)" (`state::CONTAINER_PLACEHOLDER`, the editor's own placeholder:
+  never part of the text).
+
+**A book without the binder** is `pages/book/plain_list.rs`. Four notices, by what is known:
+
+| Notice | When |
+|---|---|
+| This project opens read-only for now | the server has no binder for it |
+| This project has not loaded on this device | the server has one, but the project's document has not reached this device |
+| This project could not be loaded | the server did not answer for the book |
+| Still opening… | nothing after 10 s |
+
+Limits, all in this rare state only: from the server's lists (no project on the device) an
+excluded scene inside a chapter, and a note inside a chapter, are not listed. They are in
+the project and appear once it loads. A browser with no local storage at all cannot hold a
+project, so it stays read-only. Project settings (title, description, cover) and a history
+restore go through the server and still work.
+
+**Q5 for every book.** The card's "edited" counts note edits on every book, switched or not.
+
+**Old clients.** Every book with its binder on requires client schema 4, so after the
+release a build below it is held on **every** project, where before it was held on the five
+switched ones. (A build below schema 2 already was, since the projects flip.) Its work stays on the device and is delivered after the update.
+
+### P7d release steps
+
+Needs the author's go-ahead. Merging into `main` deploys nothing; merging into `release` does.
+
+1. **Look at Settings → Devices first**, for every account that writes. A device marked
+   "needs update" will be held on every project once this is live. A web page only has to be
+   reloaded. A desktop app has to be replaced, so publish a desktop release that reports
+   schema 4 before this one goes live.
+2. **Variables.** Nothing has to change for the deploy to be safe. Recommended:
+   - `PLOTWEB_BINDER_BOOKS`: `*`, or remove it (the five ids work, and log a line asking for
+     this);
+   - `PLOTWEB_PROJECTS_BOOKS`: leave `*`. Never `off`, except as the rollback below;
+   - `PLOTWEB_CUTOVER_BOOKS`: leave it (ignored since F6).
+3. **Disk.** The first boot copies the canonical store, rhypedb and SQLite once more.
+4. **Deploy, and read the boot lines**, in this order:
+   - `[binder] pre-binder backup: N book(s) named for the binder and not covered by any
+     backup: taking a full backup`, then `[binder] pre-binder backup …/pre-binder-<UTC> ok (full, covers …)`.
+     On later boots: `every book named for the binder is covered by an earlier backup (…);
+     none taken`;
+   - `[projects] project-backed books: every book (*)`, and the `[projects] boot: …` line
+     with **0 refused**;
+   - `[binder] the binder is on for: …`, after `*` with no line that says a list is not a limit;
+   - one `[binder] book X: binder switched on, recorded as _binder/X` for each book that had
+     none, and on every boot `[binder] book X: binder on (requires client schema 4)`;
+   - `[binder] boot: N of N book(s) have the binder; 0 open read-only`. **This is the line to
+     check.** If the second number is not 0, a `NO BINDER` line above it names each book and
+     says why.
+5. **Check in the app**: a project of your own opens with the binder and takes a word; the
+   dashboard's counts are what they were; a beta link still reads.
+6. **If the backup failed** (`NO BINDER WILL BE SWITCHED ON …`, in a starred banner): the books
+   already switched on and covered keep working, every other book opens read-only, and each
+   is backed up and switched on at its next request if it can be. Usually the disk is full:
+   make room and restart.
+
+**What can still be undone.**
+
+| To undo | How | What it costs |
+|---|---|---|
+| The release | Redeploy the build before it | It reads an empty variable as "none", so keep `PLOTWEB_PROJECTS_BOOKS=*` set. With the binder at `*` every book keeps it; with the five ids the others go back to the old panes, except those that are no longer flat. Nothing is lost |
+| The binder, for a flat book | There is no other sidebar in this build, so `PLOTWEB_BINDER_BOOKS=off` makes it read-only. Only useful to stop writes | Writing |
+| A project, for a flat book | `PLOTWEB_PROJECTS_BOOKS=off` (or the ids to keep) and restart: it is folded back into `book:` whole | It is read-only in this build; to write in it, deploy P6 or earlier as well, with the variable empty (it does not know `off`) |
+| Either, for a book that is no longer flat | Not possible. Both switches leave it alone and say so in the log | Restore a checkpoint (P5), the trash, or the pre-binder backup by hand |
+
+**Tests.** `tests/switches_boot.rs`, `tests/binder.rs`, `tests/projects.rs`; the client's
+`plain_list` and `binder_model` unit tests; e2e `binder-every-book.spec.ts` (no variables
+set), `no-binder.spec.ts` (an older server, a lost connection, `book:`, git), and the specs
+ported from the old panes. Modes: `e2e/README.md`.
 
 ## 10. Reader pages
 
