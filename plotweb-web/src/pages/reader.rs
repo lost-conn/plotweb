@@ -1703,7 +1703,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             // endpoints. No feedback / progress / bookmark writes in this mode.
             let bid_ch = bid.clone();
             api::get::<Book>(&format!("/api/books/{}", bid), move |book| {
-                api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid_ch), move |chapters| {
+                // A binder book (P7c) previews its included sections, nested scenes
+                // too, as its beta readers will read it; any other book its chapters.
+                let list = if book.as_ref().is_ok_and(|b| b.binder == Some(true)) { "sections" } else { "chapters" };
+                api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |chapters| {
                 match (book, chapters) {
                     (Ok(book), Ok(chs)) => {
                         if let Some(fs) = &book.font_settings {

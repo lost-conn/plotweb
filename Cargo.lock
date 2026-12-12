@@ -2024,6 +2024,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 name = "plotweb-common"
 version = "0.1.0"
 dependencies = [
+ "html-escape",
  "proptest",
  "serde",
  "serde_json",
@@ -2052,6 +2053,7 @@ dependencies = [
  "docx-rs",
  "epub-builder",
  "html-escape",
+ "plotweb-common",
  "pulldown-cmark 0.13.4",
  "rinch-editor-core",
  "serde_json",

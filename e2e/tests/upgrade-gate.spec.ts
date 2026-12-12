@@ -93,7 +93,7 @@ test("Settings lists this device with its version and schema", async ({ page, ba
   const row = section.locator(".device-row", { hasText: "This device" });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("Web browser");
-  await expect(row).toContainText(/Version \d+\.\d+\.\d+ · schema 3/);
+  await expect(row).toContainText(/Version \d+\.\d+\.\d+ · schema 4/);
   await expect(row.locator(".device-badge.update")).toHaveCount(0);
   await expect(section).toContainText("Every device is on the current version.");
 });

@@ -687,6 +687,11 @@ where
                 }
             }
 
+            // A binder book's banners (P7c): excluded, cut, no text yet, beyond the stack.
+            if store.binder.with(|b| b.is_some()) {
+                {super::super::binder::render_editor_banner(__scope, state, store)}
+            }
+
             // Formatting toolbar: no selection-driven popover — see the doc comment
             // on `editor_toolbar` in editor_utils.rs. Anchoring to the caret *is*
             // possible (the note editor's sigil menu does it); what rinch has no
@@ -787,6 +792,10 @@ where
             // and was pushed below the fold, so the word count and save state
             // were only reachable by scrolling to the end of the chapter —
             // strictly worse than the topbar it replaced.
+            if store.binder.with(|b| b.is_some()) {
+                {super::super::binder::render_children(__scope, state, store)}
+            }
+
             div { class: "editor-footer",
                 div {
                     class: "editor-word-count",

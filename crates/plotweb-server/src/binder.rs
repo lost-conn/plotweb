@@ -4,7 +4,8 @@
 //! re-read when it changes), names the books whose binder is switched on. **Empty in
 //! production** until P7c/P7d. In P7a the switch is dark: it only
 //!
-//! - raises the client schema such a book requires to [`REQUIRED_SCHEMA`] (3), through
+//! - raises the client schema such a book requires to [`REQUIRED_SCHEMA`] (4 since P7c;
+//!   3 in P7a/P7b), through
 //!   `client_gate::required_schema` (sync 426) and `client_gate::rest_gate` (REST writes),
 //!   so a P3–P6 build, which would show a nested book as its legacy view with the nested
 //!   text missing, is held behind the upgrade banner instead (§2.4);
@@ -22,9 +23,28 @@
 //! canonical-store one at runtime for a book named later through the `@file` (taken
 //! before the book's project lock, like P4's; best-effort, for testing). A backup that
 //! fails leaves the uncovered books switched off (schema 2, no binder) for the rest of
-//! the process and is retried at the next boot.
+//! the process, unless they are no longer flat (below), and is retried at the next boot.
+//!
+//! **A book switched on once stays on while it is not flat** (§3.2, the guard). The
+//! first time a book is on by name (named, covered, project-backed) the server writes a
+//! record in the canonical store, `_binder/{id}` (`{"since", "how"}`, [`record_key`]). A
+//! book is a binder book iff it is **named and covered**, or it **has that record and its
+//! project is not flat** (`check_legacy` refuses: nested, excluded, a `node:` body…):
+//! dropped from the list, or its backup lost or failed, such a book keeps its binder,
+//! because the old panes would hide its text, and says so loudly
+//! (`[binder] book X stays on: not flat (…)`) at boot and after every re-read of the list.
+//! A book that was **never** switched on is never held, however it came to be not flat
+//! (an unreadable loc, a recovered chapter, MCP or adapter edits): the boot lines name
+//! it, and it stays off.
+//!
+//! The decision is cheap: the record is read once per book per process, and flatness is
+//! checked once per write of the project ([`crate::sync::project_writes`], counted on the
+//! server's own write and sync paths), at boot off the async threads, then lazily after a
+//! write, only for a book that has the record and is not on by name. A project that
+//! cannot be read keeps the last decision; with none, the record alone decides (it is
+//! present on that path: on), logged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -35,9 +55,42 @@ use crate::projects::backup::{Coverage, Wanted};
 /// The variable naming the switched books.
 pub const ENV: &str = "PLOTWEB_BINDER_BOOKS";
 
-/// The client schema a switched book requires (§2.4): the first that writes projects
-/// natively (P7b).
-pub const REQUIRED_SCHEMA: u32 = plotweb_common::client::NATIVE_SCHEMA;
+/// The client schema a switched book requires (§2.4): the first with the binder (P7c,
+/// [`plotweb_common::client::BINDER_SCHEMA`]). A P7b build (schema 3) writes natively but
+/// has no binder, so it gets the 426 hold on such a book.
+pub const REQUIRED_SCHEMA: u32 = plotweb_common::client::BINDER_SCHEMA;
+
+/// The canonical-store key of `book_id`'s record that its binder was switched on (§3.2).
+pub fn record_key(book_id: &str) -> String {
+    format!("_binder/{book_id}")
+}
+
+/// What `_binder/{id}` holds.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Record {
+    since: String,
+    how: String,
+}
+
+/// A project's flatness, as the guard last decided it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Flatness {
+    /// `check_legacy` accepts it (or the book has no project).
+    Flat,
+    /// `check_legacy` refuses it, with why.
+    NotFlat(String),
+    /// It cannot be read and nothing was decided before (why).
+    Unknown(String),
+}
+
+impl From<Option<String>> for Flatness {
+    fn from(why: Option<String>) -> Self {
+        match why {
+            Some(why) => Flatness::NotFlat(why),
+            None => Flatness::Flat,
+        }
+    }
+}
 
 pub mod backup {
     //! The pre-binder backup: P4's mechanism ([`crate::projects::backup`]) under its own
@@ -64,7 +117,7 @@ pub mod backup {
                            before its binder is switched on.",
         failed: &[
             "NO BINDER WILL BE SWITCHED ON for a book no backup covers: the pre-binder backup did not complete: {why}",
-            "Those books keep the old panes and require client schema 2.",
+            "Those books keep the old panes and require client schema 2 (one that is no longer flat keeps its binder: §3.2).",
             "Retried on the next boot.",
         ],
         needs: any_book,
@@ -97,6 +150,16 @@ struct Inner {
     reserve: u64,
     /// Books already logged as named but not switched on (once each per process).
     warned: BTreeSet<String>,
+    /// Whether each book has its `_binder/{id}` record, as read or written in this
+    /// process (a read that failed is not kept).
+    recorded: BTreeMap<String, bool>,
+    /// Each checked project's flatness, at the write count it was checked at
+    /// ([`crate::sync::project_writes`]): `Some(why)` when it is not flat.
+    flat: BTreeMap<String, (u64, Option<String>)>,
+    /// Books already logged as kept on by the guard (again after each re-read).
+    held_logged: BTreeSet<String>,
+    /// Books whose record or project could not be read, logged once each.
+    unreadable_logged: BTreeSet<String>,
 }
 
 /// Which books have the binder switched on. Shared by every clone of the app state.
@@ -127,6 +190,10 @@ impl Binder {
                 coverage: Coverage::default(),
                 reserve: crate::f6::DEFAULT_RESERVE,
                 warned: BTreeSet::new(),
+                recorded: BTreeMap::new(),
+                flat: BTreeMap::new(),
+                held_logged: BTreeSet::new(),
+                unreadable_logged: BTreeSet::new(),
             })),
             taking: Arc::new(std::sync::Mutex::new(())),
         }
@@ -137,6 +204,20 @@ impl Binder {
         if let Ok(mut inner) = self.inner.write() {
             inner.source = source_of(spec);
             inner.warned.clear();
+            inner.held_logged.clear();
+        }
+    }
+
+    /// Forget what this process saw (the records read, the flatness cache, what was
+    /// logged), as a new process would start: for tests of a restart. The records in the
+    /// store stay.
+    pub fn restart(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.recorded.clear();
+            inner.flat.clear();
+            inner.warned.clear();
+            inner.held_logged.clear();
+            inner.unreadable_logged.clear();
         }
     }
 
@@ -253,6 +334,119 @@ impl Binder {
         }
     }
 
+    /// Whether `book_id` was ever switched on: its `_binder/{id}` record, read once per
+    /// process. `Err` when it cannot be read (not kept, so asked again next time).
+    pub fn has_record(&self, crdt_dir: &Path, book_id: &str) -> Result<bool, String> {
+        if let Some(known) = self.inner.read().ok().and_then(|i| i.recorded.get(book_id).copied()) {
+            return Ok(known);
+        }
+        let key = record_key(book_id);
+        let found = crate::sync::store_get(crdt_dir, &key)
+            .map_err(|e| format!("{key}: {e}"))?
+            .is_some();
+        if let Ok(mut inner) = self.inner.write() {
+            inner.recorded.insert(book_id.to_string(), found);
+        }
+        Ok(found)
+    }
+
+    /// Write `book_id`'s record unless it has one: the book is on by name (named,
+    /// covered, project-backed). Once per book per process; a failure is logged and
+    /// tried again on the next call.
+    pub(crate) fn record_on(&self, crdt_dir: &Path, book_id: &str) {
+        if self.has_record(crdt_dir, book_id) == Ok(true) {
+            return;
+        }
+        let key = record_key(book_id);
+        let record = Record {
+            since: crate::sync::now_stamp(),
+            how: "named in PLOTWEB_BINDER_BOOKS and covered by a pre-binder backup".into(),
+        };
+        let written = serde_json::to_vec(&record)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| crate::sync::store_put(crdt_dir, &key, &bytes).map_err(|e| e.to_string()));
+        match written {
+            Ok(()) => {
+                if let Ok(mut inner) = self.inner.write() {
+                    inner.recorded.insert(book_id.to_string(), true);
+                }
+                println!("[binder] book {book_id}: binder switched on, recorded as {key}");
+            }
+            Err(why) => self.log_unreadable(
+                book_id,
+                &format!(
+                    "its binder is on, but its record {key} could not be written: {why}. Until it \
+                     is (tried again on each request), the guard (§3.2) would not keep it on if \
+                     it were dropped from the list."
+                ),
+            ),
+        }
+    }
+
+    /// Whether `book_id`'s project is flat ([`Flatness`]). Checked once per write of the
+    /// project in this process ([`crate::sync::project_writes`]), so a book whose
+    /// project did not move costs no store read. A project that cannot be read keeps the
+    /// last answer; with none it is [`Flatness::Unknown`]. Blocking on a miss.
+    pub fn flatness(&self, crdt_dir: &Path, book_id: &str) -> Flatness {
+        let doc = crate::projects::doc_id(book_id);
+        let writes = crate::sync::project_writes(&doc);
+        let last = self.inner.read().ok().and_then(|i| i.flat.get(book_id).cloned());
+        if let Some((at, why)) = &last
+            && *at == writes
+        {
+            return Flatness::from(why.clone());
+        }
+        // Unlocked: a save may sweep the generation mid-read; that is a read error, and
+        // a read error decides nothing.
+        let why = match crate::projects::load_blocking(crdt_dir, book_id) {
+            Ok(Some((project, _))) => plotweb_crdt::project::check_legacy(&project).err().map(|r| r.to_string()),
+            Ok(None) => None,
+            Err(e) => {
+                let e = format!("its project cannot be read: {e}");
+                return match last {
+                    Some((_, why)) => {
+                        self.log_unreadable(book_id, &format!("{e}; keeping the last decision"));
+                        Flatness::from(why)
+                    }
+                    None => Flatness::Unknown(e),
+                };
+            }
+        };
+        if let Ok(mut inner) = self.inner.write() {
+            inner.flat.insert(book_id.to_string(), (writes, why.clone()));
+        }
+        Flatness::from(why)
+    }
+
+    /// Log, once per book per process, that its record or project could not be read.
+    pub(crate) fn log_unreadable(&self, book_id: &str, what: &str) {
+        let first = self
+            .inner
+            .write()
+            .map(|mut i| i.unreadable_logged.insert(book_id.to_string()))
+            .unwrap_or(false);
+        if first {
+            eprintln!("[binder] book {book_id}: {what}");
+        }
+    }
+
+    /// Log, once per book (again after a re-read of the list), that the guard keeps
+    /// `book_id`'s binder on, and why it would otherwise be off.
+    pub(crate) fn log_held(&self, book_id: &str, off_because: &str, why: &str) {
+        let first = self
+            .inner
+            .write()
+            .map(|mut i| i.held_logged.insert(book_id.to_string()))
+            .unwrap_or(false);
+        if first {
+            eprintln!(
+                "[binder] book {book_id} stays on: not flat ({why}). {off_because}, but the old panes would \
+                 hide its text (docs/phase-p7-binder.md §3.2). Restore a flat checkpoint to make it \
+                 flat again before switching it off."
+            );
+        }
+    }
+
     /// Log, once per book per process, why a named book's binder is not on.
     pub(crate) fn warn_once(&self, book_id: &str, why: &str) {
         let first = self
@@ -312,6 +506,8 @@ impl Binder {
             *list = parse_list(&text);
             *held = stamp;
             eprintln!("[binder] binder books from {}: {list:?}", path.display());
+            // A re-read says again which books the guard keeps on.
+            guard.held_logged.clear();
         }
     }
 }
@@ -339,22 +535,80 @@ fn parse_list(text: &str) -> Cutover {
     Cutover::parse(&entries.join(","))
 }
 
+/// What the boot scan found for one book (§3.2).
+enum Scanned {
+    /// On by name (its record written now if it had none).
+    OnByName,
+    /// Has its record and its project is not flat: kept on.
+    Held,
+    /// Not flat, but never switched on: left off.
+    NeverOn(String),
+    Other,
+}
+
+/// The guard's boot scan (§3.2), off the async threads: writes the record of every book
+/// on by name, and decides every project-backed book's flatness once, so the first
+/// requests find it cached.
+async fn scan_at_boot(state: &crate::AppState, book_ids: &[String]) -> Vec<(String, Scanned)> {
+    let ids: Vec<(String, bool)> = book_ids
+        .iter()
+        .filter(|id| state.is_project_book(id))
+        .map(|id| (id.clone(), state.binder.is_named(id) && state.binder.is_covered(id)))
+        .collect();
+    let binder = state.binder.clone();
+    let crdt_dir = state.crdt_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        ids.into_iter()
+            .map(|(id, by_name)| {
+                if by_name {
+                    binder.record_on(&crdt_dir, &id);
+                    return (id, Scanned::OnByName);
+                }
+                let flat = binder.flatness(&crdt_dir, &id);
+                let scanned = match (binder.has_record(&crdt_dir, &id), flat) {
+                    (Ok(true), Flatness::NotFlat(_) | Flatness::Unknown(_)) => Scanned::Held,
+                    (Ok(false), Flatness::NotFlat(why)) => Scanned::NeverOn(why),
+                    _ => Scanned::Other,
+                };
+                (id, scanned)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// The boot lines: what is named, and each named book's state (a named book that stays
-/// off says why, once). Call after `projects::boot`, so "project-backed" is decided.
+/// off says why, once), every book the guard keeps on, and every book that is not flat
+/// but was never switched on (left off) (§3.2). Call after `projects::boot`, so
+/// "project-backed" is decided.
 pub async fn log_boot(state: &crate::AppState) {
     let book_ids = crate::projects::all_book_ids(state).await;
     if state.binder.is_off() {
         println!("[binder] no books have the binder switched on ({ENV} unset)");
-        return;
+    } else {
+        println!("[binder] binder books: {}", state.binder.describe());
     }
-    println!("[binder] binder books: {}", state.binder.describe());
     let coverage = state.binder.coverage();
     if let Some(why) = &coverage.failed {
         eprintln!("[binder] the pre-binder backup failed this boot: {why}");
     }
-    for id in book_ids.iter().filter(|id| state.binder.is_named(id.as_str())) {
-        if state.is_binder_book(id) {
-            println!("[binder] book {id}: binder on (requires client schema {REQUIRED_SCHEMA})");
+    for (id, scanned) in scan_at_boot(state, &book_ids).await {
+        match scanned {
+            Scanned::OnByName => {
+                println!("[binder] book {id}: binder on (requires client schema {REQUIRED_SCHEMA})");
+            }
+            // Says `stays on: not flat` (once per re-read).
+            Scanned::Held => {
+                state.is_binder_book(&id);
+            }
+            Scanned::NeverOn(why) => eprintln!(
+                "[binder] book {id} is not flat ({why}) but its binder was never switched on \
+                 (no {}): left off. The old panes do not show all of it; name it in {ENV} to \
+                 give it the binder (docs/phase-p7-binder.md §3.2).",
+                record_key(&id)
+            ),
+            Scanned::Other => {}
         }
     }
 }

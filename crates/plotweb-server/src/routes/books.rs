@@ -408,6 +408,31 @@ pub async fn word_counts(
     }
 }
 
+/// `GET /api/books/{id}/sections` (phase P, P7c): the manuscript's **included sections**
+/// with their text, in reading order (`crate::manuscript::chapters`: nested scenes
+/// included, excluded and cut ones not) — what export and beta read. The binder's client
+/// searches and previews this rather than the top-level `/chapters` list, so a nested
+/// scene is never hidden. A flat book answers exactly its chapter list. Read-only.
+pub async fn sections(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &id, &user_id).await {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+    }
+    match crate::manuscript::chapters(&state, &id).await {
+        Ok(chapters) => (StatusCode::OK, Json(json!(chapters))),
+        Err(e) => {
+            eprintln!("[books] book:{id}: sections: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "the manuscript could not be read" })),
+            )
+        }
+    }
+}
+
 pub async fn delete(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,

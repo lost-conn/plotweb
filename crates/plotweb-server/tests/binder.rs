@@ -1,7 +1,7 @@
 //! Phase P, P7a: the per-book binder switch (`PLOTWEB_BINDER_BOOKS`), dark.
 //!
 //! A switched book (named, project-backed, covered by a pre-binder backup) requires
-//! client schema 3 and reads `Book::binder = true`; nothing changes for any other book.
+//! client schema 4 (`BINDER_SCHEMA`, P7c; 3 before) and reads `Book::binder = true`; nothing changes for any other book.
 //! Also `GET /api/books/{id}/word-counts`.
 
 mod common;
@@ -12,6 +12,8 @@ use plotweb_common::tree::{Kind, NodeId, NodeRecord};
 use serde_json::{json, Value};
 
 const SCHEMA_3_CLIENT: &str = "schema=3; version=test; platform=test; device=test-device";
+/// A P7c build: the binder (`BINDER_SCHEMA`).
+const SCHEMA_4_CLIENT: &str = "schema=4; version=test; platform=test; device=test-device";
 
 /// Two project-backed books, nothing named for the binder yet.
 async fn two_books() -> (TestApp, String, String) {
@@ -91,27 +93,37 @@ async fn the_pre_binder_backup_is_taken_once_and_covers_the_switched_books() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_switched_book_requires_schema_3_and_no_other_book_does() {
+async fn a_switched_book_requires_schema_4_and_no_other_book_does() {
     let (mut app, a, b) = two_books().await;
     app.flag_binder(&a);
 
-    // Sync: 426 asking for 3 on the switched book; the other book still takes schema 2.
+    // Sync: 426 asking for 4 on the switched book; the other book still takes schema 2.
     let (status, json) = heads_status(&mut app, &a).await;
     assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{json}");
     assert_eq!(json["error"], "upgrade_required");
-    assert_eq!(json["required_schema"], 3);
+    assert_eq!(json["required_schema"], 4);
     assert_eq!(heads_status(&mut app, &b).await.0, StatusCode::OK);
 
     // REST: a write is held the same way; reads are never gated.
     let r = app.post(&format!("/api/books/{a}/chapters"), &json!({ "title": "Two" })).await;
     assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{}", r.json);
-    assert_eq!(r.json["required_schema"], 3);
+    assert_eq!(r.json["required_schema"], 4);
     assert_eq!(app.get(&format!("/api/books/{a}/chapters")).await.status, StatusCode::OK);
     let r = app.post(&format!("/api/books/{b}/chapters"), &json!({ "title": "Two" })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
 
-    // A schema-3 client is served.
+    // A P7b build (schema 3) writes natively but has no binder: held too, on sync and
+    // REST writes, while the other book serves it.
     app.set_client(Some(SCHEMA_3_CLIENT));
+    let (status, json) = heads_status(&mut app, &a).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{json}");
+    assert_eq!((json["required_schema"].clone(), json["client_schema"].clone()), (json!(4), json!(3)));
+    let r = app.post(&format!("/api/books/{a}/chapters"), &json!({ "title": "Two" })).await;
+    assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{}", r.json);
+    assert_eq!(heads_status(&mut app, &b).await.0, StatusCode::OK);
+
+    // A schema-4 client is served.
+    app.set_client(Some(SCHEMA_4_CLIENT));
     assert_eq!(heads_status(&mut app, &a).await.0, StatusCode::OK);
     let r = app.post(&format!("/api/books/{a}/chapters"), &json!({ "title": "Two" })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
@@ -167,7 +179,7 @@ async fn a_book_named_at_runtime_is_backed_up_first() {
 async fn a_note_edit_counts_as_an_edit_only_on_a_switched_book() {
     let (mut app, a, b) = two_books().await;
     app.flag_binder(&a);
-    app.set_client(Some(SCHEMA_3_CLIENT));
+    app.set_client(Some(SCHEMA_4_CLIENT));
     let (a_before, b_before) = (edited(&mut app, &a).await, edited(&mut app, &b).await);
     // Clocks are to the second.
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -274,7 +286,7 @@ async fn a_book_created_after_an_all_books_backup_gets_its_own() {
     assert!(held.contains(&a) && held.contains(&b), "{held:?}");
     assert_eq!(binder_dirs(&app).len(), 1);
 
-    app.set_client(Some(SCHEMA_3_CLIENT));
+    app.set_client(Some(SCHEMA_4_CLIENT));
     let c = app.create_book("Gamma").await;
     assert!(!held.contains(&c));
     // Created, ensured (its project made), and covered by a runtime backup first.
@@ -288,4 +300,251 @@ async fn a_book_created_after_an_all_books_backup_gets_its_own() {
     // The pre-projects marker keeps P4's meaning: `*` there lists no books.
     let projects = plotweb_server::projects::backup::read(app.backup_root());
     assert!(projects.backups.iter().all(|m| m.books.is_none()));
+}
+
+/// P7c: the chapter editor opens any node with a role, wherever it sits, so on a binder
+/// book `GET …/chapters/{id}` reads a nested scene (and a scene cut to the notes) by its
+/// body. Any other book still answers 404 for a node that is not a top-level chapter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binder_book_serves_a_nested_node_to_the_chapter_editor() {
+    let (mut app, a, b) = two_books().await;
+    for book in [&a, &b] {
+        let one = app.get(&format!("/api/books/{book}/chapters")).await.json[0]["id"].as_str().unwrap().to_string();
+        let one_id = NodeId::new(one.as_str());
+        edit_project(&app, book, |p| {
+            let mut r = NodeRecord::new(NodeId::new("s1"), Kind::Node);
+            r.title = "A scene".into();
+            r.body = Some(format!("node:s1-{book}"));
+            p.create_at(r, &one_id, 0).unwrap();
+        });
+        write_body(&app, book, &format!("node:s1-{book}"), &paragraph_doc("Scene words."));
+    }
+    app.flag_binder(&a);
+    app.set_client(Some(SCHEMA_4_CLIENT));
+
+    let r = app.get(&format!("/api/books/{a}/chapters/s1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["title"], json!("A scene"));
+    assert_eq!(r.json["word_count"], json!(2));
+    assert!(r.json["content"].as_str().unwrap().contains("Scene words."));
+
+    // Not switched: unchanged.
+    let r = app.get(&format!("/api/books/{b}/chapters/s1")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    // A manuscript root or an unknown id is not a chapter.
+    let root = app.get(&format!("/api/books/{a}")).await.json["manuscripts"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters/{root}")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(app.get(&format!("/api/books/{a}/chapters/nope")).await.status, StatusCode::NOT_FOUND);
+}
+
+/// P7c: `/sections` is the manuscript's included sections in reading order, nested ones
+/// included, excluded ones not; a flat book reads exactly as its chapter list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sections_are_the_included_sections_in_reading_order() {
+    let (mut app, a, b) = two_books().await;
+    let flat_chapters = app.get(&format!("/api/books/{b}/chapters")).await.json;
+    let flat_sections = app.get(&format!("/api/books/{b}/sections")).await;
+    assert_eq!(flat_sections.status, StatusCode::OK);
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&flat_sections.json), ids(&flat_chapters));
+
+    let one = app.get(&format!("/api/books/{a}/chapters")).await.json[0]["id"].as_str().unwrap().to_string();
+    let two = app.create_chapter(&a, "Two").await;
+    let one_id = NodeId::new(one.as_str());
+    let two_id = NodeId::new(two.as_str());
+    edit_project(&app, &a, |p| {
+        let mut s = NodeRecord::new(NodeId::new("s1"), Kind::Node);
+        s.title = "A scene".into();
+        s.body = Some("node:s1".into());
+        p.create_at(s, &one_id, 0).unwrap();
+        let mut x = NodeRecord::new(NodeId::new("x1"), Kind::Node);
+        x.title = "Aside".into();
+        x.body = Some("node:x1".into());
+        x.excluded = true;
+        p.create_at(x, &one_id, 1).unwrap();
+        p.set_fields(&two_id, |r| r.excluded = true).unwrap();
+    });
+    write_body(&app, &a, "node:s1", &paragraph_doc("Hidden words here."));
+    let r = app.get(&format!("/api/books/{a}/sections")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json), vec![one.clone(), "s1".to_string()]);
+    assert!(r.json[1]["content"].as_str().unwrap().contains("Hidden words here."));
+    // Another user's book is not found.
+    app.logout_local();
+    app.register("other", "password123").await;
+    assert_eq!(app.get(&format!("/api/books/{a}/sections")).await.status, StatusCode::NOT_FOUND);
+}
+
+// ── The guard: not flat stays on (§3.2) ─────────────────────────────────────
+
+/// Nest a scene under `book`'s first chapter, as the binder would: the project is no
+/// longer flat.
+fn nest(app: &TestApp, book: &str) {
+    edit_project(app, book, |p| {
+        let chapter = p.tree().children(p.tree().manuscripts()[0].as_str())[0].clone();
+        let mut scene = NodeRecord::new(NodeId::new(format!("scene-{book}").as_str()), Kind::Node);
+        scene.title = "Scene".into();
+        scene.body = Some(format!("node:scene-{book}"));
+        p.create_at(scene, &chapter, 0).unwrap();
+    });
+}
+
+/// Make `book`'s project unreadable: garbage in its live snapshot.
+fn corrupt_project(app: &TestApp, book: &str) {
+    put_live_snapshot(app, book, b"not an automerge document");
+    assert!(plotweb_server::projects::load_blocking(app.crdt_dir(), book).is_err(), "unreadable now");
+}
+
+/// Write `bytes` over `book`'s live project snapshot behind the server's back (no
+/// manifest write, so nothing the server counts).
+fn put_live_snapshot(app: &TestApp, book: &str, bytes: &[u8]) {
+    let doc = plotweb_server::projects::doc_id(book);
+    let manifest = plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc}/manifest")).unwrap().unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let key = match manifest["generation"].as_str() {
+        Some(generation) => format!("{doc}/{generation}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, bytes).unwrap();
+}
+
+async fn held_for(app: &mut TestApp, book: &str) -> bool {
+    app.set_client(Some(SCHEMA_3_CLIENT));
+    let held = heads_status(app, book).await.0 == StatusCode::UPGRADE_REQUIRED;
+    let flagged = app.get(&format!("/api/books/{book}")).await.json.get("binder") == Some(&json!(true));
+    assert_eq!(held, flagged, "the gate and Book.binder agree");
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_book_stays_a_binder_book_when_it_is_dropped_from_the_list() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&format!("{a},{b}"));
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    nest(&app, &a);
+    // Both dropped from the list (an `@file` re-read or a restart with the variable
+    // emptied): the nested one stays on, the flat one goes off.
+    app.flag_binder_without_backup("");
+    assert!(app.state().is_binder_book(&a), "not flat: stays on");
+    assert!(!app.state().is_binder_book(&b), "flat: off as asked");
+    assert!(held_for(&mut app, &a).await, "a P7b build is still held");
+    assert!(!held_for(&mut app, &b).await);
+    // Flat again (the scene deleted; the trash is not part of the old panes' view): the
+    // switch decides again.
+    edit_project(&app, &a, |p| {
+        let id = NodeId::new(format!("scene-{a}").as_str());
+        p.delete_subtree(&id).unwrap();
+    });
+    assert!(!app.state().is_binder_book(&a), "flat again: off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_book_stays_on_when_its_backup_is_lost_or_a_later_one_fails() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&format!("{a},{b}"));
+    // Both switched on (and so recorded) before anything is nested, as the binder is the
+    // only client that nests.
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    nest(&app, &a);
+    // The marker is lost and the backup that would replace it fails.
+    app.state().binder.set_coverage(plotweb_server::projects::backup::Coverage {
+        failed: Some("test: the disk is full".into()),
+        ..Default::default()
+    });
+    assert!(app.state().is_binder_book(&a), "named, uncovered, not flat: stays on");
+    assert!(!app.state().is_binder_book(&b), "named, uncovered, flat: off");
+    assert!(held_for(&mut app, &a).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_record_survives_a_restart_and_keeps_a_nested_book_on_with_nothing_naming_or_covering_it() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&format!("{a},{b}"));
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    let record = plotweb_server::sync::store_get(app.crdt_dir(), &plotweb_server::binder::record_key(&a))
+        .unwrap()
+        .expect("switching a book on records it");
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    assert!(record["since"].is_string() && record["how"].is_string(), "{record}");
+    nest(&app, &a);
+    // A restart with the list emptied and the marker gone: only the record in the store
+    // says the book ever had a binder.
+    app.flag_binder_without_backup("");
+    app.state().binder.set_coverage(Default::default());
+    app.state().binder.restart();
+    assert!(app.state().is_binder_book(&a), "recorded and not flat: on, before any scan");
+    plotweb_server::binder::log_boot(app.state()).await;
+    assert!(app.state().is_binder_book(&a), "and after the boot scan");
+    assert!(!app.state().is_binder_book(&b), "recorded but flat: off");
+    assert!(held_for(&mut app, &a).await);
+    assert!(!held_for(&mut app, &b).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_never_switched_on_is_never_held_however_it_is_nested() {
+    // The reviewer's case: a book nobody named, nested by a direct project edit (an
+    // unreadable loc, a recovered chapter, an MCP or adapter edit would do the same).
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&a);
+    nest(&app, &b);
+    plotweb_server::binder::log_boot(app.state()).await;
+    assert!(!app.state().is_binder_book(&b), "never switched on: off");
+    assert!(
+        plotweb_server::sync::store_get(app.crdt_dir(), &plotweb_server::binder::record_key(&b))
+            .unwrap()
+            .is_none(),
+        "and never recorded"
+    );
+    assert!(!held_for(&mut app, &b).await, "a P7b build is not held for it");
+    // The same after a restart.
+    app.state().binder.restart();
+    plotweb_server::binder::log_boot(app.state()).await;
+    assert!(!app.state().is_binder_book(&b));
+    assert!(app.state().is_binder_book(&a), "the named book is on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_project_keeps_the_last_decision_and_without_one_only_the_record_decides() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&format!("{a},{b}"));
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    nest(&app, &a);
+    app.flag_binder_without_backup("");
+    assert!(app.state().is_binder_book(&a) && !app.state().is_binder_book(&b));
+    // Both projects become unreadable (a corrupt snapshot) and are written once more,
+    // so the cached decisions are stale and must be read again.
+    for book in [&a, &b] {
+        let doc = plotweb_server::projects::doc_id(book);
+        let before = plotweb_server::sync::project_writes(&doc);
+        edit_project(&app, book, |_| {});
+        assert!(plotweb_server::sync::project_writes(&doc) > before, "a save counts");
+        corrupt_project(&app, book);
+    }
+    assert!(app.state().is_binder_book(&a), "unreadable: the last decision (not flat) stands");
+    assert!(!app.state().is_binder_book(&b), "unreadable: the last decision (flat) stands");
+    // A new process with no decision yet: the record alone decides, and both books
+    // have one (b was switched on before), so both are on; a book with no record never.
+    app.state().binder.restart();
+    assert!(app.state().is_binder_book(&a), "recorded, unreadable, nothing decided: on");
+    assert!(app.state().is_binder_book(&b), "recorded, unreadable, nothing decided: on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decided_book_is_not_read_again_until_its_project_is_written() {
+    let (mut app, a, _b) = two_books().await;
+    app.flag_binder(&a);
+    assert!(app.state().is_binder_book(&a));
+    let (mut flat, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &a).unwrap().unwrap();
+    nest(&app, &a);
+    app.flag_binder_without_backup("");
+    assert!(app.state().is_binder_book(&a), "held: not flat");
+    // The flat project put back behind the server's back: the decision is cached by the
+    // server's own writes, so it is not read again...
+    put_live_snapshot(&app, &a, &flat.save());
+    for _ in 0..3 {
+        assert!(app.state().is_binder_book(&a), "no project write: the cached decision");
+    }
+    // ...until the project is written through the server's paths.
+    edit_project(&app, &a, |_| {});
+    assert!(!app.state().is_binder_book(&a), "written: read again, flat, off");
 }

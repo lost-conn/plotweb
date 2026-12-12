@@ -8,6 +8,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 pub mod api;
+pub mod binder_model;
 pub mod chrome_settings;
 pub mod client_id;
 pub mod find;

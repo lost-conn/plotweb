@@ -203,14 +203,28 @@ where
             // ── Tier 2 — Dialog: restore a version ──────────────────────
             Dialog {
                 opened_fn: move || show_restore_confirm.get().is_some(),
-                onclose: move || show_restore_confirm.set(None),
+                onclose: move || {
+                    show_restore_confirm.set(None);
+                    state.restore_error.set(None);
+                },
                 title: "Restore this version?",
                 danger: false,
                 confirm_label: "Restore",
                 onconfirm: move || {
                     if let Some(oid) = show_restore_confirm.get() {
                         let bid = bid_signal.get();
-                        show_restore_confirm.set(None);
+                        // A binder book (P7c) keeps the dialog open until the server
+                        // answers, and says there why a restore did not happen.
+                        let binder = crate::local_book::is_binder(&bid);
+                        if binder {
+                            if state.restore_busy.get() {
+                                return;
+                            }
+                            state.restore_busy.set(true);
+                            state.restore_error.set(None);
+                        } else {
+                            show_restore_confirm.set(None);
+                        }
                         let bid_book = bid.clone();
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
@@ -219,14 +233,37 @@ where
                             &format!("/api/books/{}/history/{}/restore", bid, oid),
                             &serde_json::json!({}),
                             move |result| {
+                                if binder {
+                                    state.restore_busy.set(false);
+                                    match &result {
+                                        Ok(_) => show_restore_confirm.set(None),
+                                        Err(e) => {
+                                            state.restore_error.set(Some(restore_error_text(e)));
+                                            return;
+                                        }
+                                    }
+                                    crate::local_book::pull_soon(&bid_book);
+                                }
                                 if result.is_ok() {
                                     // Refresh book data
                                     api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
                                         if let Ok(book) = book_result {
                                             store.current_book.set(Some(book));
                                         }
-                                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid_ch), move |ch_result| {
-                                            if let Ok(chapters) = ch_result {
+                                        // A binder book's snapshot is its included sections,
+                                        // nested ones too (`/chapters` is only the top level,
+                                        // and taking it would leave Find blind to nested text).
+                                        let list = if binder { "sections" } else { "chapters" };
+                                        if binder {
+                                            crate::local_book::refresh_word_counts(&bid_ch, store);
+                                        }
+                                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                            if binder {
+                                                if let Ok(sections) = ch_result {
+                                                    crate::local_book::fresh_rest_sections(&bid_rest, sections);
+                                                    crate::local_book::pull_soon(&bid_rest);
+                                                }
+                                            } else if let Ok(chapters) = ch_result {
                                                 // A restore is a fresh REST answer about which
                                                 // chapters exist, so the projection's snapshot
                                                 // takes it too — otherwise the next projection
@@ -254,6 +291,9 @@ where
 
                 Text { size: "sm",
                     "Your current version will be preserved in history."
+                }
+                if let Some(why) = state.restore_error.get() {
+                    div { class: "restore-error", role: "alert", {why} }
                 }
             }
 
@@ -700,7 +740,10 @@ where
                             variant: "subtle",
                             onclick: move || {
                                 let all: std::collections::HashSet<String> =
-                                    store.chapters.get().iter().map(|c| c.id.clone()).collect();
+                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get())
+                                        .iter()
+                                        .map(|c| c.id.clone())
+                                        .collect();
                                 export_selected.set(all);
                             },
                             "All"
@@ -716,7 +759,9 @@ where
                 Space { h: "xs" }
                 div {
                     style: "max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;",
-                    for ch in store.chapters.get() {
+                    // A binder book offers its top-level sections: a nested scene goes
+                    // with its chapter (the server's export selects by part).
+                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get()) {
                         Checkbox {
                             key: ch.id.clone(),
                             label: ch.title.clone(),
@@ -764,14 +809,13 @@ where
                             }
                             let bid = bid_signal.get();
                             let fmt = export_format.get();
-                            let total = store.chapters.get().len();
+                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get());
+                            let total = offered.len();
                             // Whole book → omit the chapters param entirely.
                             let url = if sel.len() >= total {
                                 format!("/api/books/{}/export?format={}", bid, fmt)
                             } else {
-                                let ids: Vec<String> = store
-                                    .chapters
-                                    .get()
+                                let ids: Vec<String> = offered
                                     .iter()
                                     .filter(|c| sel.contains(&c.id))
                                     .map(|c| c.id.clone())
@@ -807,5 +851,18 @@ where
                 }
             }
         }
+    }
+}
+
+/// What a binder book's restore dialog says when the server did not restore (P7c): the
+/// server's own words for a refusal (409: a version this project cannot take, or a
+/// conflict), and a plain line for anything else.
+pub(super) fn restore_error_text(e: &crate::api::ApiError) -> String {
+    if e.status == 409 && !e.message.is_empty() {
+        e.message.clone()
+    } else if e.is_held() {
+        e.message.clone()
+    } else {
+        "This version could not be restored. Nothing was changed; try again in a moment.".to_string()
     }
 }

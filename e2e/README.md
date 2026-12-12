@@ -98,3 +98,17 @@ Two things are different on a project-backed book, and a spec has to allow for b
   happened uses `expectExitWrite` (none on a project book) and reads the result back.
 
 `isProjectBook` tells the two apart from the book itself.
+
+## Known failures
+
+Failures that predate the binder work (P7c) and are not caused by it. A run that fails
+only on these is clean; anything else is new.
+
+- **Default** (`npx playwright test`): `text-alignment.spec.ts:78`.
+- **Cutover** (`PLOTWEB_E2E_CUTOVER=*`, whole suite): `cutover-degraded-save.spec.ts:61`,
+  `cutover-inline-atoms.spec.ts:112`, `notes-sigils.spec.ts:208`,
+  `sync-single-writer.spec.ts:65` and `:104`, `text-alignment.spec.ts:78`.
+- **Projects** (`npm run test:projects`): `cutover-degraded-save.spec.ts:61`,
+  `cutover-inline-atoms.spec.ts:112`, `notes-sigils.spec.ts:208` (fails on main 2e1af57,
+  4 of 4), `sync-single-writer.spec.ts:65` and `:104`, `text-alignment.spec.ts:78`.
+  `project-leave-delivery` is an expected failure (`test.fail`), not counted.

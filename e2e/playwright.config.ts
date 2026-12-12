@@ -11,7 +11,7 @@ import { defineConfig, devices } from "@playwright/test";
  * keeps it.
  */
 if (process.env.PLOTWEB_E2E_PROJECTS) {
-  const harness = "schema=3; version=e2e; platform=test; device=e2e-harness";
+  const harness = `schema=${clientSchema()}; version=e2e; platform=test; device=e2e-harness`;
   // The module object itself (an `import * as` would patch a copy).
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const http = require("http");
@@ -21,6 +21,24 @@ if (process.env.PLOTWEB_E2E_PROJECTS) {
     if (!req.getHeader("x-plotweb-client")) req.setHeader("x-plotweb-client", harness);
     return req;
   };
+}
+
+/**
+ * The current client schema, read from the one place it is defined
+ * (`plotweb_common::client::CLIENT_SCHEMA`), so the harness never falls behind a bump.
+ */
+function clientSchema(): number {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require("fs");
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const path = require("path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "crates", "plotweb-common", "src", "client.rs"),
+    "utf8",
+  );
+  const found = /pub const CLIENT_SCHEMA: u32 = (\d+);/.exec(source);
+  if (!found) throw new Error("CLIENT_SCHEMA not found in plotweb-common/src/client.rs");
+  return Number(found[1]);
 }
 
 /**

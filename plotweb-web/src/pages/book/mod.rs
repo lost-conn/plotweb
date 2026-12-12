@@ -18,6 +18,7 @@ use crate::pages::editor_utils;
 use crate::router;
 use crate::store::{AppStore, Route};
 
+mod binder;
 mod calendar_form;
 mod chrome_zone;
 mod css;
@@ -327,6 +328,29 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 if let Some(book) = book_opt
                     && loaded
                 {
+                    // A binder book (phase P, P7c) also reads its included sections
+                    // (nested ones too, with their text) and every body's word count.
+                    store.word_counts.set(Default::default());
+                    if book.binder == Some(true) {
+                        let bid_sections = bid_book.clone();
+                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/sections", bid_book), move |r| {
+                            if let Ok(sections) = r {
+                                crate::local_book::add_rest_sections(&bid_sections, sections);
+                            }
+                        });
+                        api::get::<std::collections::HashMap<String, u64>>(
+                            &format!("/api/books/{}/word-counts", bid_book),
+                            move |r| {
+                                if let Ok(counts) = r {
+                                    store.word_counts.update(|w| {
+                                        for (doc, n) in counts {
+                                            w.entry(doc).or_insert(n);
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                    }
                     crate::local_book::enter(bid_book, book, chapters, notes, tree, store);
                 }
             });
@@ -1437,6 +1461,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             style { {css::TYPOGRAPHY_CSS} }
             style { {css::NOTES_CSS} }
             style { {css::BOOK_WORKSPACE_CSS} }
+            style { {css::BINDER_CSS} }
             style { {SECTION_HEADER_CSS} }
             style { {PANE_HEADER_CSS} }
             style { {crate::components::dialog::DIALOG_CSS} }
@@ -1527,7 +1552,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
                 // ── Sidebar ──
                 div {
-                    class: {move || if store.sidebar_open.get() { "book-sidebar open" } else { "book-sidebar" }},
+                    class: {move || {
+                        // A binder book's sidebar is a bottom sheet on a phone (P7c).
+                        let binder = if store.binder.with(|b| b.is_some()) { " binder-on" } else { "" };
+                        if store.sidebar_open.get() { format!("book-sidebar open{binder}") } else { format!("book-sidebar{binder}") }
+                    }},
 
                     // Book header — mini jacket, title, quiet word-count line.
                     // Content up, tools down (#chapters mockup): this replaces the
@@ -1554,14 +1583,25 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             div {
                                 class: "ws-book-words",
                                 {move || {
-                                    let words: u64 = store.chapters.get().iter().map(|c| c.word_count).sum();
+                                    // A binder book counts the tree's included bodies (P7c).
+                                    let words: u64 = match store.binder.get() {
+                                        Some(view) => crate::binder_model::words_of(&view.included_bodies, &store.word_counts.get()),
+                                        None => store.chapters.get().iter().map(|c| c.word_count).sum(),
+                                    };
                                     format!("{} words", panes::chapters::format_word_count_full(words))
                                 }}
                             }
                         }
                     }
 
-                    div { class: "book-sidebar-nav",
+                    if store.binder.with(|b| b.is_some()) {
+                        div { class: "sheet-grab" }
+                        {binder::render(__scope, state, store)}
+                        {binder::render_toast(__scope, state)}
+                    }
+                    div {
+                        class: "book-sidebar-nav",
+                        style: {move || if store.binder.with(|b| b.is_some()) { "display:none;" } else { "" }},
                         SectionHeader {
                             label: "Manuscript",
                             count: {move || Some(store.chapters.get().len() as i64)},
@@ -1706,6 +1746,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             }
                         }
                     }
+
+                    // The manuscript view (a binder book's chapters pane, P7c)
+                    {panes::manuscript::render(__scope, state, store)}
+                    {binder::render_move_to(__scope, state, store)}
 
                     // Chapters pane (CSS toggle, always in DOM)
                     {panes::chapters::render(
