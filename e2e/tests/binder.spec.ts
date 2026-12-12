@@ -3,6 +3,7 @@ import { login, typeInEditor } from "./helpers";
 import {
   NEEDS_CUTOVER,
   binderBook,
+  chrome,
   binderReset,
   dismissToast,
   drag,
@@ -335,6 +336,7 @@ test("an included note takes a role and opens as prose; Undo takes a given role 
   await expect(page.locator(".structure-notice")).toBeHidden();
 
   // A note dragged in takes a role; Undo moves it back and takes the role off with it.
+  await chrome(page);
   await addNote(page, "Idea");
   await drag(page, "Idea", { title: "Two", frac: 0.5 });
   await expect(toast(page)).toContainText("It takes the role Scene from the level stack.");

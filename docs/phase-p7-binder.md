@@ -195,9 +195,10 @@ The new API is one entry point, `local_project::edit(book_id, |p: &mut Project| 
 derived from **its own id**:
 
 - `chapter:{id}` for a node created directly under a manuscript root;
-- `note:{id}` for one created in the notes tree;
-- `node:{id}` for anything else (a nested scene, a chapter-local note, a container), and
-  for a manuscript root that later gets front matter.
+- `note:{id}` for one created anywhere in the notes tree (directly under the notes root or
+  nested under another note: `root_of(parent)` is the notes root);
+- `node:{id}` for anything else inside a manuscript (a nested scene, a chapter-local note,
+  a container), and for a manuscript root that later gets front matter.
 
 The prefixes stay opaque to every reader. The choice has two purposes. A book whose
 author only does flat things stays flat (`check_legacy` wants exactly `chapter:{id}` and
@@ -313,6 +314,13 @@ scenes simply missing, and would have every structure edit refused. Holding it b
 426 banner ("needs a newer PlotWeb", work kept locally) is clearer and loses nothing. Books
 without the binder keep requiring 2.
 
+*P7c raises it again:* `CLIENT_SCHEMA` is **4** (`client::BINDER_SCHEMA`) and a switched
+book requires 4 (`binder::REQUIRED_SCHEMA`). A P7b build (schema 3) writes natively but has
+no binder: it would show a binder book as its top-level chapter list, nested scenes out of
+reach. It now gets the 426 hold on binder books only; project-backed books without the
+binder still require 2. Settings → Devices shows every schema-2 and schema-3 device as
+"needs update" (the summary counts them), though only binder books hold a schema-3 one.
+
 ---
 
 ## 3. Closing the rollback window
@@ -341,9 +349,20 @@ tree, and `agent_may` forbids the agent every shape-changing move.
 
 - **Rollback by emptying the projects flag**: partial, as above. It stays available as an
   emergency switch but is no longer a recovery plan.
-- **Turning the binder off for that book**: ignored, with a boot log line (`binder stays on
-  for X: not flat`). The old panes would hide text.
-- **Schema-2 clients**: held (§2.4).
+- **Turning the binder off for that book**: ignored, with a loud log line
+  (`[binder] book X stays on: not flat (…)`) at boot and again whenever a re-read of the
+  `@file` list drops it. The old panes would hide text. The same holds when the book's
+  pre-binder backup is lost (an unreadable marker) or a later backup fails. *As built in
+  P7c* (`AppState::is_binder_book`, `binder::Binder::not_flat`): "not flat" is
+  `check_legacy`'s refusal, cached by the project's heads; the guard looks only at a book
+  that could have been nested (named now, covered by a pre-binder backup, on earlier in
+  this process, or found not flat by the boot scan, which reads every project-backed book
+  once), because no other client nests a project. A book made flat again (a flat
+  checkpoint restored, the nesting undone) follows the switch again. A project that
+  cannot be read counts as not flat (the binder stays on). Emptying the projects flag
+  still turns it off (the book is no longer project-backed): that is the partial rollback
+  above, not a binder switch.
+- **Clients below schema 4**: held on that book (§2.4).
 - **The legacy replay** of pre-P3 `book:` work held on a schema-1 device: `apply_legacy_edit`
   refuses on a non-flat project. Today a refusal says the changes "will be tried again"
   (`replay.rs:338`), which would repeat forever. P7b changes this: once the project is not
@@ -355,7 +374,7 @@ tree, and `agent_may` forbids the agent every shape-changing move.
 P7 ships **behind a per-book server switch**: `PLOTWEB_BINDER_BOOKS=<ids>|*|@file`, parsed
 like `PLOTWEB_PROJECTS_BOOKS`. REST `Book` gains `binder: Option<bool>`. A client shows the
 binder only when it is set, and otherwise the old panes, which run on native ops after
-P7b. A switched-on book requires schema 3.
+P7b. A switched-on book requires schema 3 (4 since P7c, §2.4).
 
 **A pre-binder backup goes first.** The boot that finds a binder-switched book not covered
 by any backup takes a full backup: `{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`,
@@ -381,7 +400,8 @@ Recommended rollout:
 |---|---|---|
 | P7a, P7b deploys | Yes: redeploy the previous build | — |
 | A book's binder switched on, still flat | Yes: switch it off | — |
-| That book's first non-flat write | **No** for rollback; the binder stays on | Restore a checkpoint from before (P5's `restore_manuscript` takes a flat version onto a nested book, keeping text from outside the version aside); the trash; the pre-binder backup |
+| That book's first non-flat write | **No** for rollback; the binder stays on while the book is not flat, whatever the list or the backups say (§3.2's guard) | Restore a checkpoint from before (P5's `restore_manuscript` takes a flat version onto a nested book, keeping text from outside the version aside); the trash; the pre-binder backup |
+| That book made flat again (a flat checkpoint restored, the nesting undone) | Yes: switch it off | — |
 | P7d (`*`) | Per book, as above | As above |
 
 ### 3.4 Recovery after the window
@@ -973,11 +993,14 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   P7b's `native`): `create` (a section or a note under any live node, a manuscript root or
   the notes root; a section inside a manuscript takes `default_role` of its depth, a note
   made inside a manuscript is excluded and role-less, decision 4's chapter-local note),
-  `move_node` (refused before writing by `validate_move`; a role-less node that becomes
-  included takes the role of its new depth **in the same change**; a trashed node moved to
-  a live parent is restored there; returns `Moved` for the toast), `cut_to_notes`,
-  `keep_here` (a move to where it already is: a fresh `loc`, which clears a recovered
-  badge), `set_excluded` (manuscript nodes only), `set_role`, `set_numbered`, `rename`
+  `move_node` (refused before writing by `validate_move`; every role-less node of the
+  moved subtree that becomes included takes the role of its new depth **in the same
+  change**; a trashed node moved to a live parent is restored there; returns `Moved` for
+  the toast, with `roles_given`), `move_back` (Undo: the move back and the roles it gave
+  taken off, one change), `cut_to_notes`, `keep_here` (a move to where it already is: a
+  fresh `loc`, which clears a recovered badge), `set_excluded` (manuscript nodes only;
+  including gives every role-less node that now counts the role of its depth, same
+  change), `set_role` (refuses to take the role off an included node), `set_numbered`, `rename`
   (any node; P7b's `rename_chapter` stays top level), `set_collapsed`, `delete`,
   `restore`, `set_levels` (trimmed, deduplicated, at least one; re-roles nothing,
   decision Q1), `set_numbering`, plus the pure `numerals` and `role_counts`. Client
@@ -988,8 +1011,8 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   numeral, included/excluded/dimmed, recovered reason, facets, which editor it opens,
   the bodies it counts, `beyond_stack`), the drop geometry (`zone_at`, the notes tree's
   28/44/28 split), `plan_drop` (every §1.6 row, refusals mapped to the table's words by
-  `refusal_text`), `move_message`, `undone_notices`, roman numerals and the numbering
-  label. `store.binder` holds the view; `local_book` rebuilds it after every write and
+  `refusal_text`), `move_message`, `undone_notice`, `opens_of`, `export_choices`, roman
+  numerals and the numbering label. `store.binder` holds the view; `local_book` rebuilds it after every write and
   every merge.
 - **UI** (`plotweb-web/src/pages/book/binder.rs`, CSS in `css.rs::BINDER_CSS`): the
   Manuscript, Notes (with Q6's filter bar from `notes_filter.rs` at its top) and Trash
@@ -1001,9 +1024,10 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   greyed and not clickable); the trash with Restore per row. On ≤768px the sidebar is a
   bottom sheet (72% high, grab handle, 40px rows) opened by the topbar's menu button; a
   long press starts a drag (rinch's touch DnD), and Move to… needs no gesture.
-- **Editors** (Q2): a node with a role opens in the chapter editor (the server's
-  `GET /chapters/{id}` serves any live node with a body on a binder book), a role-less
-  one in the note editor. The chapter editor carries a banner when the open node is
+- **Editors** (Q2): a node with a role **or an included one** opens in the chapter editor
+  (the server's `GET /chapters/{id}` serves any live node with a body on a binder book);
+  only a role-less node that does not count opens in the note editor
+  (`binder_model::opens_of`; the note editor's saves of manuscript text would be refused). The chapter editor carries a banner when the open node is
   excluded ("Include it"), inside an excluded node, cut to the notes, bodiless ("Add
   text", which names `note:{id}` through `native::ensure_body`, the server's name), or
   nested beyond the level stack; children of the open node are listed under it.
@@ -1016,9 +1040,11 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   For a binder book `store.chapters` is those sections (titles from the device's tree),
   so Find and the export list cover nested scenes; Preview reads `/sections` too. Word
   counts come from `/word-counts`, overlaid with the open editor's live count.
-- **Undone notice** (decision 1): a merge that adds a node to `Tree::undone()` shows
-  "*X* was moved on two devices at once; the later move was undone." once, in the
-  `structure-notice` banner (`BookState::undone_seen`, seeded when the book opens).
+- **Undone notice** (decision 1): a merge that adds nodes to `Tree::undone()` shows one
+  notice naming every one of them ("*X* was moved on two devices at once; the later move
+  was undone.", or "*X*, *Y* and *Z* were moved … the later moves were undone."), once, in
+  the `structure-notice` banner; exactly the moves named are marked told
+  (`undone_seen`, seeded when the book opens).
 - **History** (§4 gaps): on a binder book a refused restore keeps the dialog open with
   the server's 409 text, or "This version could not be restored. Nothing was changed;
   try again in a moment." for anything else (`ApiError` now carries `status`); a
@@ -1033,9 +1059,14 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   appears, not at decision 4's 1440px: that width is about three columns, which do not
   exist until P10.
 - *Bodies at creation.* Every binder-made node gets its body at creation
-  (`binder::body_for_new`: `note:{id}` in the notes, `chapter:{id}` directly under a
-  manuscript root, `node:{id}` deeper), as §2.1 asks; the only later naming is the
-  explicit "Add text" (P7b's `note:{id}` rule, same as the server), never on open.
+  (`binder::body_for_new`: `note:{id}` anywhere in the notes tree, nested notes included,
+  `chapter:{id}` directly under a manuscript root, `node:{id}` anywhere else in a
+  manuscript), as §2.1 asks, so a notes tree made in the binder stays legacy-expressible;
+  the only later naming is the explicit "Add text" (P7b's `note:{id}` rule, same as the
+  server), never on open.
+- *Export choices.* On a binder book the export dialog lists only the top-level sections:
+  the server's export selects by part ("selecting a section selects everything nested in
+  it", P5), so a nested scene goes with its chapter and is never offered alone.
 - *Front matter.* The manuscript root's own body is read by every surface (P5) but the
   binder offers no way to write one; deferred to P7d.
 - *Container placeholder.* A container's empty body shows the ordinary empty editor with
@@ -1046,7 +1077,7 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   P9).
 - *Beta reader limit* stays a number (the place in the top-level list, the server's rule).
 
-**Tests.**
+**Tests** (as first built; review round 1 added to them, below).
 
 - `plotweb-crdt`: `project::binder::tests` (8: body naming by where a node is made, the
   level stack naming new depths without re-roling, a move keeping its role and a note
@@ -1076,7 +1107,7 @@ before (the old chapter list, chapters pane and notes Tree view stay until P7d).
   and the 500 line in the dialog, then a real restore keeps a cut chapter's text aside,
   shown as "1 passage kept aside" with its text and Copy text.
 
-**Results.** `cargo test --workspace`: 734 passed, 0 failed (51 test binaries).
+**Results** (as first built). `cargo test --workspace`: 734 passed, 0 failed (51 test binaries).
 `PLOTWEB_TEST_PROJECTS=1 cargo test -p plotweb-server`: 403 passed, 0 failed.
 `plotweb-web` unit (`cargo test --bin plotweb-web`): 368 passed. `trunk build`: clean.
 e2e default: 107 passed, 45 skipped, 1 failed (text-alignment:78, known); the binder specs
@@ -1100,6 +1131,66 @@ scratchpad's `p7c-shots/` (`native-desktop-*.png`).
 **Found and fixed on the way.** The notes filter's count kept a note that had moved into
 the manuscript (the client's note list only ever grew); a binder book now keeps exactly
 the notes tree's nodes in it.
+
+**Review round 1.** Each fix has a regression test.
+
+1. *An included node with no role* opened in the note editor, whose saves were refused.
+   Ops: every role-less node that comes to be included takes the role of its depth in the
+   same change, whether by a move (the whole moved subtree), an include (`set_excluded(false)`
+   on it or an ancestor) or a restore; `set_role(None)` is refused on an included node
+   (`INCLUDED_NEEDS_ROLE`), and the menu offers "None (a note)" only for a node that does
+   not count. Editor: `binder_model::opens_of`, chapter editor for a role **or** an included
+   node, also used by the children list. Tests: `binder::tests::including_gives_…`,
+   `an_included_node_cannot_lose_its_role_…`, `binder_model::an_included_node_opens_…`, e2e
+   `binder.spec.ts` "an included note takes a role …".
+2. *Nested notes* are `note:{id}` (`body_for_new` asks `root_of(parent)`); a notes tree made
+   in the binder passes `check_legacy`. Test: `a_note_made_anywhere_in_the_notes_tree_…`.
+3. *Undo of a move that gave roles* runs `binder::move_back`: the move back and the roles
+   the move gave (`Moved::roles_given`, the whole subtree's) taken off, one change. Tests:
+   `a_moved_subtree_takes_roles_and_undo_takes_them_back_…`, the proptest's Undo sequence,
+   the e2e above.
+4. *History restore* on a binder book re-reads `/sections` (each row replaces the
+   snapshot's row of that id; rows it does not carry are kept) and `/word-counts`, never
+   `/chapters`. The other snapshot writers were checked: the book load merges `/sections`
+   after `/chapters`; import adds top-level chapters only (what it makes); chapter delete
+   and add are legacy paths a binder book does not take; Find's replace updates one row in
+   place. Tests: `local_book::a_fresh_sections_answer_…`, e2e `binder-history.spec.ts` (Find
+   hits a nested scene right after a restore, no reload).
+5. *Schema*: `CLIENT_SCHEMA` 4 (`BINDER_SCHEMA`), `binder::REQUIRED_SCHEMA` 4; project-backed
+   books without the binder still require 2. A P7b build (schema 3) gets the 426 hold on
+   binder books only. Settings → Devices now lists every schema-2 and schema-3 device as
+   "needs update" (the current build reports 4). Tests: `tests/binder.rs`
+   `a_switched_book_requires_schema_4_…` (a schema-3 client held on sync and REST writes,
+   served on the other book), the Devices unit tests, `upgrade-gate.spec.ts`'s
+   "schema 4" row.
+6. *§3.2's guard*, as §3.2 now describes it. Tests: `a_nested_book_stays_a_binder_book_when_it_is_dropped_from_the_list`
+   (and turns off once flat again), `a_nested_book_stays_on_when_its_backup_is_lost_or_a_later_one_fails`,
+   `the_boot_scan_keeps_a_nested_book_on_with_nothing_naming_or_covering_it`.
+7. *Deleting the open note* flushes its pending edit before `binder_delete` (the save
+   after it was refused on a trashed node), then leaves the editor. Test: the e2e above
+   types, deletes inside the save window, undoes, and finds the text, no notice.
+8. *Nits.* Every undone move of one merge is named in one notice and exactly those are
+   marked told (`undone_notice`; test `every_move_one_merge_undoes_is_told_in_one_notice`).
+   Export: the dialog offers a binder book's top-level sections only, matching the export,
+   which selects by part (see Departures). The proptest now has bodiless nodes, "Add
+   text", the numbering rule and both Undo sequences, and fails on any refusal the op's
+   preconditions do not predict (`Expect`: `validate_move`'s answer for a placement,
+   `TooDeep` for a create past `MAX_DEPTH`, a worded refusal only for excluding a note or
+   taking the role off an included node). `node_as_chapter`/`node_as_note` answer only on
+   binder books. Aside passages decode older bodies' HTML entities with the export's
+   decoder, now shared as `plotweb_common::markdown::decode_entities`. The `p.tree()`
+   re-materialisation per op is left as is.
+
+**Round 1 results.** `cargo test --workspace`: 741 passed, 0 failed (51 binaries; +4 crdt
+binder tests, +3 server guard tests). `PLOTWEB_TEST_PROJECTS=1 cargo test -p
+plotweb-server`: 406 passed. `plotweb-web` unit: 373 passed (`binder_model` now 10).
+`trunk build`: clean. The binder proptest passed with `PROPTEST_CASES=500`. Full e2e (client
+code outside the binder changed): default 106 passed, 46 skipped, 2 failed
+(text-alignment:78, known; notes-ribbon:183, which passed 3 of 3 alone and is a reload race in code this slice does not touch); cutover 145 passed, 2 skipped,
+7 failed (the known six, plus the new binder test, which clicked "new note" while typing
+had collapsed the chrome: the spec now restores the chrome first, and it passed 2 of 2 in cutover); projects
+134 passed, 14 skipped, 6 failed (the known five plus notes-sigils:208, on the cutover
+known list; it fails the same way at e342971, before round 1). The 12 binder tests pass in projects mode.
 
 **Left to P7d.** Turning the switch on for every book; deleting the old panes; front
 matter (the root's own body) editing; a "make it a note" action for aside passages;
