@@ -2480,6 +2480,7 @@ mod view;
 pub use view::ManuscriptView;
 mod restore;
 pub use restore::{RestoreNode, RestoreReport, restore_manuscript};
+pub mod native;
 
 #[cfg(test)]
 mod tests;

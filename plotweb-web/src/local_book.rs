@@ -55,13 +55,17 @@
 //! is opened in **project mode**: the open state holds that project (fetched whole from
 //! the server the first time, never seeded here, then kept in the local store and
 //! synced like `book:`), and `doc` is a *shadow*: an in-memory `book:`-shaped document
-//! built from the project's legacy view, so every projection and mutation above keeps
-//! working unchanged. A mutation edits the shadow, and the difference is applied to the
-//! project as one legacy edit (`plotweb_crdt::project::apply_legacy_edit`, under every
-//! P1 rule); the shadow is then rebuilt from the project. A refused edit leaves the
-//! project untouched and says so ([`AppStore::structure_notice`]) — never silently. The
-//! old local `book:` document is not touched in project mode: it is the record the
-//! legacy replay (`crate::replay`) reads.
+//! built from the project's legacy view, so every projection above keeps working
+//! unchanged. Since P7b the shadow is **read only**: a mutation is a native tree
+//! operation on the project ([`edit_native`], called through `crate::local_project`:
+//! the same `plotweb_crdt::project::native` code the server's REST writes run, one
+//! change with the relink, under every P1 rule), never a legacy edit, so it works on a
+//! book that is not flat too; the shadow is then rebuilt from the project. A refused
+//! edit leaves the project untouched and says so ([`AppStore::structure_notice`]) —
+//! never silently. `with_book`'s `book:`-shaped writes are a no-op for an open project.
+//! The legacy adapter is left to the replay and to a 409's rescue, whose input is a
+//! legacy diff. The old local `book:` document is not touched in project mode: it is
+//! the record the legacy replay (`crate::replay`) reads.
 //!
 //! Everything here is `!Send` and stays on the main thread, scheduled through
 //! [`crate::local_store::spawn`]; persistence is a full-snapshot re-publish per edit
@@ -235,76 +239,6 @@ pub fn pull_soon(book_id: &str) {
     }
 }
 
-/// Make one structure edit to a project-backed book on this device, as a change to its
-/// legacy view (`plotweb_crdt::BookStructure`'s own helpers: `add_note`, `move_note`,
-/// `remove_note_subtree`, …). Refused edits leave the project untouched and show the
-/// conflict notice. `false` if it did not land (or `book_id` is not open as a project).
-pub fn edit_structure(book_id: &str, f: impl FnOnce(&mut BookStructure) -> Result<(), String>) -> bool {
-    let Some(before) = project_view(book_id) else {
-        if structure_of(book_id) == Some(Structure::Waiting) {
-            notice(
-                "This project has moved to a new format and has not finished loading on this \
-                 device; connect to the internet and reload before changing its chapters or \
-                 notes.",
-            );
-        }
-        return false;
-    };
-    let mut after = before.clone();
-    if let Err(why) = f(&mut after) {
-        log::warn!("local-first project: edit not made: {why}");
-        return false;
-    }
-    after.relink_notes();
-    match apply_to_project(book_id, &before, &after) {
-        Ok(_) => true,
-        Err(why) => {
-            log::warn!("local-first project: edit refused: {why}");
-            notice(CONFLICT_NOTICE);
-            if let Some(store) = VIEW.with(|v| *v.borrow()) {
-                project(store);
-            }
-            false
-        }
-    }
-}
-
-/// A note made on this device, for a project-backed book (see [`new_local_chapter`]).
-pub fn new_local_note_id() -> String {
-    let id = uuid::Uuid::new_v4().to_string();
-    born_here(format!("note:{id}"));
-    id
-}
-
-/// A body whose id was just minted on this device: no copy of it exists anywhere else,
-/// so whatever copy the server later holds is built from this device's own pushes. It
-/// shares the server's history by construction (design §D8), which lets the closed-body
-/// delivery carry it even if it is written offline and closed before its first exchange.
-fn born_here(doc_id: String) {
-    spawn(async move {
-        if let Err(e) = crate::local_store::mark_body_born_here(&doc_id).await {
-            log::warn!("local-first project: {doc_id}: {e}");
-        }
-    });
-}
-
-/// A chapter made on this device, for a project-backed book (no server round trip:
-/// its id is minted here, and the project carries it to the server).
-pub fn new_local_chapter(book_id: &str, title: &str, sort_order: usize) -> Chapter {
-    let id = uuid::Uuid::new_v4().to_string();
-    born_here(format!("chapter:{id}"));
-    Chapter {
-        id,
-        book_id: book_id.to_string(),
-        title: title.to_string(),
-        content: String::new(),
-        sort_order: sort_order as i64,
-        word_count: 0,
-        created_at: String::new(),
-        updated_at: String::new(),
-    }
-}
-
 /// The open book, if its structure is a project the device holds.
 pub(crate) fn open_project_id() -> Option<String> {
     BOOK.with(|b| {
@@ -349,6 +283,21 @@ thread_local! {
 }
 
 /// Say something about the open book's structure in the notice banner.
+/// The page's store, once a book page has registered it.
+pub(crate) fn view_store() -> Option<AppStore> {
+    VIEW.with(|v| *v.borrow())
+}
+
+/// Clear the structure notice if it still says `text` (the situation it described is
+/// over, e.g. the author opened something else).
+pub(crate) fn clear_notice(text: &str) {
+    if let Some(store) = view_store()
+        && store.structure_notice.get().as_deref() == Some(text)
+    {
+        store.structure_notice.set(None);
+    }
+}
+
 pub(crate) fn notice(text: impl Into<String>) {
     let text = text.into();
     log::warn!("local-first: {text}");
@@ -456,7 +405,11 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
 /// touched the typography panel — which is exactly what the phase-D shadow pass
 /// reported on two production books, and would have ridden into cutover as the
 /// structure document became authoritative.
-pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSettings) {
+pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSettings) -> bool {
+    // A project-backed book: a native write to its project (phase P, P7b).
+    if is_project(book_id) {
+        return crate::local_project::set_font_settings(book_id, font_settings);
+    }
     let json = serde_json::to_string(font_settings).unwrap_or_else(|_| "{}".to_string());
     with_book(book_id, |doc| {
         let Some(meta) = get_obj(doc, &ROOT, "meta") else {
@@ -464,12 +417,16 @@ pub fn set_font_settings(book_id: &str, font_settings: &plotweb_common::FontSett
         };
         let _ = doc.put(&meta, "font_settings", json);
     });
+    true
 }
 
 /// Record a calendar change in the book document — the same dual-write, for the same
 /// reason, as [`set_font_settings`]. `None` returns the book to the default calendar,
 /// which the document says by holding no `calendar` at all.
-pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) {
+pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) -> bool {
+    if is_project(book_id) {
+        return crate::local_project::set_calendar(book_id, calendar);
+    }
     let json = calendar.and_then(|c| serde_json::to_string(c).ok());
     with_book(book_id, |doc| {
         let Some(meta) = get_obj(doc, &ROOT, "meta") else {
@@ -484,12 +441,16 @@ pub fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) 
             }
         }
     });
+    true
 }
 
 /// Record the book's span rule (notes card 6) in the book document — the calendar's
 /// dual-write, for the calendar's reason. `None` returns the book to the default
 /// (auto-fit), which the document says by holding no `span_rule` at all.
-pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) {
+pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) -> bool {
+    if is_project(book_id) {
+        return crate::local_project::set_span_rule(book_id, rule);
+    }
     with_book(book_id, |doc| {
         let Some(meta) = get_obj(doc, &ROOT, "meta") else {
             return;
@@ -503,6 +464,7 @@ pub fn set_span_rule(book_id: &str, rule: Option<plotweb_common::SpanRule>) {
             }
         }
     });
+    true
 }
 
 /// Replace the snapshot of what REST last said about each note's facets.
@@ -581,15 +543,13 @@ fn with_book(book_id: &str, f: impl FnOnce(&mut AutoCommit)) {
                 state.persister.persist(bytes);
                 Edit::Landed
             }
-            Mode::Project(project) => {
-                f(&mut state.doc);
-                let outcome = edit_project(project, &state.doc);
-                if matches!(outcome, Edit::Landed) {
-                    state.persister.persist(project.save());
-                }
-                // Rebuilt either way: after a refusal this is the rollback.
-                state.doc = shadow_of(project);
-                outcome
+            // Never through the legacy adapter (phase P, P7b): every write to a project is a
+            // native operation (`crate::local_project`). A `book:`-shaped write that arrives
+            // here anyway is a REST answer for a book that has since switched to its project
+            // (the server holds that write, and the project brings it): nothing to do.
+            Mode::Project(_) => {
+                log::info!("local-first project: {book_id}: a book-shaped write after the switch; the project carries it");
+                Edit::Unchanged
             }
             Mode::Waiting => {
                 state.doc = shadow_from(
@@ -626,23 +586,113 @@ enum Edit {
     Refused(String),
 }
 
-/// Apply the shadow's change to `project` as one legacy edit.
-fn edit_project(project: &mut Project, shadow: &AutoCommit) -> Edit {
-    let before = legacy_view(project);
-    let after = match materialize_book_structure(&shadow.clone().save()) {
-        Ok(after) => after,
-        Err(e) => return Edit::Refused(format!("That change could not be made ({e}).")),
-    };
-    if after == before {
-        return Edit::Unchanged;
-    }
-    match apply_legacy_edit(project, &before, &after) {
-        Ok(_) => Edit::Landed,
-        Err(refusal) => {
-            log::warn!("local-first project: edit refused: {refusal}");
-            Edit::Refused(CONFLICT_NOTICE.to_string())
+// ── Project mode: native writes (phase P, P7b) ───────────────────────────────
+
+/// How a native write to the open project went ([`edit_native`]).
+pub(crate) enum Native<T> {
+    /// `book_id` is not the open book, or it is open on its `book:` document.
+    NotOpen,
+    /// Project-backed, but the project has not loaded on this device.
+    Waiting,
+    /// Made (`changed`: anything was written), persisted and queued for sync.
+    Landed { value: T, changed: bool },
+    /// Not made; nothing was written.
+    Refused(plotweb_crdt::project::native::NativeError),
+}
+
+/// Run one native write on the open project: `op` and the relink, as **one** change
+/// (`plotweb_crdt::project::native::apply`), all or nothing. If anything changed, the
+/// project is persisted, the shadow rebuilt from it, sync nudged, and the view
+/// re-projected once the write is durable here ([`on_settled`]: a visible change must
+/// not race a reload). A refusal re-projects too, so an optimistic change the page
+/// already showed is put back. The caller decides what to say (see
+/// `crate::local_project`).
+pub(crate) fn edit_native<T>(
+    book_id: &str,
+    op: impl FnOnce(&mut Project) -> Result<T, plotweb_crdt::project::native::NativeError>,
+) -> Native<T> {
+    let outcome = BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id) else {
+            return Native::NotOpen;
+        };
+        let project = match &mut state.mode {
+            Mode::Project(project) => project,
+            Mode::Waiting => return Native::Waiting,
+            Mode::Book => return Native::NotOpen,
+        };
+        let heads = project.doc_mut().get_heads();
+        match plotweb_crdt::project::native::apply(project, op) {
+            Ok(value) => {
+                let changed = project.doc_mut().get_heads() != heads;
+                if changed {
+                    state.persister.persist(project.save());
+                    state.doc = shadow_of(project);
+                }
+                Native::Landed { value, changed }
+            }
+            Err(e) => Native::Refused(e),
         }
+    });
+    let store = VIEW.with(|v| *v.borrow());
+    match &outcome {
+        Native::Landed { changed: true, .. } => {
+            crate::sync::nudge(book_id, true);
+            if let Some(store) = store {
+                on_settled(book_id, move || project(store));
+            }
+        }
+        Native::Refused(_) | Native::Waiting => {
+            if let Some(store) = store {
+                project(store);
+            }
+        }
+        _ => {}
     }
+    outcome
+}
+
+/// The body document node `node_id` names in the open project, if it is open as one and
+/// the node names one (`None` otherwise: the caller falls back to the id-derived name a
+/// `book:` book uses). Reads only.
+pub(crate) fn named_body(book_id: &str, node_id: &str) -> Option<String> {
+    with_open_project(book_id, |p| p.tree().record(node_id).and_then(|r| r.body.clone())).flatten()
+}
+
+/// Every body document the open project names (`None`: not open as a project):
+/// `trash` included, what the server's sync membership admits for this book; without,
+/// the bodies of live nodes only.
+pub(crate) fn project_bodies(book_id: &str, trash: bool) -> Option<std::collections::HashSet<String>> {
+    with_open_project(book_id, |p| {
+        let tree = p.tree();
+        p.records()
+            .into_iter()
+            .filter(|r| trash || tree.is_live(r.id.as_str()))
+            .filter_map(|r| r.body)
+            .collect()
+    })
+}
+
+/// The node of the open project (if any is open) that names `doc_id` as its body.
+pub(crate) fn node_of_body(doc_id: &str) -> Option<String> {
+    BOOK.with(|b| {
+        let slot = b.borrow();
+        let state = slot.as_ref()?;
+        match &state.mode {
+            Mode::Project(p) => p
+                .records()
+                .into_iter()
+                .find(|r| r.body.as_deref() == Some(doc_id))
+                .map(|r| r.id.0),
+            _ => None,
+        }
+    })
+}
+
+/// Whether the open project still reads as a flat book (`plotweb_crdt::project::check_legacy`):
+/// what the legacy replay needs to carry `book:` work into it. `None`: not open.
+pub(crate) fn project_is_flat(book_id: &str) -> Option<bool> {
+    with_open_project(book_id, |p| plotweb_crdt::project::check_legacy(p).is_ok())
 }
 
 // ── Project mode: sync seams and the replay's access ─────────────────────────
@@ -981,17 +1031,12 @@ pub(crate) fn drop_note(structure: &mut BookStructure, id: &str) -> Vec<String> 
     lines
 }
 
-/// Whether the open project names the body `doc_id` (`chapter:` / `note:`) — a body the
-/// server may not know yet, until this device pushes the project.
+/// Whether the open project names the body `doc_id` on any node, trash included — a
+/// body the server may not know yet, until this device pushes the project (its sync
+/// membership is exactly the bodies the project names). By the tree's names, never by
+/// an id built from the doc id (phase P, P7b).
 pub(crate) fn project_names_body(book_id: &str, doc_id: &str) -> bool {
-    let Some(view) = project_view(book_id) else { return false };
-    if let Some(id) = doc_id.strip_prefix("chapter:") {
-        return view.chapters.iter().any(|(c, _)| c == id);
-    }
-    if let Some(id) = doc_id.strip_prefix("note:") {
-        return view.note_titles.contains_key(id);
-    }
-    false
+    project_bodies(book_id, true).is_some_and(|bodies| bodies.contains(doc_id))
 }
 
 /// Every node id the open project holds, trash included (`None`: not open as a
@@ -1013,7 +1058,7 @@ pub(crate) fn project_contains(book_id: &str, heads: &[automerge::ChangeHash]) -
     })
 }
 
-fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R) -> Option<R> {
+pub(crate) fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R) -> Option<R> {
     BOOK.with(|b| {
         let slot = b.borrow();
         let state = slot.as_ref().filter(|s| s.book_id == book_id)?;
@@ -1378,6 +1423,8 @@ fn open_project(book_id: String, mut project: Project, ds: DocStore, chapters: V
     // The legacy replay starts after this book's first successful project sync
     // (`crate::replay::project_synced`).
     crate::sync::register_book(&book_id, store);
+    // Note saves made in an earlier session while this project had not loaded here.
+    crate::local_project::apply_queued_note_saves(&book_id);
 }
 
 fn open_waiting(
@@ -1668,7 +1715,18 @@ pub fn sync_notes(book_id: &str, notes: &[Note], tree: &NoteTree) {
 /// Targeted rename / recolor: put into the note `titles` / `colors` Maps without
 /// touching structure. Used by the note-editor save path (which has no fresh full
 /// note list).
-pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Option<&str>) {
+///
+/// What it came to (a project-backed book's native write can be refused, or wait for
+/// the project to load).
+pub(crate) fn note_meta(
+    book_id: &str,
+    note_id: &str,
+    title: Option<&str>,
+    color: Option<&str>,
+) -> crate::local_project::NoteSave {
+    if is_project(book_id) {
+        return crate::local_project::note_meta(book_id, note_id, title, color);
+    }
     with_book(book_id, |doc| {
         let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
         if let Some(t) = title {
@@ -1680,6 +1738,7 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
             let _ = doc.put(&colors, note_id, c);
         }
     });
+    crate::local_project::NoteSave::Saved
 }
 
 /// Refresh one note's link index from the body just saved.
@@ -1693,7 +1752,13 @@ pub fn note_meta(book_id: &str, note_id: &str, title: Option<&str>, color: Optio
 /// An empty index is written as a **removal** — a note whose last `$ref` was deleted has
 /// no edges, and leaving the old entry would keep a character in a scene they were
 /// written out of.
-pub fn note_links(book_id: &str, note_id: &str, content: &str) {
+///
+/// What it came to (see [`note_meta`]; also `Stranded` for a bodiless note's text that
+/// could not be given its body name).
+pub(crate) fn note_links(book_id: &str, note_id: &str, content: &str) -> crate::local_project::NoteSave {
+    if is_project(book_id) {
+        return crate::local_project::note_links(book_id, note_id, content);
+    }
     let links = plotweb_common::extract_note_links_in(content, &link_index(book_id));
     with_book(book_id, |doc| {
         let notes_obj = ensure_obj(doc, &ROOT, "notes", ObjType::Map);
@@ -1707,6 +1772,7 @@ pub fn note_links(book_id: &str, note_id: &str, content: &str) {
             }
         }
     });
+    crate::local_project::NoteSave::Saved
 }
 
 /// The titles a `@` or `$` in this book can name, read out of the open document.
@@ -1754,6 +1820,11 @@ pub fn note_facets(
     event_parent: Option<Option<String>>,
     pinned: Option<bool>,
 ) {
+    if is_project(book_id) {
+        let facets = plotweb_crdt::project::native::FacetPatch { span, relative, is_entity, event_parent, pinned };
+        crate::local_project::note_facets(book_id, note_id, facets);
+        return;
+    }
     with_book(book_id, |doc| {
         write_facets(doc, note_id, span, relative, is_entity, event_parent, pinned);
     });
@@ -2912,18 +2983,23 @@ mod tests {
         assert_eq!(materialize_book_structure(&shadow.clone().save()).unwrap(), legacy_view(&project));
     }
 
+    /// What `crate::local_project` runs for a rename, a drag and a local create (phase P,
+    /// P7b: native operations, never the legacy adapter), read back through the shadow
+    /// the old panes show.
     #[test]
-    fn a_shadow_edit_lands_in_the_project_as_tree_operations() {
+    fn a_native_edit_reads_back_through_the_shadow() {
+        use plotweb_crdt::project::native;
         let mut project = sample_project();
-        let mut shadow = shadow_of(&project);
-        // What `sync_chapters` writes for a rename, a reorder and a local create.
-        let chs = ensure_obj(&mut shadow, &ROOT, "chapters", ObjType::List);
-        set_list(&mut shadow, &chs, &["c2".into(), "c-new".into(), "c1".into()]);
-        let titles = ensure_obj(&mut shadow, &ROOT, "chapter_titles", ObjType::Map);
-        put_if_changed(&mut shadow, &titles, "c1", "One, renamed");
-        put_if_changed(&mut shadow, &titles, "c-new", "Made offline");
-        assert!(matches!(edit_project(&mut project, &shadow), Edit::Landed));
-        let view = legacy_view(&project);
+        native::apply(&mut project, |p| {
+            native::rename_chapter(p, "c1", "One, renamed")?;
+            native::add_chapter(p, "c-new", "Made offline")?;
+            native::move_chapter(p, "c1", 2)?;
+            native::move_chapter(p, "c2", 0)
+        })
+        .unwrap();
+        let shadow = shadow_of(&project);
+        let view = materialize_book_structure(&shadow.clone().save()).unwrap();
+        assert_eq!(view, legacy_view(&project));
         assert_eq!(
             view.chapters,
             vec![
@@ -2932,23 +3008,22 @@ mod tests {
                 ("c1".to_string(), "One, renamed".to_string()),
             ]
         );
-        // A new chapter's body is a chapter: document (P3 never creates node: bodies).
+        // A new chapter's body is its chapter: document, named when it is made.
         assert_eq!(project.tree().record("c-new").unwrap().body.as_deref(), Some("chapter:c-new"));
-        // Nothing changed: nothing written.
-        let shadow = shadow_of(&project);
-        assert!(matches!(edit_project(&mut project, &shadow), Edit::Unchanged));
+        assert!(plotweb_crdt::project::check_legacy(&project).is_ok(), "still flat");
     }
 
     #[test]
     fn a_cleared_facet_clears_in_the_project_and_is_never_refilled_from_rest() {
+        use plotweb_crdt::project::native::{self, FacetPatch, NoteEdit};
+        let entity = |on: bool| NoteEdit {
+            facets: FacetPatch { is_entity: Some(on), ..Default::default() },
+            ..Default::default()
+        };
         let mut project = sample_project();
-        let mut shadow = shadow_of(&project);
-        write_facets(&mut shadow, "n2", None, None, Some(true), None, None);
-        assert!(matches!(edit_project(&mut project, &shadow), Edit::Landed));
+        native::apply(&mut project, |p| native::update_note(p, "n2", entity(true))).unwrap();
         assert!(legacy_view(&project).note_entities.contains("n2"));
-        let mut shadow = shadow_of(&project);
-        write_facets(&mut shadow, "n2", None, None, Some(false), None, None);
-        assert!(matches!(edit_project(&mut project, &shadow), Edit::Landed));
+        native::apply(&mut project, |p| native::update_note(p, "n2", entity(false))).unwrap();
         assert!(!legacy_view(&project).note_entities.contains("n2"));
         // The projection's REST fallback is empty in project mode, so the shadow's
         // absence reads as cleared.
@@ -2958,25 +3033,24 @@ mod tests {
         assert!(!facets.get("n2").is_some_and(|f| f.is_entity));
     }
 
+    /// The legacy adapter refused every edit to a project that is not flat; a native
+    /// write does not care (P7b): the old UI can still rename a chapter of a nested book.
     #[test]
-    fn a_refused_edit_leaves_the_project_untouched_and_says_so() {
+    fn a_native_edit_lands_on_a_project_that_is_not_flat() {
+        use plotweb_crdt::project::native;
         let mut project = sample_project();
-        // A newer client nested something under a chapter: the flat view cannot express
-        // a change there.
         let mut nested = plotweb_common::tree::NodeRecord::new("deep", plotweb_common::tree::Kind::Node);
         nested.title = "Scene".into();
         project
             .create_at(nested, &plotweb_common::tree::NodeId::from("c1"), 0)
             .unwrap();
-        let before = project.save();
-        let mut shadow = shadow_of(&project);
-        let titles = ensure_obj(&mut shadow, &ROOT, "chapter_titles", ObjType::Map);
-        put_if_changed(&mut shadow, &titles, "c2", "Renamed");
-        match edit_project(&mut project, &shadow) {
-            Edit::Refused(why) => assert_eq!(why, CONFLICT_NOTICE),
-            _ => panic!("a non-flat project refuses legacy edits"),
-        }
-        assert_eq!(project.save(), before, "rolled back");
+        assert!(plotweb_crdt::project::check_legacy(&project).is_err());
+        native::apply(&mut project, |p| native::rename_chapter(p, "c2", "Renamed")).unwrap();
+        assert_eq!(project.tree().record("c2").unwrap().title, "Renamed");
+        // The scene has no body yet: a note save names `note:deep`, as the server would.
+        let body = native::apply(&mut project, |p| native::ensure_body(p, "deep")).unwrap();
+        assert_eq!(body, "note:deep");
+        assert_eq!(project.tree().record("c1").unwrap().body.as_deref(), Some("chapter:c1"));
     }
 
     /// The server's copy and a device copy that both start from it.

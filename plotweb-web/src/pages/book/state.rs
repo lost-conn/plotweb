@@ -191,6 +191,8 @@ pub(super) struct BookState {
     /// Debounce handle for font-settings saves, written by the reactive Typography
     /// picker (cross-platform — see `font_picker` / `save_font_settings`).
     pub font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
+    /// What the last typography save came to (`panes::calendar::status_text`).
+    pub font_status: Signal<Option<String>>,
     /// Which font slot's dropdown is currently open ("" = none). Shared across the
     /// six pickers so only one is open at a time.
     pub open_slot: Signal<&'static str>,
@@ -390,6 +392,7 @@ impl BookState {
 
             font_settings: Signal::new(FontSettings::default()),
             font_save_timer_id: Signal::new(None),
+            font_status: Signal::new(None),
             open_slot: Signal::new(""),
 
             beta_links: Signal::new(Vec::new()),

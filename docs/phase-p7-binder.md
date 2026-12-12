@@ -738,3 +738,227 @@ as the chapter route does), or the client always defers to a body name the serve
 native writes and `CLIENT_SCHEMA` 3 (P7b); the binder UI (P7c). (`checkpoints.mark` and the
 F5 mirror mark run in `routes::project_write` after a changed native write, as they did after
 the adapter's.)
+
+### P7b: client writes natively (old UI)
+
+**What changed.** Every structure and metadata write the web/desktop client makes to a
+project-backed book is a native tree operation on the device's copy of `project:{id}`,
+never a legacy edit:
+
+- **One set of ops for client and server.** P7a's `crates/plotweb-server/src/native.rs`
+  moved, with its tests, to `plotweb_crdt::project::native` (`crates/plotweb-crdt/src/project/native.rs`);
+  the server's `native` module re-exports it (plus `facet_patch`, the git-crate facet
+  type's conversion) and `projects::NativeError` is the shared type. `native::apply(p, op)`
+  runs an op and the relink in one `Project::change`; the server's `edit_native_blocking`
+  calls it too. So whatever the server's REST writes were proven to produce (P7a's parity
+  tests), the client's writes produce.
+- **Client entry point:** `plotweb-web/src/local_project.rs` (`edit` and one function per
+  write: add/rename/move/delete chapter, create/move/delete note, collapse, note title and
+  colour, facets, link index, typography, calendar, span rule) over
+  `local_book::edit_native`, which applies the op to `Mode::Project`, persists, rebuilds
+  the shadow, nudges sync and re-projects once the write is durable. Callers ported:
+  `pages/book/mod.rs` (add, rename ×2, drag reorder, delete chapter; add note),
+  `panes/chapters.rs` (the leaving chapter's title), `panes/notes.rs` (drag move, delete,
+  collapse), `panes/note_editor.rs` (the sigil menu's create, with its entity mark in the
+  same change), and through `local_book`'s `note_meta`/`note_links`/`note_facets`/
+  `set_font_settings`/`set_calendar`/`set_span_rule` (which dispatch by mode: `flush.rs`,
+  the facet toggles, typography and calendar panes are unchanged). `edit_structure`,
+  `edit_project`, `new_local_chapter` and `new_local_note_id` are gone; `with_book` is a
+  logged no-op on an open project (only a REST answer racing a mid-session switch reaches
+  it; the server wrote that change natively already). The shadow `book:` view is read
+  only. `apply_legacy_edit` stays on the client for exactly two inputs that are legacy
+  diffs: the replay and the 409 rescue (`rescue_onto`, which already sets a non-flat copy
+  aside whole).
+- **The drag is one move** (`native::move_chapter`, new: the dragged chapter to an index
+  counted without it). The adapter planned the whole list and wrote the same single move
+  on a flat book; the native op writes only that chapter's place, so two devices dragging
+  different chapters offline both land (e2e below).
+- **Body names.** An editor opens the body the node's record names
+  (`local_project::body_to_open`, used by `local_store::attach_chapter`/`attach_note`;
+  `body_name` by the chapters pane's `open_body` and `find.rs`), and **opening never
+  writes** (review round 1). A node with no body is treated as the server treats it: a
+  bodiless note edits `note:{id}` locally and is not offered to sync (the server would
+  not know it). Review round 2: its name is written **at the first local edit**
+  (`OutboundSink::record` notes it; the naming runs on the next tick, outside the
+  editor's callback and any borrow of the open book; `local_store::name_pending`), or at
+  the save if that has not happened (`local_project::note_links` asks first), as one
+  native change (`local_project::name_note_body`). Text typed before the name was counted
+  nowhere, so naming it also marks the body **unsent** (`sync::mark_unsent`: the PENDING
+  set and the durable `_unsent/…` marker, as a sweep that finds local work does), whether
+  or not the editor is still open: an open session is registered, one still attaching
+  registers when it lands, and a closed one is delivered headless (`sync::deliver_closed`),
+  so switching notes inside the debounce or going offline loses nothing. When this
+  device's change named it, it is also **born here**: no other copy can exist yet, so the
+  server's copy is built from this one. When another writer named it first (found as
+  already named, or after a project merge by `local_store::recheck_pending_names`, which
+  registers the open session) it is marked unsent but **not** born here: this device
+  seeded its copy on its own (`<p></p>` under its own client id), so it shares no history
+  with the other writer's; the server refuses it (409) and the usual provenance path keeps
+  this device's text as a rescued copy when the note is next opened. Nothing is merged
+  into the other copy and nothing is lost. If it can no longer be named (deleted, moved
+  into a manuscript, or given another body by then), the text is kept as a **rescued
+  copy** (the live editor's state, else the stored one; the rescue banner lists it), the
+  editor is held read-only, the note's indicator reads "Not saved here — kept as a
+  rescued copy" and a notice says so (`local_project::STRANDED_NOTICE`): never left
+  unmarked. A note save says what its native writes came to (`local_project::NoteSave`):
+  refused keeps the note dirty and shows "Save failed — retry"; a project still loading
+  on this device (`Structure::Waiting`, which lasts the session: a waiting book never
+  switches to its project mid-session) is not a failure: the save's title, colour and
+  link-index text are kept under `_note_saves/{book}/{note}` (the latest per note,
+  `local_project::queue_note_save`), the note reads "Saved on this device", and they
+  are made when the book is next opened with its project
+  (`local_project::apply_queued_note_saves`, from `local_book::open_project`; kept
+  while still waiting, forgotten once made or refused). The body is in its own document
+  either way. No retry timer: a note save runs on every exit, leaving the book included,
+  and a timer armed there would outlive the page whose signals it reads (the book page
+  also cancels the note debounce in its cleanup). A delivery's 404 while the book's live
+  structure document is itself unsent (a body named or made here, delivered before the
+  project push lands) is expected and is not counted towards `MAX_DELIVERY_STRIKES`; it
+  is retried when the structure syncs. Left: a tab killed between the
+  first keystroke and the next tick names nothing; the text is in the local store and
+  is named and marked the next time text is written into that note. A bodiless top-level
+  node opens read-only in the chapter editor with a notice and nothing persisted
+  (`local_store::hold_read_only`), as REST refuses its text with 409; the notice clears
+  when anything else is opened, and find/replace does not wait for a body it will never
+  attach (no matches there).
+  `sync`'s
+  `project_names_body` and the unsent count's body set read the tree's names
+  (`local_book::project_bodies`), and the rescue banner labels a body by the node that
+  names it (`node_of_body`). Sync treats a `node:` body as a body everywhere: the sweep,
+  the delivery of closed unsent work and the unsent count ask one question
+  (`sync::is_body_label`), so a `node:` body reported as kept on this device is also
+  delivered. New chapters and notes get `chapter:{id}`/`note:{id}` in the
+  op that creates them (`born_here` as before), so a flat book stays flat.
+- **`CLIENT_SCHEMA` 3** (`plotweb-common/src/client.rs`, with `NATIVE_SCHEMA` = 3, which
+  `binder::REQUIRED_SCHEMA` now names). `projects::REQUIRED_SCHEMA` stays 2: a
+  project-backed book without its binder still admits a P3–P6 build (e2e below shows a
+  schema-2 device syncing beside a schema-3 one, no 426); such a device shows "needs
+  update" in Settings → Devices, which is what that list is for.
+- **Replay set-aside** (`replay::set_aside`): when the open project is not flat
+  (`local_book::project_is_flat`, i.e. `check_legacy`), when the legacy edit is refused,
+  or when the device's work cannot be read against the frozen copy (with unsent work),
+  the device's whole `book:` copy is kept as a rescued copy (`preserve_local_bytes`; the
+  rescue viewer already shows a `book:` copy as its chapters and notes), one notice says
+  so, and the replay is marked done. If the copy cannot be kept nothing is marked and the
+  next session tries again. No more "will be tried again" every session.
+
+**Departures from §2.1.**
+
+- *Body naming rule.* §2.1 names a later body `node:{id}` for anything not created
+  directly under a manuscript root or in the notes tree. P7b instead gives **any**
+  bodiless node `note:{id}` (`native::ensure_body`), the very name P7a's REST text write
+  gives such a node. That settles the review-round-2 race: if the server and a device
+  both name a body on one bodiless node concurrently they write the same value, and
+  `check_push`'s body-conflict check compares distinct values, so nothing is refused
+  (`native::tests::a_bodiless_node_is_given_its_note_name` merges exactly that and runs
+  `check_push`). That holds for the **structure** only: if both wrote text into
+  `note:{id}` before seeing each other's naming, there are two `note:{id}` body documents
+  with no shared history; sync does not merge them (that would concatenate), and the
+  provenance handshake and the rescue keep both. New nodes made by P7b's ops are flat-shaped anyway (`chapter:`/`note:`);
+  the only bodiless nodes are what the binder or a restore makes, which no production
+  book has. P7c may still pick `node:{id}` for binder-made nodes **at creation**; what it
+  must not do is name one later differently from the server.
+- *Errors.* The closure returns `native::NativeError`, not `ProjectError`: an op's own
+  refusal (`Refused`: a move into its own subtree, a note that is gone) is logged only, as
+  the legacy path did; `Conflict`/`Project` (DidNotLand, a project without a manuscript)
+  show `CONFLICT_NOTICE`. A not-yet-loaded project shows `local_project::WAITING_NOTICE`.
+  A specific message for `Move(_)` refusals is left to P7c, where a drag can make one.
+- *Metadata* goes through `native::set_book_meta` (P7a's op): `set_meta` for the book's
+  fields, `set_manuscript_meta` on the primary manuscript for typography, as §2.1 says;
+  per-manuscript choice of *which* manuscript is P7c's.
+- *Projections* (`store.binder`, word counts from `/word-counts`) are P7c's: the old panes
+  still read the shadow, which a native write re-projects once the write is durable
+  (`local_book::on_settled`, milliseconds later on the web, at once on the desktop store)
+  rather than synchronously as the shadow path did; the pages that add a chapter push it
+  themselves and skip an id the projection already listed.
+- *No REST beside the metadata writes.* Typography, the calendar and the span rule were
+  written to the project **and** sent as `PUT /api/books/{id}`; for a project book the
+  server's PUT only writes the same fields into the same project (`set_book_meta`; git is
+  frozen, the book list keeps no such field), so in project mode the PUT is no longer sent
+  and the pane says "Saved" when the native write landed ("Not saved" if it was refused).
+  Review round 2: like every other save, a native settings save says "Saved on this
+  device" until the server has it: while sync is off for the book, while it is held for
+  an upgrade, or while its project holds edits sync has not confirmed (offline; the new
+  `AppStore::structure_unsent`, kept by `sync` beside the unsent set, by label; only the
+  document the book is written to counts, so a stale marker on a project book's frozen
+  `book:` copy cannot pin it, and forgetting a marker republishes it), then "Saved"
+  (`panes::calendar::status_text`). Typography now shows a status too
+  (`#typography-status`: the same words, and REST's answer on a `book:`-served book).
+  Project settings (title, description, cover) still go through REST: the server also
+  writes the title into the account's book list (rhypedb), which no project write does.
+
+**Tests.**
+
+- `plotweb-crdt` unit (`project::native::tests`, 9): P7a's parity and hidden-invariant
+  tests, moved, plus the client's ops: a drag reads the same as the adapter's reorder and
+  writes only the dragged chapter's loc; collapse and link-index writes read the same; the
+  compound create-with-entity is one change and rolls back whole; a bodiless node is
+  given `note:{id}` and a concurrent server naming passes `check_push`.
+- `project_props.rs`: `replicas_converge_on_one_tree` now also writes roles and bodies,
+  makes the compound "move in + take the role of the new depth" op (asserted to land, set
+  the role, and be exactly one change), and races a field write (title, role, excluded,
+  body) against a move of the same node on two replicas with one view (both stand).
+  New: `adapter_and_native_devices_converge_with_no_refusal`, the mixed-version proof: a
+  device on the adapter (schema 2) and one on native ops (schema 3) make random edits to
+  one flat project offline and push through a server replica; every push passes
+  `check_push`, the adapter never refuses, the native ops refuse only on their own terms,
+  every copy stays flat (`check_legacy`) and all end on one tree. Ran with
+  `PROPTEST_CASES=600` once beside the default counts.
+- `plotweb-web` unit: the local_book project tests now drive native ops (and show a
+  rename landing on a non-flat project, which the adapter refused); the schema-dependent
+  tests read `CLIENT_SCHEMA`; `local_project::opening_a_bodiless_node_writes_nothing`
+  (opening a bodiless top-level node or note leaves the project's heads unchanged; the
+  first text names `note:{id}`, once; one already named, by this device or another,
+  writes nothing; a top-level node, a note naming another body, a gone note and a
+  deleted one strand the text and write nothing); sync's sweep and closed-unsent delivery
+  tests include a `node:` body. Review round 2: `sync`'s
+  `a_body_named_after_its_text_is_marked_unsent_and_delivered_when_closed` and
+  `structure_unsent_lists_books_whose_structure_is_unconfirmed`, and (round 3)
+  `saved_here_only_reads_the_live_structure_and_clears_when_forgotten` and
+  `a_404_while_the_structure_is_unsent_is_not_a_strike`; `local_store`'s
+  `a_waiting_body_is_kept_until_named_once_text_is_written` (written text is never
+  dropped unnamed when another note opens) and `a_named_body_is_synced_open_attaching_or_closed`.
+- e2e: `npm run test:projects` (`PLOTWEB_E2E_PROJECTS=1` with cutover: the launch script
+  flags `*`, every book project-backed from creation, as in production; the specs that
+  flip books through the projects file skip themselves). New
+  `e2e/tests/projects-native.spec.ts` (runs in cutover and projects modes): two devices
+  dragging different chapters offline both land; two dragging the same chapter converge
+  on one of the two orders everywhere (the other undone; its notice is P7c); a chapter
+  made offline reaches the server with its body, its first accepted body push after the
+  accepted project push, no 5xx; a device reporting schema 2 and one on 3 edit one project
+  offline and converge with no 409 and no hold. That last test is the P7b build with its
+  reported schema lowered, so it writes natively: it proves the **gate** (a schema-2
+  device is still admitted beside a schema-3 one), not coexistence with the real old
+  build. Coexistence with the old build's write path rests on the crdt-level proptests:
+  `adapter_and_native_devices_converge_with_no_refusal` and (review round 1)
+  `two_native_devices_an_old_one_and_the_server_converge`, two native devices, one on the
+  adapter and the server's own native writes, up to 60 steps, every push through
+  `check_push`, the adapter never refusing and every copy flat after every step, all on
+  one tree at the end, and the adapter device still able to rename and reorder (run with
+  `PROPTEST_CASES=500` once beside the default). `tests/native_messy.rs` runs every client
+  op on a tree with a `ParentDeleted`-recovered note, an undone cycle move and an undone
+  concurrent drag of one chapter: each lands, keeps the book flat, and leaves the adapter
+  able to write. (The browser's own requests keep their
+  header; in projects mode `playwright.config.ts` gives the specs' **own** REST seeding
+  through `page.request` the current client's `x-plotweb-client`, since a project book
+  answers a headerless write with 426. Playwright's `extraHTTPHeaders` would not do: it
+  overrides the page's header too, device id and schema hook included.)
+- **Results.** Cutover mode: 134 passed, 1 skipped, 6 failed (the known six). Default: 107
+  passed, 33 skipped, 1 failed (text-alignment:78, known). Projects mode (new; never run
+  before): 87 passed, 14 skipped, 40 failed; the same suite on `main` (264023c, with the
+  same harness hook) fails 49, and **every one of P7b's 40 fails there too**. P7b passes
+  three that `main` fails (notes-dnd ×2, cutover-multi-device:252: drags and a chapter
+  made on another device, now native) and skips the 6 that flip books through the file.
+  The 40 are specs written for `book:`-served books: REST-seeded chapters read back
+  before the device has synced them ("chapter not found after create", the reader,
+  feedback, find/replace), REST note PUTs a project book's flush does not make
+  (notes-flush-on-exit, calendar, timeline), and the four known cut-over failures. Making
+  the suite project-aware is left as its own task.
+- **Desktop smoke** (native build with `debug-mcp`, driven through rinch MCP against a
+  scratch server with every book project-backed): added a chapter, renamed one, dragged
+  one to the top, toggled a note's entity facet and changed paragraph spacing; each read
+  back from the server's REST (`/chapters`, `/notes`, the book's `font_settings`). The
+  first run found a doubled row after "Add chapter": the desktop store is durable at
+  once, so the re-projection had already shown the new chapter before the page pushed it
+  again; the push now skips an id already listed (`pages/book/mod.rs`), and a rebuilt
+  run showed one row.

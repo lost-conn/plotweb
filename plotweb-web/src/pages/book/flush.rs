@@ -173,11 +173,44 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
 
     // Local-first: mirror the rename/recolor into the `book:` doc's note titles/colors
     // Maps (structure decoupled), beside the REST PUT below.
-    crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
+    let meta = crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
     // And the link index derived from the body just serialized. It lives in the `book:`
     // doc so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
-    crate::local_book::note_links(&bid, &note_id, &content);
+    let links = crate::local_book::note_links(&bid, &note_id, &content);
+    // A project-backed book's native writes (phase P, P7b) are the save; say only what
+    // they came to.
+    use crate::local_project::NoteSave;
+    match meta.and(links) {
+        NoteSave::Saved => {}
+        // The project has not loaded here yet (`Structure::Waiting`, which lasts the
+        // session): nothing failed and nothing could be written. The save is kept on
+        // this device and made when the book is next opened with its project
+        // (`local_project::queue_note_save`); the body itself is in its own document
+        // already. No retry timer: this runs on every exit, leaving the book included,
+        // and a timer would outlive the page whose signals it reads.
+        NoteSave::Waiting => {
+            crate::local_project::queue_note_save(
+                &bid,
+                &note_id,
+                crate::local_project::QueuedNoteSave { title: title_val, color: color_val, content },
+            );
+            state.note_save_status.set("queued");
+            return;
+        }
+        // Refused: nothing written; stays dirty for the next save.
+        NoteSave::Refused => {
+            state.note_dirty.set(true);
+            state.note_save_status.set("error");
+            return;
+        }
+        // The text could not be given its body name: it is kept as a rescued copy, not
+        // in the note, and the editor is held read-only. Nothing more to save here.
+        NoteSave::Stranded => {
+            state.note_save_status.set("stranded");
+            return;
+        }
+    }
 
     state.note_save_status.set("saving");
     panes::note_editor::save_note_body(

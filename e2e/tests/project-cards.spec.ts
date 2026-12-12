@@ -102,6 +102,7 @@ test("an old /book/ link opens the project at its new address", async ({ page })
 
 test("a project-backed project's card reads exactly as its book card did", async ({ page }) => {
   test.skip(!process.env.PLOTWEB_E2E_CUTOVER, "requires a cut-over server");
+  test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips a book onto its project through the projects file");
   const projectsFile = path.join(
     fs.readFileSync(path.join(__dirname, "..", ".e2e-state"), "utf8").trim(),
     "projects-books",

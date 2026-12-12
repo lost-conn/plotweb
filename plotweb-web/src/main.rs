@@ -13,6 +13,7 @@ pub mod client_id;
 pub mod find;
 pub mod local_book;
 pub mod local_dictionary;
+pub mod local_project;
 pub mod local_store;
 pub mod local_user;
 pub mod replay;

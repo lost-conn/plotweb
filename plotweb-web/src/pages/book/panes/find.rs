@@ -456,8 +456,17 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
     if !state.find_open.is_alive() {
         return;
     }
+    let book_id = state.bid_signal.get();
     let ready = state.loaded_chapter_id.get().as_deref() == Some(chapter_id.as_str())
-        && crate::local_store::body_is_open(&format!("chapter:{chapter_id}"));
+        && match crate::local_project::body_to_open(&book_id, &chapter_id, crate::local_store::BodyKind::Chapter) {
+            // A node with no text of its own (phase P, P7b) never attaches a body: its
+            // editor is empty and read-only, so there is nothing to find or replace in it
+            // and no reason to wait. `then` runs against that empty editor: no matches.
+            crate::local_project::BodyOpen::NoText => true,
+            crate::local_project::BodyOpen::Named(doc) | crate::local_project::BodyOpen::NameOnSave(doc) => {
+                crate::local_store::body_is_open(&doc)
+            }
+        };
     if ready {
         then();
         return;

@@ -1635,25 +1635,10 @@ where
     }
 }
 
-/// Why a native edit ([`edit_native`]) did not write.
-#[derive(Debug)]
-pub enum NativeError {
-    /// The request itself is refused (it names a note the book does not have, say):
-    /// the route answers as it always has for that. Nothing written.
-    Refused(String),
-    /// The project cannot take the edit as asked (it has no manuscript, say): 409, as
-    /// for a conflict. Nothing written.
-    Conflict(String),
-    /// A tree operation refused or failed (see [`edit_native_blocking`] for how each
-    /// is answered). Nothing written.
-    Project(plotweb_crdt::project::ProjectError),
-}
-
-impl From<plotweb_crdt::project::ProjectError> for NativeError {
-    fn from(e: plotweb_crdt::project::ProjectError) -> Self {
-        NativeError::Project(e)
-    }
-}
+/// Why a native edit ([`edit_native`]) did not write: the shared native ops' error
+/// (`plotweb_crdt::project::native`, the same code the client runs since P7b). See
+/// [`edit_native_blocking`] for how each is answered.
+pub use plotweb_crdt::project::native::NativeError;
 
 /// Run `edit` on the stored project as **one change** of tree operations (phase P,
 /// P7a: the native write path; `docs/phase-p7-binder.md` §2.2), then relink every
@@ -1680,11 +1665,7 @@ pub fn edit_native_blocking(
         Err(e) => return Outcome::Failed(e),
     };
     let heads = project.doc_mut().get_heads();
-    let result = project.change(|p| {
-        edit(p)?;
-        plotweb_crdt::project::relink(p)?;
-        Ok::<(), NativeError>(())
-    });
+    let result = plotweb_crdt::project::native::apply(&mut project, edit);
     match result {
         Ok(()) => {}
         Err(NativeError::Refused(e)) => return Outcome::Refused(e),
