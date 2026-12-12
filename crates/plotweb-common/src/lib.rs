@@ -747,6 +747,23 @@ pub struct UserDictionary {
     pub updated_at: String,
 }
 
+/// Body for `POST /api/books/missing`: book ids named by the account's local book list
+/// (`user:{id}`) that `GET /api/books` did not return.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MissingBooksRequest {
+    pub ids: Vec<String>,
+}
+
+/// Which of the asked ids the server has **no book** for. Only ids it looked up and did
+/// not find: a lookup that fails is an error for the whole request, never a "missing".
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MissingBooksResponse {
+    pub missing: Vec<String>,
+}
+
+/// The most ids one `POST /api/books/missing` may ask about; more is a 400.
+pub const MAX_MISSING_BOOK_IDS: usize = 500;
+
 /// Body for `PUT /api/me/dictionary` — replaces the whole list.
 ///
 /// A replace rather than an append because the client is the local-first owner of
