@@ -12,7 +12,7 @@ import { addChapter, chapterPaneTitles, chapterRow, createBook, openChapter, reg
  * reorders on two devices converge (one move of the same chapter wins, the other is
  * undone: the notice for that is P7c), a chapter made offline reaches the server body
  * and all (its project first, then its body), and a device still reporting schema 2
- * keeps syncing the same project beside a schema-3 one with nothing refused.
+ * keeps syncing the same project beside a current one with nothing refused.
  *
  * Runs on a cut-over server: `npm run test:cutover` flags each book through the
  * projects file; `npm run test:projects` has every book project-backed from birth.
@@ -228,13 +228,13 @@ test("a chapter made offline reaches the server: its project first, then its bod
   await expect(d.page.locator(".structure-notice")).toHaveCount(0);
 });
 
-test("a device reporting schema 2 and one on schema 3 edit one project offline and converge", async ({
+test("a device reporting schema 2 and one on the current schema edit one project offline and converge", async ({
   browser,
   baseURL,
 }) => {
   test.setTimeout(240_000);
   // B reports schema 2: a project-backed book still requires only 2 unless its binder
-  // is on, so the bump to 3 locks nobody out.
+  // is on, so the bumps to 3 and 4 lock nobody out.
   const { a, b, bookId } = await twoDevices(browser, baseURL!, "Mixed Schemas", ["One", "Two", "Three"], 2);
   await expect(b.page.locator(".upgrade-banner")).toHaveCount(0);
 

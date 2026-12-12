@@ -114,21 +114,41 @@ impl AppState {
 
     /// Whether `book_id`'s binder is switched on (phase P, P7a): named by
     /// `PLOTWEB_BINDER_BOOKS`, project-backed, and covered by a pre-binder backup. Such a
-    /// book requires client schema 3 and reads `Book::binder = Some(true)`. A named book
-    /// that is not (yet) project-backed or covered stays off, logged once.
+    /// book requires client schema 4 (`binder::REQUIRED_SCHEMA`) and reads
+    /// `Book::binder = Some(true)`. A named book that is not (yet) project-backed or
+    /// covered stays off, logged once. **Except** (§3.2, P7c's guard): a project-backed
+    /// book whose project is no longer flat stays on whatever the list or the backups
+    /// say, logged loudly (`binder::Binder::log_held`).
     pub fn is_binder_book(&self, book_id: &str) -> bool {
-        if !self.binder.is_named(book_id) {
+        let named = self.binder.is_named(book_id);
+        if !named && !self.binder.may_be_held(book_id) {
             return false;
         }
         if !self.is_project_book(book_id) {
-            self.binder.warn_once(book_id, "it is not project-backed");
+            if named {
+                self.binder.warn_once(book_id, "it is not project-backed");
+            }
             return false;
         }
-        if !self.binder.is_covered(book_id) {
+        let covered = self.binder.is_covered(book_id);
+        if named && covered {
+            self.binder.note_on(book_id);
+            return true;
+        }
+        if let Some(why) = self.binder.not_flat(&self.crdt_dir, book_id) {
+            let off_because = if named {
+                "No pre-binder backup covers it"
+            } else {
+                "It is no longer named in PLOTWEB_BINDER_BOOKS"
+            };
+            self.binder.log_held(book_id, off_because, &why);
+            self.binder.note_on(book_id);
+            return true;
+        }
+        if named {
             self.binder.warn_once(book_id, "no pre-binder backup covers it");
-            return false;
         }
-        true
+        false
     }
 
     /// Whether git is still written and read as a live copy (F5). `false` once it is a

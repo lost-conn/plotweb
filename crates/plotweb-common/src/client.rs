@@ -25,21 +25,29 @@ use serde::{Deserialize, Serialize};
 /// to speak project documents (`project:{id}`, the frozen schema-2 tree format of
 /// `plotweb_common::tree`); the server requires 2 for project-backed books (P2/P4).
 /// P7b bumped it to 3 ([`NATIVE_SCHEMA`]): the client writes a project with native tree
-/// operations, so it can edit a book that is no longer flat. A device below this shows
-/// "needs update" in Settings → Devices.
-pub const CLIENT_SCHEMA: u32 = 3;
+/// operations, so it can edit a book that is no longer flat. P7c bumped it to 4
+/// ([`BINDER_SCHEMA`]): the client has the binder. A device below this shows "needs
+/// update" in Settings → Devices.
+pub const CLIENT_SCHEMA: u32 = 4;
 
 /// The first schema that speaks project documents. A client below it must never see
 /// one: the server answers 426 for a project-backed book.
 pub const PROJECT_SCHEMA: u32 = 2;
 
 /// The first schema that writes projects natively (phase P, P7b) rather than through the
-/// legacy adapter, which refuses every edit to a project that is not flat. The server
-/// requires it for a book whose binder is switched on (P7a's `PLOTWEB_BINDER_BOOKS`):
-/// such a book may be nested, and an older build would show it with the nested text
-/// missing and have every structure edit refused. Every other project-backed book keeps
-/// requiring [`PROJECT_SCHEMA`], so the bump locks nobody out.
+/// legacy adapter, which refuses every edit to a project that is not flat. P7a's binder
+/// switch required it until P7c raised that to [`BINDER_SCHEMA`]. Every other
+/// project-backed book keeps requiring [`PROJECT_SCHEMA`], so neither bump locks anybody
+/// out of a book without the binder.
 pub const NATIVE_SCHEMA: u32 = 3;
+
+/// The first schema with the binder (phase P, P7c): it shows a nested manuscript, opens
+/// a nested scene's text, and runs the binder's ops (roles on entry, Undo). The server
+/// requires it for a book whose binder is switched on (`plotweb-server`'s
+/// `binder::REQUIRED_SCHEMA`): a P7b build (schema 3) writes natively but has no binder,
+/// so it would show a binder book as its top-level chapter list with nested scenes out of
+/// reach. Every other project-backed book keeps requiring [`PROJECT_SCHEMA`].
+pub const BINDER_SCHEMA: u32 = 4;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

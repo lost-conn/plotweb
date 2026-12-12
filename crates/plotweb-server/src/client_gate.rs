@@ -234,7 +234,7 @@ impl ClientGate {
     }
 }
 
-/// The client schema `book_id` requires: [`crate::binder::REQUIRED_SCHEMA`] (3) for a
+/// The client schema `book_id` requires: [`crate::binder::REQUIRED_SCHEMA`] (4) for a
 /// book whose binder is switched on ([`AppState::is_binder_book`], phase P, P7a),
 /// [`crate::projects::REQUIRED_SCHEMA`] (2) for any other project-backed book
 /// ([`AppState::is_project_book`], phase P, P2), else 0 — and never less than

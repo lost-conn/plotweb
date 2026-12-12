@@ -4,7 +4,8 @@
 //! re-read when it changes), names the books whose binder is switched on. **Empty in
 //! production** until P7c/P7d. In P7a the switch is dark: it only
 //!
-//! - raises the client schema such a book requires to [`REQUIRED_SCHEMA`] (3), through
+//! - raises the client schema such a book requires to [`REQUIRED_SCHEMA`] (4 since P7c;
+//!   3 in P7a/P7b), through
 //!   `client_gate::required_schema` (sync 426) and `client_gate::rest_gate` (REST writes),
 //!   so a P3–P6 build, which would show a nested book as its legacy view with the nested
 //!   text missing, is held behind the upgrade banner instead (§2.4);
@@ -22,9 +23,18 @@
 //! canonical-store one at runtime for a book named later through the `@file` (taken
 //! before the book's project lock, like P4's; best-effort, for testing). A backup that
 //! fails leaves the uncovered books switched off (schema 2, no binder) for the rest of
-//! the process and is retried at the next boot.
+//! the process, unless they are no longer flat (below), and is retried at the next boot.
+//!
+//! **Once a book is not flat its binder stays on** (§3.2, the guard): a project-backed
+//! book whose project `check_legacy` refuses (nested, excluded, a `node:` body…) is a
+//! binder book even if it is no longer named, or no backup covers it any more (a lost
+//! marker, a failed backup), because the old panes would hide its text. It is logged
+//! loudly (`[binder] book X stays on: not flat (…)`) at boot and whenever a re-read of
+//! the list drops it. Only a book that could have been nested is ever checked: one named
+//! now, covered by a pre-binder backup, switched on earlier in this process, or found not
+//! flat by the boot scan ([`scan_at_boot`]); no other client nests a project.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -35,9 +45,10 @@ use crate::projects::backup::{Coverage, Wanted};
 /// The variable naming the switched books.
 pub const ENV: &str = "PLOTWEB_BINDER_BOOKS";
 
-/// The client schema a switched book requires (§2.4): the first that writes projects
-/// natively (P7b).
-pub const REQUIRED_SCHEMA: u32 = plotweb_common::client::NATIVE_SCHEMA;
+/// The client schema a switched book requires (§2.4): the first with the binder (P7c,
+/// [`plotweb_common::client::BINDER_SCHEMA`]). A P7b build (schema 3) writes natively but
+/// has no binder, so it gets the 426 hold on such a book.
+pub const REQUIRED_SCHEMA: u32 = plotweb_common::client::BINDER_SCHEMA;
 
 pub mod backup {
     //! The pre-binder backup: P4's mechanism ([`crate::projects::backup`]) under its own
@@ -64,7 +75,7 @@ pub mod backup {
                            before its binder is switched on.",
         failed: &[
             "NO BINDER WILL BE SWITCHED ON for a book no backup covers: the pre-binder backup did not complete: {why}",
-            "Those books keep the old panes and require client schema 2.",
+            "Those books keep the old panes and require client schema 2 (one that is no longer flat keeps its binder: §3.2).",
             "Retried on the next boot.",
         ],
         needs: any_book,
@@ -97,6 +108,13 @@ struct Inner {
     reserve: u64,
     /// Books already logged as named but not switched on (once each per process).
     warned: BTreeSet<String>,
+    /// Books whose binder was on at some point in this process.
+    was_on: BTreeSet<String>,
+    /// Each checked project's flatness, at the heads it was checked at: `Some(why)` when
+    /// it is not flat (the guard's cache).
+    flat: BTreeMap<String, (Vec<String>, Option<String>)>,
+    /// Books already logged as kept on by the guard (again after each re-read).
+    held_logged: BTreeSet<String>,
 }
 
 /// Which books have the binder switched on. Shared by every clone of the app state.
@@ -127,6 +145,9 @@ impl Binder {
                 coverage: Coverage::default(),
                 reserve: crate::f6::DEFAULT_RESERVE,
                 warned: BTreeSet::new(),
+                was_on: BTreeSet::new(),
+                flat: BTreeMap::new(),
+                held_logged: BTreeSet::new(),
             })),
             taking: Arc::new(std::sync::Mutex::new(())),
         }
@@ -137,6 +158,18 @@ impl Binder {
         if let Ok(mut inner) = self.inner.write() {
             inner.source = source_of(spec);
             inner.warned.clear();
+            inner.held_logged.clear();
+        }
+    }
+
+    /// Forget what this process saw (which books were on, the flatness cache, what was
+    /// logged), as a new process would start: for tests of the boot scan.
+    pub fn restart(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.was_on.clear();
+            inner.flat.clear();
+            inner.warned.clear();
+            inner.held_logged.clear();
         }
     }
 
@@ -253,6 +286,76 @@ impl Binder {
         }
     }
 
+    /// Record that `book_id`'s binder is on (so the guard keeps checking it if it is
+    /// dropped from the list later in this process).
+    pub(crate) fn note_on(&self, book_id: &str) {
+        let known = self.inner.read().map(|i| i.was_on.contains(book_id)).unwrap_or(true);
+        if !known && let Ok(mut inner) = self.inner.write() {
+            inner.was_on.insert(book_id.to_string());
+        }
+    }
+
+    /// Whether `book_id` could have been nested by the binder, so the guard must look
+    /// at it: named, covered by a pre-binder backup, on earlier in this process, or
+    /// found not flat before.
+    pub(crate) fn may_be_held(&self, book_id: &str) -> bool {
+        self.is_named(book_id)
+            || self
+                .inner
+                .read()
+                .map(|i| {
+                    i.coverage.covers(book_id)
+                        || i.was_on.contains(book_id)
+                        || i.flat.get(book_id).is_some_and(|(_, why)| why.is_some())
+                })
+                .unwrap_or(true)
+    }
+
+    /// Why `book_id`'s project is not flat (`check_legacy`'s refusal), or `None` when it
+    /// is flat or has no project. Cached by the project's heads, so a book whose project
+    /// did not move is read once. A project that cannot be read counts as not flat (the
+    /// safe side: the binder stays on). Blocking.
+    pub fn not_flat(&self, crdt_dir: &Path, book_id: &str) -> Option<String> {
+        let doc = crate::projects::doc_id(book_id);
+        let heads = match crate::sync::doc_heads(crdt_dir, &doc) {
+            Ok(Some(heads)) => heads,
+            Ok(None) => return None,
+            Err(e) => return Some(format!("its project cannot be read: {e}")),
+        };
+        if let Some((at, why)) = self.inner.read().ok().and_then(|i| i.flat.get(book_id).cloned())
+            && at == heads
+        {
+            return why;
+        }
+        // Unlocked: a save may sweep the generation mid-read. That answer is not cached.
+        let why = match crate::projects::load_blocking(crdt_dir, book_id) {
+            Ok(Some((project, _))) => plotweb_crdt::project::check_legacy(&project).err().map(|r| r.to_string()),
+            Ok(None) => None,
+            Err(e) => return Some(format!("its project cannot be read: {e}")),
+        };
+        if let Ok(mut inner) = self.inner.write() {
+            inner.flat.insert(book_id.to_string(), (heads, why.clone()));
+        }
+        why
+    }
+
+    /// Log, once per book (again after a re-read of the list), that the guard keeps
+    /// `book_id`'s binder on, and why it would otherwise be off.
+    pub(crate) fn log_held(&self, book_id: &str, off_because: &str, why: &str) {
+        let first = self
+            .inner
+            .write()
+            .map(|mut i| i.held_logged.insert(book_id.to_string()))
+            .unwrap_or(false);
+        if first {
+            eprintln!(
+                "[binder] book {book_id} stays on: not flat ({why}). {off_because}, but the old panes would \
+                 hide its text (docs/phase-p7-binder.md §3.2). Restore a flat checkpoint to make it \
+                 flat again before switching it off."
+            );
+        }
+    }
+
     /// Log, once per book per process, why a named book's binder is not on.
     pub(crate) fn warn_once(&self, book_id: &str, why: &str) {
         let first = self
@@ -312,6 +415,8 @@ impl Binder {
             *list = parse_list(&text);
             *held = stamp;
             eprintln!("[binder] binder books from {}: {list:?}", path.display());
+            // A re-read says again which books the guard keeps on.
+            guard.held_logged.clear();
         }
     }
 }
@@ -339,21 +444,39 @@ fn parse_list(text: &str) -> Cutover {
     Cutover::parse(&entries.join(","))
 }
 
+/// The guard's boot scan (§3.2): every project-backed book's flatness, so a book nested
+/// by the binder in an earlier process is kept on even if nothing names or covers it now
+/// (an emptied list and a lost marker). Loads each project once; later checks are cached
+/// by heads.
+pub async fn scan_at_boot(state: &crate::AppState, book_ids: &[String]) {
+    let ids: Vec<String> = book_ids.iter().filter(|id| state.is_project_book(id)).cloned().collect();
+    let binder = state.binder.clone();
+    let crdt_dir = state.crdt_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for id in ids {
+            binder.not_flat(&crdt_dir, &id);
+        }
+    })
+    .await;
+}
+
 /// The boot lines: what is named, and each named book's state (a named book that stays
-/// off says why, once). Call after `projects::boot`, so "project-backed" is decided.
+/// off says why, once), and every book the guard keeps on (§3.2). Call after
+/// `projects::boot`, so "project-backed" is decided.
 pub async fn log_boot(state: &crate::AppState) {
     let book_ids = crate::projects::all_book_ids(state).await;
+    scan_at_boot(state, &book_ids).await;
     if state.binder.is_off() {
         println!("[binder] no books have the binder switched on ({ENV} unset)");
-        return;
+    } else {
+        println!("[binder] binder books: {}", state.binder.describe());
     }
-    println!("[binder] binder books: {}", state.binder.describe());
     let coverage = state.binder.coverage();
     if let Some(why) = &coverage.failed {
         eprintln!("[binder] the pre-binder backup failed this boot: {why}");
     }
-    for id in book_ids.iter().filter(|id| state.binder.is_named(id.as_str())) {
-        if state.is_binder_book(id) {
+    for id in book_ids.iter().filter(|id| state.binder.may_be_held(id.as_str())) {
+        if state.is_binder_book(id) && state.binder.is_named(id) && state.binder.is_covered(id) {
             println!("[binder] book {id}: binder on (requires client schema {REQUIRED_SCHEMA})");
         }
     }
