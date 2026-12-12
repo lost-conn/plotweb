@@ -1491,7 +1491,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                          .book-workspace h3, .book-workspace h4,
                          .book-workspace h5, .book-workspace h6,
                          .book-workspace .rinch-title,
-                         .book-workspace .book-sidebar-title {{ font-family: '{h1}', cursive; }}
+                         .book-workspace .book-sidebar-title,
+                         .book-workspace .ws-book-title,
+                         .book-workspace .brow-wrap.ms .btitle,
+                         .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; }}
                          .book-workspace .chapter-item .rinch-text,
                          .book-workspace .editor-topbar .rinch-text,
                          .book-workspace .editor-topbar .editor-title-input input {{ font-family: '{h1}', cursive; }}
