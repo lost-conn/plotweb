@@ -988,6 +988,14 @@ mod feedback_marks {
         first_mark
     }
 
+    /// Whether `root` already holds a mark for this comment.
+    fn is_marked(root: &web_sys::Element, feedback_id: &str) -> bool {
+        let Ok(marks) = root.query_selector_all("mark.rd-mark") else { return false };
+        (0..marks.length())
+            .filter_map(|i| marks.item(i)?.dyn_into::<web_sys::Element>().ok())
+            .any(|mark| mark.get_attribute("data-feedback-id").as_deref() == Some(feedback_id))
+    }
+
     /// Wrap each feedback item's quoted text inside `root` (the section it was left
     /// on) with a clickable `<mark class="rd-mark" data-feedback-id="...">`, invoking
     /// `on_click(feedback_id, mark_element)` when one is clicked. Call after
@@ -1002,7 +1010,10 @@ mod feedback_marks {
         let Some(doc) = crate::platform::window().and_then(|w| w.document()) else { return };
 
         for fb in feedback {
-            if fb.selected_text.trim().is_empty() {
+            // Marked by an earlier pass (this runs again when another comment arrives).
+            // Text inside a mark is not collected, so searching for its quote again
+            // would find the same words somewhere else and mark those too.
+            if fb.selected_text.trim().is_empty() || is_marked(root, &fb.id) {
                 continue;
             }
             // Re-walk per feedback item: each successful wrap mutates the DOM
@@ -1613,7 +1624,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     };
 
     // Re-mark the open page after the list changes underneath it (submit, WS push).
-    // Cheap: `feedback_marks::collect_text_nodes` skips existing `mark.rd-mark` nodes.
+    // Cheap: `feedback_marks::apply` skips comments that are marked already.
     // Opening a page marks it itself.
     let refresh_marks = mark_feedback;
 
