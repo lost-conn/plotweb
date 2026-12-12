@@ -1,5 +1,13 @@
 import { test, expect, Browser, Page } from "@playwright/test";
-import { addChapter, createBook, login, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import {
+  addChapter,
+  createBook,
+  login,
+  openChapter,
+  registerNewUser,
+  serverChapterId,
+  typeInEditor,
+} from "./helpers";
 
 /**
  * Chapter **body** sync between two devices (sync engine slice 4).
@@ -78,9 +86,13 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
 
   const deviceA = await openDevice(browser, baseURL!);
   const { username, password } = await registerNewUser(deviceA);
-  await createBook(deviceA, "Sweep Novel");
+  const bookId = await createBook(deviceA, "Sweep Novel");
   await addChapter(deviceA, "Front Matter");
   await addChapter(deviceA, "Buried Chapter");
+  // On a project-backed book A's chapters reach the server with its next project sync
+  // (a 1.5s debounce), and B, once open, polls every 20s: B joins after that push.
+  await serverChapterId(deviceA, bookId, "Front Matter");
+  await serverChapterId(deviceA, bookId, "Buried Chapter");
 
   // B joins and sits on the *first* chapter, never opening the second.
   const deviceB = await openDevice(browser, baseURL!);

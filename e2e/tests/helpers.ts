@@ -223,15 +223,142 @@ export async function createBetaLink(
 }
 
 /**
- * Create a chapter and stuff it with enough prose to span many paginated pages
- * in the reader at the default 1280x720 viewport.
+ * Whether the server serves this book from its project (phase P; every book in
+ * production since the P4 flip, and every book under `npm run test:projects`).
  *
- * The chapter is created through the UI (so it lands in the sidebar / book.json
- * exactly like a real one), then its content is written directly via the
- * authenticated chapter PUT endpoint — far more deterministic than typing a wall
- * of text into the contenteditable editor. The reader renders markdown where
- * every non-empty line becomes its own `<p>`, so a big pile of paragraph lines
- * reliably overflows a single column into multiple pages.
+ * Such a book's structure and bodies travel by sync alone: the client makes no REST
+ * chapter or note write for it (`local_book::is_project`; `note_editor::save_note_body`
+ * returns before the PUT). A spec that counts REST writes to prove a save happened has
+ * to look at what the save does reach instead.
+ */
+export async function isProjectBook(page: Page, bookId: string): Promise<boolean> {
+  const resp = await page.request.get(`/api/books/${bookId}`);
+  expect(resp.ok(), `GET book ${bookId}: ${resp.status()}`).toBeTruthy();
+  return ((await resp.json()) as { model?: string }).model === "project";
+}
+
+/**
+ * An exit from the note editor wrote the note it left.
+ *
+ * `writes` is the REST note PUTs recorded since the edit. On a book served from `book:`
+ * the flush's write is one of those, so there must be at least one. A project-backed
+ * book makes none, by design: its note body is persisted per keystroke into the
+ * device's store and syncs from there (`local_store::OutboundSink::record`), and what the
+ * flush writes besides (title, colour, links) goes into the project. There a REST PUT
+ * would itself be the bug, so it is asserted absent; the caller's read-back of the text
+ * after a reload is what shows the edit survived. Returns whether the book is
+ * project-backed.
+ */
+export async function expectExitWrite(
+  page: Page,
+  bookId: string,
+  writes: string[],
+  message: string,
+): Promise<boolean> {
+  const project = await isProjectBook(page, bookId);
+  if (project) {
+    expect(writes, "a project-backed book's note never goes over REST").toEqual([]);
+  } else {
+    expect(writes, message).not.toEqual([]);
+  }
+  return project;
+}
+
+/**
+ * Wait until the server lists a chapter by this title, and return its id.
+ *
+ * On a project-backed book "Add chapter" makes the chapter on the device, with no REST
+ * call: the server hears of it when the project next syncs, on a 1.5s debounce
+ * (`sync::NUDGE_DEBOUNCE_MS`). Reading the chapter list straight after `addChapter`,
+ * or opening the book on a second device, races that push. Where the create was a REST
+ * POST this returns at once.
+ */
+export async function serverChapterId(page: Page, bookId: string, title: string): Promise<string> {
+  let id = "";
+  await expect
+    .poll(
+      async () => {
+        const resp = await page.request.get(`/api/books/${bookId}/chapters`);
+        const chapters = (await resp.json()) as Array<{ id: string; title: string }>;
+        id = chapters.find((c) => c.title === title)?.id ?? "";
+        return id;
+      },
+      { message: `the server never listed chapter "${title}"`, timeout: 15_000 },
+    )
+    .not.toBe("");
+  return id;
+}
+
+/**
+ * The server's note list, once it holds every note titled in `titles` (the project-
+ * backed counterpart of `serverChapterId`: a note made on the device reaches the server
+ * with the next project sync).
+ */
+export async function serverNotes(
+  page: Page,
+  bookId: string,
+  titles: string[],
+): Promise<Array<Record<string, any>>> {
+  let notes: Array<Record<string, any>> = [];
+  await expect
+    .poll(
+      async () => {
+        const resp = await page.request.get(`/api/books/${bookId}/notes`);
+        notes = ((await resp.json()) as { notes: Array<Record<string, any>> }).notes;
+        return titles.filter((t) => !notes.some((n) => n.title === t));
+      },
+      { message: `the server never listed notes ${titles.join(", ")}`, timeout: 15_000 },
+    )
+    .toEqual([]);
+  return notes;
+}
+
+/**
+ * Give a book chapters holding exactly this prose, made on the server by the manuscript
+ * import (`POST /api/books/{id}/import/confirm`), and return their ids in order.
+ *
+ * Not "Add chapter" plus a body PUT. On a project-backed book that chapter is made on
+ * the device and reaches the server only with the next project sync, and once its body
+ * document exists there sync owns the body, so a REST body PUT is dropped
+ * (`deferred_to_sync`): the seed would race, then silently not land. Import writes each
+ * body and then names its chapter in the structure, server-side, the same in every
+ * mode — it is how an author brings a manuscript in. The open page learns of the new
+ * chapters on its next load, so this reloads it.
+ */
+export async function importChapters(
+  page: Page,
+  bookId: string,
+  chapters: Array<{ title: string; paragraphs: string[] }>,
+): Promise<string[]> {
+  const markdown = chapters.map((c) => [`# ${c.title}`, ...c.paragraphs].join("\n\n")).join("\n\n");
+  const resp = await page.request.post(`/api/books/${bookId}/import/confirm`, {
+    multipart: {
+      file: { name: "seed.md", mimeType: "text/markdown", buffer: Buffer.from(markdown) },
+    },
+  });
+  if (!resp.ok()) throw new Error(`import failed: ${resp.status()} ${await resp.text()}`);
+  const made = (await resp.json()) as Array<{ id: string; title: string }>;
+  const ids = chapters.map((c) => {
+    const id = made.find((m) => m.title === c.title)?.id;
+    if (!id) throw new Error(`import did not make chapter "${c.title}": ${JSON.stringify(made)}`);
+    return id;
+  });
+  await page.reload();
+  await expect(
+    page.locator(".sidebar-chapter-item", { hasText: chapters[chapters.length - 1].title }),
+  ).toBeVisible();
+  return ids;
+}
+
+/**
+ * Give a book a chapter with enough prose to span many paginated pages in the reader at
+ * the default 1280x720 viewport.
+ *
+ * Made by the manuscript import (see `importChapters` for why not "Add chapter" plus a
+ * body PUT), so it lands in the sidebar and the structure exactly like a real one, and
+ * far more deterministically than typing a wall of text into the editor. Every
+ * paragraph is its own `<p>` once rendered, so a big pile of them reliably overflows a
+ * single column into multiple pages.
  *
  * Returns the new chapter's server id.
  */
@@ -241,30 +368,16 @@ export async function seedLongChapter(
   title: string,
   paragraphs = 80,
 ): Promise<string> {
-  await addChapter(page, title);
-
-  // Resolve the freshly created chapter's id from the authenticated list.
-  const listResp = await page.request.get(`/api/books/${bookId}/chapters`);
-  const chapters = (await listResp.json()) as Array<{ id: string; title: string }>;
-  const chapterId = chapters.find((c) => c.title === title)?.id;
-  if (!chapterId) throw new Error(`chapter not found after create: ${title}`);
-
   // A deterministic block of prose: `paragraphs` distinct lines, each its own
   // `<p>` once rendered. Distinct text per line avoids any de-duping surprises.
   const lorem =
     "The lantern guttered against the fog while the harbour bell counted out the hours and the tide dragged its slow grey fingers across the shingle below the cliff path.";
-  const body = Array.from(
-    { length: paragraphs },
-    (_, i) => `Paragraph ${i + 1}. ${lorem}`,
-  ).join("\n\n");
-
-  const putResp = await page.request.put(
-    `/api/books/${bookId}/chapters/${chapterId}`,
-    { data: { content: body } },
-  );
-  if (!putResp.ok()) {
-    throw new Error(`failed to seed chapter content: ${putResp.status()}`);
-  }
+  const [chapterId] = await importChapters(page, bookId, [
+    {
+      title,
+      paragraphs: Array.from({ length: paragraphs }, (_, i) => `Paragraph ${i + 1}. ${lorem}`),
+    },
+  ]);
   return chapterId;
 }
 

@@ -1,7 +1,7 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import {
-  addChapter,
   createBook,
+  importChapters,
   openChapter,
   registerNewUser,
 } from "./helpers";
@@ -64,38 +64,6 @@ const currentHitSpan = (page: Page): Locator =>
 const toggleButton = (page: Page, tooltip: string): Locator =>
   panel(page).locator(`.find-toggle[title="${tooltip}"]`);
 
-/**
- * Create a chapter through the UI and give it exactly this prose, in **one**
- * body PUT.
- *
- * `seedLongChapter` would be the obvious helper, but it writes its own lorem
- * and this test needs exact counts — and overwriting it afterwards is not an
- * option: under cut-over the *second* body PUT for a chapter is refused
- * (`deferred_to_sync`), because by then the canonical document exists and sync
- * owns the body. The first write still lands in both git and the canonical
- * copy, so one PUT it is. (That rule is the whole reason replace-all goes
- * through a live editor rather than the API — see `find/mod.rs`.)
- */
-async function seedChapter(
-  page: Page,
-  bookId: string,
-  title: string,
-  paragraphs: string[],
-): Promise<string> {
-  await addChapter(page, title);
-  const listResp = await page.request.get(`/api/books/${bookId}/chapters`);
-  const chapters = (await listResp.json()) as Array<{ id: string; title: string }>;
-  const chapterId = chapters.find((c) => c.title === title)?.id;
-  if (!chapterId) throw new Error(`chapter not found after create: ${title}`);
-
-  const resp = await page.request.put(
-    `/api/books/${bookId}/chapters/${chapterId}`,
-    { data: { content: paragraphs.join("\n\n") } },
-  );
-  expect(resp.ok()).toBeTruthy();
-  return chapterId;
-}
-
 /** Open the find panel over the whole book. */
 async function openFindPanel(page: Page) {
   // The shortcut is a window `keydown` listener (`pages/book/mod.rs`). Nothing
@@ -139,12 +107,15 @@ const CHAPTERS: Array<{ title: string; paragraphs: string[] }> = [
 async function seedBook(page: Page, bookTitle: string): Promise<string> {
   await registerNewUser(page);
   const bookId = await createBook(page, bookTitle);
-  for (const chapter of CHAPTERS) {
-    await seedChapter(page, bookId, chapter.title, chapter.paragraphs);
-  }
+  // Exact prose, by import: one body write per chapter, made on the server in every
+  // mode. Not "Add chapter" plus a body PUT: under cut-over only the *first* body PUT
+  // for a chapter lands (after that sync owns the body, `deferred_to_sync`), and on a
+  // project-backed book even that one races the device's first push of the chapter.
+  // (That rule is the whole reason replace-all goes through a live editor rather than
+  // the API — see `find/mod.rs`.)
+  await importChapters(page, bookId, CHAPTERS);
   // Re-enter the book so `AppStore.chapters` is loaded with the seeded bodies —
-  // the whole-book search reads those, and the copy this page fetched at create
-  // time predates every PUT above.
+  // the whole-book search reads those.
   await page.goto(`/book/${bookId}`);
   await expect(
     page.locator(".sidebar-chapter-item", { hasText: "Chapter Three" }),

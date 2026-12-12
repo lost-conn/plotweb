@@ -3,8 +3,10 @@ import {
   addChapter,
   createBook,
   createNote,
+  expectExitWrite,
   openNotesPane,
   registerNewUser,
+  serverNotes,
 } from "./helpers";
 
 /**
@@ -87,6 +89,35 @@ async function expectNoteContains(page: Page, bookId: string, title: string, tex
 }
 
 /**
+ * The exit wrote the note, and the text survives a reload. On a project-backed book,
+ * where the exit makes no REST write (`expectExitWrite`), the text is also followed to
+ * the server's copy of the body, which the reopened book delivers.
+ */
+async function expectExitSaved(
+  page: Page,
+  bookId: string,
+  writes: string[],
+  title: string,
+  text: string,
+  message: string,
+) {
+  const project = await expectExitWrite(page, bookId, writes, message);
+  await expectNoteContains(page, bookId, title, text);
+  if (project) {
+    const id = (await serverNotes(page, bookId, [title])).find((n) => n.title === title)!.id;
+    await expect
+      .poll(
+        async () => {
+          const r = await page.request.get(`/api/books/${bookId}/notes/${id}`);
+          return ((await r.json()) as { content?: string }).content ?? "";
+        },
+        { message: `the server's copy of "${title}"`, timeout: 30_000 },
+      )
+      .toContain(text);
+  }
+}
+
+/**
  * Set up a book with one note open and one chapter to leave towards, then type
  * `text` into the note and hand back the write log with the debounce still pending.
  */
@@ -116,8 +147,7 @@ test("the sidebar's Notes entry saves the note it is leaving", async ({ page }) 
 
   await openNotesPane(page);
 
-  expect(writes, "leaving via the sidebar must write the note").not.toEqual([]);
-  await expectNoteContains(page, bookId, "The siege", text);
+  await expectExitSaved(page, bookId, writes, "The siege", text, "leaving via the sidebar must write the note");
 });
 
 test("opening a chapter saves the note it is leaving", async ({ page }) => {
@@ -131,8 +161,7 @@ test("opening a chapter saves the note it is leaving", async ({ page }) => {
     .locator("#editor-main [data-pm-editor]")
     .waitFor({ state: "visible", timeout: 15_000 });
 
-  expect(writes, "opening a chapter must write the note").not.toEqual([]);
-  await expectNoteContains(page, bookId, "The siege", text);
+  await expectExitSaved(page, bookId, writes, "The siege", text, "opening a chapter must write the note");
 });
 
 test("following a rail link straight to another note saves the one being left", async ({
@@ -145,11 +174,17 @@ test("following a rail link straight to another note saves the one being left", 
   // text under the *incoming* note's id. Both halves are asserted.
   await registerNewUser(page);
   const bookId = await createBook(page, "Rail Exit");
-  await createNote(page, "Vess");
-  await createNote(page, "The siege");
-
-  // Seed the outbound edge server-side so the rail has a row to click, without
-  // depending on the sigil menu (that is `notes-sigils.spec.ts`'s job).
+  // Both notes and the outbound edge are seeded server-side, so the rail has a row to
+  // click without depending on the sigil menu (that is `notes-sigils.spec.ts`'s job).
+  // Made over REST rather than "Add Note": a note made on a project-backed book's device
+  // reaches the server only with its next sync, and once its body exists there a REST
+  // body write is dropped (sync owns it), so the edge would race and then not land.
+  for (const title of ["Vess", "The siege"]) {
+    const made = await page.request.post(`/api/books/${bookId}/notes`, {
+      data: { title, parent_id: null, color: null },
+    });
+    expect(made.ok(), `create note ${title}: ${made.status()}`).toBeTruthy();
+  }
   const notes = await (await page.request.get(`/api/books/${bookId}/notes`)).json();
   const siege = notes.notes.find((n: { title: string }) => n.title === "The siege");
   await page.request.put(`/api/books/${bookId}/notes/${siege.id}`, {
@@ -174,8 +209,14 @@ test("following a rail link straight to another note saves the one being left", 
   await page.locator(".note-rail-group.is-out .note-rail-row").first().click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
 
-  expect(writes, "following a rail link must write the note being left").not.toEqual([]);
-  await expectNoteContains(page, bookId, "The siege", text);
+  await expectExitSaved(
+    page,
+    bookId,
+    writes,
+    "The siege",
+    text,
+    "following a rail link must write the note being left",
+  );
 
   // And Vess was not overwritten with the siege's prose on the way past — the
   // crosstalk the shared editor model makes possible.
@@ -191,8 +232,7 @@ test("leaving the book for the dashboard saves the note", async ({ page }) => {
   await page.locator('.ws-tools .tool[data-tip="All projects"]').click();
   await expect(page).toHaveURL(/\/$/);
 
-  expect(writes, "leaving for the dashboard must write the note").not.toEqual([]);
-  await expectNoteContains(page, bookId, "The siege", text);
+  await expectExitSaved(page, bookId, writes, "The siege", text, "leaving for the dashboard must write the note");
 });
 
 test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
@@ -203,8 +243,7 @@ test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
 
   await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
 
-  expect(writes, "opening Typography must write the note").not.toEqual([]);
-  await expectNoteContains(page, bookId, "The siege", text);
+  await expectExitSaved(page, bookId, writes, "The siege", text, "opening Typography must write the note");
 });
 
 test("a note merely opened and left is never written", async ({ page }) => {

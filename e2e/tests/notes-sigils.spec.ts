@@ -6,6 +6,7 @@ import {
   openChapter,
   openNotesPane,
   registerNewUser,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -246,6 +247,10 @@ test("notes arriving mid-session do not disturb the chapter editor", async ({ pa
   await registerNewUser(page);
   const bookId = await createBook(page, "Mid-session");
   await addChapter(page, "Chapter One");
+  // The reload below is about to hold the notes request, and the open book reads its
+  // chapters from REST until notes arrive: on a project-backed book the chapter must
+  // have reached the server (the device's next project sync) before it.
+  await serverChapterId(page, bookId, "Chapter One");
 
   const note = await (
     await page.request.post(`/api/books/${bookId}/notes`, {

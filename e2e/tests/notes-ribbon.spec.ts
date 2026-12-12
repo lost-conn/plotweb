@@ -1,5 +1,5 @@
 import { test, expect, Page, CDPSession } from "@playwright/test";
-import { openNotesPane, registerNewUser } from "./helpers";
+import { isProjectBook, openNotesPane, registerNewUser } from "./helpers";
 
 /**
  * The notes timeline — the event ribbon (notes revamp, card 6).
@@ -185,7 +185,9 @@ test("dragging a bar into another nests it, dragging it out un-nests it, and the
 }) => {
   await registerNewUser(page);
   const { bookId, ids } = await seedSiege(page, "Nesting Novel");
-  const treeBefore = (await notesJson(page, bookId)).tree;
+  const before = await notesJson(page, bookId);
+  const treeBefore = before.tree;
+  const project = await isProjectBook(page, bookId);
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
 
@@ -208,13 +210,29 @@ test("dragging a bar into another nests it, dragging it out un-nests it, and the
   expect(s.x1).toBeGreaterThanOrEqual(b.x1 - 0.1);
   await expect(page.locator(".note-drag-ghost")).toBeHidden();
   await expect(page.locator("#tl-ribbon-drop")).not.toHaveClass(/is-armed/);
-  // Exactly one write, and it names only the event parent.
-  expect(writes.length).toBe(1);
-  const sent = JSON.parse(writes[0]);
-  expect(sent.event_parent).toBe(ids.get("Siege"));
-  for (const k of ["span", "relative", "is_entity", "pinned"]) expect(k in sent).toBe(false);
-  for (const k of ["title", "content", "color"]) expect(sent[k] ?? null).toBe(null);
+  if (!project) {
+    // Exactly one write, and it names only the event parent.
+    expect(writes.length).toBe(1);
+    const sent = JSON.parse(writes[0]);
+    expect(sent.event_parent).toBe(ids.get("Siege"));
+    for (const k of ["span", "relative", "is_entity", "pinned"]) expect(k in sent).toBe(false);
+    for (const k of ["title", "content", "color"]) expect(sent[k] ?? null).toBe(null);
+  } else {
+    // A project-backed book makes no REST note write: the event parent travels in the
+    // project. What the single PUT's body proved — only the event parent changed — is
+    // read off the server's copy instead, once it arrives.
+    expect(writes, "a project-backed book's note never goes over REST").toEqual([]);
+  }
   await expect.poll(() => eventParent(page, bookId, ids.get("Breach")!)).toBe(ids.get("Siege"));
+  if (project) {
+    const facets = (notes: any[]) => {
+      const n = notes.find((x) => x.id === ids.get("Breach"));
+      return Object.fromEntries(
+        ["span", "relative", "is_entity", "pinned", "title", "color"].map((k) => [k, n?.[k] ?? null]),
+      );
+    };
+    expect(facets((await notesJson(page, bookId)).notes)).toEqual(facets(before.notes));
+  }
 
   // Survives a reload.
   await page.goto(`/book/${bookId}`);

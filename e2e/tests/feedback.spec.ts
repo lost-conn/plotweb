@@ -1,8 +1,8 @@
 import { test, expect, Page } from "@playwright/test";
 import {
-  addChapter,
   createBetaLink,
   createBook,
+  importChapters,
   openChapter,
   openFeedbackSidebar,
   registerNewUser,
@@ -30,27 +30,6 @@ const READER_ORIGIN = "http://localhost:3000";
 const PROSE =
   "The moonlight fell across the silver lake and nobody spoke a single word that night.";
 const TARGET_PHRASE = "silver lake";
-
-/**
- * Seed known prose into the book's first chapter via the authenticated API.
- *
- * Uses the API (markdown, which the reader renders) rather than driving the
- * model-first editor: it's deterministic, and it avoids the editor-open →
- * flush-on-leave path clobbering the seed with an empty document. (Card 8b moves
- * the reader onto DocNode; until then the reader renders markdown.)
- */
-async function writeChapterProse(page: Page, bookId: string, prose: string) {
-  const list = (await (
-    await page.request.get(`/api/books/${bookId}/chapters`)
-  ).json()) as Array<{ id: string }>;
-  const chapterId = list[0]?.id;
-  if (!chapterId) throw new Error("no chapter to seed prose into");
-  const put = await page.request.put(
-    `/api/books/${bookId}/chapters/${chapterId}`,
-    { data: { content: prose } },
-  );
-  if (!put.ok()) throw new Error(`failed to seed chapter prose: ${put.status()}`);
-}
 
 /**
  * Drive a real text selection inside the reader's `#reader-content`, then
@@ -107,8 +86,10 @@ test("beta reader submits feedback on a selected text range, and it persists", a
   // ── Author: book + chapter with known prose + a beta link ────────────────
   await registerNewUser(page);
   const bookId = await createBook(page, "Beta Feedback Novel");
-  await addChapter(page, "Chapter One");
-  await writeChapterProse(page, bookId, PROSE);
+  // Known prose, by import: deterministic, readable by the reader, and made on the
+  // server in every mode (a device-made chapter reaches a project-backed book's server
+  // only with its next sync, after which REST cannot write its body).
+  await importChapters(page, bookId, [{ title: "Chapter One", paragraphs: [PROSE] }]);
 
   const token = await createBetaLink(page, bookId, "Alice");
 
@@ -184,8 +165,10 @@ test("author reply: Enter sends, Shift+Enter inserts a newline", async ({ page }
   // ── Author: book + chapter + beta link ───────────────────────────────────
   await registerNewUser(page);
   const bookId = await createBook(page, "Reply Keys Novel");
-  await addChapter(page, "Chapter One");
-  await writeChapterProse(page, bookId, PROSE);
+  // Known prose, by import: deterministic, readable by the reader, and made on the
+  // server in every mode (a device-made chapter reaches a project-backed book's server
+  // only with its next sync, after which REST cannot write its body).
+  await importChapters(page, bookId, [{ title: "Chapter One", paragraphs: [PROSE] }]);
 
   const token = await createBetaLink(page, bookId, "Bob");
 
@@ -292,8 +275,10 @@ test("an AI agent's review comment shows in the author's rail, marked as the age
 }) => {
   await registerNewUser(page);
   const bookId = await createBook(page, "Agent Review Novel");
-  await addChapter(page, "Chapter One");
-  await writeChapterProse(page, bookId, PROSE);
+  // Known prose, by import: deterministic, readable by the reader, and made on the
+  // server in every mode (a device-made chapter reaches a project-backed book's server
+  // only with its next sync, after which REST cannot write its body).
+  await importChapters(page, bookId, [{ title: "Chapter One", paragraphs: [PROSE] }]);
   const chapters = (await (
     await page.request.get(`/api/books/${bookId}/chapters`)
   ).json()) as Array<{ id: string }>;

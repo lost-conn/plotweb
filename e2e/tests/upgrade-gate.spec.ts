@@ -8,6 +8,7 @@ import {
   openSettings,
   registerNewUser,
   returnChrome,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -124,6 +125,9 @@ test.describe("on a cut-over server", () => {
     await openChapter(page, "One");
 
     await typeInEditor(page, "Before the gate.");
+    // A project-backed book's chapter reaches the server with the device's next project
+    // sync; `chapterContent` reads it from the server's list.
+    await serverChapterId(page, bookId, "One");
     await expect
       .poll(() => chapterContent(page.request, bookId, "One"), { timeout: 30_000 })
       .toContain("Before the gate.");
@@ -243,6 +247,7 @@ test.describe("on a cut-over server", () => {
     await addChapter(page, "Beta");
     await openChapter(page, "Alpha");
     await typeInEditor(page, "Alpha before.");
+    await serverChapterId(page, bookId, "Alpha");
     await expect
       .poll(() => chapterContent(page.request, bookId, "Alpha"), { timeout: 30_000 })
       .toContain("Alpha before.");
