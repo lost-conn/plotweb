@@ -389,6 +389,25 @@ fn nest(app: &TestApp, book: &str) {
     });
 }
 
+/// Make `book`'s project unreadable: garbage in its live snapshot.
+fn corrupt_project(app: &TestApp, book: &str) {
+    put_live_snapshot(app, book, b"not an automerge document");
+    assert!(plotweb_server::projects::load_blocking(app.crdt_dir(), book).is_err(), "unreadable now");
+}
+
+/// Write `bytes` over `book`'s live project snapshot behind the server's back (no
+/// manifest write, so nothing the server counts).
+fn put_live_snapshot(app: &TestApp, book: &str, bytes: &[u8]) {
+    let doc = plotweb_server::projects::doc_id(book);
+    let manifest = plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc}/manifest")).unwrap().unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let key = match manifest["generation"].as_str() {
+        Some(generation) => format!("{doc}/{generation}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, bytes).unwrap();
+}
+
 async fn held_for(app: &mut TestApp, book: &str) -> bool {
     app.set_client(Some(SCHEMA_3_CLIENT));
     let held = heads_status(app, book).await.0 == StatusCode::UPGRADE_REQUIRED;
@@ -423,6 +442,9 @@ async fn a_nested_book_stays_a_binder_book_when_it_is_dropped_from_the_list() {
 async fn a_nested_book_stays_on_when_its_backup_is_lost_or_a_later_one_fails() {
     let (mut app, a, b) = two_books().await;
     app.flag_binder(&format!("{a},{b}"));
+    // Both switched on (and so recorded) before anything is nested, as the binder is the
+    // only client that nests.
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
     nest(&app, &a);
     // The marker is lost and the backup that would replace it fails.
     app.state().binder.set_coverage(plotweb_server::projects::backup::Coverage {
@@ -435,18 +457,94 @@ async fn a_nested_book_stays_on_when_its_backup_is_lost_or_a_later_one_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_boot_scan_keeps_a_nested_book_on_with_nothing_naming_or_covering_it() {
+async fn the_record_survives_a_restart_and_keeps_a_nested_book_on_with_nothing_naming_or_covering_it() {
     let (mut app, a, b) = two_books().await;
-    app.flag_binder(&a);
+    app.flag_binder(&format!("{a},{b}"));
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    let record = plotweb_server::sync::store_get(app.crdt_dir(), &plotweb_server::binder::record_key(&a))
+        .unwrap()
+        .expect("switching a book on records it");
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    assert!(record["since"].is_string() && record["how"].is_string(), "{record}");
     nest(&app, &a);
-    // A restart with the list emptied and the marker gone: nothing in this process says
-    // the book ever had a binder until the boot scan reads its project.
+    // A restart with the list emptied and the marker gone: only the record in the store
+    // says the book ever had a binder.
     app.flag_binder_without_backup("");
     app.state().binder.set_coverage(Default::default());
     app.state().binder.restart();
-    assert!(!app.state().is_binder_book(&a), "not looked at before the scan");
+    assert!(app.state().is_binder_book(&a), "recorded and not flat: on, before any scan");
     plotweb_server::binder::log_boot(app.state()).await;
-    assert!(app.state().is_binder_book(&a), "the boot scan found it nested");
-    assert!(!app.state().is_binder_book(&b));
+    assert!(app.state().is_binder_book(&a), "and after the boot scan");
+    assert!(!app.state().is_binder_book(&b), "recorded but flat: off");
     assert!(held_for(&mut app, &a).await);
+    assert!(!held_for(&mut app, &b).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_never_switched_on_is_never_held_however_it_is_nested() {
+    // The reviewer's case: a book nobody named, nested by a direct project edit (an
+    // unreadable loc, a recovered chapter, an MCP or adapter edit would do the same).
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&a);
+    nest(&app, &b);
+    plotweb_server::binder::log_boot(app.state()).await;
+    assert!(!app.state().is_binder_book(&b), "never switched on: off");
+    assert!(
+        plotweb_server::sync::store_get(app.crdt_dir(), &plotweb_server::binder::record_key(&b))
+            .unwrap()
+            .is_none(),
+        "and never recorded"
+    );
+    assert!(!held_for(&mut app, &b).await, "a P7b build is not held for it");
+    // The same after a restart.
+    app.state().binder.restart();
+    plotweb_server::binder::log_boot(app.state()).await;
+    assert!(!app.state().is_binder_book(&b));
+    assert!(app.state().is_binder_book(&a), "the named book is on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_project_keeps_the_last_decision_and_without_one_only_the_record_decides() {
+    let (mut app, a, b) = two_books().await;
+    app.flag_binder(&format!("{a},{b}"));
+    assert!(app.state().is_binder_book(&a) && app.state().is_binder_book(&b));
+    nest(&app, &a);
+    app.flag_binder_without_backup("");
+    assert!(app.state().is_binder_book(&a) && !app.state().is_binder_book(&b));
+    // Both projects become unreadable (a corrupt snapshot) and are written once more,
+    // so the cached decisions are stale and must be read again.
+    for book in [&a, &b] {
+        let doc = plotweb_server::projects::doc_id(book);
+        let before = plotweb_server::sync::project_writes(&doc);
+        edit_project(&app, book, |_| {});
+        assert!(plotweb_server::sync::project_writes(&doc) > before, "a save counts");
+        corrupt_project(&app, book);
+    }
+    assert!(app.state().is_binder_book(&a), "unreadable: the last decision (not flat) stands");
+    assert!(!app.state().is_binder_book(&b), "unreadable: the last decision (flat) stands");
+    // A new process with no decision yet: the record alone decides, and both books
+    // have one (b was switched on before), so both are on; a book with no record never.
+    app.state().binder.restart();
+    assert!(app.state().is_binder_book(&a), "recorded, unreadable, nothing decided: on");
+    assert!(app.state().is_binder_book(&b), "recorded, unreadable, nothing decided: on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decided_book_is_not_read_again_until_its_project_is_written() {
+    let (mut app, a, _b) = two_books().await;
+    app.flag_binder(&a);
+    assert!(app.state().is_binder_book(&a));
+    let (mut flat, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &a).unwrap().unwrap();
+    nest(&app, &a);
+    app.flag_binder_without_backup("");
+    assert!(app.state().is_binder_book(&a), "held: not flat");
+    // The flat project put back behind the server's back: the decision is cached by the
+    // server's own writes, so it is not read again...
+    put_live_snapshot(&app, &a, &flat.save());
+    for _ in 0..3 {
+        assert!(app.state().is_binder_book(&a), "no project write: the cached decision");
+    }
+    // ...until the project is written through the server's paths.
+    edit_project(&app, &a, |_| {});
+    assert!(!app.state().is_binder_book(&a), "written: read again, flat, off");
 }

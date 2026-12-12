@@ -310,7 +310,7 @@ fn save_snapshot(
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
 
     // Atomic commit point: this single put publishes the new generation.
-    block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+    put_manifest(&store, doc_id, &encoded)
         .map_err(|e| SyncError::Store(e.to_string()))?;
 
     sweep_except(store, doc_id, &generation)?;
@@ -408,6 +408,34 @@ pub fn doc_heads(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<String>>, S
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
     Ok(read_manifest(&store, doc_id)?.map(|m| m.heads))
+}
+
+/// Every manifest write in this process, counted per `project:` document (phase P, P7c
+/// review): the binder guard's cache key (`binder::Binder`), so asking whether a book is
+/// a binder book never opens the store while its project has not moved. A count only
+/// grows; two stores in one process (tests) share it, which only costs a re-check.
+static PROJECT_WRITES: std::sync::LazyLock<StdMutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// How many times this process has written `doc_id`'s manifest (0 if never). Only
+/// `project:` documents are counted.
+pub fn project_writes(doc_id: &str) -> u64 {
+    PROJECT_WRITES
+        .lock()
+        .map(|m| m.get(doc_id).copied().unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Publish a manifest (the commit point of a generation), counting it for a
+/// `project:` document ([`project_writes`]).
+fn put_manifest(store: &FsStore, doc_id: &str, encoded: &[u8]) -> Result<(), rinch_storage::StorageError> {
+    let done = block_on(store.put(&format!("{doc_id}/manifest"), encoded));
+    if doc_id.starts_with("project:")
+        && let Ok(mut m) = PROJECT_WRITES.lock()
+    {
+        *m.entry(doc_id.to_string()).or_insert(0) += 1;
+    }
+    done
 }
 
 /// A document's snapshot bytes together with the heads of that same generation, read
@@ -519,7 +547,7 @@ pub fn backfill_doc_times(
     }
     let encoded =
         serde_json::to_vec(&filled).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-    block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+    put_manifest(&store, doc_id, &encoded)
         .map_err(|e| SyncError::Store(e.to_string()))?;
     Ok(true)
 }
@@ -584,7 +612,7 @@ pub fn disown_canonical(crdt_dir: &Path, doc_id: &str) -> Result<bool, SyncError
     manifest.synced_at = None;
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-    block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+    put_manifest(&store, doc_id, &encoded)
         .map_err(|e| SyncError::Store(e.to_string()))?;
     Ok(true)
 }
@@ -651,7 +679,7 @@ pub fn replace_canonical_from_git(
     };
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-    block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+    put_manifest(&store, doc_id, &encoded)
         .map_err(|e| SyncError::Store(e.to_string()))?;
     sweep_except(&store, doc_id, &generation)?;
     Ok(())
@@ -847,7 +875,7 @@ fn sync_round_inner(
         };
         let encoded =
             serde_json::to_vec(&stamped).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-        block_on(store.put(&format!("{doc_id}/manifest"), &encoded))
+        put_manifest(&store, doc_id, &encoded)
             .map_err(|e| SyncError::Store(e.to_string()))?;
     }
 

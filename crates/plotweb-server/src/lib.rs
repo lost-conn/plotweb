@@ -115,40 +115,62 @@ impl AppState {
     /// Whether `book_id`'s binder is switched on (phase P, P7a): named by
     /// `PLOTWEB_BINDER_BOOKS`, project-backed, and covered by a pre-binder backup. Such a
     /// book requires client schema 4 (`binder::REQUIRED_SCHEMA`) and reads
-    /// `Book::binder = Some(true)`. A named book that is not (yet) project-backed or
-    /// covered stays off, logged once. **Except** (§3.2, P7c's guard): a project-backed
-    /// book whose project is no longer flat stays on whatever the list or the backups
-    /// say, logged loudly (`binder::Binder::log_held`).
+    /// `Book::binder = Some(true)`, and gets its `_binder/{id}` record the first time.
+    /// A named book that is not (yet) project-backed or covered stays off, logged once.
+    /// **Except** (§3.2, P7c's guard): a project-backed book that **has the record** (it
+    /// was switched on once) and whose project is not flat stays on whatever the list or
+    /// the backups say, logged loudly (`binder::Binder::log_held`). A book that was never
+    /// switched on is never held. Cheap: the record is read once per process and
+    /// flatness once per write of the project (`binder::Binder::flatness`).
     pub fn is_binder_book(&self, book_id: &str) -> bool {
         let named = self.binder.is_named(book_id);
-        if !named && !self.binder.may_be_held(book_id) {
-            return false;
-        }
         if !self.is_project_book(book_id) {
             if named {
                 self.binder.warn_once(book_id, "it is not project-backed");
             }
             return false;
         }
-        let covered = self.binder.is_covered(book_id);
-        if named && covered {
-            self.binder.note_on(book_id);
+        if named && self.binder.is_covered(book_id) {
+            self.binder.record_on(&self.crdt_dir, book_id);
             return true;
         }
-        if let Some(why) = self.binder.not_flat(&self.crdt_dir, book_id) {
-            let off_because = if named {
-                "No pre-binder backup covers it"
-            } else {
-                "It is no longer named in PLOTWEB_BINDER_BOOKS"
-            };
-            self.binder.log_held(book_id, off_because, &why);
-            self.binder.note_on(book_id);
-            return true;
+        let off = || {
+            if named {
+                self.binder.warn_once(book_id, "no pre-binder backup covers it");
+            }
+            false
+        };
+        // Only a book switched on before can be held (§3.2).
+        match self.binder.has_record(&self.crdt_dir, book_id) {
+            Ok(true) => {}
+            Ok(false) => return off(),
+            Err(e) => {
+                self.binder.log_unreadable(
+                    book_id,
+                    &format!("its binder record cannot be read ({e}): taken as absent, binder off"),
+                );
+                return off();
+            }
         }
-        if named {
-            self.binder.warn_once(book_id, "no pre-binder backup covers it");
+        let off_because = if named {
+            "No pre-binder backup covers it"
+        } else {
+            "It is no longer named in PLOTWEB_BINDER_BOOKS"
+        };
+        match self.binder.flatness(&self.crdt_dir, book_id) {
+            binder::Flatness::NotFlat(why) => {
+                self.binder.log_held(book_id, off_because, &why);
+                true
+            }
+            binder::Flatness::Flat => off(),
+            binder::Flatness::Unknown(e) => {
+                self.binder.log_unreadable(
+                    book_id,
+                    &format!("{e}, and nothing was decided before: its record keeps the binder on"),
+                );
+                true
+            }
         }
-        false
     }
 
     /// Whether git is still written and read as a live copy (F5). `false` once it is a
