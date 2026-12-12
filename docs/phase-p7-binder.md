@@ -1266,6 +1266,77 @@ the default and full cutover suites were not rerun.
 matter (the root's own body) editing; a "make it a note" action for aside passages;
 a placeholder inside a container's empty editor.
 
+### P7d: the binder for every book (design)
+
+This build has one sidebar, the binder. So it must never open a book in a way that hides
+text, and never switch a book on without its pre-binder backup. Written before the code.
+
+**The three variables.** An unset or empty variable now means "every book" where it used to
+mean "none", because the safe direction has turned round: emptying a flag must never again
+move a book back to a document that cannot show it.
+
+| Variable | Unset or empty | `*` | A list of ids | `off` |
+|---|---|---|---|---|
+| `PLOTWEB_CUTOVER_BOOKS` | On a server with **no data yet**: every book (git is frozen at the first boot, no repository is ever made). On one that has data and no F6 marker: as before, nothing is cut over and the boot log says what to set | every book | those books | nothing |
+| `PLOTWEB_PROJECTS_BOOKS` | **every book** | every book | those books, as before | **none**: the rollback |
+| `PLOTWEB_BINDER_BOOKS` | **every project-backed book** | the same | **the same**: the list is no longer a limit, and the boot log says so | none |
+
+- `off` can be followed by ids (`off,<id>`): only those books. Tests use it.
+- `@file` takes the same words. A missing or empty file means what an unset variable means.
+- *Why a binder list is not a limit.* Production names five books there. Read as a limit,
+  a deploy that left the variable alone would make everybody else's books read-only in
+  this build. Read as "every book", it does what P7d is for: the boot takes a full
+  pre-binder backup first, because five of the books are not covered by one, and then
+  switches them on. Nobody has to remember to change a variable for the deploy to be safe.
+- *Why a projects list still is one.* It is the per-book rollback, and production has `*`.
+- *Why a server with data is not cut over on its own.* A book that was never cut over is
+  written to git first, so its canonical copy may be stale, and freezing would bring git
+  "up to date" from it. Only a server with no database, no repository and no canonical
+  document at all has nothing to get wrong.
+
+**When a book has the binder.** Unchanged (§3.2): it is project-backed, named (now: not
+`off`) and covered by a pre-binder backup; or it was switched on before and is not flat.
+Two changes to the machinery behind it:
+
+- **A book created later is backed up alone.** A `*` backup covers the books it holds, so
+  each new book gets a backup of its own before its binder is on. That copied the whole
+  canonical store. With every book switched that would be one full copy for each project
+  anybody creates, so the runtime backup now copies that book's documents, owner records
+  and history only. The boot backup is still the full one. A runtime backup that fails is
+  tried again at the next request for that book, where it used to hold until a restart.
+- **The guard reaches the projects flag.** Under `off`, a book that was switched on and is
+  not flat stays project-backed, and so keeps its binder, with a log line. `book:` could
+  show only part of it. A flat book is folded back whole, as before. The partial fold-back
+  code stays, for a project that became not flat without ever being switched on.
+
+**A book that cannot have the binder** opens **read-only**: its migration was refused, its
+backup failed, the server is older than P7a or keeps the book in git, it was rolled back, or
+its project has not reached this device.
+
+- The sidebar is a plain list of titles: the project's own tree when the device has it
+  (nested nodes included), else the server's chapters and notes. Each opens in its editor,
+  which takes no typing. One notice says so in plain words. The manuscript view's place
+  says the same and offers Export. History, Beta readers and Preview work. Import,
+  Typography and the Timeline are not offered, because they change the book.
+- The body document is still attached and synced, so text this device wrote and never sent
+  is what is shown, and it is still delivered. The same goes for unsent structure in a
+  `book:` or `project:` document.
+- The refusal is made in one place, `local_book::edit_native`: no structure write lands
+  unless the open book has the binder. Hiding the controls is courtesy on top of that.
+- *Why read-only.* Every alternative needs a second way to write structure: the shadow
+  path this slice removes, or the old panes. These cases are rare, they are somebody's
+  mistake to fix on the server, and a book that can be read but not changed cannot lose
+  anything while they fix it.
+- While a book is still opening, its titles are listed but cannot be opened. If it has not
+  opened after ten seconds the notice appears, and goes away again if it does open.
+- A book that gets its binder while it is open (the server was flipped) is asked about
+  again, and becomes editable without a reload.
+
+**What can be undone.** §3.3's table holds: a flat book can be rolled back, and a book that
+is not flat cannot, by anything but restoring a checkpoint. Redeploying the P7c build is
+possible at any time: it reads the five ids as a limit again, and the guard keeps the
+binder on every other book that is no longer flat.
+
 ## 10. Reader pages
 
 P5 gave readers a flat list of sections, so a Part › Chapter › Scene book read as one
