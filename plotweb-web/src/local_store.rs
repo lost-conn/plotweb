@@ -146,6 +146,20 @@ pub fn spawn(fut: impl Future<Output = ()> + 'static) {
     }
 }
 
+/// Use `store` as this thread's backend: what a test that drives the store through the
+/// rest of the client needs, and the only way one may ([`open_backend`] would open this
+/// machine's real data directory).
+#[cfg(test)]
+pub(crate) fn use_test_backend(store: Rc<dyn Store>) {
+    BACKEND.with(|c| *c.borrow_mut() = Some(store));
+}
+
+/// Whether [`use_test_backend`] gave this thread a store.
+#[cfg(test)]
+pub(crate) fn has_test_backend() -> bool {
+    BACKEND.with(|c| c.borrow().is_some())
+}
+
 // ── Per-document store ───────────────────────────────────────────────────────
 
 /// A base snapshot plus the ordered deltas recorded since it — everything needed
@@ -153,6 +167,52 @@ pub fn spawn(fut: impl Future<Output = ()> + 'static) {
 pub struct PersistedDoc {
     pub snapshot: Vec<u8>,
     pub deltas: Vec<Vec<u8>>,
+}
+
+/// What [`DocStore::load_whole`] found.
+pub(crate) enum Stored {
+    /// Nothing was ever stored.
+    Absent,
+    Whole(PersistedDoc),
+    /// Something is stored, but no read of it was whole: another tab kept replacing the
+    /// generation underneath, or its manifest names a snapshot that is gone.
+    Torn,
+}
+
+thread_local! {
+    /// Content writes this tab has begun and not finished, by document ([`Storing`]).
+    static STORING: RefCell<std::collections::HashMap<String, u32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// A content write in progress. Counted by a guard, so one that fails ends it too.
+struct Storing(String);
+
+impl Storing {
+    fn begin(doc_id: &str) -> Self {
+        STORING.with(|s| *s.borrow_mut().entry(doc_id.to_string()).or_insert(0) += 1);
+        Storing(doc_id.to_string())
+    }
+}
+
+impl Drop for Storing {
+    fn drop(&mut self) {
+        STORING.with(|s| {
+            let mut map = s.borrow_mut();
+            if let Some(n) = map.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        });
+    }
+}
+
+/// Whether this tab is still writing `doc_id`'s content: its newest edits may not be in
+/// the store yet, so what is read now is not everything it has.
+pub(crate) fn is_storing(doc_id: &str) -> bool {
+    STORING.with(|s| s.borrow().contains_key(doc_id))
 }
 
 /// Local-first persistence for one document id (`chapter:{id}`).
@@ -217,13 +277,35 @@ impl DocStore {
     /// manifest that points at a snapshot no longer present — treated as absent so
     /// the caller re-seeds and republishes cleanly).
     pub async fn load(&self) -> StorageResult<Option<PersistedDoc>> {
-        let Some(generation) = self.read_manifest().await? else {
+        match self.read_manifest().await? {
+            Some(generation) => self.load_generation(&generation).await,
+            None => Ok(None),
+        }
+    }
+
+    /// [`load`](Self::load) for a reader that is not the document's owner and will act on
+    /// its absence: the keys are read one by one, so another tab publishing meanwhile can
+    /// sweep the snapshot or the deltas from under the read. The manifest flips before
+    /// anything is swept, so a read is whole exactly when it still names the generation
+    /// read; otherwise read the new one.
+    pub(crate) async fn load_whole(&self) -> StorageResult<Stored> {
+        for _ in 0..4 {
+            let Some(generation) = self.read_manifest().await? else {
+                return Ok(Stored::Absent);
+            };
+            let found = self.load_generation(&generation).await?;
+            if self.read_manifest().await?.as_ref() == Some(&generation) {
+                return Ok(found.map_or(Stored::Torn, Stored::Whole));
+            }
+        }
+        Ok(Stored::Torn)
+    }
+
+    async fn load_generation(&self, generation: &str) -> StorageResult<Option<PersistedDoc>> {
+        let Some(snapshot) = self.backend.get(&self.snap_key(generation)).await? else {
             return Ok(None);
         };
-        let Some(snapshot) = self.backend.get(&self.snap_key(&generation)).await? else {
-            return Ok(None);
-        };
-        let mut keys = self.backend.list(&self.delta_prefix(&generation)).await?;
+        let mut keys = self.backend.list(&self.delta_prefix(generation)).await?;
         keys.sort(); // zero-padded seq → lexicographic order == append order
         let mut deltas = Vec::with_capacity(keys.len());
         for key in keys {
@@ -241,6 +323,7 @@ impl DocStore {
     ///
     /// [`append_delta`]: DocStore::append_delta
     pub async fn publish_snapshot(&self, snapshot: &[u8]) -> StorageResult<String> {
+        let _storing = Storing::begin(&self.doc_id);
         let prev = self.read_manifest().await?;
         let generation = next_gen(prev.as_deref());
         // Stage the snapshot under the fresh generation (nothing references it yet).
@@ -249,6 +332,8 @@ impl DocStore {
         self.backend
             .put(&self.manifest_key(), generation.as_bytes())
             .await?;
+        // Before the sweep: from here a reader finds the new content.
+        crate::sync::content_stored(&self.doc_id);
         // Sweep the now-unreferenced predecessor (and any crash-left garbage).
         self.sweep_except(&generation).await?;
         Ok(generation)
@@ -256,7 +341,10 @@ impl DocStore {
 
     /// Append one incremental change `delta` to `generation`'s log at `seq`.
     pub async fn append_delta(&self, generation: &str, seq: u64, delta: &[u8]) -> StorageResult<()> {
-        self.backend.put(&self.delta_key(generation, seq), delta).await
+        let _storing = Storing::begin(&self.doc_id);
+        self.backend.put(&self.delta_key(generation, seq), delta).await?;
+        crate::sync::content_stored(&self.doc_id);
+        Ok(())
     }
 
     /// Delete the generations this document no longer needs.
@@ -1671,6 +1759,44 @@ pub(crate) async fn remember_replayed_in(
 ) -> StorageResult<()> {
     let json = serde_json::to_vec(heads).unwrap_or_default();
     backend.put(&replayed_key(book_id), &json).await
+}
+
+// A replay applied to the project but not yet known to be on the server. The session that
+// applied it may end before the server confirms (a reload inside the push debounce), and the
+// project then goes by courier with the book closed: without this record nothing would know
+// the delivery carried a replay, and the next open would replay the same work over whatever
+// other devices have done since. `crate::replay` turns it into the marker above, or drops it.
+
+const REPLAYING_PREFIX: &str = "_replaying/";
+
+fn replaying_key(book_id: &str) -> String {
+    format!("{REPLAYING_PREFIX}book:{book_id}")
+}
+
+/// What an applied replay waits to see confirmed: the project's heads once it had landed
+/// there, and the `book:` heads it carried.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AppliedReplay {
+    pub project_heads: Vec<String>,
+    pub book_heads: Vec<String>,
+}
+
+/// The replay this device applied to `book_id`'s project and has not seen confirmed.
+pub(crate) async fn applied_replay(book_id: &str) -> StorageResult<Option<AppliedReplay>> {
+    let found = backend().await?.get(&replaying_key(book_id)).await?;
+    Ok(found.and_then(|b| serde_json::from_slice(&b).ok()))
+}
+
+pub(crate) async fn remember_applied_replay(
+    book_id: &str,
+    applied: &AppliedReplay,
+) -> StorageResult<()> {
+    let json = serde_json::to_vec(applied).unwrap_or_default();
+    backend().await?.put(&replaying_key(book_id), &json).await
+}
+
+pub(crate) async fn forget_applied_replay(book_id: &str) -> StorageResult<()> {
+    backend().await?.delete(&replaying_key(book_id)).await
 }
 
 /// The body documents the two editor surfaces currently hold.

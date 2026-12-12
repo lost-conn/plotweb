@@ -71,11 +71,9 @@ test("a new project is a one-manuscript card and opens straight into its manuscr
   await expect.poll(async () => (await serverBook(page.request, id)).word_count, { timeout: 30_000 }).toBe(5);
   await returnChrome(page);
   await createNote(page, "Cast");
-  // The note reaches the server with the device's next project
-  // sync (a 1.5s debounce). `expectCardText` reloads the page, and a reload before that
-  // push leaves the note on this device until the book is reopened (the gap
-  // `project-leave-delivery.spec.ts` records). This test is about the card, so it leaves
-  // once the server has the note.
+  // The note reaches the server with the device's next project sync (a 1.5s debounce). A
+  // reload before that push only delays it (`project-leave-delivery.spec.ts`), but this
+  // test is about the card, so it leaves once the server has the note.
   await serverNotes(page, id, ["Cast"]);
 
   await backToDashboard(page);

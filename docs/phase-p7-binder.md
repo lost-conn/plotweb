@@ -1389,6 +1389,15 @@ restore go through the server and still work.
 release a build below it is held on **every** project, where before it was held on the five
 switched ones. (A build below schema 2 already was, since the projects flip.) Its work stays on the device and is delivered after the update.
 
+**Unsent work while there is no binder.** Read-only is about new edits; what the device already
+holds still travels. A project the server serves goes by its own exchange while the book is
+open, and by the courier from any other page (`sync.rs`, "Delivering a closed book's project"),
+its bodies after it; neither asks about the binder. After a rollback the server has no project
+to send it to (404): the structure stays marked unsent here, opening the book says so, its
+text is still delivered then, and once the book is switched back the courier delivers the rest
+without its being opened. A legacy replay, too, is made and delivered whether or not the
+binder is on.
+
 ### P7d release steps
 
 Needs the author's go-ahead. Merging into `main` deploys nothing; merging into `release` does.

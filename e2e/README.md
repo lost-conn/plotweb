@@ -99,5 +99,4 @@ They predate the binder. A run that fails only on these is clean; anything else 
   first two failed on every project-backed book before; the third failed in every mode.
 - **Flips**, **git**: none.
 
-`project-leave-delivery.spec.ts` is an expected failure (`test.fail`), not counted.
 `typography.spec.ts` ("body font choice via the picker") skips itself without a network.

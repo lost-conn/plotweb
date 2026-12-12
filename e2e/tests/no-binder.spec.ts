@@ -14,7 +14,9 @@ import {
   returnChrome,
   seedNote,
   serverChapterId,
+  serverNotes,
   typeInEditor,
+  unsentLabels,
 } from "./helpers";
 import { FLIPS, GIT, NEEDS_FLIPS, NEEDS_GIT, bindersOff, bindersOn, projectOn, projectsOff } from "./switches";
 
@@ -160,6 +162,51 @@ test.describe("on the ordinary server", () => {
     await expect.poll(() => serverText(page, bookId, "chapters", "Opening"), { timeout: 45_000 }).toContain("Not sent yet.");
   });
 
+  test("a note and a chapter made here and not sent yet are listed without a binder, and leave from the dashboard", async ({
+    page,
+  }) => {
+    test.setTimeout(150_000);
+    await registerNewUser(page);
+    const bookId = await createBook(page, "Closed And Off");
+    await addChapter(page, "Opening");
+    await serverChapterId(page, bookId, "Opening");
+
+    // Offline: structure and text only this device holds.
+    await page.route(/\/sync\//, (route) => route.abort());
+    await createNote(page, "The harbour");
+    await addChapter(page, "On the train");
+    await chapterRow(page, "On the train").locator(".brow").click();
+    await typeInEditor(page, "Written between two stations.");
+    await page.waitForTimeout(2500);
+
+    // The book has no binder when it is next opened, still offline: all of it is there.
+    await withoutBinder(page, bookId);
+    await page.goto(`/project/${bookId}`);
+    await expect(page.locator("#plain-notice")).toContainText(READ_ONLY);
+    await expect.poll(() => plainTitles(page)).toEqual(["Opening", "On the train", "The harbour"]);
+    await expectNoEditing(page);
+    await expectReadOnlyText(page, "On the train", "#editor-main", "Written between two stations.");
+    const unsent = await unsentLabels(page);
+    expect(unsent).toContain(`project:${bookId}`);
+    expect(unsent.filter((l) => l.startsWith("chapter:"))).toHaveLength(1);
+    await expect(
+      page.request.get(`/api/books/${bookId}/chapters`).then(async (r) => ((await r.json()) as unknown[]).length),
+    ).resolves.toBe(1);
+
+    // Back online on the dashboard, the book closed and still without a binder.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await withoutBinder(page, bookId);
+    await page.goto("/");
+    await expect(page.locator(".shelf .bk").first()).toBeVisible();
+    await serverNotes(page, bookId, ["The harbour"]);
+    await serverChapterId(page, bookId, "On the train");
+    await expect
+      .poll(() => serverText(page, bookId, "chapters", "On the train"), { timeout: 45_000 })
+      .toContain("Written between two stations.");
+    expect(await serverText(page, bookId, "chapters", "On the train")).not.toContain("read-only page");
+    await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
+  });
+
   test("a device that cannot fetch the project says so, and lists the book", async ({ browser, baseURL }) => {
     test.setTimeout(120_000);
     const first = await (await browser.newContext()).newPage();
@@ -252,6 +299,62 @@ test.describe("on a server with switch files", () => {
     expect(await chapterTitles(page)).toEqual(["Opening", "After"]);
     await openNote(page, "The harbour");
     await expect(page.locator("#note-editor-main")).toContainText("Cold, and busy.");
+  });
+
+  test("work not sent before a rollback waits here, its text goes when the book is read, and the rest from the dashboard once switched back", async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    await registerNewUser(page);
+    const bookId = await createBook(page, "Rolled Back With Work");
+    await importChapters(page, bookId, [{ title: "Opening", paragraphs: ["The first words."] }]);
+    projectOn(bookId);
+    await page.goto(`/project/${bookId}`);
+    await binderReady(page);
+    await chapterRow(page, "Opening").locator(".brow").click();
+    await expect(page.locator("#editor-main")).toContainText("The first words.");
+    await page.waitForTimeout(3000);
+
+    await page.route(/\/sync\//, (route) => route.abort());
+    await typeInEditor(page, " Not sent yet.");
+    await returnChrome(page);
+    await createNote(page, "The harbour");
+    await page.waitForTimeout(2500);
+    const project = `project:${bookId}`;
+    expect(await unsentLabels(page)).toContain(project);
+
+    // Rolled back. The dashboard asks once, is told there is no project, and keeps it.
+    projectsOff();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    const answers: number[] = [];
+    page.on("response", (r) => {
+      if (r.url().includes(`/sync/${project}`) && r.request().method() === "POST") answers.push(r.status());
+    });
+    await page.goto("/");
+    await expect.poll(() => answers, { timeout: 20_000 }).toEqual([404]);
+    await page.waitForTimeout(4000);
+    expect(answers, "asked once").toEqual([404]);
+    expect(await unsentLabels(page)).toContain(project);
+
+    // Opened to read: the notice says what is kept, and the chapter's text goes.
+    await page.goto(`/project/${bookId}`);
+    await expect(page.locator("#plain-notice")).toContainText(READ_ONLY);
+    await expect(page.locator(".structure-notice")).toContainText("kept on this device", { timeout: 30_000 });
+    await expectNoEditing(page);
+    await expect.poll(() => serverText(page, bookId, "chapters", "Opening"), { timeout: 45_000 }).toContain("Not sent yet.");
+    await expectReadOnlyText(page, "Opening", "#editor-main", "Not sent yet.");
+    await page.waitForTimeout(2000);
+    expect(await unsentLabels(page)).toEqual([project]);
+
+    // Switched back on: the dashboard delivers the note, the book still closed.
+    projectOn(bookId);
+    await page.goto("/");
+    await serverNotes(page, bookId, ["The harbour"]);
+    await expect.poll(() => unsentLabels(page), { timeout: 20_000 }).toEqual([]);
+    await page.goto(`/project/${bookId}`);
+    await binderReady(page);
+    await expect(noteRow(page, "The harbour")).toBeVisible();
+    await expect(page.locator(".structure-notice")).toHaveCount(0);
   });
 
   test("a project whose binder is off opens read-only, whole", async ({ page }) => {

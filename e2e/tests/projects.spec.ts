@@ -13,7 +13,7 @@ import {
   typeInEditor,
 } from "./helpers";
 import { legacyParagraph, legacyReorder } from "./legacy-device";
-import { FLIPS, NEEDS_FLIPS, projectOn, projectsOff } from "./switches";
+import { FLIPS, NEEDS_FLIPS, bindersOff, bindersOn, projectOn, projectsOff } from "./switches";
 
 /**
  * A book moving between its old `book:` document and its project (phase P, P3 and P4).
@@ -30,8 +30,12 @@ import { FLIPS, NEEDS_FLIPS, projectOn, projectsOff } from "./switches";
 
 test.skip(!FLIPS, NEEDS_FLIPS);
 
-test.beforeEach(() => projectsOff());
-test.afterEach(() => projectsOff());
+for (const around of [test.beforeEach, test.afterEach]) {
+  around(() => {
+    projectsOff();
+    bindersOn();
+  });
+}
 
 /**
  * A device: its own browser context (its own local store), sync on. `schema1` plays a
@@ -364,3 +368,68 @@ test("P4: after a rollback, a device's replayed book: copy is not pushed again",
   await page.reload();
   await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
 });
+
+// With the binder, and in the read-only list of a book whose binder is off: the replay and
+// its delivery are not edits made here, so neither may wait for one.
+for (const binder of [true, false]) {
+  const where = binder ? "" : ", in a book without a binder too";
+  test(`a replay delivered with the book closed is not made again when it is next opened${where}`, async ({
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(240_000);
+    if (!binder) bindersOff();
+    const titles = binder ? chapterTitles : plainTitles;
+    const open = async () => {
+      await page.goto(`/book/${bookId}`);
+      if (binder) return binderReady(page);
+      await expect(page.locator("#plain-notice")).toContainText("opens read-only", { timeout: 30_000 });
+      await expect(page.locator("#binder")).toHaveCount(0);
+    };
+    const { page } = await openDevice(browser, baseURL!);
+    const { bookId, id } = await bookOnBook(page, "Replayed Then Closed", ["One", "Two", "Three"]);
+
+    // Left on this device by an older build: a reorder only its book: copy holds.
+    await goOffline(page);
+    await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
+
+    // The flip. The reorder is replayed into the project here, and the network goes before
+    // the push.
+    projectOn(bookId);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.route(/\/sync\/book:/, (route) => route.abort());
+    let cut = false;
+    await page.route(/\/sync\/frozen-book/, (route) => {
+      cut = true;
+      return route.continue();
+    });
+    await page.route(/\/sync\/project:/, (route) => (cut ? route.abort() : route.continue()));
+    await open();
+    await expect.poll(() => cut, { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => titles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+    await page.waitForTimeout(3000);
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+    // The dashboard sends it.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.goto("/");
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+
+    // Another device puts the order back.
+    const back = await page.request.put(`/api/books/${bookId}/chapters/reorder`, {
+      data: { chapter_ids: ["One", "Two", "Three"].map(id) },
+    });
+    expect(back.ok()).toBeTruthy();
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+    // Opened again (later than the two minutes a closed tab's replay lease lasts), that
+    // stands.
+    await page.evaluate((id) => window.localStorage.removeItem(`plotweb_replay_lock/${id}`), bookId);
+    await open();
+    await expect.poll(() => titles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+    await page.waitForTimeout(8000);
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+    expect(await titles(page)).toEqual(["One", "Two", "Three"]);
+    await expect(page.locator(".structure-notice")).toHaveCount(0);
+  });
+}

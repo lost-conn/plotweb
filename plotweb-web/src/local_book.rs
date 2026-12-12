@@ -1203,6 +1203,32 @@ async fn after_replay(
     }
 }
 
+/// The project `ds` holds on this device, as last persisted. `None`: nothing is stored,
+/// or what is stored does not read (logged). Reads only.
+pub(crate) async fn stored_project(ds: &DocStore) -> rinch_storage::StorageResult<Option<Project>> {
+    let doc_id = ds.doc_id();
+    let Some(persisted) = ds.load().await? else {
+        return Ok(None);
+    };
+    let mut doc = match AutoCommit::load(&persisted.snapshot) {
+        Ok(doc) => doc,
+        Err(e) => {
+            log::warn!("local-first project: corrupt snapshot {doc_id}: {e}");
+            return Ok(None);
+        }
+    };
+    for delta in &persisted.deltas {
+        let _ = doc.load_incremental(delta);
+    }
+    match Project::load(&doc.save()) {
+        Ok(project) => Ok(Some(project)),
+        Err(e) => {
+            log::warn!("local-first project: {doc_id} does not read: {e}");
+            Ok(None)
+        }
+    }
+}
+
 /// Open `book_id` in project mode: its local `project:` copy, or the server's canonical
 /// one fetched whole (never seeded here). Then project, register for sync, and replay
 /// any structure work this device left in the book's old `book:` document.
@@ -1223,26 +1249,8 @@ fn enter_project(
                 return;
             }
         };
-        let local = match ds.load().await {
-            Ok(Some(persisted)) => match AutoCommit::load(&persisted.snapshot) {
-                Ok(mut doc) => {
-                    for delta in &persisted.deltas {
-                        let _ = doc.load_incremental(delta);
-                    }
-                    match Project::load(&doc.save()) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            log::warn!("local-first project: {doc_id} does not read: {e}");
-                            None
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::warn!("local-first project: corrupt snapshot {doc_id}: {e}");
-                    None
-                }
-            },
-            Ok(None) => None,
+        let local = match stored_project(&ds).await {
+            Ok(local) => local,
             Err(e) => {
                 log::warn!("local-first project: load {doc_id}: {e}");
                 return;

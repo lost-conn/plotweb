@@ -165,6 +165,15 @@ fn app() -> NodeHandle {
             )
             .unwrap();
         popstate_closure.forget();
+
+        // Work a closed book could not send offline goes as soon as the network is back.
+        let online_closure =
+            Closure::wrap(Box::new(move |_event: web_sys::Event| sync::back_online()) as Box<dyn FnMut(_)>);
+        web_sys::window()
+            .unwrap()
+            .add_event_listener_with_callback("online", online_closure.as_ref().unchecked_ref())
+            .unwrap();
+        online_closure.forget();
     }
 
     rsx! {

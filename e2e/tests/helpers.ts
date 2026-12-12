@@ -202,6 +202,12 @@ export async function createNote(page: Page, title: string) {
   await expect(noteRow(page, title)).toBeVisible();
 }
 
+/** Rename a note in place, from its row's menu. Returns at once: the edit may not be stored yet. */
+export async function renameNote(page: Page, title: string, to: string) {
+  await rowMenu(page, noteRow(page, title), "Rename");
+  await nameNewRow(page, to);
+}
+
 /** Open a note from its row and wait for its editor. */
 export async function openNote(page: Page, title: string) {
   await binderReady(page);
@@ -312,6 +318,32 @@ export async function serverChapterId(page: Page, bookId: string, title: string)
     )
     .not.toBe("");
   return id;
+}
+
+/** The documents this device's store still marks unsent. */
+export async function unsentLabels(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const found: string[] = [];
+    for (const { name } of await indexedDB.databases()) {
+      const db = await new Promise<IDBDatabase>((ok, no) => {
+        const open = indexedDB.open(name!);
+        open.onsuccess = () => ok(open.result);
+        open.onerror = () => no(open.error);
+      });
+      for (const store of Array.from(db.objectStoreNames)) {
+        const keys = await new Promise<IDBValidKey[]>((ok, no) => {
+          const all = db.transaction(store).objectStore(store).getAllKeys();
+          all.onsuccess = () => ok(all.result);
+          all.onerror = () => no(all.error);
+        });
+        for (const k of keys) {
+          if (String(k).startsWith("_unsent/")) found.push(String(k).slice("_unsent/".length));
+        }
+      }
+      db.close();
+    }
+    return found;
+  });
 }
 
 /**
