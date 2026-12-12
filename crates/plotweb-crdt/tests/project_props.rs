@@ -19,6 +19,12 @@
 //! - **Adapter equivalence:** random sequences of today's edits on a flat book
 //!   (including restoring an earlier version) give the same book whether applied
 //!   directly or through `apply_legacy_edit`.
+//! - **Field writes beside moves (P7b):** the convergence run also writes roles and
+//!   bodies, and makes the compound "move in and take the role of the new depth" op
+//!   (one change); a replica writing a node's fields while another moves it keeps both.
+//! - **Mixed versions (P7b):** a device on the legacy adapter (schema 2) and one on
+//!   native ops (schema 3) editing one project through the server: no push refused
+//!   (`check_push`), no adapter refusal, the book stays flat, and all converge.
 //!
 //! Case counts are modest so `cargo test` stays quick; `PROPTEST_CASES=N` overrides
 //! every one of them.
@@ -29,14 +35,14 @@ use plotweb_crdt::project::{DropReason, MigrationFix, legacy_anomalies};
 
 use plotweb_common::tree::{
     Kind, MANUSCRIPTS_ROOT, ManuscriptMeta, NOTES_ROOT, NodeId, NodeRecord, PosKey, Recovery,
-    TRASH_ROOT, Tree, validate_move,
+    Role, TRASH_ROOT, Tree, validate_move,
 };
 use plotweb_common::{
     LinkTarget, NoteLink, NoteLinks, RelativeTime, TimePoint, TimeRelation, TimeSpan,
 };
 use plotweb_crdt::BookStructure;
 use plotweb_crdt::project::{
-    Project, apply_legacy_edit, check_legacy, legacy_view, project_from_book,
+    Project, apply_legacy_edit, check_legacy, legacy_view, native, project_from_book,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -780,6 +786,23 @@ enum TreeOp {
     ToggleExclude {
         node: Index,
     },
+    /// A field write (P7b): a role, or none.
+    SetRole {
+        node: Index,
+        role: Option<String>,
+    },
+    /// Name a body on a node that has none, as `native::ensure_body` does on a device
+    /// opening it (P7b).
+    NameBody {
+        node: Index,
+    },
+    /// The compound op of P7b's §2.1: move a node in **and** take the role its new depth
+    /// gives it, as one change.
+    MoveInWithRole {
+        node: Index,
+        parent: Index,
+        index: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -822,6 +845,16 @@ enum Step {
         a: Index,
         b: Index,
     },
+    /// Two replicas with the same view: one writes a node's fields (title, role,
+    /// excluded, body) while the other moves it (P7b). Both must stand.
+    FieldsVsMove {
+        first: Index,
+        second: Index,
+        node: Index,
+        parent: Index,
+        index: usize,
+        role: Option<String>,
+    },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -834,11 +867,17 @@ fn step() -> impl Strategy<Value = Step> {
         2 => i().prop_map(|node| TreeOp::Delete { node }),
         1 => i().prop_map(|node| TreeOp::Restore { node }),
         2 => i().prop_map(|node| TreeOp::ToggleExclude { node }),
+        2 => (i(), prop::option::of("[a-z]{1,5}")).prop_map(|(node, role)| TreeOp::SetRole { node, role }),
+        1 => i().prop_map(|node| TreeOp::NameBody { node }),
+        3 => (i(), i(), 0usize..5).prop_map(|(node, parent, index)| TreeOp::MoveInWithRole { node, parent, index }),
     ];
     prop_oneof![
         4 => (i(), op).prop_map(|(replica, op)| Step::Op { replica, op }),
         1 => (i(), i()).prop_map(|(from, to)| Step::Sync { from, to }),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, a, b)| Step::Cross { first, second, a, b }),
+        1 => ((i(), i(), i(), i()), 0usize..5, prop::option::of("[a-z]{1,5}")).prop_map(
+            |((first, second, node, parent), index, role)| Step::FieldsVsMove { first, second, node, parent, index, role }
+        ),
         1 => (i(), i(), i(), i()).prop_map(|(first, second, node, child)| Step::DeleteVsMove { first, second, node, child }),
         1 => ((i(), i(), i(), i(), i()), (prop::bool::weighted(0.3), 0usize..6, 0usize..6)).prop_map(
             |((first, second, node, mover, target), (create, deleter_extra, mover_extra))| Step::DeleteVsMoveInto {
@@ -1020,8 +1059,56 @@ fn apply_op(p: &mut Project, op: &TreeOp, fresh: &str) -> Result<(), TestCaseErr
             Some(n) => p.set_fields(&n, |r| r.excluded = !r.excluded),
             None => Ok(()),
         },
+        TreeOp::SetRole { node: n, role } => match node(n) {
+            Some(n) => p.set_fields(&n, |r| r.role = role.clone().map(Role)),
+            None => Ok(()),
+        },
+        TreeOp::NameBody { node: n } => match node(n) {
+            Some(n) => p.set_fields(&n, |r| {
+                if r.body.is_none() {
+                    r.body = Some(format!("note:{n}"));
+                }
+            }),
+            None => Ok(()),
+        },
+        TreeOp::MoveInWithRole { node: n, parent, index } => {
+            let Some(n) = node(n) else { return Ok(()) };
+            let parent = parent.get(&parents).clone();
+            if validate_move(&tree, n.as_str(), parent.as_str()).is_err() {
+                return Ok(());
+            }
+            let role = depth_role(&tree, &parent);
+            let before = p.save();
+            let made = p.change(|p| {
+                p.move_to(&n, &parent, *index)?;
+                p.set_fields(&n, |r| r.role = role.clone())
+            });
+            prop_assert_eq!(&made, &Ok(()), "{} into {} was accepted, so it must be made", n, parent);
+            let after = p.tree();
+            prop_assert_eq!(after.parent(n.as_str()), Some(&parent), "{} landed elsewhere", n);
+            prop_assert_eq!(&after.record(n.as_str()).unwrap().role, &role);
+            prop_assert!(!after.undone().iter().any(|u| u.node == n));
+            // One change: the move and the role arrive together or not at all.
+            let mut old = Project::load(&before).unwrap();
+            let gained = p.doc_mut().get_changes(&old.doc_mut().get_heads()).len();
+            prop_assert_eq!(gained, 1, "a compound op is one change");
+            Ok(())
+        }
     };
     Ok(())
+}
+
+/// The role a node placed under `parent` takes: one per depth below the virtual roots,
+/// standing in for a manuscript's levels (what matters here is that it changes with
+/// the place, in the same change as the move).
+fn depth_role(tree: &Tree, parent: &NodeId) -> Option<Role> {
+    let mut depth = 0usize;
+    let mut at = parent.clone();
+    while let Some(up) = tree.parent(at.as_str()) {
+        depth += 1;
+        at = up.clone();
+    }
+    plotweb_common::tree::default_role(&["part".into(), "chapter".into(), "scene".into()], depth + 1)
 }
 
 /// Every node the document holds — and since no key is ever removed, every node ever
@@ -1236,6 +1323,61 @@ proptest! {
                         checked_move(&mut replicas[r2], &y, &x, 0)?;
                     }
                 }
+                Step::FieldsVsMove { first, second, node, parent, index, role } => {
+                    let (r1, r2) = (first.index(n), second.index(n));
+                    if r1 == r2 {
+                        continue;
+                    }
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    let tree = replicas[r1].tree();
+                    let nodes: Vec<NodeId> = tree
+                        .live_nodes()
+                        .filter(|p| p.record.kind == Kind::Node)
+                        .map(|p| p.record.id.clone())
+                        .collect();
+                    if nodes.is_empty() {
+                        continue;
+                    }
+                    let target = node.get(&nodes).clone();
+                    let mut parents: Vec<NodeId> = vec![NodeId::notes_root()];
+                    parents.extend(tree.live_nodes().map(|n| n.record.id.clone()));
+                    let to = parent.get(&parents).clone();
+                    let title = format!("t{k}");
+                    let role = role.clone().map(Role);
+                    let fields = replicas[r1].change(|p| {
+                        p.set_fields(&target, |r| {
+                            r.title = title.clone();
+                            r.role = role.clone();
+                            r.excluded = !r.excluded;
+                            if r.body.is_none() {
+                                r.body = Some(format!("note:{target}"));
+                            }
+                        })
+                    });
+                    prop_assert_eq!(fields, Ok(()));
+                    let want = replicas[r1].tree().record(target.as_str()).unwrap().clone();
+                    if !checked_move(&mut replicas[r2], &target, &to, *index)? {
+                        continue;
+                    }
+                    let mut copy = Project::load(&replicas[r2].save()).unwrap();
+                    replicas[r1].merge(&mut copy).unwrap();
+                    let mut copy = Project::load(&replicas[r1].save()).unwrap();
+                    replicas[r2].merge(&mut copy).unwrap();
+                    for r in [r1, r2] {
+                        let tree = replicas[r].tree();
+                        check_tree(&replicas[r], &tree)?;
+                        prop_assert_eq!(&replicas[r].tree(), &replicas[r1].tree());
+                        prop_assert_eq!(tree.parent(target.as_str()), Some(&to), "the move stands beside the field write");
+                        let got = tree.record(target.as_str()).unwrap();
+                        prop_assert_eq!(&got.title, &want.title);
+                        prop_assert_eq!(&got.role, &want.role);
+                        prop_assert_eq!(got.excluded, want.excluded);
+                        prop_assert_eq!(&got.body, &want.body);
+                    }
+                }
                 Step::Sync { from, to } => {
                     let (from, to) = (from.index(n), to.index(n));
                     if from != to {
@@ -1270,5 +1412,316 @@ proptest! {
             prop_assert_eq!(&p.tree(), &first, "replicas disagree");
             prop_assert_eq!(p.meta(), finals[0].meta());
         }
+    }
+}
+
+// ── Mixed versions (P7b) ─────────────────────────────────────────────────────
+
+/// What a schema-3 device (P7b) runs for one of today's edits: the matching native
+/// operation (`plotweb_crdt::project::native`). `None`: no native counterpart in the
+/// old UI (a history restore goes through the server), so the step is skipped.
+fn native_op(
+    p: &mut Project,
+    op: &LegacyOp,
+    fresh: &str,
+) -> Option<Result<(), native::NativeError>> {
+    use native::{FacetPatch, MetaEdit, NoteEdit};
+    let view = legacy_view(p);
+    let notes: Vec<String> = view.note_titles.keys().cloned().collect();
+    let note = |i: &Index| (!notes.is_empty()).then(|| i.get(&notes).clone());
+    let chapters: Vec<String> = view.chapters.iter().map(|(c, _)| c.clone()).collect();
+    let facets = |n: Option<String>, f: FacetPatch| {
+        n.map(|n| (n, NoteEdit { facets: f, ..Default::default() }))
+    };
+    let edit: Option<(String, NoteEdit)> = match op {
+        LegacyOp::AddChapter(at, title) => {
+            let at = at.index(chapters.len() + 1);
+            let id = format!("c{fresh}");
+            return Some(native::apply(p, |p| {
+                native::add_chapter(p, &id, title)?;
+                native::move_chapter(p, &id, at)
+            }));
+        }
+        LegacyOp::RemoveChapter(at) if !chapters.is_empty() => {
+            let id = at.get(&chapters).clone();
+            return Some(native::apply(p, |p| native::delete_chapter(p, &id)));
+        }
+        LegacyOp::RenameChapter(at, title) if !chapters.is_empty() => {
+            let id = at.get(&chapters).clone();
+            return Some(native::apply(p, |p| native::rename_chapter(p, &id, title)));
+        }
+        LegacyOp::MoveChapter(from, to) if !chapters.is_empty() => {
+            let id = from.get(&chapters).clone();
+            let to = to.index(chapters.len());
+            return Some(native::apply(p, |p| native::move_chapter(p, &id, to)));
+        }
+        LegacyOp::AddNote(parent, title, color) => {
+            let parent = parent.as_ref().and_then(note);
+            let id = format!("n{fresh}");
+            return Some(native::apply(p, |p| {
+                native::create_note(p, &id, title, parent.as_deref(), color.as_deref(), None)
+            }));
+        }
+        LegacyOp::MoveNote(n, parent, at) => {
+            let n = note(n)?;
+            let parent = parent.as_ref().and_then(note);
+            return Some(native::apply(p, |p| native::move_note(p, &n, parent.as_deref(), *at)));
+        }
+        LegacyOp::RemoveNote(n) => {
+            let n = note(n)?;
+            return Some(native::apply(p, |p| native::delete_note(p, &n)));
+        }
+        LegacyOp::RenameNote(n, title) => {
+            note(n).map(|n| (n, NoteEdit { title: Some(title.clone()), ..Default::default() }))
+        }
+        LegacyOp::Recolor(n, Some(c)) => {
+            note(n).map(|n| (n, NoteEdit { color: Some(c.clone()), ..Default::default() }))
+        }
+        LegacyOp::ToggleCollapsed(n) => {
+            let n = note(n)?;
+            let on = !view.collapsed.contains(&n);
+            return Some(native::apply(p, |p| native::set_collapsed(p, &n, on)));
+        }
+        LegacyOp::ToggleEntity(n) => {
+            let on = note(n).is_some_and(|n| !view.note_entities.contains(&n));
+            facets(note(n), FacetPatch { is_entity: Some(on), ..Default::default() })
+        }
+        LegacyOp::TogglePinned(n) => {
+            let on = note(n).is_some_and(|n| !view.note_pinned.contains(&n));
+            facets(note(n), FacetPatch { pinned: Some(on), ..Default::default() })
+        }
+        LegacyOp::SetSpan(n, s) => facets(note(n), FacetPatch { span: Some(s.clone()), ..Default::default() }),
+        LegacyOp::SetRelative(n, r) => {
+            facets(note(n), FacetPatch { relative: Some(r.clone()), ..Default::default() })
+        }
+        LegacyOp::SetEventParent(n, e) => {
+            facets(note(n), FacetPatch { event_parent: Some(e.clone()), ..Default::default() })
+        }
+        LegacyOp::SetLinks(n, _) => {
+            let n = note(n)?;
+            let body = format!("<p>@{}</p>", view.note_titles.values().next().cloned().unwrap_or_default());
+            return Some(native::apply(p, |p| native::set_note_links(p, &n, &body)));
+        }
+        LegacyOp::SetTitle(t) => {
+            let meta = MetaEdit { title: Some(t.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        LegacyOp::SetDescription(t) => {
+            let meta = MetaEdit { description: Some(t.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        LegacyOp::SetFontSettings(t) => {
+            let meta = MetaEdit { font_settings_json: Some(t.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        LegacyOp::SetCalendar(c) => {
+            let meta = MetaEdit { calendar_json: Some(c.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        LegacyOp::SetSpanRule(r) => {
+            let meta = MetaEdit { span_rule: Some(r.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        LegacyOp::SetCover(c) => {
+            let meta = MetaEdit { cover_ref: Some(c.clone()), ..Default::default() };
+            return Some(native::apply(p, |p| native::set_book_meta(p, meta)));
+        }
+        _ => return None,
+    };
+    let (n, edit) = edit?;
+    Some(native::apply(p, |p| native::update_note(p, &n, edit)))
+}
+
+#[derive(Clone, Debug)]
+enum MixedStep {
+    /// The schema-2 device (P3–P6 build): a legacy edit through `apply_legacy_edit`.
+    Old(LegacyOp),
+    /// The schema-3 device (P7b): the native op.
+    New(LegacyOp),
+    /// A device pushes to the server and takes the server's copy back (`true`: the
+    /// new one).
+    Sync(bool),
+}
+
+fn mixed_step() -> impl Strategy<Value = MixedStep> {
+    prop_oneof![
+        3 => legacy_op().prop_map(MixedStep::Old),
+        3 => legacy_op().prop_map(MixedStep::New),
+        2 => any::<bool>().prop_map(MixedStep::Sync),
+    ]
+}
+
+/// One push the way the server takes it: merge, then `check_push` against what it
+/// stored (the 409 `invalid_project_write` gate), then the device merges the result.
+fn push(server: &mut Project, device: &mut Project) -> Result<(), TestCaseError> {
+    let stored = server.doc().clone();
+    server.merge(&mut Project::load(&device.save()).unwrap()).unwrap();
+    let checked = plotweb_crdt::project::check_push(&stored, server.doc(), |_| false);
+    prop_assert!(checked.is_ok(), "the server refused a push: {:?}", checked);
+    device.merge(&mut Project::load(&server.save()).unwrap()).unwrap();
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(64)))]
+
+    /// A device on the P3–P6 build (legacy adapter) and one on P7b (native ops) edit one
+    /// flat project concurrently, offline in between, syncing through the server. No
+    /// push is ever refused (`check_push`), the old device's adapter never refuses
+    /// (`NotFlat` / `Stale` / `DidNotLand`), the new device's ops only ever refuse
+    /// on their own terms (a move into its own subtree), the book stays flat, and
+    /// everyone ends on one book.
+    #[test]
+    fn adapter_and_native_devices_converge_with_no_refusal(
+        start in book(),
+        steps in prop::collection::vec(mixed_step(), 1..40),
+    ) {
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let mut old = Project::load(&server.save()).unwrap();
+        let mut new = Project::load(&server.save()).unwrap();
+        let mut fresh = 0usize;
+        for (k, step) in steps.iter().enumerate() {
+            match step {
+                MixedStep::Old(op) => {
+                    if matches!(op, LegacyOp::Reload | LegacyOp::RestoreVersion(_)) {
+                        continue;
+                    }
+                    let before = legacy_view(&old);
+                    let mut after = before.clone();
+                    apply_directly(&mut after, op, &mut fresh, &[]);
+                    let wrote = apply_legacy_edit(&mut old, &before, &after);
+                    prop_assert!(wrote.is_ok(), "the old device's {op:?} was refused: {wrote:?}");
+                    prop_assert_eq!(&legacy_view(&old), &after);
+                }
+                MixedStep::New(op) => {
+                    let Some(result) = native_op(&mut new, op, &format!("new{k}")) else { continue };
+                    match result {
+                        Ok(()) | Err(native::NativeError::Refused(_)) => {}
+                        Err(e) => prop_assert!(false, "the new device's {op:?} was refused: {e:?}"),
+                    }
+                }
+                MixedStep::Sync(which) => {
+                    let device = if *which { &mut new } else { &mut old };
+                    push(&mut server, device)?;
+                }
+            }
+            for (who, p) in [("old", &old), ("new", &new), ("server", &server)] {
+                prop_assert!(check_legacy(p).is_ok(), "{who} is no longer flat after {step:?}: {:?}", check_legacy(p));
+            }
+        }
+        // Everyone syncs, twice round.
+        for _ in 0..2 {
+            push(&mut server, &mut old)?;
+            push(&mut server, &mut new)?;
+        }
+        let book = legacy_view(&server);
+        prop_assert_eq!(&legacy_view(&old), &book);
+        prop_assert_eq!(&legacy_view(&new), &book);
+        prop_assert_eq!(&old.tree(), &server.tree());
+        prop_assert_eq!(&new.tree(), &server.tree());
+        prop_assert!(check_legacy(&server).is_ok());
+        // The old device can still edit what both made.
+        let before = legacy_view(&old);
+        let mut after = before.clone();
+        after.title = format!("{} again", after.title);
+        prop_assert!(apply_legacy_edit(&mut old, &before, &after).is_ok());
+    }
+}
+
+// ── Mixed versions, wider (P7b review round 1) ───────────────────────────────
+
+/// One step of [`two_native_devices_an_old_one_and_the_server_converge`].
+#[derive(Clone, Debug)]
+enum Mixed3 {
+    /// The old (adapter, P3–P6) device edits.
+    Old(LegacyOp),
+    /// One of two new (native, P7b) devices edits.
+    New(usize, LegacyOp),
+    /// The server writes natively (P7a: REST, MCP).
+    Server(LegacyOp),
+    /// Device 0, 1 (new) or 2 (old) pushes and pulls.
+    Sync(usize),
+}
+
+fn mixed3() -> impl Strategy<Value = Mixed3> {
+    prop_oneof![
+        2 => legacy_op().prop_map(Mixed3::Old),
+        4 => (0usize..2, legacy_op()).prop_map(|(d, op)| Mixed3::New(d, op)),
+        1 => legacy_op().prop_map(Mixed3::Server),
+        3 => (0usize..3).prop_map(Mixed3::Sync),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(64)))]
+
+    /// The mixed-version proof at its widest: two P7b devices, one device still on the
+    /// adapter (the real old build's write path) and the server's own native writes, on
+    /// one flat project, offline in between. After every step: no push refused
+    /// (`check_push`), the adapter never refuses, native ops refuse only on their own
+    /// terms, every copy is flat. At the end all four hold one tree, and the old device
+    /// can still rename and reorder.
+    #[test]
+    fn two_native_devices_an_old_one_and_the_server_converge(
+        start in book(),
+        steps in prop::collection::vec(mixed3(), 1..60),
+    ) {
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let mut devs: Vec<Project> = (0..3).map(|_| Project::load(&server.save()).unwrap()).collect();
+        let mut fresh = 0usize;
+        for (k, step) in steps.iter().enumerate() {
+            match step {
+                Mixed3::Old(op) => {
+                    if matches!(op, LegacyOp::Reload | LegacyOp::RestoreVersion(_)) {
+                        continue;
+                    }
+                    let old = &mut devs[2];
+                    let before = legacy_view(old);
+                    let mut after = before.clone();
+                    apply_directly(&mut after, op, &mut fresh, &[]);
+                    let wrote = apply_legacy_edit(old, &before, &after);
+                    prop_assert!(wrote.is_ok(), "old {op:?} refused: {wrote:?}");
+                    prop_assert_eq!(&legacy_view(old), &after);
+                }
+                Mixed3::New(d, op) => {
+                    let Some(result) = native_op(&mut devs[*d], op, &format!("d{d}x{k}")) else { continue };
+                    match result {
+                        Ok(()) | Err(native::NativeError::Refused(_)) => {}
+                        Err(e) => prop_assert!(false, "new{d} {op:?} refused: {e:?}"),
+                    }
+                }
+                Mixed3::Server(op) => {
+                    let Some(result) = native_op(&mut server, op, &format!("sx{k}")) else { continue };
+                    match result {
+                        Ok(()) | Err(native::NativeError::Refused(_)) => {}
+                        Err(e) => prop_assert!(false, "server {op:?} refused: {e:?}"),
+                    }
+                }
+                Mixed3::Sync(d) => push(&mut server, &mut devs[*d])?,
+            }
+            for p in devs.iter().chain(std::iter::once(&server)) {
+                prop_assert!(check_legacy(p).is_ok(), "not flat after {step:?}: {:?}", check_legacy(p));
+            }
+        }
+        for _ in 0..2 {
+            for d in devs.iter_mut() {
+                push(&mut server, d)?;
+            }
+        }
+        let book = legacy_view(&server);
+        for d in &devs {
+            prop_assert_eq!(&legacy_view(d), &book);
+            prop_assert_eq!(&d.tree(), &server.tree());
+        }
+        // The old device can still rename and reorder chapters.
+        let old = &mut devs[2];
+        let before = legacy_view(old);
+        let mut after = before.clone();
+        after.title = format!("{} again", after.title);
+        if let Some((_, t)) = after.chapters.first_mut() {
+            t.push('!');
+        }
+        after.chapters.reverse();
+        prop_assert!(apply_legacy_edit(old, &before, &after).is_ok());
     }
 }

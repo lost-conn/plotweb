@@ -16,7 +16,8 @@
 //!    it has no record of which of its changes ever reached the server.
 //! 3. **Delivery: a local legacy edit** on the device's project copy
 //!    (`plotweb_crdt::project::replay_plan` three-way merge, then
-//!    `local_book::apply_to_project`), the same path as every P3 structure edit: one
+//!    `local_book::apply_to_project`), the path every P3 structure edit took (P7b's
+//!    native writes do not, but the replay's input is a legacy `book:` diff): one
 //!    atomic change under the P1 rules, pushed by the normal project sync (whose
 //!    server-side checks it passes like any other). A re-add of a node the project
 //!    already has — live, or in its trash — is left out and reported, never restored
@@ -38,9 +39,14 @@
 //!    below already makes it single flight.
 //! 6. **Conflicts** (the same thing changed elsewhere too) keep the project's version;
 //!    the rest still lands, and one line says what did not. A replay that cannot be
-//!    applied at all is not marked: nothing changes, it is tried again next session, and
-//!    one line says so. The old `book:` document is kept either way while the book is a
-//!    project. If the book is later served from `book:` again (a P4 rollback) and that
+//!    applied at all — the project is no longer flat (the binder, or a newer device,
+//!    nested it), the legacy edit is refused, or the work cannot be read against the
+//!    frozen copy — would be refused again on every later try, so since P7b it is
+//!    **set aside** once ([`set_aside`]): the device's whole `book:` copy is kept as a
+//!    rescued copy (the rescue viewer shows its chapters and notes), one line says so,
+//!    and the replay is marked done. If the copy cannot be kept, nothing is marked and
+//!    the next session tries again. The old `book:` document is kept either way while
+//!    the book is a project. If the book is later served from `book:` again (a P4 rollback) and that
 //!    copy holds nothing beyond the marker's heads, it is replaced by the server's copy
 //!    and the marker cleared (`local_book::legacy_copy_after_replay`): pushing it would
 //!    send already-replayed work again as `book:` changes, concurrent with the server's
@@ -274,12 +280,12 @@ fn replay(
         }
         Err(e) => {
             log::info!("replay {label}: not replayed: {e}");
-            give_up(book_id, token, false);
             if crate::sync::label_has_unsent(&label) {
-                crate::local_book::notice(
-                    "Changes this device made to this project's chapters or notes before the \
-                     update could not be carried over; they are kept on this device.",
-                );
+                // Unreadable as work against the frozen copy now, and so on every later
+                // try: set aside once (P7b) rather than say "kept" every session.
+                set_aside(book_id, token, local, heads, &e.to_string());
+            } else {
+                give_up(book_id, token, false);
             }
         }
         Ok(Some((base, ours))) => {
@@ -289,6 +295,13 @@ fn replay(
             ) else {
                 return give_up(book_id, token, true);
             };
+            // The legacy replay carries a flat book's work into a flat project. One that
+            // is no longer flat (nested by the binder, or by a newer device) refuses every
+            // legacy edit, now and on every later try: set the device's copy aside once
+            // instead (phase P, P7b), where the rescue viewer shows it.
+            if crate::local_book::project_is_flat(book_id) == Some(false) {
+                return set_aside(book_id, token, local, heads, "the project is no longer a flat book");
+            }
             let mut plan = replay_plan(&base, &ours, &theirs);
             let mut left_out = std::mem::take(&mut plan.conflicts);
             left_out.extend(crate::local_book::skip_existing_adds(&existing, &theirs, &mut plan.after));
@@ -334,18 +347,38 @@ fn replay(
                         }
                     }
                 }
-                Err(why) => {
-                    log::warn!("replay {label}: refused: {why}");
-                    give_up(book_id, token, false);
-                    crate::local_book::notice(
-                        "Changes this device made to this project's chapters or notes before the \
-                         update could not be replayed (the project changed elsewhere); they are \
-                         kept on this device and will be tried again.",
-                    );
-                }
+                // A refusal now is a refusal on every later try (the replay plans against
+                // the project as it stands): set the copy aside, once, never "tried again".
+                Err(why) => set_aside(book_id, token, local, heads, &why),
             }
         }
     }
+}
+
+/// End a replay that cannot be made (phase P, P7b): keep this device's whole `book:`
+/// copy as a rescued copy (the rescue viewer shows it as the chapters and notes it
+/// held), say so once, and record the replay as done, so it is not tried again every
+/// session. If the copy cannot be kept, nothing is recorded: the next session tries
+/// again rather than lose it.
+fn set_aside(book_id: &str, token: &str, local: &AutoCommit, heads: Vec<String>, why: &str) {
+    let label = format!("book:{book_id}");
+    log::warn!("replay {label}: not replayed ({why}); setting this device's copy aside");
+    give_up(book_id, token, false);
+    let bytes = local.clone().save();
+    let book = book_id.to_string();
+    spawn(async move {
+        match crate::local_store::preserve_local_bytes(&format!("book:{book}"), &bytes).await {
+            Ok(_) => {
+                crate::local_book::notice(
+                    "Changes this device made to this project's chapters or notes before the \
+                     update could not be carried over (the project has changed shape since). \
+                     They are kept on this device as a saved copy you can open and copy from.",
+                );
+                mark(&book, heads);
+            }
+            Err(e) => log::warn!("replay book:{book}: could not keep this device's copy: {e}"),
+        }
+    });
 }
 
 /// Record the replay and clear the `book:` document's unsent marker: what it held has

@@ -748,7 +748,7 @@ pub(crate) async fn update_note_inner(
         let edit = crate::native::NoteEdit {
             title: title.clone(),
             color: color.clone(),
-            facets: facets.clone(),
+            facets: crate::native::facet_patch(facets.clone()),
             body: body.clone(),
         };
         super::edit_cutover_structure(

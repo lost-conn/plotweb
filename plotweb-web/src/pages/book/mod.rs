@@ -172,6 +172,34 @@ pub fn book_page(book_id: String) -> NodeHandle {
         note_handle.get().set_dark_mode(dark);
     });
 
+    // Leaving the page: no note save may fire after it. The leave paths flush first, so
+    // nothing pending is lost; the debounce callback already bails on a freed scope
+    // (`bail_if_stale!`), and this cancels it outright. Read with `is_alive` +
+    // `try_get`: whether the page's signals are still alive while its cleanups run is
+    // not something to lean on, and `get` panics on a freed slot.
+    __scope.on_cleanup(move || {
+        if note_save_timer_id.is_alive()
+            && let Some(Some(handle)) = note_save_timer_id.try_get()
+        {
+            rinch_core::clear_timeout(handle);
+        }
+    });
+
+    // The "no text of its own" line (phase P, P7b) is about the node it was opened for:
+    // clear it once the author opens anything else.
+    __scope.create_effect(move || {
+        let stays = match active_pane.get() {
+            BookPane::Editor(id) => {
+                crate::local_project::body_to_open(&bid_signal.get(), &id, crate::local_store::BodyKind::Chapter)
+                    == crate::local_project::BodyOpen::NoText
+            }
+            _ => false,
+        };
+        if !stays {
+            rinch_core::untracked(|| crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE));
+        }
+    });
+
     // ── Keep the spellchecker's word lists current ───────────────
     // The book's entity notes are its proper nouns; feeding their titles to the
     // speller is what stops a character's name being underlined on every page.
@@ -636,9 +664,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let bid_sync = bid.clone();
         // Project-backed (phase P): made here, synced by the project, offline or not.
         if crate::local_book::is_project(&bid) {
-            let chapter = crate::local_book::new_local_chapter(&bid, &title, store.chapters.get().len());
-            store.chapters.update(|ch| ch.push(chapter));
-            crate::local_book::sync_chapters(&bid, &store.chapters.get());
+            if let Some(chapter) = crate::local_project::add_chapter(&bid, &title) {
+                // The projection may already have shown it (a write that is durable at
+                // once, as on the desktop store, re-projects before this line).
+                store.chapters.update(|ch| {
+                    if !ch.iter().any(|c| c.id == chapter.id) {
+                        ch.push(chapter)
+                    }
+                });
+            }
             return;
         }
         let req = CreateChapterRequest { title };
@@ -711,12 +745,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let bid = bid_signal.get();
         let bid_sync = bid.clone();
         if crate::local_book::is_project(&bid) {
+            if !crate::local_project::rename_chapter(&bid, &cid, &title) {
+                return;
+            }
             store.chapters.update(|chapters| {
                 if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
                     ch.title = title.clone();
                 }
             });
-            crate::local_book::sync_chapters(&bid, &store.chapters.get());
             if let BookPane::Editor(ref open_cid) = active_pane.get()
                 && *open_cid == cid
             {
@@ -776,12 +812,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             let title = new_title.clone();
             let bid_sync = captured_bid.clone();
             if crate::local_book::is_project(&captured_bid) {
-                store.chapters.update(|chapters| {
-                    if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                        ch.title = title;
-                    }
-                });
-                crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
+                if crate::local_project::rename_chapter(&bid_sync, &cid, &title) {
+                    store.chapters.update(|chapters| {
+                        if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
+                            ch.title = title;
+                        }
+                    });
+                }
                 return;
             }
             let req = UpdateChapterRequest {
@@ -823,7 +860,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
         chapters.insert(target_index, chapter);
 
         let bid = bid_signal.get();
-        crate::local_book::sync_chapters(&bid, &chapters);
+        // A project-backed book (phase P, P7b): one move of the dragged chapter, on this
+        // device's project. Anything else: the whole order into its `book:` document.
+        if crate::local_book::is_project(&bid) {
+            if !crate::local_project::move_chapter(&bid, &dragged_id, target_index) {
+                return;
+            }
+        } else {
+            crate::local_book::sync_chapters(&bid, &chapters);
+        }
 
         let ids: Vec<String> = chapters.iter().map(|c| c.id.clone()).collect();
         let bid_put = bid.clone();
@@ -872,12 +917,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if active_pane.get() == BookPane::Editor(cid.clone()) {
                 active_pane.set(BookPane::Chapters);
             }
-            let mut chapters = store.chapters.get();
-            chapters.retain(|c| c.id != cid);
-            crate::local_book::sync_chapters(&bid, &chapters);
-            crate::local_book::on_settled(&bid, move || {
-                store.chapters.update(|ch| ch.retain(|c| c.id != cid));
-            });
+            if crate::local_project::delete_chapter(&bid, &cid) {
+                crate::local_book::on_settled(&bid, move || {
+                    store.chapters.update(|ch| ch.retain(|c| c.id != cid));
+                });
+            }
             return;
         }
         api::delete_req::<serde_json::Value>(
@@ -1278,11 +1322,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         active_pane.set(BookPane::Notes);
         // Project-backed (phase P): made here, synced by the project.
         if crate::local_book::is_project(&bid) {
-            let id = crate::local_book::new_local_note_id();
-            crate::local_book::edit_structure(&bid, |s| {
-                s.add_note(&id, &title, parent_id.as_deref(), Some(&color));
-                Ok(())
-            });
+            crate::local_project::create_note(&bid, &title, parent_id.as_deref(), Some(&color), false);
             return;
         }
         let req = CreateNoteRequest {

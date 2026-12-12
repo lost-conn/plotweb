@@ -35,8 +35,9 @@ use crate::projects::backup::{Coverage, Wanted};
 /// The variable naming the switched books.
 pub const ENV: &str = "PLOTWEB_BINDER_BOOKS";
 
-/// The client schema a switched book requires (§2.4).
-pub const REQUIRED_SCHEMA: u32 = 3;
+/// The client schema a switched book requires (§2.4): the first that writes projects
+/// natively (P7b).
+pub const REQUIRED_SCHEMA: u32 = plotweb_common::client::NATIVE_SCHEMA;
 
 pub mod backup {
     //! The pre-binder backup: P4's mechanism ([`crate::projects::backup`]) under its own

@@ -223,9 +223,12 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
                 }
             });
             let bid = bid.to_string();
-            crate::local_book::sync_chapters(&bid, &store.chapters.get());
-            // A project-backed book's title travels with its project only (phase P).
-            if !crate::local_book::is_project(&bid) {
+            // A project-backed book's title travels with its project only (phase P; a
+            // native write since P7b).
+            if crate::local_book::is_project(&bid) {
+                crate::local_project::rename_chapter(&bid, &leaving_cid, &title);
+            } else {
+                crate::local_book::sync_chapters(&bid, &store.chapters.get());
                 let req = UpdateChapterRequest {
                     title: Some(title),
                     content: None,
@@ -333,7 +336,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             loaded_chapter_id.set(Some(new_cid.clone()));
             // What a rescued copy is compared against (see `store.open_body`).
             store.open_body.set(Some((
-                format!("chapter:{new_cid}"),
+                crate::local_project::body_name(&bid, &new_cid, crate::local_store::BodyKind::Chapter),
                 chapter.content.clone(),
             )));
             // Freshly loaded: nothing to save until the author changes something.

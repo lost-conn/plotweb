@@ -176,14 +176,7 @@ fn create_linked_note(store: AppStore, book_id: &str, title: &str, entity: bool)
     };
     let bid = book_id.to_string();
     if crate::local_book::is_project(&bid) {
-        let id = crate::local_book::new_local_note_id();
-        crate::local_book::edit_structure(&bid, |s| {
-            s.add_note(&id, title, None, None);
-            if entity {
-                s.note_entities.insert(id.clone());
-            }
-            Ok(())
-        });
+        crate::local_project::create_note(&bid, title, None, None, entity);
         return;
     }
     api::post::<_, Note>(&format!("/api/books/{}/notes", bid), &req, move |result| {
@@ -924,6 +917,14 @@ where
                                 "Saved on this device".to_string()
                             }
                             "saved" => "Saved".to_string(),
+                            "error" => "Save failed — retry".to_string(),
+                            // Kept on this device until the project loads here
+                            // (`local_project::queue_note_save`).
+                            "queued" => "Saved on this device".to_string(),
+                            // Its text could not be given its body name (phase P,
+                            // P7b): it is in a rescued copy on this device, not in
+                            // the note.
+                            "stranded" => "Not saved here — kept as a rescued copy".to_string(),
                             // The note half of the chapter footer's stall state —
                             // see `panes::editor` and `pages::book::stall`.
                             "unsupported" => "Unsaved — unsupported content".to_string(),

@@ -82,12 +82,13 @@ pub(super) fn save_font_settings(
     store: AppStore,
     bid_signal: Signal<String>,
     font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
+    font_status: Signal<Option<String>>,
 ) {
     fonts::load_book_fonts(&fs);
     font_settings.set(fs.clone());
     // Dual-write: the book document holds font settings too, and used to receive them
     // only at seed time — so typography changes silently diverged the two copies.
-    crate::local_book::set_font_settings(&bid_signal.get(), &fs);
+    let made = crate::local_book::set_font_settings(&bid_signal.get(), &fs);
     store.current_book.update(|book| {
         if let Some(b) = book {
             b.font_settings = Some(fs.clone());
@@ -97,6 +98,13 @@ pub(super) fn save_font_settings(
         rinch_core::clear_timeout(h);
     }
     let bid = bid_signal.get();
+    // A project-backed book (phase P, P7b): the native write above is the save, synced
+    // by its project; the server's PUT would only write the same field again.
+    if crate::local_book::is_project(&bid) {
+        font_status.set(super::calendar::native_status(made));
+        return;
+    }
+    font_status.set(Some("Saving…".to_string()));
     // `unowned`: a debounced save must outlive the element that scheduled it. Since
     // rinch #141, a callback parked during a render is dropped if that scope is
     // disposed first — and these fire exactly when the UI is going away (the font
@@ -111,7 +119,16 @@ pub(super) fn save_font_settings(
             calendar: None,
             span_rule: None,
         };
-        api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |_result| {});
+        api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
+            // The answer can arrive after the page is gone.
+            if !font_status.is_alive() {
+                return;
+            }
+            font_status.set(Some(match result {
+                Ok(_) => "Saved".to_string(),
+                Err(e) => format!("Not saved: {}", e.message),
+            }));
+        });
     }))));
 }
 
@@ -130,6 +147,7 @@ fn font_picker(
     store: AppStore,
     bid_signal: Signal<String>,
     font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
+    font_status: Signal<Option<String>>,
     open_slot: Signal<&'static str>,
 ) -> NodeHandle {
     let query = Signal::new(slot_family(&font_settings.get(), slot_name));
@@ -148,7 +166,7 @@ fn font_picker(
         let mut fs = font_settings.get();
         let value = if family.is_empty() { None } else { Some(family.clone()) };
         set_slot(&mut fs, slot_name, value);
-        save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id);
+        save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
         query.set(family);
         open_slot.set("");
     };
@@ -238,7 +256,7 @@ pub(in crate::pages::book) fn render(
     state: BookState,
     store: AppStore,
 ) -> NodeHandle {
-    let BookState { active_pane, font_settings, bid_signal, font_save_timer_id, open_slot, .. } = state;
+    let BookState { active_pane, font_settings, bid_signal, font_save_timer_id, font_status, open_slot, .. } = state;
     rsx! {
         div {
             class: "book-main-scroll",
@@ -246,23 +264,26 @@ pub(in crate::pages::book) fn render(
 
             div { class: "chapters-pane",
                 Title { order: 3, "Typography" }
+                span { class: "typography-status", id: "typography-status",
+                    {move || super::calendar::status_text(store, &bid_signal.get(), font_status.get())}
+                }
                 Space { h: "md" }
                 div { class: "typography-section",
                     Text { weight: "600", size: "sm", "Fonts" }
                     Space { h: "xs" }
                     div { class: "font-selector-grid", id: "font-selector-grid",
                         span { class: "font-selector-label", "Heading 1" }
-                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                         span { class: "font-selector-label", "Heading 2" }
-                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                         span { class: "font-selector-label", "Heading 3+" }
-                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                         span { class: "font-selector-label", "Body Text" }
-                        {font_picker(__scope, "body", "Playwrite DE Grund", "", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "body", "Playwrite DE Grund", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                         span { class: "font-selector-label", "Blockquote" }
-                        {font_picker(__scope, "quote", "inherit", "", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "quote", "inherit", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                         span { class: "font-selector-label", "Code" }
-                        {font_picker(__scope, "code", "monospace", "monospace", font_settings, store, bid_signal, font_save_timer_id, open_slot)}
+                        {font_picker(__scope, "code", "monospace", "monospace", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
                     }
                     Space { h: "lg" }
                     Text { weight: "600", size: "sm", "Spacing" }
@@ -274,7 +295,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_spacing = if (val - 8.0).abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
                             })}
                         span { class: "font-selector-label", "Body Indent" }
                         {typo_select(__scope, "pw-paragraph-indent", INDENT_OPTIONS,
@@ -282,7 +303,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
                             })}
                         span { class: "font-selector-label", "Heading Indent" }
                         {typo_select(__scope, "pw-heading-indent", INDENT_OPTIONS,
@@ -290,7 +311,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.heading_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
                             })}
                     }
                     Space { h: "lg" }
