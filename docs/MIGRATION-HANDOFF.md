@@ -91,8 +91,9 @@ rinch MCP — local edit beats a divergent server after restart):
 
 ## Operational runbook (READ THIS — non-obvious)
 
-**Deploy.** `git push origin main` → GitHub Action `.github/workflows/jkbase-deploy.yml`
-does `git push jkbase main` → jkbase builds + deploys. **`deploy.sh` is LEGACY, unused.**
+**Deploy.** Merge `main` into `release` → GitHub Action `.github/workflows/jkbase-deploy.yml`
+pushes it to jkbase → jkbase builds + deploys (`DEPLOY.md`; before 2026-12-12 every push to
+`main` deployed). **`deploy.sh` is LEGACY, unused.**
 The jkbase build is a **Rust/Trunk buildpack** (`~/projects/personal/jkbase`
 `crates/jkbuild/src/buildpacks/{rust,trunk}.rs`), NOT the Dockerfile (also legacy). The
 buildpack caches `CARGO_HOME` but **NOT `target/`** → every deploy is a full recompile;

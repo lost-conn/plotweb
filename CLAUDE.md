@@ -383,4 +383,5 @@ points the metadata store at a directory.
 - IDs are UUID v4 strings.
 - The frontend uses `wasm-bindgen` + `web-sys` directly for DOM and fetch — no `reqwest` on the client side. API helpers are in `plotweb-web/src/api.rs`.
 - Font settings are stored as JSON text in the `font_settings` column of `books`.
-- Deployment via Docker (single image, port 7919) with a cron-based `deploy.sh` script. The Dockerfile clones rinch at a pinned commit during build.
+- Production runs on jkbase (`DEPLOY.md`). **Merging to `main` does not deploy; merging `main` into `release` does.** PRs go to `main`; a release is a PR from `main` to `release`, made only when the user asks, so that several merges go out together (each deploy costs about 20 of a limited number of monthly build minutes: check `jkbase usage` first, and the build itself after, since a green workflow only means the push arrived).
+- The `Dockerfile` (port 7919) and `deploy.sh` are legacy and unused.
