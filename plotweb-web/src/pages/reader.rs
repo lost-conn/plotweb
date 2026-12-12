@@ -203,7 +203,12 @@ const READER_CSS: &str = r#"
 .reader-content h2.rd-scene-title { font-size: 1.3em; }
 .reader-content h3.rd-scene-title, .reader-content h4.rd-scene-title,
 .reader-content h5.rd-scene-title, .reader-content h6.rd-scene-title { font-size: 1.1em; }
-.reader-content .rd-scene-title { margin: 32px 0 18px; }
+.reader-content .rd-scene-title {
+    font-family: var(--pw-font-display);
+    font-weight: 400;
+    line-height: 1.2;
+    margin: 32px 0 18px;
+}
 
 /* A part's title page: the title, then the part's own text if it has any. */
 .reader-content .rd-title-page {
@@ -2289,7 +2294,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                          .reader-content p {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
                          .reader-welcome h2 {{ font-family: '{h1}', cursive; }}
                          .reader-content h1, .reader-content h2,
-                         .reader-content h3 {{ font-family: '{h1}', cursive; }}
+                         .reader-content h3, .reader-content .rd-scene-title,
+                         .reader-chapter-item.part {{ font-family: '{h1}', cursive; }}
                          .reader-content blockquote {{ font-family: '{quote}', serif; }}"
                     )
                 }}

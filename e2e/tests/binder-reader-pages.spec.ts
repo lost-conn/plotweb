@@ -138,14 +138,23 @@ async function asReader(browser: Browser, token: string, size?: { width: number;
 test("Preview reads a nested manuscript as chapters under their part, and the settings change it", async ({ page }) => {
   test.setTimeout(180_000);
   const { bookId } = await novel(page);
+  // A binder book refuses a write from a client that does not say its schema.
+  const put = await page.request.put(`/api/books/${bookId}`, {
+    headers: { "x-plotweb-client": "schema=99; version=e2e; platform=test; device=e2e-harness" },
+    data: { font_settings: { h1: "Lora" } },
+  });
+  expect(put.ok()).toBe(true);
+  const lora = /^"?Lora"?,/;
 
   await page.goto(`/preview/${bookId}`);
   await openContents(page);
+  await expect(page.locator(".reader-chapter-item.part")).toHaveCSS("font-family", lora);
   // Scenes are not entries; the part is a heading, and only chapters are numbered.
   expect(await contents(page)).toEqual(["Part One", "1. One", "2. Two"]);
   await expect(page.locator(".reader-chapter-item.part")).toHaveText("Part One");
   await page.locator(".reader-chapter-item.part").click();
   await expect(page.locator("#reader-content .rd-title-page h1")).toHaveText("Part One");
+  await expect(page.locator("#reader-content .rd-title-page h1")).toHaveCSS("font-family", lora);
   await expect(page.locator("#reader-content")).not.toContainText("empty");
   await expect(page.locator(".reader-folio-row")).not.toContainText("CH");
 
