@@ -1372,7 +1372,8 @@ its chapter. The number depends on the layout it was counted in:
   place, so a wider window and back is where they were. It counts the screens again, so the
   last ones of a page that grew can be reached;
 - a page's first section starts where the page does, title included, so a part opens on its
-  title even where that fills the screen.
+  title even where that fills the screen; and a reader on the screen with the title is at the
+  part, though a scene may start below it.
 
 **What is a chapter to read** is one rule (`plotweb_common::reader_chapters`), behind the
 numbers and the total in the contents, the folio's "CH 2 OF 9", and the dashboard's chapter

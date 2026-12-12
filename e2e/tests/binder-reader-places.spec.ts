@@ -11,6 +11,13 @@ import { BOOK, asReader, contents, novel, openContents, openPage, passage, selec
 
 test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
 test.afterEach(() => binderReset());
+// How many screens a chapter takes depends on the font, so Google's are left out: whether
+// they arrive in time is not what is tested (a late one is played below).
+test.use({
+  launchOptions: {
+    args: ["--host-resolver-rules=MAP *.googleapis.com ~NOTFOUND, MAP *.gstatic.com ~NOTFOUND"],
+  },
+});
 
 const PHONE = { width: 390, height: 780 };
 const DESKTOP = { width: 1280, height: 800 };
@@ -111,7 +118,7 @@ test("a comment on a line of dialogue leaves the whole chapter readable", async 
 test("a place in a scene holds at another width, and laying the page out again never moves it", async ({ page, browser }) => {
   test.setTimeout(180_000);
   const { bookId, ids } = await novel(page, true, {
-    Dawn: `${passage("The dawn boat landed early.", 40)} There the dawn ends.`,
+    Dawn: `${passage("The dawn boat landed early.", 90)} There the dawn ends.`,
     Dusk: passage("The dusk boat never came.", 12),
   });
   const token = await createBetaLink(page, bookId, "Alice");
@@ -122,7 +129,7 @@ test("a place in a scene holds at another width, and laying the page out again n
   const { context, reader: phone } = await asReader(browser, token, PHONE);
   try {
     await openPage(phone, "One");
-    await expect.poll(async () => (await screen(phone))[1]).toBeGreaterThan(8);
+    await expect.poll(async () => (await screen(phone))[1]).toBeGreaterThan(5);
     while (!(await onScreen(phone, "There the dawn ends."))) await phone.keyboard.press("ArrowRight");
     const there = await screen(phone);
     await expect.poll(async () => (await place())[0]).toBe(ids.Dawn);
@@ -214,8 +221,10 @@ test("a part whose scenes stand in it opens on its title and counts as a chapter
       // And again on coming back, and when the page is laid out again.
       await reader.reload();
       await expect(reader.locator("#reader-content .rd-title-page")).toBeVisible({ timeout: 15_000 });
-      await expect.poll(title).toBe(true);
+      await expect.poll(async () => (await screen(reader))[1]).toBeGreaterThan(1);
+      expect(await title()).toBe(true);
       await reader.keyboard.press("ArrowRight");
+      expect((await screen(reader))[0]).toBe(2);
       await reader.keyboard.press("ArrowLeft");
       await reader.setViewportSize({ width: size.width + 40, height: size.height });
       await reader.waitForTimeout(500);

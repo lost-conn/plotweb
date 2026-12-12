@@ -149,8 +149,12 @@ pub fn screen_of(place: &Place, page: &ReaderPageContent, spans: &[Span], total:
     span.first.saturating_add(screen).min(span.last).clamp(0, end)
 }
 
-/// Where the reader is on `screen`: in the section at the top of it.
+/// Where the reader is on `screen`: in the section at the top of it. On the screen with
+/// a part's title that is the part, even when it has no text and a scene starts below.
 pub fn place_at(screen: i32, page: &ReaderPageContent, spans: &[Span]) -> Option<Place> {
+    if page.kind == PageKind::Title && screen <= 0 {
+        return page.sections.first().map(|s| Place::start_of(&s.id));
+    }
     let spans: Vec<Span> = (0..spans.len()).filter_map(|i| span_of(spans, i)).collect();
     let at = spans
         .iter()
@@ -238,9 +242,11 @@ mod tests {
             // The page it had to itself before its scenes flowed onto it.
             assert!(screen_of(&at("p", 9), &page, &spans, 5) <= 2);
         }
-        // With room for both, the screen with the title is also where the scene starts.
+        // With room for both, the screen with the title is also where the scene starts,
+        // but a reader there is at the part: on a narrower one the title stays.
         let spans = [Span { first: 0, last: 0, empty: true }, span(0, 1)];
-        assert_eq!(place_at(0, &page, &spans), Some(at("s", 0)));
+        assert_eq!(place_at(0, &page, &spans), Some(at("p", 0)));
+        assert_eq!(place_at(1, &page, &spans), Some(at("s", 1)));
         assert_eq!(screen_of(&at("s", 0), &page, &spans, 2), 0);
     }
 
