@@ -6,8 +6,9 @@
 //! binder means by them, so the same code can run on any replica:
 //!
 //! - **Body names at creation** ([`body_for_new`], §2.1): `chapter:{id}` directly under a
-//!   manuscript root, `note:{id}` in the notes tree, `node:{id}` anywhere else (a nested
-//!   scene, a chapter-local note). Every node the binder makes has a body from its first
+//!   manuscript root, `note:{id}` anywhere in the notes tree (a nested note included, so
+//!   a notes tree stays expressible as the legacy notes), `node:{id}` anywhere else in a
+//!   manuscript (a nested scene, a chapter-local note). Every node the binder makes has a body from its first
 //!   write, so the binder never makes a bodiless node, and a book whose author only does
 //!   flat things stays flat. The only later naming is [`super::native::ensure_body`]'s
 //!   `note:{id}`, the same name the server's REST note write gives: a node is never named
@@ -15,8 +16,12 @@
 //! - **Roles** (decision 3 of 2026-12-09, Q1 of P7): a node made inside a manuscript
 //!   takes `default_role(levels, depth)`; a move never changes a role, except that a node
 //!   with **no** role that comes to be included takes the role of its new depth, in the
-//!   same change ([`move_node`], the mockup's `move()`). The level stack is the author's
-//!   ([`set_levels`]): nothing rewrites it on a nest.
+//!   same change ([`move_node`], the mockup's `move()`). The same rule runs whenever nodes
+//!   come to be included: a move (the whole moved subtree), an include
+//!   ([`set_excluded`]`(false)`, on the node or an ancestor) and a restore, so an included
+//!   node always has a role and opens in the chapter editor. A role cannot be taken off an
+//!   included node ([`set_role`]); [`move_back`] (Undo) takes back the roles its move gave.
+//!   The level stack is the author's ([`set_levels`]): nothing rewrites it on a nest.
 //! - **Numbering** ([`numerals`]): included, numbered nodes counted per role in reading
 //!   order, across the manuscript or restarting under each parent.
 //!
@@ -60,7 +65,9 @@ pub fn levels_of(p: &Project, root: &NodeId) -> Vec<String> {
 
 /// The body document a node the binder makes as `id` under `parent` is given (§2.1).
 pub fn body_for_new(tree: &Tree, parent: &str, id: &str) -> String {
-    if parent == NOTES_ROOT {
+    let in_notes = parent == NOTES_ROOT
+        || tree.root_of(parent).is_some_and(|root| root.as_str() == NOTES_ROOT);
+    if in_notes {
         format!("note:{id}")
     } else if tree
         .record(parent)
@@ -126,6 +133,9 @@ pub struct Moved {
     pub to_manuscript: Option<NodeId>,
     /// The role it took on entering the manuscript (it had none).
     pub role_taken: Option<Role>,
+    /// Every node of the moved subtree (it included) that took a role on entering: what
+    /// [`move_back`] takes back.
+    pub roles_given: Vec<NodeId>,
     /// It came out of the trash.
     pub restored: bool,
 }
@@ -151,16 +161,53 @@ pub fn move_node(p: &mut Project, id: &str, parent: &str, index: usize) -> Resul
     let after = p.tree();
     moved.now_included = after.included(id);
     moved.to_manuscript = manuscript_of(&after, id);
-    if record.role.is_none()
-        && moved.now_included
-        && let Some(root) = &moved.to_manuscript
-    {
-        let depth = after.depth(id).unwrap_or(1);
-        let role = tree::default_role(&levels_of(p, root), depth);
-        if role.is_some() {
-            p.set_fields(&node(id), |r| r.role = role.clone())?;
+    let given = give_roles(p, id)?;
+    if record.role.is_none() {
+        moved.role_taken = given.iter().find(|(n, _)| n.as_str() == id).map(|(_, r)| r.clone());
+    }
+    moved.roles_given = given.into_iter().map(|(n, _)| n).collect();
+    Ok(moved)
+}
+
+/// Every role-less node of `id`'s subtree (itself included) that is included now takes
+/// the role of its depth from its manuscript's level stack (the role-on-entry rule). What
+/// was given. Nothing when `id` is not in a manuscript, or the stack names no role.
+fn give_roles(p: &mut Project, id: &str) -> Result<Vec<(NodeId, Role)>, NativeError> {
+    let tree = p.tree();
+    let Some(root) = manuscript_of(&tree, id) else { return Ok(Vec::new()) };
+    let levels = levels_of(p, &root);
+    let mut given = Vec::new();
+    for n in tree.subtree(id) {
+        let Some(record) = tree.record(n.as_str()) else { continue };
+        if record.kind != Kind::Node || record.role.is_some() || !tree.included(n.as_str()) {
+            continue;
         }
-        moved.role_taken = role;
+        let depth = tree.depth(n.as_str()).unwrap_or(1);
+        if let Some(role) = tree::default_role(&levels, depth) {
+            p.set_fields(&n, |r| r.role = Some(role.clone()))?;
+            given.push((n, role));
+        }
+    }
+    Ok(given)
+}
+
+/// Undo a binder move: `id` back to `index` under `parent`, and the roles that move gave
+/// (`roles_given`, [`Moved::roles_given`]) taken off again, in the same change. A role is
+/// taken off only from a node that is not included after the move back (an included node
+/// keeps one, [`set_role`]).
+pub fn move_back(
+    p: &mut Project,
+    id: &str,
+    parent: &str,
+    index: usize,
+    roles_given: &[NodeId],
+) -> Result<Moved, NativeError> {
+    let moved = move_node(p, id, parent, index)?;
+    let tree = p.tree();
+    for n in roles_given {
+        if tree.is_live(n.as_str()) && !tree.included(n.as_str()) {
+            p.set_fields(n, |r| r.role = None)?;
+        }
     }
     Ok(moved)
 }
@@ -197,6 +244,8 @@ fn live_node(tree: &Tree, id: &str) -> Result<NodeRecord, NativeError> {
 
 /// Exclude or include `id` (it stays where it is; its subtree follows). Only for nodes
 /// inside a manuscript: a note is never included, so there is nothing to toggle (§1.7).
+/// Including gives every role-less node that now counts (`id` and its subtree) the role
+/// of its depth, in the same change.
 pub fn set_excluded(p: &mut Project, id: &str, excluded: bool) -> Result<(), NativeError> {
     let tree = p.tree();
     live_node(&tree, id)?;
@@ -204,12 +253,24 @@ pub fn set_excluded(p: &mut Project, id: &str, excluded: bool) -> Result<(), Nat
         return Err(NativeError::Refused("only a part of a manuscript can be excluded".to_string()));
     }
     p.set_fields(&node(id), |r| r.excluded = excluded)?;
+    if !excluded {
+        give_roles(p, id)?;
+    }
     Ok(())
 }
 
-/// Give `id` a role (`None`: no role, which makes it open as a note).
+/// What [`set_role`] says when asked to take the role off an included node.
+pub const INCLUDED_NEEDS_ROLE: &str =
+    "a part that counts needs a role: exclude it or cut it to the notes first";
+
+/// Give `id` a role (`None`: no role, which makes it open as a note). An included node
+/// cannot be left without one ([`INCLUDED_NEEDS_ROLE`]).
 pub fn set_role(p: &mut Project, id: &str, role: Option<&str>) -> Result<(), NativeError> {
-    live_node(&p.tree(), id)?;
+    let tree = p.tree();
+    live_node(&tree, id)?;
+    if role.is_none() && tree.included(id) {
+        return Err(NativeError::Refused(INCLUDED_NEEDS_ROLE.to_string()));
+    }
     let role = role.map(|r| Role(r.to_string()));
     p.set_fields(&node(id), |r| r.role = role)?;
     Ok(())
@@ -249,8 +310,11 @@ pub fn delete(p: &mut Project, id: &str) -> Result<(), NativeError> {
 
 /// Take `id` (held by the trash directly) back to where it was deleted from, or the
 /// end of the notes if that place is gone. Where it went.
+/// Roles on entry apply: a role-less node that counts again takes one.
 pub fn restore(p: &mut Project, id: &str) -> Result<NodeId, NativeError> {
-    Ok(p.restore(&node(id))?)
+    let to = p.restore(&node(id))?;
+    give_roles(p, id)?;
+    Ok(to)
 }
 
 /// Manuscript `root`'s level stack. Names are trimmed; empty ones and repeats are

@@ -1734,6 +1734,10 @@ proptest! {
 enum BinderOp {
     /// Make a section or a note under a live node, a manuscript root or the notes root.
     Create(Index, Index, bool),
+    /// A node with no body, as a migrated or REST-made note may be.
+    CreateBodiless(Index, Index),
+    /// "Add text": name `note:{id}` on a bodiless node (`native::ensure_body`).
+    EnsureBody(Index),
     /// Move a live or trashed node under a live node or root (a drag, or Move to…).
     Move(Index, Index, Index),
     CutToNotes(Index),
@@ -1745,27 +1749,86 @@ enum BinderOp {
     Delete(Index),
     Restore(Index),
     Levels(u8),
+    /// The manuscript's numbering rule (`true`: restart in each part).
+    Numbering(bool),
+    /// A move, then its Undo (`move_back`: back in place, the roles it gave taken off).
+    UndoMove(Index, Index, Index),
+    /// A delete, then its Undo (restore in place).
+    UndoDelete(Index),
 }
 
 fn binder_op() -> impl Strategy<Value = BinderOp> {
     prop_oneof![
         3 => (any::<Index>(), any::<Index>(), any::<bool>()).prop_map(|(p, i, s)| BinderOp::Create(p, i, s)),
+        1 => (any::<Index>(), any::<Index>()).prop_map(|(p, i)| BinderOp::CreateBodiless(p, i)),
+        1 => any::<Index>().prop_map(BinderOp::EnsureBody),
         5 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::Move(n, p, i)),
         1 => any::<Index>().prop_map(BinderOp::CutToNotes),
         1 => any::<Index>().prop_map(BinderOp::KeepHere),
-        1 => (any::<Index>(), any::<bool>()).prop_map(|(n, b)| BinderOp::Exclude(n, b)),
+        2 => (any::<Index>(), any::<bool>()).prop_map(|(n, b)| BinderOp::Exclude(n, b)),
         1 => (any::<Index>(), proptest::option::of(0u8..3)).prop_map(|(n, r)| BinderOp::Role(n, r)),
         1 => (any::<Index>(), any::<bool>()).prop_map(|(n, b)| BinderOp::Numbered(n, b)),
         1 => (any::<Index>(), text()).prop_map(|(n, t)| BinderOp::Rename(n, t)),
         2 => any::<Index>().prop_map(BinderOp::Delete),
         1 => any::<Index>().prop_map(BinderOp::Restore),
         1 => (0u8..3).prop_map(BinderOp::Levels),
+        1 => any::<bool>().prop_map(BinderOp::Numbering),
+        2 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::UndoMove(n, p, i)),
+        1 => any::<Index>().prop_map(BinderOp::UndoDelete),
     ]
 }
 
+/// What an op's preconditions say it must do on the tree it runs on.
+#[derive(Clone, Debug, PartialEq)]
+enum Expect {
+    Land,
+    /// A refusal the binder words for the author (`NativeError::Refused`).
+    Refuse,
+    /// The tree's own refusal of the placement (`validate_move`'s answer).
+    Placement(plotweb_common::tree::MoveRefusal),
+}
+
+/// Whether `result` is what `expect` says.
+fn judge<T: std::fmt::Debug>(
+    op: &BinderOp,
+    result: &Result<T, native::NativeError>,
+    expect: &Expect,
+) -> Result<(), TestCaseError> {
+    use plotweb_crdt::project::ProjectError;
+    let ok = match (result, expect) {
+        (Ok(_), Expect::Land) => true,
+        (Err(native::NativeError::Refused(_)), Expect::Refuse) => true,
+        (Err(native::NativeError::Project(ProjectError::Move(why))), Expect::Placement(want)) => why == want,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(TestCaseError::fail(format!("{op:?}: expected {expect:?}, got {result:?}")))
+    }
+}
+
+/// The placement `validate_move` allows for `id` under `parent`.
+fn placement(tree: &plotweb_common::tree::Tree, id: &str, parent: &str) -> Expect {
+    match plotweb_common::tree::validate_move(tree, id, parent) {
+        Ok(()) => Expect::Land,
+        Err(why) => Expect::Placement(why),
+    }
+}
+
+/// A new node under `parent` lands unless it would sit deeper than `MAX_DEPTH`.
+fn creation(tree: &plotweb_common::tree::Tree, parent: &str) -> Expect {
+    if tree.level(parent).unwrap_or(0) + 1 > plotweb_common::tree::MAX_DEPTH {
+        Expect::Placement(plotweb_common::tree::MoveRefusal::TooDeep)
+    } else {
+        Expect::Land
+    }
+}
+
 /// Run a binder op on `p`, the way the client does (`native::apply`, one change with
-/// the relink). Refusals the binder answers with a message are fine; anything else is
-/// a failure.
+/// the relink), and hold it to its preconditions: an op that should land must land, and
+/// a refusal must be the one the preconditions name ([`Expect`]). Undo sequences check
+/// they put things back.
 fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), TestCaseError> {
     use plotweb_crdt::project::binder::{self, NewNode};
     let tree = p.tree();
@@ -1782,64 +1845,148 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
     let root = tree.manuscripts().first().map(|m| m.0.clone());
     let pick = |i: &Index, v: &[String]| (!v.is_empty()).then(|| i.get(v).clone());
     let count = |parent: &str| tree.children(parent).len();
-    let result: Result<(), native::NativeError> = match op {
+    let place = |id: &str| {
+        let parent = tree.parent(id).cloned().unwrap();
+        let index = tree.children(parent.as_str()).iter().position(|c| c.as_str() == id).unwrap();
+        (parent, index)
+    };
+    match op {
         BinderOp::Create(at, i, section) => {
             let parent = at.get(&parents).clone();
             let index = i.index(count(&parent) + 1);
             let what = if *section { NewNode::Section } else { NewNode::Note };
             let id = format!("b{fresh}");
-            native::apply(p, |p| binder::create(p, &id, "New", &parent, index, what).map(|_| ()))
+            let r = native::apply(p, |p| binder::create(p, &id, "New", &parent, index, what));
+            judge(op, &r, &creation(&tree, &parent))
+        }
+        BinderOp::CreateBodiless(at, i) => {
+            let parent = at.get(&parents).clone();
+            let index = i.index(count(&parent) + 1);
+            let mut record = NodeRecord::new(format!("q{fresh}").as_str(), Kind::Node);
+            record.title = "Bare".into();
+            let r = native::apply(p, |p| Ok(p.create_at(record, &NodeId::from(parent.as_str()), index)?));
+            judge(op, &r, &creation(&tree, &parent))
+        }
+        BinderOp::EnsureBody(n) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            let had = tree.record(&id).and_then(|r| r.body.clone());
+            let r = native::apply(p, |p| native::ensure_body(p, &id));
+            judge(op, &r, &Expect::Land)?;
+            let want = had.unwrap_or_else(|| format!("note:{id}"));
+            prop_assert_eq!(r.unwrap(), want);
+            Ok(())
         }
         BinderOp::Move(n, at, i) => {
             let Some(id) = pick(n, &any_node) else { return Ok(()) };
             let parent = at.get(&parents).clone();
             let index = i.index(count(&parent) + 1);
-            native::apply(p, |p| binder::move_node(p, &id, &parent, index).map(|_| ()))
+            let r = native::apply(p, |p| binder::move_node(p, &id, &parent, index));
+            judge(op, &r, &placement(&tree, &id, &parent))
         }
         BinderOp::CutToNotes(n) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::cut_to_notes(p, &id).map(|_| ()))
+            let r = native::apply(p, |p| binder::cut_to_notes(p, &id));
+            judge(op, &r, &placement(&tree, &id, NOTES_ROOT))
         }
         BinderOp::KeepHere(n) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::keep_here(p, &id))
+            let r = native::apply(p, |p| binder::keep_here(p, &id));
+            judge(op, &r, &Expect::Land)
         }
         BinderOp::Exclude(n, on) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::set_excluded(p, &id, *on))
+            let expect = if binder::manuscript_of(&tree, &id).is_none() { Expect::Refuse } else { Expect::Land };
+            let r = native::apply(p, |p| binder::set_excluded(p, &id, *on));
+            judge(op, &r, &expect)?;
+            if r.is_ok() && !*on {
+                // Including leaves no included node without a role (the stack names one
+                // for every depth).
+                let after = p.tree();
+                for n in after.subtree(&id) {
+                    prop_assert!(
+                        !after.included(n.as_str()) || after.record(n.as_str()).is_some_and(|r| r.role.is_some()),
+                        "{} is included with no role", n
+                    );
+                }
+            }
+            Ok(())
         }
         BinderOp::Role(n, r) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
             let role = r.map(|r| ["part", "chapter", "scene"][r as usize]);
-            native::apply(p, |p| binder::set_role(p, &id, role))
+            let expect = if role.is_none() && tree.included(&id) { Expect::Refuse } else { Expect::Land };
+            let r = native::apply(p, |p| binder::set_role(p, &id, role));
+            judge(op, &r, &expect)
         }
         BinderOp::Numbered(n, on) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::set_numbered(p, &id, *on))
+            judge(op, &native::apply(p, |p| binder::set_numbered(p, &id, *on)), &Expect::Land)
         }
         BinderOp::Rename(n, t) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::rename(p, &id, t))
+            judge(op, &native::apply(p, |p| binder::rename(p, &id, t)), &Expect::Land)
         }
         BinderOp::Delete(n) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
-            native::apply(p, |p| binder::delete(p, &id))
+            judge(op, &native::apply(p, |p| binder::delete(p, &id)), &Expect::Land)
         }
         BinderOp::Restore(n) => {
             let Some(id) = pick(n, &trashed) else { return Ok(()) };
-            native::apply(p, |p| binder::restore(p, &id).map(|_| ()))
+            judge(op, &native::apply(p, |p| binder::restore(p, &id)), &Expect::Land)
         }
         BinderOp::Levels(k) => {
             let Some(root) = root else { return Ok(()) };
             let stacks: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
             let levels: Vec<String> = stacks[*k as usize].iter().map(|s| s.to_string()).collect();
-            native::apply(p, |p| binder::set_levels(p, &root, &levels))
+            judge(op, &native::apply(p, |p| binder::set_levels(p, &root, &levels)), &Expect::Land)
         }
-    };
-    match result {
-        Ok(()) | Err(native::NativeError::Refused(_)) => Ok(()),
-        Err(native::NativeError::Project(plotweb_crdt::project::ProjectError::Move(_))) => Ok(()),
-        Err(e) => Err(TestCaseError::fail(format!("{op:?} failed: {e:?}"))),
+        BinderOp::Numbering(per_parent) => {
+            let Some(root) = root else { return Ok(()) };
+            let rule = if *per_parent {
+                plotweb_common::tree::Numbering::PerParent
+            } else {
+                plotweb_common::tree::Numbering::Continuous
+            };
+            judge(op, &native::apply(p, |p| binder::set_numbering(p, &root, rule)), &Expect::Land)
+        }
+        BinderOp::UndoMove(n, at, i) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            let parent = at.get(&parents).clone();
+            let index = i.index(count(&parent) + 1);
+            let (was_parent, was_index) = place(&id);
+            let roles_before: BTreeMap<String, Option<String>> = tree
+                .subtree(&id)
+                .iter()
+                .map(|n| (n.0.clone(), tree.record(n.as_str()).and_then(|r| r.role.clone()).map(|r| r.0)))
+                .collect();
+            let r = native::apply(p, |p| binder::move_node(p, &id, &parent, index));
+            judge(op, &r, &placement(&tree, &id, &parent))?;
+            let Ok(moved) = r else { return Ok(()) };
+            let back = native::apply(p, |p| binder::move_back(p, &id, was_parent.as_str(), was_index, &moved.roles_given));
+            judge(op, &back, &Expect::Land)?;
+            let after = p.tree();
+            prop_assert_eq!(after.parent(&id), Some(&was_parent), "back under its parent");
+            prop_assert_eq!(after.children(was_parent.as_str()).get(was_index).map(|c| c.0.clone()), Some(id.clone()));
+            // Every role is what it was, except a role-less node that counts after the
+            // move back (it takes one on entry, as before).
+            for (n, role) in roles_before {
+                let now = after.record(&n).and_then(|r| r.role.clone()).map(|r| r.0);
+                if role.is_some() || !after.included(&n) {
+                    prop_assert_eq!(now, role, "{}'s role after the Undo", n);
+                }
+            }
+            Ok(())
+        }
+        BinderOp::UndoDelete(n) => {
+            let Some(id) = pick(n, &live) else { return Ok(()) };
+            let (was_parent, _) = place(&id);
+            judge(op, &native::apply(p, |p| binder::delete(p, &id)), &Expect::Land)?;
+            judge(op, &native::apply(p, |p| binder::restore(p, &id)), &Expect::Land)?;
+            let after = p.tree();
+            prop_assert!(after.is_live(&id));
+            prop_assert_eq!(after.parent(&id), Some(&was_parent), "restored in place");
+            Ok(())
+        }
     }
 }
 
@@ -1862,9 +2009,9 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases(48)))]
 
     /// The binder's ops (P7c: nesting, cutting, excluding, roles, trash and restore,
-    /// level stacks) on two devices and the server, offline in between: every push
-    /// passes `check_push`, no op fails except with a refusal the binder words for the
-    /// author, every copy keeps the tree's invariants (`check_tree`: every node placed
+    /// level stacks and numbering, bodiless nodes and Add text, the Undo sequences) on
+    /// two devices and the server, offline in between: every push passes `check_push`,
+    /// every op lands or is refused exactly as its preconditions say, every copy keeps the tree's invariants (`check_tree`: every node placed
     /// once, no cycle, recovered nodes at the notes root and never included) after
     /// every step, and all three end on one tree, undone moves and recoveries included.
     #[test]
