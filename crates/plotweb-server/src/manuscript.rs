@@ -16,11 +16,16 @@
 //! container, a note moved into a manuscript) are read from the canonical store, owner
 //! checked, like any body: the legacy readers could not see them at all.
 //!
+//! A reader does not turn through sections but through **pages**: [`manuscript`] carries
+//! the manuscript's page settings beside its parts, and export, preview and beta links
+//! compose them with the one [`plotweb_common::tree::compose`] (see
+//! [`crate::beta_frozen::ReaderBook::pages`] and [`page`]).
+//!
 //! A book that is not cut over has no tree to walk: it is read through the legacy git
 //! path as before, each chapter a level-1 section.
 
 use plotweb_common::Chapter;
-use plotweb_common::tree::Section;
+use plotweb_common::tree::{FlowSection, Section};
 use plotweb_crdt::BookStructure;
 use plotweb_crdt::project::ManuscriptView;
 
@@ -144,12 +149,47 @@ pub struct Part {
     pub limit: i64,
 }
 
+impl Part {
+    /// This section as the page composition takes it.
+    pub fn flow(&self) -> FlowSection {
+        FlowSection {
+            id: self.chapter.id.as_str().into(),
+            ancestors: self.ancestors.iter().map(|a| a.as_str().into()).collect(),
+            heading: self.heading,
+        }
+    }
+}
+
+/// How a manuscript's readers see it in pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRules {
+    /// The level that starts a page ([`plotweb_common::tree::page_level`]).
+    pub page_level: usize,
+    /// Whether what flows inside a page shows its title.
+    pub show_titles: bool,
+}
+
+impl PageRules {
+    /// What a book with no tree reads by: every chapter a page.
+    const LEGACY: PageRules = PageRules { page_level: 1, show_titles: false };
+
+    fn of(view: &ManuscriptView) -> PageRules {
+        PageRules { page_level: view.page_level, show_titles: view.show_titles }
+    }
+}
+
 /// Every section of the book with its text, in reading order. A body that exists but
 /// cannot be read fails the whole read (never a blank section), as the chapter list does.
 pub async fn parts(state: &AppState, book_id: &str) -> Result<Vec<Part>, String> {
+    Ok(manuscript(state, book_id).await?.0)
+}
+
+/// [`parts`], with the rules their pages are composed by.
+pub async fn manuscript(state: &AppState, book_id: &str) -> Result<(Vec<Part>, PageRules), String> {
     let Some(read) = read(state, book_id).await else {
-        return legacy_parts(state, book_id).await;
+        return Ok((legacy_parts(state, book_id).await?, PageRules::LEGACY));
     };
+    let rules = PageRules::of(&read.view);
     let git = match state.live_git() {
         Some(git) => git.list_chapters(book_id).await.unwrap_or_default(),
         None => Vec::new(),
@@ -159,7 +199,78 @@ pub async fn parts(state: &AppState, book_id: &str) -> Result<Vec<Part>, String>
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
         out.push(build_part(state, book_id, &read, index, &section, git)?);
     }
-    Ok(out)
+    Ok((out, rules))
+}
+
+/// A page of a live book, with the text of its sections.
+pub struct PageParts {
+    pub kind: plotweb_common::tree::PageKind,
+    pub parts: Vec<Part>,
+    pub rules: PageRules,
+}
+
+/// What [`page`] found.
+pub enum PageRead {
+    Page(PageParts),
+    /// No such section.
+    Unknown,
+    /// A section `readable` keeps from this reader.
+    Closed,
+}
+
+/// The page section `id` is on, among the sections whose [`Part::limit`] is `readable`,
+/// reading no body but that page's.
+pub async fn page(
+    state: &AppState,
+    book_id: &str,
+    id: &str,
+    readable: impl Fn(i64) -> bool,
+) -> Result<PageRead, String> {
+    let Some(read) = read(state, book_id).await else {
+        // No tree: each chapter is a page.
+        let part = crate::routes::chapters::get_chapter_inner(state, book_id, id).await?.map(legacy_part);
+        return Ok(match part {
+            None => PageRead::Unknown,
+            Some(part) if !readable(part.limit) => PageRead::Closed,
+            Some(part) => PageRead::Page(PageParts {
+                kind: plotweb_common::tree::PageKind::Text,
+                parts: vec![part],
+                rules: PageRules::LEGACY,
+            }),
+        });
+    };
+    let sections = read.view.sections();
+    let Some(asked) = sections.iter().position(|s| s.id.as_str() == id) else {
+        return Ok(PageRead::Unknown);
+    };
+    // (its place in the manuscript, the section, what the composition needs of it)
+    let mut shown = Vec::new();
+    for (index, section) in sections.iter().enumerate() {
+        let flow = read.view.flow_section(section);
+        if readable(limit_of(&read, &flow)) {
+            shown.push((index, section, flow));
+        }
+    }
+    let Some(asked) = shown.iter().position(|(index, _, _)| *index == asked) else {
+        return Ok(PageRead::Closed);
+    };
+    let rules = PageRules::of(&read.view);
+    let flows: Vec<FlowSection> = shown.iter().map(|(_, _, flow)| flow.clone()).collect();
+    let page = plotweb_common::tree::compose(&flows, rules.page_level)
+        .into_iter()
+        .find(|p| p.sections.contains(&asked))
+        .ok_or_else(|| format!("book {book_id}: section {id} is on no page"))?;
+    let mut parts = Vec::new();
+    for (index, section, _) in &shown[page.sections.clone()] {
+        let git = match state.live_git() {
+            Some(git) if is_own_chapter_body(&read.view, section) => {
+                git.get_chapter(book_id, section.id.as_str()).await.ok()
+            }
+            _ => None,
+        };
+        parts.push(build_part(state, book_id, &read, *index, section, git)?);
+    }
+    Ok(PageRead::Page(PageParts { kind: page.kind, parts, rules }))
 }
 
 /// One section with its text, if `id` is a section of the book's manuscript.
@@ -237,23 +348,9 @@ fn build_part(
             updated_at: String::new(),
         },
     };
-    let ancestors: Vec<String> = view
-        .tree
-        .ancestry(id)
-        .into_iter()
-        .filter(|a| view.manuscript.as_ref() != Some(a))
-        .map(|a| a.0)
-        .collect();
-    let limit = if section.depth == 0 {
-        0
-    } else {
-        let top = ancestors.last().map(String::as_str).unwrap_or(id);
-        read.structure
-            .chapters
-            .iter()
-            .position(|(c, _)| c == top)
-            .map_or(i64::MAX, |i| i as i64)
-    };
+    let flow = view.flow_section(section);
+    let limit = limit_of(read, &flow);
+    let ancestors: Vec<String> = flow.ancestors.into_iter().map(|a| a.0).collect();
     Ok(Part {
         chapter,
         heading: section.heading,
@@ -263,6 +360,20 @@ fn build_part(
         ancestors,
         limit,
     })
+}
+
+/// What a reader's chapter limit counts a section as ([`Part::limit`]).
+fn limit_of(read: &Read, section: &FlowSection) -> i64 {
+    // Only the manuscript root's own body has no level.
+    if section.heading == 0 {
+        return 0;
+    }
+    let top = section.ancestors.last().unwrap_or(&section.id);
+    read.structure
+        .chapters
+        .iter()
+        .position(|(c, _)| c == top.as_str())
+        .map_or(i64::MAX, |i| i as i64)
 }
 
 fn legacy_part(chapter: Chapter) -> Part {

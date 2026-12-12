@@ -17,3 +17,6 @@ serde_json.workspace = true
 # Only for tests, to unzip DOCX/EPUB output and inspect the XML directly.
 # Version matches plotweb-import's existing choice.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Only for tests, to read every page of an EPUB as the XML it has to be.
+# Version matches plotweb-import's existing choice.
+quick-xml = "0.37"

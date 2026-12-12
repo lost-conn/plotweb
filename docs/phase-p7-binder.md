@@ -1265,3 +1265,149 @@ the default and full cutover suites were not rerun.
 **Left to P7d.** Turning the switch on for every book; deleting the old panes; front
 matter (the root's own body) editing; a "make it a note" action for aside passages;
 a placeholder inside a container's empty editor.
+
+## 10. Reader pages
+
+P5 gave readers a flat list of sections, so a Part › Chapter › Scene book read as one
+page per node: every scene its own contents entry, a part that says "This chapter is
+empty.", scene titles printed in exports. Readers now turn through **pages** composed
+from those sections.
+
+### 10.1 What the author decided
+
+1. A chapter reads as one piece: its own text, then its scenes in order, a scene break
+   between them.
+2. Scene titles are hidden from readers unless the manuscript's setting shows them.
+3. A part gets a title page, and the contents list groups its chapters under it.
+4. The author picks which level starts a page (by default the Chapter level), next to
+   the level stack.
+5. Preview, beta links (live and pinned) and exports follow the same rules. Feedback
+   stays on the scene it was written on; places and bookmarks are kept.
+
+### 10.2 The composition
+
+One pure module, `plotweb_common::tree::pages`, used by the server and the exports; the
+client draws what the server composed, with the types from the same module.
+`compose(sections, page_level)` cuts the included sections, in reading order, into
+consecutive runs. A section's level is `heading_level` (its role's place in the stack,
+else its depth):
+
+- **at** the page level: starts a text page (a chapter nested in a chapter too);
+- **above** it: a title page (title, then its own text if any);
+- **below** it: flows into the page of its nearest ancestor that is in the list. A scene
+  directly under a part therefore follows the part's title-page text. With no such
+  ancestor (a scene at the top of the manuscript) it is a page of its own, listed by its
+  title;
+- **reading order wins**: where another page came in between (a scene after a chapter
+  nested beside it, a part's scene after the part's chapters), the ancestor's page is over.
+  The section starts a page, listed by its title, and what else belongs to that ancestor
+  continues on it. Nothing ever joins a page it has no ancestor on;
+- the manuscript root's own body is a text page before everything.
+
+`page_level`: the chosen name while the stack has it; else the level named "Chapter" (any
+case); else the only level; else, if the deepest is Scene or Beat, the one above it; else
+the deepest.
+
+`openings` says what stands before each section of a page: nothing, a scene break, or its
+title. A break stands only between two pieces of text (never beside an empty body), and not
+where either side already has a horizontal rule at the join (`TextEdges`, read from the
+stored text). With titles shown, a title takes the break's place.
+
+A flat manuscript composes to a page a chapter (`is_plain`), and then nothing about pages
+is sent, frozen or printed: every surface is what it was.
+
+### 10.3 Settings
+
+`ManuscriptMeta::page_level` (a level's name) and `show_titles`, stored as `page_level` and
+`show_titles` in the manuscript's object of the project document, written only once they
+differ from the default. Ops: `binder::set_page_level` (refuses a name the stack does not
+have) and `set_show_titles`, each one change. A value of another type reads as the default.
+**No `CLIENT_SCHEMA` bump**: older builds read the fields they know and never rewrite the
+object, so the keys survive them; `check_push` looks at nodes, not at a manuscript's
+settings, and accepts them. Renaming the chosen level in the stack drops the choice back to
+the default.
+
+Checkpoints record neither the level stack nor these two, and a restore leaves all three as
+they are now.
+
+### 10.4 The wire
+
+Additive:
+
+- `BetaReaderView.pages`: `[{id, title, kind: "text"|"title", depth, sections: [id…]}]`, absent
+  when the book is plain. `chapters` stays the section list, and `…/chapters/{id}` still
+  serves a section alone, so a tab loaded before this deploy goes on as it was. (That list
+  carries scene titles even when the author hides them: hiding is presentation, not
+  secrecy.)
+- `GET /api/beta/{token}/pages/{section}` and, for the owner's Preview,
+  `GET /api/books/{id}/reader` and `…/reader/pages/{section}`: the page holding that section,
+  `{id, title, kind, sections: [{id, opening, title?, level, content}]}`. Both go through
+  `beta_frozen::live_page`/`reader_page`. A hidden title is not in it. 404 for what is not a
+  section, 403 past the link's limit. A live page reads only its own bodies.
+- A reader's limit is applied to each section (`Part::limit`) **before** composing, so
+  nothing about what lies beyond it can be in a page, a title or a count.
+- A pinned copy keeps `structure` (the page settings and each section's level and
+  ancestors) as they were when it was pinned; copies from before have none and read one
+  section a page, as their readers know them.
+
+### 10.5 Places, marks, feedback
+
+Everything stays keyed by **section**. The reader wraps each section's text, sanitised by
+itself, in its own element; marks are painted and selections resolved inside it. A selection
+that runs over a scene break is cut back to its first section, visibly, before the comment
+box opens. Quotes are found again by `pages/quote_match.rs` (host-tested, shared with the
+editor's jump to a comment). Marks are painted in a callback of their own, after the page is
+cut into screens, so nothing that goes wrong with one can cost the reader the page.
+
+Progress and bookmarks store the section at the top of the screen and the screen counted from
+where that section starts (`plotweb-web/src/pages/reader_place.rs`): the same fields as
+before, so an old value (a scene and its page when it stood alone) opens at that scene inside
+its chapter. The number depends on the layout it was counted in:
+
+- past the section's end on this one (it was read on a phone, this is a desktop), the place is
+  the section's **last** screen, never its start;
+- progress is saved when the reader goes somewhere (opens a page, turns one), and opening
+  saves the place asked for, not the screen it was clamped to. Laying the page out again (a
+  resize, a web font or a picture arriving late) saves nothing and comes back to the same
+  place, so a wider window and back is where they were. It counts the screens again, so the
+  last ones of a page that grew can be reached;
+- a page's first section starts where the page does, title included, so a part opens on its
+  title even where that fills the screen; and a reader on the screen with the title is at the
+  part, though a scene may start below it.
+
+**What is a chapter to read** is one rule (`plotweb_common::reader_chapters`), behind the
+numbers and the total in the contents, the folio's "CH 2 OF 9", and the dashboard's chapter
+and unread counts: every page, except a title page with other pages listed under it. That one
+is a heading. So a part holding only scenes is a chapter, numbered, and unread until it is
+opened (its text is on its title page); a book of nothing but parts has as many chapters as
+parts; and a part with nothing in it yet counts as an empty chapter always did. Text that a
+part with chapters has on its own title page does not count by itself.
+
+### 10.6 Export
+
+`ExportChapter::opening` says how a section opens. Markdown prints a break as `---`, DOCX as
+its centred `* * *`, EPUB as `<hr/>`, and EPUB writes a document a page with parts nesting
+chapters in the contents. Each is XML, so every void element (a picture's `<img>` above all)
+is closed and its attributes quoted (`coerce_void_elements_xhtml`): one left open would cost
+the whole chapter. Shown titles are headings at their own level. Choosing a top-level
+section still takes everything in it. Flat books are byte-identical
+(`crates/plotweb-export/tests/flat_golden.rs`, whose fixtures the exporter before this wrote).
+
+Markdown back through import: a flat book is as before. Import is flat and splits at `#` and
+`##`, so a Part › Chapter › Scene export comes back as one chapter per part and per chapter,
+with the scenes inside their chapter between breaks (with titles shown, under `###`). In a
+Chapter › Scene book hidden scenes now stay in their chapter; before, and still with titles
+shown, each came back as a chapter.
+
+### 10.7 Tests
+
+`tree::pages` unit tests (each rule) and `tree_props::pages_hold_every_section_once_in_order`
+(any tree, any limit: every section on exactly one page, in order, a scene with its chapter
+unless a page came in between, and what counts as a chapter);
+`project::binder` tests for the settings (stored only once chosen, garbage, older writers,
+convergence) and the binder proptest's two new ops; `plotweb-server/tests/reader_pages.rs`
+(preview, live and pinned links, limits, old pins, places, unread, flat responses, exports,
+restore); `plotweb-export/tests/epub_xml.rs` (chapters with pictures, read back with an XML
+parser); `reader_place` and `quote_match` unit tests; e2e `binder-reader-pages.spec.ts` and
+`binder-reader-places.spec.ts` (another width, a resize, a late font or picture, a comment on a
+line of dialogue, a part of scenes, a closed reader's listeners).

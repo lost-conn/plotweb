@@ -52,12 +52,14 @@ test("a nested scene is found by Find, shown in Preview and counted on the dashb
     page.locator(".find-panel .find-group").filter({ has: page.locator(".find-group-title", { hasText: "Undertow" }) }),
   ).toBeVisible({ timeout: 15_000 });
 
-  // Preview: the reader's contents list the scene, and it reads.
+  // Preview: the scene reads inside its chapter (`binder-reader-pages.spec.ts`).
   await page.goto(`/preview/${bookId}`);
   await expect(page.getByText("Preview", { exact: true }).first()).toBeVisible();
   const scene = await page.request.get(`/api/books/${bookId}/sections`);
   const sections = (await scene.json()) as { id: string; title: string; content: string }[];
   expect(sections.map((s) => s.title)).toEqual(["One", "Undertow", "Two"]);
   expect(sections[1].content).toContain(WORD);
-  await expect(page.locator("body")).toContainText("Undertow", { timeout: 15_000 });
+  await page.locator(".reader-topbar .rinch-action-icon").first().click();
+  await page.locator(".reader-chapter-item", { hasText: "One" }).click();
+  await expect(page.locator("#reader-content")).toContainText(WORD, { timeout: 15_000 });
 });

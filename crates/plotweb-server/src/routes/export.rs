@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
+use plotweb_common::tree::{self, FlowSection, Opening, TextEdges};
 use plotweb_export::{ExportChapter, ExportFormat, ExportInput, export};
 use serde::Deserialize;
 use serde_json::json;
@@ -25,8 +26,10 @@ pub struct ExportParams {
 /// GET /api/books/{book_id}/export?format=md&chapters=id1,id2
 ///
 /// Builds the manuscript in the requested format and returns it as a file
-/// download: the manuscript's included sections in reading order, each headed by
-/// its role's level (`crate::manuscript`).
+/// download: the manuscript's included sections in reading order (`crate::manuscript`),
+/// composed into the pages its beta readers turn through (`plotweb_common::tree::compose`):
+/// a page opens with a heading at its role's level, and what flows in it with a scene
+/// break or its title, as the author set.
 pub async fn export_book(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -89,7 +92,7 @@ pub async fn export_book(
 
     // The manuscript tree, walked title -> body -> children over included nodes only
     // (phase P, P5); a flat book's sections are exactly its chapter list.
-    let all = match crate::manuscript::parts(&state, &book_id).await {
+    let (all, rules) = match crate::manuscript::manuscript(&state, &book_id).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("export: failed to read the manuscript: {}", e);
@@ -115,19 +118,15 @@ pub async fn export_book(
         })
         .filter(|set: &HashSet<String>| !set.is_empty());
 
-    let chapters: Vec<ExportChapter> = all
+    let parts: Vec<crate::manuscript::Part> = all
         .into_iter()
         .filter(|part| {
             selected.as_ref().is_none_or(|set| {
                 set.contains(&part.chapter.id) || part.ancestors.iter().any(|a| set.contains(a))
             })
         })
-        .map(|part| ExportChapter {
-            title: part.chapter.title,
-            content: part.has_body.then_some(part.chapter.content),
-            level: part.heading.min(u8::MAX as usize) as u8,
-        })
         .collect();
+    let chapters = compose_export(parts, rules);
 
     if chapters.is_empty() {
         return (
@@ -176,6 +175,38 @@ pub async fn export_book(
         bytes,
     )
         .into_response()
+}
+
+/// The sections as the exporters print them, each told how it opens.
+fn compose_export(
+    parts: Vec<crate::manuscript::Part>,
+    rules: crate::manuscript::PageRules,
+) -> Vec<ExportChapter> {
+    let flows: Vec<FlowSection> = parts.iter().map(|p| p.flow()).collect();
+    let mut openings: Vec<(Opening, usize, bool)> = Vec::with_capacity(parts.len());
+    for page in tree::compose(&flows, rules.page_level) {
+        let on_page = &parts[page.sections.clone()];
+        let between = tree::openings(
+            on_page.iter().map(|p| (p.chapter.title.as_str(), TextEdges::of(&p.chapter.content))),
+            rules.show_titles,
+        );
+        openings.extend(between.into_iter().enumerate().map(|(i, o)| (o, page.depth, i == 0)));
+    }
+    parts
+        .into_iter()
+        .zip(openings)
+        .map(|(part, (opening, depth, starts_page))| ExportChapter {
+            title: part.chapter.title,
+            content: part.has_body.then_some(part.chapter.content),
+            level: part.heading.min(u8::MAX as usize) as u8,
+            opening: match (starts_page, opening) {
+                (true, _) => plotweb_export::Opening::Page { depth },
+                (false, Opening::Title) => plotweb_export::Opening::Title,
+                (false, Opening::Break) => plotweb_export::Opening::Break,
+                (false, Opening::Plain) => plotweb_export::Opening::Plain,
+            },
+        })
+        .collect()
 }
 
 /// Filesystem-safe ASCII slug for the download filename.

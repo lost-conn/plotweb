@@ -5,13 +5,14 @@ use rinch_core::Signal;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
     BetaBookmark, BetaChapterSummary, BetaFeedback, BetaReaderView, Book, Chapter,
-    CreateBetaFeedbackRequest, CreateBetaReplyRequest, CreateBookmarkRequest,
-    UpdateReadingProgressRequest,
+    CreateBetaFeedbackRequest, CreateBetaReplyRequest, CreateBookmarkRequest, ReaderPage,
+    ReaderPageContent, UpdateReadingProgressRequest, tree::PageKind,
 };
 
 use crate::api;
 use crate::fonts;
 use crate::pages::editor_utils;
+use crate::pages::reader_place::{self, Place, Span};
 use crate::router;
 use crate::store::{AppStore, Route};
 
@@ -194,6 +195,34 @@ const READER_CSS: &str = r#"
     width: 30%;
     margin: 32px auto;
 }
+
+/* A page is a chapter with its scenes, each in its own `.rd-section`; between them
+   stands a scene break or the scene's title (`reader_place::page_html`). Neither is
+   left alone at the foot of a screen. */
+.reader-content hr.rd-break, .reader-content .rd-scene-title { break-after: avoid; }
+.reader-content h2.rd-scene-title { font-size: 1.3em; }
+.reader-content h3.rd-scene-title, .reader-content h4.rd-scene-title,
+.reader-content h5.rd-scene-title, .reader-content h6.rd-scene-title { font-size: 1.1em; }
+.reader-content .rd-scene-title {
+    font-family: var(--pw-font-display);
+    font-weight: 400;
+    line-height: 1.2;
+    margin: 32px 0 18px;
+}
+
+/* A part's title page: the title, then the part's own text if it has any. */
+.reader-content .rd-title-page {
+    padding: 96px 0 32px;
+    text-align: center;
+    break-inside: avoid;
+}
+.reader-content .rd-title-page h1 { margin: 0; overflow-wrap: anywhere; }
+/* On a short screen (a phone on its side) the space above could leave a long title no
+   room, and it would go to the next screen, after a blank one. */
+@media (max-height: 560px) {
+    .reader-content .rd-title-page { padding: 0 0 16px; }
+}
+
 .reader-content strong { font-weight: 700; }
 .reader-content em { font-style: italic; }
 
@@ -420,6 +449,15 @@ const READER_CSS: &str = r#"
     min-width: 20px;
 }
 
+/* A part: the heading its chapters are listed under. */
+.reader-chapter-item.part {
+    margin-top: var(--pw-space-xs);
+    font-family: var(--pw-font-display);
+    color: var(--rinch-color-dimmed);
+}
+
+.reader-chapter-item.part.active { color: var(--rinch-color-teal-4); font-weight: 400; }
+
 /* Bookmarks + the reader's own notes share the footer of the contents panel. */
 .reader-contents-footer {
     border-top: 1px solid var(--pw-hairline);
@@ -608,6 +646,33 @@ fn measure_and_style() -> i32 {
     (((sw - pad) / stride) - 0.01).ceil().max(1.0) as i32
 }
 
+/// The screens each section of the open page is on. The wrappers and their container
+/// move together under the page-turn transform, so the difference is the layout.
+#[cfg(target_arch = "wasm32")]
+fn section_spans() -> Vec<Span> {
+    let Some(el) = reader_content_el() else { return Vec::new() };
+    let vw = el.client_width() as f64;
+    let pad = side_pad(vw);
+    let stride = (vw - pad).max(1.0);
+    let origin = el.get_bounding_client_rect().left() + pad;
+    section_els(&el)
+        .iter()
+        .map(|section| {
+            // One box around all of the section's columns.
+            let rect = section.get_bounding_client_rect();
+            let first = ((rect.left() - origin) / stride).round().max(0.0) as i32;
+            let last = ((rect.right() - origin) / stride - 0.01).ceil().max(1.0) as i32 - 1;
+            Span { first, last: last.max(first), empty: rect.height() <= 0.5 }
+        })
+        .collect()
+}
+
+/// The `.rd-section` wrappers of the open page, in order.
+fn section_els(root: &web_sys::Element) -> Vec<web_sys::Element> {
+    let Ok(list) = root.query_selector_all(".rd-section") else { return Vec::new() };
+    (0..list.length()).filter_map(|i| list.item(i)?.dyn_into().ok()).collect()
+}
+
 /// Translate the columns element so `page` is the visible page.
 fn apply_page_transform(page: i32) {
     if let Some(el) = reader_content_el() {
@@ -620,6 +685,16 @@ fn apply_page_transform(page: i32) {
     }
 }
 
+/// Run `f` in a browser callback of its own, `ms` from now. It may outlive the page.
+#[cfg(target_arch = "wasm32")]
+fn later(ms: i32, f: impl FnOnce() + 'static) {
+    let closure = wasm_bindgen::closure::Closure::once(f);
+    if let Some(w) = crate::platform::window() {
+        w.set_timeout_with_callback_and_timeout_and_arguments_0(closure.as_ref().unchecked_ref(), ms).ok();
+    }
+    closure.forget();
+}
+
 /// The reader state the desktop pager reads and writes (all `Copy` handles).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
@@ -628,12 +703,14 @@ struct NativePager {
     page_ranges: Signal<Vec<(f64, f64)>>,
     total_pages: Signal<i32>,
     current_page: Signal<i32>,
+    current_chapter: Signal<Option<ReaderPageContent>>,
+    spans: Signal<Vec<Span>>,
     pager_generation: Signal<u32>,
 }
 
 /// Desktop pagination: once rinch has laid out `#reader-content`, cut its single
-/// column into pages (`reader_pager::page_ranges`), show `target_page` (clamped)
-/// and report it to `on_placed`.
+/// column into pages (`reader_pager::page_ranges`), show the one `target` is on and
+/// call `on_placed`.
 ///
 /// Layout is not synchronous natively — a style or content change shows in
 /// geometry only after the next layout pass (`NodeHandle::layout_pending`) — so
@@ -646,8 +723,8 @@ struct NativePager {
 fn native_repaginate(
     pager: NativePager,
     generation: u32,
-    target_page: i32,
-    on_placed: impl Fn(i32) + Copy + 'static,
+    target: Place,
+    on_placed: impl Fn(&Place) + Copy + 'static,
     attempt: u32,
 ) {
     use crate::pages::reader_pager;
@@ -661,7 +738,7 @@ fn native_repaginate(
         let Some(Some(el)) = pager.content_el.try_get() else { return };
         let retry = || {
             if attempt < MAX_WAITS {
-                native_repaginate(pager, generation, target_page, on_placed, attempt + 1);
+                native_repaginate(pager, generation, target.clone(), on_placed, attempt + 1);
             }
         };
         let Some(frame) = el.parent_node() else { return };
@@ -683,12 +760,17 @@ fn native_repaginate(
         }
         let ranges = reader_pager::page_ranges(&reader_pager::flow_blocks(&el), page_h);
         let total = ranges.len() as i32;
-        let page = target_page.clamp(0, total - 1);
+        let spans = reader_pager::section_spans(&el, &ranges);
+        let page = match pager.current_chapter.get() {
+            Some(open) => reader_place::screen_of(&target, &open, &spans, total),
+            None => 0,
+        };
         reader_pager::show_page(&el, ranges[page as usize]);
         pager.page_ranges.set(ranges);
+        pager.spans.set(spans);
         pager.total_pages.set(total);
         pager.current_page.set(page);
-        on_placed(page);
+        on_placed(&target);
     });
 }
 
@@ -740,30 +822,61 @@ fn selection_is_empty() -> bool {
         .unwrap_or(true)
 }
 
-/// The id of the chapter `delta` positions from the active one in reading order
-/// (`-1` = previous, `+1` = next), or `None` at the ends. Lets paging past a
-/// chapter boundary flip into the adjacent chapter.
+/// The id of the page `delta` positions from the open one in reading order (`-1` =
+/// previous, `+1` = next), or `None` at the ends. Lets turning past the end of a
+/// chapter flip into the next one.
 fn adjacent_chapter_id(
-    view_data: Signal<Option<BetaReaderView>>,
+    pages: Memo<Vec<ReaderPage>>,
     active_chapter_id: Signal<Option<String>>,
     delta: i32,
 ) -> Option<String> {
-    let view = view_data.get()?;
+    let pages = pages.get();
     let current = active_chapter_id.get()?;
-    let idx = view.chapters.iter().position(|c| c.id == current)?;
-    let target = idx as i32 + delta;
-    if target < 0 || target as usize >= view.chapters.len() {
-        return None;
+    let at = pages.iter().position(|p| p.id == current)?;
+    let target = usize::try_from(at as i32 + delta).ok()?;
+    pages.get(target).map(|p| p.id.clone())
+}
+
+/// The part of a selection that lies in one section: the first, in reading order, with
+/// any text selected. A quote can only be found again inside the section its comment
+/// names, so a selection running over a scene break keeps its first part and drops the
+/// rest. Returns the section's index on the page, the range and whether it was cut, or
+/// `None` when nothing but a title or a break is selected.
+fn selection_in_section(
+    root: &web_sys::Element,
+    range: &web_sys::Range,
+) -> Option<(usize, web_sys::Range, bool)> {
+    for (i, section) in section_els(root).into_iter().enumerate() {
+        if !range.intersects_node(&section).unwrap_or(false) {
+            continue;
+        }
+        let whole = section.owner_document()?.create_range().ok()?;
+        whole.select_node_contents(&section).ok()?;
+        let part = range.clone_range();
+        let mut clipped = false;
+        // Where the selection starts before the section, or ends after it, the
+        // section's own edge takes its place.
+        if part.compare_boundary_points(web_sys::Range::START_TO_START, &whole).ok()? < 0 {
+            part.set_start(&whole.start_container().ok()?, whole.start_offset().ok()?).ok()?;
+            clipped = true;
+        }
+        if part.compare_boundary_points(web_sys::Range::END_TO_END, &whole).ok()? > 0 {
+            part.set_end(&whole.end_container().ok()?, whole.end_offset().ok()?).ok()?;
+            clipped = true;
+        }
+        if !String::from(part.to_string()).trim().is_empty() {
+            return Some((i, part, clipped));
+        }
     }
-    Some(view.chapters[target as usize].id.clone())
+    None
 }
 
 // ── Inline feedback marks ───────────────────────────────────────────────────
 //
 // Existing feedback surfaces as a `.rd-mark` underline in the prose rather
-// than a card in a rail (the rail is gone). After a chapter's HTML is
-// injected, `apply_feedback_marks` walks `#reader-content`'s text nodes once
-// per feedback item, finds `selected_text` (disambiguated by `context_block`
+// than a card in a rail (the rail is gone). After a page's HTML is
+// injected, `feedback_marks::apply` walks each section's text nodes once
+// per feedback item left on that section, finds `selected_text` (disambiguated by `context_block`
 // when it recurs), and wraps the match in a `<mark class="rd-mark">` wired to
 // `on_mark_click`. This is a leaner cousin of `scroll_to_text_in_editor`
 // (`pages/book/panes/editor.rs`): that function scrolls to *one* target and
@@ -774,69 +887,8 @@ fn adjacent_chapter_id(
 // Web-only: there is no DOM to walk on native.
 #[cfg(target_arch = "wasm32")]
 mod feedback_marks {
+    use crate::pages::quote_match::{byte_offset_to_node, find_quote, utf8_byte_to_utf16};
     use wasm_bindgen::JsCast;
-
-    /// Collapse runs of whitespace into a single space and trim (mirrors the
-    /// editor's copy in `book/panes/editor.rs` — kept local rather than shared
-    /// across a module boundary for two call sites with different node-walk
-    /// needs).
-    fn normalize_whitespace(s: &str) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut last_was_space = true;
-        for c in s.chars() {
-            if c.is_whitespace() {
-                if !last_was_space {
-                    result.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                result.push(c);
-                last_was_space = false;
-            }
-        }
-        if result.ends_with(' ') {
-            result.pop();
-        }
-        result
-    }
-
-    fn utf8_byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
-        let clamped = byte_offset.min(text.len());
-        text[..clamped].encode_utf16().count() as u32
-    }
-
-    /// Like `normalize_whitespace`, but also returns a mapping from each byte
-    /// offset in the normalized output back to the corresponding byte offset in
-    /// the original input — needed because matches are found in normalized text
-    /// but `wrap_range` must operate on offsets into the raw DOM-collected text.
-    fn normalize_whitespace_map(s: &str) -> (String, Vec<usize>) {
-        let mut result = String::with_capacity(s.len());
-        let mut mapping = Vec::with_capacity(s.len());
-        let mut last_was_space = true;
-        for (byte_idx, c) in s.char_indices() {
-            if c.is_whitespace() {
-                if !last_was_space {
-                    mapping.push(byte_idx);
-                    result.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                let start = result.len();
-                result.push(c);
-                let added = result.len() - start;
-                for i in 0..added {
-                    mapping.push(byte_idx + i);
-                }
-                last_was_space = false;
-            }
-        }
-        if result.ends_with(' ') {
-            result.pop();
-            mapping.pop();
-        }
-        mapping.push(s.len());
-        (result, mapping)
-    }
 
     /// Recursively collect text nodes under `node`, inserting a space at
     /// block-element boundaries (so cross-paragraph quotes still match) and
@@ -877,71 +929,9 @@ mod feedback_marks {
         }
     }
 
-    fn byte_offset_to_node(node_offsets: &[(usize, usize)], byte_offset: usize) -> Option<(usize, usize)> {
-        node_offsets
-            .iter()
-            .position(|&(start, end)| byte_offset >= start && byte_offset <= end)
-            .map(|i| (i, byte_offset - node_offsets[i].0))
-    }
-
-    /// Find the best-matching byte range for `needle` (normalized) in `haystack`
-    /// (already normalized), disambiguating multiple hits with `context`. Mirrors
-    /// the editor's disambiguation but without the fuzzy-prefix fallback — a
-    /// feedback quote that no longer appears verbatim (the author edited the
-    /// prose) simply isn't marked, rather than guessing at a partial match.
-    fn find_best_match(haystack: &str, needle: &str, context: &str) -> Option<(usize, usize)> {
-        if needle.is_empty() {
-            return None;
-        }
-        let mut matches = Vec::new();
-        let mut search_start = 0;
-        while let Some(pos) = haystack[search_start..].find(needle) {
-            matches.push(search_start + pos);
-            search_start += pos + 1;
-        }
-        if matches.is_empty() {
-            return None;
-        }
-        let best = if matches.len() == 1 || context.is_empty() {
-            matches[0]
-        } else {
-            *matches.iter().min_by_key(|&&pos| {
-                let ctx_start = pos.saturating_sub(context.len());
-                let ctx_end = (pos + needle.len() + context.len()).min(haystack.len());
-                let surrounding = &haystack[ctx_start..ctx_end];
-                let overlap = longest_common_substring(surrounding, context);
-                context.len().saturating_sub(overlap)
-            }).unwrap()
-        };
-        Some((best, best + needle.len()))
-    }
-
-    fn longest_common_substring(a: &str, b: &str) -> usize {
-        let a_bytes = a.as_bytes();
-        let b_bytes = b.as_bytes();
-        let mut max_len = 0;
-        let mut prev = vec![0usize; b_bytes.len() + 1];
-        let mut curr = vec![0usize; b_bytes.len() + 1];
-        for i in 1..=a_bytes.len() {
-            for j in 1..=b_bytes.len() {
-                if a_bytes[i - 1] == b_bytes[j - 1] {
-                    curr[j] = prev[j - 1] + 1;
-                    max_len = max_len.max(curr[j]);
-                } else {
-                    curr[j] = 0;
-                }
-            }
-            std::mem::swap(&mut prev, &mut curr);
-            curr.iter_mut().for_each(|v| *v = 0);
-        }
-        max_len
-    }
-
     /// Wrap the byte range `[start, end)` of the raw text collected by
-    /// `collect_text_nodes` (i.e. offsets into `full_text`/`node_offsets`, not
-    /// the whitespace-normalized text matches are found against — callers map
-    /// back first) in one or more `<mark class="rd-mark" data-feedback-id>`
-    /// elements inside the live DOM. A quote spanning multiple text nodes (e.g.
+    /// `collect_text_nodes` (offsets into `full_text`/`node_offsets`) in one or more
+    /// `<mark class="rd-mark" data-feedback-id>` elements inside the live DOM. A quote spanning multiple text nodes (e.g.
     /// crossing inline `<em>`/`<strong>` boundaries) gets one mark per covered
     /// node, all sharing the same id; the first is returned for the caller to
     /// attach a click listener / read a bounding rect from.
@@ -998,18 +988,18 @@ mod feedback_marks {
         first_mark
     }
 
-    /// Wrap each feedback item's quoted text in `#reader-content` with a
-    /// clickable `<mark class="rd-mark" data-feedback-id="...">`, invoking
+    /// Wrap each feedback item's quoted text inside `root` (the section it was left
+    /// on) with a clickable `<mark class="rd-mark" data-feedback-id="...">`, invoking
     /// `on_click(feedback_id, mark_element)` when one is clicked. Call after
     /// every fresh `set_inner_html` of the chapter content (a chapter switch
     /// replaces the whole subtree, so previous marks don't need explicit
     /// teardown — they're discarded with the old HTML).
     pub fn apply(
+        root: &web_sys::Element,
         feedback: &[plotweb_common::BetaFeedback],
         on_click: impl Fn(String, web_sys::Element) + 'static + Copy,
     ) {
         let Some(doc) = crate::platform::window().and_then(|w| w.document()) else { return };
-        let Some(root) = doc.query_selector("#reader-content").ok().flatten() else { return };
 
         for fb in feedback {
             if fb.selected_text.trim().is_empty() {
@@ -1023,17 +1013,10 @@ mod feedback_marks {
             let mut node_offsets = Vec::new();
             collect_text_nodes(&root.clone().into(), &mut text_nodes, &mut full_text, &mut node_offsets);
 
-            // Matches are found in whitespace-normalized text; map the match back
-            // to raw byte offsets (into `full_text`, which `node_offsets` indexes)
-            // via `norm_to_raw` before wrapping.
-            let (norm_text, norm_to_raw) = normalize_whitespace_map(&full_text);
-            let norm_needle = normalize_whitespace(&fb.selected_text);
-            let norm_context = normalize_whitespace(&fb.context_block);
-            let Some((norm_start, norm_end)) = find_best_match(&norm_text, &norm_needle, &norm_context) else {
+            // A quote that no longer appears (the author edited the prose) is not marked.
+            let Some((start, end)) = find_quote(&full_text, &fb.selected_text, &fb.context_block) else {
                 continue;
             };
-            let start = norm_to_raw[norm_start];
-            let end = if norm_end < norm_to_raw.len() { norm_to_raw[norm_end] } else { full_text.len() };
 
             let fb_id = fb.id.clone();
             if let Some(mark) = wrap_range(&doc, &text_nodes, &node_offsets, start, end, &fb_id) {
@@ -1120,11 +1103,12 @@ where
     }
 }
 
+/// One entry of the contents: a chapter with its number, or a part as the heading its
+/// chapters are listed under (it opens the part's title page).
 fn reader_chapter_item<F, FO>(
     __scope: &mut RenderScope,
-    ch_id: String,
-    ch_title: String,
-    ch_sort: i64,
+    page: ReaderPage,
+    number: Option<usize>,
     active_chapter_id: Signal<Option<String>>,
     load_chapter: F,
 ) -> NodeHandle
@@ -1132,22 +1116,32 @@ where
     F: Fn(String) -> FO + 'static + Copy,
     FO: Fn() + 'static,
 {
-    let cid = std::rc::Rc::new(ch_id.clone());
+    let cid = page.id.clone();
+    let class = match page.kind {
+        PageKind::Title => "reader-chapter-item part",
+        PageKind::Text => "reader-chapter-item",
+    };
+    // Chapters line up with their part's title; only deeper nesting steps in.
+    let indent = page.depth.saturating_sub((page.kind == PageKind::Text) as usize).min(4) * 14;
+    let style =
+        if indent > 0 { format!("padding-left: calc(var(--pw-space-md) + {indent}px);") } else { String::new() };
+    let has_number = number.is_some();
+    let number = number.map(|n| format!("{n}.")).unwrap_or_default();
     rsx! {
         div {
             class: {
-                let cid = cid.clone();
                 move || if active_chapter_id.get().as_deref() == Some(cid.as_str()) {
-                    "reader-chapter-item active"
+                    format!("{class} active")
                 } else {
-                    "reader-chapter-item"
+                    class.to_string()
                 }
             },
-            onclick: load_chapter(ch_id),
-            span { class: "reader-chapter-num",
-                {format!("{}.", ch_sort + 1)}
+            style: style,
+            onclick: load_chapter(page.id.clone()),
+            if has_number {
+                span { class: "reader-chapter-num", {number.clone()} }
             }
-            {ch_title}
+            {page.title.clone()}
         }
     }
 }
@@ -1247,6 +1241,63 @@ pub fn reader_preview_page(book_id: String) -> NodeHandle {
     reader_body(__scope, ReaderSource::AuthorPreview(book_id))
 }
 
+/// The section the reader is in and the screen counted from its start: what reading
+/// progress and bookmarks keep ([`reader_place`]).
+fn here(
+    open: Signal<Option<ReaderPageContent>>,
+    spans: Signal<Vec<Span>>,
+    screen: Signal<i32>,
+) -> Option<(String, i32)> {
+    match reader_place::place_at(screen.try_get()?, &open.try_get()??, &spans.try_get()?)? {
+        Place::Section { section, screen } => Some((section, screen)),
+        Place::End => None,
+    }
+}
+
+/// The preview from a server older than `/reader`: the book and its sections, each a
+/// page of its own.
+fn load_preview_from_lists(
+    book_id: String,
+    view_data: Signal<Option<BetaReaderView>>,
+    error_msg: Signal<Option<String>>,
+) {
+    api::get::<Book>(&format!("/api/books/{book_id}"), move |book| {
+        // A binder book (P7c) previews its included sections, nested scenes too.
+        let list = if book.as_ref().is_ok_and(|b| b.binder == Some(true)) { "sections" } else { "chapters" };
+        api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/{list}"), move |chapters| {
+            match (book, chapters) {
+                (Ok(book), Ok(chs)) => {
+                    if let Some(fs) = &book.font_settings {
+                        fonts::load_book_fonts(fs);
+                    }
+                    let mut summaries: Vec<BetaChapterSummary> = chs
+                        .iter()
+                        .map(|c| BetaChapterSummary {
+                            id: c.id.clone(),
+                            title: c.title.clone(),
+                            sort_order: c.sort_order,
+                        })
+                        .collect();
+                    summaries.sort_by_key(|s| s.sort_order);
+                    view_data.set(Some(BetaReaderView {
+                        book_title: book.title.clone(),
+                        book_description: book.description.clone(),
+                        reader_name: "Preview".to_string(),
+                        chapters: summaries,
+                        font_settings: book.font_settings.clone(),
+                        cover_image: book.cover_image.clone(),
+                        last_chapter_id: None,
+                        last_page: 0,
+                        bookmarks: Vec::new(),
+                        pages: None,
+                    }));
+                }
+                (Err(e), _) | (_, Err(e)) => error_msg.set(Some(e.message)),
+            }
+        });
+    });
+}
+
 /// Shared reader implementation for both beta readers and author preview.
 fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -1260,8 +1311,17 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let book_id_signal = Signal::new(book_id.clone());
 
     let view_data: Signal<Option<BetaReaderView>> = Signal::new(None);
-    let current_chapter: Signal<Option<Chapter>> = Signal::new(None);
+    // What the reader turns through: chapters with their scenes, parts' title pages.
+    let pages: Memo<Vec<ReaderPage>> =
+        Memo::new(move || view_data.get().as_ref().map(reader_place::pages_of).unwrap_or_default());
+    // The open page. It keeps the name of what it nearly always is, and of what it
+    // always was: a chapter.
+    let current_chapter: Signal<Option<ReaderPageContent>> = Signal::new(None);
     let active_chapter_id: Signal<Option<String>> = Signal::new(None);
+    // The screens each of its sections is on, as last laid out, and the place last
+    // gone to: what a re-flow (a resize, an image arriving) comes back to.
+    let spans: Signal<Vec<Span>> = Signal::new(Vec::new());
+    let place: Signal<Option<Place>> = Signal::new(None);
     let feedback_list: Signal<Vec<BetaFeedback>> = Signal::new(Vec::new());
     let bookmarks: Signal<Vec<BetaBookmark>> = Signal::new(Vec::new());
     // Contents panel: chapters + this reader's own notes, opened on demand from
@@ -1299,6 +1359,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // separate "flipped" signal to read at render time.
     let tooltip_visible: Signal<bool> = Signal::new(false);
     let tooltip_selected_text: Signal<String> = Signal::new(String::new());
+    // The section the selection is in, which is what the comment is left on.
+    let tooltip_section: Signal<Option<String>> = Signal::new(None);
     let tooltip_context: Signal<String> = Signal::new(String::new());
     let tooltip_comment: Signal<String> = Signal::new(String::new());
     let popover_feedback_id: Signal<Option<String>> = Signal::new(None);
@@ -1313,7 +1375,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         Signal::new(std::collections::HashMap::new());
 
     // ── Auto last-page: persist reading position, debounced (beta only) ──────
-    let save_progress = move |chapter_id: String, page: i32| {
+    // Called when the reader goes somewhere (opens a page, turns one), never because the
+    // page was laid out again: a wider window or a late font has fewer screens, and where
+    // it clamps them to is not where they stopped reading.
+    let save_progress = move |(chapter_id, page): (String, i32)| {
         if is_preview {
             return;
         }
@@ -1352,35 +1417,56 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // the single column vertically instead — `native_repaginate` waits for
     // rinch to lay the chapter out, then cuts it into page-tall slices between
     // lines (`reader_pager`).
-    let repaginate = move |target_page: i32| {
-        let _ = target_page;
+    // `opened`: the reader came here, rather than the page being laid out again.
+    let repaginate = move |target: Place, opened: bool| {
+        place.set(Some(target.clone()));
+        let on_placed = move |target: &Place| {
+            if !opened {
+                return;
+            }
+            // The place they asked for, even when this layout has no such screen.
+            let reached = match target {
+                Place::Section { section, screen } => Some((section.clone(), *screen)),
+                Place::End => here(current_chapter, spans, current_page),
+            };
+            if let Some(reached) = reached {
+                save_progress(reached);
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
         {
             let generation = pager_generation.get().wrapping_add(1);
             pager_generation.set(generation);
-            let on_placed = move |page: i32| {
-                if let Some(cid) = active_chapter_id.get() {
-                    save_progress(cid, page);
-                }
-            };
             native_repaginate(
-                NativePager { content_el, page_ranges, total_pages, current_page, pager_generation },
+                NativePager {
+                    content_el,
+                    page_ranges,
+                    total_pages,
+                    current_page,
+                    current_chapter,
+                    spans,
+                    pager_generation,
+                },
                 generation,
-                target_page,
+                target,
                 on_placed,
                 0,
             );
         }
         crate::web_only! {
             let closure = wasm_bindgen::closure::Closure::once(move || {
+                let Some(open) = current_chapter.try_get() else { return }; // the reader left
                 let total = measure_and_style();
                 total_pages.set(total);
-                let clamped = target_page.max(0).min((total - 1).max(0));
-                current_page.set(clamped);
-                apply_page_transform(clamped);
-                if let Some(cid) = active_chapter_id.get() {
-                    save_progress(cid, clamped);
-                }
+                let laid_out = section_spans();
+                let screen = match open {
+                    Some(open) => reader_place::screen_of(&target, &open, &laid_out, total),
+                    None => 0,
+                };
+                spans.set(laid_out);
+                current_page.set(screen);
+                apply_page_transform(screen);
+                on_placed(&target);
             });
             if let Some(w) = crate::platform::window() {
                 w.request_animation_frame(closure.as_ref().unchecked_ref()).ok();
@@ -1389,7 +1475,14 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         }
     };
 
-    // ── Open a chapter, optionally resuming at `target_page` ─────────────────
+    // Lay the page out again where the reader is (a resize, a font or an image arriving).
+    let reflow = move || {
+        // `try_get`: the listeners and timers that call this outlive the page.
+        if let Some(Some(target)) = place.try_get() {
+            repaginate(target, false);
+        }
+    };
+
     // ── Open the popover for an existing feedback item, anchored to its mark ──
     // Shared by the click handler `feedback_marks::apply` attaches to each
     // `.rd-mark` (web-only — marks only exist once there's a DOM to click in).
@@ -1424,118 +1517,120 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // itself as dead.
     let _ = &open_feedback_popover;
 
-    // ── Open a chapter, optionally resuming at `target_page` ─────────────────
-    let open_chapter = move |chapter_id: String, target_page: i32| {
-        active_chapter_id.set(Some(chapter_id.clone()));
+    // Wrap the open page's feedback quotes in clickable marks, each inside the
+    // section it was left on, where its quote is.
+    // Web-only: natively there is no DOM to wrap marks into.
+    let mark_feedback = move || {
+        if is_preview {
+            return;
+        }
+        crate::web_only! {
+            // `try_get`: the feedback socket can outlive the page.
+            let (Some(Some(open)), Some(root)) = (current_chapter.try_get(), reader_content_el()) else { return };
+            let all = feedback_list.get();
+            for (section, el) in open.sections.iter().zip(section_els(&root)) {
+                let left_here: Vec<BetaFeedback> =
+                    all.iter().filter(|f| f.chapter_id == section.id).cloned().collect();
+                feedback_marks::apply(&el, &left_here, open_feedback_popover);
+            }
+        }
+    };
+
+    // ── Open the page holding a section, at `target` ─────────────────────────
+    let open_page = move |section: String, target: Place| {
+        // A section that is on no page (cut from the book since a bookmark was made)
+        // opens nothing.
+        // `try_get`: the view this resumes from can arrive after the reader left.
+        let Some(cid) = pages
+            .try_get()
+            .and_then(|pages| reader_place::page_holding(&pages, &section).map(|p| p.id.clone()))
+        else {
+            return;
+        };
+        active_chapter_id.set(Some(cid.clone()));
         tooltip_visible.set(false);
         popover_feedback_id.set(None);
         contents_open.set(false);
         current_page.set(0);
         total_pages.set(1);
-        let cid = chapter_id.clone();
-        let url = if is_preview {
-            format!("/api/books/{}/chapters/{}", book_id_signal.get(), cid)
+        let base = if is_preview {
+            format!("/api/books/{}", book_id_signal.get())
         } else {
-            format!("/api/beta/{}/chapters/{}", token_signal.get(), cid)
+            format!("/api/beta/{}", token_signal.get())
         };
-        api::get::<Chapter>(&url, move |result| {
-            if let Ok(ch) = result {
-                // Guard: a newer chapter may have been selected while this
-                // request was in flight. Don't inject stale content.
-                if active_chapter_id.get().as_deref() != Some(cid.as_str()) {
-                    return;
-                }
-                current_chapter.set(Some(ch.clone()));
-                let content_html = if ch.content.is_empty() {
-                    "<p><em>This chapter is empty.</em></p>".to_string()
-                } else {
-                    editor_utils::content_to_display_html(&ch.content)
-                };
-                // `current_chapter.set` above queues the render of the branch that
-                // owns `#reader-content`: in current rinch a callback
-                // is a batch, so effects run at its end, not on `set`. Flush them
-                // here so the branch publishes its handle before we read it — the
-                // first open of a chapter otherwise finds `content_el` still `None`
-                // and leaves the reader blank. The stale-chapter guard above already
-                // ran in this same callback, so no second guard is needed.
-                rinch_core::reactive::flush_pending_effects();
-                if let Some(el) = content_el.get() {
-                    el.set_inner_html(&editor_utils::sanitize_html(&content_html));
-                    // Wrap this chapter's feedback quotes in clickable marks
-                    // before measuring columns, so pagination accounts for the
-                    // final DOM (the wrap only changes text-node boundaries,
-                    // not visible layout, but keeping the order avoids any
-                    // doubt about it). Beta-only: preview has no feedback.
-                    if !is_preview {
-                        crate::web_only! {
-                            let cid_for_marks = cid.clone();
-                            let marks_for: Vec<BetaFeedback> = feedback_list.get()
-                                .into_iter()
-                                .filter(|f| f.chapter_id == cid_for_marks)
-                                .collect();
-                            feedback_marks::apply(&marks_for, open_feedback_popover);
-                        }
-                    }
-                    repaginate(target_page);
-                    // A second pass catches late reflow (e.g. images loading).
-                    // Web-only: native `repaginate` already waits for layout
-                    // itself (`native_repaginate`).
-                    crate::web_only! {
-                        let closure = wasm_bindgen::closure::Closure::once(move || {
-                            repaginate(current_page.get());
-                        });
-                        if let Some(w) = crate::platform::window() {
-                            w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                closure.as_ref().unchecked_ref(),
-                                250,
-                            ).ok();
-                        }
-                        closure.forget();
-                    }
-                }
+        let guard = cid.clone();
+        let show = move |open: ReaderPageContent| {
+            // Guard: a newer page may have been selected while this request was in
+            // flight (or the reader left). Don't inject stale content.
+            if active_chapter_id.try_get().flatten().as_deref() != Some(guard.as_str()) {
+                return;
             }
-        });
+            // Each section is sanitised by itself, so nothing in one can reach out of
+            // its wrapper; what is added around them is ours.
+            let html = reader_place::page_html(&open, |content| {
+                editor_utils::sanitize_html(&editor_utils::content_to_display_html(content))
+            });
+            current_chapter.set(Some(open));
+            // `current_chapter.set` above queues the render of the branch that
+            // owns `#reader-content`: in current rinch a callback
+            // is a batch, so effects run at its end, not on `set`. Flush them
+            // here so the branch publishes its handle before we read it — the
+            // first open of a chapter otherwise finds `content_el` still `None`
+            // and leaves the reader blank. The stale-chapter guard above already
+            // ran in this same callback, so no second guard is needed.
+            rinch_core::reactive::flush_pending_effects();
+            let Some(el) = content_el.get() else { return };
+            el.set_inner_html(&html);
+            repaginate(target.clone(), true);
+            // Marks in a callback of their own: whatever goes wrong painting one cannot
+            // take the pagination with it. A mark only underlines, so the page measures
+            // the same with and without.
+            #[cfg(target_arch = "wasm32")]
+            later(0, mark_feedback);
+            // A second pass catches late reflow. Web-only: native `repaginate` already
+            // waits for layout itself.
+            #[cfg(target_arch = "wasm32")]
+            later(250, reflow);
+        };
+        if view_data.get().is_some_and(|v| v.pages.is_some()) {
+            let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
+            api::get::<ReaderPageContent>(&url, move |result| {
+                if let Ok(open) = result {
+                    show(open);
+                }
+            });
+        } else {
+            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| {
+                if let Ok(chapter) = result {
+                    show(reader_place::single(chapter));
+                }
+            });
+        }
+    };
+    // ── Open a section at a screen counted from its start ────────────────────
+    let open_chapter = move |section: String, screen: i32| {
+        open_page(section.clone(), Place::Section { section, screen });
     };
 
-    // Re-wrap `#reader-content`'s marks against the current `feedback_list` for
-    // whichever chapter is open. Cheap to call after any change to the list
-    // (submit, WS push, reply) since `feedback_marks::collect_text_nodes` skips
-    // existing `mark.rd-mark` nodes — but a chapter switch already re-injects
-    // the whole subtree via `open_chapter`, so this only needs to run when the
-    // *list* changes underneath an already-open chapter, not on every render.
-    let refresh_marks = move || {
-        if is_preview {
-            return;
-        }
-        let Some(cid) = active_chapter_id.get() else { return };
-        // Native: inert — there is no DOM to wrap marks into. `cid` (and
-        // `open_feedback_popover`, only ever consumed by `feedback_marks::apply`
-        // below) are otherwise unused on that target.
-        let _ = &cid;
-        crate::web_only! {
-            let marks_for: Vec<BetaFeedback> = feedback_list.get()
-                .into_iter()
-                .filter(|f| f.chapter_id == cid)
-                .collect();
-            feedback_marks::apply(&marks_for, open_feedback_popover);
-        }
-    };
+    // Re-mark the open page after the list changes underneath it (submit, WS push).
+    // Cheap: `feedback_marks::collect_text_nodes` skips existing `mark.rd-mark` nodes.
+    // Opening a page marks it itself.
+    let refresh_marks = mark_feedback;
 
     // ── Turn to a page; paging off either end flips to the adjacent chapter ───
     let go_to_page = move |page: i32| {
         let total = total_pages.get();
         // Past the last page → open the next chapter at its first page.
         if page > total - 1 {
-            if let Some(next_id) = adjacent_chapter_id(view_data, active_chapter_id, 1) {
+            if let Some(next_id) = adjacent_chapter_id(pages, active_chapter_id, 1) {
                 open_chapter(next_id, 0);
             }
             return;
         }
-        // Before the first page → open the previous chapter at its last page
-        // (a large target page is clamped to the last by repaginate).
+        // Before the first page → open the previous chapter at its last page.
         if page < 0 {
-            if let Some(prev_id) = adjacent_chapter_id(view_data, active_chapter_id, -1) {
-                open_chapter(prev_id, i32::MAX);
+            if let Some(prev_id) = adjacent_chapter_id(pages, active_chapter_id, -1) {
+                open_page(prev_id, Place::End);
             }
             return;
         }
@@ -1555,8 +1650,9 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         {
             crate::pages::reader_pager::show_page(&el, range);
         }
-        if let Some(cid) = active_chapter_id.get() {
-            save_progress(cid, clamped);
+        if let Some((section, screen)) = here(current_chapter, spans, current_page) {
+            place.set(Some(Place::Section { section: section.clone(), screen }));
+            save_progress((section, screen));
         }
     };
 
@@ -1565,11 +1661,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         if is_preview {
             return;
         }
-        let (Some(cid), Some(ch)) = (active_chapter_id.get(), current_chapter.get()) else {
+        let (Some((cid, page)), Some(ch)) =
+            (here(current_chapter, spans, current_page), current_chapter.get())
+        else {
             return;
         };
-        let page = current_page.get();
-        let label = format!("Ch. {} \u{b7} p.{}", ch.title, page + 1);
+        let label = format!("Ch. {} \u{b7} p.{}", ch.title, current_page.get() + 1);
         let tok = token_signal.get();
         let req = CreateBookmarkRequest { chapter_id: cid, page: page as i64, label };
         api::post::<_, BetaBookmark>(
@@ -1631,6 +1728,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             api::get::<Vec<BetaFeedback>>(&format!("/api/beta/{}/feedback", tokf), move |result| {
                 if let Ok(fb) = result {
                     feedback_list.set(fb);
+                    // The page may be open by now.
+                    refresh_marks();
                 }
             });
 
@@ -1690,7 +1789,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             // Its mark and any open popover pointing at it will
                             // be stale until the next chapter (re)load; at minimum
                             // don't leave the popover open on a deleted item.
-                            if popover_feedback_id.get().as_deref() == Some(feedback_id.as_str()) {
+                            if popover_feedback_id.try_get().flatten().as_deref() == Some(feedback_id.as_str()) {
                                 popover_feedback_id.set(None);
                             }
                         }
@@ -1699,46 +1798,18 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             }
         }
         ReaderSource::AuthorPreview(bid) => {
-            // Build an equivalent in-memory view from the authenticated author
-            // endpoints. No feedback / progress / bookmark writes in this mode.
-            let bid_ch = bid.clone();
-            api::get::<Book>(&format!("/api/books/{}", bid), move |book| {
-                // A binder book (P7c) previews its included sections, nested scenes
-                // too, as its beta readers will read it; any other book its chapters.
-                let list = if book.as_ref().is_ok_and(|b| b.binder == Some(true)) { "sections" } else { "chapters" };
-                api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |chapters| {
-                match (book, chapters) {
-                    (Ok(book), Ok(chs)) => {
-                        if let Some(fs) = &book.font_settings {
+            // The view a beta reader with no limit would get, from the same server
+            // code. No feedback / progress / bookmark writes in this mode.
+            api::get::<BetaReaderView>(&format!("/api/books/{bid}/reader"), move |result| {
+                match result {
+                    Ok(data) => {
+                        if let Some(fs) = &data.font_settings {
                             fonts::load_book_fonts(fs);
                         }
-                        let mut summaries: Vec<BetaChapterSummary> = chs
-                            .iter()
-                            .map(|c| BetaChapterSummary {
-                                id: c.id.clone(),
-                                title: c.title.clone(),
-                                sort_order: c.sort_order,
-                            })
-                            .collect();
-                        summaries.sort_by_key(|s| s.sort_order);
-                        let view = BetaReaderView {
-                            book_title: book.title.clone(),
-                            book_description: book.description.clone(),
-                            reader_name: "Preview".to_string(),
-                            chapters: summaries,
-                            font_settings: book.font_settings.clone(),
-                            cover_image: book.cover_image.clone(),
-                            last_chapter_id: None,
-                            last_page: 0,
-                            bookmarks: Vec::new(),
-                        };
-                        view_data.set(Some(view));
+                        view_data.set(Some(data));
                     }
-                    (Err(e), _) | (_, Err(e)) => {
-                        error_msg.set(Some(e.message));
-                    }
+                    Err(_) => load_preview_from_lists(bid.clone(), view_data, error_msg),
                 }
-                });
             });
         }
     }
@@ -1759,12 +1830,36 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // range rect isn't available (defensive; shouldn't happen with a live
     // selection).
     let handle_selection = std::rc::Rc::new(move |client_x: i32, client_y: i32| {
+        // The listeners below (and the touch one's timer) outlive the page, and fire for
+        // whatever reader is open now; a freed signal panics when read.
+        if !current_chapter.is_alive() {
+            return;
+        }
         let Some(doc) = crate::platform::document() else { return; };
         let sel = match doc.get_selection().ok().flatten() {
             Some(s) => s,
             None => return,
         };
 
+        // The comment belongs to one section: the first with selected text in it. A
+        // selection that runs on past that section is cut back to it, so what stays
+        // highlighted is what will be quoted.
+        let found = (sel.range_count() > 0)
+            .then(|| sel.get_range_at(0).ok())
+            .flatten()
+            .zip(reader_content_el())
+            .and_then(|(range, root)| selection_in_section(&root, &range));
+        let section = found.as_ref().and_then(|(i, ..)| {
+            current_chapter.get().and_then(|open| open.sections.get(*i).map(|s| s.id.clone()))
+        });
+        let (Some((_, range, clipped)), Some(section)) = (found, section) else {
+            tooltip_visible.set(false);
+            return;
+        };
+        if clipped {
+            sel.remove_all_ranges().ok();
+            sel.add_range(&range).ok();
+        }
         let text = sel.to_string().as_string().unwrap_or_default();
         if text.trim().is_empty() {
             tooltip_visible.set(false);
@@ -1773,29 +1868,25 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
 
         // Get context block (parent paragraph text) and the selection's rect.
         let mut context = String::new();
-        let mut anchor_rect: Option<web_sys::DomRect> = None;
-        if sel.range_count() > 0 {
-            if let Ok(range) = sel.get_range_at(0) {
-                anchor_rect = Some(range.get_bounding_client_rect());
-                let container = range.common_ancestor_container().ok();
-                let mut node = container;
-                // Walk up to find block element
-                while let Some(n) = node {
-                    if let Ok(el) = n.clone().dyn_into::<web_sys::Element>() {
-                        let tag = el.tag_name().to_lowercase();
-                        if matches!(tag.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "li") {
-                            context = el.text_content().unwrap_or_default();
-                            break;
-                        }
-                    }
-                    node = n.parent_node();
-                }
-                if context.len() > 200 {
-                    context.truncate(200);
+        let anchor_rect = Some(range.get_bounding_client_rect());
+        let mut node = range.common_ancestor_container().ok();
+        // Walk up to find block element
+        while let Some(n) = node {
+            if let Ok(el) = n.clone().dyn_into::<web_sys::Element>() {
+                let tag = el.tag_name().to_lowercase();
+                if matches!(tag.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "li") {
+                    context = el.text_content().unwrap_or_default();
+                    break;
                 }
             }
+            node = n.parent_node();
+        }
+        if context.len() > 200 {
+            // Not `truncate(200)`, which panics inside a character.
+            context.truncate((0..=200).rev().find(|i| context.is_char_boundary(*i)).unwrap_or(0));
         }
 
+        tooltip_section.set(Some(section));
         tooltip_selected_text.set(text);
         tooltip_context.set(context);
         tooltip_comment.set(String::new());
@@ -1893,6 +1984,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     }
                 }
             }
+            // The listener outlives the page, and a freed signal panics when read.
+            if !current_page.is_alive() {
+                return;
+            }
             match event.key().as_str() {
                 "ArrowLeft" => go_to_page(current_page.get() - 1),
                 "ArrowRight" => go_to_page(current_page.get() + 1),
@@ -1934,7 +2029,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
                     .and_then(|el| el.closest("#reader-viewport").ok().flatten())
                     .is_some();
-                if !within || !selection_is_empty() {
+                if !within || !current_page.is_alive() || !selection_is_empty() {
                     return;
                 }
                 let end_x = event.changed_touches().get(0).map(|t| t.client_x() as f64).unwrap_or(s.get());
@@ -1975,20 +2070,39 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             let first = last_size.get() == (0.0, 0.0);
             last_size.set(size);
             if !first {
-                rinch_core::untracked(|| repaginate(current_page.get()));
+                rinch_core::untracked(reflow);
             }
         });
     }
+    // Web: a resize, and what arrives after the page was measured and changes its
+    // layout: a web font, an image. Without this the count of screens is the old one's,
+    // and the last screens of a page that grew cannot be reached.
     crate::web_only! {
-        let resize_closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |_event: web_sys::Event| {
-            repaginate(current_page.get());
+        let relayout = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+            let elsewhere = event.type_() == "load"
+                && event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .is_none_or(|el| el.closest("#reader-content").ok().flatten().is_none());
+            if !elsewhere {
+                reflow();
+            }
         }) as Box<dyn FnMut(_)>);
+        let on = relayout.as_ref().unchecked_ref();
         if let Some(window) = crate::platform::window() {
-            window
-                .add_event_listener_with_callback("resize", resize_closure.as_ref().unchecked_ref())
-                .ok();
+            window.add_event_listener_with_callback("resize", on).ok();
         }
-        resize_closure.forget();
+        if let Some(document) = crate::platform::document() {
+            // An image's `load` does not bubble, but it can be captured.
+            document.add_event_listener_with_callback_and_bool("load", on, true).ok();
+            if let Some(fonts) = js_sys::Reflect::get(&document, &"fonts".into())
+                .ok()
+                .and_then(|f| f.dyn_into::<web_sys::EventTarget>().ok())
+            {
+                fonts.add_event_listener_with_callback("loadingdone", on).ok();
+            }
+        }
+        relayout.forget();
     }
 
     // Submit feedback
@@ -1997,7 +2111,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         if comment.trim().is_empty() {
             return;
         }
-        let chapter_id = match active_chapter_id.get() {
+        let chapter_id = match tooltip_section.get() {
             Some(id) => id,
             None => return,
         };
@@ -2103,7 +2217,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                          .reader-content p {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
                          .reader-welcome h2 {{ font-family: '{h1}', cursive; }}
                          .reader-content h1, .reader-content h2,
-                         .reader-content h3 {{ font-family: '{h1}', cursive; }}
+                         .reader-content h3, .reader-content .rd-scene-title,
+                         .reader-chapter-item.part {{ font-family: '{h1}', cursive; }}
                          .reader-content blockquote {{ font-family: '{quote}', serif; }}"
                     )
                 }}
@@ -2198,7 +2313,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 // until hovered; the keyboard/swipe gestures are
                                 // the primary way to turn a page.
                                 div {
-                                    class: {move || if current_page.get() <= 0 && adjacent_chapter_id(view_data, active_chapter_id, -1).is_none() { "reader-turn l disabled" } else { "reader-turn l" }},
+                                    class: {move || if current_page.get() <= 0 && adjacent_chapter_id(pages, active_chapter_id, -1).is_none() { "reader-turn l disabled" } else { "reader-turn l" }},
                                     onclick: move || go_to_page(current_page.get() - 1),
                                     "\u{2039}"
                                 }
@@ -2206,7 +2321,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                     {reader_content_node(__scope, content_el)}
                                 }
                                 div {
-                                    class: {move || if current_page.get() >= total_pages.get() - 1 && adjacent_chapter_id(view_data, active_chapter_id, 1).is_none() { "reader-turn r disabled" } else { "reader-turn r" }},
+                                    class: {move || if current_page.get() >= total_pages.get() - 1 && adjacent_chapter_id(pages, active_chapter_id, 1).is_none() { "reader-turn r disabled" } else { "reader-turn r" }},
                                     onclick: move || go_to_page(current_page.get() + 1),
                                     "\u{203a}"
                                 }
@@ -2230,14 +2345,13 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                     div { class: "reader-topbar-sp" }
                                     span {
                                         {move || {
-                                            let data = view_data.get();
-                                            let total = data.as_ref().map(|d| d.chapters.len()).unwrap_or(0);
-                                            let idx = data.as_ref()
-                                                .zip(active_chapter_id.get())
-                                                .and_then(|(d, cid)| d.chapters.iter().position(|c| c.id == cid))
-                                                .map(|i| i + 1)
-                                                .unwrap_or(0);
-                                            format!("CH {} OF {}", idx, total)
+                                            let pages = pages.get();
+                                            let total = plotweb_common::reader_chapter_total(&pages);
+                                            // A part's title page is between chapters.
+                                            active_chapter_id.get()
+                                                .and_then(|id| plotweb_common::reader_chapter_number(&pages, &id))
+                                                .map(|n| format!("CH {n} OF {total}"))
+                                                .unwrap_or_default()
                                         }}
                                     }
                                 }
@@ -2268,12 +2382,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         div { class: "reader-contents-header",
                             "Contents"
                             span {
-                                {move || format!("{}", view_data.get().map(|d| d.chapters.len()).unwrap_or(0))}
+                                {move || format!("{}", plotweb_common::reader_chapter_total(&pages.get()))}
                             }
                         }
                         div { class: "reader-contents-chapters",
-                            for ch in view_data.get().map(|d| d.chapters.clone()).unwrap_or_default() {
-                                {reader_chapter_item(__scope, ch.id.clone(), ch.title.clone(), ch.sort_order, active_chapter_id, load_chapter)}
+                            for page in pages.get() {
+                                {reader_chapter_item(__scope, page.clone(), plotweb_common::reader_chapter_number(&pages.get(), &page.id), active_chapter_id, load_chapter)}
                             }
                         }
                         if !is_preview && (!bookmarks.get().is_empty() || !feedback_list.get().is_empty()) {

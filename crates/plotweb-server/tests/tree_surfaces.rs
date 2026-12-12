@@ -226,14 +226,15 @@ fn view(app: &TestApp, book: &str) -> ManuscriptView {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_nested_manuscript_exports_in_tree_order_with_headings_from_roles() {
+async fn a_nested_manuscript_exports_in_tree_order_composed_into_pages() {
     let (mut app, book, chapters) = nested_book().await;
     let md = String::from_utf8(export(&mut app, &book, "format=md").await).unwrap();
     // "Two" keeps its role (Chapter, level 1 of the manuscript's levels) though it is
     // nested; the scene and the part have no role in the levels, so their depth decides.
+    // The scene flows in its chapter after a break (`tests/reader_pages.rs`).
     assert_eq!(
         md,
-        "# One\n\nFirst words.\n\n## A scene\n\nScene words here.\n\n# Part Two\n\n# Two\n\nSecond words.\n"
+        "# One\n\nFirst words.\n\n---\n\nScene words here.\n\n# Part Two\n\n# Two\n\nSecond words.\n"
     );
     for hidden in ["Excluded", "Trashed", "Lost"] {
         assert!(!md.contains(hidden), "{hidden} must not be exported");
@@ -246,12 +247,12 @@ async fn a_nested_manuscript_exports_in_tree_order_with_headings_from_roles() {
 
     let docx = zip_entries(&export(&mut app, &book, "format=docx").await);
     let document = &docx.iter().find(|(n, _)| n == "word/document.xml").unwrap().1;
-    assert!(document.contains("Heading2") && document.contains("Scene words here."));
+    assert!(document.contains("* * *") && document.contains("Scene words here."));
     assert!(!document.contains("Excluded words."));
     let epub = zip_entries(&export(&mut app, &book, "format=epub").await);
-    let scene = &epub.iter().find(|(n, _)| n.ends_with("chapter_2.xhtml")).unwrap().1;
-    assert!(scene.contains("<h2>A scene</h2>"), "{scene}");
-    assert_eq!(epub.iter().filter(|(n, _)| n.contains("chapter_")).count(), 4);
+    let one = &epub.iter().find(|(n, _)| n.ends_with("chapter_1.xhtml")).unwrap().1;
+    assert!(one.contains("<hr/>") && one.contains("Scene words here."), "{one}");
+    assert_eq!(epub.iter().filter(|(n, _)| n.contains("chapter_")).count(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

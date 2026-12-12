@@ -448,6 +448,16 @@ pub(crate) fn binder_set_numbering(book_id: &str, root: &str, numbering: plotweb
     edit(book_id, |p| plotweb_crdt::project::binder::set_numbering(p, root, numbering)).is_some()
 }
 
+/// The level whose sections start a new page for readers (a name from the stack).
+pub(crate) fn binder_set_page_level(book_id: &str, root: &str, level: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_page_level(p, root, Some(level))).is_some()
+}
+
+/// Whether readers see the titles of what flows inside a page.
+pub(crate) fn binder_set_show_titles(book_id: &str, root: &str, show: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_show_titles(p, root, show)).is_some()
+}
+
 /// Give a bodiless node text of its own, on the author's explicit ask (never on open):
 /// `note:{id}`, the one name anything gives a node after its creation (the server's REST
 /// note write gives the same), so two devices can never name it two ways.

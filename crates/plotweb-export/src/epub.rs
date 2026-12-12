@@ -1,4 +1,4 @@
-use crate::{ExportError, ExportInput, capped_level, content_to_xhtml_fragment, decode_entities};
+use crate::{ExportChapter, ExportError, ExportInput, Opening, capped_level, content_to_xhtml_fragment, decode_entities};
 use epub_builder::{EpubBuilder, EpubContent, ReferenceType, ZipLibrary};
 
 impl From<epub_builder::Error> for ExportError {
@@ -12,8 +12,9 @@ impl From<epub_builder::Error> for ExportError {
 /// of the reading-system default full-width 3D groove.
 const STYLESHEET: &str = "hr {\n  border: none;\n  border-top: 1px solid currentColor;\n  width: 30%;\n  margin: 2em auto;\n  opacity: .5;\n}\n";
 
-/// Render the manuscript as an EPUB: one XHTML document per chapter, in book
-/// order, with an auto-generated table of contents.
+/// Render the manuscript as an EPUB: one XHTML document per page (a chapter with what
+/// flows in it, a part's title page), in book order, with an auto-generated table of
+/// contents nesting chapters under their parts.
 pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     let mut builder = EpubBuilder::new(ZipLibrary::new()?)?;
     builder.metadata("title", &input.title)?;
@@ -23,26 +24,42 @@ pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     }
     builder.stylesheet(STYLESHEET.as_bytes())?;
 
-    for (i, ch) in input.chapters.iter().enumerate() {
-        let title = decode_entities(&ch.title);
+    for (i, page) in pages(&input.chapters).into_iter().enumerate() {
+        let lead = &page[0];
+        let mut body = xhtml_body(lead);
+        for ch in &page[1..] {
+            match ch.opening {
+                Opening::Title => {
+                    let title = decode_entities(&ch.title);
+                    let n = capped_level(ch.level);
+                    body.push_str(&format!("\n<h{n}>{}</h{n}>", html_escape::encode_text(title.trim())));
+                }
+                Opening::Break => body.push_str("\n<hr/>"),
+                Opening::Plain | Opening::Page { .. } => {}
+            }
+            let text = xhtml_body(ch);
+            if !text.is_empty() {
+                body.push('\n');
+                body.push_str(&text);
+            }
+        }
+        let title = decode_entities(&lead.title);
         let title = title.trim();
-        let body = ch
-            .content
-            .as_deref()
-            .map(content_to_xhtml_fragment)
-            .unwrap_or_default();
         let href = format!("chapter_{}.xhtml", i + 1);
-        if ch.level == 0 {
+        if lead.level == 0 {
             // The manuscript's own body: no heading and no entry in the contents.
             let doc = wrap_xhtml(input.title.trim(), None, &body);
             builder.add_content(EpubContent::new(href, doc.as_bytes()).reftype(ReferenceType::Text))?;
         } else {
-            let level = capped_level(ch.level);
-            let doc = wrap_xhtml(title, Some(level), &body);
-            // The contents nest by level; a chapter is level 1, the builder's default.
+            let doc = wrap_xhtml(title, Some(capped_level(lead.level)), &body);
+            let depth = match lead.opening {
+                Opening::Page { depth } => depth,
+                _ => 0,
+            };
+            // The contents nest pages under title pages; level 1 is the builder's default.
             let content = EpubContent::new(href, doc.as_bytes())
                 .title(title)
-                .level(level as i32)
+                .level(depth as i32 + 1)
                 .reftype(ReferenceType::Text);
             builder.add_content(content)?;
         }
@@ -51,6 +68,18 @@ pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     let mut buf = Vec::new();
     builder.generate(&mut buf)?;
     Ok(buf)
+}
+
+/// The sections cut into pages: each starts where [`Opening::Page`] says, and the first
+/// section starts one whatever it says.
+fn pages(chapters: &[ExportChapter]) -> Vec<&[ExportChapter]> {
+    chapters
+        .chunk_by(|_, next| !matches!(next.opening, Opening::Page { .. }))
+        .collect()
+}
+
+fn xhtml_body(ch: &ExportChapter) -> String {
+    ch.content.as_deref().map(content_to_xhtml_fragment).unwrap_or_default()
 }
 
 /// Wrap a section body fragment in a minimal, well-formed XHTML document, headed
@@ -106,8 +135,8 @@ mod tests {
             title: "Book".into(),
             description: String::new(),
             chapters: vec![
-                ExportChapter { title: "Part One".into(), content: None, level: 1 },
-                ExportChapter { title: "A scene".into(), content: Some("Scene text.".into()), level: 2 },
+                ExportChapter { title: "Part One".into(), content: None, level: 1, opening: Opening::Page { depth: 0 } },
+                ExportChapter { title: "A scene".into(), content: Some("Scene text.".into()), level: 2, opening: Opening::Page { depth: 1 } },
             ],
         };
         let bytes = render(&input).expect("epub renders");
@@ -127,6 +156,54 @@ mod tests {
             nested.is_some_and(|between| !between.contains("</navPoint>")),
             "the scene is listed inside the part: {toc}"
         );
+    }
+
+    #[test]
+    fn a_page_is_one_document_with_its_scenes_in_it() {
+        let section = |title: &str, content: Option<&str>, level: u8, opening| ExportChapter {
+            title: title.into(),
+            content: content.map(str::to_string),
+            level,
+            opening,
+        };
+        let read = |scene: Opening| {
+            let input = ExportInput {
+                title: "Book".into(),
+                description: String::new(),
+                chapters: vec![
+                    section("Part One", None, 1, Opening::Page { depth: 0 }),
+                    section("One", Some("a"), 2, Opening::Page { depth: 1 }),
+                    section("Scene <A>", Some("b"), 3, scene),
+                    section("Alone", Some("c"), 3, Opening::Page { depth: 0 }),
+                ],
+            };
+            let bytes = render(&input).expect("epub renders");
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid zip");
+            let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+            let mut read = |name: &str| {
+                let mut s = String::new();
+                zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+                s
+            };
+            let pages = names.iter().filter(|n| n.contains("chapter_")).count();
+            (pages, read("OEBPS/chapter_2.xhtml"), read("OEBPS/toc.ncx"))
+        };
+
+        let (pages, one, toc) = read(Opening::Break);
+        assert_eq!(pages, 3);
+        assert!(one.contains("<h2>One</h2>\n<p>a</p>\n\n<hr/>\n<p>b</p>"), "{one}");
+        assert!(!one.contains("Scene") && !toc.contains("Scene"), "{one}{toc}");
+        // One sits inside the part; Alone, at the top of the manuscript, beside it.
+        let nav = |toc: &str, title: &str| toc.find(&format!("<text>{title}</text>")).expect("listed");
+        let between = &toc[nav(&toc, "Part One")..nav(&toc, "One")];
+        assert!(!between.contains("</navPoint>"), "{toc}");
+        let after = &toc[nav(&toc, "One")..nav(&toc, "Alone")];
+        assert_eq!(after.matches("</navPoint>").count(), 2, "{toc}");
+
+        let (pages, one, toc) = read(Opening::Title);
+        assert_eq!(pages, 3);
+        assert!(one.contains("<h3>Scene &lt;A&gt;</h3>\n<p>b</p>") && !one.contains("<hr/>"), "{one}");
+        assert!(!toc.contains("Scene"), "{toc}");
     }
 
     #[test]
