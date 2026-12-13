@@ -79,6 +79,29 @@ pub fn login_page() -> NodeHandle {
                     Space { h: "md" }
                 }
 
+                if store.logout_unconfirmed.get() {
+                    div {
+                        id: "logout-unconfirmed",
+                        if crate::platform::is_web() {
+                            Alert {
+                                color: "yellow",
+                                title: "Signed out on this device only",
+                                "The server could not be reached, so your session there is still \
+                                 open. It is ended as soon as this browser is back online; until \
+                                 then this browser does not sign you back in."
+                            }
+                        } else {
+                            Alert {
+                                color: "yellow",
+                                title: "Signed out on this device only",
+                                "The server could not be reached. This app has forgotten your \
+                                 session; the server ends it when it expires."
+                            }
+                        }
+                    }
+                    Space { h: "md" }
+                }
+
                 if error.get().is_some() {
                     Alert {
                         color: "red",

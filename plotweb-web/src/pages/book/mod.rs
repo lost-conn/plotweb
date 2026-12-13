@@ -784,12 +784,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
     let logout = move || {
         flush_pending_edits();
-        api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |_result| {
-            // Off the page first (its cleanups write what is still waiting), then the
-            // account's state goes.
-            router::navigate(Route::Login);
-            crate::account::set_user(store, None);
-        });
+        crate::logout::sign_out(store);
     };
 
     let toggle_dark = move || {

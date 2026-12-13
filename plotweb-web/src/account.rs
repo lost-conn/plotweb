@@ -61,6 +61,9 @@ pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
     publish(user_id.as_deref());
     if user.is_some() {
         store.signed_elsewhere.set(false);
+        // A sign-in replaced the browser's session: a sign-out still owed for the last
+        // one must not be sent now (it would end this one).
+        crate::logout::settled_by_sign_in(store);
     }
     store.current_user.set(user);
 }

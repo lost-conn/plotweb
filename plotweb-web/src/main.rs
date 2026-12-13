@@ -21,6 +21,7 @@ pub mod replay;
 pub mod spell;
 pub(crate) mod open_page;
 pub(crate) mod account;
+pub(crate) mod logout;
 pub mod store;
 pub mod sync;
 pub mod router;
@@ -116,7 +117,8 @@ fn app() -> NodeHandle {
         let requested = initial_route;
 
         // Check session on start
-        api::get::<plotweb_common::User>("/api/auth/me", move |result| {
+        // (A sign-out the server has not heard yet is sent first: `logout`.)
+        logout::check_session(store, move |result| {
             match result {
                 Ok(user) => {
                     crate::account::set_user(store, Some(user));
@@ -165,7 +167,10 @@ fn app() -> NodeHandle {
 
         // Work a closed book could not send offline goes as soon as the network is back,
         // and a page that could not load its project asks for it again.
+        // A sign-out the server did not hear goes first, so nothing is sent under a session
+        // the author has left.
         let online_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
+            logout::back_online(store);
             sync::back_online();
             open_page::back_online();
         }) as Box<dyn FnMut(_)>);

@@ -1751,7 +1751,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 let tokc = tok.clone();
                 let store = use_store::<AppStore>();
                 if store.current_user.get().is_none() {
-                    api::get::<plotweb_common::User>("/api/auth/me", move |result| {
+                    crate::logout::check_session(store, move |result| {
                         if let Ok(user) = result {
                             crate::account::set_user(store, Some(user));
                         }

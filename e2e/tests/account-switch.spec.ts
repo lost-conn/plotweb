@@ -333,3 +333,36 @@ for (const asleep of [false, true]) {
     await api.dispose();
   });
 }
+
+/** The status `GET /api/auth/me` answers with the browser's session cookie. */
+async function sessionStatus(page: Page): Promise<number> {
+  return (await page.request.get("/api/auth/me")).status();
+}
+
+test("a sign-out the server does not hear is not pretended: a reload does not sign back in, and it is sent once online", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(90_000);
+  await registerNewUser(page, uniqueUser("alice"));
+
+  // The server cannot be reached: the tab signs out, and says the session is still open.
+  await page.route(/\/api\/auth\/logout/, (route) => route.abort());
+  await signOut(page);
+  expect(await sessionStatus(page)).toBe(200);
+
+  // A reload does not sign the account back in from that session.
+  await page.reload();
+  await expect(page.locator("input[placeholder='Your username']")).toBeVisible({ timeout: 15_000 });
+  await page.waitForTimeout(3000);
+  await expect(page).toHaveURL(/\/login/);
+  await expect(page.locator(".dash-topbar-right")).toHaveCount(0);
+  await expect(page.locator("#logout-unconfirmed")).toBeVisible();
+
+  // Back online: the sign-out is sent, and the session ends.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await context.setOffline(true);
+  await context.setOffline(false);
+  await expect.poll(() => sessionStatus(page), { timeout: 15_000 }).toBe(401);
+  await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
+});

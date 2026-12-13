@@ -441,12 +441,7 @@ pub fn dashboard_page() -> NodeHandle {
         });
     });
 
-    let logout = move || {
-        api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |_result| {
-            router::navigate(Route::Login);
-            crate::account::set_user(store, None);
-        });
-    };
+    let logout = move || crate::logout::sign_out(store);
 
     let toggle_dark = move || {
         store.dark_mode.update(|d| *d = !*d);
