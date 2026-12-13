@@ -1411,13 +1411,17 @@ binder, the page's signals and token, and sync's registrations, so the next acco
 neither see nor write in the last one's project, by the Back button or offline. Nothing
 stored is touched; the last account's unsent work goes to its book when its owner signs in
 again. Rescued copies say whose they are, and are listed for that account only (copies from
-older builds, which say nothing, for everyone).
+older builds, which say nothing, for everyone). Tabs share the account (round 3): another tab
+of the browser signing out, or in as someone else, makes every other tab let go the same way
+and show the sign-in page with "Signed out in this tab". A tab hears of it from the `storage`
+event, on waking, and before every write to the device's store, which it refuses from that
+moment: nothing is stored for the previous account once another has signed in. What it had
+stored before goes to its owner's book as above; a keystroke made in the moment before the
+tab hears of it (the time the event takes to arrive) is not stored and reaches neither book,
+because whoever typed it may be the other account's person.
 
 Known limits of the review rounds: a chapter title typed and the page reloaded within a
-second of it can be lost (the title waits on a 1 s debounce); a tab left open on one
-account's project while another tab of the same browser signs in as someone else keeps
-showing that project (its requests now go out under the other account, which the server
-refuses, and what is typed there is stored for its owner); on a 390 or 360 px wide screen
+second of it can be lost (the title waits on a 1 s debounce); on a 390 or 360 px wide screen
 the editor toolbar's alignment buttons run past the edge (the toolbar is untouched by P7d,
 so it is as on `main`).
 
