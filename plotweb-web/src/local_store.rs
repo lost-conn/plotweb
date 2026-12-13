@@ -51,6 +51,7 @@ use rinch_storage::{StorageResult, Store};
 use rinch_storage::IdbStore;
 #[cfg(not(target_arch = "wasm32"))]
 use rinch_storage::FsStore;
+use rinch_core::Signal;
 
 use crate::rinch_backend::EditorHandle;
 
@@ -925,16 +926,26 @@ fn strand_text(doc_id: &str, why: &str) {
         if let Err(e) = kept {
             log::warn!("local-first: {doc}: could not keep its text aside: {e}");
         }
-        announce_rescues().await;
     });
     crate::local_book::notice(crate::local_project::STRANDED_NOTICE);
 }
 
-/// Re-list the rescued copies into the page's banner.
-async fn announce_rescues() {
-    let Some(store) = crate::local_book::view_store() else { return };
+thread_local! {
+    /// Where [`announce_rescues`] lists them: `AppStore::rescued`, from startup on.
+    static RESCUED: Cell<Option<Signal<Vec<(String, String)>>>> = const { Cell::new(None) };
+}
+
+/// The banner's list is `rescued`.
+pub(crate) fn announce_rescues_in(rescued: Signal<Vec<(String, String)>>) {
+    RESCUED.with(|r| r.set(Some(rescued)));
+}
+
+/// Re-list the rescued copies into the app's banner: at startup, and whenever one is kept
+/// or dropped. A copy nothing announces is one the author does not know about.
+pub(crate) async fn announce_rescues() {
+    let Some(rescued) = RESCUED.with(|r| r.get()) else { return };
     match rescued_copies().await {
-        Ok(found) => store.rescued.set(found),
+        Ok(found) => rescued.set(found),
         Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
     }
 }
@@ -1122,10 +1133,14 @@ async fn next_rescue_slot(backend: &Rc<dyn Store>, doc_id: &str) -> StorageResul
 /// Preserves the live generation exactly as persisted — base snapshot plus every
 /// delta in order — rather than a materialization, so nothing depends on the text
 /// projection being correct at rescue time. `Ok(false)` means there was nothing
-/// durable to keep.
+/// durable to keep. The banner says so at once.
 pub(crate) async fn preserve_local_copy(doc_id: &str) -> StorageResult<bool> {
     let backend = backend().await?;
-    preserve_local_copy_in(&backend, doc_id).await
+    let kept = preserve_local_copy_in(&backend, doc_id).await?;
+    if kept {
+        announce_rescues().await;
+    }
+    Ok(kept)
 }
 
 /// [`preserve_local_copy`] against an explicit backend.
@@ -1188,10 +1203,14 @@ fn plain(value: &automerge::hydrate::Value) -> serde_json::Value {
 
 /// Keep `bytes` — an already-materialized document a caller holds in memory — aside
 /// under the same scheme. Used by the structure documents, which replace an in-memory
-/// `AutoCommit` rather than a stored generation.
+/// `AutoCommit` rather than a stored generation. The banner says so at once.
 pub(crate) async fn preserve_local_bytes(doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
     let backend = backend().await?;
-    preserve_local_bytes_in(&backend, doc_id, bytes).await
+    let kept = preserve_local_bytes_in(&backend, doc_id, bytes).await?;
+    if kept {
+        announce_rescues().await;
+    }
+    Ok(kept)
 }
 
 /// [`preserve_local_bytes`] against an explicit backend.

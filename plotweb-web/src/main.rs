@@ -54,16 +54,8 @@ fn app() -> NodeHandle {
     // Did this device keep work the server replaced? Asked once at startup, before
     // anything else: a rescue is only useful if the author is told it exists, and until
     // now nothing in the UI ever was.
-    local_store::spawn(async move {
-        match local_store::rescued_copies().await {
-            Ok(found) if !found.is_empty() => {
-                log::warn!("local-first: {} rescued copy/copies on this device", found.len());
-                store.rescued.set(found);
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("local-first: could not list rescued copies: {e}"),
-        }
-    });
+    local_store::announce_rescues_in(store.rescued);
+    local_store::spawn(local_store::announce_rescues());
 
     // The account's custom spellcheck words, brought up the moment there *is* an
     // account — on the session check at startup, and again after a login or a

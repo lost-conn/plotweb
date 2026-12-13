@@ -549,10 +549,7 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
             if let Err(e) = crate::local_store::discard_rescued_copy(&doc_id, &slot).await {
                 log::warn!("local-first: {doc_id}: discard failed: {e}");
             }
-            match crate::local_store::rescued_copies().await {
-                Ok(found) => store.rescued.set(found),
-                Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
-            }
+            crate::local_store::announce_rescues().await;
         });
     };
 
