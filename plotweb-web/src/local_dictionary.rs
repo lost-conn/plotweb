@@ -38,12 +38,22 @@ thread_local! {
     /// now (`None`: nobody's, e.g. right after a sign-out). A list is only ever sent to
     /// the account it was loaded for: the server takes it as that account's whole list.
     static OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The account whose list on the server has been merged into the one shown, this
+    /// session. Until then the list shown is only what this device knew, and sending it
+    /// would replace the server's (`PUT` takes the whole list) and drop the words other
+    /// devices added.
+    static HEARD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Whether `user_id` is still the account signed in: an answer that arrives for another
 /// is dropped.
 fn still_signed_in(user_id: &str) -> bool {
     crate::account::current().as_deref() == Some(user_id)
+}
+
+/// Whether the server's list for `user_id` has been merged into the one shown.
+fn heard(user_id: &str) -> bool {
+    HEARD.with(|h| h.borrow().as_deref() == Some(user_id))
 }
 
 /// Whether the list shown now was loaded for `user_id`.
@@ -56,6 +66,7 @@ fn shown_for(user_id: &str) -> bool {
 /// sends them to its own list.
 pub(crate) fn forget_account(store: AppStore) {
     OWNER.with(|o| *o.borrow_mut() = None);
+    HEARD.with(|h| *h.borrow_mut() = None);
     crate::spell::plugin::shared().set_user_words(Vec::new());
     rinch_core::untracked(|| store.user_dictionary.set(Vec::new()));
 }
@@ -149,27 +160,45 @@ pub fn enter_user(user_id: String, store: AppStore) {
             if !still_signed_in(&user_id) {
                 return;
             }
-            let merged = union(&local, &server.words);
-            let local_had_more = merged.len() != server.words.len();
-            install(merged.clone(), &user_id, store);
-
-            let uid = user_id.clone();
-            let to_save = merged.clone();
-            spawn(async move { write_local(&uid, &to_save).await });
-
-            // Only push when this device actually knows something the server does
-            // not — otherwise every app start writes the same list back.
-            if local_had_more {
-                crate::api::put_user_dictionary(&merged, |_| {});
-            }
+            take_server_list(&user_id, &local, &server.words, store);
         });
     });
 }
 
+/// The server's list for `user_id` has arrived: union it with what this device knows
+/// (its stored copy as read, `local`, and the list shown now if it is this account's: a
+/// word added since the read), show and store the result, and send it back if the server
+/// lacks any of it. Nothing either side knows is dropped. The caller has checked that
+/// `user_id` is still signed in.
+fn take_server_list(user_id: &str, local: &[String], server: &[String], store: AppStore) {
+    let shown = if shown_for(user_id) { store.user_dictionary.get() } else { Vec::new() };
+    let merged = union(&union(local, &shown), server);
+    // Only push when this device actually knows something the server does not:
+    // otherwise every app start writes the same list back.
+    let server_lacks = merged != union(server, &[]);
+    install(merged.clone(), user_id, store);
+    HEARD.with(|h| *h.borrow_mut() = Some(user_id.to_string()));
+
+    let uid = user_id.to_string();
+    let to_save = merged.clone();
+    spawn(async move { write_local(&uid, &to_save).await });
+
+    if server_lacks {
+        crate::api::put_user_dictionary(&merged, |result| {
+            if let Err(e) = result {
+                log::warn!("spell: could not push the custom dictionary: {}", e.message);
+            }
+        });
+    }
+}
+
 /// Add one word to this account's dictionary, everywhere it lives.
 ///
-/// The server write is fire-and-forget: the local copy is what the next run reads,
-/// and a failed push is retried implicitly by the union on next entry.
+/// It is shown and stored at once. It goes to the server with the server's own list:
+/// if that has not been merged in yet this session (it is still on its way, or could not
+/// be fetched), it is fetched first, because the server takes the list sent as the
+/// account's whole list. If the server cannot be reached the stored copy keeps the word,
+/// and the union on the next entry sends it.
 pub fn add_word(user_id: &str, word: &str, store: AppStore) {
     let word = word.trim().to_string();
     if word.is_empty() {
@@ -190,7 +219,7 @@ pub fn add_word(user_id: &str, word: &str, store: AppStore) {
     });
 }
 
-/// Add `word` to `words`, `user_id`'s list, and send the list to that account.
+/// Add `word` to `words`, `user_id`'s list: show it, store it, and send it.
 fn add_to(mut words: Vec<String>, user_id: &str, word: String, store: AppStore) {
     if words.iter().any(|w| w == &word) {
         return;
@@ -204,10 +233,25 @@ fn add_to(mut words: Vec<String>, user_id: &str, word: String, store: AppStore) 
     let to_save = words.clone();
     spawn(async move { write_local(&uid, &to_save).await });
 
-    crate::api::put_user_dictionary(&words, |result| {
-        if let Err(e) = result {
-            log::warn!("spell: could not push the custom dictionary: {}", e.message);
+    if heard(user_id) {
+        // The list shown holds the server's: sending it drops nothing.
+        crate::api::put_user_dictionary(&words, |result| {
+            if let Err(e) = result {
+                log::warn!("spell: could not push the custom dictionary: {}", e.message);
+            }
+        });
+        return;
+    }
+    let user_id = user_id.to_string();
+    crate::api::get_user_dictionary(move |result| {
+        let Ok(server) = result else {
+            // Stored on this device: the next entry's union sends it.
+            return;
+        };
+        if !still_signed_in(&user_id) {
+            return;
         }
+        take_server_list(&user_id, &[], &server.words, store);
     });
 }
 

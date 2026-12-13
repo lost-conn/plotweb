@@ -470,8 +470,10 @@ test("the last account's custom spellcheck words are neither spared in nor sent 
   // Bob, in the same tab, writes Alice's word: it is a misspelling for him, even before
   // (here: without) his own list arriving from the server.
   await signOut(page);
+  // His own list never arrives at sign-in (the one asked for when he adds a word does).
+  let gets = 0;
   await page.route(/\/api\/me\/dictionary/, (route) =>
-    route.request().method() === "GET" ? route.abort() : route.continue(),
+    route.request().method() === "GET" && ++gets === 1 ? route.abort() : route.continue(),
   );
   await signInHere(page, bob);
   await createBook(page, "Bob's");
@@ -491,6 +493,51 @@ test("the last account's custom spellcheck words are neither spared in nor sent 
     .toEqual(["adn"]);
   const api = await apiAs(baseURL!, alice);
   expect(((await (await api.get("/api/me/dictionary")).json()) as { words: string[] }).words).toEqual(["recieved"]);
+  await api.dispose();
+});
+
+test("a word added before the account's own list has arrived joins that list, and stays", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  // Bob's list already holds a word, added on another device.
+  const bob = await someoneElse(browser, baseURL!);
+  const api = await apiAs(baseURL!, bob);
+  expect((await api.put("/api/me/dictionary", { data: { words: ["zorbel"] } })).ok()).toBeTruthy();
+  const serverWords = async () => ((await (await api.get("/api/me/dictionary")).json()) as { words: string[] }).words;
+
+  // Here, his list is slow to arrive: it is held until he has added a word.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/api\/me\/dictionary/, async (route) => {
+    if (route.request().method() === "GET") await held;
+    await route.continue();
+  });
+  await page.goto("/login");
+  await signInHere(page, bob);
+  await createBook(page, "Bob's");
+  await addChapter(page, "One");
+  await openChapter(page, "One");
+  await typeInEditor(page, "The zorbel and the adn ");
+  const squiggle = (word: string) =>
+    page.locator("#editor-main [data-pm-deco].pm-spell-error").filter({ hasText: word });
+  await expect(squiggle("adn")).toBeVisible({ timeout: 25_000 });
+  await squiggle("adn").click({ button: "right" });
+  await page.locator(".spell-menu").getByText("Add to dictionary").click();
+  await expect(squiggle("adn")).toHaveCount(0);
+
+  // Nothing has replaced his list with this device's alone.
+  await page.waitForTimeout(1500);
+  expect(await serverWords()).toEqual(["zorbel"]);
+
+  // Once it arrives, both are his, on the server and here.
+  release();
+  await expect.poll(serverWords, { timeout: 15_000 }).toEqual(["adn", "zorbel"]);
+  await page.waitForTimeout(1500);
+  await expect(squiggle("adn")).toHaveCount(0);
+  await expect(squiggle("zorbel")).toHaveCount(0);
   await api.dispose();
 });
 
