@@ -52,6 +52,8 @@ pub(super) enum Why {
     Unreachable,
     /// Still opening, for longer than [`SLOW_MS`].
     Slow,
+    /// This device would not store anything for PlotWeb.
+    NoStorage,
 }
 
 /// What the page has to go by (see [`opening`]).
@@ -65,6 +67,8 @@ pub(super) struct Found<'a> {
     pub failed: bool,
     /// It has been opening for longer than [`SLOW_MS`].
     pub slow: bool,
+    /// This device would not open its storage for it.
+    pub no_storage: bool,
 }
 
 /// What the page of `book` shows. A binder, or an open document, that is another
@@ -76,6 +80,7 @@ pub(super) fn opening(book: &str, found: Found) -> Opening {
     match found.opened.filter(|(id, _)| *id == book).map(|(_, structure)| structure) {
         Some(Structure::Waiting) => Opening::Plain(Why::NotLoaded),
         Some(Structure::Book | Structure::Project) => Opening::Plain(Why::Off),
+        None if found.no_storage => Opening::Plain(Why::NoStorage),
         None if found.failed => Opening::Plain(Why::Unreachable),
         None if found.slow => Opening::Plain(Why::Slow),
         None => Opening::Loading,
@@ -94,6 +99,7 @@ pub(super) fn now(state: BookState, store: AppStore) -> Opening {
                     opened: opened.as_ref().map(|(id, structure)| (id.as_str(), *structure)),
                     failed: state.load_failed.get(),
                     slow: state.load_slow.get(),
+                    no_storage: store.no_storage.get(),
                 },
             )
         })
@@ -130,6 +136,17 @@ impl Why {
                 "Still opening\u{2026}",
                 "This is taking longer than usual. Until it has opened, what has arrived can \
                  be read, not changed.",
+            ),
+            Why::NoStorage => (
+                if cfg!(target_arch = "wasm32") {
+                    "This browser is not letting PlotWeb store anything"
+                } else {
+                    "PlotWeb cannot store anything on this device"
+                },
+                "What you write is kept on this device first and sent from there, so without \
+                 that the project is read-only here. Nothing is lost. Allow PlotWeb to store \
+                 data (a private window or a setting may forbid it), then open the project \
+                 again.",
             ),
         }
     }
@@ -408,6 +425,8 @@ mod tests {
         assert_eq!(of(slow), Opening::Plain(Why::Slow));
         assert_eq!(of(failed), Opening::Plain(Why::Unreachable));
         assert_eq!(of(Found { slow: true, ..failed }), Opening::Plain(Why::Unreachable));
+        // Storage blocked: never "still opening".
+        assert_eq!(of(Found { no_storage: true, ..slow }), Opening::Plain(Why::NoStorage));
         // It opened after all, late.
         assert_eq!(of(Found { failed: true, slow: true, ..on(Project) }), Opening::Plain(Why::Off));
     }

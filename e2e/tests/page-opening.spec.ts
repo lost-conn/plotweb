@@ -252,3 +252,30 @@ test("a project that arrives late never replaces work another tab stored meanwhi
   expect(await chapterTitles(page)).toEqual(["Only in Salt", "Only on this device"]);
   await serverChapterId(page, salt, "Only on this device");
 });
+
+test("a browser that stores nothing for PlotWeb says so, and the project can be read", async ({
+  page: first,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  const creds = await registerNewUser(first);
+  const salt = await createBook(first, "Salt");
+  await importChapters(first, salt, [{ title: "Only in Salt", paragraphs: ["The first words."] }]);
+
+  const context = await browser.newContext({ baseURL });
+  await context.addInitScript(() => {
+    IDBFactory.prototype.open = () => {
+      throw new DOMException("The user denied permission to access the database.", "SecurityError");
+    };
+  });
+  const page = await context.newPage();
+  await login(page, creds.username, creds.password);
+  await jacket(page, "Salt").click();
+  await expect(page.locator("#plain-notice")).toContainText("is not letting PlotWeb store anything", { timeout: 8_000 });
+  await page.waitForTimeout(11_000);
+  await expect(page.locator("#plain-notice")).not.toContainText("Still opening");
+  await page.locator("#plain-list .plain-row", { hasText: "Only in Salt" }).click();
+  await expect(page.locator("#editor-main")).toContainText("The first words.", { timeout: 15_000 });
+  await expect(page.locator(".binder-banner:visible", { hasText: "Read only" })).toBeVisible();
+});

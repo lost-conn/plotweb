@@ -77,6 +77,9 @@ pub struct AppStore {
     /// With `binder` it says whether the page shows the binder or, read-only, a plain
     /// list (`pages::book::plain_list`, P7d).
     pub opened: Signal<Option<(String, crate::local_book::Structure)>>,
+    /// This device would not open its storage for the open page (a browser set to block
+    /// it), so its project cannot be edited here (`local_book::enter`).
+    pub no_storage: Signal<bool>,
     /// The open book's included sections as the server lists them (`/sections`: nested
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
@@ -123,6 +126,7 @@ impl AppStore {
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
             opened: Signal::new(None),
+            no_storage: Signal::new(false),
             sections: Signal::new(Vec::new()),
             word_counts: Signal::new(std::collections::HashMap::new()),
         }

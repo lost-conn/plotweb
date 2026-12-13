@@ -1040,6 +1040,7 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         store.current_book.set(None);
         store.binder.set(None);
         store.opened.set(None);
+        store.no_storage.set(false);
         store.structure_notice.set(None);
         store.chapters.set(Vec::new());
         store.sections.set(Vec::new());
@@ -1067,6 +1068,14 @@ pub(crate) fn reopen_held(book_id: &str, store: AppStore) -> bool {
 /// [`BOOK`] is page `page`'s content from here on.
 fn shown(page: u64) {
     SHOWN.with(|s| s.set(page));
+}
+
+/// This device would not open its storage for the project's page: say so, instead of
+/// "still opening" for ever. (Everything is written to it first, so nothing can be edited.)
+fn storage_refused(page: u64, store: AppStore) {
+    if crate::open_page::is_current(page) {
+        store.no_storage.set(true);
+    }
 }
 
 /// Enter `book_id`: back its structure with a local `book:` doc and project that
@@ -1115,6 +1124,7 @@ pub fn enter(
             Ok(ds) => ds,
             Err(e) => {
                 log::warn!("local-first book: open {doc_id}: {e}");
+                storage_refused(page, store);
                 return;
             }
         };
@@ -1139,6 +1149,7 @@ pub fn enter(
             Ok(None) => seed_doc(&ds, &book, &chapters, &notes, &tree),
             Err(e) => {
                 log::warn!("local-first book: load {doc_id}: {e}");
+                storage_refused(page, store);
                 return;
             }
         };
@@ -1300,6 +1311,7 @@ fn enter_project(
             Ok(ds) => ds,
             Err(e) => {
                 log::warn!("local-first project: open {doc_id}: {e}");
+                storage_refused(page, store);
                 return;
             }
         };
@@ -1307,6 +1319,7 @@ fn enter_project(
             Ok(local) => local,
             Err(e) => {
                 log::warn!("local-first project: load {doc_id}: {e}");
+                storage_refused(page, store);
                 return;
             }
         };
@@ -1388,6 +1401,7 @@ fn open_fetched(
             }
             Err(e) => {
                 log::warn!("local-first project: load {doc_id}: {e}");
+                storage_refused(page, store);
                 return;
             }
         };
