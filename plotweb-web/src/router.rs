@@ -40,6 +40,27 @@ pub fn replace_state(_route: &Route) {}
 /// signal (all platforms — this is what actually re-renders the app).
 pub fn navigate(route: Route) {
     let store = use_store::<AppStore>();
+    let route = guard(store, route);
     push_state(&route);
     store.current_route.set(route);
+}
+
+/// The route to show for `route`: the sign-in page in place of an account's own pages
+/// while nobody is signed in, or a sign-out is still owed to the server
+/// ([`crate::logout`]). The server may still hold the session of the account signed out of,
+/// and the tab may still hold its URLs (Back, a retry, a link), so leaving its pages is not
+/// enough: they are never shown, and nothing is fetched for them, until someone signs in.
+/// Nothing stored is touched.
+pub fn guard(store: AppStore, route: Route) -> Route {
+    if route.needs_account() && !signed_in(store) {
+        Route::Login
+    } else {
+        route
+    }
+}
+
+/// Whether someone is signed in in this tab and no sign-out is owed. Untracked: the guard
+/// is asked when the route changes, and every sign-out goes to the sign-in page itself.
+pub fn signed_in(store: AppStore) -> bool {
+    rinch_core::untracked(|| store.current_user.get().is_some()) && !crate::logout::pending()
 }

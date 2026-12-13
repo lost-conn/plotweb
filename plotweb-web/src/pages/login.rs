@@ -16,6 +16,8 @@ pub fn login_page() -> NodeHandle {
     let remember_me = Signal::new(false);
     let error = Signal::new(Option::<String>::None);
     let submitting = Signal::new(false);
+    // The request waits for the last sign-out to be answered (`logout::when_clear_to_sign_in`).
+    let finishing = Signal::new(false);
 
     let on_submit = move || {
         if submitting.get() {
@@ -34,17 +36,23 @@ pub fn login_page() -> NodeHandle {
             password: p,
             remember_me: remember_me.get(),
         };
-        api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
-            match result {
-                Ok(user) => {
-                    crate::account::set_user(store, Some(user));
-                    router::navigate(Route::Dashboard);
+        // Never beside a sign-out on the wire (in any tab): its late answer would remove
+        // the new session's cookie (`logout`).
+        crate::logout::when_clear_to_sign_in(store, move || finishing.set(true), move || {
+            finishing.set(false);
+            api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
+                crate::logout::sign_in_answered(store);
+                match result {
+                    Ok(user) => {
+                        crate::account::set_user(store, Some(user));
+                        router::navigate(Route::Dashboard);
+                    }
+                    Err(e) => {
+                        error.set(Some(e.message));
+                    }
                 }
-                Err(e) => {
-                    error.set(Some(e.message));
-                }
-            }
-            submitting.set(false);
+                submitting.set(false);
+            });
         });
     };
 
@@ -74,6 +82,31 @@ pub fn login_page() -> NodeHandle {
                             "Another tab of this browser signed out, or signed in to another account. \
                              This tab let go of what it had open; what it had saved on this device \
                              is kept, and is sent once its owner signs in."
+                        }
+                    }
+                    Space { h: "md" }
+                }
+
+                if store.logout_unconfirmed.get() {
+                    div {
+                        id: "logout-unconfirmed",
+                        if crate::platform::is_web() {
+                            Alert {
+                                color: "yellow",
+                                title: "Signed out on this device only",
+                                "The server could not be reached, so your session there is still \
+                                 open. PlotWeb keeps trying to end it while this page is open, and \
+                                 again the next time it is opened in this browser; this notice goes \
+                                 away once it has. Until then this browser holds the session: if you \
+                                 are leaving a shared computer, clear this site's cookies first."
+                            }
+                        } else {
+                            Alert {
+                                color: "yellow",
+                                title: "Signed out on this device only",
+                                "The server could not be reached. This app has forgotten your \
+                                 session; the server ends it when it expires."
+                            }
                         }
                     }
                     Space { h: "md" }
@@ -120,10 +153,22 @@ pub fn login_page() -> NodeHandle {
                     }
                 }
                 Space { h: "lg" }
-                Button {
-                    full_width: true,
-                    onclick: on_submit,
-                    "Sign in"
+                if finishing.get() {
+                    div {
+                        id: "finishing-sign-out",
+                        Button {
+                            full_width: true,
+                            disabled: true,
+                            onclick: move || {},
+                            "Finishing the last sign-out…"
+                        }
+                    }
+                } else {
+                    Button {
+                        full_width: true,
+                        onclick: on_submit,
+                        "Sign in"
+                    }
                 }
                 Space { h: "md" }
                 div {

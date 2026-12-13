@@ -101,7 +101,8 @@ pub(crate) fn back_online() {
 fn run_retry() {
     let Some(retry) = RETRY.with(|r| r.borrow_mut().take()) else { return };
     rinch_core::clear_timeout(retry.timer);
-    if is_current(retry.token) {
+    // Never for a session the author has signed out of (the server may not have heard yet).
+    if is_current(retry.token) && !crate::logout::pending() {
         (retry.run)();
     }
 }

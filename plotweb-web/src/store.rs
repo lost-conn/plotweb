@@ -83,6 +83,9 @@ pub struct AppStore {
     /// This tab let go of its account because another tab of the browser signed out or in
     /// as someone else (`account::follow_other_tab`): the sign-in page says why.
     pub signed_elsewhere: Signal<bool>,
+    /// The author signed out but the server could not be reached, so the session there is
+    /// still open until it is (`logout`): the sign-in page says so.
+    pub logout_unconfirmed: Signal<bool>,
     /// The open book's included sections as the server lists them (`/sections`: nested
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
@@ -131,6 +134,7 @@ impl AppStore {
             opened: Signal::new(None),
             no_storage: Signal::new(false),
             signed_elsewhere: Signal::new(false),
+            logout_unconfirmed: Signal::new(false),
             sections: Signal::new(Vec::new()),
             word_counts: Signal::new(std::collections::HashMap::new()),
         }
@@ -165,6 +169,13 @@ pub enum Route {
 }
 
 impl Route {
+    /// Whether the route shows an account's own things (its projects, its settings): only
+    /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
+    /// not ([`crate::router::guard`]).
+    pub fn needs_account(&self) -> bool {
+        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(_))
+    }
+
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),

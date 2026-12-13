@@ -679,7 +679,15 @@ pub fn api_router(state: AppState) -> Router {
 /// static-file serving.
 pub async fn test_router(state: AppState) -> Router {
     let layer = session_layer(state.db.clone()).await;
-    api_router(state).layer(layer)
+    with_sessions(api_router(state), layer)
+}
+
+/// `router` with sessions: the session layer, and around it the guard that keeps a stale
+/// request's answer from removing a newer session's cookie (`auth::keep_session_cookie`).
+pub fn with_sessions(router: Router, sessions: SessionManagerLayer<SqliteStore>) -> Router {
+    router
+        .layer(sessions)
+        .layer(axum::middleware::from_fn(auth::keep_session_cookie))
 }
 
 /// Liveness probe — returns 200 OK. Used by the jkbase health check.

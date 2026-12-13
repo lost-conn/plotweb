@@ -18,6 +18,8 @@ pub fn register_page() -> NodeHandle {
     let confirm_visible = Signal::new(false);
     let error = Signal::new(Option::<String>::None);
     let submitting = Signal::new(false);
+    // The request waits for the last sign-out to be answered (`logout::when_clear_to_sign_in`).
+    let finishing = Signal::new(false);
 
     let on_submit = move || {
         if submitting.get() {
@@ -44,17 +46,23 @@ pub fn register_page() -> NodeHandle {
             email: e,
             password: p,
         };
-        api::post::<_, plotweb_common::User>("/api/auth/register", &req, move |result| {
-            match result {
-                Ok(user) => {
-                    crate::account::set_user(store, Some(user));
-                    router::navigate(Route::Dashboard);
+        // Never beside a sign-out on the wire (in any tab): its late answer would remove
+        // the new session's cookie (`logout`).
+        crate::logout::when_clear_to_sign_in(store, move || finishing.set(true), move || {
+            finishing.set(false);
+            api::post::<_, plotweb_common::User>("/api/auth/register", &req, move |result| {
+                crate::logout::sign_in_answered(store);
+                match result {
+                    Ok(user) => {
+                        crate::account::set_user(store, Some(user));
+                        router::navigate(Route::Dashboard);
+                    }
+                    Err(e) => {
+                        error.set(Some(e.message));
+                    }
                 }
-                Err(e) => {
-                    error.set(Some(e.message));
-                }
-            }
-            submitting.set(false);
+                submitting.set(false);
+            });
         });
     };
 
@@ -112,10 +120,22 @@ pub fn register_page() -> NodeHandle {
                     ontoggle: move || confirm_visible.update(|v| *v = !*v),
                 }
                 Space { h: "xl" }
-                Button {
-                    full_width: true,
-                    onclick: on_submit,
-                    "Create account"
+                if finishing.get() {
+                    div {
+                        id: "finishing-sign-out",
+                        Button {
+                            full_width: true,
+                            disabled: true,
+                            onclick: move || {},
+                            "Finishing the last sign-out…"
+                        }
+                    }
+                } else {
+                    Button {
+                        full_width: true,
+                        onclick: on_submit,
+                        "Create account"
+                    }
                 }
                 Space { h: "md" }
                 div {
