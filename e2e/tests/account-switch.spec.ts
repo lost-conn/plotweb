@@ -523,6 +523,29 @@ test("a sign-out on the wire in another tab does not sign out the account that s
   await expect(other).not.toHaveURL(/\/login/);
 });
 
+test("a sign-in that fails does not stop a sign-out still owed from being sent again", async ({ page, browser, baseURL }) => {
+  test.setTimeout(90_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await registerNewUser(page, uniqueUser("alice"));
+
+  // The server's proxy fails every sign-out, and then Bob's sign-in too.
+  const failing = (route: import("@playwright/test").Route) =>
+    route.fulfill({ status: 502, contentType: "application/json", body: '{"error":"bad gateway"}' });
+  await page.route(/\/api\/auth\/logout/, failing);
+  await signOut(page);
+  await expect(page.locator("#logout-unconfirmed")).toBeVisible();
+  await page.route(/\/api\/auth\/login/, failing);
+  await page.locator("input[placeholder='Your username']").fill(bob.username);
+  await page.locator("input[placeholder='Your password']").fill(bob.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("bad gateway").first()).toBeVisible({ timeout: 15_000 });
+
+  // The proxy recovers: Alice's sign-out is sent again on its own, and her session ends.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect.poll(() => sessionStatus(page), { timeout: 30_000 }).toBe(401);
+  await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
+});
+
 test("a request made before a sign-in and answered after it does not sign the new account out", async ({
   page,
   browser,

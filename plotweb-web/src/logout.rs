@@ -393,9 +393,14 @@ fn clear_then(store: AppStore, post: Box<dyn FnOnce()>, tried: bool) {
 }
 
 /// The sign-in or registration has been answered, whatever the answer.
-pub(crate) fn sign_in_answered() {
+pub(crate) fn sign_in_answered(store: AppStore) {
     SIGNING_IN.with(|s| s.set(false));
     set_mark(Mark::SigningIn, false);
+    // The sign-in stopped the retries of a sign-out still owed. If it failed, they go on
+    // (a successful one settles the debt right after this: `settled_by_sign_in`).
+    if pending() {
+        schedule_retry(store);
+    }
 }
 
 /// A sign-in or registration replaced the browser's session: nothing is owed any more.

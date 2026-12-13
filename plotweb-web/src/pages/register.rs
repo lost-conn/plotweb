@@ -48,7 +48,7 @@ pub fn register_page() -> NodeHandle {
         // the new session's cookie (`logout`).
         crate::logout::when_clear_to_sign_in(store, move || {
             api::post::<_, plotweb_common::User>("/api/auth/register", &req, move |result| {
-                crate::logout::sign_in_answered();
+                crate::logout::sign_in_answered(store);
                 match result {
                     Ok(user) => {
                         crate::account::set_user(store, Some(user));
