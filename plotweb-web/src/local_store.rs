@@ -953,9 +953,14 @@ pub(crate) fn announce_rescues_in(rescued: Signal<Vec<(String, String)>>) {
 
 /// Re-list the rescued copies into the app's banner: at startup, and whenever one is kept
 /// or dropped. A copy nothing announces is one the author does not know about.
+///
+/// Only the copies of the account signed in now, and those no account was recorded for
+/// (kept by a build before P7d's review): a browser can be shared, and another account's
+/// stored work is never shown ([`rescued_copies_of`]).
 pub(crate) async fn announce_rescues() {
     let Some(rescued) = RESCUED.with(|r| r.get()) else { return };
-    match rescued_copies().await {
+    let account = crate::account::current();
+    match rescued_copies_of(account.as_deref()).await {
         Ok(found) => rescued.set(found),
         Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
     }
@@ -1170,6 +1175,7 @@ pub(crate) async fn preserve_local_copy_in(
             .put(&format!("{base}/delta/{seq:010}"), delta)
             .await?;
     }
+    tag_rescue(backend, &base).await?;
     // Written last: the snapshot's presence is what marks the rescue complete.
     backend.put(&format!("{base}/snapshot"), &doc.snapshot).await?;
     log::warn!(
@@ -1234,14 +1240,60 @@ pub(crate) async fn preserve_local_bytes_in(
         return Ok(false);
     }
     let slot = next_rescue_slot(backend, doc_id).await?;
-    backend
-        .put(&format!("{}{slot}/snapshot", rescue_prefix(doc_id)), bytes)
-        .await?;
+    let base = format!("{}{slot}", rescue_prefix(doc_id));
+    tag_rescue(backend, &base).await?;
+    backend.put(&format!("{base}/snapshot"), bytes).await?;
     log::warn!("local-first: {doc_id}: kept a copy of this device's document as {slot}");
     Ok(true)
 }
 
-/// Every rescued copy on this device, as `(doc_id, slot)` pairs.
+/// Where a rescue records the account it was kept for (signed in when it was kept).
+fn rescue_account_key(base: &str) -> String {
+    format!("{base}/account")
+}
+
+/// Record, beside the rescue at `base`, the account signed in now. Before the snapshot that
+/// completes the rescue, so a complete one always says whose it is (when anyone's).
+async fn tag_rescue(backend: &Rc<dyn Store>, base: &str) -> StorageResult<()> {
+    if let Some(account) = crate::account::current() {
+        backend.put(&rescue_account_key(base), account.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// The rescued copies `account` may see (`None`: nobody is signed in): its own, and those
+/// no account was recorded for. A copy of another account's book list (`user:{id}`) is that
+/// account's whatever was recorded.
+pub(crate) async fn rescued_copies_of(account: Option<&str>) -> StorageResult<Vec<(String, String)>> {
+    let backend = backend().await?;
+    rescued_copies_of_in(&backend, account).await
+}
+
+/// [`rescued_copies_of`] against an explicit backend.
+pub(crate) async fn rescued_copies_of_in(
+    backend: &Rc<dyn Store>,
+    account: Option<&str>,
+) -> StorageResult<Vec<(String, String)>> {
+    let mut shown = Vec::new();
+    for (doc_id, slot) in rescued_copies_in(backend).await? {
+        if let Some(owner) = doc_id.strip_prefix("user:")
+            && Some(owner) != account
+        {
+            continue;
+        }
+        let base = format!("{}{slot}", rescue_prefix(&doc_id));
+        let kept_for = backend.get(&rescue_account_key(&base)).await?;
+        if let Some(owner) = kept_for
+            && Some(String::from_utf8_lossy(&owner).as_ref()) != account
+        {
+            continue;
+        }
+        shown.push((doc_id, slot));
+    }
+    Ok(shown)
+}
+
+/// Every rescued copy on this device, as `(doc_id, slot)` pairs, whoever kept it.
 ///
 /// The surface a "this device held work the server never saw" indicator reads; also
 /// the thing that makes a rescue recoverable rather than merely stored.
@@ -2385,6 +2437,38 @@ mod tests {
             .expect("the rescue outlives the sweep");
         assert_eq!(kept.snapshot, b"ours");
         assert_eq!(kept.deltas, vec![b"unsent".to_vec()]);
+    }
+
+    /// A browser can be shared by several accounts: a rescued copy says whose it is, and
+    /// is listed only for that account (P7d review round 2). One from before the account
+    /// was recorded is listed for everyone, as it was; a copy of an account's book list is
+    /// that account's.
+    #[test]
+    fn a_rescued_copy_is_listed_only_for_the_account_that_kept_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+
+        crate::account::sign_in_for_test(None);
+        block_on(preserve_local_bytes_in(&backend, "chapter:old", b"untagged")).unwrap();
+        crate::account::sign_in_for_test(Some("alice"));
+        block_on(preserve_local_bytes_in(&backend, "chapter:a", b"alice's")).unwrap();
+        block_on(preserve_local_bytes_in(&backend, "user:alice", b"alice's list")).unwrap();
+        crate::account::sign_in_for_test(Some("bob"));
+        block_on(preserve_local_bytes_in(&backend, "chapter:b", b"bob's")).unwrap();
+        crate::account::sign_in_for_test(None);
+
+        let names = |account: Option<&str>| -> Vec<String> {
+            block_on(rescued_copies_of_in(&backend, account))
+                .unwrap()
+                .into_iter()
+                .map(|(doc, _)| doc)
+                .collect()
+        };
+        assert_eq!(names(Some("alice")), ["chapter:a", "chapter:old", "user:alice"]);
+        assert_eq!(names(Some("bob")), ["chapter:b", "chapter:old"]);
+        assert_eq!(names(None), ["chapter:old"], "nobody signed in sees no account's copies");
+        // Every copy is still there, whoever may see it.
+        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 4);
     }
 
     /// Two conflicts in a row keep two copies; the second must not overwrite the first.

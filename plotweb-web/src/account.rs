@@ -33,6 +33,17 @@ pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
     store.current_user.set(user);
 }
 
+/// The account signed in now, as far as this tab knows.
+pub(crate) fn current() -> Option<String> {
+    LAST.with(|l| l.borrow().clone())
+}
+
+/// Tests: the account signed in, with nothing else done.
+#[cfg(test)]
+pub(crate) fn sign_in_for_test(user_id: Option<&str>) {
+    LAST.with(|l| *l.borrow_mut() = user_id.map(str::to_string));
+}
+
 /// Whether going from `last` to `now` must drop what is held for `last`.
 fn must_forget(last: Option<&str>, now: Option<&str>) -> bool {
     match (last, now) {
@@ -46,6 +57,10 @@ fn must_forget(last: Option<&str>, now: Option<&str>) -> bool {
 /// thing kept in memory if that is another account than before. Returns whether it did.
 pub(crate) fn signed_in_as(user_id: Option<&str>, store: AppStore) -> bool {
     let last = LAST.with(|l| l.replace(user_id.map(str::to_string)));
+    if last.as_deref() != user_id {
+        // The banner lists only the copies the account signed in now kept.
+        crate::local_store::spawn(crate::local_store::announce_rescues());
+    }
     if !must_forget(last.as_deref(), user_id) {
         return false;
     }

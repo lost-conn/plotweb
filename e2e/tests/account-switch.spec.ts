@@ -224,3 +224,50 @@ test("work left unsent at sign-out reaches its own book once its owner signs in 
   await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).not.toContain(`chapter:${chapter}`);
   await api.dispose();
 });
+
+test("a copy this device kept aside for one account is listed for that account only", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const bob = await someoneElse(browser, baseURL!);
+  const { alice, salt, chapter } = await aliceWrites(page);
+  // The chapter has synced from here once.
+  await typeInEditor(page, " The server has this.");
+  const api = await apiAs(baseURL!, alice);
+  await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 30_000 }).toContain("The server has this.");
+  await api.dispose();
+  // The server refuses this device's text once: the editor takes the server's copy and
+  // keeps its own aside.
+  let refused = 0;
+  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
+    if (route.request().method() !== "POST" || refused > 0) return route.continue();
+    refused += 1;
+    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+  });
+  await typeInEditor(page, " Only on this device.");
+  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  const banner = page.getByText("never reached the server");
+  await expect(banner).toBeVisible({ timeout: 10_000 });
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+
+  await toDashboard(page);
+  await signOut(page);
+  await expect(banner).toHaveCount(0);
+  await signInHere(page, bob);
+  await page.waitForTimeout(1500);
+  await expect(banner).toHaveCount(0);
+  // Not after a reload either.
+  await page.goto("/");
+  await expect(page.getByText(bob.username, { exact: false }).first()).toBeVisible();
+  await page.waitForTimeout(1500);
+  await expect(banner).toHaveCount(0);
+
+  // Alice's own, kept for her.
+  await signOut(page);
+  await signInHere(page, alice);
+  await expect(banner).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: /View chapter/ }).click();
+  await expect(page.getByText(/Only on this device\./).last()).toBeVisible();
+});
