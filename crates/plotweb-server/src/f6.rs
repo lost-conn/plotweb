@@ -222,7 +222,7 @@ pub struct Marker {
 /// is the file system's own, not data.
 fn is_brand_new(db_url: &str, data_dir: &Path, rhype_dir: &Path, crdt_dir: &Path) -> bool {
     let empty = |dir: &Path| match std::fs::read_dir(dir) {
-        Ok(mut entries) => entries.all(|e| e.is_ok_and(|e| e.file_name() == crate::backup::LOST_FOUND)),
+        Ok(mut entries) => entries.all(|e| e.is_ok_and(|e| crate::backup::is_lost_found(&e, true))),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     };
     sqlite_files(db_url).is_empty() && empty(data_dir) && empty(rhype_dir) && empty(crdt_dir)
