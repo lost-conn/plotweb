@@ -56,11 +56,10 @@
 //! present on that path: on), logged.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
-use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover};
+use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover, SwitchFile};
 use crate::projects::backup::{Coverage, Pace, Wanted};
 
 /// The variable naming the switched books.
@@ -149,11 +148,8 @@ pub mod backup {
 #[derive(Debug)]
 enum Source {
     Inline(Cutover),
-    File {
-        path: PathBuf,
-        stamp: Option<(SystemTime, u64)>,
-        list: Cutover,
-    },
+    /// Re-read when it changes ([`SwitchFile`]).
+    File { file: SwitchFile, list: Cutover },
 }
 
 #[derive(Debug)]
@@ -500,7 +496,7 @@ impl Binder {
         };
         let (list, from) = match &inner.source {
             Source::Inline(c) => (c, String::new()),
-            Source::File { path, list, .. } => (list, format!(" (from {})", path.display())),
+            Source::File { file, list } => (list, format!(" (from {})", file.path.display())),
         };
         let what = if list.is_all() {
             "every project-backed book".to_string()
@@ -515,30 +511,20 @@ impl Binder {
     }
 
     fn refresh(&self) {
-        let path = match self.inner.read() {
-            Ok(inner) => match &inner.source {
-                Source::File { path, .. } => path.clone(),
-                Source::Inline(_) => return,
-            },
-            Err(_) => return,
-        };
-        let stamp = std::fs::metadata(&path)
-            .ok()
-            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        match self.inner.read() {
+            Ok(inner) if matches!(inner.source, Source::File { .. }) => {}
+            _ => return,
+        }
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
-        if let Source::File { stamp: held, list, .. } = &mut guard.source
-            && *held != stamp
+        if let Source::File { file, list } = &mut guard.source
+            && let Some(text) = file.reread("[binder]", ENV)
         {
-            let text = match stamp {
-                Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
-                None => String::new(),
-            };
+            let path = file.path.clone();
             let (fresh, invalid) = parse_switch(&text, BareList::EveryBook);
             log_invalid("[binder]", ENV, Some(&path), &invalid);
             *list = fresh;
-            *held = stamp;
             eprintln!("[binder] binder books from {}: {list:?}", path.display());
             // A re-read says again which books the guard keeps on.
             guard.held_logged.clear();
@@ -548,7 +534,7 @@ impl Binder {
 
 fn source_of(spec: &str) -> Source {
     match file_of(spec) {
-        Some(path) => Source::File { path, stamp: None, list: Cutover::every_book() },
+        Some(path) => Source::File { file: SwitchFile::new(path), list: Cutover::every_book() },
         None => Source::Inline(parse_switch(spec, BareList::EveryBook).0),
     }
 }

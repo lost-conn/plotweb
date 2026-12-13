@@ -97,7 +97,6 @@ pub mod backup;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
 use plotweb_crdt::project::{
     apply_legacy_edit, legacy_view, normalize_book, project_from_book, LegacyRefusal, MigrationFix,
@@ -105,7 +104,7 @@ use plotweb_crdt::project::{
 };
 use plotweb_crdt::BookStructure;
 
-use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover};
+use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover, SwitchFile};
 use crate::sync::DocLocks;
 use crate::AppState;
 
@@ -130,14 +129,11 @@ pub fn doc_id(book_id: &str) -> String {
 enum Source {
     /// The value itself ([`parse_switch`]).
     Inline(Cutover),
-    /// `@path`: the same from a file, re-read when it changes; a missing one is as if
-    /// the variable were unset. For the e2e suite, which creates its books at runtime and
+    /// `@path`: the same from a file, re-read when it changes ([`SwitchFile`]: a missing
+    /// one is as if the variable were unset; one that says nothing or cannot be read keeps
+    /// the value in force). For the e2e suite, which creates its books at runtime and
     /// cannot name them at boot.
-    File {
-        path: PathBuf,
-        stamp: Option<(SystemTime, u64)>,
-        list: Cutover,
-    },
+    File { file: SwitchFile, list: Cutover },
 }
 
 /// Which document this process last decided is live for a book, under its
@@ -217,7 +213,7 @@ impl Projects {
     /// to a file saying one of these (missing: blank).
     pub fn parse(spec: &str) -> Self {
         let source = match file_of(spec) {
-            Some(path) => Source::File { path, stamp: None, list: Cutover::every_book() },
+            Some(path) => Source::File { file: SwitchFile::new(path), list: Cutover::every_book() },
             None => Source::Inline(parse_switch(spec, BareList::Only).0),
         };
         Projects {
@@ -505,34 +501,23 @@ impl Projects {
         };
         match &inner.source {
             Source::Inline(c) => list(c),
-            Source::File { path, list: c, .. } => format!("{} (from {})", list(c), path.display()),
+            Source::File { file, list: c } => format!("{} (from {})", list(c), file.path.display()),
         }
     }
 
     fn refresh(&self) {
-        let path = match self.inner.read() {
-            Ok(inner) => match &inner.source {
-                Source::File { path, .. } => path.clone(),
-                Source::Inline(_) => return,
-            },
-            Err(_) => return,
-        };
-        let stamp = std::fs::metadata(&path)
-            .ok()
-            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        match self.inner.read() {
+            Ok(inner) if matches!(inner.source, Source::File { .. }) => {}
+            _ => return,
+        }
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
         let inner = &mut *guard;
-        if let Source::File {
-            stamp: held, list, ..
-        } = &mut inner.source
-            && *held != stamp
+        if let Source::File { file, list } = &mut inner.source
+            && let Some(text) = file.reread("[projects]", ENV)
         {
-            let text = match stamp {
-                Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
-                None => String::new(),
-            };
+            let path = file.path.clone();
             let (fresh, invalid) = parse_switch(&text, BareList::Only);
             log_invalid("[projects]", ENV, Some(&path), &invalid);
             // A refusal holds until the book's flag status changes (or the next boot):
@@ -550,7 +535,6 @@ impl Projects {
                 eprintln!("[projects] book {id}: its flag changed: the earlier refusal is cleared and it is decided again");
             }
             *list = fresh;
-            *held = stamp;
             // A project checked under the old list must be decided again (a book that
             // was unflagged meanwhile may have been folded back and written).
             inner.known.retain(|_, k| *k == Known::Book);
