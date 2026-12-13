@@ -85,6 +85,13 @@ consistent snapshot. A book flagged at runtime (an `@file` edit, which is for e2
 gets a best-effort copy of the open canonical store (checked by file count and bytes only),
 taken before its project lock so it does not stall other requests.
 
+Since P7d's review a **failed** backup no longer waits for a restart: the next request for a
+book no backup covers tries such a runtime copy, at most once a minute. It is less than the
+boot's: the canonical store only (every book's structure, texts and checkpoints), copied
+while the server writes to it; not SQLite (accounts, beta links, feedback) and not rhypedb
+(ownership). The full one is taken by the next boot only if a book is still uncovered then,
+so after a boot whose backup failed, make room and **restart** if you want it.
+
 1. **Audit (dry run).** Deploy with `PLOTWEB_PROJECTS_AUDIT=on` (flag still empty). It migrates
    every book in memory and writes nothing. Expect one line per book (repairs, refusals,
    `legacy_view == normalized`) and the total

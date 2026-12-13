@@ -159,8 +159,10 @@ struct Inner {
     /// the flag list changes; a `Book` entry stays valid until a decision says otherwise,
     /// since only a decision under the lock can make the project live again.
     known: HashMap<String, Known>,
-    /// The pre-projects backups that exist, and whether more may be taken ([`backup`]).
+    /// The pre-projects backups that exist ([`backup`]).
     coverage: backup::Coverage,
+    /// When a runtime one may be tried.
+    pace: backup::Pace,
     /// Free space a runtime backup must leave (`crate::f6::DEFAULT_RESERVE` normally).
     reserve: u64,
     /// Whether the "no backup, nothing created" line was logged this process.
@@ -220,6 +222,7 @@ impl Projects {
                 refused: HashMap::new(),
                 known: HashMap::new(),
                 coverage: backup::Coverage::default(),
+                pace: Default::default(),
                 reserve: crate::f6::DEFAULT_RESERVE,
                 no_backup_logged: false,
                 exists: HashMap::new(),
@@ -249,6 +252,7 @@ impl Projects {
     /// Record which pre-projects backups exist ([`backup::prepare`]'s answer).
     pub fn set_coverage(&self, coverage: backup::Coverage) {
         if let Ok(mut inner) = self.inner.write() {
+            inner.pace.record(coverage.failed.is_some());
             inner.coverage = coverage;
             inner.no_backup_logged = false;
             inner.exists.clear();
@@ -264,6 +268,14 @@ impl Projects {
     pub fn set_reserve(&self, reserve: u64) {
         if let Ok(mut inner) = self.inner.write() {
             inner.reserve = reserve;
+        }
+    }
+
+    /// How long after a failed backup the next may be tried ([`backup::RETRY_EVERY`]
+    /// normally).
+    pub fn set_retry_every(&self, every: std::time::Duration) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.pace.set_every(every);
         }
     }
 
@@ -287,19 +299,14 @@ impl Projects {
 
     /// Make sure a backup covers `book_id` before its project is created: covered
     /// already, or a canonical-store backup taken now (one at a time). `Err` (why) when
-    /// none can be: a backup failed in this process, or this one did. Blocking.
+    /// there is none: this one failed, or one did less than a minute ago
+    /// ([`backup::Pace`]). Blocking.
     pub fn cover_blocking(&self, book_id: &str, crdt_dir: &Path, backup_root: &Path) -> Result<(), String> {
-        let check = |c: &backup::Coverage| -> Option<Result<(), String>> {
-            if c.covers(book_id) {
-                return Some(Ok(()));
-            }
-            c.failed.as_ref().map(|why| Err(format!("the pre-projects backup failed: {why}")))
-        };
-        if let Some(answer) = check(&self.coverage()) {
+        if let Some(answer) = self.covered_or_not_due(book_id) {
             return answer;
         }
         let _one = self.taking.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(answer) = check(&self.coverage()) {
+        if let Some(answer) = self.covered_or_not_due(book_id) {
             return answer;
         }
         let mut wanted = self.wanted();
@@ -314,26 +321,42 @@ impl Projects {
         let Ok(mut inner) = self.inner.write() else {
             return Err("the flag state is poisoned".into());
         };
+        inner.pace.record(taken.is_err());
         match taken {
             Ok(marker) => {
+                inner.coverage.failed = None;
                 inner.coverage.backups.push(marker);
+                // Projects can be created again: the next absence is worth a line, and what
+                // was seen while they could not be is out of date.
+                inner.no_backup_logged = false;
+                inner.exists.clear();
                 Ok(())
             }
             Err(why) => {
-                backup::log_failed(&why);
-                inner.coverage.failed = Some(why.clone());
+                let again = inner.coverage.failed.replace(why.clone()).is_some();
+                backup::log_runtime_failure(&backup::PROJECTS, again, &why);
                 Err(format!("the pre-projects backup failed: {why}"))
             }
         }
     }
 
-    /// Whether a runtime backup should be taken for `book_id`: none covers it, and none
-    /// failed in this process.
+    /// `Ok` when a backup covers `book_id`, `Err` when none does and the last failed too
+    /// recently to try again; `None`: take one.
+    fn covered_or_not_due(&self, book_id: &str) -> Option<Result<(), String>> {
+        let Ok(inner) = self.inner.read() else {
+            return Some(Err("the flag state is poisoned".into()));
+        };
+        if inner.coverage.covers(book_id) {
+            return Some(Ok(()));
+        }
+        let why = inner.coverage.failed.as_deref().unwrap_or("it was not taken");
+        (!inner.pace.due()).then(|| Err(format!("the pre-projects backup failed: {why}")))
+    }
+
+    /// Whether a runtime backup should be taken for `book_id` now: none covers it, and
+    /// none failed within the last minute.
     pub(crate) fn may_take_for(&self, book_id: &str) -> bool {
-        self.inner
-            .read()
-            .map(|i| !i.coverage.covers(book_id) && i.coverage.failed.is_none())
-            .unwrap_or(false)
+        self.covered_or_not_due(book_id).is_none()
     }
 
     /// A catch-up copy of `book_id`'s project already made this process at `heads`.
@@ -391,8 +414,10 @@ impl Projects {
         }
     }
 
-    /// Whether `book_id` may get a project in this process: a backup covers it, or one
-    /// may still be taken (none failed).
+    /// Whether `book_id` may get a project: a backup covers it, or none has failed since
+    /// one last succeeded. (A failure is tried again, [`Self::may_take_for`]; until that
+    /// succeeds the answer stays no, so the book is not gated on the strength of an
+    /// attempt.)
     pub fn may_create(&self, book_id: &str) -> bool {
         self.inner.read().map(|i| i.coverage.may_create(book_id)).unwrap_or(false)
     }
@@ -1020,7 +1045,8 @@ fn note_ensured(state: &AppState, book_id: &str, ensured: &Ensured) -> bool {
                      document and is not gated (first refused: book {book_id})."
                 );
             }
-            state.projects.mark_refused(book_id, why);
+            // Not remembered as a refusal: it is tried again ([`cover_unlocked`]), and
+            // until a backup succeeds `Projects::may_create` keeps the book off.
             return false;
         }
         Ensured::NoBook => return false,
@@ -1255,9 +1281,15 @@ impl Decision {
 /// pre-projects backup covers it, take the (runtime, canonical-store) backup here, with
 /// no lock held, so the copy never stalls the book's other requests behind the lock.
 /// Creation under the lock re-checks (and, only if this was skipped, e.g. the flag
-/// changed in between, takes it there as a last resort).
+/// changed in between, takes it there as a last resort). After a failure it is tried again
+/// by a later request, at most once a minute ([`backup::Pace`]): asked of a *flagged* book,
+/// since one that could not be backed up does not count as project-backed.
 async fn cover_unlocked(state: &AppState, book_id: &str) {
-    if !state.is_project_book(book_id) || !state.projects.may_take_for(book_id) {
+    if !state.projects.may_take_for(book_id)
+        || state.projects.is_verified(book_id)
+        || state.projects.is_refused(book_id)
+        || !state.is_flagged_book(book_id)
+    {
         return;
     }
     let (projects, crdt, root, book) = (
@@ -1281,7 +1313,7 @@ async fn cover_unlocked(state: &AppState, book_id: &str) {
 /// Before taking `book_id`'s project lock: if it is named for the binder (phase P, P7a)
 /// and no pre-binder backup covers it, take one (runtime, that book's documents) here,
 /// with no lock held — the same pattern as [`cover_unlocked`]. A failure is logged and the
-/// book stays switched off; its next request tries again.
+/// book stays switched off; a later request tries again ([`backup::Pace`]).
 async fn cover_binder_unlocked(state: &AppState, book_id: &str) {
     if !state.binder.may_take_for(book_id) || !state.is_project_book(book_id) {
         return;
@@ -1369,6 +1401,8 @@ pub async fn mode(state: &AppState, book_id: &str) -> Mode {
     if let Some(held) = held_mode(book_id) {
         return held;
     }
+    // First: either may change what is live.
+    cover_unlocked(state, book_id).await;
     cover_binder_unlocked(state, book_id).await;
     let flagged = state.is_project_book(book_id);
     match state.projects.known(book_id) {
@@ -1376,7 +1410,6 @@ pub async fn mode(state: &AppState, book_id: &str) -> Mode {
         Some(Known::Book) if !flagged => return Mode::Book,
         _ => {}
     }
-    cover_unlocked(state, book_id).await;
     let lock = state.doc_locks.for_doc(&doc_id(book_id));
     let _guard = lock.lock().await;
     resolve_locked(state, book_id).await

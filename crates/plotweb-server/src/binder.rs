@@ -22,13 +22,16 @@
 //! (`{backups}/pre-binder-<UTC>/`):
 //!
 //! - **at boot** a **full** backup, if a book that exists is covered by none (from
-//!   `crate::boot_state`, before the stores open). If it fails, the uncovered books stay
-//!   off for the rest of the process, unless they are no longer flat (below), and the next
-//!   boot tries again;
+//!   `crate::boot_state`, before the stores open);
 //! - **at runtime** a copy of **one book's documents** ([`Kind::one_book`]), for a book no
-//!   backup covers: one created since the boot, or named later through the `@file`. Taken
-//!   before the book's project lock. If it fails, the book stays off and its next request
-//!   tries again.
+//!   backup covers: one created since the boot, named later through the `@file`, or left
+//!   uncovered because the boot's failed. Taken before the book's project lock. It holds
+//!   that book's structure, texts, owner records and checkpoints as they are then (the
+//!   project included), not SQLite, rhypedb or any other book.
+//!
+//! While no backup covers it a book stays off (read-only), unless it is no longer flat
+//! (below). A failure, at boot or at runtime, is tried again at the next request for an
+//! uncovered book, at most once a minute ([`Pace`]); the next boot tries a full one.
 //!
 //! [`Kind::one_book`]: crate::projects::backup::Kind::one_book
 //!
@@ -58,7 +61,7 @@ use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use crate::cutover::{parse_switch, BareList, Cutover};
-use crate::projects::backup::{Coverage, Wanted};
+use crate::projects::backup::{Coverage, Pace, Wanted};
 
 /// The variable naming the switched books.
 pub const ENV: &str = "PLOTWEB_BINDER_BOOKS";
@@ -126,7 +129,7 @@ pub mod backup {
         failed: &[
             "NO BINDER WILL BE SWITCHED ON for a book no backup covers: the pre-binder backup did not complete: {why}",
             "Those books open read-only (one that was switched on before and is no longer flat keeps its binder: §3.2).",
-            "Fix the cause (usually disk space) and restart: the next boot tries again.",
+            "Fix the cause (usually disk space). A copy of one such book's documents is tried at its next request, at most once a minute in all; a restart tries the full backup again.",
         ],
         needs: any_book,
         // A `*` backup covers the books it holds, not books created after it: each new
@@ -157,6 +160,8 @@ enum Source {
 struct Inner {
     source: Source,
     coverage: Coverage,
+    /// When a runtime backup may be tried.
+    pace: Pace,
     reserve: u64,
     /// Books already logged as named but not switched on (once each per process).
     warned: BTreeSet<String>,
@@ -166,8 +171,6 @@ struct Inner {
     /// Each checked project's flatness, at the write count it was checked at
     /// ([`crate::sync::project_writes`]): `Some(why)` when it is not flat.
     flat: BTreeMap<String, (u64, Option<String>)>,
-    /// Why each book's runtime backup last failed (tried again on its next request).
-    failed: BTreeMap<String, String>,
     /// Books already logged as kept on by the guard (again after each re-read).
     held_logged: BTreeSet<String>,
     /// Books whose record or project could not be read, logged once each.
@@ -200,11 +203,11 @@ impl Binder {
             inner: Arc::new(RwLock::new(Inner {
                 source: source_of(spec),
                 coverage: Coverage::default(),
+                pace: Pace::default(),
                 reserve: crate::f6::DEFAULT_RESERVE,
                 warned: BTreeSet::new(),
                 recorded: BTreeMap::new(),
                 flat: BTreeMap::new(),
-                failed: BTreeMap::new(),
                 held_logged: BTreeSet::new(),
                 unreadable_logged: BTreeSet::new(),
             })),
@@ -237,6 +240,7 @@ impl Binder {
     /// Record which pre-binder backups exist ([`crate::projects::backup::prepare_kind`]).
     pub fn set_coverage(&self, coverage: Coverage) {
         if let Ok(mut inner) = self.inner.write() {
+            inner.pace.record(coverage.failed.is_some());
             inner.coverage = coverage;
         }
     }
@@ -250,6 +254,14 @@ impl Binder {
     pub fn set_reserve(&self, reserve: u64) {
         if let Ok(mut inner) = self.inner.write() {
             inner.reserve = reserve;
+        }
+    }
+
+    /// How long after a failed backup the next may be tried
+    /// ([`crate::projects::backup::RETRY_EVERY`] normally).
+    pub fn set_retry_every(&self, every: std::time::Duration) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.pace.set_every(every);
         }
     }
 
@@ -295,32 +307,34 @@ impl Binder {
         }
     }
 
-    /// Whether a runtime backup should be taken for `book_id`: named, not covered, and
-    /// no backup failed in this process.
+    /// Whether a runtime backup should be taken for `book_id` now: named, not covered, and
+    /// none failed within the last minute (at boot or since).
     pub(crate) fn may_take_for(&self, book_id: &str) -> bool {
-        self.is_named(book_id)
-            && self
-                .inner
-                .read()
-                .map(|i| !i.coverage.covers(book_id) && i.coverage.failed.is_none())
-                .unwrap_or(false)
+        self.is_named(book_id) && self.covered_or_not_due(book_id).is_none()
+    }
+
+    /// `Ok` when a backup covers `book_id`, `Err` when none does and the last failed too
+    /// recently to try again ([`Pace`]); `None`: take one.
+    fn covered_or_not_due(&self, book_id: &str) -> Option<Result<(), String>> {
+        let Ok(inner) = self.inner.read() else {
+            return Some(Err("the binder state is poisoned".into()));
+        };
+        if inner.coverage.covers(book_id) {
+            return Some(Ok(()));
+        }
+        let why = inner.coverage.failed.as_deref().unwrap_or("it was not taken");
+        (!inner.pace.due()).then(|| Err(format!("the pre-binder backup failed: {why}")))
     }
 
     /// Copy `book_id`'s documents into a pre-binder backup of their own, unless one
-    /// covers it already or the boot's failed. A failure here holds only until the
-    /// book's next request. Blocking.
+    /// covers it already. After a failure, the boot's or one of these, the next is tried a
+    /// minute later at the earliest, whichever book asks. Blocking.
     pub fn cover_blocking(&self, book_id: &str, crdt_dir: &Path, backup_root: &Path) -> Result<(), String> {
-        let check = |c: &Coverage| -> Option<Result<(), String>> {
-            if c.covers(book_id) {
-                return Some(Ok(()));
-            }
-            c.failed.as_ref().map(|why| Err(format!("the pre-binder backup failed: {why}")))
-        };
-        if let Some(answer) = check(&self.coverage()) {
+        if let Some(answer) = self.covered_or_not_due(book_id) {
             return answer;
         }
         let _one = self.taking.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(answer) = check(&self.coverage()) {
+        if let Some(answer) = self.covered_or_not_due(book_id) {
             return answer;
         }
         let reserve = self.inner.read().map(|i| i.reserve).unwrap_or(crate::f6::DEFAULT_RESERVE);
@@ -329,19 +343,16 @@ impl Binder {
         let Ok(mut inner) = self.inner.write() else {
             return Err("the binder state is poisoned".into());
         };
+        inner.pace.record(taken.is_err());
         match taken {
             Ok(marker) => {
-                inner.failed.remove(book_id);
+                inner.coverage.failed = None;
                 inner.coverage.backups.push(marker);
                 Ok(())
             }
             Err(why) => {
-                if inner.failed.insert(book_id.to_string(), why.clone()).as_ref() != Some(&why) {
-                    eprintln!(
-                        "[binder] book {book_id}: NO BINDER: its pre-binder backup did not complete: {why}. \
-                         It opens read-only until one does (tried again on each request)."
-                    );
-                }
+                let again = inner.coverage.failed.replace(why.clone()).is_some();
+                crate::projects::backup::log_runtime_failure(&backup::BINDER, again, &why);
                 Err(format!("the pre-binder backup failed: {why}"))
             }
         }

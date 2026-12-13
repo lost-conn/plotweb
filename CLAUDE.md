@@ -114,8 +114,11 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   count and bytes only), so production flips by env var plus restart, and `@file` flips are for
   testing. So a canary flip
   and a later `*` flip each get a fresh copy. A failed backup leaves every uncovered flagged book
-  on `book:`, ungated (`AppState::is_project_book` false; project existence cached), not retried
-  until the next boot. Books that already have a project need no backup: an unreadable or lost
+  on `book:`, ungated (`AppState::is_project_book` false). **A failure, at boot or at runtime,
+  is tried again without a restart** (P7d review): at the next request that touches an
+  uncovered book, at most one attempt a minute per process and kind (`backup::Pace`,
+  `RETRY_EVERY`), free space checked before any copying, no partial directory left, one log
+  line an attempt. No project is ever made without a covering backup. Books that already have a project need no backup: an unreadable or lost
   marker never un-serves them (an unreadable one is kept as `pre-projects.json.unreadable-<UTC>`
   when the next backup is recorded).
 - **Created once, by the server**: `projects::ensure` runs `project_from_book` on the current
@@ -170,8 +173,9 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   **pre-binder backup** (`{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`; P4's
   mechanism via `projects::backup::Kind`: full at boot for an uncovered book; a book made
   later gets one of **its own documents only**, before the project lock). No book is switched
-  on without it; a failure leaves the book without a binder (read-only in the client), tried
-  again at its next request and at the next boot. A book with its binder on requires client
+  on without it; a failure, at boot or at runtime, leaves the book without a binder (read-only
+  in the client) and is tried again at an uncovered book's next request, at most once a
+  minute (`backup::Pace`, as for the pre-projects one), and at the next boot. A book with its binder on requires client
   schema 4 (sync and REST writes) and reads `Book.binder = true`. Every card's "edited" counts
   note edits (Q5). **Switched on once, not flat, stays on** (§3.2's guard): such a book gets a
   record `_binder/{id}` (`{"since","how"}`) in the canonical store and, once its project

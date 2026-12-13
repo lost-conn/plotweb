@@ -35,8 +35,17 @@
 //! # Failure keeps uncovered books on `book:`
 //!
 //! A backup that is refused (no room) or fails is logged loudly; no project is created for
-//! a book no backup covers, by anything, for the rest of the process ([`Coverage::failed`]):
-//! those books stay on their `book:` documents, ungated. Every boot tries again.
+//! a book no backup covers, by anything, while [`Coverage::failed`] says so: those books
+//! stay on their `book:` documents, ungated. **It is tried again** (P7d review: without a
+//! project a book opens read-only, so waiting for a restart is not good enough): at the
+//! next request that touches such a book, as a runtime backup, but at most once every
+//! [`RETRY_EVERY`] per process ([`Pace`]), and by the next boot, as a full one. Free space
+//! is checked before anything is copied, a failed copy is removed, and a repeated failure
+//! logs one line an attempt.
+//!
+//! What such a runtime backup holds is less than the boot's: the canonical store alone
+//! (or one book's documents, [`Kind::one_book`]), copied while it is being written; not
+//! SQLite, not rhypedb.
 //!
 //! # A marker that cannot be read, or is lost
 //!
@@ -47,7 +56,7 @@
 //! `pre-projects.json.unreadable-<UTC>`, when a new backup is recorded.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +117,7 @@ pub const PROJECTS: Kind = Kind {
     failed: &[
         "NO PROJECT WILL BE CREATED for a book no backup covers: the pre-projects backup did not complete: {why}",
         "Those books stay on their book: documents and are not gated.",
-        "Retried on the next boot.",
+        "Fix the cause (usually disk space). Tried again at such a book's next request, at most once a minute, and at the next boot.",
     ],
     needs: needs_project,
     bound_all: false,
@@ -172,9 +181,41 @@ pub struct Coverage {
     pub backups: Vec<Marker>,
     /// The marker exists but cannot be read (why).
     pub unreadable: Option<String>,
-    /// A backup failed in this process (why): no project is created for a book no backup
-    /// covers until a restart.
+    /// The last backup taken in this process failed (why): no project is created for a book
+    /// no backup covers until one succeeds.
     pub failed: Option<String>,
+}
+
+/// How long after a failed backup the next may be tried.
+pub const RETRY_EVERY: Duration = Duration::from_secs(60);
+
+/// When a runtime backup may be tried: at once, until one fails (at boot or at runtime),
+/// then every [`RETRY_EVERY`] until one succeeds.
+#[derive(Debug)]
+pub(crate) struct Pace {
+    every: Duration,
+    failed_at: Option<Instant>,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace { every: RETRY_EVERY, failed_at: None }
+    }
+}
+
+impl Pace {
+    pub fn due(&self) -> bool {
+        self.failed_at.is_none_or(|at| at.elapsed() >= self.every)
+    }
+
+    /// The outcome of the last attempt.
+    pub fn record(&mut self, failed: bool) {
+        self.failed_at = failed.then(Instant::now);
+    }
+
+    pub fn set_every(&mut self, every: Duration) {
+        self.every = every;
+    }
 }
 
 impl Coverage {
@@ -183,7 +224,7 @@ impl Coverage {
         self.backups.iter().any(|m| m.covers(book_id))
     }
 
-    /// Whether `book_id` may get a project: covered, or a backup may still be taken.
+    /// Whether `book_id` may get a project: covered, or a backup of it has yet to fail.
     pub fn may_create(&self, book_id: &str) -> bool {
         self.failed.is_none() || self.covers(book_id)
     }
@@ -573,8 +614,13 @@ fn marker_list_with(kind: &Kind, backup_root: &Path, marker: &Marker) -> Result<
     serde_json::to_vec_pretty(&file).map_err(|e| format!("encode marker: {e}"))
 }
 
-pub(crate) fn log_failed(why: &str) {
-    log_failed_kind(&PROJECTS, why);
+/// A runtime backup failed: in full the first time, then a line an attempt.
+pub(crate) fn log_runtime_failure(kind: &Kind, again: bool, why: &str) {
+    if again {
+        eprintln!("{} the {} backup failed again: {why}", kind.tag, kind.name);
+    } else {
+        log_failed_kind(kind, why);
+    }
 }
 
 pub(crate) fn log_failed_kind(kind: &Kind, why: &str) {

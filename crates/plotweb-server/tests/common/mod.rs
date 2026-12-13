@@ -562,6 +562,16 @@ impl TestApp {
         coverage
     }
 
+    /// The boot-time pre-binder backup pass for what is named now, with `reserve` to leave
+    /// free (`u64::MAX`: it fails), here and in runtime backups afterwards.
+    pub fn take_binder_backup(&mut self, reserve: u64) -> plotweb_server::projects::backup::Coverage {
+        let wanted = self.state().binder.wanted();
+        let coverage = self.backup_paths().take_binder(reserve, &wanted);
+        self.state().binder.set_coverage(coverage.clone());
+        self.state().binder.set_reserve(reserve);
+        coverage
+    }
+
     /// [`Self::flag_binder`] leaving the pre-binder backup as it stands.
     pub fn flag_binder_without_backup(&mut self, spec: &str) {
         self.state().binder.set(&binder_spec(spec));

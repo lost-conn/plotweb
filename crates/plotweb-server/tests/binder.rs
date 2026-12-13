@@ -334,16 +334,71 @@ async fn a_one_book_backup_holds_that_book_whole_and_nothing_else() {
     assert!(!keys.iter().any(|k| k.contains(&b) || k.contains("stolen")), "only A's: {keys:?}");
 }
 
-/// A runtime backup that fails keeps that book's binder off only until its next request.
+/// P7d review: a boot backup that failed left every uncovered book read-only until a
+/// restart. It is tried again by the books' own requests, and not by each of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_one_book_backup_is_tried_again() {
+async fn a_backup_that_failed_at_boot_is_tried_again_at_most_once_a_minute() {
     let (mut app, a, b) = two_books().await;
     app.flag_binder_without_backup(&format!("{a},{b}"));
-    app.state().binder.set_reserve(u64::MAX);
-    let r = app.get(&format!("/api/books/{a}")).await;
-    assert_eq!(r.status, StatusCode::OK, "still served");
-    assert!(r.json.get("binder").is_none(), "no backup, no binder: {}", r.json);
+    let failed = app.take_binder_backup(u64::MAX);
+    assert!(failed.failed.is_some(), "{failed:?}");
+    // There is room again, but the minute is not over: no request takes one.
     app.state().binder.set_reserve(0);
+    for book in [&a, &b, &a] {
+        let r = app.get(&format!("/api/books/{book}")).await;
+        assert_eq!(r.status, StatusCode::OK, "still served");
+        assert!(r.json.get("binder").is_none(), "no backup, no binder: {}", r.json);
+    }
+    assert!(binder_dirs(&app).is_empty(), "{:?}", binder_dirs(&app));
+
+    // The minute is over, the disk still full: nothing is switched without a backup.
+    app.state().binder.set_retry_every(std::time::Duration::ZERO);
+    app.state().binder.set_reserve(u64::MAX);
+    assert!(app.get(&format!("/api/books/{a}")).await.json.get("binder").is_none());
+    assert!(!app.state().is_binder_book(&a));
+    assert!(binder_dirs(&app).is_empty(), "refused before anything was copied");
+    // That attempt failed too: the next waits its minute, whichever book asks.
+    app.state().binder.set_retry_every(plotweb_server::projects::backup::RETRY_EVERY);
+    app.state().binder.set_reserve(0);
+    assert!(app.get(&format!("/api/books/{b}")).await.json.get("binder").is_none());
+    assert!(binder_dirs(&app).is_empty());
+
+    // Then it succeeds: each book gets its own copy, and its binder, with no restart.
+    app.state().binder.set_retry_every(std::time::Duration::ZERO);
+    assert_eq!(app.get(&format!("/api/books/{a}")).await.json["binder"], json!(true));
+    assert!(app.state().binder.coverage().failed.is_none());
+    app.state().binder.set_retry_every(plotweb_server::projects::backup::RETRY_EVERY);
+    assert_eq!(app.get(&format!("/api/books/{b}")).await.json["binder"], json!(true), "no failure to wait for");
+    let coverage = app.state().binder.coverage();
+    assert_eq!(coverage.backups.iter().map(|m| (m.scope.as_str(), m.covers.clone())).collect::<Vec<_>>(), [
+        ("book", vec![a.clone()]),
+        ("book", vec![b.clone()]),
+    ]);
+    assert_eq!(binder_dirs(&app).len(), 2);
+}
+
+/// A copy that fails half way is taken away, and covers nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_fails_half_way_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut app, a, _) = two_books().await;
+    let history = app.crdt_dir().join("_history").join(&a);
+    std::fs::create_dir_all(&history).unwrap();
+    let blocked = history.join("unreadable");
+    std::fs::write(&blocked, "x").unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&blocked).is_ok() {
+        return; // Running as root: nothing is unreadable.
+    }
+    app.flag_binder_without_backup(&a);
+    assert!(app.get(&format!("/api/books/{a}")).await.json.get("binder").is_none());
+    assert!(app.state().binder.coverage().failed.is_some());
+    assert!(binder_dirs(&app).is_empty(), "{:?}", binder_dirs(&app));
+    assert!(!app.backup_root().join(plotweb_server::binder::backup::MARKER_FILE).exists());
+
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    app.state().binder.set_retry_every(std::time::Duration::ZERO);
     assert_eq!(app.get(&format!("/api/books/{a}")).await.json["binder"], json!(true));
 }
 

@@ -1307,8 +1307,20 @@ Two changes to the machinery behind it:
   each new book gets a backup of its own before its binder is on. That copied the whole
   canonical store. With every book switched that would be one full copy for each project
   anybody creates, so the runtime backup now copies that book's documents, owner records
-  and history only. The boot backup is still the full one. A runtime backup that fails is
-  tried again at the next request for that book, where it used to hold until a restart.
+  and history only. The boot backup is still the full one. A backup that fails, the boot's
+  or a runtime one, is tried again at the next request for a book that has none, at most
+  once a minute in all (`backup::Pace`), where it used to hold until a restart: a book
+  without its backup is read-only in this build.
+
+  | | Boot | Runtime |
+  |---|---|---|
+  | Covers | every book there is, or the ids named | pre-binder: that one book. Pre-projects: the books flagged |
+  | Holds | the whole canonical store with its history, rhypedb, SQLite | pre-binder: that book's structure documents (`project:` too), texts, owner records and checkpoints. Pre-projects: the whole canonical store with its history |
+  | Does not hold | images | SQLite (accounts, beta links, feedback), rhypedb (who owns what), images |
+  | Consistent | yes: nothing is open yet | best effort: copied while the server writes |
+
+  Both check the free space before they copy anything, and neither leaves a partial
+  directory behind when it fails.
 - **The guard reaches the projects flag.** Under `off`, a book that was switched on and is
   not flat stays project-backed, and so keeps its binder, with a log line. `book:` could
   show only part of it. A flat book is folded back whole, as before. The partial fold-back
@@ -1411,7 +1423,13 @@ Needs the author's go-ahead. Merging into `main` deploys nothing; merging into `
      this);
    - `PLOTWEB_PROJECTS_BOOKS`: leave `*`. Never `off`, except as the rollback below;
    - `PLOTWEB_CUTOVER_BOOKS`: leave it (ignored since F6).
-3. **Disk.** The first boot copies the canonical store, rhypedb and SQLite once more.
+3. **Disk: check the free space before deploying.** The first boot copies the canonical
+   store, rhypedb and SQLite once more, and will not start the copy without room for it
+   (`backup::check_space`: the size of the three, a fifth more, and 64 MB left over). So on
+   the volume that holds `PLOTWEB_BACKUP_DIR`, `df -h` has to show more than that; `du -sh`
+   on `PLOTWEB_CRDT_DIR`, `RHYPEDB_DATA_DIR` and the SQLite file gives the size. If it does
+   not, make room first: an older backup directory is the usual candidate, moved off the
+   machine rather than deleted.
 4. **Deploy, and read the boot lines**, in this order:
    - `[binder] pre-binder backup: N book(s) named for the binder and not covered by any
      backup: taking a full backup`, then `[binder] pre-binder backup …/pre-binder-<UTC> ok (full, covers …)`.
@@ -1428,9 +1446,12 @@ Needs the author's go-ahead. Merging into `main` deploys nothing; merging into `
 5. **Check in the app**: a project of your own opens with the binder and takes a word; the
    dashboard's counts are what they were; a beta link still reads.
 6. **If the backup failed** (`NO BINDER WILL BE SWITCHED ON …`, in a starred banner): the books
-   already switched on and covered keep working, every other book opens read-only, and each
-   is backed up and switched on at its next request if it can be. Usually the disk is full:
-   make room and restart.
+   already switched on and covered keep working, and every other book opens read-only.
+   Usually the disk is full: make room. The books then recover by themselves: the next
+   request for one takes a backup of that book and switches it on, at most one attempt a
+   minute until one succeeds, and at once for each after that. Restart instead to get the
+   full backup (SQLite and rhypedb too, see the table in §9) before anybody writes: that is
+   the better choice right after a deploy.
 
 **What can still be undone.**
 
