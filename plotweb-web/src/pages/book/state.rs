@@ -178,6 +178,8 @@ pub(super) struct BookState {
 
     /// The inline chapter title's save timer.
     pub chapter_title_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
+    /// What was typed there and is not written yet (`flush::flush_chapter_title`).
+    pub chapter_title_edit: Signal<Option<super::flush::TitleEdit>>,
 
     // ── Typography state ─────────────────────────────────────────
     pub font_settings: Signal<FontSettings>,
@@ -416,6 +418,7 @@ impl BookState {
             notes_failed: Signal::new(false),
 
             chapter_title_save_timer_id: Signal::new(None),
+            chapter_title_edit: Signal::new(None),
 
             font_settings: Signal::new(FontSettings::default()),
             font_status: Signal::new(None),

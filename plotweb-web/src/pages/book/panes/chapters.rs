@@ -120,15 +120,8 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         auto_save_timer_id.set(None);
     }
 
-    // Make, then clear, any pending chapter-title save: its debounce has not fired yet,
-    // and cancelling the timer alone would drop a title edited just before switching.
-    if let Some(h) = chapter_title_save_timer_id.get() {
-        rinch_core::clear_timeout(h);
-        chapter_title_save_timer_id.set(None);
-        if let BookPane::Editor(leaving_cid) = active_pane.get() {
-            crate::local_project::rename_chapter(&bid, &leaving_cid, &chapter_title.get());
-        }
-    }
+    // A title edited just before switching is still waiting for its save.
+    super::super::flush::flush_chapter_title(state, store);
 
     // Save the chapter we're leaving — but ONLY if its content is the one currently
     // loaded in the editor model. While a switch is still loading (loaded_chapter_id

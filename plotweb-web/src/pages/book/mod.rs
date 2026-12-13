@@ -248,7 +248,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // (`bail_if_stale!`), and this cancels it outright. Read with `is_alive` +
     // `try_get`: whether the page's signals are still alive while its cleanups run is
     // not something to lean on, and `get` panics on a freed slot.
+    // A chapter title still waiting is written here for the one exit that flushes nothing
+    // first, the browser's Back button. Nothing else of the page is read.
+    let cleanup_book = book_id.clone();
     __scope.on_cleanup(move || {
+        if state.chapter_title_edit.is_alive()
+            && let Some(Some(edit)) = state.chapter_title_edit.try_get()
+        {
+            let _ = edit.write(&cleanup_book, store);
+        }
         if note_save_timer_id.is_alive()
             && let Some(Some(handle)) = note_save_timer_id.try_get()
         {
@@ -739,31 +747,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if let Some(h) = chapter_title_save_timer_id.get() {
             rinch_core::clear_timeout(h);
         }
-        // Capture context now, validate when timer fires
-        let captured_bid = bid_signal.get();
-        let captured_cid = if let BookPane::Editor(ref cid) = active_pane.get() {
-            cid.clone()
-        } else {
-            return;
-        };
+        let BookPane::Editor(chapter) = active_pane.get() else { return };
+        let over = crate::local_project::node_title(&bid_signal.get(), &chapter);
+        state.chapter_title_edit.set(Some(flush::TitleEdit { chapter, title: new_title, over }));
         chapter_title_save_timer_id.set(Some(rinch_core::reactive::unowned(|| rinch_core::set_timeout(1000, move || {
             // Bail if this page instance is stale (user navigated away and back)
             bail_if_stale!();
-            // Done waiting: left set, a later switch would take it for a title still to
-            // save and write the field back over a rename made since.
-            chapter_title_save_timer_id.set(None);
-            if let BookPane::Editor(ref current_cid) = active_pane.get() {
-                if *current_cid != captured_cid { return; }
-            } else { return; }
-            let cid = captured_cid;
-            let title = new_title.clone();
-            if crate::local_project::rename_chapter(&captured_bid, &cid, &title) {
-                store.chapters.update(|chapters| {
-                    if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                        ch.title = title;
-                    }
-                });
-            }
+            flush::flush_chapter_title(state, store);
         }))));
     };
 

@@ -73,11 +73,65 @@ fn claim_write(loaded: Signal<Option<String>>, dirty: Signal<bool>, target: &str
     true
 }
 
+/// A chapter's title typed in its editor's title field and not written yet: its save
+/// waits a second.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::pages::book) struct TitleEdit {
+    /// The chapter it was typed for, whatever is open by the time it is written.
+    pub chapter: String,
+    pub title: String,
+    /// The chapter's title when it was typed.
+    pub over: Option<String>,
+}
+
+impl TitleEdit {
+    /// The chapter was renamed elsewhere (its row, another device) since this was typed:
+    /// that is the newer title, and this one is not written over it.
+    fn overtaken(&self, now: Option<&str>) -> bool {
+        now != self.over.as_deref()
+    }
+
+    /// Write it, unless it was overtaken: then the title the chapter has now.
+    pub(in crate::pages::book) fn write(self, book_id: &str, store: AppStore) -> Result<(), String> {
+        let now = crate::local_project::node_title(book_id, &self.chapter);
+        if self.overtaken(now.as_deref()) {
+            return Err(now.unwrap_or_default());
+        }
+        if crate::local_project::rename_chapter(book_id, &self.chapter, &self.title) {
+            store.chapters.update(|chapters| {
+                if let Some(c) = chapters.iter_mut().find(|c| c.id == self.chapter) {
+                    c.title = self.title;
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Write the chapter title still waiting for its save, if any: from its timer, and from
+/// every exit. The title is in the project, not in the chapter's text, so it goes on its
+/// own: whether the text was edited, loaded, or can be synced has no say in it.
+pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppStore) {
+    if let Some(h) = state.chapter_title_save_timer_id.get() {
+        rinch_core::clear_timeout(h);
+        state.chapter_title_save_timer_id.set(None);
+    }
+    let Some(edit) = state.chapter_title_edit.get() else { return };
+    state.chapter_title_edit.set(None);
+    let open = state.active_pane.get() == BookPane::Editor(edit.chapter.clone());
+    if let Err(now) = edit.write(&state.bid_signal.get(), store)
+        && open
+    {
+        state.chapter_title.set(now);
+    }
+}
+
 /// Write out any pending debounced edit on whichever prose surface is active.
 ///
 /// Call this from *every* exit, before the pane changes. Safe to call when nothing is
 /// pending or no editor is open — it no-ops.
 pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
+    flush_chapter_title(state, store);
     match state.active_pane.get() {
         BookPane::Editor(id) => flush_chapter(state, store, id),
         BookPane::NoteEditor(id) => flush_note(state, id),
@@ -213,7 +267,7 @@ fn flush_note(state: BookState, note_id: String) {
 /// chapter arm calls, so they pin the behaviour for every prose surface at once.
 #[cfg(test)]
 mod claim_write_tests {
-    use super::{claim_write, heading_edits};
+    use super::{claim_write, heading_edits, TitleEdit};
     use rinch_core::Signal;
 
     /// A save writes a title or colour only if the author changed it here: the field may
@@ -225,6 +279,16 @@ mod claim_write_tests {
         assert_eq!(heading_edits(&saved, "The crew", Some("teal")), (Some("The crew".into()), None));
         assert_eq!(heading_edits(&saved, "Cast", Some("red")), (None, Some("red".into())));
         assert_eq!(heading_edits(&("Cast".into(), None), "Cast", None), (None, None));
+    }
+
+    /// P7d review: the title waiting for its save goes to the chapter it was typed for,
+    /// and never over a rename made since.
+    #[test]
+    fn a_waiting_title_gives_way_to_a_rename_made_since() {
+        let edit = TitleEdit { chapter: "c".into(), title: "The Storm".into(), over: Some("Draft".into()) };
+        assert!(!edit.overtaken(Some("Draft")));
+        assert!(edit.overtaken(Some("Renamed on the phone")));
+        assert!(edit.overtaken(None), "the chapter is gone");
     }
 
     fn open(id: &str, dirty: bool) -> (Signal<Option<String>>, Signal<bool>) {

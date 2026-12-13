@@ -238,6 +238,7 @@ fn commit_rename(state: BookState, store: AppStore) {
                 rinch_core::clear_timeout(h);
                 state.chapter_title_save_timer_id.set(None);
             }
+            state.chapter_title_edit.set(None);
             state.chapter_title.set(title);
         }
         BookPane::NoteEditor(open) if open == id => {
