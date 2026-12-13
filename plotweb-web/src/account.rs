@@ -266,7 +266,9 @@ pub(crate) fn signed_in_as(user_id: Option<&str>, store: AppStore) -> bool {
 fn forget(store: AppStore) {
     // Answers still on their way for the last account's page are not the next one's.
     crate::open_page::forget();
-    // Its custom spellcheck words must not be the next account's either be the next account's.
+    // A feedback socket opened for the last account must not go on hearing its books.
+    crate::ws::close_account_sockets();
+    // Nor may its custom spellcheck words be the next account's.
     crate::local_dictionary::forget_account(store);
     crate::sync::forget_account();
     crate::local_store::release_surfaces();

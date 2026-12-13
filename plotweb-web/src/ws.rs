@@ -28,21 +28,69 @@ pub enum WsMessage {
     },
 }
 
+/// Who a feedback socket is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketFor {
+    /// The signed-in author (`/api/books/{id}/feedback/ws`): it hears that account's
+    /// book, so it is closed when the account changes ([`close_account_sockets`]).
+    Account,
+    /// A beta link (`/api/beta/{token}/feedback/ws`): the link's, whoever is signed in.
+    Link,
+}
+
+/// What [`connect_feedback_ws`] opened: [`FeedbackSocket::close`] closes it for good (a
+/// closed socket is not reconnected, and hears nothing more). Every page that opens one
+/// closes it when it is left, so sockets do not pile up one per page opened.
+#[derive(Clone)]
+pub struct FeedbackSocket {
+    #[cfg(target_arch = "wasm32")]
+    inner: std::rc::Rc<web::Inner>,
+}
+
+impl FeedbackSocket {
+    /// Close the socket and stop reconnecting it. Closing twice does nothing.
+    pub fn close(&self) {
+        #[cfg(target_arch = "wasm32")]
+        self.inner.close();
+    }
+
+    /// Whether [`close`](Self::close) has been called (or the account it was for changed).
+    pub fn is_closed(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inner.closed.get()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            true
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-pub use web::{connect_feedback_ws, ws_url};
+pub use web::{close_account_sockets, connect_feedback_ws, ws_url};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_stub::{connect_feedback_ws, ws_url};
+pub use native_stub::{close_account_sockets, connect_feedback_ws, ws_url};
 
 // ── Native stub ──────────────────────────────────────────────────────────────
 // Live feedback push isn't wired on native yet (needs an upstream cross-platform
 // WebSocket). These no-ops keep the call sites compiling for desktop.
 #[cfg(not(target_arch = "wasm32"))]
 mod native_stub {
-    use super::WsMessage;
+    use super::{FeedbackSocket, SocketFor, WsMessage};
 
     /// No-op on native: live feedback push isn't available yet.
-    pub fn connect_feedback_ws(_url: &str, _on_message: impl Fn(WsMessage) + 'static) {}
+    pub fn connect_feedback_ws(
+        _url: &str,
+        _for: SocketFor,
+        _on_message: impl Fn(WsMessage) + 'static,
+    ) -> FeedbackSocket {
+        FeedbackSocket {}
+    }
+
+    /// No-op on native: no socket is ever open.
+    pub fn close_account_sockets() {}
 
     /// On native there is no page location; return the path unchanged (the URL is
     /// only consumed by the no-op `connect_feedback_ws`).
@@ -54,9 +102,9 @@ mod native_stub {
 // ── Web implementation ───────────────────────────────────────────────────────
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use super::WsMessage;
+    use super::{FeedbackSocket, SocketFor, WsMessage};
     use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen::JsCast;
 
@@ -65,33 +113,103 @@ mod web {
     /// a new connection is established, the previous `WsConn` is dropped, releasing
     /// the old closures and socket.
     struct WsConn {
-        _ws: web_sys::WebSocket,
+        ws: web_sys::WebSocket,
         _on_msg: Closure<dyn FnMut(web_sys::MessageEvent)>,
         _on_open: Closure<dyn FnMut(web_sys::Event)>,
         _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
         _on_err: Closure<dyn FnMut(web_sys::Event)>,
     }
 
+    impl WsConn {
+        /// Close the socket with its handlers taken off first, so nothing it still
+        /// fires reaches a closure about to be dropped, or reconnects.
+        fn shut(self) {
+            self.ws.set_onmessage(None);
+            self.ws.set_onopen(None);
+            self.ws.set_onclose(None);
+            self.ws.set_onerror(None);
+            let _ = self.ws.close();
+        }
+    }
+
+    /// One feedback socket, across its reconnects.
+    pub(crate) struct Inner {
+        /// Closed for good: never reconnected, and messages are no longer delivered.
+        pub(crate) closed: Cell<bool>,
+        /// Owns the current connection's closures. Replacing its contents on reconnect
+        /// drops the previous closure set instead of leaking it.
+        slot: RefCell<Option<WsConn>>,
+    }
+
+    impl Inner {
+        pub(crate) fn close(&self) {
+            if self.closed.replace(true) {
+                return;
+            }
+            if let Some(conn) = self.slot.borrow_mut().take() {
+                conn.shut();
+            }
+        }
+    }
+
+    /// The last handle gone (its page dropped it): the socket goes with it, rather than
+    /// staying open with its handlers' closures dropped.
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            if let Some(conn) = self.slot.get_mut().take() {
+                conn.shut();
+            }
+        }
+    }
+
+    thread_local! {
+        /// The open sockets that belong to the signed-in account ([`SocketFor::Account`]).
+        static ACCOUNT_SOCKETS: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Close every socket opened for the signed-in account: it signed out, or another
+    /// account signed in (`account::forget`). A socket opened under one account must not
+    /// go on hearing that account's books under the next.
+    pub fn close_account_sockets() {
+        let open = ACCOUNT_SOCKETS.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        for inner in open.iter().filter_map(Weak::upgrade) {
+            inner.close();
+        }
+    }
+
     /// Connect to a feedback WebSocket and call `on_message` for each incoming
-    /// message. Automatically reconnects with exponential backoff on disconnection.
-    pub fn connect_feedback_ws(url: &str, on_message: impl Fn(WsMessage) + 'static) {
+    /// message. Automatically reconnects with exponential backoff on disconnection,
+    /// until the returned socket is closed.
+    pub fn connect_feedback_ws(
+        url: &str,
+        socket_for: SocketFor,
+        on_message: impl Fn(WsMessage) + 'static,
+    ) -> FeedbackSocket {
         let url = url.to_string();
         let on_message = Rc::new(on_message);
         // Shared current-backoff cell: reset to the initial delay on every
         // successful open, and grown (exponential, capped) on each close.
         let backoff = Rc::new(Cell::new(1000));
-        // Slot that owns the current connection's closures. Replacing its contents
-        // on reconnect drops the previous closure set instead of leaking it.
-        let slot: Rc<RefCell<Option<WsConn>>> = Rc::new(RefCell::new(None));
-        do_connect(url, on_message, backoff, slot);
+        let inner = Rc::new(Inner { closed: Cell::new(false), slot: RefCell::new(None) });
+        if socket_for == SocketFor::Account {
+            ACCOUNT_SOCKETS.with(|s| {
+                let mut s = s.borrow_mut();
+                s.retain(|w| w.upgrade().is_some_and(|i| !i.closed.get()));
+                s.push(Rc::downgrade(&inner));
+            });
+        }
+        do_connect(url, on_message, backoff, Rc::downgrade(&inner));
+        FeedbackSocket { inner }
     }
 
     fn do_connect(
         url: String,
         on_message: Rc<dyn Fn(WsMessage)>,
         backoff: Rc<Cell<i32>>,
-        slot: Rc<RefCell<Option<WsConn>>>,
+        socket: Weak<Inner>,
     ) {
+        // Closed (or its page gone) while a reconnect was waiting: stays closed.
+        let Some(inner) = socket.upgrade().filter(|i| !i.closed.get()) else { return };
         let ws = match web_sys::WebSocket::new(&url) {
             Ok(ws) => ws,
             Err(e) => {
@@ -103,7 +221,11 @@ mod web {
 
         // onmessage
         let on_msg_cb = on_message.clone();
+        let socket_for_msg = socket.clone();
         let on_msg = Closure::wrap(Box::new(move |event: web_sys::MessageEvent| {
+            if socket_for_msg.upgrade().is_none_or(|i| i.closed.get()) {
+                return;
+            }
             if let Some(text) = event.data().as_string() {
                 if let Ok(msg) = serde_json::from_str::<WsMessage>(&text) {
                     on_msg_cb(msg);
@@ -125,8 +247,11 @@ mod web {
         let url_for_close = url.clone();
         let on_message_for_close = on_message.clone();
         let backoff_for_close = backoff.clone();
-        let slot_for_close = slot.clone();
+        let socket_for_close = socket.clone();
         let on_close = Closure::wrap(Box::new(move |_: web_sys::CloseEvent| {
+            if socket_for_close.upgrade().is_none_or(|i| i.closed.get()) {
+                return;
+            }
             // Current delay drives this reconnect; the next one doubles (capped).
             let cur = backoff_for_close.get();
             backoff_for_close.set((cur * 2).min(30_000));
@@ -134,9 +259,9 @@ mod web {
             let url2 = url_for_close.clone();
             let cb2 = on_message_for_close.clone();
             let backoff2 = backoff_for_close.clone();
-            let slot2 = slot_for_close.clone();
+            let socket2 = socket_for_close.clone();
             let closure = Closure::once(move || {
-                do_connect(url2, cb2, backoff2, slot2);
+                do_connect(url2, cb2, backoff2, socket2);
             });
             web_sys::window()
                 .unwrap()
@@ -157,8 +282,8 @@ mod web {
 
         // Take ownership of this connection's closures, dropping the previous set
         // (and its socket) instead of leaking them via forget().
-        *slot.borrow_mut() = Some(WsConn {
-            _ws: ws,
+        *inner.slot.borrow_mut() = Some(WsConn {
+            ws,
             _on_msg: on_msg,
             _on_open: on_open,
             _on_close: on_close,

@@ -1,4 +1,4 @@
-import { test, expect, APIRequestContext, Browser, Page, request } from "@playwright/test";
+import { test, expect, APIRequestContext, Browser, Page, WebSocket, request } from "@playwright/test";
 import {
   addChapter,
   createBook,
@@ -408,4 +408,36 @@ test("the last account's custom spellcheck words are neither spared in nor sent 
   const api = await apiAs(baseURL!, alice);
   expect(((await (await api.get("/api/me/dictionary")).json()) as { words: string[] }).words).toEqual(["recieved"]);
   await api.dispose();
+});
+
+test("a project page's feedback socket is closed when the page is left and at sign-out, and not reconnected", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const sockets: WebSocket[] = [];
+  page.on("websocket", (ws) => {
+    if (ws.url().includes("/feedback/ws")) sockets.push(ws);
+  });
+  const open = () => sockets.filter((ws) => !ws.isClosed()).length;
+  await aliceWrites(page);
+  await expect.poll(open).toBe(1);
+
+  // Left for the dashboard (in the app): closed.
+  await toDashboard(page);
+  await expect.poll(open, { timeout: 10_000 }).toBe(0);
+
+  // Opened again: one socket, not two.
+  await page.locator(".shelf .bk").first().click();
+  await expect(page).toHaveURL(/\/project\//);
+  await expect.poll(open).toBe(1);
+
+  // Signed out from the project page: closed, and nothing reconnects.
+  await returnChrome(page);
+  await page.locator('.ws-tools .tool[data-tip="Sign out"]').click();
+  await expect(page).toHaveURL(/\/login/);
+  await expect.poll(open, { timeout: 10_000 }).toBe(0);
+  const made = sockets.length;
+  await page.waitForTimeout(4000);
+  expect(sockets.length).toBe(made);
+  expect(open()).toBe(0);
 });

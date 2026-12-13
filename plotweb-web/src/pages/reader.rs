@@ -1767,7 +1767,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             // Connect WebSocket for real-time feedback
             {
                 let ws_url = crate::ws::ws_url(&format!("/api/beta/{}/feedback/ws", tok));
-                crate::ws::connect_feedback_ws(&ws_url, move |msg| {
+                let socket = crate::ws::connect_feedback_ws(&ws_url, crate::ws::SocketFor::Link, move |msg| {
                     match msg {
                         crate::ws::WsMessage::NewFeedback(fb) => {
                             feedback_list.update(|list| {
@@ -1806,6 +1806,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         }
                     }
                 });
+                // Leaving the page closes it.
+                __scope.on_cleanup(move || socket.close());
             }
         }
         ReaderSource::AuthorPreview(bid) => {

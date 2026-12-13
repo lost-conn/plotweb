@@ -423,7 +423,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     {
         let bid = book_id.clone();
         let ws_url = crate::ws::ws_url(&format!("/api/books/{}/feedback/ws", bid));
-        crate::ws::connect_feedback_ws(&ws_url, move |msg| {
+        let socket = crate::ws::connect_feedback_ws(&ws_url, crate::ws::SocketFor::Account, move |msg| {
             bail_if_stale!();
             match msg {
                 crate::ws::WsMessage::NewFeedback(fb) => {
@@ -454,6 +454,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 }
             }
         });
+        // Leaving the page closes it (one socket per page opened used to stay open, and
+        // reconnect, for the rest of the tab's life).
+        __scope.on_cleanup(move || socket.close());
     }
 
     // ── Save helper for the editor ──────────────────────────────
