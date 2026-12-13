@@ -144,6 +144,9 @@ fn app() -> NodeHandle {
 
     // Another tab of the browser signing out, or in as someone else, is this tab's too.
     crate::account::install(store);
+    // A sign-out the server did not hear is sent again, on a timer and whenever the tab
+    // wakes, not only when the browser says it is back online.
+    logout::install(store);
 
     // Listen for browser back/forward navigation (web only — no History natively).
     #[cfg(target_arch = "wasm32")]
@@ -151,7 +154,13 @@ fn app() -> NodeHandle {
         let popstate_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
             if let Some(window) = web_sys::window() {
                 if let Ok(pathname) = window.location().pathname() {
-                    let route = Route::from_path(&pathname);
+                    let asked = Route::from_path(&pathname);
+                    // Back to an account's page with nobody signed in: the sign-in page,
+                    // and the address says so.
+                    let route = router::guard(store, asked.clone());
+                    if route != asked {
+                        router::replace_state(&route);
+                    }
                     store.current_route.set(route);
                 }
             }
@@ -166,13 +175,14 @@ fn app() -> NodeHandle {
         popstate_closure.forget();
 
         // Work a closed book could not send offline goes as soon as the network is back,
-        // and a page that could not load its project asks for it again.
-        // A sign-out the server did not hear goes first, so nothing is sent under a session
-        // the author has left.
+        // and a page that could not load its project asks for it again. A sign-out the
+        // server did not hear goes first, and they wait for its answer, so nothing is sent
+        // under a session the author has left.
         let online_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
-            logout::back_online(store);
-            sync::back_online();
-            open_page::back_online();
+            logout::before_reconnect(store, || {
+                sync::back_online();
+                open_page::back_online();
+            });
         }) as Box<dyn FnMut(_)>);
         web_sys::window()
             .unwrap()

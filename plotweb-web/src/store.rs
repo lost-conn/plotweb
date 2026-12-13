@@ -169,6 +169,13 @@ pub enum Route {
 }
 
 impl Route {
+    /// Whether the route shows an account's own things (its projects, its settings): only
+    /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
+    /// not ([`crate::router::guard`]).
+    pub fn needs_account(&self) -> bool {
+        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(_))
+    }
+
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),

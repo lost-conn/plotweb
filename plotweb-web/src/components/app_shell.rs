@@ -846,7 +846,9 @@ pub fn app_shell() -> NodeHandle {
                     {structure_notice_banner(__scope, store)}
                 }
 
-                match store.current_route.get() {
+                // An account's own pages are shown only to whoever is signed in, however
+                // the route got here (Back, a link, a retry): `router::guard`.
+                match crate::router::guard(store, store.current_route.get()) {
                     Route::Login => div {
                         style: "flex: 1; min-height: 0; overflow-y: auto;",
                         {crate::pages::login::login_page(__scope)}

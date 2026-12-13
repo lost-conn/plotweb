@@ -14,7 +14,16 @@
 //! - the tab is signed out anyway (the author asked to leave), and the sign-in page says
 //!   that the server could not be reached and the session there is still open
 //!   ([`AppStore::logout_unconfirmed`]);
-//! - it is sent again as soon as the browser is back online ([`back_online`]);
+//! - no page of an account's own is shown, however the tab gets to its address (Back, a
+//!   link, a retry): [`crate::router::guard`] shows the sign-in page, and nothing is
+//!   fetched for them;
+//! - it is sent again on a timer (2 s, doubling, a minute at most), whenever the tab
+//!   wakes (focus, `visibilitychange`, `pageshow`) and when the browser says it is back
+//!   online ([`try_now`]), whichever comes first: a server that was restarting, a proxy's
+//!   `502` or a VPN coming back fire no `online` event;
+//! - after a reconnect it goes before anything else (sync's couriers, a page's retry),
+//!   which waits for its answer ([`before_reconnect`]), and the couriers send nothing
+//!   while it is owed (`sync::run_courier`);
 //! - every session check (startup, a beta link) sends it first and trusts no session
 //!   until it has gone through ([`check_session`]): a reload never signs the account
 //!   back in.
@@ -47,6 +56,9 @@ thread_local! {
     /// Everyone waiting for the answer to the sign-out on its way (a second click, a
     /// session check, coming back online): one request, every one of them answered by it.
     static WAITERS: RefCell<Vec<Box<dyn FnOnce(bool)>>> = const { RefCell::new(Vec::new()) };
+    /// The timer that sends an owed sign-out again, and how many times it has.
+    static RETRY: RefCell<Option<rinch_core::TimeoutHandle>> = const { RefCell::new(None) };
+    static TRIES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Whether the server's answer to `POST /api/auth/logout` means the session there is over:
@@ -95,6 +107,8 @@ fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
         let ended = session_ended(&result);
         if ended {
             set_pending(false);
+            cancel_retry();
+            TRIES.with(|t| t.set(0));
             // Whatever said the session was still open is no longer true.
             rinch_core::untracked(|| store.logout_unconfirmed.set(false));
         } else if let Err(e) = &result {
@@ -134,19 +148,94 @@ fn unheard(store: AppStore) {
         set_pending(false);
     }
     rinch_core::untracked(|| store.logout_unconfirmed.set(true));
+    schedule_retry(store);
 }
 
-/// The browser is back online: send an owed sign-out (web: the `online` event).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn back_online(store: AppStore) {
+/// How long to wait before sending an owed sign-out again, after `tries` attempts: 2 s,
+/// doubling, a minute at most.
+fn delay_ms(tries: u32) -> u32 {
+    2_000u32.saturating_mul(1 << tries.min(5)).min(60_000)
+}
+
+/// Send the owed sign-out again after the next delay, and so on until it is heard (or a
+/// sign-in settles it).
+fn schedule_retry(store: AppStore) {
+    cancel_retry();
+    if !pending() {
+        return;
+    }
+    let tries = TRIES.with(|t| t.replace(t.get().saturating_add(1)));
+    // Unowned: started from request callbacks; cancelled once nothing is owed.
+    let timer = rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(delay_ms(tries), move || {
+            RETRY.with(|r| r.borrow_mut().take());
+            try_now(store);
+        })
+    });
+    RETRY.with(|r| *r.borrow_mut() = Some(timer));
+}
+
+fn cancel_retry() {
+    if let Some(timer) = RETRY.with(|r| r.borrow_mut().take()) {
+        rinch_core::clear_timeout(timer);
+    }
+}
+
+/// Send an owed sign-out now (the timer, the tab waking, the browser back online); if it
+/// is still not heard, again after the next delay.
+pub(crate) fn try_now(store: AppStore) {
     if !pending() {
         return;
     }
     send(store, move |ended| {
         if ended {
             log::info!("sign-out: the server has ended the session");
+        } else if pending() {
+            schedule_retry(store);
         }
     });
+}
+
+/// The browser is back online: `then` (sync's couriers, a page's retry) runs once an owed
+/// sign-out has been heard, never beside it; while it still is not, `then` does not run
+/// (nobody is signed in to run it for: the next sign-in starts the couriers again).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn before_reconnect(store: AppStore, then: impl FnOnce() + 'static) {
+    if !pending() {
+        then();
+        return;
+    }
+    send(store, move |ended| {
+        if ended {
+            log::info!("sign-out: the server has ended the session");
+            then();
+        } else if pending() {
+            schedule_retry(store);
+        }
+    });
+}
+
+/// Send an owed sign-out whenever the tab wakes (web), and keep trying one left from the
+/// last time the browser was open.
+pub(crate) fn install(store: AppStore) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::prelude::Closure;
+        let Some(window) = crate::platform::window() else { return };
+        let wake = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+            try_now(store);
+        });
+        for event in ["focus", "pageshow"] {
+            let _ = window.add_event_listener_with_callback(event, wake.as_ref().unchecked_ref());
+        }
+        if let Some(document) = window.document() {
+            let _ = document.add_event_listener_with_callback("visibilitychange", wake.as_ref().unchecked_ref());
+        }
+        wake.forget();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = store;
 }
 
 /// Ask the server who is signed in (`GET /api/auth/me`), every session check's way: an
@@ -170,6 +259,8 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
 /// A sign-in or registration replaced the browser's session: nothing is owed any more.
 pub(crate) fn settled_by_sign_in(store: AppStore) {
     set_pending(false);
+    cancel_retry();
+    TRIES.with(|t| t.set(0));
     rinch_core::untracked(|| store.logout_unconfirmed.set(false));
 }
 
@@ -179,6 +270,15 @@ mod tests {
 
     fn err(status: u16) -> Result<(), ApiError> {
         Err(ApiError { status, message: String::new() })
+    }
+
+    #[test]
+    fn an_owed_sign_out_is_sent_again_ever_more_slowly() {
+        assert_eq!(delay_ms(0), 2_000);
+        assert_eq!(delay_ms(1), 4_000);
+        assert_eq!(delay_ms(4), 32_000);
+        assert_eq!(delay_ms(5), 60_000);
+        assert_eq!(delay_ms(40), 60_000);
     }
 
     #[test]

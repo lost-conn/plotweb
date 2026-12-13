@@ -368,6 +368,58 @@ test("a sign-out the server does not hear is not pretended: a reload does not si
   await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
 });
 
+test("after a sign-out the server did not hear, Back opens neither the project nor the dashboard, and nothing is fetched for them", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const { salt } = await aliceWrites(page);
+  await toDashboard(page);
+  await page.locator(".shelf .bk").first().click();
+  await expect(page).toHaveURL(new RegExp(`/project/${salt}`));
+  await expect(page.locator("#binder")).toBeVisible();
+
+  // Signed out from the project page; the server never hears it (its session stays open).
+  await page.route(/\/api\/auth\/logout/, (route) => route.abort());
+  await returnChrome(page);
+  await page.locator('.ws-tools .tool[data-tip="Sign out"]').click();
+  await expect(page).toHaveURL(/\/login/);
+  expect(await sessionStatus(page)).toBe(200);
+  const fetched: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/api/books")) fetched.push(r.url());
+  });
+
+  const stillSignedOut = async () => {
+    await expect(page.locator("input[placeholder='Your username']")).toBeVisible({ timeout: 15_000 });
+    // Long enough for a page and its fetches to have come back.
+    await page.waitForTimeout(2000);
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.locator("#binder")).toHaveCount(0);
+    await expect(page.locator(".shelf .bk")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText("Only in Salt");
+  };
+  // Back to the project, then to the dashboard.
+  await page.goBack({ waitUntil: "commit" });
+  await stillSignedOut();
+  await page.goBack({ waitUntil: "commit" });
+  await stillSignedOut();
+  expect(fetched).toEqual([]);
+});
+
+test("a sign-out the server did not hear is sent again without the browser going offline and back", async ({ page }) => {
+  test.setTimeout(60_000);
+  await registerNewUser(page, uniqueUser("alice"));
+
+  // The first one is lost (a proxy's 502, a server restarting): no `online` event follows.
+  let sent = 0;
+  await page.route(/\/api\/auth\/logout/, (route) => (++sent === 1 ? route.abort() : route.continue()));
+  await signOut(page);
+  await expect(page.locator("#logout-unconfirmed")).toBeVisible();
+
+  await expect.poll(() => sessionStatus(page), { timeout: 20_000 }).toBe(401);
+  await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
+});
+
 test("a second click on sign out sends no second sign-out, so the notice always tells the truth", async ({ page }) => {
   test.setTimeout(60_000);
   await registerNewUser(page, uniqueUser("alice"));

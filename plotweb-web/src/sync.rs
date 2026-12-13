@@ -2489,6 +2489,13 @@ fn run_courier(book_id: &str) {
         courier_done(book_id);
         return;
     }
+    if crate::logout::pending() {
+        // Signed out, the server not told yet: its session may still be open, and nothing
+        // goes under a session the author has left. The next sign-in starts it again
+        // (`register_user`).
+        courier_done(book_id);
+        return;
+    }
     if !project_waits(book_id) {
         courier_done(book_id);
         deliver_unsent(book_id);

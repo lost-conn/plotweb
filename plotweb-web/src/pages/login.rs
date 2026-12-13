@@ -87,8 +87,10 @@ pub fn login_page() -> NodeHandle {
                                 color: "yellow",
                                 title: "Signed out on this device only",
                                 "The server could not be reached, so your session there is still \
-                                 open. It is ended as soon as this browser is back online; until \
-                                 then this browser does not sign you back in."
+                                 open. PlotWeb keeps trying to end it while this page is open, and \
+                                 again the next time it is opened in this browser; this notice goes \
+                                 away once it has. Until then this browser holds the session: if you \
+                                 are leaving a shared computer, clear this site's cookies first."
                             }
                         } else {
                             Alert {
