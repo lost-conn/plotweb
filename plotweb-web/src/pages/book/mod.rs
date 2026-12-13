@@ -213,7 +213,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
         new_beta_reader_name,
         new_beta_max_chapter,
         show_feedback_sidebar,
-        _beta_reply_text,
         reply_drafts,
         pending_feedback_scroll,
         editing_beta_link,

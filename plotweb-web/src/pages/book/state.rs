@@ -196,7 +196,6 @@ pub(super) struct BookState {
     pub new_beta_reader_name: Signal<String>,
     pub new_beta_max_chapter: Signal<Option<i64>>,
     pub show_feedback_sidebar: Signal<bool>,
-    pub _beta_reply_text: Signal<String>,
 
     /// Per-feedback author reply drafts, keyed by feedback id. The reply
     /// textareas are controlled off this map (`value:` + `oninput:`) so
@@ -430,7 +429,6 @@ impl BookState {
             new_beta_reader_name: Signal::new(String::new()),
             new_beta_max_chapter: Signal::new(None),
             show_feedback_sidebar: Signal::new(false),
-            _beta_reply_text: Signal::new(String::new()),
 
             reply_drafts: Signal::new(HashMap::new()),
 

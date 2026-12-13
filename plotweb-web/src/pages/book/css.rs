@@ -1807,11 +1807,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     word-break: break-word;
 }
 
-.feedback-meta {
-    font-size: 11px;
-    color: var(--rinch-color-dimmed);
-}
-
 .feedback-replies {
     margin-top: 6px;
     padding-top: 6px;
