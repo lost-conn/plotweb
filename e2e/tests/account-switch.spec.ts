@@ -368,6 +368,38 @@ test("a sign-out the server does not hear is not pretended: a reload does not si
   await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
 });
 
+test("a second click on sign out sends no second sign-out, so the notice always tells the truth", async ({ page }) => {
+  test.setTimeout(60_000);
+  await registerNewUser(page, uniqueUser("alice"));
+
+  // The first sign-out takes a while and then fails; the author clicks again meanwhile.
+  let sent = 0;
+  let sentByFirstAnswer = 0;
+  await page.route(/\/api\/auth\/logout/, async (route) => {
+    sent++;
+    if (sent === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      sentByFirstAnswer = sent;
+      await route.abort();
+    } else {
+      await route.continue();
+    }
+  });
+  const button = page.locator(".dash-topbar-right .dash-logout");
+  await button.click();
+  await button.click();
+  await expect(page).toHaveURL(/\/login/);
+  // By the time the first one is answered, it is the only one that was sent.
+  await expect.poll(() => sentByFirstAnswer, { timeout: 10_000 }).toBeGreaterThan(0);
+  expect(sentByFirstAnswer).toBe(1);
+
+  // Whatever happens next, the notice says the session is open exactly while it is.
+  const banner = page.locator("#logout-unconfirmed");
+  await expect
+    .poll(async () => ((await sessionStatus(page)) === 401) === ((await banner.count()) === 0), { timeout: 15_000 })
+    .toBe(true);
+});
+
 test("the last account's custom spellcheck words are neither spared in nor sent to the next one's", async ({
   page,
   browser,

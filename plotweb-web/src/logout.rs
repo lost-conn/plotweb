@@ -29,7 +29,7 @@
 //! Nothing stored on the device is touched either way: unsent work stays stored and
 //! marked, and goes to its book once its owner signs in again.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::api::{self, ApiError};
 use crate::router;
@@ -44,6 +44,9 @@ thread_local! {
     static PENDING: Cell<bool> = const { Cell::new(false) };
     /// A sign-out is on its way to the server: another is not sent beside it.
     static SENDING: Cell<bool> = const { Cell::new(false) };
+    /// Everyone waiting for the answer to the sign-out on its way (a second click, a
+    /// session check, coming back online): one request, every one of them answered by it.
+    static WAITERS: RefCell<Vec<Box<dyn FnOnce(bool)>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether the server's answer to `POST /api/auth/logout` means the session there is over:
@@ -79,8 +82,11 @@ fn set_pending(owed: bool) {
     PENDING.with(|p| p.set(owed));
 }
 
-/// Send the owed sign-out; `on_done` hears whether the server's session is over now.
-fn send(on_done: impl FnOnce(bool) + 'static) {
+/// Send the owed sign-out; `on_done` hears whether the server's session is over now. A
+/// sign-out already on its way answers this one too: never two beside each other, so a
+/// second click cannot be answered differently from the first.
+fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
+    WAITERS.with(|w| w.borrow_mut().push(Box::new(on_done)));
     if SENDING.with(|s| s.replace(true)) {
         return;
     }
@@ -89,10 +95,14 @@ fn send(on_done: impl FnOnce(bool) + 'static) {
         let ended = session_ended(&result);
         if ended {
             set_pending(false);
+            // Whatever said the session was still open is no longer true.
+            rinch_core::untracked(|| store.logout_unconfirmed.set(false));
         } else if let Err(e) = &result {
             log::warn!("sign-out: the server could not be reached ({}); the session there is still open", e.message);
         }
-        on_done(ended);
+        for waiter in WAITERS.with(|w| std::mem::take(&mut *w.borrow_mut())) {
+            waiter(ended);
+        }
     });
 }
 
@@ -102,9 +112,9 @@ fn send(on_done: impl FnOnce(bool) + 'static) {
 pub(crate) fn sign_out(store: AppStore) {
     // Owed from before it is sent: a reload while it is on its way still ends it.
     set_pending(true);
-    // A sign-out already on its way (sent again on coming back online) answers this one too.
-    SENDING.with(|s| s.set(false));
-    send(move |ended| {
+    // A sign-out already on its way (a second click, sent again on coming back online)
+    // answers this one too.
+    send(store, move |ended| {
         if !ended {
             unheard(store);
         }
@@ -132,10 +142,9 @@ pub(crate) fn back_online(store: AppStore) {
     if !pending() {
         return;
     }
-    send(move |ended| {
+    send(store, move |ended| {
         if ended {
             log::info!("sign-out: the server has ended the session");
-            store.logout_unconfirmed.set(false);
         }
     });
 }
@@ -148,10 +157,8 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
         api::get::<plotweb_common::User>("/api/auth/me", on_done);
         return;
     }
-    SENDING.with(|s| s.set(false));
-    send(move |ended| {
+    send(store, move |ended| {
         if ended {
-            store.logout_unconfirmed.set(false);
             api::get::<plotweb_common::User>("/api/auth/me", on_done);
         } else {
             unheard(store);
