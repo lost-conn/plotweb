@@ -1,10 +1,11 @@
 import { test, expect, Browser, Page } from "@playwright/test";
 import {
   addChapter,
-  chapterPaneTitles,
+  binderReady,
   chapterRow,
+  chapterTitles,
   createBook,
-  deleteChapterFromPane,
+  deleteChapter,
   openChapter,
   registerNewUser,
   returnChrome,
@@ -12,26 +13,9 @@ import {
 } from "./helpers";
 
 /**
- * A cut-over book, with sync on — the configuration production runs.
- *
- * Every other spec runs with cutover off, because a test creates its book at runtime
- * and there is no id to name in `PLOTWEB_CUTOVER_BOOKS` at boot. So these run against a
- * server started with the wildcard:
- *
- *     cd e2e && npm run test:cutover
- *
- * Worth the separate invocation: this combination is where every production bug in this
- * arc has lived, and none of them were reachable from the default suite.
+ * One device writing in an ordinary book, with sync on: the configuration production
+ * runs, and where every production bug in the offline-first arc has lived.
  */
-
-// These need a server started with `PLOTWEB_CUTOVER_BOOKS=*`; run them with
-// `npm run test:cutover`. Running them against the default server would exercise the
-// git-authoritative paths and quietly prove nothing about cutover.
-test.skip(
-  !process.env.PLOTWEB_E2E_CUTOVER,
-  "requires a cut-over server — run `npm run test:cutover`",
-);
-
 
 async function openDevice(browser: Browser, baseURL: string): Promise<Page> {
   const context = await browser.newContext();
@@ -43,11 +27,11 @@ async function openDevice(browser: Browser, baseURL: string): Promise<Page> {
   return page;
 }
 
-/** Chapter titles as the chapters pane lists them, in order. Worth asserting as a list:
+/** Chapter titles as the binder lists them, in order. Worth asserting as a list:
  * the duplication this file exists for shows up as the same title twice, and a looser
  * assertion would miss exactly that. */
 async function sidebar(page: Page): Promise<string[]> {
-  return chapterPaneTitles(page);
+  return chapterTitles(page);
 }
 
 /** How many rows carry this title — 2 is the bug. */
@@ -85,7 +69,7 @@ test("a chapter appears once in the sidebar, not twice", async ({ browser, baseU
 
   // And it survives a reload, which is when the local doc is re-projected.
   await page.reload();
-  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+  await binderReady(page);
   expect(await sidebar(page)).toEqual(expected);
   for (const title of expected) {
     await expect(rowsTitled(page, title)).toHaveCount(1);
@@ -109,9 +93,9 @@ test("deleting and re-adding chapters does not leave duplicates", async ({
   await addChapter(page, "Two");
   await page.waitForTimeout(6000);
 
-  // Delete both, through the row's red trash action and its confirm dialog.
+  // Delete both, from their rows' menus.
   for (const title of ["Two", "One"]) {
-    await deleteChapterFromPane(page, title);
+    await deleteChapter(page, title);
   }
   await page.waitForTimeout(6000);
 
@@ -121,7 +105,7 @@ test("deleting and re-adding chapters does not leave duplicates", async ({
 
   expect(await sidebar(page)).toEqual(["One", "Two"]);
   await page.reload();
-  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+  await binderReady(page);
   expect(await sidebar(page)).toEqual(["One", "Two"]);
   await expect(rowsTitled(page, "One")).toHaveCount(1);
   await expect(rowsTitled(page, "Two")).toHaveCount(1);

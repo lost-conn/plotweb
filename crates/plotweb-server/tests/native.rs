@@ -125,6 +125,12 @@ async fn reads(side: &mut Side) -> Value {
     let ids: Vec<(String, String)> = side.ids.clone();
     for (id, label) in ids {
         for kind in ["chapters", "notes"] {
+            // The one deliberate difference (P7d): the chapter route of a project serves
+            // any live node, since its binder opens them all there; a `book:` book's
+            // serves chapters. `tests/binder.rs` covers it.
+            if kind == "chapters" && label.starts_with('N') {
+                continue;
+            }
             let r = side.app.get(&format!("/api/books/{book}/{kind}/{id}")).await;
             if r.status == StatusCode::OK {
                 out[format!("{kind}/{label}")] = side.normal(&r.json);

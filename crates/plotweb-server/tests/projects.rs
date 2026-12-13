@@ -860,13 +860,15 @@ async fn nothing_flagged_takes_no_backup() {
     let (mut app, _book, _, _) = unflagged_book().await;
     forget_backups(&app);
     app.flag_projects("");
-    let missing = app.backup_root().join("no-such-flag-file");
-    app.flag_projects(&format!("@{}", missing.display()));
     std::fs::create_dir_all(app.backup_root()).unwrap();
-    let empty = app.backup_root().join("empty-flag-file");
-    std::fs::write(&empty, "").unwrap();
-    app.flag_projects(&format!("@{}", empty.display()));
+    let off = app.backup_root().join("flag-file");
+    std::fs::write(&off, "off\n").unwrap();
+    app.flag_projects(&format!("@{}", off.display()));
     assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
+    // A file that goes missing is a flag nobody set: every book (P7d), so a backup.
+    std::fs::remove_file(&off).unwrap();
+    app.flag_projects(&format!("@{}", off.display()));
+    assert_eq!(pre_projects_dirs(&app).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -973,7 +975,7 @@ async fn a_failed_backup_creates_nothing_and_leaves_every_flagged_book_on_book_u
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     app.set_client(Some(SCHEMA_2_CLIENT));
-    // A new flagged book gets no project either, and no backup is retried this process.
+    // A new flagged book gets no project either: the next attempt is a minute away.
     app.flag_projects_without_backup("*");
     let fresh = app.create_book("Born Flagged").await;
     assert!(!has_project(&app, &fresh));
@@ -1006,7 +1008,7 @@ async fn lazy_creation_takes_a_canonical_backup_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_lazy_backup_leaves_the_book_on_book_and_is_not_retried() {
+async fn a_failed_backup_leaves_the_book_on_book_and_is_tried_again_at_most_once_a_minute() {
     let (mut app, book, _, _) = unflagged_book().await;
     forget_backups(&app);
     app.state().projects.set_reserve(u64::MAX);
@@ -1016,12 +1018,46 @@ async fn a_failed_lazy_backup_leaves_the_book_on_book_and_is_not_retried() {
     assert!(!app.state().is_project_book(&book));
     assert!(app.state().projects.coverage().failed.is_some());
     sync_heads_as_schema_1(&mut app, &book).await;
-    // Fixed reserve: still not retried in this process (a boot retries).
-    app.state().projects.set_reserve(plotweb_server::f6::DEFAULT_RESERVE);
-    app.flag_projects_without_backup(&book);
+    // There is room again: not before the minute is over, and not gated meanwhile.
+    app.state().projects.set_reserve(0);
     assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
-    assert!(!has_project(&app, &book));
-    assert!(pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
+    assert!(!has_project(&app, &book) && pre_projects_dirs(&app).is_empty() && !marker_exists(&app));
+    sync_heads_as_schema_1(&mut app, &book).await;
+
+    // Over, and full again: the attempt is refused, nothing is created without a backup,
+    // and the book is still not gated.
+    app.state().projects.set_retry_every(std::time::Duration::ZERO);
+    app.state().projects.set_reserve(u64::MAX);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(!has_project(&app, &book) && !app.state().is_project_book(&book));
+    assert_eq!(std::fs::read_dir(app.backup_root()).map(|d| d.count()).unwrap_or(0), 0, "nothing half-made");
+    sync_heads_as_schema_1(&mut app, &book).await;
+
+    // Then the book's next request takes it, and the book gets its project: no restart.
+    app.state().projects.set_reserve(0);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(has_project(&app, &book) && app.state().is_project_book(&book));
+    assert!(app.state().projects.coverage().failed.is_none());
+    assert_eq!(marker_backups(&app), vec![(vec![book.clone()], "canonical".to_string())]);
+    assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Project);
+}
+
+/// The same after the *boot's* backup failed, which every deploy with a full disk meets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_that_failed_at_boot_is_made_up_for_by_the_books_next_request() {
+    let (mut app, book, _, _) = unflagged_book().await;
+    forget_backups(&app);
+    app.flag_projects_without_backup(&book);
+    assert!(app.take_projects_backup(u64::MAX).failed.is_some());
+    let boot = app.boot_projects().await;
+    assert_eq!((boot.created, boot.refused), (0, 1), "{boot:?}");
+    app.state().projects.set_reserve(0);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(!has_project(&app, &book), "a minute apart");
+    app.state().projects.set_retry_every(std::time::Duration::ZERO);
+    assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Two"]);
+    assert!(has_project(&app, &book) && app.state().is_project_book(&book));
+    assert_eq!(pre_projects_dirs(&app).len(), 1);
 }
 
 // ── P4: fold-back ───────────────────────────────────────────────────────────
@@ -1596,7 +1632,7 @@ async fn a_refusal_is_cleared_when_the_flag_file_changes_the_book_and_rechecks_s
     assert!(app.state().projects.is_refused(&book));
 
     // Unflagged in the file: the refusal is cleared; the book is decided again (book:).
-    std::fs::write(&file, "").unwrap();
+    std::fs::write(&file, "off").unwrap();
     assert_eq!(chapter_titles(&mut app, &book).await, ["One", "Second"]);
     assert!(!app.state().projects.is_refused(&book));
     assert_eq!(projects::mode(app.state(), &book).await, projects::Mode::Book);

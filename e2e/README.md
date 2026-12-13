@@ -38,32 +38,46 @@ E2E_REUSE_SERVER=1 npx playwright test
 Selectors live in `tests/helpers.ts`. The frontend's inputs have no associated
 `<label for>`, so locators target placeholders and button text.
 
-## Cutover + sync
-
-Every spec runs against a server with cutover **off**, because a test creates its book
-at runtime and there is no id to name in `PLOTWEB_CUTOVER_BOOKS` at boot. The cutover
-paths are reached with a wildcard instead:
+## The three servers
 
 ```
-cd e2e && npm run test:cutover      # PLOTWEB_E2E_CUTOVER=* playwright test cutover-sync …
+cd e2e && npm test               # no switch set: every project in the binder, as production is
+cd e2e && npm run test:flips     # the switches are files a spec rewrites
+cd e2e && npm run test:git       # a server whose books are still in git
 ```
 
-**sync-gate.spec.ts** runs in *both* modes, and is the pair that pins which books sync:
-against the default server a git-backed book must touch no sync endpoint, and against the
-cut-over server a browser that has never been configured must sync anyway — writing on it
-reaches a second, equally unconfigured device. Specs that want a device with sync genuinely
-off now have to say so with `plotweb_sync="0"`; leaving the flag unset no longer means off
-for a cut-over book.
+- **Default.** `run-test-server.sh` unsets `PLOTWEB_CUTOVER_BOOKS`, `PLOTWEB_PROJECTS_BOOKS`
+  and `PLOTWEB_BINDER_BOOKS`, so the run is also the proof that a server started with no
+  variables works. Every book is a project with its binder on, and syncs. The whole suite
+  runs here; the specs that need another server skip themselves.
+- **Flips** (`PLOTWEB_E2E_MODE=flips`). No book is a project until a spec says so through
+  `tests/switches.ts` (`projectOn`, `projectsOff`, `bindersOff`). For what happens to a book
+  that moves between its old document and its project, and to one that has no binder. An
+  older build's unsent work cannot be made in this one, which shows such a book read-only,
+  so `tests/legacy-device.ts` puts it into the device's store with the `legacy_edit` example
+  of `plotweb-crdt`.
+- **Git** (`PLOTWEB_E2E_MODE=git`). `PLOTWEB_CUTOVER_BOOKS=off`, F6 off: every book opens
+  read-only (`no-binder.spec.ts`).
 
-Worth the separate invocation: cut over **and** syncing is where every production bug in
-the offline-first arc has lived — reappearing deleted text, chapters locked behind a 409,
-duplicated sidebar rows — and none of them were reachable from the default suite. Reach
-for this one before shipping anything that touches `cutover_*`, `mirror`, or
-`local_book`.
+They replace `test:cutover` and `test:projects`, whose server is now the default one. What
+to allow for in a spec:
 
-The run-test-server script also puts `PLOTWEB_CRDT_DIR` inside the throwaway state dir,
-so canonical documents don't leak between runs; without that a "fresh device" test would
-inherit the previous run's sync history.
+- **Structure made in the UI reaches the server later.** A new chapter or note is made on the
+  device; the server hears of it with the next project sync, on a 1.5s debounce. Reading it
+  back over REST, or opening the book on a second device, must wait for it: `serverChapterId`
+  / `serverNotes`. Seed prose with `importChapters` (or `seedLongChapter`), not `addChapter`
+  plus a body PUT: sync owns bodies, and the server drops a REST body write.
+- **No REST note or chapter writes.** Bodies persist per keystroke and sync; titles, facets,
+  order and links go into the project. `expectNoRestWrite` says so, and the spec then reads
+  the result back.
+- **The sidebar is the binder.** `helpers.ts` has its rows (`chapterRow`, `noteRow`,
+  `chapterTitles`, `noteTitles`) and gestures (`dragChapter`, `renameChapter`,
+  `deleteChapter`, `openNote`, `openTimeline`); on a phone they bring the sheet up first.
+- **A device with sync off** has to say so with `plotweb_sync="0"`.
+
+The script also puts `PLOTWEB_CRDT_DIR` inside the throwaway state dir, so canonical
+documents don't leak between runs; without that a "fresh device" test would inherit the
+previous run's sync history.
 
 ## Upgrade gate (phase P, P0)
 
@@ -71,43 +85,18 @@ The launch script points `PLOTWEB_REQUIRE_SCHEMA` at `<state>/require-schema`, a
 file the server re-reads when it changes; absent (the default) means nothing is gated.
 **upgrade-gate.spec.ts** writes `<book id>=99` there to hold one book it created, checks the
 banner and that the edit stays on the device (and off the server) across a reload, then
-deletes the file and reloads to prove the held edit reaches the server. Its Devices-list
-test runs in both modes; the hold test needs `npm run test:cutover`.
-
-## Projects mode (production's shape)
-
-```
-cd e2e && npm run test:projects     # PLOTWEB_E2E_CUTOVER=* PLOTWEB_E2E_PROJECTS=1 playwright test
-```
-
-Every book project-backed from birth (`PLOTWEB_PROJECTS_BOOKS=*`), as in production since
-the P4 flip; the whole suite runs. The config gives the specs' own REST requests the
-client header, since a project-backed book refuses an unlabelled REST write (426). The
-specs that flip books through the projects file skip themselves.
-
-Two things are different on a project-backed book, and a spec has to allow for both:
-
-- **Structure made in the UI reaches the server later.** "Add chapter" / "Add Note" make
-  the node on the device; the server hears of it with the next project sync, on a 1.5s
-  debounce. Reading it back over REST, or opening the book on a second device, must wait
-  for it: `serverChapterId` / `serverNotes`. Seed prose with `importChapters` (or
-  `seedLongChapter`), not "Add chapter" plus a body PUT: once sync owns a body the server
-  drops a REST body write.
-- **No REST note or chapter writes.** Bodies persist per keystroke and sync; titles,
-  facets and links go into the project. A spec that counts REST PUTs to prove a save
-  happened uses `expectExitWrite` (none on a project book) and reads the result back.
-
-`isProjectBook` tells the two apart from the book itself.
+deletes the file and reloads to prove the held edit reaches the server. A build from before
+the binder is played with `localStorage.plotweb_client_schema` (it can only lower the schema)
+and needs no rule: every book requires schema 4.
 
 ## Known failures
 
-Failures that predate the binder work (P7c) and are not caused by it. A run that fails
-only on these is clean; anything else is new.
+They predate the binder. A run that fails only on these is clean; anything else is new.
 
-- **Default** (`npx playwright test`): `text-alignment.spec.ts:78`.
-- **Cutover** (`PLOTWEB_E2E_CUTOVER=*`, whole suite): `cutover-degraded-save.spec.ts:61`,
-  `cutover-inline-atoms.spec.ts:112`, `notes-sigils.spec.ts:208`,
-  `sync-single-writer.spec.ts:65` and `:104`, `text-alignment.spec.ts:78`.
-- **Projects** (`npm run test:projects`): `cutover-degraded-save.spec.ts:61`,
-  `cutover-inline-atoms.spec.ts:112`, `notes-sigils.spec.ts:208` (fails on main 2e1af57,
-  4 of 4), `sync-single-writer.spec.ts:65` and `:104`, `text-alignment.spec.ts:78`.
+- **Default** (`npm test`): `cutover-degraded-save.spec.ts` ("a save the server cannot store
+  is shown to the author"), `cutover-inline-atoms.spec.ts` ("a blockquote says it is not
+  saving"), `text-alignment.spec.ts` ("centering a paragraph holds in the editor…"). The
+  first two failed on every project-backed book before; the third failed in every mode.
+- **Flips**, **git**: none.
+
+`typography.spec.ts` ("body font choice via the picker") skips itself without a network.

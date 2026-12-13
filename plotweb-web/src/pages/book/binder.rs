@@ -1,12 +1,12 @@
-//! The binder (phase P, P7c; `docs/phase-p7-binder.md` §1): the sidebar of a book whose
-//! binder is switched on (`Book::binder`). One tree of manuscripts and notes, with the
+//! The binder (phase P, P7c/P7d; `docs/phase-p7-binder.md` §1): the sidebar of every book
+//! (`Book::binder`; one whose binder is not on opens read-only, `plain_list`). One tree of manuscripts and notes, with the
 //! trash at the bottom. Rows open by role (decision 2), drag with the notes tree's
 //! geometry (`binder_model::zone_at`), and every row has a ⋯ menu with **Move to…**, so
 //! nothing needs a gesture. On a phone the sidebar is a bottom sheet (`css.rs`).
 //!
 //! Every write is a `crate::local_project::binder_*` op on this device's copy of the
 //! project; the view re-renders from `store.binder`, which `local_book` rebuilds after
-//! each one. A book without the switch never renders this.
+//! each one.
 //!
 //! Interactive controls (twist, ⋯, menu) are siblings of the draggable row, never
 //! inside it: rinch dispatches a click inside a draggable on the drag source (see
@@ -185,24 +185,23 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
         }
         Opens::Chapter => {
             super::flush::flush_pending_edits(state, store);
-            super::panes::chapters::do_switch_chapter(
-                state.active_pane,
-                state.save_alert,
-                state.auto_save_timer_id,
-                state.chapter_title_save_timer_id,
-                state.save_status,
-                state.editor_word_count,
-                state.loaded_chapter_id,
-                state.chapter_dirty,
-                state.chapter_handle,
-                state.chapter_title,
-                store,
-                &bid(state),
-                id,
-            );
+            super::panes::chapters::do_switch_chapter(state, store, id);
+            // Desktop: give the prose the keyboard once the chapter is opened.
+            // Nothing else does, so typing straight after picking a chapter went
+            // to the list row that was clicked and was dropped until the author
+            // also clicked into the text. A tick later so the pane switch has
+            // landed; skipped on web, where focusing the editor would raise the
+            // soft keyboard on a phone just for opening a chapter.
+            #[cfg(not(target_arch = "wasm32"))]
+            rinch_core::set_timeout(0, move || {
+                if state.chapter_handle.is_alive() {
+                    state.chapter_handle.get().focus();
+                }
+            });
         }
         Opens::Note => {
             store.sidebar_open.set(false);
+            state.note_return.set(BookPane::Chapters);
             super::panes::notes::open_note_row(state, store, id.to_string());
         }
     }
@@ -231,10 +230,21 @@ fn commit_rename(state: BookState, store: AppStore) {
     }
     let b = bid(state);
     crate::local_project::binder_rename(&b, &id, &title);
-    // The open editor's title follows.
+    // The open editor's title follows, and a title typed there a moment ago, its save
+    // still waiting, is not written over this one.
     match state.active_pane.get() {
-        BookPane::Editor(open) if open == id => state.chapter_title.set(title),
-        BookPane::NoteEditor(open) if open == id => state.note_editor_title.set(title),
+        BookPane::Editor(open) if open == id => {
+            if let Some(h) = state.chapter_title_save_timer_id.get() {
+                rinch_core::clear_timeout(h);
+                state.chapter_title_save_timer_id.set(None);
+            }
+            state.chapter_title_edit.set(None);
+            state.chapter_title.set(title);
+        }
+        BookPane::NoteEditor(open) if open == id => {
+            state.note_editor_title.set(title.clone());
+            state.note_heading_saved.update(|saved| saved.0 = title);
+        }
         _ => {}
     }
     let _ = store;
@@ -304,6 +314,17 @@ fn row_class(state: BookState, row: &BinderRow) -> String {
 
 fn store_root(row: &BinderRow) -> Option<String> {
     (row.opens == Opens::Manuscript).then(|| row.id.clone())
+}
+
+/// What an event's mark says on hover: when it happens, in the project's calendar.
+fn event_tip(store: AppStore, id: &str) -> String {
+    let notes = store.notes.get();
+    let calendar = super::panes::calendar::book_calendar(store);
+    notes
+        .iter()
+        .find(|n| n.id == id)
+        .and_then(|n| super::notes_filter::span_label(n, &notes, &calendar))
+        .unwrap_or_else(|| "Event".to_string())
 }
 
 fn icon_for(row: &BinderRow) -> TablerIcon {
@@ -412,7 +433,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                         span { class: "bfacet entity", title: "Entity", "\u{25cf}" }
                     }
                     if row.event {
-                        span { class: "bfacet event", title: "Event", "\u{2501}" }
+                        span { class: "bfacet event", title: {move || event_tip(store, &rid.get())}, "\u{2501}" }
                     }
                     if row.recovered.is_some() {
                         span { class: "bpill", title: {tip.clone()}, "recovered" }
@@ -632,12 +653,13 @@ fn rows_in(store: AppStore, pick: impl Fn(&Area) -> bool) -> Vec<BinderRow> {
         .unwrap_or_default()
 }
 
-/// The notes rows the notes filter keeps (Q6: notes only, ancestors kept visible).
-fn filtered_notes(state: BookState, store: AppStore) -> Vec<BinderRow> {
+/// The notes rows the notes filter keeps (Q6: notes only), and whether a row is only the
+/// way to a match (drawn faint).
+fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
     let rows = rows_in(store, |a| *a == Area::Notes);
     let filter = state.notes_filter.get();
     if filter.is_empty() {
-        return rows;
+        return rows.into_iter().map(|r| (r, false)).collect();
     }
     let tree = store.note_tree.get().unwrap_or(plotweb_common::NoteTree {
         root_order: Vec::new(),
@@ -645,7 +667,13 @@ fn filtered_notes(state: BookState, store: AppStore) -> Vec<BinderRow> {
         collapsed: Vec::new(),
     });
     let shown = super::notes_filter::apply_to_tree(&store.notes.get(), &tree, &filter);
-    rows.into_iter().filter(|r| shown.is_shown(&r.id)).collect()
+    rows.into_iter()
+        .filter(|r| shown.is_shown(&r.id))
+        .map(|r| {
+            let muted = shown.is_muted(&r.id);
+            (r, muted)
+        })
+        .collect()
 }
 
 fn row_key(row: &BinderRow) -> String {
@@ -715,9 +743,12 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             }
             {super::panes::notes::render_filter_bar(__scope, state, store)}
             div { class: "brows",
-                for row in filtered_notes(state, store) {
-                    div { key: row_key(&row), style: "display: contents;",
-                        {render_row(__scope, state, store, row.clone())}
+                for item in filtered_notes(state, store) {
+                    div {
+                        key: format!("{item:?}"),
+                        class: if item.1 { "is-muted" } else { "" },
+                        style: "display: contents;",
+                        {render_row(__scope, state, store, item.0.clone())}
                     }
                 }
             }

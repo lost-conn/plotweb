@@ -4,9 +4,11 @@ import {
   createBook,
   createNote,
   openChapter,
-  openNotesPane,
+  openNote,
   registerNewUser,
+  seedNote,
   serverChapterId,
+  serverNotes,
   typeInEditor,
 } from "./helpers";
 
@@ -38,32 +40,10 @@ async function typeInNote(page: Page, text: string) {
   await page.keyboard.type(text);
 }
 
-/**
- * Leave the note editor by the back arrow in its topbar (`go_back_to_notes`).
- *
- * This used to be the *only* exit that saved the note body, so this spec was routed
- * through it deliberately. Every exit flushes now (see `pages/book/flush.rs` and
- * `notes-flush-on-exit.spec.ts`); the helper stays for the places genuinely testing
- * the back arrow.
- */
-async function backToNotes(page: Page) {
+/** Leave the note editor by the back arrow in its topbar, an exit that saves the note. */
+async function leaveNote(page: Page) {
   await page.locator(".note-editor-topbar-left .rinch-action-icon").first().click();
-  await expect(page.locator(".notes-pane-header")).toBeVisible();
-}
-
-/**
- * Open a note from the notes tree by title and wait for its editor.
- *
- * Goes out through the sidebar's "Notes" entry whether or not a note is already open.
- * That is the exit that was broken, and these specs lean on the previous note's body
- * having been saved — the rail's edges are derived from it — so every hop here now
- * exercises the sidebar flush rather than detouring around it.
- */
-async function openNote(page: Page, title: string) {
-  await openNotesPane(page);
-  await page.locator(".notes-tree .note-card-title", { hasText: title }).click();
-  await expect(page.locator(".note-editor-pane")).toBeVisible();
-  await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
+  await expect(page.locator("#manuscript-view")).toBeVisible();
 }
 
 /** The menu rows currently offered, as `label` strings. */
@@ -176,8 +156,7 @@ test("the completion list can be chosen by touch on a phone", async ({ page }) =
   await page.locator("#note-facet-entity").click();
   await expect(page.locator("#note-facet-entity")).toHaveClass(/is-on/);
 
-  // Narrow only once the note is open: the sidebar the notes tree is reached through
-  // collapses at this width, and getting there is not what is under test.
+  // Narrow only once the note is open: getting there is not what is under test.
   await openNote(page, "The siege");
   await page.setViewportSize({ width: 390, height: 844 });
 
@@ -220,10 +199,16 @@ test("a chapter shows which notes say it dramatises them", async ({ page }) => {
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
   await page.locator("#sigil-menu .sigil-row").first().click();
-  await backToNotes(page);
+  await leaveNote(page);
 
-  // Reload so the strip is fed from the server's derived index, not just what this
-  // tab happened to have in memory.
+  // Reload so the strip is fed from the stored index, not just what this tab happened to
+  // have in memory: once the server has it, this device does too.
+  const chapterId = await serverChapterId(page, bookId, "Three Doors");
+  await expect
+    .poll(async () => JSON.stringify((await serverNotes(page, bookId, ["The siege"]))[0].links ?? {}), {
+      timeout: 30_000,
+    })
+    .toContain(chapterId);
   await page.goto(`/book/${bookId}`);
   await openChapter(page, "Three Doors");
   const strip = page.locator(".chapter-backlinks");
@@ -242,39 +227,14 @@ test("notes arriving mid-session do not disturb the chapter editor", async ({ pa
   // swaps only its own subtree and only when the boolean actually flips.
   //
   // This pins that down where it would otherwise be an argument about generated code.
-  // The notes response is held until the caret is live and the strip's condition is
-  // about to flip false -> true, so the flip is deterministic rather than a race.
+  // The note is made elsewhere while the caret is live, and arrives with this device's
+  // next sync poll.
+  test.setTimeout(120_000);
   await registerNewUser(page);
   const bookId = await createBook(page, "Mid-session");
   await addChapter(page, "Chapter One");
-  // The reload below is about to hold the notes request, and the open book reads its
-  // chapters from REST until notes arrive: on a project-backed book the chapter must
-  // have reached the server (the device's next project sync) before it.
+  // The note names the chapter by its title, so the server has to know it.
   await serverChapterId(page, bookId, "Chapter One");
-
-  const note = await (
-    await page.request.post(`/api/books/${bookId}/notes`, {
-      data: { title: "Vess", parent_id: null, color: null },
-    })
-  ).json();
-  await page.request.put(`/api/books/${bookId}/notes/${note.id}`, {
-    data: {
-      content: JSON.stringify({
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "@Chapter-One" }] }],
-      }),
-    },
-  });
-
-  let release: () => void = () => {};
-  const held = new Promise<void>((r) => (release = r));
-  await page.route(`**/api/books/${bookId}/notes`, async (route) => {
-    if (route.request().method() !== "GET") return route.continue();
-    await held;
-    await route.continue();
-  });
-
-  await page.goto(`/book/${bookId}`);
   await openChapter(page, "Chapter One");
   await typeInEditor(page, "hello word here");
 
@@ -289,9 +249,9 @@ test("notes arriving mid-session do not disturb the chapter editor", async ({ pa
   expect(await caret()).toBe(15);
   await expect(page.locator(".chapter-backlinks")).toHaveCount(0);
 
-  // Let the notes land: the strip appears, and nothing else may move.
-  release();
-  await expect(page.locator(".chapter-backlinks")).toHaveCount(1);
+  // Let the note land: the strip appears, and nothing else may move.
+  await seedNote(page, bookId, "Vess", "@Chapter-One");
+  await expect(page.locator(".chapter-backlinks")).toHaveCount(1, { timeout: 60_000 });
 
   expect(
     await page.evaluate(

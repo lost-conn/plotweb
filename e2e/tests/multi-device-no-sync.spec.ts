@@ -1,5 +1,5 @@
 import { test, expect, Browser, Page } from "@playwright/test";
-import { addChapter, createBook, registerNewUser, serverChapterId } from "./helpers";
+import { addChapter, binderReady, chapterRow, createBook, registerNewUser, serverChapterId } from "./helpers";
 
 /**
  * A second device must learn about work done on the first — *without* sync.
@@ -92,13 +92,13 @@ test("a chapter added on one device appears in a book the other had already open
   const { username, password } = await registerNewUser(deviceA);
   const bookId = await createBook(deviceA, "Shared Novel");
   await addChapter(deviceA, "Chapter One");
-  // Opening the book seeds A's local `book:` doc.
-  await expect(deviceA.locator(".chapter-rows .crow").first()).toBeVisible();
+  // Opening the book put its project on A.
+  await expect(chapterRow(deviceA, "Chapter One")).toBeVisible();
 
   const deviceB = await openDevice(browser, baseURL!);
   await signIn(deviceB, username, password);
   await deviceB.goto(`/book/${bookId}`);
-  await expect(deviceB.getByRole("button", { name: "Add chapter" }).first()).toBeVisible();
+  await binderReady(deviceB);
   await addChapter(deviceB, "Chapter Two");
   // On a project-backed book "Chapter Two" is made on B and reaches the server with B's
   // next project sync (a 1.5s debounce). The claim is that A learns it on reopening the
@@ -107,8 +107,8 @@ test("a chapter added on one device appears in a book the other had already open
 
   await deviceA.goto(`/book/${bookId}`);
   await expect(
-    deviceA.locator(".chapter-rows .crow .t", { hasText: "Chapter Two" }),
+    chapterRow(deviceA, "Chapter Two"),
     "a chapter created on another device must reach a device that had already opened the book",
   ).toBeVisible({ timeout: 15_000 });
-  await expect(deviceA.locator(".chapter-rows .crow .t", { hasText: "Chapter One" })).toBeVisible();
+  await expect(chapterRow(deviceA, "Chapter One")).toBeVisible();
 });

@@ -19,6 +19,8 @@ pub mod local_store;
 pub mod local_user;
 pub mod replay;
 pub mod spell;
+pub(crate) mod open_page;
+pub(crate) mod account;
 pub mod store;
 pub mod sync;
 pub mod router;
@@ -53,16 +55,8 @@ fn app() -> NodeHandle {
     // Did this device keep work the server replaced? Asked once at startup, before
     // anything else: a rescue is only useful if the author is told it exists, and until
     // now nothing in the UI ever was.
-    local_store::spawn(async move {
-        match local_store::rescued_copies().await {
-            Ok(found) if !found.is_empty() => {
-                log::warn!("local-first: {} rescued copy/copies on this device", found.len());
-                store.rescued.set(found);
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("local-first: could not list rescued copies: {e}"),
-        }
-    });
+    local_store::announce_rescues_in(store.rescued);
+    local_store::spawn(local_store::announce_rescues());
 
     // The account's custom spellcheck words, brought up the moment there *is* an
     // account — on the session check at startup, and again after a login or a
@@ -125,7 +119,7 @@ fn app() -> NodeHandle {
         api::get::<plotweb_common::User>("/api/auth/me", move |result| {
             match result {
                 Ok(user) => {
-                    store.current_user.set(Some(user));
+                    crate::account::set_user(store, Some(user));
                     let route = match &requested {
                         Route::Login | Route::Register => Route::Dashboard,
                         other => other.clone(),
@@ -145,6 +139,9 @@ fn app() -> NodeHandle {
             store.loading.set(false);
         });
     }
+
+    // Another tab of the browser signing out, or in as someone else, is this tab's too.
+    crate::account::install(store);
 
     // Listen for browser back/forward navigation (web only — no History natively).
     #[cfg(target_arch = "wasm32")]
@@ -166,9 +163,12 @@ fn app() -> NodeHandle {
             .unwrap();
         popstate_closure.forget();
 
-        // Work a closed book could not send offline goes as soon as the network is back.
-        let online_closure =
-            Closure::wrap(Box::new(move |_event: web_sys::Event| sync::back_online()) as Box<dyn FnMut(_)>);
+        // Work a closed book could not send offline goes as soon as the network is back,
+        // and a page that could not load its project asks for it again.
+        let online_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
+            sync::back_online();
+            open_page::back_online();
+        }) as Box<dyn FnMut(_)>);
         web_sys::window()
             .unwrap()
             .add_event_listener_with_callback("online", online_closure.as_ref().unchecked_ref())

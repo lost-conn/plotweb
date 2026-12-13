@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { addChapter, createBook, openChapter, registerNewUser, returnChrome, typeInEditor } from "./helpers";
+import { addChapter, binderReady, chapterRow, createBook, openChapter, registerNewUser, returnChrome, typeInEditor } from "./helpers";
 
 /**
  * Switching chapters must never let one chapter's text reach another.
@@ -56,6 +56,7 @@ test("editor: rapid chapter switching never mixes chapter bodies", async ({ page
   await openChapter(page, "Alpha");
   await expect(page.locator("#editor-main")).toContainText(ALPHA);
   await page.reload();
+  await binderReady(page);
 
   // Slow the main thread so the attach's IndexedDB round-trips stay in flight
   // across the next click — this is what makes the race observable at all.
@@ -65,8 +66,8 @@ test("editor: rapid chapter switching never mixes chapter bodies", async ({ page
   // Switch back and forth without waiting for anything to settle. Each switch
   // starts an attach that the next one supersedes.
   for (let i = 0; i < 6; i++) {
-    await page.locator(".sidebar-chapter-item", { hasText: "Alpha" }).click();
-    await page.locator(".sidebar-chapter-item", { hasText: "Beta" }).click();
+    await chapterRow(page, "Alpha").locator(".brow").click();
+    await chapterRow(page, "Beta").locator(".brow").click();
   }
 
   // Whatever the editor settles on, it must be Beta's body — never Alpha's.

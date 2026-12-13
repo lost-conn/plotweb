@@ -43,33 +43,36 @@ export DIST_DIR="${REPO_ROOT}/plotweb-web/dist"
 # synced before.
 export PLOTWEB_CRDT_DIR="${E2E_STATE}/crdt"
 
-# Cutover is off unless a spec asks for it: `PLOTWEB_E2E_CUTOVER=*` cuts every book
-# over. A test creates its book at runtime, so there is no id to name at boot — the
-# wildcard is the only way to exercise the cut-over paths from e2e at all.
-export PLOTWEB_CUTOVER_BOOKS="${PLOTWEB_E2E_CUTOVER:-}"
+# The switches. Left alone, a server has every book project-backed with its binder on
+# (docs/phase-p7-binder.md, P7d), and that is what the suite runs against: none of the
+# three variables is set, whatever this shell happens to export.
+unset PLOTWEB_CUTOVER_BOOKS PLOTWEB_PROJECTS_BOOKS PLOTWEB_BINDER_BOOKS PLOTWEB_F6
+case "${PLOTWEB_E2E_MODE:-}" in
+  "") ;;
+  flips)
+    # `npm run test:flips`: books are moved between their old document and their project,
+    # and the binder switched off, through two files in the state dir, re-read when they
+    # change (tests/switches.ts). At first no book is a project.
+    echo off > "${E2E_STATE}/projects-books"
+    echo "*" > "${E2E_STATE}/binder-books"
+    # Makes the edits an older build would have left on a device (tests/legacy-device.ts).
+    cargo build -p plotweb-crdt --example legacy_edit
+    export PLOTWEB_PROJECTS_BOOKS="@${E2E_STATE}/projects-books"
+    export PLOTWEB_BINDER_BOOKS="@${E2E_STATE}/binder-books"
+    ;;
+  git)
+    # `npm run test:git`: a server from before the books left git. No book can have a
+    # project here, so none can have the binder: each must open to read (no-binder.spec.ts).
+    export PLOTWEB_CUTOVER_BOOKS=off PLOTWEB_F6=off
+    ;;
+  *) echo "[e2e] unknown PLOTWEB_E2E_MODE '${PLOTWEB_E2E_MODE}'" >&2; exit 2 ;;
+esac
 
 # The upgrade gate (phase P, P0) reads its rules from a file in the state dir, re-read
 # whenever it changes: absent means off, so every spec runs ungated unless it writes
 # `<book id>=<schema>` there (upgrade-gate.spec.ts), and it can lift the gate again
 # without a restart.
 export PLOTWEB_REQUIRE_SCHEMA="@${E2E_STATE}/require-schema"
-
-# Project-backed books (phase P, P2) the same way: the flagged-book list is a file in the
-# state dir, re-read when it changes, absent (nothing flagged, production's default)
-# unless a spec writes a book id there (upgrade-gate.spec.ts).
-export PLOTWEB_PROJECTS_BOOKS="@${E2E_STATE}/projects-books"
-# Production's shape since the P4 flip: every book project-backed from the moment it is
-# made. `PLOTWEB_E2E_PROJECTS=1` (with `PLOTWEB_E2E_CUTOVER=*`; projects need cutover)
-# flags every book with `*`, so the whole suite runs against project-backed books. The
-# specs that flip books on and off through the file skip themselves in this mode.
-if [[ -n "${PLOTWEB_E2E_PROJECTS:-}" ]]; then
-  export PLOTWEB_PROJECTS_BOOKS="*"
-fi
-
-# The binder switch (phase P, P7a/P7c) the same way: a file in the state dir, re-read when
-# it changes, absent (no book switched, production's default) unless a spec writes a
-# book id there (binder.spec.ts). A named book also needs to be project-backed.
-export PLOTWEB_BINDER_BOOKS="@${E2E_STATE}/binder-books"
 
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it

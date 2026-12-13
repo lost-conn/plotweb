@@ -5,14 +5,12 @@ use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
     BetaFeedback, BetaReaderLink, Book, Chapter, CreateBetaLinkRequest,
-    CreateBetaReplyRequest, CreateChapterRequest, CreateNoteRequest,
-    Note, NoteTree, NotesResponse,
-    ReorderChaptersRequest, UpdateBetaLinkRequest, UpdateBookRequest, UpdateChapterRequest,
+    CreateBetaReplyRequest,
+    NoteTree, NotesResponse,
+    UpdateBetaLinkRequest, UpdateBookRequest,
 };
 
 use crate::api;
-use crate::components::pane_header::PANE_HEADER_CSS;
-use crate::components::section_header::{SectionHeader, SECTION_HEADER_CSS};
 use crate::fonts;
 use crate::pages::editor_utils;
 use crate::router;
@@ -27,7 +25,7 @@ mod flush;
 mod modals;
 mod notes_filter;
 mod panes;
-mod sidebar;
+mod plain_list;
 pub(crate) mod sigils;
 mod spine_layout;
 mod stall;
@@ -38,64 +36,158 @@ mod timeline_layout;
 
 use state::BookState;
 
-thread_local! {
-    /// Incremented each time `book_page()` is created so that leaked timer
-    /// closures from a previous page instance can detect they are stale.
-    pub(crate) static PAGE_GEN: Cell<u32> = Cell::new(0);
-}
-
 /// What the main pane shows.
 #[derive(Clone, PartialEq)]
 enum BookPane {
+    /// The manuscript view (`panes::manuscript`), or the notice page of a book without
+    /// a binder (`plain_list`).
     Chapters,
     Editor(String),
     Typography,
     BetaReaders,
-    Notes,
+    /// The notes on a timeline (`panes::notes`).
+    Timeline,
     NoteEditor(String),
     History,
-    /// The book's calendar (notes card 4). Reached from the notes surface and from a
+    /// The book's calendar (notes card 4). Reached from the timeline and from a
     /// note's time field, never from the tools strip: a book that keeps the default
     /// calendar need never see it.
     Calendar,
 }
 
-/// Issue a request whose reply must outlive the inline row that committed it.
-///
-/// Natively, `rinch-http` ties a request's callback to whatever scope is rendering
-/// (or handling the event) when it is issued, and drops the callback unrun if that
-/// scope is disposed before the reply arrives (rinch `park_main_callback`; the log
-/// says "dropping parked callback … unmounted"). The chapters pane's inline title
-/// field commits from its own Enter/blur handler, and committing is exactly what
-/// unmounts it — so the reply to "add chapter" or "rename" was thrown away and the
-/// list never learned of a change the server had made. The web backend never
-/// cancels, which is why only the desktop app showed it.
-///
-/// Callers guard the reply with `bail_if_stale!` instead: what they actually depend
-/// on is this *page*, not the row.
-fn detach_from_row(f: impl FnOnce()) {
-    rinch_core::reactive::unowned(f)
+/// Fetch the book, its chapters, notes and feedback, and open its structure document. If
+/// the server does not send the book or its chapters the page says so (`load_failed`), and
+/// all of it is asked for again, unless the answer was one that will not change.
+fn load_book(state: BookState, store: AppStore, tries: u32) {
+    let BookState { beta_links, beta_feedback, font_settings, bid_signal, .. } = state;
+    let bid = bid_signal.get();
+    api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
+        if !state.live() {
+            return;
+        }
+        // The status of the request that failed, if one did.
+        let mut failed: Option<u16> = None;
+        let book_opt = match book_result {
+            Ok(book) => {
+                let fs = book.font_settings.clone().unwrap_or_default();
+                fonts::load_book_fonts(&fs);
+                font_settings.set(fs);
+                // Before the signal that renders the page, not after: the gate is read
+                // from plain state rather than a signal (as the flag always was), so
+                // the render triggered by `current_book` has to see the answer already
+                // recorded. It also has to be recorded before an editor can attach — a
+                // body registers for sync only if its book's gate is open by then.
+                crate::sync::note_cutover(&book.id, book.cutover, store);
+                store.current_book.set(Some(book.clone()));
+                Some(book)
+            }
+            Err(e) => {
+                failed = Some(e.status);
+                None
+            }
+        };
+        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
+            if !state.live() {
+                return;
+            }
+            // Whether this was a real answer or a failure. A failed fetch used to
+            // become an empty list, and that empty list then *seeded the local
+            // `book:` document* — which is authoritative, so the book was left
+            // genuinely empty until something happened to refill it. The store can
+            // take an empty list harmlessly; the document cannot.
+            let chapters = match ch_result {
+                Ok(chapters) => {
+                    store.chapters.set(chapters.clone());
+                    Some(chapters)
+                }
+                Err(e) => {
+                    failed = failed.or(Some(e.status));
+                    None
+                }
+            };
+            match failed {
+                None => {
+                    state.load_failed.set(false);
+                    state.load_refused.set(false);
+                }
+                // Open as a project in this session already, and still, and the server could
+                // not be asked (offline, or passing trouble): the author goes on with that, as
+                // before the page was left. Never on an answer: a 401, 403 or 404 says this
+                // account may not, or can no longer, open it (signed out, another account, the
+                // book deleted elsewhere), and that is what the page then shows.
+                Some(status)
+                    if crate::open_page::may_pass(status) && crate::local_book::reopen_held(&bid, store) =>
+                {
+                    return;
+                }
+                Some(status) => {
+                    state.load_failed.set(true);
+                    state.load_refused.set(!crate::open_page::may_pass(status));
+                    if crate::open_page::may_pass(status) {
+                        crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
+                    }
+                }
+            }
+
+            // Also fetch the notes, then open the book's structure document (its project,
+            // or `book:` where it has none) and project it over the REST signals. On
+            // divergence the document wins.
+            let bid_book = bid.clone();
+            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
+                if !state.live() {
+                    return;
+                }
+                state.notes_failed.set(notes_result.is_err());
+                let (notes, tree) = match notes_result {
+                    Ok(resp) => (resp.notes, resp.tree),
+                    Err(_) => (
+                        Vec::new(),
+                        NoteTree {
+                            root_order: Vec::new(),
+                            children: Default::default(),
+                            collapsed: Vec::new(),
+                        },
+                    ),
+                };
+                store.notes.set(notes.clone());
+                store.note_tree.set(Some(tree.clone()));
+                if let (Some(book), Some(chapters)) = (book_opt, chapters) {
+                    // The nested sections, with their text, and every body's word count.
+                    crate::local_book::load_tree_extras(&bid_book, store);
+                    crate::local_book::enter(bid_book, book, chapters, notes, tree, store);
+                }
+            });
+
+            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
+                if !state.live() {
+                    return;
+                }
+                if let Ok(links) = links_result {
+                    beta_links.set(links);
+                }
+                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
+                    if !state.live() {
+                        return;
+                    }
+                    if let Ok(fb) = fb_result {
+                        beta_feedback.set(fb);
+                    }
+                });
+            });
+        });
+    });
 }
 
 #[component]
 pub fn book_page(book_id: String) -> NodeHandle {
     let store = use_store::<AppStore>();
-    // For a cut-over book the canonical document is the source of truth and sync is how
-    // an edit reaches it, so with sync off this device is writing only to itself. The
-    // save indicator must not claim otherwise — "Saved" meaning two different things
-    // depending on a flag the author cannot see is how a lost session looks like a
-    // finished one.
-    // For a cut-over book the canonical document is the source of truth and sync
-    // carries the edits; a whole-state PUT can only be a stale duplicate of what the
-    // ops already said, so this device does not send one. Where the book is not cut
-    // over, git is the truth and this write is the only thing that reaches it.
-    let sends_body_content = move || {
-        !store
-            .current_book
-            .get()
-            .map(|b| b.cutover)
-            .unwrap_or(false)
-    };
+    // First of all: what the store holds is still the last project's page.
+    let page = crate::local_book::open_page(&book_id, store);
+    __scope.on_cleanup(move || crate::open_page::leave(page));
+    // The canonical document is the source of truth and sync is how an edit reaches it, so
+    // with sync off this device is writing only to itself. The save indicator must not
+    // claim otherwise — "Saved" meaning two different things depending on a flag the
+    // author cannot see is how a lost session looks like a finished one.
     // Also while the book is held for an upgrade (the server answered 426): the edit is
     // in this device's store and goes no further until PlotWeb is updated.
     let saved_here_only = move || {
@@ -108,16 +200,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // pane/modal render functions take `state: BookState` instead of a long, drifting
     // parameter list. Destructured back into plain locals immediately below so every
     // closure and rsx block downstream is unchanged from before the split.
-    let state = BookState::new(&book_id);
+    let state = BookState::new(&book_id, page);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
     // are destructured here; the rest ride along on `state`, passed whole to the
     // `panes::*::render` / `modals::render` calls at the bottom of this function.
     let BookState {
         active_pane,
-        chapters_collapsed,
         chapter_title,
         save_status,
-        save_alert,
         editor_word_count,
         loaded_chapter_id,
         chapter_dirty,
@@ -127,19 +217,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
         chapter_handle,
         note_handle,
         bid_signal,
-        editing_chapter_id,
-        editing_chapter_title,
-        pending_new_chapter,
         chapter_title_save_timer_id,
-        delete_chapter_target,
-        font_settings,
         beta_links,
         beta_feedback,
         show_beta_link_modal,
         new_beta_reader_name,
         new_beta_max_chapter,
         show_feedback_sidebar,
-        _beta_reply_text,
         reply_drafts,
         pending_feedback_scroll,
         editing_beta_link,
@@ -150,10 +234,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
         new_beta_username,
         edit_beta_username,
         beta_link_error,
-        show_note_modal,
-        new_note_title,
-        new_note_parent_id,
-        new_note_color,
         note_save_status,
         note_save_timer_id,
         history,
@@ -178,12 +258,57 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // (`bail_if_stale!`), and this cancels it outright. Read with `is_alive` +
     // `try_get`: whether the page's signals are still alive while its cleanups run is
     // not something to lean on, and `get` panics on a freed slot.
+    // A chapter title still waiting is written here for the one exit that flushes nothing
+    // first, the browser's Back button. Nothing else of the page is read.
+    let cleanup_book = book_id.clone();
     __scope.on_cleanup(move || {
+        if state.chapter_title_edit.is_alive()
+            && let Some(Some(edit)) = state.chapter_title_edit.try_get()
+        {
+            let _ = edit.write(&cleanup_book, store);
+        }
         if note_save_timer_id.is_alive()
             && let Some(Some(handle)) = note_save_timer_id.try_get()
         {
             rinch_core::clear_timeout(handle);
         }
+    });
+
+    // Whether anything here can be changed (see the field). Written only when that
+    // changes, so nothing drawn under it is redrawn by an ordinary edit.
+    __scope.create_effect(move || {
+        let read_only = !plain_list::has_binder(state, store);
+        state.read_only.set_if_changed(read_only);
+    });
+
+    // What is open was opened on the structure, and with the right to edit, there was
+    // then. When either changes (the project arrives late, or the book moves to one
+    // mid-session) open it again: that attaches the right document, editable or not.
+    let opened_as = std::rc::Rc::new(Cell::new((None, true)));
+    __scope.create_effect(move || {
+        let structure = store.opened.get().map(|(_, s)| s);
+        let now = (structure, state.read_only.get());
+        if opened_as.replace(now) == now || structure.is_none() {
+            return;
+        }
+        rinch_core::untracked(|| match active_pane.get() {
+            BookPane::Editor(id) => binder::open_row(state, store, &id, crate::binder_model::Opens::Chapter),
+            BookPane::NoteEditor(id) => binder::open_row(state, store, &id, crate::binder_model::Opens::Note),
+            _ => {}
+        });
+    });
+
+    // A container's own text is optional: say what it is for while there is none.
+    __scope.create_effect(move || {
+        store.binder.with(|_| ());
+        let container = match active_pane.get() {
+            BookPane::Editor(id) => {
+                crate::local_book::with_open_project(&bid_signal.get(), |p| !p.tree().children(&id).is_empty())
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        chapter_handle.get().set_placeholder(if container { state::CONTAINER_PLACEHOLDER } else { "" });
     });
 
     // The "no text of its own" line (phase P, P7b) is about the node it was opened for:
@@ -199,6 +324,34 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if !stays {
             rinch_core::untracked(|| crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE));
         }
+    });
+
+    // The open chapter's or note's title follows its row when it is renamed elsewhere (the
+    // binder, another device), unless the author is typing one here.
+    __scope.create_effect(move || {
+        store.binder.with(|_| ());
+        rinch_core::untracked(|| {
+            let bid = bid_signal.get();
+            match active_pane.get() {
+                BookPane::Editor(id) if chapter_title_save_timer_id.get().is_none() => {
+                    if let Some(title) = crate::local_project::node_title(&bid, &id)
+                        && title != chapter_title.get()
+                    {
+                        chapter_title.set(title);
+                    }
+                }
+                BookPane::NoteEditor(id) => {
+                    let shown = (state.note_editor_title.get(), state.note_editor_color.get());
+                    if shown == state.note_heading_saved.get()
+                        && let Some((title, color)) = crate::local_project::note_heading(&bid, &id)
+                        && shown != (title.clone(), color.clone())
+                    {
+                        state.show_note_heading(title, color);
+                    }
+                }
+                _ => {}
+            }
+        });
     });
 
     // ── Keep the spellchecker's word lists current ───────────────
@@ -245,29 +398,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     };
 
-    PAGE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
-    let page_gen = PAGE_GEN.with(|g| g.get());
-
-    // Return early unless this particular mount of the book page is still live.
-    //
-    // Deferred work — debounced saves, the writing-idle timer, in-flight fetch
-    // callbacks — can outlive the scope that owns the signals it touches, and
-    // `Signal::get()` *panics* on a freed slot (`set`/`update` merely warn). Two
-    // different things can make a callback stale, and each guard alone lets the
-    // other through:
-    //
-    // * `PAGE_GEN` catches a *remount of this same page* — opening another book
-    //   bumps the counter while the old timers are still armed. It cannot catch
-    //   navigation *away*, because leaving for the reader or the dashboard never
-    //   re-runs this setup and so never bumps it.
-    // * `is_alive` catches *scope disposal*, which is exactly the cross-page
-    //   case: the signals are freed even though the generation still matches.
-    //
-    // `active_pane` is the canary — every signal here belongs to the same scope,
-    // so if it is gone they all are.
+    // Return early unless this opening of the page is still the one on screen
+    // (`BookState::live` says what that guards against).
     macro_rules! bail_if_stale {
         () => {
-            if PAGE_GEN.with(|g| g.get()) != page_gen || !active_pane.is_alive() {
+            if !state.live() {
                 return;
             }
         };
@@ -276,103 +411,20 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // Trigger font catalog fetch
     fonts::fetch_font_catalog();
 
-    // Fetch book and chapters
-    let bid = book_id.clone();
-    api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
-        let book_opt = match book_result {
-            Ok(book) => {
-                let fs = book.font_settings.clone().unwrap_or_default();
-                fonts::load_book_fonts(&fs);
-                font_settings.set(fs);
-                // Before the signal that renders the page, not after: the gate is read
-                // from plain state rather than a signal (as the flag always was), so
-                // the render triggered by `current_book` has to see the answer already
-                // recorded. It also has to be recorded before an editor can attach — a
-                // body registers for sync only if its book's gate is open by then.
-                crate::sync::note_cutover(&book.id, book.cutover, store);
-                store.current_book.set(Some(book.clone()));
-                Some(book)
-            }
-            Err(_) => None,
-        };
-        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
-            // Whether this was a real answer or a failure. A failed fetch used to
-            // become an empty list, and that empty list then *seeded the local
-            // `book:` document* — which is authoritative, so the book was left
-            // genuinely empty until something happened to refill it. The store can
-            // take an empty list harmlessly; the document cannot.
-            let loaded = ch_result.is_ok();
-            let chapters = ch_result.unwrap_or_default();
-            store.chapters.set(chapters.clone());
+    // Say so if the book is still not open after a while (`plain_list`).
+    rinch_core::reactive::unowned(|| rinch_core::set_timeout(plain_list::SLOW_MS, move || {
+        bail_if_stale!();
+        state.load_slow.set(true);
+    }));
 
-            // Local-first book structure (Phase 2 · Slice 1 · deliverable 2): also
-            // fetch the notes, then seed-or-load the hand-projected `book:` Automerge
-            // doc and project it back over the REST signals (chapter order/titles +
-            // notes tree). On divergence the local doc wins. Additive — the REST
-            // loads/PUTs stay intact (dual-write).
-            let bid_book = bid.clone();
-            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
-                let (notes, tree) = match notes_result {
-                    Ok(resp) => (resp.notes, resp.tree),
-                    Err(_) => (
-                        Vec::new(),
-                        NoteTree {
-                            root_order: Vec::new(),
-                            children: Default::default(),
-                            collapsed: Vec::new(),
-                        },
-                    ),
-                };
-                store.notes.set(notes.clone());
-                store.note_tree.set(Some(tree.clone()));
-                if let Some(book) = book_opt
-                    && loaded
-                {
-                    // A binder book (phase P, P7c) also reads its included sections
-                    // (nested ones too, with their text) and every body's word count.
-                    store.word_counts.set(Default::default());
-                    if book.binder == Some(true) {
-                        let bid_sections = bid_book.clone();
-                        api::get::<Vec<Chapter>>(&format!("/api/books/{}/sections", bid_book), move |r| {
-                            if let Ok(sections) = r {
-                                crate::local_book::add_rest_sections(&bid_sections, sections);
-                            }
-                        });
-                        api::get::<std::collections::HashMap<String, u64>>(
-                            &format!("/api/books/{}/word-counts", bid_book),
-                            move |r| {
-                                if let Ok(counts) = r {
-                                    store.word_counts.update(|w| {
-                                        for (doc, n) in counts {
-                                            w.entry(doc).or_insert(n);
-                                        }
-                                    });
-                                }
-                            },
-                        );
-                    }
-                    crate::local_book::enter(bid_book, book, chapters, notes, tree, store);
-                }
-            });
-
-            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
-                if let Ok(links) = links_result {
-                    beta_links.set(links);
-                }
-                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
-                    if let Ok(fb) = fb_result {
-                        beta_feedback.set(fb);
-                    }
-                });
-            });
-        });
-    });
+    load_book(state, store, 0);
 
     // Connect WebSocket for real-time feedback
     {
         let bid = book_id.clone();
         let ws_url = crate::ws::ws_url(&format!("/api/books/{}/feedback/ws", bid));
         crate::ws::connect_feedback_ws(&ws_url, move |msg| {
+            bail_if_stale!();
             match msg {
                 crate::ws::WsMessage::NewFeedback(fb) => {
                     beta_feedback.update(|list| {
@@ -419,14 +471,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         // set for the life of the page and the next switch re-saves content nobody
         // touched — which is the very write this guard exists to prevent.
         chapter_dirty.set(false);
-        // Serialize the durable save shape (DocNode JSON) straight from the model.
-        let Some(content) = editor_utils::editor_content_json(&chapter_handle.get()) else {
-            return;
-        };
         let bid = bid_signal.get();
-        // Sync is the only writer of this body in a cut-over book, so if it is stalled
-        // the PUT below would come back durable having carried nothing and flip the
-        // indicator to "Saved". Re-mark the surface dirty on the way out: it was
+        // Sync is the only writer of this body, so if it is stalled "Saved" would be
+        // false. Re-mark the surface dirty on the way out: it was
         // cleared above for a write that is now refused, and leaving it clean would
         // hide this text from the later flush that runs once the unsupported content
         // is gone — the same rule `flush.rs` calls "a refused write never marks the
@@ -440,20 +487,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
             chapter_dirty.set(true);
             return;
         }
-        save_status.set("saving");
-        // Declare that sync is carrying this body rather than withholding the write.
-        // Two writers on one body is how deleted text comes back — but *which* writer
-        // should stand down depends on whether the book is cut over, and only the
-        // server knows that. Withholding it here regardless is how an edit reaches the
-        // canonical store, never reaches git, and vanishes from a book whose reads
-        // still come from git.
-        panes::chapters::save_chapter_body(
-            format!("/api/books/{}/chapters/{}", bid, chapter_id_to_save),
-            content,
-            !sends_body_content(),
-            save_status,
-            save_alert,
-        );
+        // Every edit is already in the body's own document on this device, which sync
+        // carries: there is nothing else to send.
+        save_status.set("saved");
     };
 
     // Schedule a debounced chapter autosave (3s). Called on editor edits and
@@ -618,7 +654,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     rinch_core::on_app_key(move |e| {
         // Same stale guard as `bail_if_stale!`, spelled out because that macro
         // `return`s `()` and this closure answers a bool.
-        if PAGE_GEN.with(|g| g.get()) != page_gen || !active_pane.is_alive() {
+        if !state.live() {
             return false;
         }
         if !e.is_down() {
@@ -655,7 +691,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // the workspace's `onmousemove`.
     chapter_handle.get().on_change(move || {
         bail_if_stale!();
-        if matches!(active_pane.get(), BookPane::Editor(_)) {
+        if matches!(active_pane.get(), BookPane::Editor(_)) && !state.read_only.get() {
             schedule_chapter_autosave();
             start_writing();
         }
@@ -672,51 +708,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
             panes::find::schedule_search(state, store);
         }
     });
-
-    // ── Chapter actions ─────────────────────────────────────────
-    // Tier 1 (design/01-language.html#overlays): "Add chapter" appends an
-    // empty row with focus already in its title field rather than opening a
-    // dialog to ask for one. `title` comes off `editing_chapter_title`, the
-    // same draft signal the inline-rename row uses — see `panes::chapters`.
-    let add_chapter = move |title: String| {
-        let title = title.trim().to_string();
-        pending_new_chapter.set(false);
-        if title.is_empty() {
-            return;
-        }
-        let bid = bid_signal.get();
-        let bid_sync = bid.clone();
-        // Project-backed (phase P): made here, synced by the project, offline or not.
-        if crate::local_book::is_project(&bid) {
-            if let Some(chapter) = crate::local_project::add_chapter(&bid, &title) {
-                // The projection may already have shown it (a write that is durable at
-                // once, as on the desktop store, re-projects before this line).
-                store.chapters.update(|ch| {
-                    if !ch.iter().any(|c| c.id == chapter.id) {
-                        ch.push(chapter)
-                    }
-                });
-            }
-            return;
-        }
-        let req = CreateChapterRequest { title };
-        // `unowned`: see `detach_from_row` — the draft row this was committed from
-        // is already gone, and with it the scope the reply would otherwise be tied to.
-        detach_from_row(|| api::post::<_, Chapter>(
-            &format!("/api/books/{}/chapters", bid),
-            &req,
-            move |result| {
-                bail_if_stale!();
-                if let Ok(chapter) = result {
-                    // The snapshot the projection reads, beside the REST call that
-                    // changed which chapters exist. See `local_book::rest_chapters`.
-                    crate::local_book::rest_chapters(&bid_sync, |ch| ch.push(chapter.clone()));
-                    store.chapters.update(|ch| ch.push(chapter));
-                    crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
-                }
-            },
-        ));
-    };
 
     // ── Book settings save ──────────────────────────────────────
     let save_book_settings = move || {
@@ -747,8 +738,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     if let Some(user) = store.current_user.get() {
                         crate::local_user::update_book(&user.id, &bid, &title, cover.as_deref());
                     }
+                    // The project open by now may be another.
                     store.current_book.update(|book| {
-                        if let Some(b) = book {
+                        if let Some(b) = book.as_mut().filter(|b| b.id == bid) {
                             b.title = title;
                             b.description = desc;
                             b.cover_image = cover;
@@ -759,222 +751,20 @@ pub fn book_page(book_id: String) -> NodeHandle {
         );
     };
 
-    // ── Chapter rename save (Tier 1 — inline row, no overlay) ─────
-    let save_rename_chapter = move |cid: String, title: String| {
-        editing_chapter_id.set(None);
-        let title = title.trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        let bid = bid_signal.get();
-        let bid_sync = bid.clone();
-        if crate::local_book::is_project(&bid) {
-            if !crate::local_project::rename_chapter(&bid, &cid, &title) {
-                return;
-            }
-            store.chapters.update(|chapters| {
-                if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                    ch.title = title.clone();
-                }
-            });
-            if let BookPane::Editor(ref open_cid) = active_pane.get()
-                && *open_cid == cid
-            {
-                chapter_title.set(title);
-            }
-            return;
-        }
-        let req = UpdateChapterRequest {
-            title: Some(title.clone()),
-            content: None,
-        };
-        // `unowned` for the same reason as `add_chapter`: committing the rename is
-        // what unmounted the row's edit field.
-        detach_from_row(|| api::put::<_, serde_json::Value>(
-            &format!("/api/books/{}/chapters/{}", bid, cid),
-            &req,
-            move |result| {
-                bail_if_stale!();
-                if result.is_ok() {
-                    store.chapters.update(|chapters| {
-                        if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                            ch.title = title.clone();
-                        }
-                    });
-                    crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
-                    // Update editor title if this chapter is currently open
-                    if let BookPane::Editor(ref open_cid) = active_pane.get() {
-                        if *open_cid == cid {
-                            chapter_title.set(title);
-                        }
-                    }
-                }
-            },
-        ));
-    };
-
     // ── Inline chapter title save (debounced) ─────────────────────
     let save_chapter_title_inline = move |new_title: String| {
         chapter_title.set(new_title.clone());
         if let Some(h) = chapter_title_save_timer_id.get() {
             rinch_core::clear_timeout(h);
         }
-        // Capture context now, validate when timer fires
-        let captured_bid = bid_signal.get();
-        let captured_cid = if let BookPane::Editor(ref cid) = active_pane.get() {
-            cid.clone()
-        } else {
-            return;
-        };
+        let BookPane::Editor(chapter) = active_pane.get() else { return };
+        let over = crate::local_project::node_title(&bid_signal.get(), &chapter);
+        state.chapter_title_edit.set(Some(flush::TitleEdit { chapter, title: new_title, over }));
         chapter_title_save_timer_id.set(Some(rinch_core::reactive::unowned(|| rinch_core::set_timeout(1000, move || {
             // Bail if this page instance is stale (user navigated away and back)
             bail_if_stale!();
-            if let BookPane::Editor(ref current_cid) = active_pane.get() {
-                if *current_cid != captured_cid { return; }
-            } else { return; }
-            let cid = captured_cid;
-            let title = new_title.clone();
-            let bid_sync = captured_bid.clone();
-            if crate::local_book::is_project(&captured_bid) {
-                if crate::local_project::rename_chapter(&bid_sync, &cid, &title) {
-                    store.chapters.update(|chapters| {
-                        if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                            ch.title = title;
-                        }
-                    });
-                }
-                return;
-            }
-            let req = UpdateChapterRequest {
-                title: Some(title.clone()),
-                content: None,
-            };
-            api::put::<_, serde_json::Value>(
-                &format!("/api/books/{}/chapters/{}", captured_bid, cid),
-                &req,
-                move |result| {
-                    if result.is_ok() {
-                        store.chapters.update(|chapters| {
-                            if let Some(ch) = chapters.iter_mut().find(|c| c.id == cid) {
-                                ch.title = title;
-                            }
-                        });
-                        crate::local_book::sync_chapters(&bid_sync, &store.chapters.get());
-                    }
-                },
-            );
+            flush::flush_chapter_title(state, store);
         }))));
-    };
-
-    // Drag-to-reorder: move `dragged_id` to sit at `target_index` in the list
-    // (post-removal indexing, i.e. the index it should occupy once it's pulled
-    // out of its old slot). Same local-first sequencing the old arrow-key move
-    // used — sync the local doc first, then hold the DOM-visible move and the
-    // REST PUT until that write has settled — so a drag can't race a reload.
-    let reorder_chapter = move |dragged_id: String, target_index: usize| {
-        let mut chapters = store.chapters.get();
-        let Some(from) = chapters.iter().position(|c| c.id == dragged_id) else {
-            return;
-        };
-        let target_index = target_index.min(chapters.len().saturating_sub(1));
-        if from == target_index {
-            return;
-        }
-        let chapter = chapters.remove(from);
-        chapters.insert(target_index, chapter);
-
-        let bid = bid_signal.get();
-        // A project-backed book (phase P, P7b): one move of the dragged chapter, on this
-        // device's project. Anything else: the whole order into its `book:` document.
-        if crate::local_book::is_project(&bid) {
-            if !crate::local_project::move_chapter(&bid, &dragged_id, target_index) {
-                return;
-            }
-        } else {
-            crate::local_book::sync_chapters(&bid, &chapters);
-        }
-
-        let ids: Vec<String> = chapters.iter().map(|c| c.id.clone()).collect();
-        let bid_put = bid.clone();
-        let moved = dragged_id.clone();
-        crate::local_book::on_settled(&bid, move || {
-            // Re-apply the move to whatever the list holds *now* rather than
-            // writing back the copy captured before the wait — a projection
-            // that lands during the wait must not be clobbered by a stale one.
-            store.chapters.update(|chapters| {
-                let Some(from) = chapters.iter().position(|c| c.id == moved) else {
-                    return;
-                };
-                let target_index = target_index.min(chapters.len().saturating_sub(1));
-                if from != target_index {
-                    let chapter = chapters.remove(from);
-                    chapters.insert(target_index, chapter);
-                }
-            });
-            if crate::local_book::is_project(&bid_put) {
-                return;
-            }
-            let req = ReorderChaptersRequest { chapter_ids: ids };
-            api::put::<_, serde_json::Value>(&format!("/api/books/{}/chapters/reorder", bid_put), &req, move |_result| {});
-        });
-    };
-
-    // Tier 2 (design/01-language.html#overlays): deleting a chapter had no
-    // confirmation at all before this stage — one misclick removed a chapter
-    // outright. `request_delete_chapter` opens the confirm `Dialog`;
-    // `confirm_delete_chapter` is what its "Delete" button actually runs,
-    // mirroring the dashboard's book-delete confirm (`pages/dashboard.rs`).
-    let request_delete_chapter = move |chapter_id: String, title: String, word_count: u64| {
-        move || {
-            delete_chapter_target.set(Some((chapter_id.clone(), title.clone(), word_count)));
-        }
-    };
-
-    let confirm_delete_chapter = move || {
-        let Some((cid, _title, _wc)) = delete_chapter_target.get() else {
-            return;
-        };
-        delete_chapter_target.set(None);
-        let bid = bid_signal.get();
-        let bid_sync = bid.clone();
-        if crate::local_book::is_project(&bid) {
-            if active_pane.get() == BookPane::Editor(cid.clone()) {
-                active_pane.set(BookPane::Chapters);
-            }
-            if crate::local_project::delete_chapter(&bid, &cid) {
-                crate::local_book::on_settled(&bid, move || {
-                    store.chapters.update(|ch| ch.retain(|c| c.id != cid));
-                });
-            }
-            return;
-        }
-        api::delete_req::<serde_json::Value>(
-            &format!("/api/books/{}/chapters/{}", bid, cid),
-            move |result| {
-                if result.is_ok() {
-                    if active_pane.get() == BookPane::Editor(cid.clone()) {
-                        active_pane.set(BookPane::Chapters);
-                    }
-                    let cid_visible = cid.clone();
-                    let mut chapters = store.chapters.get();
-                    chapters.retain(|c| c.id != cid);
-                    // Before the document write, so no projection in between can
-                    // find the chapter still listed here and put it back.
-                    crate::local_book::rest_chapters(&bid_sync, |ch| {
-                        ch.retain(|c| c.id != cid)
-                    });
-                    crate::local_book::sync_chapters(&bid_sync, &chapters);
-                    // Same reload race as `move_chapter`: don't flip the
-                    // DOM-visible list until the local-doc write above lands.
-                    crate::local_book::on_settled(&bid_sync, move || {
-                        // Removal by id, for the same reason as `move_chapter`:
-                        // a pre-wait snapshot would clobber anything that landed
-                        // during the wait.
-                        store.chapters.update(|ch| ch.retain(|c| c.id != cid_visible));
-                    });
-                }
-            },
-        );
     };
 
     // Synchronously flush whichever prose surface is active before leaving it — see
@@ -995,8 +785,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let logout = move || {
         flush_pending_edits();
         api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |_result| {
-            store.current_user.set(None);
+            // Off the page first (its cleanups write what is still waiting), then the
+            // account's state goes.
             router::navigate(Route::Login);
+            crate::account::set_user(store, None);
         });
     };
 
@@ -1008,35 +800,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
         store.sidebar_open.update(|o| *o = !*o);
     };
 
-    // Factory closures capture only Copy types (Signals) so they are Copy themselves.
-    // This lets the rsx macro use them in multiple for-loops without move issues.
-    let open_chapter = move |chapter_id: String| {
-        move || {
-            // Opening a chapter is an exit from whatever was open before — including a
-            // note. `do_switch_chapter` saves the *chapter* it is leaving but knows
-            // nothing about the note editor, so without this a note edit made in the
-            // last ~800ms died on the way to a chapter. When a chapter is what we're
-            // leaving this is idempotent: it clears `chapter_dirty`, so the switch's own
-            // save-on-leave then finds nothing to do and only one PUT goes out.
-            flush_pending_edits();
-            panes::chapters::do_switch_chapter(active_pane, save_alert, auto_save_timer_id, chapter_title_save_timer_id, save_status, editor_word_count, loaded_chapter_id, chapter_dirty, chapter_handle, chapter_title, store, &bid_signal.get(), &chapter_id);
-            // Desktop: give the prose the keyboard once the chapter is opened.
-            // Nothing else does, so typing straight after picking a chapter went
-            // to the list row that was clicked and was dropped until the author
-            // also clicked into the text. A tick later so the pane switch has
-            // landed; skipped on web, where focusing the editor would raise the
-            // soft keyboard on a phone just for opening a chapter.
-            #[cfg(not(target_arch = "wasm32"))]
-            rinch_core::set_timeout(0, move || {
-                if chapter_handle.is_alive() {
-                    chapter_handle.get().focus();
-                }
-            });
-        }
-    };
-
     // Navigate to a feedback item: switch to the chapter editor, open the feedback
     // sidebar, and scroll to the quoted text after content loads.
+    // (A factory closure: it captures only `Copy` types, so it is `Copy` itself and the
+    // rsx loops can use it many times.)
     let navigate_to_feedback = move |chapter_id: String, selected_text: String, context_block: String| {
         move || {
             // If already viewing this chapter, just scroll directly
@@ -1047,16 +814,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     return;
                 }
             }
-            // Otherwise switch chapter and scroll after load — same exit, same flush as
-            // `open_chapter` above.
+            // Otherwise switch chapter and scroll after load — an exit from whatever
+            // was open before, a note included, so flush first.
             flush_pending_edits();
             pending_feedback_scroll.set(Some((selected_text.clone(), context_block.clone())));
             show_feedback_sidebar.set(true);
-            panes::chapters::do_switch_chapter_inner(
-                active_pane, save_alert, auto_save_timer_id, chapter_title_save_timer_id, save_status, editor_word_count, loaded_chapter_id, chapter_dirty, chapter_handle,
-                chapter_title, store, &bid_signal.get(), &chapter_id,
-                Some(pending_feedback_scroll),
-            );
+            panes::chapters::do_switch_chapter_inner(state, store, &chapter_id, Some(pending_feedback_scroll));
         }
     };
 
@@ -1074,6 +837,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         api::post::<_, BetaReaderLink>(
             &format!("/api/books/{}/beta-links", bid), &req,
             move |result| {
+                bail_if_stale!();
                 match result {
                     Ok(link) => {
                         show_beta_link_modal.set(false);
@@ -1094,6 +858,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::delete_req::<serde_json::Value>(
                 &format!("/api/books/{}/beta-links/{}", bid, lid),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_links.update(|l| l.retain(|x| x.id != lid));
                     }
@@ -1144,6 +909,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         api::put::<_, serde_json::Value>(
             &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
             move |result| {
+                bail_if_stale!();
                 match result {
                     Ok(_) => {
                         editing_beta_link.set(None);
@@ -1151,6 +917,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         api::get::<Vec<BetaReaderLink>>(
                             &format!("/api/books/{}/beta-links", bid_refresh),
                             move |links_result| {
+                                bail_if_stale!();
                                 if let Ok(links) = links_result {
                                     beta_links.set(links);
                                 }
@@ -1179,6 +946,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::put::<_, serde_json::Value>(
                 &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_links.update(|l| {
                             if let Some(link) = l.iter_mut().find(|x| x.id == lid) {
@@ -1199,6 +967,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 &format!("/api/books/{}/feedback/{}/resolve", bid, fid),
                 &serde_json::json!({}),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_feedback.update(|fb| {
                             if let Some(f) = fb.iter_mut().find(|x| x.id == fid) {
@@ -1218,6 +987,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::delete_req::<serde_json::Value>(
                 &format!("/api/books/{}/feedback/{}", bid, fid),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_feedback.update(|fb| fb.retain(|x| x.id != fid));
                     }
@@ -1243,9 +1013,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::post::<_, serde_json::Value>(
                 &format!("/api/books/{}/feedback/{}/replies", bid, fid), &req,
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         // Refresh feedback
                         api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid_refresh), move |fb_result| {
+                            bail_if_stale!();
                             if let Ok(fb) = fb_result {
                                 beta_feedback.set(fb);
                             }
@@ -1273,12 +1045,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
 
     // ── Sidebar click handlers ──────────────────────────────────
-    let _open_chapters_pane = move || {
-        flush_pending_edits();
-        active_pane.set(BookPane::Chapters);
-        store.sidebar_open.set(false);
-    };
-
     let open_typography_pane = move || {
         flush_pending_edits();
         active_pane.set(BookPane::Typography);
@@ -1298,82 +1064,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
         history.reload(&bid_signal.get());
     };
 
-    // The sidebar's "Manuscript" header opens the chapters pane — the manuscript
-    // page (chapter list, counts, import/export) — the same way the "Notes" header
-    // opens the notes surface. It used to be a bare label: the caret beside it
-    // collapsed the list and the "+" added a chapter, but the word itself did
-    // nothing, and there was no other way back to that pane from an open chapter.
-    let open_chapters_pane = move || {
+    let open_timeline_pane = move || {
         flush_pending_edits();
-        active_pane.set(BookPane::Chapters);
+        active_pane.set(BookPane::Timeline);
         store.sidebar_open.set(false);
-    };
-
-    let open_notes_pane = move || {
-        flush_pending_edits();
-        active_pane.set(BookPane::Notes);
-        store.sidebar_open.set(false);
-        // Fetch notes
-        let bid = bid_signal.get();
-        let bid_rest = bid.clone();
-        api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |result| {
-            if let Ok(resp) = result {
-                // What REST said, kept apart from the projection's output — the
-                // fallback for any facet the local document has not heard of yet.
-                crate::local_book::rest_notes(&bid_rest, &resp.notes);
-                store.notes.set(resp.notes);
-                store.note_tree.set(Some(resp.tree));
-                // Read path: re-project the local `book:` doc's structure over the
-                // REST notes so the local tree/titles/colors win on divergence.
-                crate::local_book::project_notes(store);
-            }
-        });
-    };
-
-    let add_note = move || {
-        let title = new_note_title.get().trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        let parent_id = new_note_parent_id.get();
-        let color = new_note_color.get();
-        let bid = bid_signal.get();
-        show_note_modal.set(false);
-        // Creating a note from inside an open note leaves that note: flush before the
-        // pane moves, or the text typed just before reaching for "+" is discarded.
-        flush_pending_edits();
-        // Switch to Notes pane so the new note is visible
-        active_pane.set(BookPane::Notes);
-        // Project-backed (phase P): made here, synced by the project.
-        if crate::local_book::is_project(&bid) {
-            crate::local_project::create_note(&bid, &title, parent_id.as_deref(), Some(&color), false);
-            return;
-        }
-        let req = CreateNoteRequest {
-            title,
-            parent_id: parent_id.clone(),
-            color: Some(color),
-        };
-        let bid_refresh = bid.clone();
-        let bid_sync = bid.clone();
-        api::post::<_, Note>(&format!("/api/books/{}/notes", bid), &req, move |result| {
-            match result {
-                Ok(_note) => {
-                    // Refresh tree
-                    api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid_refresh), move |resp_result| {
-                        if let Ok(resp) = resp_result {
-                            crate::local_book::rest_notes(&bid_sync, &resp.notes);
-                            crate::local_book::sync_notes(&bid_sync, &resp.notes, &resp.tree);
-                            store.notes.set(resp.notes);
-                            store.note_tree.set(Some(resp.tree));
-                            // The list is REST's; what the author sees is the document's over it.
-                            crate::local_book::project_notes(store);
-                        }
-                    });
-                }
-                Err(e) => eprintln!("Failed to create note: {}", e.message),
-            }
-        });
     };
 
     // The debounced note save and the save-on-leave are the same write, so they are the
@@ -1385,10 +1079,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let save_note_content = move || flush::flush_pending_edits(state, store);
 
     let schedule_note_save = move || {
+        if state.read_only.get() {
+            return;
+        }
         note_dirty.set(true);
         note_save_status.set("unsaved");
-        // Same question as the chapter autosave above, same reason — a note body in a
-        // cut-over book travels by sync alone too.
+        // Same question as the chapter autosave above, same reason — a note body
+        // travels by sync alone too.
         stall::veto_if_stalled(
             crate::local_store::BodyKind::Note,
             &note_handle.get(),
@@ -1423,32 +1120,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
     });
 
     // Jump from the chapter editor's "Notes here" strip to the note that named it —
-    // the same load the notes tree does, so the note arrives with its body attached.
+    // the same load the binder does, so the note arrives with its body attached.
     let open_note_by_id = move |note_id: String| {
+        state.note_return.set(BookPane::Chapters);
         panes::note_editor::open_note_by_id(state, store, note_id);
     };
 
-    let go_back_to_notes = move || {
+    let leave_note = move || {
         // The back arrow was already the one exit that saved — it is now the same
         // `flush_pending_edits` every other exit calls, rather than its own private copy
-        // of the logic. (This is the path `notes-sigils.spec.ts` was routed through to
-        // dodge the sidebar bug.)
+        // of the logic.
         panes::note_editor::close_sigil_menu(state);
         flush_pending_edits();
-        active_pane.set(BookPane::Notes);
-        // Refresh notes list
-        let bid = bid_signal.get();
-        let bid_rest = bid.clone();
-        api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |result| {
-            if let Ok(resp) = result {
-                // What REST said, kept apart from the projection's output — the
-                // fallback for any facet the local document has not heard of yet.
-                crate::local_book::rest_notes(&bid_rest, &resp.notes);
-                store.notes.set(resp.notes);
-                store.note_tree.set(Some(resp.tree));
-                crate::local_book::project_notes(store);
-            }
-        });
+        active_pane.set(state.note_return.get());
     };
 
     let go_back_to_chapters = move || {
@@ -1462,8 +1146,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
             style { {css::NOTES_CSS} }
             style { {css::BOOK_WORKSPACE_CSS} }
             style { {css::BINDER_CSS} }
-            style { {SECTION_HEADER_CSS} }
-            style { {PANE_HEADER_CSS} }
             style { {crate::components::dialog::DIALOG_CSS} }
             style { {crate::components::sheet::SHEET_CSS} }
             style { {editor_utils::EDITOR_CSS} }
@@ -1495,11 +1177,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
                          .book-workspace .ws-book-title,
                          .book-workspace .brow-wrap.ms .btitle,
                          .book-workspace .manuscript-view .mv-stack {{ font-family: '{h1}', cursive; }}
-                         .book-workspace .chapter-item .rinch-text,
                          .book-workspace .editor-topbar .rinch-text,
                          .book-workspace .editor-topbar .editor-title-input input {{ font-family: '{h1}', cursive; }}
-                         .book-workspace .sidebar-chapter-item,
-                         .book-workspace .chapter-item {{ font-family: '{body}', serif; }}
                          /* The book's body font sits on the wrapper; the editor's
                             own container inherits it (EDITOR_CSS sets
                             `font-family: inherit` there). Everything below has to
@@ -1526,7 +1205,16 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
 
             div {
-                class: {move || if editor_writing.get() { "book-workspace is-writing" } else { "book-workspace" }},
+                class: {move || {
+                    let mut c = "book-workspace".to_string();
+                    if editor_writing.get() {
+                        c.push_str(" is-writing");
+                    }
+                    if state.read_only.get() {
+                        c.push_str(" is-read-only");
+                    }
+                    c
+                }},
                 // Edge-reveal for the faded chrome on desktop (web has its
                 // `window` mousemove listener). The workspace fills the window,
                 // so its move coordinates are viewport coordinates.
@@ -1555,11 +1243,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
                 // ── Sidebar ──
                 div {
-                    class: {move || {
-                        // A binder book's sidebar is a bottom sheet on a phone (P7c).
-                        let binder = if store.binder.with(|b| b.is_some()) { " binder-on" } else { "" };
-                        if store.sidebar_open.get() { format!("book-sidebar open{binder}") } else { format!("book-sidebar{binder}") }
-                    }},
+                    // A bottom sheet on a phone (P7c).
+                    class: {move || if store.sidebar_open.get() { "book-sidebar open" } else { "book-sidebar" }},
 
                     // Book header — mini jacket, title, quiet word-count line.
                     // Content up, tools down (#chapters mockup): this replaces the
@@ -1586,7 +1271,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             div {
                                 class: "ws-book-words",
                                 {move || {
-                                    // A binder book counts the tree's included bodies (P7c).
+                                    // The tree's included bodies (P7c); without a binder, the chapters.
                                     let words: u64 = match store.binder.get() {
                                         Some(view) => crate::binder_model::words_of(&view.included_bodies, &store.word_counts.get()),
                                         None => store.chapters.get().iter().map(|c| c.word_count).sum(),
@@ -1597,85 +1282,33 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         }
                     }
 
-                    if store.binder.with(|b| b.is_some()) {
-                        div { class: "sheet-grab" }
+                    div { class: "sheet-grab" }
+                    if state.read_only.get() {
+                        {plain_list::render(__scope, state, store)}
+                    } else {
                         {binder::render(__scope, state, store)}
                         {binder::render_toast(__scope, state)}
                     }
-                    div {
-                        class: "book-sidebar-nav",
-                        style: {move || if store.binder.with(|b| b.is_some()) { "display:none;" } else { "" }},
-                        SectionHeader {
-                            label: "Manuscript",
-                            count: {move || Some(store.chapters.get().len() as i64)},
-                            active: {move || matches!(active_pane.get(), BookPane::Chapters)},
-                            onclick: open_chapters_pane,
-                            span {
-                                style: "display: inline-flex; align-items: center; margin-right: 2px;",
-                                onclick: move || chapters_collapsed.update(|c| *c = !*c),
-                                {move || if chapters_collapsed.get() { "\u{25b8}" } else { "\u{25be}" }}
-                            }
-                            ActionIcon {
-                                variant: "subtle",
-                                size: "xs",
-                                onclick: move || {
-                                    flush_pending_edits();
-                                    active_pane.set(BookPane::Chapters);
-                                    store.sidebar_open.set(false);
-                                    editing_chapter_id.set(None);
-                                    editing_chapter_title.set(String::new());
-                                    pending_new_chapter.set(true);
-                                },
-                                {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                            }
-                        }
 
-                        // Chapter list — collapsible
-                        div {
-                            class: "sidebar-chapter-list",
-                            style: {move || if chapters_collapsed.get() { "display: none;" } else { "" }},
-                            for chapter in store.chapters.get() {
-                                {sidebar::sidebar_chapter_item(
-                                    __scope,
-                                    chapter.id.clone(),
-                                    chapter.title.clone(),
-                                    chapter.word_count,
-                                    active_pane,
-                                    open_chapter,
-                                )}
-                            }
-                        }
-
-                        SectionHeader {
-                            label: "Notes",
-                            count: {move || Some(store.notes.get().len() as i64)},
-                            active: {move || matches!(active_pane.get(), BookPane::Notes | BookPane::NoteEditor(_) | BookPane::Calendar)},
-                            style: "margin-top: var(--pw-space-sm);",
-                            onclick: open_notes_pane,
-                            ActionIcon {
-                                variant: "subtle",
-                                size: "xs",
-                                onclick: move || {
-                                    new_note_title.set(String::new());
-                                    new_note_parent_id.set(None);
-                                    new_note_color.set("teal".to_string());
-                                    show_note_modal.set(true);
-                                },
-                                {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                            }
-                        }
-                    }
-
-                    // Tools footer strip — Typography / Beta readers / History /
-                    // Preview, demoted from equal-weight section headers to a row
+                    // Tools footer strip — Timeline / Typography / Beta readers /
+                    // History / Preview, demoted from equal-weight section headers to a row
                     // of icon buttons: these open roughly once a week, unlike the
                     // manuscript above. Sits above the theme/dashboard/logout row.
                     div { class: "ws-tools",
-                        div {
-                            class: "tool",
-                            data-tip: "Typography",
-                            onclick: open_typography_pane,
-                            {render_tabler_icon(__scope, TablerIcon::Typography, TablerIconStyle::Outline)}
+                        // Both write to the project, so a book without a binder has neither.
+                        if !state.read_only.get() {
+                            div {
+                                class: "tool",
+                                data-tip: "Timeline",
+                                onclick: open_timeline_pane,
+                                {render_tabler_icon(__scope, TablerIcon::Timeline, TablerIconStyle::Outline)}
+                            }
+                            div {
+                                class: "tool",
+                                data-tip: "Typography",
+                                onclick: open_typography_pane,
+                                {render_tabler_icon(__scope, TablerIcon::Typography, TablerIconStyle::Outline)}
+                            }
                         }
                         div {
                             class: "tool",
@@ -1750,21 +1383,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         }
                     }
 
-                    // The manuscript view (a binder book's chapters pane, P7c)
+                    // The manuscript view, or the notice page of a book without a binder
                     {panes::manuscript::render(__scope, state, store)}
+                    {plain_list::render_pane(__scope, state, store)}
                     {binder::render_move_to(__scope, state, store)}
-
-                    // Chapters pane (CSS toggle, always in DOM)
-                    {panes::chapters::render(
-                        __scope,
-                        state,
-                        store,
-                        open_chapter,
-                        reorder_chapter,
-                        request_delete_chapter,
-                        add_chapter,
-                        save_rename_chapter,
-                    )}
 
                     // Editor pane (CSS toggle, always in DOM — preserves undo history)
                     {panes::editor::render(
@@ -1777,7 +1399,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         go_back_to_chapters,
                         save_chapter_title_inline,
                         schedule_chapter_autosave,
-                        save_content,
                         author_reply,
                         resolve_feedback,
                         delete_feedback,
@@ -1800,7 +1421,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         navigate_to_feedback,
                     )}
 
-                    // Notes pane (CSS toggle)
+                    // Timeline pane (CSS toggle)
                     {panes::notes::render(__scope, state, store)}
 
                     // Note Editor pane (CSS toggle)
@@ -1810,7 +1431,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         store,
                         book_id.clone(),
                         saved_here_only,
-                        go_back_to_notes,
+                        leave_note,
                         schedule_note_save,
                     )}
 
@@ -1827,9 +1448,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 state,
                 store,
                 book_id.clone(),
-                add_note,
                 save_book_settings,
-                confirm_delete_chapter,
                 add_beta_link,
                 update_beta_link,
             )}

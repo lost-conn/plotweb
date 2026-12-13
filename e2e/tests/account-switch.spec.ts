@@ -1,0 +1,335 @@
+import { test, expect, APIRequestContext, Browser, Page, request } from "@playwright/test";
+import {
+  createBook,
+  importChapters,
+  openChapter,
+  registerNewUser,
+  returnChrome,
+  serverChapterId,
+  typeInEditor,
+  uniqueUser,
+  unsentLabels,
+} from "./helpers";
+import { FLIPS, GIT } from "./switches";
+
+/**
+ * One browser tab, two accounts (P7d review round 2). Signing out, or in as someone else,
+ * drops everything the tab kept in memory of the last account's projects
+ * (`plotweb-web/src/account.rs`): the next account can neither see nor write in them, from
+ * memory or by the Back button, online or not. What the last account left unsent stays
+ * stored, and reaches its own book once its owner signs in again. Another tab of the browser
+ * signing out or in as someone else counts too (round 3): the tab lets go, stores nothing
+ * more for the last account, and says why.
+ */
+
+test.skip(FLIPS || GIT, "on the ordinary server: run `npm test`");
+
+type Creds = { username: string; password: string };
+
+const SALT_TEXT = "Salt is what the sea leaves.";
+
+/** A's project "Salt", with one chapter the server holds, opened in the editor. */
+async function aliceWrites(page: Page): Promise<{ alice: Creds; salt: string; chapter: string }> {
+  const alice = await registerNewUser(page, uniqueUser("alice"));
+  const salt = await createBook(page, "Salt");
+  await importChapters(page, salt, [{ title: "Only in Salt", paragraphs: [SALT_TEXT] }]);
+  const chapter = await serverChapterId(page, salt, "Only in Salt");
+  await page.reload();
+  await openChapter(page, "Only in Salt");
+  await expect(page.locator("#editor-main")).toContainText(SALT_TEXT);
+  return { alice, salt, chapter };
+}
+
+/** An account made elsewhere (another browser), not signed in here. */
+async function someoneElse(browser: Browser, baseURL: string): Promise<Creds> {
+  const context = await browser.newContext({ baseURL });
+  const creds = await registerNewUser(await context.newPage(), uniqueUser("bob"));
+  await context.close();
+  return creds;
+}
+
+async function toDashboard(page: Page) {
+  await returnChrome(page);
+  await page.locator('.ws-tools .tool[data-tip="All projects"]').click();
+  await expect(page.locator(".shelf .bk").first()).toBeVisible();
+}
+
+/** Sign out from the dashboard, in the app (no page load: the tab keeps its memory). */
+async function signOut(page: Page) {
+  await page.locator(".dash-topbar-right .dash-logout").click();
+  await expect(page).toHaveURL(/\/login/);
+}
+
+/** Sign in on the login page the tab is on, in the app. */
+async function signInHere(page: Page, creds: Creds) {
+  await page.locator("input[placeholder='Your username']").fill(creds.username);
+  await page.locator("input[placeholder='Your password']").fill(creds.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText(creds.username, { exact: false }).first()).toBeVisible();
+}
+
+/** Register from the login page the tab is on, in the app. */
+async function registerHere(page: Page): Promise<Creds> {
+  const creds = { username: uniqueUser("bob"), password: "password123" };
+  await page.getByRole("button", { name: "Don't have an account? Register" }).click();
+  await page.locator("input[placeholder='Choose a username']").fill(creds.username);
+  await page.locator("input[placeholder='your@email.com']").fill(`${creds.username}@example.com`);
+  await page.locator("input[placeholder='Choose a password']").fill(creds.password);
+  await page.locator("input[placeholder='Repeat your password']").fill(creds.password);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.getByText(creds.username, { exact: false }).first()).toBeVisible();
+  return creds;
+}
+
+/** The browser's Back button, until the tab is on `url`. */
+async function backTo(page: Page, url: RegExp) {
+  for (let i = 0; i < 8 && !url.test(page.url()); i++) {
+    await page.goBack({ waitUntil: "commit" });
+  }
+  await expect(page).toHaveURL(url);
+}
+
+/** Nothing of Salt is shown, and nothing can be written in it. */
+async function nothingOfSalt(page: Page) {
+  await expect(page.locator("#plain-notice")).toBeVisible({ timeout: 15_000 });
+  // Long enough for anything still held in memory to have come back.
+  await page.waitForTimeout(1500);
+  await expect(page.locator("#binder")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("Only in Salt");
+  await expect(page.locator("body")).not.toContainText(SALT_TEXT);
+  await expect(page.locator("#editor-main [data-pm-editor]")).not.toBeVisible();
+}
+
+/** A signed-in API session of its own (cookies apart from the tab's). */
+async function apiAs(baseURL: string, creds: Creds): Promise<APIRequestContext> {
+  const api = await request.newContext({ baseURL });
+  const r = await api.post("/api/auth/login", {
+    data: { username: creds.username, password: creds.password, remember_me: false },
+  });
+  expect(r.ok()).toBeTruthy();
+  return api;
+}
+
+async function chapterOnServer(api: APIRequestContext, book: string, chapter: string): Promise<string> {
+  const r = await api.get(`/api/books/${book}/chapters/${chapter}`);
+  return JSON.stringify((await r.json()).content ?? "");
+}
+
+for (const how of ["registers", "signs in"] as const) {
+  test(`another account that ${how} in the same tab cannot see or write in the last one's project, Back button or not`, async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(150_000);
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    const bob = how === "signs in" ? await someoneElse(browser, baseURL!) : null;
+    const { alice, salt, chapter } = await aliceWrites(page);
+    await toDashboard(page);
+    await signOut(page);
+    const signedIn = bob ? (await signInHere(page, bob), bob) : await registerHere(page);
+
+    // The Back button, to Alice's project.
+    await backTo(page, new RegExp(`/project/${salt}$`));
+    await nothingOfSalt(page);
+    await expect(page.locator("#plain-notice")).toContainText("cannot be opened");
+    // Whatever is typed goes nowhere near Salt.
+    await page.locator("body").click();
+    await page.keyboard.type("Bob was here.");
+    expect((await unsentLabels(page)).filter((l) => l.includes(chapter) || l.includes(salt))).toEqual([]);
+
+    // Bob leaves, Alice comes back: her chapter is hers alone.
+    await page.goto("/");
+    await expect(page.getByText(signedIn.username, { exact: false }).first()).toBeVisible();
+    await signOut(page);
+    await signInHere(page, alice);
+    await page.waitForTimeout(15_000);
+    const api = await apiAs(baseURL!, alice);
+    const text = await chapterOnServer(api, salt, chapter);
+    expect(text).toContain(SALT_TEXT);
+    expect(text).not.toContain("Bob was here");
+    await api.dispose();
+    expect(errors).toEqual([]);
+  });
+}
+
+test("another account in the same tab, offline, cannot open the last one's project from memory", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const bob = await someoneElse(browser, baseURL!);
+  const { salt } = await aliceWrites(page);
+  await toDashboard(page);
+  await signOut(page);
+  await signInHere(page, bob);
+
+  // Offline: the server cannot say whose the project is. Nothing of it is in memory any
+  // more, so the page has nothing of it to show.
+  await page.route(/\/api\//, (route) => route.abort());
+  await backTo(page, new RegExp(`/project/${salt}$`));
+  await nothingOfSalt(page);
+  await expect(page.locator("#plain-notice")).toContainText("could not be loaded");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect(page.locator("#plain-notice")).toContainText("cannot be opened", { timeout: 20_000 });
+  await expect(page.locator("#binder")).toHaveCount(0);
+});
+
+test("a project deleted elsewhere and opened again in the same session shows that it cannot be opened", async ({
+  page,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  const { alice, salt } = await aliceWrites(page);
+  await toDashboard(page);
+  const api = await apiAs(baseURL!, alice);
+  expect((await api.delete(`/api/books/${salt}`)).ok()).toBeTruthy();
+  await api.dispose();
+
+  await backTo(page, new RegExp(`/project/${salt}$`));
+  await nothingOfSalt(page);
+  await expect(page.locator("#plain-notice")).toContainText("cannot be opened");
+});
+
+test("work left unsent at sign-out reaches its own book once its owner signs in again", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(180_000);
+  const bob = await someoneElse(browser, baseURL!);
+  const { alice, salt, chapter } = await aliceWrites(page);
+  const late = "Written just before signing out.";
+
+  // The chapter's text cannot reach the server: it is kept here, marked unsent.
+  await page.route(new RegExp(`/sync/chapter:`), (route) => route.abort());
+  await typeInEditor(page, late);
+  await expect.poll(() => unsentLabels(page), { timeout: 15_000 }).toContain(`chapter:${chapter}`);
+  await toDashboard(page);
+  await signOut(page);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+
+  // Bob's session tries to deliver it (the server refuses: not his book), and nothing of
+  // it reaches the server, or is lost.
+  await signInHere(page, bob);
+  await page.waitForTimeout(10_000);
+  const api = await apiAs(baseURL!, alice);
+  expect(await chapterOnServer(api, salt, chapter)).not.toContain(late);
+  expect(await unsentLabels(page)).toContain(`chapter:${chapter}`);
+
+  // Alice signs in again, on the dashboard alone: her words reach her book.
+  await signOut(page);
+  await signInHere(page, alice);
+  await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 45_000 }).toContain(late);
+  await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).not.toContain(`chapter:${chapter}`);
+  await api.dispose();
+});
+
+test("a copy this device kept aside for one account is listed for that account only", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const bob = await someoneElse(browser, baseURL!);
+  const { alice, salt, chapter } = await aliceWrites(page);
+  // The chapter has synced from here once.
+  await typeInEditor(page, " The server has this.");
+  const api = await apiAs(baseURL!, alice);
+  await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 30_000 }).toContain("The server has this.");
+  await api.dispose();
+  // The server refuses this device's text once: the editor takes the server's copy and
+  // keeps its own aside.
+  let refused = 0;
+  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
+    if (route.request().method() !== "POST" || refused > 0) return route.continue();
+    refused += 1;
+    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+  });
+  await typeInEditor(page, " Only on this device.");
+  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  const banner = page.getByText("never reached the server");
+  await expect(banner).toBeVisible({ timeout: 10_000 });
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+
+  await toDashboard(page);
+  await signOut(page);
+  await expect(banner).toHaveCount(0);
+  await signInHere(page, bob);
+  await page.waitForTimeout(1500);
+  await expect(banner).toHaveCount(0);
+  // Not after a reload either.
+  await page.goto("/");
+  await expect(page.getByText(bob.username, { exact: false }).first()).toBeVisible();
+  await page.waitForTimeout(1500);
+  await expect(banner).toHaveCount(0);
+
+  // Alice's own, kept for her.
+  await signOut(page);
+  await signInHere(page, alice);
+  await expect(banner).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: /View chapter/ }).click();
+  await expect(page.getByText(/Only on this device\./).last()).toBeVisible();
+});
+
+for (const asleep of [false, true]) {
+  test(`another tab of the browser signing in as someone else takes this tab's project away${asleep ? ", this tab asleep meanwhile" : ""}`, async ({
+    page,
+    context,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(180_000);
+    const bob = await someoneElse(browser, baseURL!);
+    const { alice, salt, chapter } = await aliceWrites(page);
+    const before = "Typed before the other tab.";
+    const after = "Typed after the other tab.";
+
+    // Alice's words cannot reach the server yet: kept here, marked unsent.
+    await page.route(/\/sync\/chapter:/, (route) => route.abort());
+    await typeInEditor(page, ` ${before}`);
+    await expect.poll(() => unsentLabels(page), { timeout: 15_000 }).toContain(`chapter:${chapter}`);
+
+    // Another tab of the same browser: Alice signs out there, and Bob signs in.
+    const other = await context.newPage();
+    await other.goto("/");
+    await expect(other.locator(".shelf .bk").first()).toBeVisible();
+    const cdp = asleep ? await context.newCDPSession(page) : null;
+    if (cdp) await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+    await signOut(other);
+    await signInHere(other, bob);
+    if (cdp) await cdp.send("Page.setWebLifecycleState", { state: "active" });
+    await page.bringToFront();
+
+    // The first tab lets go of Salt, and says why.
+    await expect(page.locator("#signed-elsewhere")).toBeVisible({ timeout: 10_000 });
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.locator("#editor-main [data-pm-editor]")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(SALT_TEXT);
+    // What is typed there now goes nowhere.
+    await page.locator("body").click();
+    await page.keyboard.type(after);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.waitForTimeout(5_000);
+
+    // Under Bob's session nothing of it reaches either account's books, and Alice's work
+    // is still kept.
+    const api = await apiAs(baseURL!, alice);
+    const text = await chapterOnServer(api, salt, chapter);
+    expect(text).not.toContain(before);
+    expect(text).not.toContain(after);
+    const bobApi = await apiAs(baseURL!, bob);
+    expect(await (await bobApi.get("/api/books")).json()).toEqual([]);
+    await bobApi.dispose();
+    expect(await unsentLabels(other)).toContain(`chapter:${chapter}`);
+
+    // Alice signs in again: what she typed before reaches her book, and nothing after.
+    await signOut(other);
+    await signInHere(other, alice);
+    await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 45_000 }).toContain(before);
+    expect(await chapterOnServer(api, salt, chapter)).not.toContain(after);
+    await api.dispose();
+  });
+}

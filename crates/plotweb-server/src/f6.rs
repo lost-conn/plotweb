@@ -149,6 +149,9 @@ pub struct Options {
     /// refused otherwise: a book that is not cut over is written to git first, so its
     /// canonical copy can be arbitrarily stale and freezing would strand its edits.
     pub cutover_all: bool,
+    /// `PLOTWEB_CUTOVER_BOOKS` is unset or empty: on a server with no data at all the
+    /// transition goes ahead anyway ([`is_brand_new`], P7d).
+    pub cutover_blank: bool,
 }
 
 impl Options {
@@ -159,6 +162,7 @@ impl Options {
             enabled: true,
             // Tests drive cutover themselves; production reads it in `from_env`.
             cutover_all: true,
+            cutover_blank: false,
         }
     }
 
@@ -167,9 +171,11 @@ impl Options {
             std::env::var("PLOTWEB_F6").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
             Ok("off") | Ok("0") | Ok("false") | Ok("no")
         );
+        let cutover = crate::cutover::Cutover::from_env();
         Options {
             enabled,
-            cutover_all: crate::cutover::Cutover::from_env().is_all(),
+            cutover_all: cutover.is_all(),
+            cutover_blank: cutover.is_empty(),
             ..Options::new(default_backup_root(data_dir))
         }
     }
@@ -207,6 +213,19 @@ pub struct Marker {
     /// How the bundles were verified.
     pub verified_with: String,
     pub seconds: f64,
+}
+
+/// Whether nothing was ever stored here: no repository, no canonical document, no
+/// metadata store, no database. Freezing git on such a server strands nothing, so it
+/// needs no `PLOTWEB_CUTOVER_BOOKS` (`docs/phase-p7-binder.md` §9, P7d). Anything found,
+/// or a directory that cannot be read, answers `false`. A [`crate::backup::LOST_FOUND`]
+/// is the file system's own, not data.
+fn is_brand_new(db_url: &str, data_dir: &Path, rhype_dir: &Path, crdt_dir: &Path) -> bool {
+    let empty = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.all(|e| e.is_ok_and(|e| crate::backup::is_lost_found(&e, true))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    sqlite_files(db_url).is_empty() && empty(data_dir) && empty(rhype_dir) && empty(crdt_dir)
 }
 
 /// Decide F5 or F6 for this boot, doing the one-time transition if it has not happened.
@@ -259,7 +278,14 @@ pub async fn prepare(
              freeze, so it is not compared with the canonical store)."
         );
     }
-    if !refreeze && !opts.cutover_all {
+    let brand_new = opts.cutover_blank && is_brand_new(db_url, data_dir, rhype_dir, crdt_dir);
+    if brand_new {
+        println!(
+            "[f6] a new server: no data and no PLOTWEB_CUTOVER_BOOKS, so every book will live in the \
+             canonical store and no git repository is made"
+        );
+    }
+    if !refreeze && !opts.cutover_all && !brand_new {
         return Decision::Mirror(
             "PLOTWEB_CUTOVER_BOOKS is not `*`. A book that is not cut over is written to git \
              first, so its canonical copy may be stale; freezing git would strand its edits. \

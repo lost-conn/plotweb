@@ -115,15 +115,23 @@ async fn main() {
     .await;
     let git_frozen = !state.git_is_live();
 
-    // Phase P: books flagged with PLOTWEB_PROJECTS_BOOKS get their project document now
-    // (P2; only once the pre-projects backup taken in `boot_state` completed, P4), or are
+    // Phase P: the books PLOTWEB_PROJECTS_BOOKS flags (every book unless it says
+    // otherwise) get their project document now (P2; only once the pre-projects backup taken in `boot_state` completed, P4), or are
     // caught up with edits made on `book:` during a rollback; and every unflagged book
     // whose project holds structure edits `book:` lacks has them folded back into `book:`
-    // (P4: emptying the flag and restarting rolls back without losing anything). All of
-    // it before anything is served, so every repair, catch-up, fold-back and refusal is in
+    // (P4: setting the flag to `off` and restarting rolls back every book `book:` can
+    // show whole). All of it before anything is served, so every repair, catch-up, fold-back and refusal is in
     // the deploy log and decided before any request.
-    if state.projects.is_off() {
-        println!("[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS unset)");
+    if state.cutover.is_empty() {
+        println!(
+            "[projects] no books are project-backed: git is still live and no book is cut over (see the \
+             [f6] lines above). This build shows every book read-only until PLOTWEB_CUTOVER_BOOKS=* is set."
+        );
+    } else if state.projects.is_off() {
+        println!(
+            "[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS is off: the rollback). \
+             This build shows such a book read-only."
+        );
     } else {
         println!("[projects] project-backed books: {}", state.projects.describe());
     }

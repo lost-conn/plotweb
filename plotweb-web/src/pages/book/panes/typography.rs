@@ -3,7 +3,6 @@
 use rinch::prelude::*;
 use plotweb_common::FontSettings;
 
-use crate::api;
 use crate::fonts;
 use crate::store::AppStore;
 
@@ -72,64 +71,25 @@ fn filtered_fonts(category: &str, query: &str) -> Vec<fonts::FontInfo> {
         .collect()
 }
 
-/// Persist font settings: update the signal + the current book, then debounce a
-/// PUT to the server. `load_book_fonts` is a documented no-op on native (glyph
-/// registration is Phase 3), so the choice round-trips and saves but the desktop
-/// glyphs won't change yet.
+/// Persist font settings: the signal, the current book, and the project (which syncs
+/// them). `load_book_fonts` is a documented no-op on native (glyph registration is
+/// Phase 3), so the choice round-trips and saves but the desktop glyphs won't change yet.
 pub(super) fn save_font_settings(
     fs: FontSettings,
     font_settings: Signal<FontSettings>,
     store: AppStore,
     bid_signal: Signal<String>,
-    font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
     font_status: Signal<Option<String>>,
 ) {
     fonts::load_book_fonts(&fs);
     font_settings.set(fs.clone());
-    // Dual-write: the book document holds font settings too, and used to receive them
-    // only at seed time — so typography changes silently diverged the two copies.
-    let made = crate::local_book::set_font_settings(&bid_signal.get(), &fs);
+    let made = crate::local_project::set_font_settings(&bid_signal.get(), &fs);
     store.current_book.update(|book| {
         if let Some(b) = book {
-            b.font_settings = Some(fs.clone());
+            b.font_settings = Some(fs);
         }
     });
-    if let Some(h) = font_save_timer_id.get() {
-        rinch_core::clear_timeout(h);
-    }
-    let bid = bid_signal.get();
-    // A project-backed book (phase P, P7b): the native write above is the save, synced
-    // by its project; the server's PUT would only write the same field again.
-    if crate::local_book::is_project(&bid) {
-        font_status.set(super::calendar::native_status(made));
-        return;
-    }
-    font_status.set(Some("Saving…".to_string()));
-    // `unowned`: a debounced save must outlive the element that scheduled it. Since
-    // rinch #141, a callback parked during a render is dropped if that scope is
-    // disposed first — and these fire exactly when the UI is going away (the font
-    // dropdown closes on select, a chapter switch tears down the editor pane). The
-    // font picker lost its save this way; the rest are the same shape.
-    font_save_timer_id.set(Some(rinch_core::reactive::unowned(|| rinch_core::set_timeout(500, move || {
-        let req = plotweb_common::UpdateBookRequest {
-            title: None,
-            description: None,
-            font_settings: Some(fs),
-            cover_image: None,
-            calendar: None,
-            span_rule: None,
-        };
-        api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
-            // The answer can arrive after the page is gone.
-            if !font_status.is_alive() {
-                return;
-            }
-            font_status.set(Some(match result {
-                Ok(_) => "Saved".to_string(),
-                Err(e) => format!("Not saved: {}", e.message),
-            }));
-        });
-    }))));
+    font_status.set(super::calendar::native_status(made));
 }
 
 /// One searchable font dropdown for a single slot — fully reactive rsx, so it
@@ -146,7 +106,6 @@ fn font_picker(
     font_settings: Signal<FontSettings>,
     store: AppStore,
     bid_signal: Signal<String>,
-    font_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
     font_status: Signal<Option<String>>,
     open_slot: Signal<&'static str>,
 ) -> NodeHandle {
@@ -166,7 +125,7 @@ fn font_picker(
         let mut fs = font_settings.get();
         let value = if family.is_empty() { None } else { Some(family.clone()) };
         set_slot(&mut fs, slot_name, value);
-        save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
+        save_font_settings(fs, font_settings, store, bid_signal, font_status);
         query.set(family);
         open_slot.set("");
     };
@@ -256,7 +215,7 @@ pub(in crate::pages::book) fn render(
     state: BookState,
     store: AppStore,
 ) -> NodeHandle {
-    let BookState { active_pane, font_settings, bid_signal, font_save_timer_id, font_status, open_slot, .. } = state;
+    let BookState { active_pane, font_settings, bid_signal, font_status, open_slot, .. } = state;
     rsx! {
         div {
             class: "book-main-scroll",
@@ -273,17 +232,17 @@ pub(in crate::pages::book) fn render(
                     Space { h: "xs" }
                     div { class: "font-selector-grid", id: "font-selector-grid",
                         span { class: "font-selector-label", "Heading 1" }
-                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
                         span { class: "font-selector-label", "Heading 2" }
-                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
                         span { class: "font-selector-label", "Heading 3+" }
-                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
                         span { class: "font-selector-label", "Body Text" }
-                        {font_picker(__scope, "body", "Playwrite DE Grund", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "body", "Playwrite DE Grund", "", font_settings, store, bid_signal, font_status, open_slot)}
                         span { class: "font-selector-label", "Blockquote" }
-                        {font_picker(__scope, "quote", "inherit", "", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "quote", "inherit", "", font_settings, store, bid_signal, font_status, open_slot)}
                         span { class: "font-selector-label", "Code" }
-                        {font_picker(__scope, "code", "monospace", "monospace", font_settings, store, bid_signal, font_save_timer_id, font_status, open_slot)}
+                        {font_picker(__scope, "code", "monospace", "monospace", font_settings, store, bid_signal, font_status, open_slot)}
                     }
                     Space { h: "lg" }
                     Text { weight: "600", size: "sm", "Spacing" }
@@ -295,7 +254,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_spacing = if (val - 8.0).abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
                             })}
                         span { class: "font-selector-label", "Body Indent" }
                         {typo_select(__scope, "pw-paragraph-indent", INDENT_OPTIONS,
@@ -303,7 +262,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
                             })}
                         span { class: "font-selector-label", "Heading Indent" }
                         {typo_select(__scope, "pw-heading-indent", INDENT_OPTIONS,
@@ -311,7 +270,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.heading_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_save_timer_id, font_status);
+                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
                             })}
                     }
                     Space { h: "lg" }

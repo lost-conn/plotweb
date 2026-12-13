@@ -425,25 +425,11 @@ fn scroll_current_hit_into_view() {
 
 // ── Opening a chapter, and knowing when it is really open ────────────────────
 
-/// Open `chapter_id` in the editor through the same path the chapters pane uses
+/// Open `chapter_id` in the editor through the same path a binder row uses
 /// — flush whatever prose surface is active, then switch.
 fn switch_to_chapter(state: BookState, store: AppStore, chapter_id: &str) {
     super::super::flush::flush_pending_edits(state, store);
-    super::chapters::do_switch_chapter(
-        state.active_pane,
-        state.save_alert,
-        state.auto_save_timer_id,
-        state.chapter_title_save_timer_id,
-        state.save_status,
-        state.editor_word_count,
-        state.loaded_chapter_id,
-        state.chapter_dirty,
-        state.chapter_handle,
-        state.chapter_title,
-        store,
-        &state.bid_signal.get(),
-        chapter_id,
-    );
+    super::chapters::do_switch_chapter(state, store, chapter_id);
 }
 
 /// Call `then` once `chapter_id`'s body is genuinely the editor's — see the
@@ -524,7 +510,7 @@ fn after_replacing(state: BookState, store: AppStore, chapter_id: &str) {
 
 /// Replace the current hit, then move to the next one.
 pub(in crate::pages::book) fn replace_current(state: BookState, store: AppStore) {
-    if busy(state) {
+    if busy(state) || state.read_only.get() {
         return;
     }
     let Some((cid, index)) = state.find_current.get() else {
@@ -553,7 +539,7 @@ pub(in crate::pages::book) fn replace_current(state: BookState, store: AppStore)
 
 /// Replace every hit in the open chapter, in one undo step.
 pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: AppStore) -> usize {
-    if busy(state) {
+    if busy(state) || state.read_only.get() {
         return 0;
     }
     let Some(cid) = open_chapter_id(state) else {
@@ -581,7 +567,7 @@ pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: Ap
 /// (`super::super::flush`). The last chapter has no exit, so the walk flushes
 /// explicitly when it finishes rather than trusting the 3s autosave.
 pub(in crate::pages::book) fn replace_all_in_book(state: BookState, store: AppStore) {
-    if busy(state) {
+    if busy(state) || state.read_only.get() {
         return;
     }
     let targets: Vec<String> = state
@@ -893,7 +879,9 @@ pub(in crate::pages::book) fn render(
                         }
                     }
 
-                    div { class: "find-row find-row-replace",
+                    div {
+                        class: "find-row find-row-replace",
+                        style: {move || if state.read_only.get() { "display:none;" } else { "" }},
                         {render_tabler_icon(__scope, TablerIcon::Replace, TablerIconStyle::Outline)}
                         input {
                             id: REPLACE_INPUT_ID,
@@ -967,7 +955,7 @@ pub(in crate::pages::book) fn render(
                         }
                     }
 
-                    if find_book_scope.get() {
+                    if find_book_scope.get() && !state.read_only.get() {
                         div { class: "find-footer",
                             button {
                                 class: "find-action find-action-wide",

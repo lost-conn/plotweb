@@ -37,7 +37,7 @@ pub fn login_page() -> NodeHandle {
         api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
             match result {
                 Ok(user) => {
-                    store.current_user.set(Some(user));
+                    crate::account::set_user(store, Some(user));
                     router::navigate(Route::Dashboard);
                 }
                 Err(e) => {
@@ -64,6 +64,20 @@ pub fn login_page() -> NodeHandle {
             AuthShell {
                 title: "Welcome back",
                 subtitle: "Sign in to your PlotWeb account",
+
+                if store.signed_elsewhere.get() {
+                    div {
+                        id: "signed-elsewhere",
+                        Alert {
+                            color: "blue",
+                            title: "Signed out in this tab",
+                            "Another tab of this browser signed out, or signed in to another account. \
+                             This tab let go of what it had open; what it had saved on this device \
+                             is kept, and is sent once its owner signs in."
+                        }
+                    }
+                    Space { h: "md" }
+                }
 
                 if error.get().is_some() {
                     Alert {

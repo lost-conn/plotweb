@@ -1,59 +1,42 @@
 import { test, expect, Browser, BrowserContext, Page, APIRequestContext } from "@playwright/test";
-import * as fs from "fs";
-import * as path from "path";
 import {
   addChapter,
-  chapterPaneTitles,
-  chapterRow,
+  binderReady,
+  chapterTitles,
   createBook,
-  deleteChapterFromPane,
+  deleteChapter,
+  dragChapter,
+  importChapters,
   openChapter,
   registerNewUser,
+  renameChapter,
   returnChrome,
   typeInEditor,
 } from "./helpers";
+import { legacyParagraph, legacyReorder } from "./legacy-device";
+import { FLIPS, NEEDS_FLIPS, bindersOff, bindersOn, projectOn, projectsOff } from "./switches";
 
 /**
- * Phase P, slice P3: the client speaks project documents.
+ * A book moving between its old `book:` document and its project (phase P, P3 and P4).
  *
- * A book the server serves from its `project:{id}` document opens in project mode:
- * structure edits are made on this device's copy of the project (offline or not) and
- * synced; a device that edited the book while it was still on `book:` (offline, or held
- * by the P0 upgrade gate) carries that work into the project (the legacy replay); and a
- * change the server made meanwhile wins over a conflicting one, with one line saying so.
+ * A device that edited the book while it was still on `book:` (offline, or held by the
+ * P0 upgrade gate), with a build from before P7d, carries that work into the project (the
+ * legacy replay); a change the server made meanwhile wins over a conflicting one, with
+ * one line saying so; and a rollback and a re-flag lose nothing on the server or here.
+ * While a book is on `book:` this build shows it read-only (`no-binder.spec.ts`), so the
+ * old device's edits are put into its store (`legacy-device.ts`).
  *
- * Books are flagged at runtime through the projects rules file the launch script points
- * `PLOTWEB_PROJECTS_BOOKS` at. Run with `npm run test:cutover` (projects need cutover).
+ * Run with `npm run test:flips`. What an ordinary book does is `projects-native.spec.ts`.
  */
 
-test.skip(
-  !process.env.PLOTWEB_E2E_CUTOVER,
-  "requires a cut-over server — run `npm run test:cutover`",
-);
-// These flip books onto and off their projects through the rules file; with every book
-// flagged from birth (`npm run test:projects`) there is nothing to flip.
-test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips books through the projects file");
+test.skip(!FLIPS, NEEDS_FLIPS);
 
-const SCHEMA_2 = "schema=2; version=e2e; platform=test; device=e2e-server-side";
-
-function stateDir(): string {
-  return fs.readFileSync(path.join(__dirname, "..", ".e2e-state"), "utf8").trim();
+for (const around of [test.beforeEach, test.afterEach]) {
+  around(() => {
+    projectsOff();
+    bindersOn();
+  });
 }
-
-function projectsFile(): string {
-  return path.join(stateDir(), "projects-books");
-}
-
-/** Flag `bookId` as project-backed (added to whatever is flagged already). */
-function projectOn(bookId: string) {
-  fs.appendFileSync(projectsFile(), `${bookId}\n`);
-}
-
-function projectsOff() {
-  fs.rmSync(projectsFile(), { force: true });
-}
-
-test.afterEach(() => projectsOff());
 
 /**
  * A device: its own browser context (its own local store), sync on. `schema1` plays a
@@ -105,55 +88,68 @@ async function bookModel(request: APIRequestContext, bookId: string): Promise<st
   return (await res.json()).model ?? "book";
 }
 
-/** Drag `title`'s grip onto `onto`'s row in the chapters pane. */
-async function dragChapter(page: Page, title: string, onto: string) {
-  await chapterRow(page, title).locator(".grip").dragTo(chapterRow(page, onto));
-}
-
-/** Back to the chapters pane (the book's default pane). */
-async function chaptersPane(page: Page, bookId: string) {
+/** Open the book in the binder (it is project-backed). */
+async function openBinder(page: Page, bookId: string) {
   await page.goto(`/book/${bookId}`);
-  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+  await binderReady(page);
 }
 
-/** Cut this device off from sync (bodies and structure) and from REST structure writes. */
+/** The titles in the plain list a book on `book:` is shown as. */
+async function plainTitles(page: Page): Promise<string[]> {
+  return (await page.locator("#plain-list .plain-row").allTextContents()).map((t) => t.trim());
+}
+
+/** A book on `book:` holding `titles`, open on `page`; returns its id and its chapters'. */
+async function bookOnBook(page: Page, name: string, titles: string[], text: Record<string, string> = {}) {
+  await registerNewUser(page);
+  const bookId = await createBook(page, name);
+  const ids = await importChapters(page, bookId, titles.map((title) => ({ title, paragraphs: text[title] ? [text[title]] : [] })));
+  expect(await bookModel(page.request, bookId)).toBe("book");
+  await expect.poll(() => plainTitles(page)).toEqual(titles);
+  const id = (title: string) => ids[titles.indexOf(title)];
+  return { bookId, id };
+}
+
+/** Open a chapter of the plain list, so its text is on this device. */
+async function readChapter(page: Page, title: string, text: string) {
+  await page.locator("#plain-list .plain-row", { hasText: title }).click();
+  await expect(page.locator("#editor-main")).toContainText(text);
+  // Its document is fetched and kept, not only shown.
+  await page.waitForTimeout(3000);
+}
+
+/** Cut this device off from sync. */
 async function goOffline(page: Page) {
-  await page.route(/\/sync\/|\/chapters\/reorder/, (route) => route.abort());
+  await page.route(/\/sync\//, (route) => route.abort());
 }
 
 test("offline-then-flag: unsent body and structure work reach the project", async ({ browser, baseURL }) => {
   test.setTimeout(180_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Offline Then Flag");
-  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
-  await openChapter(page, "One");
-  await typeInEditor(page, "Body before.");
-  await expect.poll(() => serverContent(page.request, bookId, "One"), { timeout: 30_000 }).toContain("Body before.");
+  const { bookId, id } = await bookOnBook(page, "Offline Then Flag", ["One", "Two", "Three"], { One: "Body before." });
+  await readChapter(page, "One", "Body before.");
 
-  // Offline: a reorder (local-first in book: mode) and more prose.
+  // What an older build left here, never sent: a reorder, and more prose.
   await goOffline(page);
-  await chaptersPane(page, bookId);
-  await dragChapter(page, "Three", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
-  await openChapter(page, "One");
-  await typeInEditor(page, " Offline body.");
-  await page.waitForTimeout(3000);
+  await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
+  await legacyParagraph(page, bookId, id("One"), "Offline body.");
   expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
   expect(await serverContent(page.request, bookId, "One")).not.toContain("Offline body.");
 
   // Meanwhile the book becomes a project. The device comes back — but its old `book:`
   // copy can never be what carries the work (that document is frozen on the server).
   projectOn(bookId);
+  expect(await bookModel(page.request, bookId)).toBe("project");
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await page.route(/\/sync\/book:/, (route) => route.abort());
-  await page.reload();
-  expect(await bookModel(page.request, bookId)).toBe("project");
+  await openBinder(page, bookId);
 
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+  await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
   await openChapter(page, "One");
   await expect(page.locator("#editor-main")).toContainText("Offline body.");
   await expect.poll(() => serverContent(page.request, bookId, "One"), { timeout: 30_000 }).toContain("Offline body.");
+  expect(await serverContent(page.request, bookId, "One")).toContain("Body before.");
   await expect(page.locator(".structure-notice")).toHaveCount(0);
   await expect(page.locator(".upgrade-banner")).toHaveCount(0);
 });
@@ -164,21 +160,15 @@ test("a device held by the P0 gate keeps its work when the updated client opens 
 }) => {
   test.setTimeout(180_000);
   const { page } = await openDevice(browser, baseURL!, { schema1: true });
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Held Then Updated");
-  for (const t of ["One", "Two"]) await addChapter(page, t);
-  await openChapter(page, "One");
-  await typeInEditor(page, "Before.");
-  await expect.poll(() => serverContent(page.request, bookId, "One"), { timeout: 30_000 }).toContain("Before.");
+  const { bookId, id } = await bookOnBook(page, "Held Then Updated", ["One", "Two"], { One: "Before." });
+  await readChapter(page, "One", "Before.");
 
-  // Flagged: this schema-1 build is held (P0/P2 behaviour, unchanged).
+  // Flagged: this schema-1 build is held (P0/P2 behaviour, unchanged), its work with it.
   projectOn(bookId);
-  await typeInEditor(page, " Held body.");
+  await legacyReorder(page, bookId, [id("Two"), id("One")]);
+  await legacyParagraph(page, bookId, id("One"), "Held body.");
+  await page.goto(`/book/${bookId}`);
   await expect(page.locator(".upgrade-banner")).toBeVisible({ timeout: 20_000 });
-  await chaptersPane(page, bookId);
-  await expect(page.locator(".upgrade-banner")).toBeVisible({ timeout: 20_000 });
-  await dragChapter(page, "Two", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
   await page.waitForTimeout(3000);
   expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two"]);
   expect(await serverContent(page.request, bookId, "One")).not.toContain("Held body.");
@@ -200,195 +190,44 @@ test("a structure edit that conflicts with a change made on the server keeps the
 }) => {
   test.setTimeout(180_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Conflicting Orders");
-  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
-  await expect.poll(() => serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+  const { bookId, id } = await bookOnBook(page, "Conflicting Orders", ["One", "Two", "Three"]);
 
-  // Offline: this device moves Three to the top.
+  // Left here by an older build: Three at the top.
   await goOffline(page);
-  await dragChapter(page, "Three", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
-  await page.waitForTimeout(2000);
+  await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
 
-  // The book becomes a project, and another (schema-2) client reorders it differently.
+  // The book becomes a project, and another client reorders it differently.
   projectOn(bookId);
-  const list = (await (await page.request.get(`/api/books/${bookId}/chapters`)).json()) as {
-    id: string;
-    title: string;
-  }[];
-  const id = (t: string) => list.find((c) => c.title === t)!.id;
   const res = await page.request.put(`/api/books/${bookId}/chapters/reorder`, {
-    headers: { "x-plotweb-client": SCHEMA_2 },
     data: { chapter_ids: [id("Two"), id("One"), id("Three")] },
   });
   expect(res.ok(), `server-side reorder: ${res.status()}`).toBeTruthy();
 
   await page.unrouteAll({ behavior: "ignoreErrors" });
-  await page.reload();
+  await openBinder(page, bookId);
   // The server's order stands, everywhere, and the author is told in one line.
   await expect(page.locator(".structure-notice")).toBeVisible({ timeout: 30_000 });
   await expect(page.locator(".structure-notice")).toContainText("reordered here and elsewhere");
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Two", "One", "Three"]);
+  await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(["Two", "One", "Three"]);
   expect(await serverTitles(page.request, bookId)).toEqual(["Two", "One", "Three"]);
-});
-
-test("structure edits on a flagged book work offline, persist across a reload, then sync", async ({
-  browser,
-  baseURL,
-}) => {
-  test.setTimeout(180_000);
-  const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Offline Project");
-  for (const t of ["One", "Two"]) await addChapter(page, t);
-  projectOn(bookId);
-  await chaptersPane(page, bookId);
-  expect(await bookModel(page.request, bookId)).toBe("project");
-
-  // Offline (sync blocked): add, rename, reorder — all on this device's project copy.
-  await goOffline(page);
-  await addChapter(page, "Three");
-  const two = chapterRow(page, "Two");
-  await two.hover();
-  await two.locator(".acts .rinch-action-icon").first().click();
-  const input = page.locator("#chapter-inline-title");
-  await expect(input).toBeFocused();
-  await input.fill("Two, renamed");
-  await input.press("Enter");
-  await dragChapter(page, "Three", "One");
-  const want = ["Three", "One", "Two, renamed"];
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(want);
-
-  // Write in the chapter made offline: it opens from this device alone.
-  await openChapter(page, "Three");
-  await typeInEditor(page, "Written in a chapter the server has not seen.");
-  await page.waitForTimeout(2500);
-  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two"]);
-
-  // A reload (still offline for sync): this device's project wins.
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(want);
-
-  // Back online: it all reaches the server, the new chapter's body included.
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  await page.reload();
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(want);
-  await expect
-    .poll(() => serverContent(page.request, bookId, "Three"), { timeout: 45_000 })
-    .toContain("Written in a chapter the server has not seen.");
-  await expect(page.locator(".structure-notice")).toHaveCount(0);
-});
-
-test("two devices converge on a structure change", async ({ browser, baseURL }) => {
-  test.setTimeout(180_000);
-  const a = await openDevice(browser, baseURL!);
-  const creds = await registerNewUser(a.page);
-  const bookId = await createBook(a.page, "Two Devices");
-  for (const t of ["One", "Two"]) await addChapter(a.page, t);
-  projectOn(bookId);
-  await chaptersPane(a.page, bookId);
-
-  const b = await openDevice(browser, baseURL!);
-  await b.page.goto("/login");
-  await b.page.locator("input[placeholder='Your username']").fill(creds.username);
-  await b.page.locator("input[placeholder='Your password']").fill(creds.password);
-  await b.page.getByRole("button", { name: "Sign in" }).click();
-  await expect(b.page).toHaveURL(/\/$/, { timeout: 15_000 });
-  await chaptersPane(b.page, bookId);
-  await expect.poll(() => chapterPaneTitles(b.page)).toEqual(["One", "Two"]);
-
-  // A adds a chapter; B sees it (at its next poll of the project).
-  await addChapter(a.page, "From A");
-  await expect.poll(() => chapterPaneTitles(b.page), { timeout: 45_000 }).toEqual(["One", "Two", "From A"]);
-
-  // B moves it to the top; A sees that.
-  await dragChapter(b.page, "From A", "One");
-  await expect.poll(() => chapterPaneTitles(b.page)).toEqual(["From A", "One", "Two"]);
-  await expect.poll(() => chapterPaneTitles(a.page), { timeout: 45_000 }).toEqual(["From A", "One", "Two"]);
-  await expect.poll(() => serverTitles(a.page.request, bookId), { timeout: 30_000 }).toEqual(["From A", "One", "Two"]);
-  await returnChrome(a.page).catch(() => {});
-});
-
-/** The server's chapter ids by title (REST). */
-async function chapterIds(request: APIRequestContext, bookId: string): Promise<Record<string, string>> {
-  const list = (await (await request.get(`/api/books/${bookId}/chapters`)).json()) as { id: string; title: string }[];
-  return Object.fromEntries(list.map((c) => [c.title, c.id]));
-}
-
-test("a refused project push still delivers this device's other edits, leaving out only what was refused", async ({
-  browser,
-  baseURL,
-}) => {
-  test.setTimeout(180_000);
-  const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Refused Push");
-  for (const t of ["One", "Two"]) await addChapter(page, t);
-  projectOn(bookId);
-  await chaptersPane(page, bookId);
-  const ids = await chapterIds(page.request, bookId);
-
-  // Offline: a new chapter and a rename.
-  await goOffline(page);
-  await addChapter(page, "Three");
-  const two = chapterRow(page, "Two");
-  await two.hover();
-  await two.locator(".acts .rinch-action-icon").first().click();
-  const input = page.locator("#chapter-inline-title");
-  await expect(input).toBeFocused();
-  await input.fill("Two, renamed");
-  await input.press("Enter");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["One", "Two, renamed", "Three"]);
-  await page.waitForTimeout(2000);
-
-  // Back online, the server refuses the first push and names the renamed chapter (as it
-  // would a change no correct client makes): only that is left out.
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  let refused = false;
-  await page.route(/\/sync\/project:/, async (route) => {
-    if (!refused && route.request().method() === "POST") {
-      refused = true;
-      await route.fulfill({
-        status: 409,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: "invalid_project_write",
-          reason: `node ${ids["Two"]}: a location that does not read`,
-        }),
-      });
-      return;
-    }
-    await route.continue();
-  });
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["One", "Two", "Three"]);
-  expect(refused).toBeTruthy();
-  await expect(page.locator(".structure-notice")).toContainText("left out", { timeout: 20_000 });
-  await expect(page.locator(".structure-notice")).toContainText("Two, renamed");
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
 });
 
 test("the legacy replay waits for a good project sync and runs once across two tabs", async ({ browser, baseURL }) => {
   test.setTimeout(240_000);
   const { page, context } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Two Tabs Replay");
-  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
-  await expect.poll(() => serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+  const { bookId, id } = await bookOnBook(page, "Two Tabs Replay", ["One", "Two", "Three"]);
 
-  // Offline in book: mode, a reorder this device never sent.
+  // Left here by an older build: a reorder this device never sent.
   await goOffline(page);
-  await dragChapter(page, "Three", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
-  await page.waitForTimeout(2000);
+  await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
 
   // The book becomes a project. With project sync still unreachable the replay does
   // not run (there is no good sync to plan against or confirm it by).
   projectOn(bookId);
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await page.route(/\/sync\/(book|project):/, (route) => route.abort());
-  await page.reload();
-  await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+  await page.goto(`/book/${bookId}`);
+  await expect(page.locator("#plain-list .plain-row, #binder .brow").first()).toBeVisible({ timeout: 30_000 });
   await page.waitForTimeout(5000);
   expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
 
@@ -399,7 +238,7 @@ test("the legacy replay waits for a good project sync and runs once across two t
   await second.route(/\/sync\/book:/, (route) => route.abort());
   await Promise.all([page.reload(), second.goto(`/book/${bookId}`)]);
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
-  await expect.poll(() => chapterPaneTitles(second), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+  await expect.poll(() => chapterTitles(second), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
   // Once: nothing doubled, nothing to report.
   await page.waitForTimeout(5000);
   expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Two"]);
@@ -413,17 +252,15 @@ test("a book moved back off its project while this device holds unsent project c
 }) => {
   test.setTimeout(180_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Rolled Back");
-  for (const t of ["One", "Two"]) await addChapter(page, t);
+  const { bookId } = await bookOnBook(page, "Rolled Back", ["One", "Two"]);
   projectOn(bookId);
-  await chaptersPane(page, bookId);
+  await openBinder(page, bookId);
   expect(await bookModel(page.request, bookId)).toBe("project");
 
   // Offline: a project change the server never sees.
   await goOffline(page);
-  await dragChapter(page, "Two", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
+  await dragChapter(page, "Two", "before", "One");
+  await expect.poll(() => chapterTitles(page)).toEqual(["Two", "One"]);
   await page.waitForTimeout(2000);
 
   // The server is rolled back (the book unflagged). Back online, the project is no
@@ -433,90 +270,133 @@ test("a book moved back off its project while this device holds unsent project c
   await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 45_000 });
   await expect(page.locator(".structure-notice")).toContainText("kept on this device");
 
-  // And on the next open (now served from book:), still said.
+  // And on the next open (now served from book:, to read), still said.
   await page.reload();
   expect(await bookModel(page.request, bookId)).toBe("book");
   await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 30_000 });
+  await expect(page.locator("#plain-notice")).toContainText("opens read-only");
+  await expect(page.locator("#plain-list .plain-row")).toHaveCount(2);
+
+  // Switched back on, the change kept here arrives.
+  projectOn(bookId);
+  await openBinder(page, bookId);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Two", "One"]);
+  await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(["Two", "One"]);
 });
 
-test("a project book's chapter list keeps the live word count of a chapter made on this device", async ({
+test("a book left open through a rollback and a re-flag sends what it holds, text included, without a reload", async ({
   browser,
   baseURL,
 }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(240_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Project Counts");
-  await addChapter(page, "One");
+  const { bookId } = await bookOnBook(page, "Rolled Back And On", ["One"]);
   projectOn(bookId);
-  await chaptersPane(page, bookId);
-  expect(await bookModel(page.request, bookId)).toBe("project");
+  await openBinder(page, bookId);
 
-  // Made here (REST never listed it), then typed into.
-  await addChapter(page, "Two");
-  await openChapter(page, "Two");
-  await typeInEditor(page, "one two three four five");
-  await returnChrome(page);
-  const count = page.locator(".sidebar-chapter-item", { hasText: "Two" }).locator(".sidebar-chapter-wc");
-  await expect(count).toHaveText("5", { timeout: 10_000 });
+  // Two chapters the server never hears of: one left, one still open.
+  await goOffline(page);
+  for (const title of ["Left", "Open"]) {
+    await addChapter(page, title);
+    await openChapter(page, title);
+    await typeInEditor(page, `Written offline in ${title}.`);
+    await page.waitForTimeout(1500);
+    await returnChrome(page);
+  }
 
-  // A structure edit re-projects the list from the project: the count stays.
-  await chaptersPane(page, bookId);
-  await dragChapter(page, "Two", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Two", "One"]);
-  await expect(count).toHaveText("5");
+  projectsOff();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 45_000 });
+
+  // Switched on again: the page finds out with its next sweep, a minute apart.
+  projectOn(bookId);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 90_000 }).toEqual(["One", "Left", "Open"]);
+  for (const title of ["Left", "Open"]) {
+    await expect
+      .poll(() => serverContent(page.request, bookId, title), { timeout: 45_000 })
+      .toContain(`Written offline in ${title}.`);
+  }
+  await expect(page.locator(".structure-notice")).toHaveCount(0);
+  await expect(page.locator("#editor-main")).toContainText("Written offline in Open.");
 });
 
-/** Rename `title` in the chapters pane with the inline title editor. */
-async function renameChapter(page: Page, title: string, to: string) {
-  const row = chapterRow(page, title);
-  await row.hover();
-  await row.locator(".acts .rinch-action-icon").first().click();
-  const input = page.locator("#chapter-inline-title");
-  await expect(input).toBeFocused();
-  await input.fill(to);
-  await input.press("Enter");
+for (const held of [true, false]) {
+  test(`a page opened while its book is rolled back picks up the re-flag without a reload (${
+    held ? "its project held here" : "no project here"
+  })`, async ({ browser, baseURL }) => {
+    test.setTimeout(240_000);
+    const { page } = await openDevice(browser, baseURL!);
+    const { bookId } = await bookOnBook(page, held ? "Opened Back" : "Opened Back Fresh", ["One"]);
+    const titles = held ? ["One", "Kept"] : ["One"];
+    if (held) {
+      projectOn(bookId);
+      await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
+      await openBinder(page, bookId);
+      // A chapter the server never hears of before the rollback.
+      await goOffline(page);
+      await addChapter(page, "Kept");
+      await page.waitForTimeout(1500);
+      projectsOff();
+      await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+    }
+
+    // Opened while it is served from book:: read-only, and saying what it keeps.
+    await page.goto(`/project/${bookId}`);
+    await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["One"]);
+    if (held) await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 30_000 });
+
+    // Switched on: the open page finds out with its next sweep, a minute apart, and sends
+    // what it kept.
+    projectOn(bookId);
+    await expect(page.locator("#binder")).toBeAttached({ timeout: 100_000 });
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(titles);
+    await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(titles);
+    await expect(page.locator(".structure-notice")).toHaveCount(0);
+    await addChapter(page, "Two");
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual([...titles, "Two"]);
+  });
 }
 
 test("P4: flip, edit, roll back, edit on book:, re-flag: nothing is lost", async ({ browser, baseURL }) => {
   test.setTimeout(240_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Flip And Back");
-  for (const t of ["One", "Two"]) await addChapter(page, t);
-  await openChapter(page, "One");
-  await typeInEditor(page, "Prose survives.");
-  await expect.poll(() => serverContent(page.request, bookId, "One"), { timeout: 30_000 }).toContain("Prose survives.");
+  const { bookId, id } = await bookOnBook(page, "Flip And Back", ["One", "Two"], { One: "Prose survives." });
 
   // The flip: edits are made on the project.
   projectOn(bookId);
-  await chaptersPane(page, bookId);
   await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
+  await openBinder(page, bookId);
   await addChapter(page, "Three");
-  await dragChapter(page, "Three", "One");
+  await dragChapter(page, "Three", "before", "One");
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+  await openChapter(page, "Three");
+  await typeInEditor(page, "Written on the project.");
+  await expect.poll(() => serverContent(page.request, bookId, "Three"), { timeout: 30_000 }).toContain("Written on the project.");
 
-  // Rollback through the flag file: the project's edits are folded back into book:.
+  // Rollback through the flag file: the project's edits are folded back into book:, and
+  // the book is shown to read.
   projectsOff();
   await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
   expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Two"]);
-  await page.reload();
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+  await page.goto(`/book/${bookId}`);
+  await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+  await readChapter(page, "Three", "Written on the project.");
+  await readChapter(page, "One", "Prose survives.");
 
-  // A legacy edit while rolled back.
-  await renameChapter(page, "Two", "Second");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Second"]);
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Second"]);
+  // An edit by an older client while rolled back.
+  const res = await page.request.put(`/api/books/${bookId}/chapters/${id("Two")}`, { data: { title: "Second" } });
+  expect(res.ok(), `rename while rolled back: ${res.status()}`).toBeTruthy();
+  expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Second"]);
 
   // Re-flag: the same project, caught up with the rename; nothing lost in the UI.
   projectOn(bookId);
   await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
   expect(await serverTitles(page.request, bookId)).toEqual(["Three", "One", "Second"]);
-  await page.reload();
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 45_000 }).toEqual(["Three", "One", "Second"]);
+  await openBinder(page, bookId);
+  await expect.poll(() => chapterTitles(page), { timeout: 45_000 }).toEqual(["Three", "One", "Second"]);
   expect(await serverContent(page.request, bookId, "One")).toContain("Prose survives.");
+  expect(await serverContent(page.request, bookId, "Three")).toContain("Written on the project.");
 
   // And it keeps working as a project.
   await addChapter(page, "Four");
@@ -527,29 +407,23 @@ test("P4: flip, edit, roll back, edit on book:, re-flag: nothing is lost", async
 test("P4: after a rollback, a device's replayed book: copy is not pushed again", async ({ browser, baseURL }) => {
   test.setTimeout(240_000);
   const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Replayed Then Rolled Back");
-  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+  const { bookId, id } = await bookOnBook(page, "Replayed Then Rolled Back", ["One", "Two", "Three"]);
 
-  // Offline on book:: a reorder only this device's book: copy holds.
+  // Left on this device by an older build: a reorder only its book: copy holds.
   await goOffline(page);
-  await chaptersPane(page, bookId);
-  await dragChapter(page, "Three", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
-  await page.waitForTimeout(2000);
+  await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
 
   // The flip: the reorder is replayed into the project.
   projectOn(bookId);
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await page.route(/\/sync\/book:/, (route) => route.abort());
-  await page.reload();
+  await openBinder(page, bookId);
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+  await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
 
   // Project-era edits: Three deleted, One renamed (a later confirmed round also marks
   // the replay done).
-  await chaptersPane(page, bookId);
-  await deleteChapterFromPane(page, "Three");
+  await deleteChapter(page, "Three");
   await renameChapter(page, "One", "Uno");
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Uno", "Two"]);
   await page.waitForTimeout(3000);
@@ -560,71 +434,77 @@ test("P4: after a rollback, a device's replayed book: copy is not pushed again",
   await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
   expect(await serverTitles(page.request, bookId)).toEqual(["Uno", "Two"]);
   await page.unrouteAll({ behavior: "ignoreErrors" });
-  await page.reload();
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
+  await page.goto(`/book/${bookId}`);
+  await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
   // Give sync time to run its rounds, then check nothing came back on either side.
   await page.waitForTimeout(8000);
   expect(await serverTitles(page.request, bookId)).toEqual(["Uno", "Two"]);
-  expect(await chapterPaneTitles(page)).toEqual(["Uno", "Two"]);
+  expect(await plainTitles(page)).toEqual(["Uno", "Two"]);
   await page.reload();
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
+  await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["Uno", "Two"]);
 });
 
-test("a replay delivered with the book closed is not made again when it is next opened", async ({ browser, baseURL }) => {
-  test.setTimeout(240_000);
-  const { page } = await openDevice(browser, baseURL!);
-  await registerNewUser(page);
-  const bookId = await createBook(page, "Replayed Then Closed");
-  for (const t of ["One", "Two", "Three"]) await addChapter(page, t);
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
-  const ids = await chapterIds(page.request, bookId);
+// With the binder, and in the read-only list of a book whose binder is off: the replay and
+// its delivery are not edits made here, so neither may wait for one.
+for (const binder of [true, false]) {
+  const where = binder ? "" : ", in a book without a binder too";
+  test(`a replay delivered with the book closed is not made again when it is next opened${where}`, async ({
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(240_000);
+    if (!binder) bindersOff();
+    const titles = binder ? chapterTitles : plainTitles;
+    const open = async () => {
+      await page.goto(`/book/${bookId}`);
+      if (binder) return binderReady(page);
+      await expect(page.locator("#plain-notice")).toContainText("opens read-only", { timeout: 30_000 });
+      await expect(page.locator("#binder")).toHaveCount(0);
+    };
+    const { page } = await openDevice(browser, baseURL!);
+    const { bookId, id } = await bookOnBook(page, "Replayed Then Closed", ["One", "Two", "Three"]);
 
-  // Offline on book:: a reorder only this device's book: copy holds.
-  await goOffline(page);
-  await chaptersPane(page, bookId);
-  await dragChapter(page, "Three", "One");
-  await expect.poll(() => chapterPaneTitles(page)).toEqual(["Three", "One", "Two"]);
-  await page.waitForTimeout(2000);
+    // Left on this device by an older build: a reorder only its book: copy holds.
+    await goOffline(page);
+    await legacyReorder(page, bookId, [id("Three"), id("One"), id("Two")]);
 
-  // The flip. The reorder is replayed into the project here, and the network goes before
-  // the push.
-  projectOn(bookId);
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  await page.route(/\/sync\/book:/, (route) => route.abort());
-  let cut = false;
-  await page.route(/\/sync\/frozen-book/, (route) => {
-    cut = true;
-    return route.continue();
+    // The flip. The reorder is replayed into the project here, and the network goes before
+    // the push.
+    projectOn(bookId);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.route(/\/sync\/book:/, (route) => route.abort());
+    let cut = false;
+    await page.route(/\/sync\/frozen-book/, (route) => {
+      cut = true;
+      return route.continue();
+    });
+    await page.route(/\/sync\/project:/, (route) => (cut ? route.abort() : route.continue()));
+    await open();
+    await expect.poll(() => cut, { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => titles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
+    await page.waitForTimeout(3000);
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+    // The dashboard sends it.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.goto("/");
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
+
+    // Another device puts the order back.
+    const back = await page.request.put(`/api/books/${bookId}/chapters/reorder`, {
+      data: { chapter_ids: ["One", "Two", "Three"].map(id) },
+    });
+    expect(back.ok()).toBeTruthy();
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+
+    // Opened again (later than the two minutes a closed tab's replay lease lasts), that
+    // stands.
+    await page.evaluate((id) => window.localStorage.removeItem(`plotweb_replay_lock/${id}`), bookId);
+    await open();
+    await expect.poll(() => titles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
+    await page.waitForTimeout(8000);
+    expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
+    expect(await titles(page)).toEqual(["One", "Two", "Three"]);
+    await expect(page.locator(".structure-notice")).toHaveCount(0);
   });
-  await page.route(/\/sync\/project:/, (route) => (cut ? route.abort() : route.continue()));
-  await page.reload();
-  await expect.poll(() => cut, { timeout: 30_000 }).toBe(true);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["Three", "One", "Two"]);
-  await page.waitForTimeout(3000);
-  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
-
-  // The dashboard sends it.
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-  await page.goto("/");
-  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Three", "One", "Two"]);
-
-  // Another device puts the order back.
-  const back = await page.request.put(`/api/books/${bookId}/chapters/reorder`, {
-    headers: { "x-plotweb-client": SCHEMA_2 },
-    data: { chapter_ids: ["One", "Two", "Three"].map((t) => ids[t]) },
-  });
-  expect(back.ok()).toBeTruthy();
-  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
-
-  // Opened again (later than the two minutes a closed tab's replay lease lasts), that
-  // stands.
-  await page.evaluate((id) => window.localStorage.removeItem(`plotweb_replay_lock/${id}`), bookId);
-  await chaptersPane(page, bookId);
-  await expect.poll(() => chapterPaneTitles(page), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
-  await page.waitForTimeout(8000);
-  expect(await serverTitles(page.request, bookId)).toEqual(["One", "Two", "Three"]);
-  expect(await chapterPaneTitles(page)).toEqual(["One", "Two", "Three"]);
-  await expect(page.locator(".structure-notice")).toHaveCount(0);
-});
+}

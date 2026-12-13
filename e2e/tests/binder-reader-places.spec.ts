@@ -1,7 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import { createBetaLink } from "./helpers";
-import { NEEDS_CUTOVER, binderReset, menu, moveTo, typeTitle } from "./binder-helpers";
-import { BOOK, asReader, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
+import { menu, moveTo, typeTitle } from "./binder-helpers";
+import { BOOK, asReader, comment, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
 
 /**
  * Where a reader is in a chapter with scenes (`docs/phase-p7-binder.md` §10.5): the place
@@ -9,8 +9,6 @@ import { BOOK, asReader, contents, novel, openContents, openPage, passage, selec
  * left on the page, and nothing of a closed reader answers for the next.
  */
 
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 // How many screens a chapter takes depends on the font, so Google's are left out: whether
 // they arrive in time is not what is tested (a late one is played below).
 test.use({
@@ -272,4 +270,30 @@ test("a closed reader leaves nothing behind that selecting text can trip over", 
   await page.waitForTimeout(300);
   await page.keyboard.press("ArrowRight");
   expect(seen).toEqual([]);
+});
+
+test("a second comment leaves the first where it is, on words the page has twice", async ({ page, browser }) => {
+  test.setTimeout(180_000);
+  const { bookId } = await novel(page, false, {
+    Dawn: "The bell rang. Nobody came to the door. The bell rang.",
+    Dusk: "The dusk boat never came.",
+  });
+  const token = await createBetaLink(page, bookId, "Alice");
+  const { context, reader } = await asReader(browser, token, DESKTOP);
+  try {
+    await openPage(reader, "One");
+    await expect(reader.locator("#reader-content")).toContainText("Nobody came to the door.");
+    const marks = reader.locator("mark.rd-mark");
+    await select(reader, "The bell rang.");
+    await comment(reader, "Which bell?");
+    await expect(marks).toHaveText(["The bell rang."]);
+    await select(reader, "Nobody came");
+    await comment(reader, "Sad.");
+    await expect(marks.filter({ hasText: "Nobody came" })).toHaveCount(1);
+    // The page is marked again for the second comment: the first stays on the words it
+    // was left on, and the same words further down stay plain.
+    await expect(marks).toHaveText(["The bell rang.", "Nobody came"]);
+  } finally {
+    await context.close();
+  }
 });

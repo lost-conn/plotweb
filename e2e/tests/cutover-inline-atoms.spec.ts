@@ -30,15 +30,6 @@ import {
  *   offending block resumes normal saving.
  */
 
-// Needs a server started with `PLOTWEB_CUTOVER_BOOKS=*`; run with
-// `PLOTWEB_E2E_CUTOVER=* npx playwright test cutover-inline-atoms`. Against the default
-// server these would exercise the git-authoritative paths, where REST carries the body
-// and neither claim means anything.
-test.skip(
-  !process.env.PLOTWEB_E2E_CUTOVER,
-  "requires a cut-over server — run `npm run test:cutover`",
-);
-
 /** A browser context with sync switched on, as `cutover-sync.spec.ts` does. */
 async function openDevice(browser: Browser, baseURL: string): Promise<Page> {
   const context = await browser.newContext();

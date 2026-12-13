@@ -352,8 +352,13 @@ h1, h2, h3, h4, h5, h6, .rinch-title {
 }
 "#;
 
-/// A label an author can recognise: the chapter's title if we know it, else the id.
-fn rescue_label(store: &AppStore, doc_id: &str) -> String {
+/// A label an author can recognise: the chapter's title if we know it (the one it had when
+/// the copy was kept, else the open book's), else the id.
+fn rescue_label(store: &AppStore, doc_id: &str, slot: &str) -> String {
+    if let Some(title) = crate::local_store::rescue_title(doc_id, slot) {
+        let what = if doc_id.starts_with("note:") { "note" } else { "chapter" };
+        return format!("{what} \"{title}\"");
+    }
     // A body of the open project: by the node that names it (phase P, P7b), whatever
     // its prefix says.
     if let Some(node) = crate::local_book::node_of_body(doc_id)
@@ -526,7 +531,7 @@ fn rescue_banner(store: AppStore) -> NodeHandle {
                     key: format!("{doc_id}/{slot}"),
                     style: "background: transparent; color: #FFF6EC; border: 1px solid #FFF6EC; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 13px;",
                     onclick: open_rescue(doc_id.clone(), slot.clone()),
-                    {format!("View {}", rescue_label(&store, &doc_id))}
+                    {format!("View {}", rescue_label(&store, &doc_id, &slot))}
                 }
             }
         }
@@ -549,10 +554,7 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
             if let Err(e) = crate::local_store::discard_rescued_copy(&doc_id, &slot).await {
                 log::warn!("local-first: {doc_id}: discard failed: {e}");
             }
-            match crate::local_store::rescued_copies().await {
-                Ok(found) => store.rescued.set(found),
-                Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
-            }
+            crate::local_store::announce_rescues().await;
         });
     };
 

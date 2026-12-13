@@ -77,17 +77,32 @@ pub fn sync_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`.
+/// The file system's own directory at the root of an ext volume, often readable by root
+/// only: never data, and never copied (one would fail every backup of a store that is a
+/// volume of its own). Only a **directory** of exactly this name **at the root** of what
+/// is copied ([`is_lost_found`]): anything else so named is data like any other.
+pub const LOST_FOUND: &str = "lost+found";
+
+/// Whether `entry`, found directly in the root being copied (`at_root`), is the volume's
+/// [`LOST_FOUND`] directory.
+pub(crate) fn is_lost_found(entry: &std::fs::DirEntry, at_root: bool) -> bool {
+    at_root
+        && entry.file_name() == LOST_FOUND
+        && entry.path().symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+/// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`. Counts what
+/// [`copy_tree`] copies.
 pub fn tree_size(dir: &Path) -> (usize, u64) {
     let mut files = 0;
     let mut bytes = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), true)];
+    while let Some((d, at_root)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.filter_map(|e| e.ok()) {
+        for entry in rd.filter_map(|e| e.ok()).filter(|e| !is_lost_found(e, at_root)) {
             let Ok(meta) = entry.path().symlink_metadata() else { continue };
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push((entry.path(), false));
             } else if meta.is_file() {
                 files += 1;
                 bytes += meta.len();
@@ -98,8 +113,13 @@ pub fn tree_size(dir: &Path) -> (usize, u64) {
 }
 
 /// Copy `src` into `dst` recursively (regular files and directories; a symlink is
-/// recreated as one). A missing `src` copies nothing.
+/// recreated as one). A missing `src` copies nothing; its root's [`LOST_FOUND`] is left
+/// out.
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
+    copy_tree_from(src, dst, true)
+}
+
+fn copy_tree_from(src: &Path, dst: &Path, at_root: bool) -> Result<(usize, u64), String> {
     if !src.exists() {
         return Ok((0, 0));
     }
@@ -109,11 +129,14 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        if is_lost_found(&entry, at_root) {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let meta = from.symlink_metadata().map_err(|e| format!("{}: {e}", from.display()))?;
         if meta.is_dir() {
-            let (f, b) = copy_tree(&from, &to)?;
+            let (f, b) = copy_tree_from(&from, &to, false)?;
             files += f;
             bytes += b;
         } else if meta.is_file() {
@@ -317,4 +340,38 @@ pub fn copy_stores(crdt_dir: &Path, rhype_dir: &Path, sqlite: &[PathBuf], dest: 
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Only the volume's own directory at the root is left out of a backup: a directory
+    /// of that name deeper down, or a file of that name, is data (P7d review round 2).
+    #[test]
+    fn only_the_roots_lost_found_directory_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("store");
+        write(&src.join("lost+found/#123"), "the file system's");
+        write(&src.join("chapter:x/g0/snapshot"), "12345");
+        write(&src.join("chapter:x/lost+found/delta"), "678");
+        let (files, bytes) = copy_tree(&src, &dir.path().join("copy")).unwrap();
+        assert_eq!((files, bytes), (2, 8), "everything but the root's lost+found");
+        assert_eq!(tree_size(&src), (2, 8));
+        assert!(dir.path().join("copy/chapter:x/lost+found/delta").is_file());
+        assert!(!dir.path().join("copy/lost+found").exists());
+        check_copy(&src, &dir.path().join("copy"), files, bytes).unwrap();
+
+        // A file so named at the root is data too.
+        let other = dir.path().join("other");
+        write(&other.join("lost+found"), "a file");
+        let (files, bytes) = copy_tree(&other, &dir.path().join("other-copy")).unwrap();
+        assert_eq!((files, bytes), (1, 6));
+        assert_eq!(tree_size(&other), (1, 6));
+    }
 }

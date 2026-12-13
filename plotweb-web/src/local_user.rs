@@ -219,6 +219,15 @@ impl ServerBooks {
 // does change content (persist + re-project). So the seams are split.
 
 /// The signed-in account whose `user:` doc is open, if any.
+/// The tab was signed out, or into another account ([`crate::account`]): the open book
+/// list is closed (its sync stops with it) and an [`enter_user`] still on its way is
+/// abandoned. Nothing stored is touched.
+pub(crate) fn forget_account() {
+    USER.with(|u| *u.borrow_mut() = None);
+    SERVER.with(|s| *s.borrow_mut() = ServerBooks::default());
+    ENTERED.with(|e| e.set(e.get() + 1));
+}
+
 pub(crate) fn open_user_id() -> Option<String> {
     USER.with(|u| u.borrow().as_ref().map(|s| s.user_id.clone()))
 }
@@ -426,7 +435,7 @@ fn open_user(
     // The doc exists now, so it can be synced. No-op unless sync is enabled.
     crate::sync::register_user(&user_id, store);
 
-    spawn(drop_false_rescues(user_id, store));
+    spawn(drop_false_rescues(user_id));
 }
 
 /// Add every server book the local document has never heard of.
@@ -563,7 +572,7 @@ fn as_first_cached(doc: &mut AutoCommit, entry: &ObjId) -> Option<(String, Optio
 /// ([`install_server_user`] before it asked [`holds_own_work`]): each is a banner about
 /// lost work that says nothing the list on screen does not. One that does hold something,
 /// or does not load, stays.
-async fn drop_false_rescues(user_id: String, store: AppStore) {
+async fn drop_false_rescues(user_id: String) {
     let doc_id = format!("user:{user_id}");
     let copies = match crate::local_store::rescued_copies().await {
         Ok(copies) => copies,
@@ -595,10 +604,7 @@ async fn drop_false_rescues(user_id: String, store: AppStore) {
         }
     }
     if dropped {
-        match crate::local_store::rescued_copies().await {
-            Ok(found) => store.rescued.set(found),
-            Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
-        }
+        crate::local_store::announce_rescues().await;
     }
 }
 

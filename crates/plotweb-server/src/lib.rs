@@ -87,14 +87,38 @@ pub struct AppState {
     /// `PLOTWEB_REQUIRE_SCHEMA` says otherwise) — see [`client_gate`].
     pub client_gate: client_gate::ClientGate,
     /// Books whose live structure is a `project:` document (phase P, P2;
-    /// `PLOTWEB_PROJECTS_BOOKS`, empty by default) — see [`projects`].
+    /// `PLOTWEB_PROJECTS_BOOKS`, every book by default) — see [`projects`].
     pub projects: projects::Projects,
-    /// Books whose binder is switched on (phase P, P7a; `PLOTWEB_BINDER_BOOKS`, empty
-    /// by default) — see [`binder`].
+    /// Books whose binder is switched on (phase P, P7a; `PLOTWEB_BINDER_BOOKS`, every
+    /// project-backed book by default) — see [`binder`].
     pub binder: binder::Binder,
 }
 
 impl AppState {
+    /// Whether `book_id` is to be project-backed: cut over, and flagged, **or** held by
+    /// the guard (P7d, `docs/phase-p7-binder.md` §9): its binder was switched on once and
+    /// its project is no longer flat, so `book:` could show only part of it. Such a book
+    /// is not rolled back by `PLOTWEB_PROJECTS_BOOKS`, and says so once.
+    pub(crate) fn is_flagged_book(&self, book_id: &str) -> bool {
+        if !self.cutover.is_cut_over(book_id) {
+            return false;
+        }
+        if self.projects.is_flagged(book_id) {
+            return true;
+        }
+        // An unreadable record counts as none, as for the binder.
+        if !matches!(self.binder.has_record(&self.crdt_dir, book_id), Ok(true)) {
+            return false;
+        }
+        match self.binder.flatness(&self.crdt_dir, book_id) {
+            binder::Flatness::Flat => false,
+            binder::Flatness::NotFlat(why) | binder::Flatness::Unknown(why) => {
+                self.projects.log_held(book_id, &why);
+                true
+            }
+        }
+    }
+
     /// Whether `book_id`'s live structure is its `project:` document: flagged, cut over,
     /// and not refused at creation (phase P, P2). A book this is true for may still be
     /// waiting for its project to be created (lazily, on first touch) — but only if
@@ -104,8 +128,7 @@ impl AppState {
     /// that cannot get one is never gated, not even before its first touch. (A store
     /// error counts as existing: gated until the touch decides.)
     pub fn is_project_book(&self, book_id: &str) -> bool {
-        self.projects.is_flagged(book_id)
-            && self.cutover.is_cut_over(book_id)
+        self.is_flagged_book(book_id)
             && !self.projects.is_refused(book_id)
             && (self.projects.may_create(book_id)
                 || self.projects.is_verified(book_id)
@@ -113,9 +136,10 @@ impl AppState {
     }
 
     /// Whether `book_id`'s binder is switched on (phase P, P7a): named by
-    /// `PLOTWEB_BINDER_BOOKS`, project-backed, and covered by a pre-binder backup. Such a
-    /// book requires client schema 4 (`binder::REQUIRED_SCHEMA`) and reads
-    /// `Book::binder = Some(true)`, and gets its `_binder/{id}` record the first time.
+    /// `PLOTWEB_BINDER_BOOKS` (since P7d every book, unless it says `off`), project-backed,
+    /// and covered by a pre-binder backup. Such a book requires client schema 4
+    /// (`binder::REQUIRED_SCHEMA`) and reads `Book::binder = Some(true)`, and gets its
+    /// `_binder/{id}` record the first time.
     /// A named book that is not (yet) project-backed or covered stays off, logged once.
     /// **Except** (§3.2, P7c's guard): a project-backed book that **has the record** (it
     /// was switched on once) and whose project is not flat stays on whatever the list or
@@ -155,7 +179,7 @@ impl AppState {
         let off_because = if named {
             "No pre-binder backup covers it"
         } else {
-            "It is no longer named in PLOTWEB_BINDER_BOOKS"
+            "PLOTWEB_BINDER_BOOKS switches it off"
         };
         match self.binder.flatness(&self.crdt_dir, book_id) {
             binder::Flatness::NotFlat(why) => {
@@ -235,8 +259,13 @@ pub async fn boot_state(
     };
     // Phase P, P4: the pre-projects backup — before the stores open, like F6's — for
     // flagged books that have no project and no backup covering them yet. Nothing
-    // flagged, nothing taken.
-    let wanted = projects::Projects::from_env().wanted();
+    // flagged, nothing taken; nor where no book is cut over, since none can become a
+    // project there.
+    let any_cut_over = matches!(mode, Mode::Frozen) || !cutover::Cutover::from_env().is_empty();
+    let nothing = projects::backup::Wanted::Books(Vec::new());
+    projects::Projects::log_invalid_env();
+    binder::Binder::log_invalid_env();
+    let wanted = if any_cut_over { projects::Projects::from_env().wanted() } else { nothing.clone() };
     let projects_backup = {
         let (db, rhype, crdt, root, reserve) = (
             db_url.to_string(),
@@ -255,7 +284,8 @@ pub async fn boot_state(
     // Phase P, P7a: the pre-binder backup, the same way, for books named by
     // `PLOTWEB_BINDER_BOOKS` that no pre-binder backup covers. Nothing named, nothing
     // taken.
-    let binder_backup = binder_backup_at_boot(db_url, rhype_dir.as_ref(), &crdt_dir, opts).await;
+    let wanted = if any_cut_over { binder::Binder::from_env().wanted() } else { nothing };
+    let binder_backup = binder_backup_at_boot(db_url, rhype_dir.as_ref(), &crdt_dir, opts, wanted).await;
     let state = build_state_with(
         db_url,
         book_dir,
@@ -280,8 +310,8 @@ pub async fn binder_backup_at_boot(
     rhype_dir: &Path,
     crdt_dir: &Path,
     opts: &f6::Options,
+    wanted: projects::backup::Wanted,
 ) -> projects::backup::Coverage {
-    let wanted = binder::Binder::from_env().wanted();
     let (db, rhype, crdt, root, reserve) = (
         db_url.to_string(),
         rhype_dir.to_path_buf(),

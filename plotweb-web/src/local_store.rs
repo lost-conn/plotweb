@@ -51,6 +51,7 @@ use rinch_storage::{StorageResult, Store};
 use rinch_storage::IdbStore;
 #[cfg(not(target_arch = "wasm32"))]
 use rinch_storage::FsStore;
+use rinch_core::Signal;
 
 use crate::rinch_backend::EditorHandle;
 
@@ -87,7 +88,48 @@ pub async fn backend() -> StorageResult<Rc<dyn Store>> {
 #[cfg(target_arch = "wasm32")]
 async fn open_backend() -> StorageResult<Rc<dyn Store>> {
     let store = IdbStore::open(IDB_DB_NAME, IDB_STORE_NAME).await?;
-    Ok(Rc::new(store))
+    Ok(Rc::new(AccountGate { inner: Rc::new(store) }))
+}
+
+/// The browser's store, which every tab and every account of the browser shares, writable
+/// by a tab only while the account it holds work for is still the browser's
+/// ([`crate::account::writes_allowed`]): once another tab signs out, or in as someone else,
+/// every write this tab tries is refused (and the tab lets go), so nothing is stored for
+/// the previous account after that moment. Reads go through.
+pub(crate) struct AccountGate {
+    pub(crate) inner: Rc<dyn Store>,
+}
+
+impl AccountGate {
+    fn refused<T: 'static>() -> rinch_storage::StorageFuture<T> {
+        Box::pin(async {
+            Err(rinch_storage::StorageError::Backend(
+                "another tab signed out or in as someone else; nothing is stored for this tab's account"
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+impl Store for AccountGate {
+    fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+        if !crate::account::writes_allowed() {
+            return Self::refused();
+        }
+        self.inner.put(key, value)
+    }
+    fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+        if !crate::account::writes_allowed() {
+            return Self::refused();
+        }
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+        self.inner.list(prefix)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -500,11 +542,25 @@ fn claim_surface(kind: BodyKind, doc_id: &str) {
 /// Bind `kind`'s surface to no document and make its editor read-only: a node with no
 /// text of its own (phase P, P7b). The previous document's session is detached and
 /// dropped, so nothing typed or delivered reaches it; the next attach undoes this.
+///
+/// Also what a book whose structure is not open here shows ([`structure_is_open`]): the
+/// text the server sent, with no document behind it.
 fn hold_read_only(kind: BodyKind, handle: &EditorHandle) {
     claim_surface(kind, "");
     handle.stop_collaboration();
     session_slot(kind).with(|s| *s.borrow_mut() = None);
     handle.set_read_only(true);
+}
+
+/// The tab changed hands ([`crate::account`]): neither editor surface holds a document
+/// any more, and no session stays attached. Each body becomes a closed one: what it holds
+/// unsent stays stored and marked, and goes by its book's courier once its owner is signed
+/// in (an open body would wait for an editor exchange nothing runs any more).
+pub(crate) fn release_surfaces() {
+    for kind in [BodyKind::Chapter, BodyKind::Note] {
+        claim_surface(kind, "");
+        session_slot(kind).with(|s| *s.borrow_mut() = None);
+    }
 }
 
 /// Whether `doc_id` is still what `kind`'s surface is bound to.
@@ -626,6 +682,15 @@ async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
 
 // ── Public entry point wired from book.rs ────────────────────────────────────
 
+/// Whether this device knows which body document each of `book_id`'s nodes names: its
+/// `book:` document or its project is open. While it is opening, or when the project
+/// could not be fetched, the id-derived guess can be wrong (a nested scene, a chapter
+/// cut to the notes), and an attach would keep this text under another node's document.
+fn structure_is_open(book_id: &str) -> bool {
+    use crate::local_book::Structure;
+    matches!(crate::local_book::structure_of(book_id), Some(Structure::Book | Structure::Project))
+}
+
 /// Attach local-first persistence to `handle` for chapter `chapter_id` (its body
 /// document as the book's structure names it: `crate::local_project::body_to_open`), seeding
 /// from `seed_content` (the REST-fetched chapter body) when no local document
@@ -647,12 +712,16 @@ pub fn attach_chapter(
     // with no text of its own opens read-only, nothing persisted (the server refuses its
     // text too).
     use crate::local_project::BodyOpen;
+    if !structure_is_open(&book_id) {
+        hold_read_only(BodyKind::Chapter, &handle);
+        return;
+    }
     let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
         BodyOpen::Named(doc) | BodyOpen::NameOnSave(doc) => doc,
         BodyOpen::NoText => {
             hold_read_only(BodyKind::Chapter, &handle);
-            // A binder book says so in the editor, with an "Add text" (P7c).
-            if !crate::local_book::is_binder(&book_id) {
+            // The binder says so in the editor, with an "Add text" (P7c).
+            if !crate::local_book::can_edit(&book_id) {
                 crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
             }
             return;
@@ -660,7 +729,10 @@ pub fn attach_chapter(
     };
     // The author opened something with text: the no-text line is about something else.
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
-    handle.set_read_only(false);
+    // A book without a binder (P7d) is read, not written: its body document is attached
+    // all the same, so what this device holds is what is shown, and text typed here in
+    // an earlier session is still delivered.
+    handle.set_read_only(!crate::local_book::can_edit(&book_id));
     claim_surface(BodyKind::Chapter, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
@@ -906,16 +978,31 @@ fn strand_text(doc_id: &str, why: &str) {
         if let Err(e) = kept {
             log::warn!("local-first: {doc}: could not keep its text aside: {e}");
         }
-        announce_rescues().await;
     });
     crate::local_book::notice(crate::local_project::STRANDED_NOTICE);
 }
 
-/// Re-list the rescued copies into the page's banner.
-async fn announce_rescues() {
-    let Some(store) = crate::local_book::view_store() else { return };
-    match rescued_copies().await {
-        Ok(found) => store.rescued.set(found),
+thread_local! {
+    /// Where [`announce_rescues`] lists them: `AppStore::rescued`, from startup on.
+    static RESCUED: Cell<Option<Signal<Vec<(String, String)>>>> = const { Cell::new(None) };
+}
+
+/// The banner's list is `rescued`.
+pub(crate) fn announce_rescues_in(rescued: Signal<Vec<(String, String)>>) {
+    RESCUED.with(|r| r.set(Some(rescued)));
+}
+
+/// Re-list the rescued copies into the app's banner: at startup, and whenever one is kept
+/// or dropped. A copy nothing announces is one the author does not know about.
+///
+/// Only the copies of the account signed in now, and those no account was recorded for
+/// (kept by a build before P7d's review): a browser can be shared, and another account's
+/// stored work is never shown ([`rescued_copies_of`]).
+pub(crate) async fn announce_rescues() {
+    let Some(rescued) = RESCUED.with(|r| r.get()) else { return };
+    let account = crate::account::current();
+    match rescued_copies_of(account.as_deref()).await {
+        Ok(found) => rescued.set(found),
         Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
     }
 }
@@ -1103,10 +1190,14 @@ async fn next_rescue_slot(backend: &Rc<dyn Store>, doc_id: &str) -> StorageResul
 /// Preserves the live generation exactly as persisted — base snapshot plus every
 /// delta in order — rather than a materialization, so nothing depends on the text
 /// projection being correct at rescue time. `Ok(false)` means there was nothing
-/// durable to keep.
+/// durable to keep. The banner says so at once.
 pub(crate) async fn preserve_local_copy(doc_id: &str) -> StorageResult<bool> {
     let backend = backend().await?;
-    preserve_local_copy_in(&backend, doc_id).await
+    let kept = preserve_local_copy_in(&backend, doc_id).await?;
+    if kept {
+        announce_rescues().await;
+    }
+    Ok(kept)
 }
 
 /// [`preserve_local_copy`] against an explicit backend.
@@ -1125,6 +1216,7 @@ pub(crate) async fn preserve_local_copy_in(
             .put(&format!("{base}/delta/{seq:010}"), delta)
             .await?;
     }
+    tag_rescue(backend, doc_id, &base).await?;
     // Written last: the snapshot's presence is what marks the rescue complete.
     backend.put(&format!("{base}/snapshot"), &doc.snapshot).await?;
     log::warn!(
@@ -1169,10 +1261,14 @@ fn plain(value: &automerge::hydrate::Value) -> serde_json::Value {
 
 /// Keep `bytes` — an already-materialized document a caller holds in memory — aside
 /// under the same scheme. Used by the structure documents, which replace an in-memory
-/// `AutoCommit` rather than a stored generation.
+/// `AutoCommit` rather than a stored generation. The banner says so at once.
 pub(crate) async fn preserve_local_bytes(doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
     let backend = backend().await?;
-    preserve_local_bytes_in(&backend, doc_id, bytes).await
+    let kept = preserve_local_bytes_in(&backend, doc_id, bytes).await?;
+    if kept {
+        announce_rescues().await;
+    }
+    Ok(kept)
 }
 
 /// [`preserve_local_bytes`] against an explicit backend.
@@ -1185,14 +1281,85 @@ pub(crate) async fn preserve_local_bytes_in(
         return Ok(false);
     }
     let slot = next_rescue_slot(backend, doc_id).await?;
-    backend
-        .put(&format!("{}{slot}/snapshot", rescue_prefix(doc_id)), bytes)
-        .await?;
+    let base = format!("{}{slot}", rescue_prefix(doc_id));
+    tag_rescue(backend, doc_id, &base).await?;
+    backend.put(&format!("{base}/snapshot"), bytes).await?;
     log::warn!("local-first: {doc_id}: kept a copy of this device's document as {slot}");
     Ok(true)
 }
 
-/// Every rescued copy on this device, as `(doc_id, slot)` pairs.
+/// Where a rescue records the account it was kept for (signed in when it was kept).
+fn rescue_account_key(base: &str) -> String {
+    format!("{base}/account")
+}
+
+/// Where a rescued body records the title its chapter or note had when it was kept.
+fn rescue_title_key(base: &str) -> String {
+    format!("{base}/title")
+}
+
+/// Record, beside the rescue of `doc_id` at `base`, the account signed in now, and the
+/// title of the chapter or note the body is (the banner names it after a reload too). Before
+/// the snapshot that completes the rescue, so a complete one always says whose it is (when
+/// anyone's).
+async fn tag_rescue(backend: &Rc<dyn Store>, doc_id: &str, base: &str) -> StorageResult<()> {
+    if let Some(account) = crate::account::current() {
+        backend.put(&rescue_account_key(base), account.as_bytes()).await?;
+    }
+    if let Some(title) = crate::local_book::title_of_body(doc_id) {
+        backend.put(&rescue_title_key(base), title.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// The titles the listed rescues recorded, by `(doc_id, slot)` ([`rescue_title`]).
+    static RESCUE_TITLES: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
+}
+
+/// The title the chapter or note had when this rescued copy of its body was kept, if it
+/// recorded one (it is listed: [`announce_rescues`]).
+pub(crate) fn rescue_title(doc_id: &str, slot: &str) -> Option<String> {
+    RESCUE_TITLES.with(|t| t.borrow().get(&(doc_id.to_string(), slot.to_string())).cloned())
+}
+
+/// The rescued copies `account` may see (`None`: nobody is signed in): its own, and those
+/// no account was recorded for. A copy of another account's book list (`user:{id}`) is that
+/// account's whatever was recorded.
+pub(crate) async fn rescued_copies_of(account: Option<&str>) -> StorageResult<Vec<(String, String)>> {
+    let backend = backend().await?;
+    rescued_copies_of_in(&backend, account).await
+}
+
+/// [`rescued_copies_of`] against an explicit backend.
+pub(crate) async fn rescued_copies_of_in(
+    backend: &Rc<dyn Store>,
+    account: Option<&str>,
+) -> StorageResult<Vec<(String, String)>> {
+    let mut shown = Vec::new();
+    for (doc_id, slot) in rescued_copies_in(backend).await? {
+        if let Some(owner) = doc_id.strip_prefix("user:")
+            && Some(owner) != account
+        {
+            continue;
+        }
+        let base = format!("{}{slot}", rescue_prefix(&doc_id));
+        let kept_for = backend.get(&rescue_account_key(&base)).await?;
+        if let Some(owner) = kept_for
+            && Some(String::from_utf8_lossy(&owner).as_ref()) != account
+        {
+            continue;
+        }
+        if let Some(title) = backend.get(&rescue_title_key(&base)).await? {
+            let title = String::from_utf8_lossy(&title).into_owned();
+            RESCUE_TITLES.with(|t| t.borrow_mut().insert((doc_id.clone(), slot.clone()), title));
+        }
+        shown.push((doc_id, slot));
+    }
+    Ok(shown)
+}
+
+/// Every rescued copy on this device, as `(doc_id, slot)` pairs, whoever kept it.
 ///
 /// The surface a "this device held work the server never saw" indicator reads; also
 /// the thing that makes a rescue recoverable rather than merely stored.
@@ -1902,6 +2069,11 @@ pub fn attach_note(
     // `note:{id}` here and is given that name when text is first written into it
     // (`name_pending`); it syncs from then on.
     use crate::local_project::BodyOpen;
+    if !structure_is_open(&book_id) {
+        drop_unwritten_names();
+        hold_read_only(BodyKind::Note, &handle);
+        return;
+    }
     match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
         BodyOpen::Named(doc) => {
             drop_unwritten_names();
@@ -1921,7 +2093,7 @@ pub fn attach_note(
 fn attach_note_body(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
     STRANDED.with(|s| s.borrow_mut().remove(&doc_id));
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
-    handle.set_read_only(false);
+    handle.set_read_only(!crate::local_book::can_edit(&book_id));
     claim_surface(BodyKind::Note, &doc_id);
     spawn(async move {
         match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Note).await {
@@ -2331,6 +2503,62 @@ mod tests {
             .expect("the rescue outlives the sweep");
         assert_eq!(kept.snapshot, b"ours");
         assert_eq!(kept.deltas, vec![b"unsent".to_vec()]);
+    }
+
+    /// A browser can be shared by several accounts: a rescued copy says whose it is, and
+    /// is listed only for that account (P7d review round 2). One from before the account
+    /// was recorded is listed for everyone, as it was; a copy of an account's book list is
+    /// that account's.
+    #[test]
+    fn a_tab_stores_nothing_once_another_tab_signs_in_as_someone_else() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let gate: Rc<dyn Store> = Rc::new(AccountGate { inner: disk.clone() });
+
+        crate::account::take_account_for_test(Some("alice"));
+        block_on(gate.put("chapter:a/before", b"hers")).unwrap();
+        // Another tab: signed out, then someone else signed in.
+        crate::account::other_tab_for_test(None);
+        crate::account::other_tab_for_test(Some("bob"));
+        assert!(block_on(gate.put("chapter:a/after", b"typed in between")).is_err());
+        assert!(block_on(gate.delete("chapter:a/before")).is_err());
+        assert_eq!(block_on(disk.get("chapter:a/after")).unwrap(), None, "nothing stored for alice");
+        assert_eq!(
+            block_on(gate.get("chapter:a/before")).unwrap().as_deref(),
+            Some(&b"hers"[..]),
+            "what she stored before stays"
+        );
+        // Signed in as someone else here too: this tab may store again.
+        crate::account::take_account_for_test(Some("bob"));
+        block_on(gate.put("chapter:b/x", b"his")).unwrap();
+    }
+
+    #[test]
+    fn a_rescued_copy_is_listed_only_for_the_account_that_kept_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+
+        crate::account::sign_in_for_test(None);
+        block_on(preserve_local_bytes_in(&backend, "chapter:old", b"untagged")).unwrap();
+        crate::account::sign_in_for_test(Some("alice"));
+        block_on(preserve_local_bytes_in(&backend, "chapter:a", b"alice's")).unwrap();
+        block_on(preserve_local_bytes_in(&backend, "user:alice", b"alice's list")).unwrap();
+        crate::account::sign_in_for_test(Some("bob"));
+        block_on(preserve_local_bytes_in(&backend, "chapter:b", b"bob's")).unwrap();
+        crate::account::sign_in_for_test(None);
+
+        let names = |account: Option<&str>| -> Vec<String> {
+            block_on(rescued_copies_of_in(&backend, account))
+                .unwrap()
+                .into_iter()
+                .map(|(doc, _)| doc)
+                .collect()
+        };
+        assert_eq!(names(Some("alice")), ["chapter:a", "chapter:old", "user:alice"]);
+        assert_eq!(names(Some("bob")), ["chapter:b", "chapter:old"]);
+        assert_eq!(names(None), ["chapter:old"], "nobody signed in sees no account's copies");
+        // Every copy is still there, whoever may see it.
+        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 4);
     }
 
     /// Two conflicts in a row keep two copies; the second must not overwrite the first.

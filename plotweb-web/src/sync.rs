@@ -709,7 +709,26 @@ fn drop_entry(label: &str) {
 /// (with its unsent marker) for the legacy replay.
 fn moved_to_project(book_id: &str) {
     drop_entry(&format!("book:{book_id}"));
+    // Opened while rolled back, it said what it kept: served from its project again, that
+    // no longer holds (review round 2).
+    clear_rollback_notices();
     crate::local_book::switch_to_project(book_id);
+}
+
+fn clear_rollback_notices() {
+    for text in [ROLLBACK_UNSENT_NOTICE, ROLLBACK_NOTICE] {
+        crate::local_book::clear_notice(text);
+    }
+}
+
+/// The open project, which the server had stopped serving (a rollback: [`unregister`]), is
+/// served again: the same document, so its exchange goes on where it stopped, with the
+/// bodies that waited for it after, and the notice no longer holds.
+fn served_again(book_id: &str) {
+    clear_rollback_notices();
+    if let Some(store) = crate::local_book::view_store() {
+        register_book(book_id, store);
+    }
 }
 
 /// Whether `label` holds edits the server has not confirmed (its unsent marker).
@@ -972,10 +991,15 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
     if book_is_held(book_id) {
         return;
     }
-    if server.contains_key(&format!("project:{book_id}"))
-        && crate::local_book::structure_of(book_id) == Some(crate::local_book::Structure::Book)
-    {
-        moved_to_project(book_id);
+    let project = format!("project:{book_id}");
+    if server.contains_key(&project) {
+        match crate::local_book::structure_of(book_id) {
+            Some(crate::local_book::Structure::Book) => moved_to_project(book_id),
+            Some(crate::local_book::Structure::Project) if !ENGINE.with(|e| e.borrow().contains_key(&project)) => {
+                served_again(book_id);
+            }
+            _ => {}
+        }
     }
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
@@ -1212,6 +1236,24 @@ pub(crate) fn identities_agree(ours: Option<&str>, theirs: Option<&str>) -> bool
         (Some(a), Some(b)) => a == b,
         _ => true,
     }
+}
+
+/// The tab was signed out, or into another account ([`crate::account`]): every
+/// registration is dropped (an answer still on its way finds its cycle gone and changes
+/// nothing), and so is what was counted against the previous account's deliveries. The
+/// unsent set, the holds and the couriers stay: they are about this device's stored work,
+/// which goes to its book whoever signs in next ([`couriers_signed_in`] starts again what a
+/// refusal stopped).
+pub(crate) fn forget_account() {
+    let entries: Vec<Entry> = ENGINE.with(|e| e.borrow_mut().drain().map(|(_, entry)| entry).collect());
+    for entry in entries {
+        if let Some(timer) = entry.timer {
+            rinch_core::clear_timeout(timer);
+        }
+    }
+    AWAITING_STRUCTURE.with(|a| a.borrow_mut().clear());
+    DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
+    BODY_RETRIES.with(|r| r.borrow_mut().clear());
 }
 
 /// Park a document as signed-out: stop, quietly, until the next sign-in.

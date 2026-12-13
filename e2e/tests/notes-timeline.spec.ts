@@ -1,5 +1,5 @@
 import { test, expect, Page, CDPSession } from "@playwright/test";
-import { expectExitWrite, isProjectBook, openNotesPane, registerNewUser } from "./helpers";
+import { expectNoRestWrite, noteTitles, openNote, openTimeline as openTimelineTool, registerNewUser } from "./helpers";
 
 /**
  * The notes timeline — entity lanes (notes revamp, card 5).
@@ -126,9 +126,13 @@ async function seedCast(page: Page, title: string) {
 }
 
 async function openTimeline(page: Page) {
-  await openNotesPane(page);
-  await page.locator(".notes-viewtab", { hasText: "Timeline" }).click();
+  await openTimelineTool(page);
   await expect(page.locator("#notes-timeline")).toBeVisible();
+}
+
+/** The timeline's page (its filter bar is the binder's too, showing the same filter). */
+function pane(page: Page) {
+  return page.locator("#timeline-pane");
 }
 
 function lanes(page: Page) {
@@ -256,12 +260,9 @@ test("selecting an entity highlights its lane and every event it is in", async (
   await expect(bar(page, "Siege")).toHaveClass(/is-on/);
   await expect(bar(page, "Comet")).not.toHaveClass(/is-on/);
 
-  // It is the tree's selection too: the view switch is a re-render, not a navigation.
-  await page.locator(".notes-viewtab", { hasText: "Tree" }).click();
-  await expect(
-    page.locator(".note-row.is-selected .note-card-title"),
-  ).toHaveText("Corin");
-  await page.locator(".notes-viewtab", { hasText: "Timeline" }).click();
+  // It is kept while the author is elsewhere: opening the note and coming back.
+  await openNote(page, "Corin");
+  await openTimeline(page);
   await expect(lane(page, "Corin")).toHaveClass(/is-on/);
 
   // Following nothing: a second click lets go.
@@ -282,24 +283,22 @@ test("the shared filter narrows the events and keeps the lanes they need, muted"
   await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(3);
 
   // #siege: must.
-  await page.locator(".fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
+  await pane(page).locator(".fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
   await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(1);
   await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(1);
   await expect(mark(page, "Siege")).toBeVisible();
-  // Its people keep their lanes — dimmed, as the tree dims an ancestor of a match.
+  // Its people keep their lanes — dimmed.
   await expect.poll(() => laneOrder(page)).toEqual(["Corin", "Vess"]);
   await expect(page.locator(".tl-lane.is-muted")).toHaveCount(2);
   // And the rail is filtered too.
   await expect(page.locator("#tl-rail .tl-held")).toHaveCount(0);
 
-  // The same filter, the same answer, in the tree.
-  await page.locator(".notes-viewtab", { hasText: "Tree" }).click();
-  await expect(page.locator(".notes-tree .note-card-title")).toHaveText(["Siege"]);
+  // The same filter, the same answer, in the binder's notes.
+  await expect(noteTitles(page)).toHaveText(["Siege"]);
 
   // "entity: must" instead: every lane, no event.
-  await page.locator(".notes-filter-clear").click();
-  await page.locator(".notes-viewtab", { hasText: "Timeline" }).click();
-  await page.locator(".fchip", { has: page.locator(".lbl", { hasText: /^entity$/ }) }).click();
+  await pane(page).locator(".notes-filter-clear").click();
+  await pane(page).locator(".fchip", { has: page.locator(".lbl", { hasText: /^entity$/ }) }).click();
   await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(0);
   await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(0);
   await expect(lanes(page)).toHaveCount(3);
@@ -349,9 +348,9 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   await expect(mark(page, "Letter")).toHaveClass(/is-on/);
   await expect(page.locator(".note-drag-ghost")).toBeHidden();
   await expect(page.locator("#tl-drop")).not.toHaveClass(/is-armed/);
-  // One write on a book served from `book:`; none at all on a project-backed one, whose
-  // dates travel in the project (the server read-back below is what shows it landed).
-  expect(writes.length).toBe((await isProjectBook(page, bookId)) ? 0 : 1);
+  // No REST write: the date travels in the project (the server read-back below is what
+  // shows it landed).
+  expectNoRestWrite(writes);
 
   // On the server: a year-precision instant somewhere inside the drawn span.
   await expect
@@ -381,15 +380,13 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   await expect(mark(page, "Letter")).toBeVisible();
   await expect(bar(page, "Aftermath")).toBeVisible();
   await expect(page.locator("#tl-rail .tl-held")).toHaveCount(0);
-  // And the tree gutter reads the same date.
-  await page.locator(".notes-viewtab", { hasText: "Tree" }).click();
-  await expect(
-    page.locator(".note-row", { has: page.locator(".note-card-title", { hasText: "Letter" }) }).locator(".note-when"),
-  ).toHaveText(String(y));
+  // And the note itself reads the same date.
+  await openNote(page, "Letter");
+  await expect(page.locator("#note-facet-when")).toHaveText(String(y));
 });
 
 test("opening an event from the timeline saves the note being left", async ({ page }) => {
-  // The timeline's own exit, alongside the tree row's. Clicking an event changes
+  // The timeline's own exit, alongside the binder row's. Clicking an event changes
   // `active_pane`, so it goes through `open_note_row`, which flushes first.
   await registerNewUser(page);
   const { bookId } = await seedCast(page, "Timeline Exit Novel");
@@ -415,13 +412,11 @@ test("opening an event from the timeline saves the note being left", async ({ pa
   await expect(surface).toContainText(text);
   expect(writes, "the 800ms debounce must still be pending").toEqual([]);
 
-  // Back to the notes surface — which remembers it was on the timeline — then
-  // straight into a lane's name.
-  await openNotesPane(page);
-  await expect(page.locator("#notes-timeline")).toBeVisible();
+  // Back to the timeline, then straight into a lane's name.
+  await openTimeline(page);
   await hit(page, "lane", "Vess").click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
-  await expectExitWrite(page, bookId, writes, "leaving must write the note");
+  expectNoRestWrite(writes);
 
   // And it is on the server.
   await page.goto(`/book/${bookId}`);

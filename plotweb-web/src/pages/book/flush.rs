@@ -1,7 +1,9 @@
 //! Save-on-leave for every prose surface in the book workspace.
 //!
 //! Both editors autosave on a debounce (3s for a chapter, 800ms for a note), so at any
-//! moment up to that much typing exists only in the editor model. Whatever ends the
+//! moment up to that much typing is not settled: the note's title, colour and links are
+//! not in the project yet, and the chapter's word count is behind. (The prose itself is in
+//! its own document, edit by edit; see `crate::local_store`.) Whatever ends the
 //! editing session — a sidebar entry, a back arrow, opening another document, signing
 //! out — has to write that pending text out *before* it changes `active_pane`, because
 //! both debounce callbacks check the pane and skip the save once it has moved on. Miss
@@ -43,15 +45,6 @@ use super::stall;
 use super::state::BookState;
 use super::BookPane;
 
-/// Whether this book's bodies travel by sync rather than by this PUT.
-///
-/// Mirrors `book_page`'s `sends_body_content`, inverted: a cut-over book's canonical
-/// document is the source of truth and a whole-state PUT could only be a stale duplicate
-/// of the ops sync already sent.
-fn cut_over(store: AppStore) -> bool {
-    store.current_book.get().map(|b| b.cutover).unwrap_or(false)
-}
-
 /// Decide whether `target` may be written from the shared editor model, and if so mark
 /// the surface clean. Returns `true` exactly when the caller should go on to write.
 ///
@@ -80,19 +73,73 @@ fn claim_write(loaded: Signal<Option<String>>, dirty: Signal<bool>, target: &str
     true
 }
 
+/// A chapter's title typed in its editor's title field and not written yet: its save
+/// waits a second.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::pages::book) struct TitleEdit {
+    /// The chapter it was typed for, whatever is open by the time it is written.
+    pub chapter: String,
+    pub title: String,
+    /// The chapter's title when it was typed.
+    pub over: Option<String>,
+}
+
+impl TitleEdit {
+    /// The chapter was renamed elsewhere (its row, another device) since this was typed:
+    /// that is the newer title, and this one is not written over it.
+    fn overtaken(&self, now: Option<&str>) -> bool {
+        now != self.over.as_deref()
+    }
+
+    /// Write it, unless it was overtaken: then the title the chapter has now.
+    pub(in crate::pages::book) fn write(self, book_id: &str, store: AppStore) -> Result<(), String> {
+        let now = crate::local_project::node_title(book_id, &self.chapter);
+        if self.overtaken(now.as_deref()) {
+            return Err(now.unwrap_or_default());
+        }
+        if crate::local_project::rename_chapter(book_id, &self.chapter, &self.title) {
+            store.chapters.update(|chapters| {
+                if let Some(c) = chapters.iter_mut().find(|c| c.id == self.chapter) {
+                    c.title = self.title;
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Write the chapter title still waiting for its save, if any: from its timer, and from
+/// every exit. The title is in the project, not in the chapter's text, so it goes on its
+/// own: whether the text was edited, loaded, or can be synced has no say in it.
+pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppStore) {
+    if let Some(h) = state.chapter_title_save_timer_id.get() {
+        rinch_core::clear_timeout(h);
+        state.chapter_title_save_timer_id.set(None);
+    }
+    let Some(edit) = state.chapter_title_edit.get() else { return };
+    state.chapter_title_edit.set(None);
+    let open = state.active_pane.get() == BookPane::Editor(edit.chapter.clone());
+    if let Err(now) = edit.write(&state.bid_signal.get(), store)
+        && open
+    {
+        state.chapter_title.set(now);
+    }
+}
+
 /// Write out any pending debounced edit on whichever prose surface is active.
 ///
 /// Call this from *every* exit, before the pane changes. Safe to call when nothing is
 /// pending or no editor is open — it no-ops.
 pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
+    flush_chapter_title(state, store);
     match state.active_pane.get() {
         BookPane::Editor(id) => flush_chapter(state, store, id),
-        BookPane::NoteEditor(id) => flush_note(state, store, id),
+        BookPane::NoteEditor(id) => flush_note(state, id),
         _ => {}
     }
 }
 
-/// The chapter half — PR #62's `flush_editor_if_active`, plus the dirty guard that
+/// The chapter half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that
 /// `do_switch_chapter_inner` already applied to the very same save-on-leave write.
 fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     if let Some(h) = state.auto_save_timer_id.get() {
@@ -100,7 +147,7 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
         state.auto_save_timer_id.set(None);
     }
     // Step 2.5, between "may this be written" and "write it": *can* it be written?
-    // In a cut-over book the PUT below carries no body, so with sync stalled this
+    // Sync alone carries the body, so with sync stalled this
     // would report a save that persisted nothing. Asked before `claim_write` so the
     // surface stays dirty — this is exactly the "a refused write never marks the
     // surface clean" rule the module header is about, applied to a new refusal.
@@ -115,10 +162,6 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
     if !claim_write(state.loaded_chapter_id, state.chapter_dirty, &chapter_id) {
         return;
     }
-    let Some(content) = crate::pages::editor_utils::editor_content_json(&state.chapter_handle.get())
-    else {
-        return;
-    };
     // The debounced count may not have fired for the last few edits; the list must
     // not keep the pre-edit number after the author leaves.
     panes::chapters::record_chapter_word_count(
@@ -127,18 +170,20 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
         &chapter_id,
         crate::pages::editor_utils::editor_word_count(&state.chapter_handle.get()),
     );
-    state.save_status.set("saving");
-    panes::chapters::save_chapter_body(
-        format!(
-            "/api/books/{}/chapters/{}",
-            state.bid_signal.get(),
-            chapter_id
-        ),
-        content,
-        cut_over(store),
-        state.save_status,
-        state.save_alert,
-    );
+    // Every edit is already in the body's own document on this device, which sync
+    // carries: there is nothing else to send.
+    state.save_status.set("saved");
+}
+
+/// The title and colour a note save writes: each only if it is not what the note was
+/// `saved` (or loaded) with.
+fn heading_edits(
+    saved: &(String, Option<String>),
+    title: &str,
+    color: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let changed = |now: Option<&str>, was: Option<&str>| now.filter(|n| was != Some(*n)).map(str::to_string);
+    (changed(Some(title), Some(&saved.0)), changed(color, saved.1.as_deref()))
 }
 
 /// The note half — the arm that did not exist, and whose absence meant every exit
@@ -148,7 +193,7 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
 /// straight through), so the timer path and the leave path cannot drift apart: there is
 /// one place that decides whether a note may be written, and one place that clears
 /// `note_dirty`.
-fn flush_note(state: BookState, store: AppStore, note_id: String) {
+fn flush_note(state: BookState, note_id: String) {
     if let Some(h) = state.note_save_timer_id.get() {
         rinch_core::clear_timeout(h);
         state.note_save_timer_id.set(None);
@@ -171,18 +216,22 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
     let title_val = state.note_editor_title.get();
     let color_val = state.note_editor_color.get();
 
-    // Local-first: mirror the rename/recolor into the `book:` doc's note titles/colors
-    // Maps (structure decoupled), beside the REST PUT below.
-    let meta = crate::local_book::note_meta(&bid, &note_id, Some(&title_val), color_val.as_deref());
-    // And the link index derived from the body just serialized. It lives in the `book:`
-    // doc so the timeline can be drawn without opening every note, and it is refreshed
+    // The title and colour go into the book's structure, and only those the author changed
+    // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
+    let (title_edit, color_edit) =
+        heading_edits(&state.note_heading_saved.get(), &title_val, color_val.as_deref());
+    let meta = crate::local_project::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
+    // And the link index derived from the body just serialized. It lives in the
+    // project so the timeline can be drawn without opening every note, and it is refreshed
     // here because this device is the only one holding the new text until sync carries it.
-    let links = crate::local_book::note_links(&bid, &note_id, &content);
-    // A project-backed book's native writes (phase P, P7b) are the save; say only what
-    // they came to.
+    let links = crate::local_project::note_links(&bid, &note_id, &content);
+    // These native writes (phase P, P7b) are the save; say only what they came to.
     use crate::local_project::NoteSave;
     match meta.and(links) {
-        NoteSave::Saved => {}
+        NoteSave::Saved => {
+            state.note_heading_saved.set((title_val, color_val));
+            state.note_save_status.set("saved");
+        }
         // The project has not loaded here yet (`Structure::Waiting`, which lasts the
         // session): nothing failed and nothing could be written. The save is kept on
         // this device and made when the book is next opened with its project
@@ -193,35 +242,21 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
             crate::local_project::queue_note_save(
                 &bid,
                 &note_id,
-                crate::local_project::QueuedNoteSave { title: title_val, color: color_val, content },
+                crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content },
             );
             state.note_save_status.set("queued");
-            return;
         }
         // Refused: nothing written; stays dirty for the next save.
         NoteSave::Refused => {
             state.note_dirty.set(true);
             state.note_save_status.set("error");
-            return;
         }
         // The text could not be given its body name: it is kept as a rescued copy, not
         // in the note, and the editor is held read-only. Nothing more to save here.
         NoteSave::Stranded => {
             state.note_save_status.set("stranded");
-            return;
         }
     }
-
-    state.note_save_status.set("saving");
-    panes::note_editor::save_note_body(
-        format!("/api/books/{}/notes/{}", bid, note_id),
-        title_val,
-        content,
-        color_val,
-        cut_over(store),
-        state.note_save_status,
-        state.save_alert,
-    );
 }
 
 /// `claim_write` is the whole of the fix that can be tested without a browser: the two
@@ -232,8 +267,29 @@ fn flush_note(state: BookState, store: AppStore, note_id: String) {
 /// chapter arm calls, so they pin the behaviour for every prose surface at once.
 #[cfg(test)]
 mod claim_write_tests {
-    use super::claim_write;
+    use super::{claim_write, heading_edits, TitleEdit};
     use rinch_core::Signal;
+
+    /// A save writes a title or colour only if the author changed it here: the field may
+    /// hold one older than the note's.
+    #[test]
+    fn an_unchanged_title_is_not_saved_back() {
+        let saved = ("Cast".to_string(), Some("teal".to_string()));
+        assert_eq!(heading_edits(&saved, "Cast", Some("teal")), (None, None));
+        assert_eq!(heading_edits(&saved, "The crew", Some("teal")), (Some("The crew".into()), None));
+        assert_eq!(heading_edits(&saved, "Cast", Some("red")), (None, Some("red".into())));
+        assert_eq!(heading_edits(&("Cast".into(), None), "Cast", None), (None, None));
+    }
+
+    /// P7d review: the title waiting for its save goes to the chapter it was typed for,
+    /// and never over a rename made since.
+    #[test]
+    fn a_waiting_title_gives_way_to_a_rename_made_since() {
+        let edit = TitleEdit { chapter: "c".into(), title: "The Storm".into(), over: Some("Draft".into()) };
+        assert!(!edit.overtaken(Some("Draft")));
+        assert!(edit.overtaken(Some("Renamed on the phone")));
+        assert!(edit.overtaken(None), "the chapter is gone");
+    }
 
     fn open(id: &str, dirty: bool) -> (Signal<Option<String>>, Signal<bool>) {
         (Signal::new(Some(id.to_string())), Signal::new(dirty))

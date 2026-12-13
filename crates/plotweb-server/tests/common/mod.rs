@@ -173,6 +173,27 @@ pub fn edit_structure_as_device<E: std::fmt::Debug>(
     }
 }
 
+/// Start with no book project-backed and no binder, whatever is unset in the environment
+/// (since P7d an unset variable means every book): a test flags what it needs.
+fn switch_off(state: &AppState) {
+    state.projects.set("off");
+    state.binder.set("off");
+}
+
+/// What a test names, as the variables spell it since P7d: `""` is `off`.
+fn or_off(spec: &str) -> &str {
+    if spec.is_empty() { "off" } else { spec }
+}
+
+/// The same for the binder, where a bare list is no limit: `id,id` is `off,id,id`.
+fn binder_spec(spec: &str) -> String {
+    match spec {
+        "" => "off".into(),
+        s if s == "*" || s.starts_with('@') || s.starts_with("off") => s.into(),
+        ids => format!("off,{ids}"),
+    }
+}
+
 /// Flag every book on `state` when the suite runs with `PLOTWEB_TEST_PROJECTS=1`, with
 /// the pre-projects backup taken first (phase P, P4), as `boot_state` does in production.
 fn flag_for_suite(state: &AppState, paths: &BackupPaths) {
@@ -198,14 +219,16 @@ impl BackupPaths {
         reserve: u64,
         wanted: &plotweb_server::projects::backup::Wanted,
     ) -> plotweb_server::projects::backup::Coverage {
-        plotweb_server::projects::backup::prepare(
-            &self.db_url,
-            &self.rhype_dir,
-            &self.crdt_dir,
-            &self.backup_root,
-            reserve,
-            wanted,
-        )
+        past_wal_checkpoints(|| {
+            plotweb_server::projects::backup::prepare(
+                &self.db_url,
+                &self.rhype_dir,
+                &self.crdt_dir,
+                &self.backup_root,
+                reserve,
+                wanted,
+            )
+        })
     }
 
     /// The pre-binder backup pass (phase P, P7a), as `boot_state` runs it.
@@ -214,16 +237,34 @@ impl BackupPaths {
         reserve: u64,
         wanted: &plotweb_server::projects::backup::Wanted,
     ) -> plotweb_server::projects::backup::Coverage {
-        plotweb_server::projects::backup::prepare_kind(
-            &plotweb_server::binder::backup::BINDER,
-            &self.db_url,
-            &self.rhype_dir,
-            &self.crdt_dir,
-            &self.backup_root,
-            reserve,
-            wanted,
-        )
+        past_wal_checkpoints(|| {
+            plotweb_server::projects::backup::prepare_kind(
+                &plotweb_server::binder::backup::BINDER,
+                &self.db_url,
+                &self.rhype_dir,
+                &self.crdt_dir,
+                &self.backup_root,
+                reserve,
+                wanted,
+            )
+        })
     }
+}
+
+/// Run a boot-time backup pass again if SQLite resized its `-wal` file while it was
+/// copied. At boot the copy is made before the database opens; here the app is running,
+/// and a checkpoint may fall in the middle. Any other failure is the test's to see.
+fn past_wal_checkpoints(
+    pass: impl Fn() -> plotweb_server::projects::backup::Coverage,
+) -> plotweb_server::projects::backup::Coverage {
+    let mut coverage = pass();
+    for _ in 0..5 {
+        if !coverage.failed.as_ref().is_some_and(|why| why.contains("-wal is short")) {
+            break;
+        }
+        coverage = pass();
+    }
+    coverage
 }
 
 pub struct TestApp {
@@ -282,6 +323,26 @@ impl TestApp {
         Self::with_mode(Mode::Frozen).await
     }
 
+    /// A server that has never run: paths, and nothing at any of them. Boot it with
+    /// [`Self::boot_as_deployed`].
+    pub fn undeployed() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        TestApp {
+            router: axum::Router::new(),
+            state: None,
+            cookie: None,
+            headers: Vec::new(),
+            db_url: format!("sqlite:{}", dir.path().join("plotweb.db").display()),
+            book_dir: dir.path().join("books"),
+            rhype_dir: dir.path().join("rhype"),
+            crdt_dir: dir.path().join("crdt"),
+            backup_root: dir.path().join("backups"),
+            mode: Mode::Mirror,
+            flagged: None,
+            _dir: dir,
+        }
+    }
+
     async fn with_mode(mode: Mode) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -302,6 +363,7 @@ impl TestApp {
             Some(backup_root.clone()),
         )
         .await;
+        switch_off(&state);
         flag_for_suite(
             &state,
             &BackupPaths {
@@ -335,7 +397,22 @@ impl TestApp {
     /// Restart the way production boots (`boot_state`): the F6 transition runs if it is
     /// due, with `opts` (`None`: the defaults, backups under this app's backup root), and
     /// the app comes back in whichever mode it decided.
+    ///
+    /// No book is project-backed or has the binder afterwards unless the environment
+    /// says which (see [`Self::boot_as_deployed`] for what an unset variable does).
     pub async fn boot(&mut self, opts: Option<plotweb_server::f6::Options>) {
+        self.boot_as_deployed(opts).await;
+        if std::env::var_os(plotweb_server::projects::ENV).is_none() {
+            self.state().projects.set("off");
+        }
+        if std::env::var_os(plotweb_server::binder::ENV).is_none() {
+            self.state().binder.set("off");
+        }
+        flag_for_suite(self.state(), &self.backup_paths());
+    }
+
+    /// [`Self::boot`] with what the environment says left as it is, unset included.
+    pub async fn boot_as_deployed(&mut self, opts: Option<plotweb_server::f6::Options>) {
         self.router = axum::Router::new();
         self.state = None;
         let opts = opts.unwrap_or_else(|| plotweb_server::f6::Options::new(self.backup_root.clone()));
@@ -348,7 +425,6 @@ impl TestApp {
             &opts,
         )
         .await;
-        flag_for_suite(&state, &self.backup_paths());
         self.mode = if state.git_is_live() { Mode::Mirror } else { Mode::Frozen };
         self.state = Some(state.clone());
         self.router = test_router(state).await;
@@ -416,11 +492,12 @@ impl TestApp {
             Some(self.backup_root.clone()),
         )
         .await;
+        switch_off(&state);
         // Keep whatever books were flagged before the restart, as the variable would.
         let flagged = self.flagged.clone();
         match &flagged {
             Some(spec) => {
-                state.projects.set(spec);
+                state.projects.set(or_off(spec));
                 state
                     .projects
                     .set_coverage(self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &state.projects.wanted()));
@@ -441,7 +518,7 @@ impl TestApp {
     /// taken only for flagged books without a project that no earlier one covers. See
     /// [`Self::flag_projects_without_backup`].
     pub fn flag_projects(&mut self, spec: &str) {
-        self.state().projects.set(spec);
+        self.state().projects.set(or_off(spec));
         self.flagged = Some(spec.to_string());
         let wanted = self.state().projects.wanted();
         let coverage = self.backup_paths().take(plotweb_server::f6::DEFAULT_RESERVE, &wanted);
@@ -450,7 +527,7 @@ impl TestApp {
 
     /// [`Self::flag_projects`] leaving the pre-projects backup as it stands.
     pub fn flag_projects_without_backup(&mut self, spec: &str) {
-        self.state().projects.set(spec);
+        self.state().projects.set(or_off(spec));
         self.flagged = Some(spec.to_string());
     }
 
@@ -478,16 +555,26 @@ impl TestApp {
     /// boot-time pre-binder backup pass for them, as `boot_state` does. Returns the
     /// pass's coverage.
     pub fn flag_binder(&mut self, spec: &str) -> plotweb_server::projects::backup::Coverage {
-        self.state().binder.set(spec);
+        self.state().binder.set(&binder_spec(spec));
         let wanted = self.state().binder.wanted();
         let coverage = self.backup_paths().take_binder(plotweb_server::f6::DEFAULT_RESERVE, &wanted);
         self.state().binder.set_coverage(coverage.clone());
         coverage
     }
 
+    /// The boot-time pre-binder backup pass for what is named now, with `reserve` to leave
+    /// free (`u64::MAX`: it fails), here and in runtime backups afterwards.
+    pub fn take_binder_backup(&mut self, reserve: u64) -> plotweb_server::projects::backup::Coverage {
+        let wanted = self.state().binder.wanted();
+        let coverage = self.backup_paths().take_binder(reserve, &wanted);
+        self.state().binder.set_coverage(coverage.clone());
+        self.state().binder.set_reserve(reserve);
+        coverage
+    }
+
     /// [`Self::flag_binder`] leaving the pre-binder backup as it stands.
     pub fn flag_binder_without_backup(&mut self, spec: &str) {
-        self.state().binder.set(spec);
+        self.state().binder.set(&binder_spec(spec));
     }
 
     /// Run the projects boot pass, as `main` does before serving.

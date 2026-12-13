@@ -1,9 +1,10 @@
 import { test, expect, Browser, BrowserContext, Page } from "@playwright/test";
 import {
   addChapter,
+  binderReady,
   chapterRow,
   createBook,
-  deleteChapterFromPane,
+  deleteChapter,
   openChapter,
   registerNewUser,
   serverChapterId,
@@ -17,18 +18,7 @@ import {
  * These are the shapes a CRDT exists for and the ones nothing has exercised: two
  * devices editing at once, an edit made offline, a deletion racing an edit, and a
  * device whose document was seeded independently.
- *
- *     cd e2e && npm run test:cutover
  */
-
-// These need a server started with `PLOTWEB_CUTOVER_BOOKS=*`; run them with
-// `npm run test:cutover`. Running them against the default server would exercise the
-// git-authoritative paths and quietly prove nothing about cutover.
-test.skip(
-  !process.env.PLOTWEB_E2E_CUTOVER,
-  "requires a cut-over server — run `npm run test:cutover`",
-);
-
 
 async function openDevice(
   browser: Browser,
@@ -170,17 +160,15 @@ test("deleting a chapter on one device while the other edits it", async ({ brows
   await openChapter(b.page, "Doomed");
   await typeInEditor(b.page, "Typed into a chapter about to be deleted. ");
 
-  // A deletes it while B is still typing into it. A is in the editor pane, where the
-  // chapter list is hidden, so go back to it first.
+  // A deletes it while B is still typing into it.
   await a.page.goto(`/book/${bookId}`);
-  await expect(a.page.locator(".chapter-rows .crow").first()).toBeVisible();
-  // The row's red trash action, then the confirm dialog's "Delete".
-  await deleteChapterFromPane(a.page, "Doomed");
+  await binderReady(a.page);
+  await deleteChapter(a.page, "Doomed");
   await a.page.waitForTimeout(20_000);
 
   for (const [name, page] of [["A", a.page], ["B", b.page]] as const) {
     await page.goto(`/book/${bookId}`);
-    await expect(page.locator(".chapter-rows .crow").first()).toBeVisible();
+    await binderReady(page);
     await expect(
       chapterRow(page, "Survivor"),
       `${name} must still have the surviving chapter`,
@@ -268,7 +256,7 @@ test("a chapter added on one device appears on another without reopening the boo
   const b = await openDevice(browser, baseURL!);
   await signIn(b.page, username, password);
   await b.page.goto(`/book/${bookId}`);
-  await expect(b.page.locator(".sidebar-chapter-item", { hasText: "Chapter One" })).toBeVisible();
+  await expect(chapterRow(b.page, "Chapter One")).toBeVisible();
   // B's first exchange: the 409 and the replacement.
   await b.page.waitForTimeout(5000);
 
@@ -276,7 +264,7 @@ test("a chapter added on one device appears on another without reopening the boo
 
   // One poll interval (20s) plus slack. Before the fix this never arrived.
   await expect(
-    b.page.locator(".sidebar-chapter-item", { hasText: "Chapter Two" }),
+    chapterRow(b.page, "Chapter Two"),
     "B must hear about a chapter added on A while it has the book open",
   ).toBeVisible({ timeout: 45_000 });
 });

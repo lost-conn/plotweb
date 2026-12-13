@@ -5,19 +5,20 @@ import {
   addChapter,
   createBook,
   createNote,
-  isProjectBook,
   openChapter,
   registerNewUser,
+  renameNote,
   serverNotes,
   typeInEditor,
+  unsentLabels,
 } from "./helpers";
 
 /**
  * A structure edit on a project-backed book must reach the server even if the page
  * that made it is reloaded or closed before it was sent.
  *
- * On a project-backed book (every book in production since the P4 flip) a chapter or note
- * made on the device travels only in the `project:` exchange — no REST write since P3 —
+ * A chapter or note made on the device travels only in the `project:` exchange — no REST
+ * write since P3 —
  * and only an open book runs that exchange. What a reload leaves unsent is kept in the
  * device's store (`_unsent/project:{id}`), and a page that does not open the book sends
  * it from there (`sync.rs`, "Delivering a closed book's project"): read-only, so what the
@@ -27,21 +28,19 @@ import {
  * Offline makes the window deterministic: the push meets the network and backs off,
  * and the author reloads onto the dashboard before the retry.
  *
- * Project-backed books only: elsewhere the note is a REST create, which offline refuses.
+ * The same for a book that has lost its binder meanwhile: `no-binder.spec.ts`.
  */
 
 const PROJECT_SYNC = /\/sync\/project:/;
 
-/** A new project-backed book, open; skips the test on a server that makes another kind. */
+/** A new book, open. It must be project-backed: nothing here means anything otherwise. */
 async function projectBook(page: Page, title: string): Promise<string> {
   test.setTimeout(90_000);
   await registerNewUser(page);
   const answers = projectAnswers(page);
   const bookId = await createBook(page, title);
-  test.skip(
-    !(await isProjectBook(page, bookId)),
-    "the note travels in the project only on a project-backed book",
-  );
+  const book = await (await page.request.get(`/api/books/${bookId}`)).json();
+  expect(book.model, "the note travels in the project").toBe("project");
   // This device holds the project and has synced it once: a test that goes offline before
   // that has a book still waiting for its structure, which takes no edits.
   await expect.poll(() => answers, { message: "the project's first sync" }).toContain(200);
@@ -76,32 +75,6 @@ async function chapterText(page: Page, bookId: string, title: string): Promise<s
   if (!made) return "not on the server";
   const body = await page.request.get(`/api/books/${bookId}/chapters/${made.id}`);
   return JSON.stringify((await body.json()).content ?? "");
-}
-
-/** The documents this device's store still marks unsent. */
-async function unsentLabels(page: Page): Promise<string[]> {
-  return page.evaluate(async () => {
-    const found: string[] = [];
-    for (const { name } of await indexedDB.databases()) {
-      const db = await new Promise<IDBDatabase>((ok, no) => {
-        const open = indexedDB.open(name!);
-        open.onsuccess = () => ok(open.result);
-        open.onerror = () => no(open.error);
-      });
-      for (const store of Array.from(db.objectStoreNames)) {
-        const keys = await new Promise<IDBValidKey[]>((ok, no) => {
-          const all = db.transaction(store).objectStore(store).getAllKeys();
-          all.onsuccess = () => ok(all.result);
-          all.onerror = () => no(all.error);
-        });
-        for (const k of keys) {
-          if (String(k).startsWith("_unsent/")) found.push(String(k).slice("_unsent/".length));
-        }
-      }
-      db.close();
-    }
-    return found;
-  });
 }
 
 /** The statuses the project exchange answers on this page, as they arrive. */
@@ -339,9 +312,11 @@ test("the dashboard in a second tab leaves the marker of an edit still being sto
   // The first tab's own pushes never land: the second has something to deliver.
   await page.route(PROJECT_SYNC, (route) => route.abort());
   await createNote(page, "First");
+  await createNote(page, "Draft");
   await page.waitForTimeout(500);
 
-  // The second tab has read the store and is waiting for the server when "Second" is made.
+  // The second tab has read the store and is waiting for the server when "Draft" becomes
+  // "Second". (A rename, because it is one edit: a new note is one, and its name another.)
   const second = await context.newPage();
   let release!: () => void;
   const gate = new Promise<void>((ok) => (release = ok));
@@ -354,10 +329,7 @@ test("the dashboard in a second tab leaves the marker of an edit still being sto
   await toDashboard(second);
   await expect.poll(() => posts, { timeout: 15_000 }).toBeGreaterThan(0);
   await page.evaluate(() => ((window as unknown as { __slow: number }).__slow = 4_000));
-  await page.getByRole("button", { name: "Add Note" }).first().click();
-  const modal = page.locator(".rinch-modal__body:visible");
-  await modal.locator("input[placeholder='Enter note title']").fill("Second");
-  await modal.getByRole("button", { name: "Add", exact: true }).click();
+  await renameNote(page, "Draft", "Second");
   await page.waitForTimeout(300);
   release();
   await expect.poll(() => noteTitles(second, bookId), { timeout: 15_000 }).toContain("First");

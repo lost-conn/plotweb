@@ -15,7 +15,7 @@ import {
  * long as the author is actively typing (see `editor_writing` in
  * `pages/book/mod.rs`) *and* the per-device "Fade chrome while writing" switch
  * (Typography pane, `#pw-chrome-fade`) is on. On desktop (>= 769px, the
- * default Playwright viewport used here) the `.book-sidebar` (250px) and,
+ * default Playwright viewport used here) the `.book-sidebar` (276px) and,
  * when open, the `.editor-feedback-sidebar` (300px) collapse all the way to
  * zero width over a 320ms transition (`--pw-dur-slow`) so `.editor-content`
  * re-centers on the viewport; the `.editor-topbar` and `.toolbar` collapse to
@@ -34,6 +34,9 @@ import {
  * while the author keeps typing, reads over the prose, or simply stops
  * touching the mouse.
  */
+
+/** The sidebar's width when it is showing: the binder's. */
+const RESTING = "276px";
 
 const bookWorkspace = (page: Page) => page.locator(".book-workspace");
 const editorLayout = (page: Page) => page.locator(".editor-layout");
@@ -124,7 +127,7 @@ test("Escape brings the chrome back immediately", async ({ page }) => {
 
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
   await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("250px");
+  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
 });
 
 test("moving the mouse over the prose does not bring the chrome back", async ({ page }) => {
@@ -164,7 +167,7 @@ test("moving the mouse into an edge reveal zone brings the chrome back", async (
 
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
   await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("250px");
+  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
 });
 
 test("moving the mouse into the top band brings the chrome back", async ({ page }) => {
@@ -203,7 +206,7 @@ test("the chrome-fade switch, off, stops typing from collapsing anything", async
   await page.waitForTimeout(500);
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
   await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("250px");
+  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
 });
 
 test("the chrome-fade switch stays off across a reload (per-device, not per-session)", async ({ page }) => {
@@ -226,5 +229,5 @@ test("the chrome-fade switch stays off across a reload (per-device, not per-sess
   await typeInEditor(page, "Still off after reload.");
   await page.waitForTimeout(500);
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("250px");
+  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
 });

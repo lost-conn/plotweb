@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { createBetaLink } from "./helpers";
-import { NEEDS_CUTOVER, binderReset, row, setLevels } from "./binder-helpers";
+import { row, setLevels } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, pieces, select } from "./reader-helpers";
 
 /**
@@ -8,9 +8,6 @@ import { BOOK, asReader, comment, contents, novel, openContents, openPage, piece
  * as chapters, each with its scenes in it, under its parts' title pages, in Preview and
  * through a beta link, and a comment left on a scene lands on that scene.
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 test("Preview reads a nested manuscript as chapters under their part, and the settings change it", async ({ page }) => {
   test.setTimeout(180_000);

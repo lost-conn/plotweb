@@ -1,5 +1,6 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import {
+  chapterRow,
   createBook,
   importChapters,
   openChapter,
@@ -117,9 +118,7 @@ async function seedBook(page: Page, bookTitle: string): Promise<string> {
   // Re-enter the book so `AppStore.chapters` is loaded with the seeded bodies —
   // the whole-book search reads those.
   await page.goto(`/book/${bookId}`);
-  await expect(
-    page.locator(".sidebar-chapter-item", { hasText: "Chapter Three" }),
-  ).toBeVisible();
+  await expect(chapterRow(page, "Chapter Three")).toBeVisible();
   return bookId;
 }
 
