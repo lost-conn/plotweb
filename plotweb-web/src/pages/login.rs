@@ -16,6 +16,8 @@ pub fn login_page() -> NodeHandle {
     let remember_me = Signal::new(false);
     let error = Signal::new(Option::<String>::None);
     let submitting = Signal::new(false);
+    // The request waits for the last sign-out to be answered (`logout::when_clear_to_sign_in`).
+    let finishing = Signal::new(false);
 
     let on_submit = move || {
         if submitting.get() {
@@ -36,7 +38,8 @@ pub fn login_page() -> NodeHandle {
         };
         // Never beside a sign-out on the wire (in any tab): its late answer would remove
         // the new session's cookie (`logout`).
-        crate::logout::when_clear_to_sign_in(store, move || {
+        crate::logout::when_clear_to_sign_in(store, move || finishing.set(true), move || {
+            finishing.set(false);
             api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
                 crate::logout::sign_in_answered(store);
                 match result {
@@ -150,10 +153,22 @@ pub fn login_page() -> NodeHandle {
                     }
                 }
                 Space { h: "lg" }
-                Button {
-                    full_width: true,
-                    onclick: on_submit,
-                    "Sign in"
+                if finishing.get() {
+                    div {
+                        id: "finishing-sign-out",
+                        Button {
+                            full_width: true,
+                            disabled: true,
+                            onclick: move || {},
+                            "Finishing the last sign-out…"
+                        }
+                    }
+                } else {
+                    Button {
+                        full_width: true,
+                        onclick: on_submit,
+                        "Sign in"
+                    }
                 }
                 Space { h: "md" }
                 div {

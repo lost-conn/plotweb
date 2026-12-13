@@ -573,6 +573,28 @@ test("marks left by tabs long gone, or dated ahead of the clock, neither hold a 
   expect(await page.evaluate((keys) => keys.filter((k) => localStorage.getItem(k) !== null), left)).toEqual([]);
 });
 
+test("a sign-in waiting on the last sign-out says so, and waits no longer than its limit", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(90_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await registerNewUser(page, uniqueUser("alice"));
+  // The sign-out sent again hangs (its answer would come only after the limit).
+  const sent = await lateSignOut(page, 40_000);
+  await signOut(page);
+  await expect.poll(sent, { timeout: 15_000 }).toBe(2);
+
+  await page.locator("input[placeholder='Your username']").fill(bob.username);
+  await page.locator("input[placeholder='Your password']").fill(bob.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.locator("#finishing-sign-out")).toBeVisible();
+  await expect(page.locator("#finishing-sign-out button")).toBeDisabled();
+  await expect(page.getByText(bob.username, { exact: false }).first()).toBeVisible({ timeout: 25_000 });
+  await expect(page.locator("#finishing-sign-out")).toHaveCount(0);
+});
+
 test("a request made before a sign-in and answered after it does not sign the new account out", async ({
   page,
   browser,

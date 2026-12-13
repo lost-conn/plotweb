@@ -68,7 +68,6 @@ const SENDING_KEY: &str = "plotweb_logout_sending/";
 const SIGNING_IN_KEY: &str = "plotweb_signing_in/";
 /// How long another tab's mark is believed: a request it has had on the wire longer than
 /// this is taken as lost (the tab went away, or the request hangs).
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const MARK_FRESH_MS: f64 = 15_000.0;
 /// How often a sign-in waiting for another tab's sign-out looks again.
 const WAIT_STEP_MS: u32 = 200;
@@ -385,31 +384,82 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
 
 /// Run `post`, the sign-in or registration request, once no sign-out is on the wire: this
 /// tab's on its way is waited for, another tab's (its mark) too, and one still owed is
-/// sent first (whatever its answer, the sign-in follows). Until [`sign_in_answered`], no
-/// tab sends a sign-out. See the module's notes.
-pub(crate) fn when_clear_to_sign_in(store: AppStore, post: impl FnOnce() + 'static) {
-    clear_then(store, Box::new(post), false);
+/// sent first (whatever its answer, the sign-in follows). `waiting` is told, once, if the
+/// sign-in has to wait (the page says so). No wait is longer than [`MARK_FRESH_MS`]: a
+/// sign-out of this tab's that is still unanswered by then is taken as lost, as another
+/// tab's is. Until [`sign_in_answered`], no tab sends a sign-out. See the module's notes.
+pub(crate) fn when_clear_to_sign_in(
+    store: AppStore,
+    waiting: impl FnOnce() + 'static,
+    post: impl FnOnce() + 'static,
+) {
+    clear_then(
+        store,
+        SignIn { post: Box::new(post), waiting: Some(Box::new(waiting)), tried: false, gave_up_own: false },
+    );
 }
 
-fn clear_then(store: AppStore, post: Box<dyn FnOnce()>, tried: bool) {
-    if SENDING.with(Cell::get) {
-        WAITERS.with(|w| w.borrow_mut().push(Box::new(move |_| clear_then(store, post, tried))));
-        return;
+/// A sign-in waiting to be sent ([`when_clear_to_sign_in`]).
+struct SignIn {
+    post: Box<dyn FnOnce()>,
+    /// Told the first time it waits.
+    waiting: Option<Box<dyn FnOnce()>>,
+    /// An owed sign-out has been sent for it.
+    tried: bool,
+    /// This tab's sign-out on its way went unanswered too long: no longer waited for.
+    gave_up_own: bool,
+}
+
+impl SignIn {
+    fn waits(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting();
+        }
     }
-    if marked(Mark::Sending) {
+}
+
+fn clear_then(store: AppStore, mut sign_in: SignIn) {
+    if pending() && !sign_in.tried {
+        // Sent first; a sign-out already on its way answers for it.
+        sign_in.tried = true;
+        send(store, |_| {});
+    }
+    if SENDING.with(Cell::get) && !sign_in.gave_up_own {
+        sign_in.waits();
+        // Whichever comes first: its answer, or the limit.
+        let slot = std::rc::Rc::new(RefCell::new(Some(sign_in)));
+        let answered = slot.clone();
+        WAITERS.with(|w| {
+            w.borrow_mut().push(Box::new(move |_| {
+                let taken = answered.borrow_mut().take();
+                if let Some(sign_in) = taken {
+                    clear_then(store, sign_in);
+                }
+            }))
+        });
         rinch_core::reactive::unowned(|| {
-            rinch_core::set_timeout(WAIT_STEP_MS, move || clear_then(store, post, tried))
+            rinch_core::set_timeout(MARK_FRESH_MS as u32, move || {
+                let taken = slot.borrow_mut().take();
+                if let Some(mut sign_in) = taken {
+                    log::warn!("sign-in: the last sign-out is still unanswered; signing in anyway");
+                    sign_in.gave_up_own = true;
+                    clear_then(store, sign_in);
+                }
+            })
         });
         return;
     }
-    if pending() && !tried {
-        send(store, move |_| clear_then(store, post, true));
+    if marked(Mark::Sending) && !(SENDING.with(Cell::get) && sign_in.gave_up_own) {
+        sign_in.waits();
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(WAIT_STEP_MS, move || clear_then(store, sign_in))
+        });
         return;
     }
     cancel_retry();
     SIGNING_IN.with(|s| s.set(true));
     set_mark(Mark::SigningIn, true);
-    post();
+    (sign_in.post)();
 }
 
 /// The sign-in or registration has been answered, whatever the answer.
