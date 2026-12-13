@@ -48,7 +48,8 @@ export async function login(page: Page, username: string, password: string) {
 
 /** Create a book from the dashboard and return its id (from the URL once open). */
 export async function createBook(page: Page, title: string): Promise<string> {
-  await page.getByRole("button", { name: "New project" }).first().click();
+  // A button on an empty shelf, its last tile on any other.
+  await page.getByRole("button", { name: "New project" }).or(page.locator(".bk-new")).first().click();
   await page.locator("input[placeholder='Project title']").fill(title);
   // The visible "Create" button inside the new-project modal.
   await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();

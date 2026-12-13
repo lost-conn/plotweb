@@ -180,6 +180,9 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
     api::get::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
         move |result| {
+        if !state.live() {
+            return;
+        }
         // A project-backed book's chapter can exist only on this device so far (made
         // here, its project not yet pushed: 404), or the server be out of reach: open
         // it from what this device has — the chapter row, and the body's local copy,

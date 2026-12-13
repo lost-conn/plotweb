@@ -160,6 +160,8 @@ pub(super) struct BookState {
     pub find_confirm: Signal<bool>,
 
     pub bid_signal: Signal<String>,
+    /// This opening of the page ([`crate::open_page`]); see [`BookState::live`].
+    pub page: u64,
 
     // ── Opening the book (`plain_list`, P7d) ─────────────────────
     /// Nothing in this book can be changed here: its binder is not on screen (still
@@ -356,8 +358,27 @@ impl BookState {
         self.note_heading_saved.set((title, color));
     }
 
-    pub fn new(book_id: &str) -> Self {
+    /// Whether this opening of the book page is still the one on screen. Asked first by
+    /// everything that runs later (a request's answer, a timer, a `window` listener),
+    /// which can outlive the scope owning the signals it touches: `Signal::get()` *panics*
+    /// on a freed slot, and the store's signals belong to whichever page is open now.
+    ///
+    /// Both halves are needed:
+    ///
+    /// * `open_page` catches a *remount of this same page*: opening another book. It
+    ///   cannot catch navigation *away*, because leaving for the reader or the dashboard
+    ///   opens no book.
+    /// * `is_alive` catches *scope disposal*, exactly that case. `active_pane` is the
+    ///   canary: every signal here belongs to the same scope, so if it is gone they all
+    ///   are.
+    pub fn live(&self) -> bool {
+        crate::open_page::is_current(self.page) && self.active_pane.is_alive()
+    }
+
+    /// The state of `book_id`'s page, opened as `page` ([`crate::open_page::begin`]).
+    pub fn new(book_id: &str, page: u64) -> Self {
         Self {
+            page,
             active_pane: Signal::new(BookPane::Chapters),
             chapter_title: Signal::new(String::new()),
             save_status: Signal::new("saved"),

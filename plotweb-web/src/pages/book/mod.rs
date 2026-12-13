@@ -36,12 +36,6 @@ mod timeline_layout;
 
 use state::BookState;
 
-thread_local! {
-    /// Incremented each time `book_page()` is created so that leaked timer
-    /// closures from a previous page instance can detect they are stale.
-    pub(crate) static PAGE_GEN: Cell<u32> = Cell::new(0);
-}
-
 /// What the main pane shows.
 #[derive(Clone, PartialEq)]
 enum BookPane {
@@ -61,9 +55,124 @@ enum BookPane {
     Calendar,
 }
 
+/// Fetch the book, its chapters, notes and feedback, and open its structure document. If
+/// the server does not send the book or its chapters the page says so (`load_failed`), and
+/// all of it is asked for again, unless the answer was one that will not change.
+fn load_book(state: BookState, store: AppStore, tries: u32) {
+    let BookState { beta_links, beta_feedback, font_settings, bid_signal, .. } = state;
+    let bid = bid_signal.get();
+    api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
+        if !state.live() {
+            return;
+        }
+        // The status of the request that failed, if one did.
+        let mut failed: Option<u16> = None;
+        let book_opt = match book_result {
+            Ok(book) => {
+                let fs = book.font_settings.clone().unwrap_or_default();
+                fonts::load_book_fonts(&fs);
+                font_settings.set(fs);
+                // Before the signal that renders the page, not after: the gate is read
+                // from plain state rather than a signal (as the flag always was), so
+                // the render triggered by `current_book` has to see the answer already
+                // recorded. It also has to be recorded before an editor can attach — a
+                // body registers for sync only if its book's gate is open by then.
+                crate::sync::note_cutover(&book.id, book.cutover, store);
+                store.current_book.set(Some(book.clone()));
+                Some(book)
+            }
+            Err(e) => {
+                failed = Some(e.status);
+                None
+            }
+        };
+        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
+            if !state.live() {
+                return;
+            }
+            // Whether this was a real answer or a failure. A failed fetch used to
+            // become an empty list, and that empty list then *seeded the local
+            // `book:` document* — which is authoritative, so the book was left
+            // genuinely empty until something happened to refill it. The store can
+            // take an empty list harmlessly; the document cannot.
+            let chapters = match ch_result {
+                Ok(chapters) => {
+                    store.chapters.set(chapters.clone());
+                    Some(chapters)
+                }
+                Err(e) => {
+                    failed = failed.or(Some(e.status));
+                    None
+                }
+            };
+            match failed {
+                None => state.load_failed.set(false),
+                // Open as a project in this session already, and still: the author goes on
+                // with that, as before the page was left.
+                Some(_) if crate::local_book::reopen_held(&bid, store) => return,
+                Some(status) => {
+                    state.load_failed.set(true);
+                    if crate::open_page::may_pass(status) {
+                        crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
+                    }
+                }
+            }
+
+            // Also fetch the notes, then open the book's structure document (its project,
+            // or `book:` where it has none) and project it over the REST signals. On
+            // divergence the document wins.
+            let bid_book = bid.clone();
+            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
+                if !state.live() {
+                    return;
+                }
+                state.notes_failed.set(notes_result.is_err());
+                let (notes, tree) = match notes_result {
+                    Ok(resp) => (resp.notes, resp.tree),
+                    Err(_) => (
+                        Vec::new(),
+                        NoteTree {
+                            root_order: Vec::new(),
+                            children: Default::default(),
+                            collapsed: Vec::new(),
+                        },
+                    ),
+                };
+                store.notes.set(notes.clone());
+                store.note_tree.set(Some(tree.clone()));
+                if let (Some(book), Some(chapters)) = (book_opt, chapters) {
+                    // The nested sections, with their text, and every body's word count.
+                    crate::local_book::load_tree_extras(&bid_book, store);
+                    crate::local_book::enter(bid_book, book, chapters, notes, tree, store);
+                }
+            });
+
+            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
+                if !state.live() {
+                    return;
+                }
+                if let Ok(links) = links_result {
+                    beta_links.set(links);
+                }
+                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
+                    if !state.live() {
+                        return;
+                    }
+                    if let Ok(fb) = fb_result {
+                        beta_feedback.set(fb);
+                    }
+                });
+            });
+        });
+    });
+}
+
 #[component]
 pub fn book_page(book_id: String) -> NodeHandle {
     let store = use_store::<AppStore>();
+    // First of all: what the store holds is still the last project's page.
+    let page = crate::local_book::open_page(&book_id, store);
+    __scope.on_cleanup(move || crate::open_page::leave(page));
     // The canonical document is the source of truth and sync is how an edit reaches it, so
     // with sync off this device is writing only to itself. The save indicator must not
     // claim otherwise — "Saved" meaning two different things depending on a flag the
@@ -80,7 +189,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // pane/modal render functions take `state: BookState` instead of a long, drifting
     // parameter list. Destructured back into plain locals immediately below so every
     // closure and rsx block downstream is unchanged from before the split.
-    let state = BookState::new(&book_id);
+    let state = BookState::new(&book_id, page);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
     // are destructured here; the rest ride along on `state`, passed whole to the
     // `panes::*::render` / `modals::render` calls at the bottom of this function.
@@ -98,7 +207,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
         note_handle,
         bid_signal,
         chapter_title_save_timer_id,
-        font_settings,
         beta_links,
         beta_feedback,
         show_beta_link_modal,
@@ -151,7 +259,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // Whether anything here can be changed (see the field). Written only when that
     // changes, so nothing drawn under it is redrawn by an ordinary edit.
     __scope.create_effect(move || {
-        let read_only = store.binder.with(|b| b.is_none());
+        let read_only = !plain_list::has_binder(state, store);
         state.read_only.set_if_changed(read_only);
     });
 
@@ -272,29 +380,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     };
 
-    PAGE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
-    let page_gen = PAGE_GEN.with(|g| g.get());
-
-    // Return early unless this particular mount of the book page is still live.
-    //
-    // Deferred work — debounced saves, the writing-idle timer, in-flight fetch
-    // callbacks — can outlive the scope that owns the signals it touches, and
-    // `Signal::get()` *panics* on a freed slot (`set`/`update` merely warn). Two
-    // different things can make a callback stale, and each guard alone lets the
-    // other through:
-    //
-    // * `PAGE_GEN` catches a *remount of this same page* — opening another book
-    //   bumps the counter while the old timers are still armed. It cannot catch
-    //   navigation *away*, because leaving for the reader or the dashboard never
-    //   re-runs this setup and so never bumps it.
-    // * `is_alive` catches *scope disposal*, which is exactly the cross-page
-    //   case: the signals are freed even though the generation still matches.
-    //
-    // `active_pane` is the canary — every signal here belongs to the same scope,
-    // so if it is gone they all are.
+    // Return early unless this opening of the page is still the one on screen
+    // (`BookState::live` says what that guards against).
     macro_rules! bail_if_stale {
         () => {
-            if PAGE_GEN.with(|g| g.get()) != page_gen || !active_pane.is_alive() {
+            if !state.live() {
                 return;
             }
         };
@@ -309,86 +399,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
         state.load_slow.set(true);
     }));
 
-    // Fetch book and chapters
-    let bid = book_id.clone();
-    api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
-        let book_opt = match book_result {
-            Ok(book) => {
-                let fs = book.font_settings.clone().unwrap_or_default();
-                fonts::load_book_fonts(&fs);
-                font_settings.set(fs);
-                // Before the signal that renders the page, not after: the gate is read
-                // from plain state rather than a signal (as the flag always was), so
-                // the render triggered by `current_book` has to see the answer already
-                // recorded. It also has to be recorded before an editor can attach — a
-                // body registers for sync only if its book's gate is open by then.
-                crate::sync::note_cutover(&book.id, book.cutover, store);
-                store.current_book.set(Some(book.clone()));
-                Some(book)
-            }
-            Err(_) => None,
-        };
-        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
-            // Whether this was a real answer or a failure. A failed fetch used to
-            // become an empty list, and that empty list then *seeded the local
-            // `book:` document* — which is authoritative, so the book was left
-            // genuinely empty until something happened to refill it. The store can
-            // take an empty list harmlessly; the document cannot.
-            let loaded = ch_result.is_ok();
-            let chapters = ch_result.unwrap_or_default();
-            store.chapters.set(chapters.clone());
-            if book_opt.is_none() || !loaded {
-                state.load_failed.set(true);
-            }
-
-            // Also fetch the notes, then open the book's structure document (its project,
-            // or `book:` where it has none) and project it over the REST signals. On
-            // divergence the document wins.
-            let bid_book = bid.clone();
-            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
-                let (notes, tree) = match notes_result {
-                    Ok(resp) => (resp.notes, resp.tree),
-                    Err(_) => {
-                        state.notes_failed.set(true);
-                        (
-                            Vec::new(),
-                            NoteTree {
-                                root_order: Vec::new(),
-                                children: Default::default(),
-                                collapsed: Vec::new(),
-                            },
-                        )
-                    }
-                };
-                store.notes.set(notes.clone());
-                store.note_tree.set(Some(tree.clone()));
-                if let Some(book) = book_opt
-                    && loaded
-                {
-                    // The nested sections, with their text, and every body's word count.
-                    crate::local_book::load_tree_extras(&bid_book, store);
-                    crate::local_book::enter(bid_book, book, chapters, notes, tree, store);
-                }
-            });
-
-            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
-                if let Ok(links) = links_result {
-                    beta_links.set(links);
-                }
-                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
-                    if let Ok(fb) = fb_result {
-                        beta_feedback.set(fb);
-                    }
-                });
-            });
-        });
-    });
+    load_book(state, store, 0);
 
     // Connect WebSocket for real-time feedback
     {
         let bid = book_id.clone();
         let ws_url = crate::ws::ws_url(&format!("/api/books/{}/feedback/ws", bid));
         crate::ws::connect_feedback_ws(&ws_url, move |msg| {
+            bail_if_stale!();
             match msg {
                 crate::ws::WsMessage::NewFeedback(fb) => {
                     beta_feedback.update(|list| {
@@ -618,7 +636,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     rinch_core::on_app_key(move |e| {
         // Same stale guard as `bail_if_stale!`, spelled out because that macro
         // `return`s `()` and this closure answers a bool.
-        if PAGE_GEN.with(|g| g.get()) != page_gen || !active_pane.is_alive() {
+        if !state.live() {
             return false;
         }
         if !e.is_down() {
@@ -702,8 +720,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     if let Some(user) = store.current_user.get() {
                         crate::local_user::update_book(&user.id, &bid, &title, cover.as_deref());
                     }
+                    // The project open by now may be another.
                     store.current_book.update(|book| {
-                        if let Some(b) = book {
+                        if let Some(b) = book.as_mut().filter(|b| b.id == bid) {
                             b.title = title;
                             b.description = desc;
                             b.cover_image = cover;
@@ -816,6 +835,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         api::post::<_, BetaReaderLink>(
             &format!("/api/books/{}/beta-links", bid), &req,
             move |result| {
+                bail_if_stale!();
                 match result {
                     Ok(link) => {
                         show_beta_link_modal.set(false);
@@ -836,6 +856,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::delete_req::<serde_json::Value>(
                 &format!("/api/books/{}/beta-links/{}", bid, lid),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_links.update(|l| l.retain(|x| x.id != lid));
                     }
@@ -886,6 +907,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         api::put::<_, serde_json::Value>(
             &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
             move |result| {
+                bail_if_stale!();
                 match result {
                     Ok(_) => {
                         editing_beta_link.set(None);
@@ -893,6 +915,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         api::get::<Vec<BetaReaderLink>>(
                             &format!("/api/books/{}/beta-links", bid_refresh),
                             move |links_result| {
+                                bail_if_stale!();
                                 if let Ok(links) = links_result {
                                     beta_links.set(links);
                                 }
@@ -921,6 +944,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::put::<_, serde_json::Value>(
                 &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_links.update(|l| {
                             if let Some(link) = l.iter_mut().find(|x| x.id == lid) {
@@ -941,6 +965,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 &format!("/api/books/{}/feedback/{}/resolve", bid, fid),
                 &serde_json::json!({}),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_feedback.update(|fb| {
                             if let Some(f) = fb.iter_mut().find(|x| x.id == fid) {
@@ -960,6 +985,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::delete_req::<serde_json::Value>(
                 &format!("/api/books/{}/feedback/{}", bid, fid),
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         beta_feedback.update(|fb| fb.retain(|x| x.id != fid));
                     }
@@ -985,9 +1011,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
             api::post::<_, serde_json::Value>(
                 &format!("/api/books/{}/feedback/{}/replies", bid, fid), &req,
                 move |result| {
+                    bail_if_stale!();
                     if result.is_ok() {
                         // Refresh feedback
                         api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid_refresh), move |fb_result| {
+                            bail_if_stale!();
                             if let Ok(fb) = fb_result {
                                 beta_feedback.set(fb);
                             }

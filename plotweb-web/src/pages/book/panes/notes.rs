@@ -47,6 +47,9 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
     api::get::<Note>(
         &format!("/api/books/{}/notes/{}", bid, note_id),
         move |result| {
+            if !state.live() {
+                return;
+            }
             // A note made on this device (its project not pushed yet), or the server out
             // of reach: open it from what this device has (phase P, P3).
             let result = match result {

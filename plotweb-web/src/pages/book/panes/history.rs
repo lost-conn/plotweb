@@ -417,6 +417,10 @@ fn render_history_chapter_preview(
                             api::get::<Chapter>(
                                 &format!("/api/books/{}/history/{}/chapters/{}", bid, commit, ch_id),
                                 move |result| {
+                                // Closed, or the page left, meanwhile.
+                                if !preview_el.is_alive() {
+                                    return;
+                                }
                                 if let Ok(full_ch) = result {
                                     let html = crate::pages::editor_utils::sanitize_html(&crate::pages::editor_utils::content_to_display_html(&full_ch.content));
                                     // Setting `preview_content` queues the render of

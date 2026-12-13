@@ -19,6 +19,7 @@ pub mod local_store;
 pub mod local_user;
 pub mod replay;
 pub mod spell;
+pub(crate) mod open_page;
 pub mod store;
 pub mod sync;
 pub mod router;
@@ -166,9 +167,12 @@ fn app() -> NodeHandle {
             .unwrap();
         popstate_closure.forget();
 
-        // Work a closed book could not send offline goes as soon as the network is back.
-        let online_closure =
-            Closure::wrap(Box::new(move |_event: web_sys::Event| sync::back_online()) as Box<dyn FnMut(_)>);
+        // Work a closed book could not send offline goes as soon as the network is back,
+        // and a page that could not load its project asks for it again.
+        let online_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
+            sync::back_online();
+            open_page::back_online();
+        }) as Box<dyn FnMut(_)>);
         web_sys::window()
             .unwrap()
             .add_event_listener_with_callback("online", online_closure.as_ref().unchecked_ref())

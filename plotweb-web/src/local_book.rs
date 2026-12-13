@@ -1018,6 +1018,57 @@ pub fn on_settled(book_id: &str, f: impl FnOnce() + 'static) {
 
 // ── Public entry point: seed-from-REST-or-load-local, then project ───────────
 
+thread_local! {
+    /// The page ([`crate::open_page`]) whose content [`BOOK`] is. The open book outlives
+    /// its page (it goes on syncing from the dashboard), and the next page must not be
+    /// given it.
+    static SHOWN: Cell<u64> = const { Cell::new(0) };
+    /// The REST record of the book [`open_page`] found open, for [`reopen_held`].
+    static HELD: RefCell<Option<Book>> = const { RefCell::new(None) };
+}
+
+/// `book_id`'s page opens (its setup, before anything is fetched): empties what every
+/// project's page shares in the store, so nothing of the project open before is shown as
+/// this one's. Returns the page's number ([`crate::open_page`]).
+pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
+    VIEW.with(|v| *v.borrow_mut() = Some(store));
+    let page = crate::open_page::begin();
+    // Untracked: a page's setup runs inside the router's effect.
+    rinch_core::untracked(|| {
+        let held = store.current_book.get().filter(|b| b.id == book_id);
+        HELD.with(|h| *h.borrow_mut() = held);
+        store.current_book.set(None);
+        store.binder.set(None);
+        store.opened.set(None);
+        store.structure_notice.set(None);
+        store.chapters.set(Vec::new());
+        store.sections.set(Vec::new());
+        store.notes.set(Vec::new());
+        store.note_tree.set(None);
+        store.word_counts.set(Default::default());
+    });
+    page
+}
+
+/// The server cannot be reached, but `book_id` was open as a project when its page opened
+/// again and still is: show that (its edits are stored here and sync as before). `false`
+/// when there is nothing to show.
+pub(crate) fn reopen_held(book_id: &str, store: AppStore) -> bool {
+    if structure_of(book_id) != Some(Structure::Project) {
+        return false;
+    }
+    let Some(book) = HELD.with(|h| h.borrow_mut().take()).filter(|b| b.id == book_id) else { return false };
+    store.current_book.set(Some(book));
+    shown(crate::open_page::current());
+    project(store);
+    true
+}
+
+/// [`BOOK`] is page `page`'s content from here on.
+fn shown(page: u64) {
+    SHOWN.with(|s| s.set(page));
+}
+
 /// Enter `book_id`: back its structure with a local `book:` doc and project that
 /// doc into the [`AppStore`] signals. Seeds from the REST-fetched `book` / `chapters`
 /// / `notes` / `tree` when no local doc exists; otherwise loads the local doc (which
@@ -1030,10 +1081,7 @@ pub fn enter(
     tree: NoteTree,
     store: AppStore,
 ) {
-    VIEW.with(|v| *v.borrow_mut() = Some(store));
-    store.structure_notice.set(None);
-    store.binder.set(None);
-    store.opened.set(None);
+    let page = crate::open_page::current();
     let doc_id = format!("book:{book_id}");
     // Before anything is registered: whether this book is cut over is what decides
     // whether sync carries it, and this REST payload is the server's answer.
@@ -1094,6 +1142,10 @@ pub fn enter(
                 return;
             }
         };
+        // Another project's page was opened meanwhile.
+        if !crate::open_page::is_current(page) {
+            return;
+        }
 
         let persister = Persister::new(ds);
         BOOK.with(|b| {
@@ -1109,6 +1161,7 @@ pub fn enter(
         });
 
         // Project the (now-authoritative) local doc into the render signals.
+        shown(page);
         project(store.clone());
 
         // The doc exists now, so it can be synced. No-op unless this book syncs here.
@@ -1233,7 +1286,7 @@ pub(crate) async fn stored_project(ds: &DocStore) -> rinch_storage::StorageResul
 /// one fetched whole (never seeded here). Then project, register for sync, and replay
 /// any structure work this device left in the book's old `book:` document.
 ///
-/// `fallback` (REST data) renders the book read-only if neither copy can be had.
+/// `fallback` (REST data) renders the book read-only until a copy can be had.
 fn enter_project(
     book_id: String,
     chapters: Vec<Chapter>,
@@ -1241,6 +1294,7 @@ fn enter_project(
     store: AppStore,
 ) {
     let doc_id = format!("project:{book_id}");
+    let page = crate::open_page::current();
     spawn(async move {
         let ds = match DocStore::open(&doc_id).await {
             Ok(ds) => ds,
@@ -1256,40 +1310,110 @@ fn enter_project(
                 return;
             }
         };
-        if let Some(project) = local {
-            open_project(book_id, project, ds, chapters, store);
+        // Another project's page was opened meanwhile.
+        if !crate::open_page::is_current(page) {
             return;
         }
-        // First open on this device: the server's copy, whole.
-        let url = format!("/api/books/{book_id}/sync/{doc_id}");
-        crate::api::get_canonical(&url, move |result| match result {
+        match local {
+            Some(project) => open_project(book_id, project, ds, chapters, page, store),
+            None => fetch_project(book_id, ds, Unopened::First(chapters, Box::new(fallback)), page, 0, store),
+        }
+    });
+}
+
+/// What [`fetch_project`] shows until it has the project.
+enum Unopened {
+    /// Nothing yet: what REST sent, read-only, if the first attempt fails.
+    First(Vec<Chapter>, Box<(Book, Vec<Note>, NoteTree)>),
+    /// That already (`Mode::Waiting`).
+    Waiting,
+}
+
+/// First open on this device: the server's copy, whole. Asked for again until it comes
+/// ([`crate::open_page::retry`]), as long as this is the page and the book waits for it.
+fn fetch_project(book_id: String, ds: DocStore, unopened: Unopened, page: u64, tries: u32, store: AppStore) {
+    let url = format!("/api/books/{book_id}/sync/project:{book_id}");
+    crate::api::get_canonical(&url, move |result| {
+        let still_waiting = !matches!(unopened, Unopened::Waiting) || structure_of(&book_id) == Some(Structure::Waiting);
+        if !crate::open_page::is_current(page) || !still_waiting {
+            return;
+        }
+        let again = match result {
             Ok(canonical) => match canonical.bytes.as_deref().map(Project::load) {
                 Some(Ok(project)) => {
-                    let lineage = canonical.lineage.clone();
-                    let epoch = canonical.epoch;
-                    let id = doc_id.clone();
-                    spawn(async move {
-                        if let Err(e) =
-                            crate::local_store::record_identity(&id, lineage.as_deref(), epoch).await
-                        {
-                            log::warn!("local-first project: {id}: {e}");
-                        }
-                    });
-                    open_project(book_id, project, ds, chapters, store);
+                    open_fetched(book_id, project, (canonical.lineage, canonical.epoch), ds, unopened, page, store);
+                    return;
                 }
-                _ => open_waiting(book_id, ds, chapters, fallback, store),
+                _ => true,
             },
             Err(e) => {
                 if e.status == 426 {
                     crate::sync::hold_book_for_rest(&book_id, &e.message);
                 }
-                open_waiting(book_id, ds, chapters, fallback, store);
+                crate::open_page::may_pass(e.status)
             }
-        });
+        };
+        if let Unopened::First(chapters, fallback) = unopened {
+            open_waiting(book_id.clone(), ds.clone(), chapters, *fallback, page, store);
+        }
+        if again {
+            crate::open_page::retry(page, tries, move || {
+                fetch_project(book_id, ds, Unopened::Waiting, page, tries + 1, store)
+            });
+        }
     });
 }
 
-fn open_project(book_id: String, mut project: Project, ds: DocStore, mut chapters: Vec<Chapter>, store: AppStore) {
+/// The server's copy arrived: open it, unless this device has one by now (another tab
+/// opened the project, and may have written to it since): then that, as at any open. The
+/// server's is never stored over it.
+fn open_fetched(
+    book_id: String,
+    fetched: Project,
+    (lineage, epoch): (Option<String>, u64),
+    ds: DocStore,
+    unopened: Unopened,
+    page: u64,
+    store: AppStore,
+) {
+    spawn(async move {
+        let doc_id = format!("project:{book_id}");
+        let project = match stored_project(&ds).await {
+            Ok(Some(local)) => local,
+            Ok(None) => {
+                if let Err(e) = crate::local_store::record_identity(&doc_id, lineage.as_deref(), epoch).await {
+                    log::warn!("local-first project: {doc_id}: {e}");
+                }
+                fetched
+            }
+            Err(e) => {
+                log::warn!("local-first project: load {doc_id}: {e}");
+                return;
+            }
+        };
+        if !crate::open_page::is_current(page) {
+            return;
+        }
+        let chapters = match unopened {
+            Unopened::First(chapters, _) => chapters,
+            // With the counts recorded since.
+            Unopened::Waiting => BOOK.with(|b| {
+                let slot = b.borrow();
+                slot.as_ref().filter(|s| s.book_id == book_id).map(|s| s.rest.clone()).unwrap_or_default()
+            }),
+        };
+        open_project(book_id, project, ds, chapters, page, store);
+    });
+}
+
+fn open_project(
+    book_id: String,
+    mut project: Project,
+    ds: DocStore,
+    mut chapters: Vec<Chapter>,
+    page: u64,
+    store: AppStore,
+) {
     if let Some((_, sections)) = PENDING_SECTIONS.with(|p| p.borrow_mut().take()).filter(|(b, _)| *b == book_id) {
         merge_sections(&mut chapters, sections);
     }
@@ -1307,7 +1431,8 @@ fn open_project(book_id: String, mut project: Project, ds: DocStore, mut chapter
             mode: Mode::Project(project),
         });
     });
-    project_into(store);
+    shown(page);
+    self::project(store);
     // The legacy replay starts after this book's first successful project sync
     // (`crate::replay::project_synced`).
     crate::sync::register_book(&book_id, store);
@@ -1320,6 +1445,7 @@ fn open_waiting(
     ds: DocStore,
     chapters: Vec<Chapter>,
     (book, notes, tree): (Book, Vec<Note>, NoteTree),
+    page: u64,
     store: AppStore,
 ) {
     let mut doc = AutoCommit::new();
@@ -1335,13 +1461,10 @@ fn open_waiting(
             undone_seen: Default::default(),
         });
     });
-    project_into(store);
+    shown(page);
+    project(store);
     // Bodies still sync (the server knows them from the project).
     crate::sync::register_book(&book_id, store);
-}
-
-fn project_into(store: AppStore) {
-    project(store);
 }
 
 /// The open book turned out to be served from its project (the server answered `410`
@@ -1673,8 +1796,12 @@ fn write_facets(
 
 // ── Projection (doc → AppStore signals; local doc wins) ──────────────────────
 
-/// Project the open book's doc into the chapter + note signals.
+/// Project the open book's doc into the chapter + note signals, if it is the page's: the
+/// book of a page since left goes on syncing, and must not be drawn on the next one.
 pub fn project(store: AppStore) {
+    if SHOWN.with(Cell::get) != crate::open_page::current() {
+        return;
+    }
     if project_tree(store) {
         project_notes(store);
         // The note list only ever grows above (a REST record or one learned from the
@@ -1728,7 +1855,7 @@ fn project_tree(store: AppStore) -> bool {
         let Some(state) = slot.as_ref() else { return false };
         let Mode::Project(project) = &state.mode else { return false };
         let on = store.current_book.get().is_some_and(|b| b.id == state.book_id && b.binder == Some(true));
-        let view = crate::binder_model::build(project);
+        let view = crate::binder_model::build(&state.book_id, project);
         let tree = project.tree();
         let by_id: HashMap<&str, &Chapter> = state.rest.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut out = Vec::new();
@@ -1906,10 +2033,13 @@ pub(crate) fn refresh_word_counts(book_id: &str, store: AppStore) {
     if !is_project(book_id) {
         return;
     }
+    let bid = book_id.to_string();
     crate::api::get::<std::collections::HashMap<String, u64>>(
         &format!("/api/books/{}/word-counts", book_id),
         move |r| {
-            if let Ok(counts) = r {
+            if let Ok(counts) = r
+                && store.current_book.get().is_some_and(|b| b.id == bid)
+            {
                 store.word_counts.update(|w| w.extend(counts));
             }
         },

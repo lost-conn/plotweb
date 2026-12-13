@@ -236,6 +236,9 @@ where
                             &format!("/api/books/{}/history/{}/restore", bid, oid),
                             &serde_json::json!({}),
                             move |result| {
+                                if !state.live() {
+                                    return;
+                                }
                                 state.restore_busy.set(false);
                                 if let Err(e) = &result {
                                     state.restore_error.set(Some(restore_error_text(e)));
@@ -245,6 +248,9 @@ where
                                 crate::local_book::pull_soon(&bid_book);
                                 // Refresh book data
                                 api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
+                                    if !state.live() {
+                                        return;
+                                    }
                                     if let Ok(book) = book_result {
                                         store.current_book.set(Some(book));
                                     }
@@ -256,6 +262,9 @@ where
                                         crate::local_book::refresh_word_counts(&bid_ch, store);
                                     }
                                     api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                        if !state.live() {
+                                            return;
+                                        }
                                         if let Ok(chapters) = ch_result {
                                             if project {
                                                 crate::local_book::fresh_rest_sections(&bid_rest, chapters);
@@ -602,6 +611,11 @@ where
                                             // A project-backed book learns them through
                                             // its project: fetch that now.
                                             crate::local_book::pull_soon(&bid);
+                                            // The page was left meanwhile: the store is
+                                            // the next one's.
+                                            if !state.live() {
+                                                return;
+                                            }
                                             store.chapters.update(|ch| ch.extend(new_chapters));
                                             show_import_modal.set(false);
                                             import_preview.set(Vec::new());

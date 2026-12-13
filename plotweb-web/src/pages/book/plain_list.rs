@@ -54,16 +54,30 @@ pub(super) enum Why {
     Slow,
 }
 
-/// What to show: `binder` is whether the binder's rows are there (`AppStore::binder`),
-/// `structure` the document the book is open on (`None`: not yet), `failed` that the
-/// server did not send the book.
-pub(super) fn opening(binder: bool, structure: Option<Structure>, failed: bool, slow: bool) -> Opening {
-    match structure {
-        _ if binder => Opening::Binder,
+/// What the page has to go by (see [`opening`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Found<'a> {
+    /// The project whose binder's rows are there (`AppStore::binder`).
+    pub binder: Option<&'a str>,
+    /// The project open on this device, and on which document (`AppStore::opened`).
+    pub opened: Option<(&'a str, Structure)>,
+    /// The server did not send the book.
+    pub failed: bool,
+    /// It has been opening for longer than [`SLOW_MS`].
+    pub slow: bool,
+}
+
+/// What the page of `book` shows. A binder, or an open document, that is another
+/// project's counts for nothing: the store is shared by every page.
+pub(super) fn opening(book: &str, found: Found) -> Opening {
+    if found.binder == Some(book) {
+        return Opening::Binder;
+    }
+    match found.opened.filter(|(id, _)| *id == book).map(|(_, structure)| structure) {
         Some(Structure::Waiting) => Opening::Plain(Why::NotLoaded),
         Some(Structure::Book | Structure::Project) => Opening::Plain(Why::Off),
-        None if failed => Opening::Plain(Why::Unreachable),
-        None if slow => Opening::Plain(Why::Slow),
+        None if found.failed => Opening::Plain(Why::Unreachable),
+        None if found.slow => Opening::Plain(Why::Slow),
         None => Opening::Loading,
     }
 }
@@ -71,13 +85,24 @@ pub(super) fn opening(binder: bool, structure: Option<Structure>, failed: bool, 
 /// [`opening`] for the open page, reactively.
 pub(super) fn now(state: BookState, store: AppStore) -> Opening {
     let book = state.bid_signal.get();
-    let structure = store.opened.get().filter(|(id, _)| *id == book).map(|(_, s)| s);
-    opening(
-        store.binder.with(|b| b.is_some()),
-        structure,
-        state.load_failed.get(),
-        state.load_slow.get(),
-    )
+    store.binder.with(|binder| {
+        store.opened.with(|opened| {
+            opening(
+                &book,
+                Found {
+                    binder: binder.as_ref().map(|b| b.book_id.as_str()),
+                    opened: opened.as_ref().map(|(id, structure)| (id.as_str(), *structure)),
+                    failed: state.load_failed.get(),
+                    slow: state.load_slow.get(),
+                },
+            )
+        })
+    })
+}
+
+/// Whether the page's own binder is there (reactively).
+pub(super) fn has_binder(state: BookState, store: AppStore) -> bool {
+    now(state, store) == Opening::Binder
 }
 
 impl Why {
@@ -93,12 +118,13 @@ impl Why {
             Why::NotLoaded => (
                 "This project has not loaded on this device",
                 "Its chapters and notes are listed as the server last sent them, to read only. \
-                 Connect to the internet and reload the page to write.",
+                 You can write as soon as the project itself has loaded here; PlotWeb keeps \
+                 asking for it while this page is open.",
             ),
             Why::Unreachable => (
                 "This project could not be loaded",
-                "The server could not be reached. Nothing is lost: reload the page when you \
-                 are back online.",
+                "The server could not be reached. Nothing is lost: it opens here as soon as \
+                 the server answers.",
             ),
             Why::Slow => (
                 "Still opening\u{2026}",
@@ -369,18 +395,31 @@ mod tests {
     #[test]
     fn a_book_without_a_binder_says_why_and_never_just_waits() {
         use Structure::*;
-        assert_eq!(opening(true, Some(Project), false, false), Opening::Binder);
+        let on = |structure| Found { opened: Some(("b", structure)), ..Default::default() };
+        let of = |found| opening("b", found);
+        assert_eq!(of(Found { binder: Some("b"), ..on(Project) }), Opening::Binder);
         // The server has no binder for it: refused, not backed up, rolled back, older.
-        assert_eq!(opening(false, Some(Project), false, false), Opening::Plain(Why::Off));
-        assert_eq!(opening(false, Some(Book), false, false), Opening::Plain(Why::Off));
-        assert_eq!(opening(false, Some(Waiting), false, false), Opening::Plain(Why::NotLoaded));
+        assert_eq!(of(on(Project)), Opening::Plain(Why::Off));
+        assert_eq!(of(on(Book)), Opening::Plain(Why::Off));
+        assert_eq!(of(on(Waiting)), Opening::Plain(Why::NotLoaded));
         // Nothing to show yet, and then why.
-        assert_eq!(opening(false, None, false, false), Opening::Loading);
-        assert_eq!(opening(false, None, false, true), Opening::Plain(Why::Slow));
-        assert_eq!(opening(false, None, true, false), Opening::Plain(Why::Unreachable));
-        assert_eq!(opening(false, None, true, true), Opening::Plain(Why::Unreachable));
+        let (failed, slow) = (Found { failed: true, ..Default::default() }, Found { slow: true, ..Default::default() });
+        assert_eq!(of(Found::default()), Opening::Loading);
+        assert_eq!(of(slow), Opening::Plain(Why::Slow));
+        assert_eq!(of(failed), Opening::Plain(Why::Unreachable));
+        assert_eq!(of(Found { slow: true, ..failed }), Opening::Plain(Why::Unreachable));
         // It opened after all, late.
-        assert_eq!(opening(false, Some(Project), true, true), Opening::Plain(Why::Off));
+        assert_eq!(of(Found { failed: true, slow: true, ..on(Project) }), Opening::Plain(Why::Off));
+    }
+
+    #[test]
+    fn another_projects_binder_is_never_shown_as_this_ones() {
+        // What the store still holds of project "a" while "b" opens, or fails to.
+        let left = Found { binder: Some("a"), opened: Some(("a", Structure::Project)), ..Default::default() };
+        assert_eq!(opening("a", left), Opening::Binder);
+        assert_eq!(opening("b", left), Opening::Loading);
+        assert_eq!(opening("b", Found { slow: true, ..left }), Opening::Plain(Why::Slow));
+        assert_eq!(opening("b", Found { failed: true, ..left }), Opening::Plain(Why::Unreachable));
     }
 
     fn chapter(id: &str) -> Chapter {
