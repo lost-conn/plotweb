@@ -2338,6 +2338,7 @@ pub(super) const BINDER_CSS: &str = r#"
 }
 .plain-row:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
 .plain-row.sel { background: var(--pw-selected, rgba(32,201,151,.14)); }
+.plain-mark { margin-left: 8px; font-size: 11px; color: var(--rinch-color-placeholder); }
 .plain-notice {
     margin-top: 12px; padding: 12px 14px; border-radius: 8px; font-size: 14px; line-height: 1.5;
     border: 1px solid var(--rinch-color-border);

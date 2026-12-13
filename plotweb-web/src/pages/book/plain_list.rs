@@ -118,8 +118,9 @@ impl Why {
             Why::Off => (
                 "This project opens read-only for now",
                 "The server has not switched it to the binder, the list PlotWeb now edits \
-                 projects with. Everything you wrote is here to read and export; nothing is \
-                 lost. It can be edited again once the server has switched it.",
+                 projects with. Its chapters and notes are here to read, and it can be \
+                 exported. What is in its trash is kept, but not listed. Nothing is lost. It \
+                 can be edited again once the server has switched it.",
             ),
             Why::NotLoaded => (
                 "This project has not loaded on this device",
@@ -161,6 +162,8 @@ pub(super) struct PlainRow {
     pub opens: Opens,
     /// In the notes part of the list (else the manuscript's).
     pub note: bool,
+    /// In the manuscript's part, but left out of the manuscript (or inside what is).
+    pub excluded: bool,
 }
 
 fn title_or_untitled(title: &str) -> String {
@@ -179,6 +182,7 @@ pub(super) fn project_rows(project: &Project) -> Vec<PlainRow> {
             depth,
             opens: binder_model::opens_of(tree, id.as_str()).unwrap_or(Opens::Note),
             note,
+            excluded: !note && !tree.included(id.as_str()),
         });
         for child in tree.children(id.as_str()) {
             walk(tree, child, depth + 1, note, out);
@@ -199,7 +203,8 @@ pub(super) fn project_rows(project: &Project) -> Vec<PlainRow> {
 
 /// The rows of a book whose tree is not on this device, from what the server listed:
 /// its chapters, with the nested sections (`/sections`) it has beside them, and its
-/// notes. A note the tree does not place is listed last, never left out.
+/// notes. A note the tree does not place is listed last, never left out. A chapter that is
+/// not among the sections is excluded, if the sections came at all.
 pub(super) fn listed_rows(chapters: &[Chapter], sections: &[Chapter], notes: &[Note], tree: Option<&NoteTree>) -> Vec<PlainRow> {
     let mut out: Vec<PlainRow> = merge_reading_order(chapters, sections)
         .into_iter()
@@ -209,6 +214,7 @@ pub(super) fn listed_rows(chapters: &[Chapter], sections: &[Chapter], notes: &[N
             depth: 0,
             opens: Opens::Chapter,
             note: false,
+            excluded: !sections.is_empty() && !sections.iter().any(|s| s.id == c.id),
         })
         .collect();
 
@@ -232,6 +238,7 @@ pub(super) fn listed_rows(chapters: &[Chapter], sections: &[Chapter], notes: &[N
             depth,
             opens: Opens::Note,
             note: true,
+            excluded: false,
         });
         for child in tree.children.get(id).into_iter().flatten() {
             walk(child, depth + 1, by_id, tree, placed, out);
@@ -323,7 +330,7 @@ fn nothing_listed(state: BookState, store: AppStore, what: &str) -> String {
 }
 
 fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: PlainRow) -> NodeHandle {
-    let PlainRow { id, title, depth, opens, .. } = row;
+    let PlainRow { id, title, depth, opens, excluded, .. } = row;
     let (data_id, open_id) = (id.clone(), id.clone());
     let is_open = std::rc::Rc::new(move || match state.active_pane.get() {
         BookPane::Editor(open) | BookPane::NoteEditor(open) => open == open_id,
@@ -343,6 +350,9 @@ fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: P
                 move || super::binder::open_row(state, store, &id, opens)
             },
             {title.clone()}
+            if excluded {
+                span { class: "plain-mark", "excluded" }
+            }
         }
     }
 }
@@ -485,6 +495,9 @@ mod tests {
         let shown: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.depth, r.note)).collect();
         assert_eq!(shown, [("c", 0, false), ("a", 0, true), ("b", 1, true), ("stray", 0, true)]);
         assert_eq!(rows[1].title, "Untitled");
+        assert!(!rows[0].excluded, "the sections did not come: nothing is known");
+        let rows = listed_rows(&[chapter("c"), chapter("cut")], &[chapter("c")], &[], None);
+        assert_eq!(rows.iter().map(|r| r.excluded).collect::<Vec<_>>(), [false, true]);
         assert_eq!(listed_rows(&[], &[], &[note("a")], None).len(), 1, "no tree at all");
     }
 
@@ -509,6 +522,8 @@ mod tests {
         assert_eq!((of("part").depth, of("part").opens), (0, Opens::Chapter));
         // Folded in the binder, excluded, or a note inside a part: listed all the same.
         assert_eq!((of("scene").depth, of("scene").opens, of("scene").note), (1, Opens::Chapter, false));
+        assert!(of("scene").excluded && of("aside").excluded && !of("part").excluded);
+        assert!(!of("lore").excluded, "a note is not a chapter left out");
         assert_eq!((of("aside").depth, of("aside").opens), (1, Opens::Note));
         assert!(of("lore").note);
         assert!(!rows.iter().any(|r| r.id == root), "the manuscript itself is the list");
