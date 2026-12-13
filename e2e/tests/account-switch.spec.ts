@@ -1,5 +1,6 @@
 import { test, expect, APIRequestContext, Browser, Page, request } from "@playwright/test";
 import {
+  addChapter,
   createBook,
   importChapters,
   openChapter,
@@ -365,4 +366,46 @@ test("a sign-out the server does not hear is not pretended: a reload does not si
   await context.setOffline(false);
   await expect.poll(() => sessionStatus(page), { timeout: 15_000 }).toBe(401);
   await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
+});
+
+test("the last account's custom spellcheck words are neither spared in nor sent to the next one's", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(150_000);
+  const bob = await someoneElse(browser, baseURL!);
+  const alice = await registerNewUser(page, uniqueUser("alice"));
+  expect((await page.request.put("/api/me/dictionary", { data: { words: ["recieved"] } })).ok()).toBeTruthy();
+  // Alice's words are loaded into the tab.
+  const loaded = page.waitForResponse((r) => r.url().endsWith("/api/me/dictionary") && r.request().method() === "GET");
+  await page.reload();
+  await loaded;
+  await expect(page.getByText(alice.username, { exact: false }).first()).toBeVisible();
+
+  // Bob, in the same tab, writes Alice's word: it is a misspelling for him, even before
+  // (here: without) his own list arriving from the server.
+  await signOut(page);
+  await page.route(/\/api\/me\/dictionary/, (route) =>
+    route.request().method() === "GET" ? route.abort() : route.continue(),
+  );
+  await signInHere(page, bob);
+  await createBook(page, "Bob's");
+  await addChapter(page, "One");
+  await openChapter(page, "One");
+  await typeInEditor(page, "She recieved the letter adn waited ");
+  const squiggle = (word: string) =>
+    page.locator("#editor-main [data-pm-deco].pm-spell-error").filter({ hasText: word });
+  await expect(squiggle("adn")).toBeVisible({ timeout: 25_000 });
+  await expect(squiggle("recieved")).toBeVisible();
+
+  // The word he adds goes to his list alone, and Alice's is untouched.
+  await squiggle("adn").click({ button: "right" });
+  await page.locator(".spell-menu").getByText("Add to dictionary").click();
+  await expect
+    .poll(async () => ((await (await page.request.get("/api/me/dictionary")).json()) as { words: string[] }).words)
+    .toEqual(["adn"]);
+  const api = await apiAs(baseURL!, alice);
+  expect(((await (await api.get("/api/me/dictionary")).json()) as { words: string[] }).words).toEqual(["recieved"]);
+  await api.dispose();
 });
