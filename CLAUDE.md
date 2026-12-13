@@ -212,10 +212,17 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `binder_model` unit tests, e2e `binder*.spec.ts`.
 - **A book without a binder opens read-only (P7d; `pages/book/plain_list.rs`)**: the server has
   none for it (refused migration, failed backup, rollback, git, an older server), or its
-  project is not on this device. A plain list of everything it holds, each title opening an
+  project is not on this device, or the device stores nothing. A plain list of everything it
+  holds but the trash (excluded nodes marked), each title opening an
   editor that takes no typing, and a notice saying why (`Why`). Structure writes are refused in
   one place, `local_book::edit_native`. Bodies still attach and sync, so unsent text is shown
   and delivered. Never add a second way to write structure for such a book.
+- **A book page and late answers (`plotweb-web/src/open_page.rs`)**: the store's signals are
+  shared by every page, so each book page has a token. `local_book::open_page` takes it and
+  clears what the last page showed; **every callback of a fetch made by the page starts with
+  `state.live()` / `open_page::is_current(page)`**, and `BinderView.book_id` ties a binder to
+  its project. A fetch that failed for passing reasons is retried with `open_page::retry`
+  while the page is open (and on `online`), never past it.
 - **Seams**: `routes::cutover_structure` serves `legacy_view(project)` (an unreadable project is
   `None`, never the stale `book:`); `routes::edit_cutover_structure` runs the edit through
   `plotweb_crdt::prepare_book_edit` (same relink/keep-unmentioned rules as `book:`) and

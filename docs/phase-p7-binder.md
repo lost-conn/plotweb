@@ -1385,7 +1385,7 @@ it is what every reader of chapters and notes reads, and it is written only from
   introduction (optional)" (`state::CONTAINER_PLACEHOLDER`, the editor's own placeholder:
   never part of the text).
 
-**A book without the binder** is `pages/book/plain_list.rs`. Four notices, by what is known:
+**A book without the binder** is `pages/book/plain_list.rs`. Five notices, by what is known:
 
 | Notice | When |
 |---|---|
@@ -1393,6 +1393,16 @@ it is what every reader of chapters and notes reads, and it is written only from
 | This project has not loaded on this device | the server has one, but the project's document has not reached this device |
 | This project could not be loaded | the server did not answer for the book |
 | Still opening… | nothing after 10 s |
+| This browser is not letting PlotWeb store anything | its storage would not open, so there is nowhere to keep an edit |
+
+**A page shows its own project only** (`open_page.rs`). The signals these pages read
+(`store.rs`) are shared by every page, and answers come late, so every book page has a
+token. Opening one clears what the last one showed; a binder carries its project's id and
+counts for no other; an answer that arrives once its page is gone changes nothing. While the
+page is the open one, what could not be fetched (the book, or its `project:` document) is
+asked for again, after 2 s and then at growing intervals up to a minute, and at once when the
+browser is back online. When it arrives the binder comes without a reload. The document this
+device has stored by then is read again first and wins: the server's copy never replaces it.
 
 Limits, all in this rare state only: from the server's lists (no project on the device) an
 excluded scene inside a chapter, and a note inside a chapter, are not listed. They are in
@@ -1412,8 +1422,15 @@ open, and by the courier from any other page (`sync.rs`, "Delivering a closed bo
 its bodies after it; neither asks about the binder. After a rollback the server has no project
 to send it to (404): the structure stays marked unsent here, opening the book says so, its
 text is still delivered then, and once the book is switched back the courier delivers the rest
-without its being opened. A legacy replay, too, is made and delivered whether or not the
+without its being opened. A page left open through both finds out with its next sweep (a
+minute at most), takes the notice away and sends what it holds, texts included
+(`sync::served_again`). A legacy replay, too, is made and delivered whether or not the
 binder is on.
+
+**Known limit.** A rolled-back book whose only unsent work is *text* (no structure) keeps it
+on the device until the book is opened there, or is switched back on. The dashboard says
+nothing about it: its courier is for projects, and the server has none for this book. Nothing
+is lost, and opening the book sends it.
 
 ### P7d release steps
 
