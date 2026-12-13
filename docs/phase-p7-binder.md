@@ -1288,6 +1288,11 @@ move a book back to a document that cannot show it.
 
 - `off` can be followed by ids (`off,<id>`): only those books. Tests use it.
 - `@file` takes the same words. A missing or empty file means what an unset variable means.
+- **A mistake is ignored, loudly** (the two lists, `PLOTWEB_PROJECTS_BOOKS` and
+  `PLOTWEB_BINDER_BOOKS`, and their files). Quotes around a value or an entry are dropped. An
+  entry that is not `*`, `off`, a book id (a UUID) or, as the whole value, `@/path`, is left
+  out, with a boot line `**** <variable>: "<entry>" IS NOT A VALID ENTRY AND IS IGNORED …`.
+  Alone it reads as unset, so `of` for `off` rolls nothing back and switches nothing off.
 - *Why a binder list is not a limit.* Production names five books there. Read as a limit,
   a deploy that left the variable alone would make everybody else's books read-only in
   this build. Read as "every book", it does what P7d is for: the boot takes a full
@@ -1430,7 +1435,8 @@ Needs the author's go-ahead. Merging into `main` deploys nothing; merging into `
    on `PLOTWEB_CRDT_DIR`, `RHYPEDB_DATA_DIR` and the SQLite file gives the size. If it does
    not, make room first: an older backup directory is the usual candidate, moved off the
    machine rather than deleted.
-4. **Deploy, and read the boot lines**, in this order:
+4. **Deploy, and read the boot lines**. None of them may say `IS NOT A VALID ENTRY` (a
+   mistyped variable). Then, in this order:
    - `[binder] pre-binder backup: N book(s) named for the binder and not covered by any
      backup: taking a full backup`, then `[binder] pre-binder backup …/pre-binder-<UTC> ok (full, covers …)`.
      On later boots: `every book named for the binder is covered by an earlier backup (…);

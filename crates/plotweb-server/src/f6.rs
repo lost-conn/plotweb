@@ -218,10 +218,11 @@ pub struct Marker {
 /// Whether nothing was ever stored here: no repository, no canonical document, no
 /// metadata store, no database. Freezing git on such a server strands nothing, so it
 /// needs no `PLOTWEB_CUTOVER_BOOKS` (`docs/phase-p7-binder.md` §9, P7d). Anything found,
-/// or a directory that cannot be read, answers `false`.
+/// or a directory that cannot be read, answers `false`. A [`crate::backup::LOST_FOUND`]
+/// is the file system's own, not data.
 fn is_brand_new(db_url: &str, data_dir: &Path, rhype_dir: &Path, crdt_dir: &Path) -> bool {
     let empty = |dir: &Path| match std::fs::read_dir(dir) {
-        Ok(mut entries) => entries.next().is_none(),
+        Ok(mut entries) => entries.all(|e| e.is_ok_and(|e| e.file_name() == crate::backup::LOST_FOUND)),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     };
     sqlite_files(db_url).is_empty() && empty(data_dir) && empty(rhype_dir) && empty(crdt_dir)

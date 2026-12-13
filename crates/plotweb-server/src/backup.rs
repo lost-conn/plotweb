@@ -77,14 +77,20 @@ pub fn sync_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`.
+/// The file system's own directory at the root of an ext volume, often readable by root
+/// only: never data, and never copied (one would fail every backup of a store that is a
+/// volume of its own).
+pub const LOST_FOUND: &str = "lost+found";
+
+/// `(files, bytes)` under `dir`, recursively. Missing → `(0, 0)`. Counts what
+/// [`copy_tree`] copies.
 pub fn tree_size(dir: &Path) -> (usize, u64) {
     let mut files = 0;
     let mut bytes = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.filter_map(|e| e.ok()) {
+        for entry in rd.filter_map(|e| e.ok()).filter(|e| e.file_name() != LOST_FOUND) {
             let Ok(meta) = entry.path().symlink_metadata() else { continue };
             if meta.is_dir() {
                 stack.push(entry.path());
@@ -98,7 +104,7 @@ pub fn tree_size(dir: &Path) -> (usize, u64) {
 }
 
 /// Copy `src` into `dst` recursively (regular files and directories; a symlink is
-/// recreated as one). A missing `src` copies nothing.
+/// recreated as one). A missing `src` copies nothing; a [`LOST_FOUND`] is left out.
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     if !src.exists() {
         return Ok((0, 0));
@@ -109,6 +115,9 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64), String> {
     let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        if entry.file_name() == LOST_FOUND {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let meta = from.symlink_metadata().map_err(|e| format!("{}: {e}", from.display()))?;

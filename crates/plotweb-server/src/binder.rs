@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-use crate::cutover::{parse_switch, BareList, Cutover};
+use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover};
 use crate::projects::backup::{Coverage, Pace, Wanted};
 
 /// The variable naming the switched books.
@@ -195,6 +195,15 @@ impl Binder {
     /// From `PLOTWEB_BINDER_BOOKS`; unset or empty names every book.
     pub fn from_env() -> Self {
         Self::parse(&std::env::var(ENV).unwrap_or_default())
+    }
+
+    /// Say which entries of the variable are not valid, and ignored (a file's are said
+    /// when it is read).
+    pub(crate) fn log_invalid_env() {
+        let spec = std::env::var(ENV).unwrap_or_default();
+        if file_of(&spec).is_none() {
+            log_invalid("[binder]", ENV, None, &parse_switch(&spec, BareList::EveryBook).1);
+        }
     }
 
     /// What to name (see the module docs), or `@path` to a file saying it.
@@ -526,7 +535,9 @@ impl Binder {
                 Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
                 None => String::new(),
             };
-            *list = parse_switch(&text, BareList::EveryBook);
+            let (fresh, invalid) = parse_switch(&text, BareList::EveryBook);
+            log_invalid("[binder]", ENV, Some(&path), &invalid);
+            *list = fresh;
             *held = stamp;
             eprintln!("[binder] binder books from {}: {list:?}", path.display());
             // A re-read says again which books the guard keeps on.
@@ -536,14 +547,9 @@ impl Binder {
 }
 
 fn source_of(spec: &str) -> Source {
-    let spec = spec.trim();
-    match spec.strip_prefix('@') {
-        Some(path) => Source::File {
-            path: PathBuf::from(path.trim()),
-            stamp: None,
-            list: parse_switch("", BareList::EveryBook),
-        },
-        None => Source::Inline(parse_switch(spec, BareList::EveryBook)),
+    match file_of(spec) {
+        Some(path) => Source::File { path, stamp: None, list: Cutover::every_book() },
+        None => Source::Inline(parse_switch(spec, BareList::EveryBook).0),
     }
 }
 
@@ -598,8 +604,8 @@ pub async fn log_boot(state: &crate::AppState) {
     let book_ids = crate::projects::all_book_ids(state).await;
     println!("[binder] the binder is on for: {}", state.binder.describe());
     let spec = std::env::var(ENV).unwrap_or_default();
-    let listed = Cutover::parse(&spec);
-    if state.binder.wanted() == Wanted::All && !spec.trim().starts_with('@') && !listed.is_all() && !listed.is_empty() {
+    let (listed, _) = parse_switch(&spec, BareList::Only);
+    if state.binder.wanted() == Wanted::All && file_of(&spec).is_none() && !listed.is_all() && !listed.is_empty() {
         println!(
             "[binder] {ENV} lists {} book(s). Since P7d a list is not a limit: every project-backed \
              book has the binder. Set it to * (or `off` to switch it off).",
@@ -644,17 +650,20 @@ pub async fn log_boot(state: &crate::AppState) {
 mod tests {
     use super::*;
 
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
     /// Every book, whatever the variable says, unless it says `off` (P7d).
     #[test]
     fn a_list_is_not_a_limit_and_only_off_switches_off() {
-        for every in ["", "*", "a, b"] {
+        for every in ["", "*", &format!("{A}, {B}"), "of"] {
             let b = Binder::parse(every);
-            assert!(b.is_named("a") && b.is_named("anything"), "{every:?}");
+            assert!(b.is_named(A) && b.is_named("anything"), "{every:?}");
             assert_eq!(b.wanted(), Wanted::All);
         }
-        assert!(!Binder::parse("off").is_named("a"));
-        let some = Binder::parse("off,a");
-        assert!(some.is_named("a") && !some.is_named("b"));
+        assert!(!Binder::parse("off").is_named(A));
+        let some = Binder::parse(&format!("off,{A}"));
+        assert!(some.is_named(A) && !some.is_named(B));
     }
 
     #[test]
@@ -662,27 +671,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binder.txt");
         let b = Binder::parse(&format!("@{}", path.display()));
-        assert!(b.is_named("a"), "missing file: as if unset");
-        std::fs::write(&path, "off\na # the canary\n").unwrap();
-        assert!(b.is_named("a") && !b.is_named("b"));
+        assert!(b.is_named(A), "missing file: as if unset");
+        std::fs::write(&path, format!("off\n{A} # the canary\n")).unwrap();
+        assert!(b.is_named(A) && !b.is_named(B));
         std::fs::write(&path, "off").unwrap();
         // A different length is a change even within the same mtime tick.
-        assert!(!b.is_named("a"));
+        assert!(!b.is_named(A));
+        std::fs::write(&path, "offf").unwrap();
+        assert!(b.is_named(A), "a mistake in the file is ignored too");
         std::fs::remove_file(&path).unwrap();
-        assert!(b.is_named("a") && b.is_named("b"));
+        assert!(b.is_named(A) && b.is_named(B));
     }
 
     #[test]
     fn only_a_backup_covers_a_book() {
-        let b = Binder::parse("a");
-        assert!(!b.is_covered("a"));
+        let b = Binder::parse(A);
+        assert!(!b.is_covered(A));
         b.set_coverage(Coverage {
             backups: vec![crate::projects::backup::Marker {
-                covers: vec!["a".into()],
+                covers: vec![A.into()],
                 ..Default::default()
             }],
             ..Default::default()
         });
-        assert!(b.is_covered("a") && !b.is_covered("b"));
+        assert!(b.is_covered(A) && !b.is_covered(B));
     }
 }

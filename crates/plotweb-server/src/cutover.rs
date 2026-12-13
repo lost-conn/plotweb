@@ -96,20 +96,59 @@ pub enum BareList {
 /// - blank, or `*`: every book;
 /// - `off`: none; followed by ids, those books only;
 /// - ids alone: as `bare` says.
-pub fn parse_switch(text: &str, bare: BareList) -> Cutover {
-    let mut entries: Vec<&str> = text
+///
+/// Quotes around the value or an entry are dropped (a deploy form keeps the ones typed
+/// into it). **An entry that is none of these is ignored**, and returned to be reported:
+/// alone it reads as blank, so a typing mistake never rolls a book back or takes a binder
+/// away. Every book id is a UUID (`crate::routes::books`), which is what makes a mistake
+/// recognisable.
+pub fn parse_switch(text: &str, bare: BareList) -> (Cutover, Vec<String>) {
+    let mut off = false;
+    let mut all = false;
+    let mut books = HashSet::new();
+    let mut invalid = Vec::new();
+    let entries = text
         .lines()
         .map(|l| l.split('#').next().unwrap_or(""))
         .flat_map(|l| l.split(|c: char| c == ',' || c.is_whitespace()))
-        .filter(|e| !e.is_empty())
-        .collect();
-    let named = entries.len();
-    entries.retain(|e| !e.eq_ignore_ascii_case("off"));
-    let off = entries.len() < named;
-    if off || (named > 0 && bare == BareList::Only) {
-        Cutover::parse(&entries.join(","))
-    } else {
-        Cutover::every_book()
+        .map(unquoted)
+        .filter(|e| !e.is_empty());
+    for entry in entries {
+        if entry == "*" {
+            all = true;
+        } else if entry.eq_ignore_ascii_case("off") {
+            off = true;
+        } else if entry.len() == 36 && uuid::Uuid::try_parse(entry).is_ok() {
+            books.insert(entry.to_ascii_lowercase());
+        } else {
+            invalid.push(entry.to_string());
+        }
+    }
+    let limited = off || (bare == BareList::Only && !books.is_empty());
+    let list = if all || !limited { Cutover::every_book() } else { Cutover { books, all: false } };
+    (list, invalid)
+}
+
+/// `text` without the quotes and spaces around it.
+pub(crate) fn unquoted(text: &str) -> &str {
+    text.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace())
+}
+
+/// The path of an `@path` value, quoted or not.
+pub(crate) fn file_of(spec: &str) -> Option<std::path::PathBuf> {
+    Some(unquoted(unquoted(spec).strip_prefix('@')?).into())
+}
+
+/// The line for what [`parse_switch`] ignored in `var`'s value (or in the file it names):
+/// the variable and the entries, nothing else of the environment.
+pub(crate) fn log_invalid(tag: &str, var: &str, file: Option<&std::path::Path>, invalid: &[String]) {
+    let from = file.map(|p| format!(" (in {})", p.display())).unwrap_or_default();
+    for entry in invalid {
+        let shown: String = entry.chars().take(80).collect();
+        eprintln!(
+            "{tag} **** {var}{from}: {shown:?} IS NOT A VALID ENTRY AND IS IGNORED. Write *, off, book ids \
+             (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx), or @/path to a file saying one of these. ****"
+        );
     }
 }
 
@@ -117,21 +156,61 @@ pub fn parse_switch(text: &str, bare: BareList) -> Cutover {
 mod tests {
     use super::*;
 
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
     #[test]
     fn a_blank_switch_means_every_book_and_only_off_means_none() {
+        let (a, b, c) = (A, B, "cccccccc-0000-4000-8000-000000000003");
+        let parse_switch = |text: &str, bare| {
+            let (list, invalid) = parse_switch(text, bare);
+            assert!(invalid.is_empty(), "{text:?}: {invalid:?}");
+            list
+        };
         for bare in [BareList::Only, BareList::EveryBook] {
-            for every in ["", "  \n", "# nothing named\n", "*", "a, *"] {
+            for every in ["", "  \n", "# nothing named\n", "*", "\"*\"", "''", &format!("{a}, *")] {
                 assert!(parse_switch(every, bare).is_all(), "{every:?}");
             }
             assert!(parse_switch("off", bare).is_empty());
             assert!(parse_switch(" OFF # for now", bare).is_empty());
-            let some = parse_switch("off\na # the canary\nb", bare);
-            assert!(some.is_cut_over("a") && some.is_cut_over("b") && !some.is_cut_over("c"));
+            assert!(parse_switch("'off'", bare).is_empty());
+            let some = parse_switch(&format!("off\n{a} # the canary\n\"{}\"", b.to_uppercase()), bare);
+            assert!(some.is_cut_over(a) && some.is_cut_over(b) && !some.is_cut_over(c));
         }
         // A bare list is a limit for one variable and not for the other.
-        assert!(!parse_switch("a, b", BareList::Only).is_cut_over("c"));
-        assert!(parse_switch("a, b", BareList::Only).is_cut_over("b"));
-        assert!(parse_switch("a, b", BareList::EveryBook).is_all());
+        let list = format!("\"{a}, {b}\"");
+        assert!(!parse_switch(&list, BareList::Only).is_cut_over(c));
+        assert!(parse_switch(&list, BareList::Only).is_cut_over(a));
+        assert!(parse_switch(&list, BareList::Only).is_cut_over(b));
+        assert!(parse_switch(&list, BareList::EveryBook).is_all());
+    }
+
+    /// P7d review: `of` or a cut-off id used to be taken for a list naming one book that
+    /// does not exist, which rolled every other book back.
+    #[test]
+    fn a_mistyped_entry_is_reported_and_never_turns_anything_off() {
+        for bare in [BareList::Only, BareList::EveryBook] {
+            for wrong in ["of", "none", "false", "all", "**", &A[..35], "@/etc/elsewhere", "0"] {
+                let (list, invalid) = parse_switch(wrong, bare);
+                assert!(list.is_all(), "{wrong:?} alone reads as unset");
+                assert_eq!(invalid, [wrong]);
+            }
+            // Beside `off` it changes nothing either way.
+            let (list, invalid) = parse_switch("off, a-book", bare);
+            assert!(list.is_empty());
+            assert_eq!(invalid, ["a-book"]);
+        }
+        let (list, invalid) = parse_switch(&format!("{A},b-book"), BareList::Only);
+        assert!(list.is_cut_over(A) && !list.is_cut_over(B) && !list.is_cut_over("b-book"));
+        assert_eq!(invalid, ["b-book"]);
+    }
+
+    #[test]
+    fn a_file_is_named_with_or_without_quotes() {
+        for spec in ["@/data/list", " @/data/list ", "\"@/data/list\"", "'@ /data/list'", "@\"/data/list\""] {
+            assert_eq!(file_of(spec), Some("/data/list".into()), "{spec}");
+        }
+        assert_eq!(file_of("off"), None);
     }
 
     #[test]

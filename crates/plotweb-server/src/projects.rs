@@ -105,7 +105,7 @@ use plotweb_crdt::project::{
 };
 use plotweb_crdt::BookStructure;
 
-use crate::cutover::{parse_switch, BareList, Cutover};
+use crate::cutover::{file_of, log_invalid, parse_switch, BareList, Cutover};
 use crate::sync::DocLocks;
 use crate::AppState;
 
@@ -128,10 +128,10 @@ pub fn doc_id(book_id: &str) -> String {
 
 #[derive(Debug)]
 enum Source {
-    /// A literal list, parsed like `PLOTWEB_CUTOVER_BOOKS` (comma-separated ids, `*`).
+    /// The value itself ([`parse_switch`]).
     Inline(Cutover),
-    /// `@path`: the list is read from a file and re-read when it changes; a missing
-    /// file flags nothing. For the e2e suite, which creates its books at runtime and
+    /// `@path`: the same from a file, re-read when it changes; a missing one is as if
+    /// the variable were unset. For the e2e suite, which creates its books at runtime and
     /// cannot name them at boot.
     File {
         path: PathBuf,
@@ -204,17 +204,21 @@ impl Projects {
         Self::parse(&std::env::var(ENV).unwrap_or_default())
     }
 
+    /// Say which entries of the variable are not valid, and ignored (a file's are said
+    /// when it is read).
+    pub(crate) fn log_invalid_env() {
+        let spec = std::env::var(ENV).unwrap_or_default();
+        if file_of(&spec).is_none() {
+            log_invalid("[projects]", ENV, None, &parse_switch(&spec, BareList::Only).1);
+        }
+    }
+
     /// Blank or `*` (every book), `off` (none), a list (`id,id`: those books), or `@path`
     /// to a file saying one of these (missing: blank).
     pub fn parse(spec: &str) -> Self {
-        let spec = spec.trim();
-        let source = match spec.strip_prefix('@') {
-            Some(path) => Source::File {
-                path: PathBuf::from(path.trim()),
-                stamp: None,
-                list: parse_switch("", BareList::Only),
-            },
-            None => Source::Inline(parse_switch(spec, BareList::Only)),
+        let source = match file_of(spec) {
+            Some(path) => Source::File { path, stamp: None, list: Cutover::every_book() },
+            None => Source::Inline(parse_switch(spec, BareList::Only).0),
         };
         Projects {
             inner: Arc::new(RwLock::new(Inner {
@@ -529,7 +533,8 @@ impl Projects {
                 Some(_) => std::fs::read_to_string(&path).unwrap_or_default(),
                 None => String::new(),
             };
-            let fresh = parse_switch(&text, BareList::Only);
+            let (fresh, invalid) = parse_switch(&text, BareList::Only);
+            log_invalid("[projects]", ENV, Some(&path), &invalid);
             // A refusal holds until the book's flag status changes (or the next boot):
             // a book unflagged or flagged again is decided afresh on its next touch (a
             // catch-up that failed on a transient error is retried; its project copy is
@@ -2062,14 +2067,19 @@ pub fn audit_requested() -> bool {
 mod tests {
     use super::*;
 
+    const B1: &str = "b1b1b1b1-0000-4000-8000-000000000001";
+    const B2: &str = "b2b2b2b2-0000-4000-8000-000000000002";
+    const B3: &str = "b3b3b3b3-0000-4000-8000-000000000003";
+    const B4: &str = "b4b4b4b4-0000-4000-8000-000000000004";
+
     #[test]
     fn a_list_flags_those_books_and_a_blank_flag_every_book() {
         assert!(Projects::parse("").is_flagged("b") && !Projects::parse("").is_off());
         assert_eq!(Projects::parse("").wanted(), backup::Wanted::All);
         assert!(Projects::off().is_off());
         assert!(!Projects::off().is_flagged("b"));
-        let p = Projects::parse(" b1 , b2 ");
-        assert!(p.is_flagged("b1") && p.is_flagged("b2") && !p.is_flagged("b3"));
+        let p = Projects::parse(&format!(" {B1} , {B2} "));
+        assert!(p.is_flagged(B1) && p.is_flagged(B2) && !p.is_flagged(B3));
         assert!(Projects::parse("*").is_flagged("anything"));
     }
 
@@ -2079,22 +2089,25 @@ mod tests {
         let path = dir.path().join("projects");
         let p = Projects::parse(&format!("@{}", path.display()));
         assert!(!p.is_off(), "a file source is not 'off', even while it is missing");
-        assert!(p.is_flagged("b1"));
-        std::fs::write(&path, "b1\n# comment\nb2, b3").unwrap();
-        assert!(p.is_flagged("b1") && p.is_flagged("b3") && !p.is_flagged("b4"));
+        assert!(p.is_flagged(B1));
+        std::fs::write(&path, format!("{B1}\n# comment\n{B2}, {B3}")).unwrap();
+        assert!(p.is_flagged(B1) && p.is_flagged(B3) && !p.is_flagged(B4));
         std::fs::write(&path, "off").unwrap();
-        assert!(!p.is_flagged("b1"));
+        assert!(!p.is_flagged(B1));
+        // A mistake alone is as if nothing were written: nothing is rolled back.
+        std::fs::write(&path, "offf").unwrap();
+        assert!(p.is_flagged(B1));
         std::fs::remove_file(&path).unwrap();
-        assert!(p.is_flagged("b1"));
+        assert!(p.is_flagged(B1));
     }
 
     #[test]
     fn refusals_are_remembered_and_set_clears_them() {
         let p = Projects::parse("*");
-        p.mark_refused("b1", "two documents, one id");
-        assert!(p.is_refused("b1") && !p.is_refused("b2"));
-        p.set("b2");
-        assert!(!p.is_refused("b1"));
-        assert!(!p.is_flagged("b1") && p.is_flagged("b2"));
+        p.mark_refused(B1, "two documents, one id");
+        assert!(p.is_refused(B1) && !p.is_refused(B2));
+        p.set(B2);
+        assert!(!p.is_refused(B1));
+        assert!(!p.is_flagged(B1) && p.is_flagged(B2));
     }
 }

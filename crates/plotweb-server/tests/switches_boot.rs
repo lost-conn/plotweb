@@ -25,6 +25,17 @@ fn set(var: &str, value: Option<&str>) {
     }
 }
 
+/// Make a directory unreadable, or readable again so that it can be removed.
+fn readable(dir: &std::path::Path, yes: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(if yes { 0o755 } else { 0 })).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, yes);
+}
+
 /// Boot as `main` does: `boot_state` with the options the environment gives, then the
 /// boot passes.
 async fn deploy(app: &mut TestApp) {
@@ -105,6 +116,36 @@ async fn each_value_does_what_the_table_says() {
     deploy(&mut app).await;
     assert_eq!(kind(&mut app, &a).await, WITH());
     assert_eq!(kind(&mut app, &b).await, WITHOUT());
+
+    // ── A mistake in either is ignored: alone it is as if the variable were unset ──
+    set(PROJECTS, Some("'offf'"));
+    set(BINDER, Some("of"));
+    deploy(&mut app).await;
+    assert_eq!(kind(&mut app, &a).await, WITH());
+    assert_eq!(kind(&mut app, &b).await, WITH(), "nothing was rolled back or taken away");
+    // Quotes are not a mistake.
+    set(PROJECTS, Some(&format!("\"{a}\"")));
+    deploy(&mut app).await;
+    assert_eq!(kind(&mut app, &a).await, WITH());
+    assert_eq!(kind(&mut app, &b).await, WITHOUT());
+
+    // ── A fresh volume's `lost+found` is not data ──
+    for var in [PROJECTS, BINDER] {
+        set(var, None);
+    }
+    let mut mounted = TestApp::undeployed();
+    // Root's, as it is on a real one: it must not stop the first backup either.
+    let theirs = [mounted.book_dir(), mounted.crdt_dir()].map(|d| d.join("lost+found"));
+    for dir in &theirs {
+        std::fs::create_dir_all(dir).unwrap();
+        readable(dir, false);
+    }
+    deploy(&mut mounted).await;
+    let live = mounted.state().git_is_live();
+    for dir in &theirs {
+        readable(dir, true);
+    }
+    assert!(!live, "still a new server");
 
     // ── A server with data that was never cut over stays as it was ──
     for var in [PROJECTS, BINDER] {

@@ -263,6 +263,8 @@ pub async fn boot_state(
     // project there.
     let any_cut_over = matches!(mode, Mode::Frozen) || !cutover::Cutover::from_env().is_empty();
     let nothing = projects::backup::Wanted::Books(Vec::new());
+    projects::Projects::log_invalid_env();
+    binder::Binder::log_invalid_env();
     let wanted = if any_cut_over { projects::Projects::from_env().wanted() } else { nothing.clone() };
     let projects_backup = {
         let (db, rhype, crdt, root, reserve) = (
