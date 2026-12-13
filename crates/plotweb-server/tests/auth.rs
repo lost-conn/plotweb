@@ -203,3 +203,44 @@ async fn reset_password_empty_password_rejected() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
+
+/// A sign-in gives the session a new id: the id from before it is no longer a session
+/// (no fixation), and a sign-out sent with it (another account's, signed out of in a tab
+/// whose sign-out reached the server late) cannot end the session signed in now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_gets_a_new_session_id_and_a_late_sign_out_for_the_old_one_ends_nothing() {
+    let mut app = TestApp::new().await;
+    app.register("alice", "hunter2hunter2").await;
+    let alices = app.session_cookie().expect("a session cookie after register");
+    app.logout_local();
+    app.register("bob", "hunter2hunter2").await;
+
+    // Bob signs in in a browser still sending Alice's (live) session cookie: her sign-out
+    // has not reached the server.
+    app.use_session_cookie(Some(alices.clone()));
+    let li = app.login("bob", "hunter2hunter2").await;
+    assert_eq!(li.status, StatusCode::OK);
+    let bobs = app.session_cookie().expect("a session cookie");
+    assert_ne!(bobs, alices, "login gives a new session id");
+
+    // The id from before the sign-in is no session at all: neither Alice's nor Bob's.
+    app.use_session_cookie(Some(alices.clone()));
+    let me = app.get("/api/auth/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "old id: {}", me.json);
+
+    // Alice's sign-out arrives late, with her old id: Bob stays signed in.
+    let lo = app.post("/api/auth/logout", &json!({})).await;
+    assert_eq!(lo.status, StatusCode::OK);
+    app.use_session_cookie(Some(bobs.clone()));
+    let me = app.get("/api/auth/me").await;
+    assert_eq!(me.status, StatusCode::OK, "Bob is still signed in: {}", me.json);
+    assert_eq!(me.json["username"], "bob");
+
+    // Registering does the same: Bob's id carries Carol nowhere, and is gone.
+    app.register("carol", "hunter2hunter2").await;
+    let carols = app.session_cookie().expect("a session cookie");
+    assert_ne!(carols, bobs, "register gives a new session id");
+    app.use_session_cookie(Some(bobs));
+    let me = app.get("/api/auth/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "old id after register: {}", me.json);
+}

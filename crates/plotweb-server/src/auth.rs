@@ -43,7 +43,12 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// Sign `user_id` in on `session` (login, register). The session gets a new id first:
+/// an id from before the sign-in (another account's, one an attacker planted, or the one a
+/// sign-out still on its way names) never carries the account signed in now, and a late
+/// sign-out for the session before cannot end this one.
 pub async fn set_session_user(session: &Session, user_id: &str) {
+    session.cycle_id().await.ok();
     session
         .insert(USER_ID_KEY, user_id.to_string())
         .await

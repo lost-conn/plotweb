@@ -851,6 +851,16 @@ impl TestApp {
         self.cookie = None;
     }
 
+    /// The session cookie held now (`name=value`), if any.
+    pub fn session_cookie(&self) -> Option<String> {
+        self.cookie.clone()
+    }
+
+    /// Hold `cookie` as the session cookie: a client still sending an old one.
+    pub fn use_session_cookie(&mut self, cookie: Option<String>) {
+        self.cookie = cookie;
+    }
+
     // ── High-level helpers ──────────────────────────────────────────
 
     /// Register a user and leave the session authenticated. Returns the user id.
