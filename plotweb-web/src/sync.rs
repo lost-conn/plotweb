@@ -712,6 +712,18 @@ fn moved_to_project(book_id: &str) {
     crate::local_book::switch_to_project(book_id);
 }
 
+/// The open project, which the server had stopped serving (a rollback: [`unregister`]), is
+/// served again: the same document, so its exchange goes on where it stopped, with the
+/// bodies that waited for it after, and the notice no longer holds.
+fn served_again(book_id: &str) {
+    for text in [ROLLBACK_UNSENT_NOTICE, ROLLBACK_NOTICE] {
+        crate::local_book::clear_notice(text);
+    }
+    if let Some(store) = crate::local_book::view_store() {
+        register_book(book_id, store);
+    }
+}
+
 /// Whether `label` holds edits the server has not confirmed (its unsent marker).
 pub fn label_has_unsent(label: &str) -> bool {
     has_unsent(label)
@@ -972,10 +984,15 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
     if book_is_held(book_id) {
         return;
     }
-    if server.contains_key(&format!("project:{book_id}"))
-        && crate::local_book::structure_of(book_id) == Some(crate::local_book::Structure::Book)
-    {
-        moved_to_project(book_id);
+    let project = format!("project:{book_id}");
+    if server.contains_key(&project) {
+        match crate::local_book::structure_of(book_id) {
+            Some(crate::local_book::Structure::Book) => moved_to_project(book_id),
+            Some(crate::local_book::Structure::Project) if !ENGINE.with(|e| e.borrow().contains_key(&project)) => {
+                served_again(book_id);
+            }
+            _ => {}
+        }
     }
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);

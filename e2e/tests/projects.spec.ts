@@ -10,6 +10,7 @@ import {
   openChapter,
   registerNewUser,
   renameChapter,
+  returnChrome,
   typeInEditor,
 } from "./helpers";
 import { legacyParagraph, legacyReorder } from "./legacy-device";
@@ -281,6 +282,42 @@ test("a book moved back off its project while this device holds unsent project c
   await openBinder(page, bookId);
   await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(["Two", "One"]);
   await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(["Two", "One"]);
+});
+
+test("a book left open through a rollback and a re-flag sends what it holds, text included, without a reload", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(240_000);
+  const { page } = await openDevice(browser, baseURL!);
+  const { bookId } = await bookOnBook(page, "Rolled Back And On", ["One"]);
+  projectOn(bookId);
+  await openBinder(page, bookId);
+
+  // Two chapters the server never hears of: one left, one still open.
+  await goOffline(page);
+  for (const title of ["Left", "Open"]) {
+    await addChapter(page, title);
+    await openChapter(page, title);
+    await typeInEditor(page, `Written offline in ${title}.`);
+    await page.waitForTimeout(1500);
+    await returnChrome(page);
+  }
+
+  projectsOff();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 45_000 });
+
+  // Switched on again: the page finds out with its next sweep, a minute apart.
+  projectOn(bookId);
+  await expect.poll(() => serverTitles(page.request, bookId), { timeout: 90_000 }).toEqual(["One", "Left", "Open"]);
+  for (const title of ["Left", "Open"]) {
+    await expect
+      .poll(() => serverContent(page.request, bookId, title), { timeout: 45_000 })
+      .toContain(`Written offline in ${title}.`);
+  }
+  await expect(page.locator(".structure-notice")).toHaveCount(0);
+  await expect(page.locator("#editor-main")).toContainText("Written offline in Open.");
 });
 
 test("P4: flip, edit, roll back, edit on book:, re-flag: nothing is lost", async ({ browser, baseURL }) => {
