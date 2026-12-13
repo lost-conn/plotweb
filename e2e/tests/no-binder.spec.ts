@@ -117,7 +117,7 @@ test.describe("on the ordinary server", () => {
     await withoutBinder(page, bookId);
     await page.goto(`/project/${bookId}`);
     await expect(page.locator("#plain-notice")).toContainText(READ_ONLY);
-    await expect(page.locator("#plain-notice")).toContainText("nothing is lost");
+    await expect(page.locator("#plain-notice")).toContainText("What is in its trash is kept, but not listed. Nothing is lost.");
     expect(await plainTitles(page)).toEqual(["Opening", "The harbour"]);
     await expectNoEditing(page);
 
