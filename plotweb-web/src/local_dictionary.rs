@@ -45,10 +45,12 @@ thread_local! {
     static HEARD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Whether `user_id` is still the account signed in: an answer that arrives for another
-/// is dropped.
+/// Whether `user_id` is still the account signed in, in this tab and in the browser: an
+/// answer that arrives for another is dropped. Another tab signing in as someone else
+/// changes the session every request carries before this tab hears of it, so the
+/// browser's record is read too (`account::writes_allowed`).
 fn still_signed_in(user_id: &str) -> bool {
-    crate::account::current().as_deref() == Some(user_id)
+    crate::account::current().as_deref() == Some(user_id) && crate::account::writes_allowed()
 }
 
 /// Whether the server's list for `user_id` has been merged into the one shown.
@@ -285,6 +287,17 @@ mod tests {
         assert!(!still_signed_in("b"), "an answer for B arriving under A is dropped");
         crate::account::sign_in_for_test(None);
         assert!(!still_signed_in("a"), "signed out: nobody's");
+    }
+
+    #[test]
+    fn an_answer_is_dropped_once_another_tab_has_signed_in_as_someone_else() {
+        crate::account::take_account_for_test(Some("a"));
+        assert!(still_signed_in("a"));
+        // Another tab signs in as B: its cookie is the one this tab's requests carry now,
+        // before this tab has heard of it.
+        crate::account::other_tab_for_test(Some("b"));
+        assert_eq!(crate::account::current().as_deref(), Some("a"), "this tab has not heard yet");
+        assert!(!still_signed_in("a"), "an answer for A may be B's: nothing is merged or sent");
     }
 
     #[test]
