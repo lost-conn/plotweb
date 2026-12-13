@@ -106,12 +106,23 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 }
             };
             match failed {
-                None => state.load_failed.set(false),
-                // Open as a project in this session already, and still: the author goes on
-                // with that, as before the page was left.
-                Some(_) if crate::local_book::reopen_held(&bid, store) => return,
+                None => {
+                    state.load_failed.set(false);
+                    state.load_refused.set(false);
+                }
+                // Open as a project in this session already, and still, and the server could
+                // not be asked (offline, or passing trouble): the author goes on with that, as
+                // before the page was left. Never on an answer: a 401, 403 or 404 says this
+                // account may not, or can no longer, open it (signed out, another account, the
+                // book deleted elsewhere), and that is what the page then shows.
+                Some(status)
+                    if crate::open_page::may_pass(status) && crate::local_book::reopen_held(&bid, store) =>
+                {
+                    return;
+                }
                 Some(status) => {
                     state.load_failed.set(true);
+                    state.load_refused.set(!crate::open_page::may_pass(status));
                     if crate::open_page::may_pass(status) {
                         crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     }
@@ -774,8 +785,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let logout = move || {
         flush_pending_edits();
         api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |_result| {
-            store.current_user.set(None);
+            // Off the page first (its cleanups write what is still waiting), then the
+            // account's state goes.
             router::navigate(Route::Login);
+            crate::account::set_user(store, None);
         });
     };
 

@@ -1231,6 +1231,24 @@ pub(crate) fn identities_agree(ours: Option<&str>, theirs: Option<&str>) -> bool
     }
 }
 
+/// The tab was signed out, or into another account ([`crate::account`]): every
+/// registration is dropped (an answer still on its way finds its cycle gone and changes
+/// nothing), and so is what was counted against the previous account's deliveries. The
+/// unsent set, the holds and the couriers stay: they are about this device's stored work,
+/// which goes to its book whoever signs in next ([`couriers_signed_in`] starts again what a
+/// refusal stopped).
+pub(crate) fn forget_account() {
+    let entries: Vec<Entry> = ENGINE.with(|e| e.borrow_mut().drain().map(|(_, entry)| entry).collect());
+    for entry in entries {
+        if let Some(timer) = entry.timer {
+            rinch_core::clear_timeout(timer);
+        }
+    }
+    AWAITING_STRUCTURE.with(|a| a.borrow_mut().clear());
+    DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
+    BODY_RETRIES.with(|r| r.borrow_mut().clear());
+}
+
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
 fn park_unauthed(label: &str) {
     ENGINE.with(|eng| {

@@ -50,6 +50,16 @@ pub(crate) fn leave(token: u64) {
     cancel_retry();
 }
 
+/// The tab changed hands ([`crate::account`]): no page is open, and nothing asked for on
+/// behalf of one opened before may land or be asked again.
+pub(crate) fn forget() {
+    cancel_retry();
+    PAGE.with(|p| {
+        let mut p = p.borrow_mut();
+        *p = Page { token: p.token + 1, left: true };
+    });
+}
+
 /// The number of the page opened last.
 pub(crate) fn current() -> u64 {
     PAGE.with(|p| p.borrow().token)

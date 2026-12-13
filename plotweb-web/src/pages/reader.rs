@@ -1753,7 +1753,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 if store.current_user.get().is_none() {
                     api::get::<plotweb_common::User>("/api/auth/me", move |result| {
                         if let Ok(user) = result {
-                            store.current_user.set(Some(user));
+                            crate::account::set_user(store, Some(user));
                         }
                         if store.current_user.get().is_some() {
                             api::post::<_, serde_json::Value>(&format!("/api/beta/{}/claim", tokc), &serde_json::json!({}), move |_result| {});

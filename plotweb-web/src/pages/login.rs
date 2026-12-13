@@ -37,7 +37,7 @@ pub fn login_page() -> NodeHandle {
         api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
             match result {
                 Ok(user) => {
-                    store.current_user.set(Some(user));
+                    crate::account::set_user(store, Some(user));
                     router::navigate(Route::Dashboard);
                 }
                 Err(e) => {

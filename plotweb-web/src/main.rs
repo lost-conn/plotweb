@@ -20,6 +20,7 @@ pub mod local_user;
 pub mod replay;
 pub mod spell;
 pub(crate) mod open_page;
+pub(crate) mod account;
 pub mod store;
 pub mod sync;
 pub mod router;
@@ -118,7 +119,7 @@ fn app() -> NodeHandle {
         api::get::<plotweb_common::User>("/api/auth/me", move |result| {
             match result {
                 Ok(user) => {
-                    store.current_user.set(Some(user));
+                    crate::account::set_user(store, Some(user));
                     let route = match &requested {
                         Route::Login | Route::Register => Route::Dashboard,
                         other => other.clone(),

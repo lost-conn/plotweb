@@ -1051,6 +1051,29 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
     page
 }
 
+/// The tab was signed out, or into another account ([`crate::account`]): nothing of the
+/// project open until now may be shown again, even from memory. Its document is dropped
+/// (a write still on its way to this device's storage lands: the persister's queue does
+/// not need it) and every project page signal emptied. Nothing stored is touched.
+pub(crate) fn forget_account(store: AppStore) {
+    BOOK.with(|b| *b.borrow_mut() = None);
+    HELD.with(|h| *h.borrow_mut() = None);
+    SHOWN.with(|s| s.set(0));
+    PENDING_SECTIONS.with(|p| *p.borrow_mut() = None);
+    rinch_core::untracked(|| {
+        store.current_book.set(None);
+        store.binder.set(None);
+        store.opened.set(None);
+        store.no_storage.set(false);
+        store.structure_notice.set(None);
+        store.chapters.set(Vec::new());
+        store.sections.set(Vec::new());
+        store.notes.set(Vec::new());
+        store.note_tree.set(None);
+        store.word_counts.set(Default::default());
+    });
+}
+
 /// The server cannot be reached, but `book_id` was open as a project when its page opened
 /// again and still is: show that (its edits are stored here and sync as before). `false`
 /// when there is nothing to show.

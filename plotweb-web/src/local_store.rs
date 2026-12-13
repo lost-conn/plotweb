@@ -511,6 +511,17 @@ fn hold_read_only(kind: BodyKind, handle: &EditorHandle) {
     handle.set_read_only(true);
 }
 
+/// The tab changed hands ([`crate::account`]): neither editor surface holds a document
+/// any more, and no session stays attached. Each body becomes a closed one: what it holds
+/// unsent stays stored and marked, and goes by its book's courier once its owner is signed
+/// in (an open body would wait for an editor exchange nothing runs any more).
+pub(crate) fn release_surfaces() {
+    for kind in [BodyKind::Chapter, BodyKind::Note] {
+        claim_surface(kind, "");
+        session_slot(kind).with(|s| *s.borrow_mut() = None);
+    }
+}
+
 /// Whether `doc_id` is still what `kind`'s surface is bound to.
 fn surface_holds(kind: BodyKind, doc_id: &str) -> bool {
     let slot = match kind {

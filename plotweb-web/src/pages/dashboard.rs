@@ -443,8 +443,8 @@ pub fn dashboard_page() -> NodeHandle {
 
     let logout = move || {
         api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |_result| {
-            store.current_user.set(None);
             router::navigate(Route::Login);
+            crate::account::set_user(store, None);
         });
     };
 

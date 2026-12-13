@@ -50,6 +50,9 @@ pub(super) enum Why {
     NotLoaded,
     /// The server could not be reached, and did not send the book.
     Unreachable,
+    /// The server answered that this account cannot have it: deleted, another account's,
+    /// or signed out (a 401, 403, 404 or 410).
+    Refused,
     /// Still opening, for longer than [`SLOW_MS`].
     Slow,
     /// This device would not store anything for PlotWeb.
@@ -65,6 +68,8 @@ pub(super) struct Found<'a> {
     pub opened: Option<(&'a str, Structure)>,
     /// The server did not send the book.
     pub failed: bool,
+    /// And its answer was one that will not change by asking again (a 4xx).
+    pub refused: bool,
     /// It has been opening for longer than [`SLOW_MS`].
     pub slow: bool,
     /// This device would not open its storage for it.
@@ -74,6 +79,11 @@ pub(super) struct Found<'a> {
 /// What the page of `book` shows. A binder, or an open document, that is another
 /// project's counts for nothing: the store is shared by every page.
 pub(super) fn opening(book: &str, found: Found) -> Opening {
+    // The server's word that this account cannot have the book outranks whatever this tab
+    // still holds of it: nothing of it is shown (P7d review round 2).
+    if found.refused {
+        return Opening::Plain(Why::Refused);
+    }
     if found.binder == Some(book) {
         return Opening::Binder;
     }
@@ -98,6 +108,7 @@ pub(super) fn now(state: BookState, store: AppStore) -> Opening {
                     binder: binder.as_ref().map(|b| b.book_id.as_str()),
                     opened: opened.as_ref().map(|(id, structure)| (id.as_str(), *structure)),
                     failed: state.load_failed.get(),
+                    refused: state.load_refused.get(),
                     slow: state.load_slow.get(),
                     no_storage: store.no_storage.get(),
                 },
@@ -132,6 +143,12 @@ impl Why {
                 "This project could not be loaded",
                 "The server could not be reached. Nothing is lost: it opens here as soon as \
                  the server answers.",
+            ),
+            Why::Refused => (
+                "This project cannot be opened",
+                "The server did not give it to this account: it may have been deleted, it may \
+                 belong to another account, or you may have been signed out. Nothing this \
+                 device kept for it has been removed.",
             ),
             Why::Slow => (
                 "Still opening\u{2026}",
@@ -274,6 +291,11 @@ pub(super) fn merge_reading_order(chapters: &[Chapter], sections: &[Chapter]) ->
 }
 
 fn rows_now(state: BookState, store: AppStore) -> Vec<PlainRow> {
+    // Nothing of a book the server refuses this account, even what this tab still holds of
+    // it (a book deleted elsewhere is still the open project in memory).
+    if now(state, store) == Opening::Plain(Why::Refused) {
+        return Vec::new();
+    }
     let book = state.bid_signal.get();
     // Read so a merged sync round redraws the list.
     let (chapters, notes, tree) = (store.chapters.get(), store.notes.get(), store.note_tree.get());
@@ -323,7 +345,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
 /// What stands where a part of the list has no rows: "none" only when that is known.
 fn nothing_listed(state: BookState, store: AppStore, what: &str) -> String {
     match now(state, store) {
-        Opening::Plain(Why::Unreachable | Why::Slow) => format!("The {what} have not been loaded."),
+        Opening::Plain(Why::Unreachable | Why::Slow | Why::Refused) => format!("The {what} have not been loaded."),
         _ if what == "notes" && state.notes_failed.get() => "The notes have not been loaded.".to_string(),
         _ => format!("No {what}."),
     }
@@ -449,6 +471,18 @@ mod tests {
         assert_eq!(opening("b", left), Opening::Loading);
         assert_eq!(opening("b", Found { slow: true, ..left }), Opening::Plain(Why::Slow));
         assert_eq!(opening("b", Found { failed: true, ..left }), Opening::Plain(Why::Unreachable));
+    }
+
+    /// A 401, 403 or 404 for the book: whatever this tab still holds of it (its binder, its
+    /// open project) is not shown (P7d review round 2: a book deleted elsewhere, another
+    /// account in the same tab).
+    #[test]
+    fn a_book_the_server_refuses_shows_nothing_this_tab_held_of_it() {
+        let held = Found { binder: Some("b"), opened: Some(("b", Structure::Project)), ..Default::default() };
+        assert_eq!(opening("b", held), Opening::Binder);
+        let refused = Found { failed: true, refused: true, ..held };
+        assert_eq!(opening("b", refused), Opening::Plain(Why::Refused));
+        assert_eq!(opening("b", Found { slow: true, ..refused }), Opening::Plain(Why::Refused));
     }
 
     fn chapter(id: &str) -> Chapter {

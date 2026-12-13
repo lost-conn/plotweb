@@ -171,6 +171,8 @@ pub(super) struct BookState {
     pub read_only: Signal<bool>,
     /// The server did not send the book or its chapters.
     pub load_failed: Signal<bool>,
+    /// And said this account cannot have it (`plain_list::Why::Refused`).
+    pub load_refused: Signal<bool>,
     /// The book has been opening for longer than `plain_list::SLOW_MS`.
     pub load_slow: Signal<bool>,
     /// The server did not send the notes (the list says so rather than "No notes").
@@ -413,6 +415,7 @@ impl BookState {
 
             read_only: Signal::new(true),
             load_failed: Signal::new(false),
+            load_refused: Signal::new(false),
             load_slow: Signal::new(false),
             notes_failed: Signal::new(false),
 

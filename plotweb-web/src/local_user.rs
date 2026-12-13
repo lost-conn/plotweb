@@ -219,6 +219,15 @@ impl ServerBooks {
 // does change content (persist + re-project). So the seams are split.
 
 /// The signed-in account whose `user:` doc is open, if any.
+/// The tab was signed out, or into another account ([`crate::account`]): the open book
+/// list is closed (its sync stops with it) and an [`enter_user`] still on its way is
+/// abandoned. Nothing stored is touched.
+pub(crate) fn forget_account() {
+    USER.with(|u| *u.borrow_mut() = None);
+    SERVER.with(|s| *s.borrow_mut() = ServerBooks::default());
+    ENTERED.with(|e| e.set(e.get() + 1));
+}
+
 pub(crate) fn open_user_id() -> Option<String> {
     USER.with(|u| u.borrow().as_ref().map(|s| s.user_id.clone()))
 }
