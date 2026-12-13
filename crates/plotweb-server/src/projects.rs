@@ -380,6 +380,14 @@ impl Projects {
             .unwrap_or(false)
     }
 
+    /// How many books the flag names: `None` when it names every book.
+    pub fn named(&self) -> Option<usize> {
+        self.refresh();
+        let inner = self.inner.read().ok()?;
+        let (Source::Inline(list) | Source::File { list, .. }) = &inner.source;
+        (!list.is_all()).then(|| list.book_ids().count())
+    }
+
     /// Whether `book_id` is named by the flag (refused or not).
     pub fn is_flagged(&self, book_id: &str) -> bool {
         self.refresh();
@@ -1816,7 +1824,11 @@ pub(crate) async fn all_book_ids(state: &AppState) -> Vec<String> {
 /// nothing.
 pub async fn boot(state: &AppState) -> BootSummary {
     let mut s = BootSummary::default();
-    for book_id in all_book_ids(state).await {
+    let book_ids = all_book_ids(state).await;
+    if let Some(line) = left_out_line(state.projects.named(), &book_ids, |id| state.projects.is_flagged(id)) {
+        println!("{line}");
+    }
+    for book_id in book_ids {
         let doc = doc_id(&book_id);
         // A boot decides afresh (see below); a flagged book's backup is taken unlocked.
         if state.is_flagged_book(&book_id) {
@@ -1910,6 +1922,25 @@ pub async fn boot(state: &AppState) -> BootSummary {
         );
     }
     s
+}
+
+/// The boot line saying how many of this server's books a list that does not name every
+/// book leaves out (P7d review round 2): they stay on, or go back to, `book:`. Beside the
+/// `****` line for an entry that is not valid, it says what that mistake costs; loud
+/// whenever any book is left out. `None` when the list names every book.
+fn left_out_line(named: Option<usize>, book_ids: &[String], flagged: impl Fn(&str) -> bool) -> Option<String> {
+    let named = named?;
+    let left = book_ids.iter().filter(|id| !flagged(id)).count();
+    let total = book_ids.len();
+    Some(if left == 0 {
+        format!("[projects] {ENV} names {named} book(s): none of the {total} book(s) on this server is left out")
+    } else {
+        format!(
+            "[projects] **** {ENV} names {named} book(s): {left} OF THE {total} BOOK(S) ON THIS SERVER \
+             ARE LEFT OUT: served from book:, and folded back if they have a project. Write * (or \
+             leave it unset) for every book. ****"
+        )
+    })
 }
 
 // ── Rollback awareness ──────────────────────────────────────────────────────
@@ -2055,6 +2086,26 @@ mod tests {
     const B2: &str = "b2b2b2b2-0000-4000-8000-000000000002";
     const B3: &str = "b3b3b3b3-0000-4000-8000-000000000003";
     const B4: &str = "b4b4b4b4-0000-4000-8000-000000000004";
+
+    /// A list with one good id and a mistyped one leaves every other book out: the boot
+    /// says how many, loudly (P7d review round 2).
+    #[test]
+    fn the_boot_says_how_many_books_a_list_leaves_out() {
+        let ids: Vec<String> = [B1, B2, B3].iter().map(|s| s.to_string()).collect();
+        let p = Projects::parse(&format!("{B1}, {B2}x"));
+        assert_eq!(p.named(), Some(1));
+        let line = left_out_line(p.named(), &ids, |id| p.is_flagged(id)).unwrap();
+        assert!(line.contains("****") && line.contains("names 1 book(s): 2 OF THE 3"), "{line}");
+        let all = Projects::parse(&format!("{B1}, {B2}, {B3}"));
+        let line = left_out_line(all.named(), &ids, |id| all.is_flagged(id)).unwrap();
+        assert!(!line.contains("****") && line.contains("none of the 3"), "{line}");
+        let off = Projects::off();
+        assert!(left_out_line(off.named(), &ids, |id| off.is_flagged(id)).unwrap().contains("3 OF THE 3"));
+        for every in ["", "*", "nonsense"] {
+            let p = Projects::parse(every);
+            assert_eq!(left_out_line(p.named(), &ids, |id| p.is_flagged(id)), None, "{every:?}");
+        }
+    }
 
     #[test]
     fn a_list_flags_those_books_and_a_blank_flag_every_book() {
