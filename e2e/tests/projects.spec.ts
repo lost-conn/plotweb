@@ -320,6 +320,44 @@ test("a book left open through a rollback and a re-flag sends what it holds, tex
   await expect(page.locator("#editor-main")).toContainText("Written offline in Open.");
 });
 
+for (const held of [true, false]) {
+  test(`a page opened while its book is rolled back picks up the re-flag without a reload (${
+    held ? "its project held here" : "no project here"
+  })`, async ({ browser, baseURL }) => {
+    test.setTimeout(240_000);
+    const { page } = await openDevice(browser, baseURL!);
+    const { bookId } = await bookOnBook(page, held ? "Opened Back" : "Opened Back Fresh", ["One"]);
+    const titles = held ? ["One", "Kept"] : ["One"];
+    if (held) {
+      projectOn(bookId);
+      await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("project");
+      await openBinder(page, bookId);
+      // A chapter the server never hears of before the rollback.
+      await goOffline(page);
+      await addChapter(page, "Kept");
+      await page.waitForTimeout(1500);
+      projectsOff();
+      await expect.poll(() => bookModel(page.request, bookId), { timeout: 30_000 }).toBe("book");
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+    }
+
+    // Opened while it is served from book:: read-only, and saying what it keeps.
+    await page.goto(`/project/${bookId}`);
+    await expect.poll(() => plainTitles(page), { timeout: 30_000 }).toEqual(["One"]);
+    if (held) await expect(page.locator(".structure-notice")).toContainText("moved back", { timeout: 30_000 });
+
+    // Switched on: the open page finds out with its next sweep, a minute apart, and sends
+    // what it kept.
+    projectOn(bookId);
+    await expect(page.locator("#binder")).toBeAttached({ timeout: 100_000 });
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual(titles);
+    await expect.poll(() => chapterTitles(page), { timeout: 30_000 }).toEqual(titles);
+    await expect(page.locator(".structure-notice")).toHaveCount(0);
+    await addChapter(page, "Two");
+    await expect.poll(() => serverTitles(page.request, bookId), { timeout: 45_000 }).toEqual([...titles, "Two"]);
+  });
+}
+
 test("P4: flip, edit, roll back, edit on book:, re-flag: nothing is lost", async ({ browser, baseURL }) => {
   test.setTimeout(240_000);
   const { page } = await openDevice(browser, baseURL!);

@@ -709,16 +709,23 @@ fn drop_entry(label: &str) {
 /// (with its unsent marker) for the legacy replay.
 fn moved_to_project(book_id: &str) {
     drop_entry(&format!("book:{book_id}"));
+    // Opened while rolled back, it said what it kept: served from its project again, that
+    // no longer holds (review round 2).
+    clear_rollback_notices();
     crate::local_book::switch_to_project(book_id);
+}
+
+fn clear_rollback_notices() {
+    for text in [ROLLBACK_UNSENT_NOTICE, ROLLBACK_NOTICE] {
+        crate::local_book::clear_notice(text);
+    }
 }
 
 /// The open project, which the server had stopped serving (a rollback: [`unregister`]), is
 /// served again: the same document, so its exchange goes on where it stopped, with the
 /// bodies that waited for it after, and the notice no longer holds.
 fn served_again(book_id: &str) {
-    for text in [ROLLBACK_UNSENT_NOTICE, ROLLBACK_NOTICE] {
-        crate::local_book::clear_notice(text);
-    }
+    clear_rollback_notices();
     if let Some(store) = crate::local_book::view_store() {
         register_book(book_id, store);
     }
