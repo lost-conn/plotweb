@@ -5,7 +5,7 @@ use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
 
 use plotweb_server::email::EmailService;
-use plotweb_server::{api_router, boot_state, session_layer};
+use plotweb_server::{api_router, boot_state, session_layer, with_sessions};
 
 /// Refuse a command-line tool that writes git or rebuilds the canonical store from it,
 /// once git is a frozen archive (phase F, F6). Returns whether to go on.
@@ -172,10 +172,10 @@ async fn main() {
     let serve_dir = ServeDir::new(&dist_path).not_found_service(ServeFile::new(&index_path));
 
     let session = session_layer(state.db.clone()).await;
-    let app = Router::new()
-        .merge(api_router(state))
-        .fallback_service(serve_dir)
-        .layer(session);
+    let app = with_sessions(
+        Router::new().merge(api_router(state)).fallback_service(serve_dir),
+        session,
+    );
 
     // Say which books read from the canonical store. Without this the only way to
     // confirm a cutover took effect is to read a chapter and infer it.

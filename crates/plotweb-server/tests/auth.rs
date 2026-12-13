@@ -228,9 +228,12 @@ async fn a_sign_in_gets_a_new_session_id_and_a_late_sign_out_for_the_old_one_end
     let me = app.get("/api/auth/me").await;
     assert_eq!(me.status, StatusCode::UNAUTHORIZED, "old id: {}", me.json);
 
-    // Alice's sign-out arrives late, with her old id: Bob stays signed in.
+    // Alice's sign-out arrives late, with her old id: Bob stays signed in, and the answer
+    // does not remove the browser's cookie (which by now is Bob's).
+    app.use_session_cookie(Some(alices.clone()));
     let lo = app.post("/api/auth/logout", &json!({})).await;
     assert_eq!(lo.status, StatusCode::OK);
+    assert!(!app.last_removed_session_cookie(), "late sign-out removes the cookie: {:?}", app.last_set_cookies());
     app.use_session_cookie(Some(bobs.clone()));
     let me = app.get("/api/auth/me").await;
     assert_eq!(me.status, StatusCode::OK, "Bob is still signed in: {}", me.json);
@@ -243,4 +246,39 @@ async fn a_sign_in_gets_a_new_session_id_and_a_late_sign_out_for_the_old_one_end
     app.use_session_cookie(Some(bobs));
     let me = app.get("/api/auth/me").await;
     assert_eq!(me.status, StatusCode::UNAUTHORIZED, "old id after register: {}", me.json);
+}
+
+/// An answer to a request made under a session that no longer exists (replaced at a
+/// sign-in, ended) never removes the browser's cookie: by the time it arrives the cookie
+/// may be a newer session's (a request on the wire in another tab). A sign-out that ends
+/// a session still removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_request_never_removes_the_cookie_and_a_sign_out_still_does() {
+    let mut app = TestApp::new().await;
+    app.register("alice", "hunter2hunter2").await;
+    let alices = app.session_cookie().expect("a session cookie");
+    app.logout_local();
+    app.register("bob", "hunter2hunter2").await;
+
+    // Bob signs in over Alice's session: her id names nothing now.
+    app.use_session_cookie(Some(alices.clone()));
+    assert_eq!(app.login("bob", "hunter2hunter2").await.status, StatusCode::OK);
+    let bobs = app.session_cookie().expect("a session cookie");
+
+    // A request Alice's tab made before that, answered after it.
+    app.use_session_cookie(Some(alices.clone()));
+    let r = app.get("/api/books").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(!app.last_removed_session_cookie(), "stale answer removes the cookie: {:?}", app.last_set_cookies());
+    let r = app.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(!app.last_removed_session_cookie(), "stale answer removes the cookie: {:?}", app.last_set_cookies());
+
+    // Bob's own sign-out ends his session and removes the cookie.
+    app.use_session_cookie(Some(bobs));
+    let lo = app.post("/api/auth/logout", &json!({})).await;
+    assert_eq!(lo.status, StatusCode::OK);
+    assert!(app.last_removed_session_cookie(), "a sign-out removes the cookie: {:?}", app.last_set_cookies());
+    assert_eq!(app.session_cookie(), None, "the client applied the removal");
+    assert_eq!(app.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
 }

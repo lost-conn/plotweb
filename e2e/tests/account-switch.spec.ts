@@ -452,6 +452,47 @@ test("a second click on sign out sends no second sign-out, so the notice always 
     .toBe(true);
 });
 
+test("a request made before a sign-in and answered after it does not sign the new account out", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(60_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await registerNewUser(page, uniqueUser("alice"));
+
+  // A request of Alice's (another tab's, say), sent with her session cookie, reaches the
+  // server only after Bob has signed in over her session in this browser; its answer is
+  // then the page's.
+  const alices = (await page.context().cookies()).find((c) => c.name === "id")!.value;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let reached!: () => void;
+  const held = new Promise<void>((resolve) => (reached = resolve));
+  await page.route(/\/api\/stale-probe/, async (route) => {
+    reached();
+    await gate;
+    const response = await route.fetch({
+      url: route.request().url().replace("/api/stale-probe", "/api/books"),
+      headers: { ...route.request().headers(), cookie: `id=${alices}` },
+    });
+    await route.fulfill({ response });
+  });
+  const answered = page.evaluate(() => fetch("/api/stale-probe").then((r) => r.status));
+  await held;
+  const login = await page.request.post("/api/auth/login", {
+    data: { username: bob.username, password: bob.password, remember_me: true },
+  });
+  expect(login.ok()).toBeTruthy();
+  expect(await sessionStatus(page)).toBe(200);
+
+  release();
+  // Answered as Alice's, whose session is no more.
+  expect(await answered).toBe(401);
+  // Bob is still signed in.
+  expect(await sessionStatus(page)).toBe(200);
+});
+
 test("the last account's custom spellcheck words are neither spared in nor sent to the next one's", async ({
   page,
   browser,

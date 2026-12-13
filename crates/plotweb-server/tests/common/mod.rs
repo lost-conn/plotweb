@@ -276,6 +276,8 @@ pub struct TestApp {
     // rebuilt app cannot take the data-dir lock until every old handle is gone).
     state: Option<AppState>,
     cookie: Option<String>,
+    /// The `Set-Cookie` headers of the last answer (`send`).
+    last_set_cookies: Vec<String>,
     /// Headers sent with every request this app makes (`set_header`) — how a test
     /// plays a particular client (`x-plotweb-client`, `user-agent`).
     headers: Vec<(String, String)>,
@@ -331,6 +333,7 @@ impl TestApp {
             router: axum::Router::new(),
             state: None,
             cookie: None,
+            last_set_cookies: Vec::new(),
             headers: Vec::new(),
             db_url: format!("sqlite:{}", dir.path().join("plotweb.db").display()),
             book_dir: dir.path().join("books"),
@@ -382,6 +385,7 @@ impl TestApp {
             router: test_router(state.clone()).await,
             state: Some(state),
             cookie: None,
+            last_set_cookies: Vec::new(),
             headers,
             db_url,
             book_dir,
@@ -590,13 +594,19 @@ impl TestApp {
         self.apply_headers(&mut req);
         let resp = self.router.clone().oneshot(req).await.expect("response");
 
-        // Capture session cookie for subsequent requests.
-        if let Some(sc) = resp.headers().get("set-cookie") {
-            if let Ok(s) = sc.to_str() {
-                // Keep just the `name=value` pair (drop attributes after `;`).
-                let pair = s.split(';').next().unwrap_or(s).to_string();
-                self.cookie = Some(pair);
-            }
+        // Capture the session cookie for subsequent requests, as a browser would: a
+        // removal (empty value, `Max-Age=0`) deletes it.
+        self.last_set_cookies = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string))
+            .collect();
+        for s in &self.last_set_cookies {
+            // Keep just the `name=value` pair (drop attributes after `;`).
+            let pair = s.split(';').next().unwrap_or(s).trim().to_string();
+            let removal = pair.ends_with('=') || s.to_ascii_lowercase().contains("max-age=0");
+            self.cookie = if removal { None } else { Some(pair) };
         }
 
         let status = resp.status();
@@ -849,6 +859,18 @@ impl TestApp {
     /// Drop any stored session cookie (simulate a fresh, unauthenticated client).
     pub fn logout_local(&mut self) {
         self.cookie = None;
+    }
+
+    /// The `Set-Cookie` headers the last answer carried.
+    pub fn last_set_cookies(&self) -> &[String] {
+        &self.last_set_cookies
+    }
+
+    /// Whether the last answer removed the session cookie.
+    pub fn last_removed_session_cookie(&self) -> bool {
+        self.last_set_cookies
+            .iter()
+            .any(|c| c.starts_with("id=;") || (c.starts_with("id=") && c.to_ascii_lowercase().contains("max-age=0")))
     }
 
     /// The session cookie held now (`name=value`), if any.

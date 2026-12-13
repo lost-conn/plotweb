@@ -127,9 +127,15 @@ pub async fn login(
     }
 }
 
-pub async fn logout(session: Session) -> impl IntoResponse {
-    auth::clear_session(&session).await;
-    (StatusCode::OK, Json(json!({ "ok": true })))
+pub async fn logout(session: Session) -> axum::response::Response {
+    let ended = auth::clear_session(&session).await;
+    let ok = (StatusCode::OK, Json(json!({ "ok": true })));
+    if ended {
+        // Its cookie's removal stands (`auth::keep_session_cookie`).
+        (axum::Extension(auth::SessionEnded), ok).into_response()
+    } else {
+        ok.into_response()
+    }
 }
 
 /// Request a password-reset link. Always responds `200 { ok: true }` with an
