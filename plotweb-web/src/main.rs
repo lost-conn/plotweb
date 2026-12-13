@@ -140,6 +140,9 @@ fn app() -> NodeHandle {
         });
     }
 
+    // Another tab of the browser signing out, or in as someone else, is this tab's too.
+    crate::account::install(store);
+
     // Listen for browser back/forward navigation (web only — no History natively).
     #[cfg(target_arch = "wasm32")]
     {

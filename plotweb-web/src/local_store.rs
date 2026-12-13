@@ -88,7 +88,48 @@ pub async fn backend() -> StorageResult<Rc<dyn Store>> {
 #[cfg(target_arch = "wasm32")]
 async fn open_backend() -> StorageResult<Rc<dyn Store>> {
     let store = IdbStore::open(IDB_DB_NAME, IDB_STORE_NAME).await?;
-    Ok(Rc::new(store))
+    Ok(Rc::new(AccountGate { inner: Rc::new(store) }))
+}
+
+/// The browser's store, which every tab and every account of the browser shares, writable
+/// by a tab only while the account it holds work for is still the browser's
+/// ([`crate::account::writes_allowed`]): once another tab signs out, or in as someone else,
+/// every write this tab tries is refused (and the tab lets go), so nothing is stored for
+/// the previous account after that moment. Reads go through.
+pub(crate) struct AccountGate {
+    pub(crate) inner: Rc<dyn Store>,
+}
+
+impl AccountGate {
+    fn refused<T: 'static>() -> rinch_storage::StorageFuture<T> {
+        Box::pin(async {
+            Err(rinch_storage::StorageError::Backend(
+                "another tab signed out or in as someone else; nothing is stored for this tab's account"
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+impl Store for AccountGate {
+    fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+        if !crate::account::writes_allowed() {
+            return Self::refused();
+        }
+        self.inner.put(key, value)
+    }
+    fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+        if !crate::account::writes_allowed() {
+            return Self::refused();
+        }
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+        self.inner.list(prefix)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2468,6 +2509,30 @@ mod tests {
     /// is listed only for that account (P7d review round 2). One from before the account
     /// was recorded is listed for everyone, as it was; a copy of an account's book list is
     /// that account's.
+    #[test]
+    fn a_tab_stores_nothing_once_another_tab_signs_in_as_someone_else() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let gate: Rc<dyn Store> = Rc::new(AccountGate { inner: disk.clone() });
+
+        crate::account::take_account_for_test(Some("alice"));
+        block_on(gate.put("chapter:a/before", b"hers")).unwrap();
+        // Another tab: signed out, then someone else signed in.
+        crate::account::other_tab_for_test(None);
+        crate::account::other_tab_for_test(Some("bob"));
+        assert!(block_on(gate.put("chapter:a/after", b"typed in between")).is_err());
+        assert!(block_on(gate.delete("chapter:a/before")).is_err());
+        assert_eq!(block_on(disk.get("chapter:a/after")).unwrap(), None, "nothing stored for alice");
+        assert_eq!(
+            block_on(gate.get("chapter:a/before")).unwrap().as_deref(),
+            Some(&b"hers"[..]),
+            "what she stored before stays"
+        );
+        // Signed in as someone else here too: this tab may store again.
+        crate::account::take_account_for_test(Some("bob"));
+        block_on(gate.put("chapter:b/x", b"his")).unwrap();
+    }
+
     #[test]
     fn a_rescued_copy_is_listed_only_for_the_account_that_kept_it() {
         let dir = tempfile::tempdir().expect("tempdir");

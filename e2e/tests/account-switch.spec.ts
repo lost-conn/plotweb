@@ -17,7 +17,9 @@ import { FLIPS, GIT } from "./switches";
  * drops everything the tab kept in memory of the last account's projects
  * (`plotweb-web/src/account.rs`): the next account can neither see nor write in them, from
  * memory or by the Back button, online or not. What the last account left unsent stays
- * stored, and reaches its own book once its owner signs in again.
+ * stored, and reaches its own book once its owner signs in again. Another tab of the browser
+ * signing out or in as someone else counts too (round 3): the tab lets go, stores nothing
+ * more for the last account, and says why.
  */
 
 test.skip(FLIPS || GIT, "on the ordinary server: run `npm test`");
@@ -271,3 +273,63 @@ test("a copy this device kept aside for one account is listed for that account o
   await page.getByRole("button", { name: /View chapter/ }).click();
   await expect(page.getByText(/Only on this device\./).last()).toBeVisible();
 });
+
+for (const asleep of [false, true]) {
+  test(`another tab of the browser signing in as someone else takes this tab's project away${asleep ? ", this tab asleep meanwhile" : ""}`, async ({
+    page,
+    context,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(180_000);
+    const bob = await someoneElse(browser, baseURL!);
+    const { alice, salt, chapter } = await aliceWrites(page);
+    const before = "Typed before the other tab.";
+    const after = "Typed after the other tab.";
+
+    // Alice's words cannot reach the server yet: kept here, marked unsent.
+    await page.route(/\/sync\/chapter:/, (route) => route.abort());
+    await typeInEditor(page, ` ${before}`);
+    await expect.poll(() => unsentLabels(page), { timeout: 15_000 }).toContain(`chapter:${chapter}`);
+
+    // Another tab of the same browser: Alice signs out there, and Bob signs in.
+    const other = await context.newPage();
+    await other.goto("/");
+    await expect(other.locator(".shelf .bk").first()).toBeVisible();
+    const cdp = asleep ? await context.newCDPSession(page) : null;
+    if (cdp) await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+    await signOut(other);
+    await signInHere(other, bob);
+    if (cdp) await cdp.send("Page.setWebLifecycleState", { state: "active" });
+    await page.bringToFront();
+
+    // The first tab lets go of Salt, and says why.
+    await expect(page.locator("#signed-elsewhere")).toBeVisible({ timeout: 10_000 });
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.locator("#editor-main [data-pm-editor]")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(SALT_TEXT);
+    // What is typed there now goes nowhere.
+    await page.locator("body").click();
+    await page.keyboard.type(after);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.waitForTimeout(5_000);
+
+    // Under Bob's session nothing of it reaches either account's books, and Alice's work
+    // is still kept.
+    const api = await apiAs(baseURL!, alice);
+    const text = await chapterOnServer(api, salt, chapter);
+    expect(text).not.toContain(before);
+    expect(text).not.toContain(after);
+    const bobApi = await apiAs(baseURL!, bob);
+    expect(await (await bobApi.get("/api/books")).json()).toEqual([]);
+    await bobApi.dispose();
+    expect(await unsentLabels(other)).toContain(`chapter:${chapter}`);
+
+    // Alice signs in again: what she typed before reaches her book, and nothing after.
+    await signOut(other);
+    await signInHere(other, alice);
+    await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 45_000 }).toContain(before);
+    expect(await chapterOnServer(api, salt, chapter)).not.toContain(after);
+    await api.dispose();
+  });
+}

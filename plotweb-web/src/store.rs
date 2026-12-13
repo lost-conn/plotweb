@@ -80,6 +80,9 @@ pub struct AppStore {
     /// This device would not open its storage for the open page (a browser set to block
     /// it), so its project cannot be edited here (`local_book::enter`).
     pub no_storage: Signal<bool>,
+    /// This tab let go of its account because another tab of the browser signed out or in
+    /// as someone else (`account::follow_other_tab`): the sign-in page says why.
+    pub signed_elsewhere: Signal<bool>,
     /// The open book's included sections as the server lists them (`/sections`: nested
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
@@ -127,6 +130,7 @@ impl AppStore {
             binder: Signal::new(None),
             opened: Signal::new(None),
             no_storage: Signal::new(false),
+            signed_elsewhere: Signal::new(false),
             sections: Signal::new(Vec::new()),
             word_counts: Signal::new(std::collections::HashMap::new()),
         }
