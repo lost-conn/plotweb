@@ -546,6 +546,33 @@ test("a sign-in that fails does not stop a sign-out still owed from being sent a
   await expect(page.locator("#logout-unconfirmed")).toHaveCount(0);
 });
 
+test("marks left by tabs long gone, or dated ahead of the clock, neither hold a sign-in nor stay", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(60_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await page.goto("/login");
+  await expect(page.locator("input[placeholder='Your username']")).toBeVisible();
+  // Another tab's sign-out on the wire, left by a tab closed long ago, and one dated an
+  // hour ahead (the clock was set back since).
+  const left = ["plotweb_logout_sending/gone", "plotweb_logout_sending/ahead"];
+  await page.evaluate((keys) => {
+    const now = Date.now();
+    localStorage.setItem(keys[0], String(now - 60_000));
+    localStorage.setItem(keys[1], String(now + 3_600_000));
+  }, left);
+
+  await page.locator("input[placeholder='Your username']").fill(bob.username);
+  await page.locator("input[placeholder='Your password']").fill(bob.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  // Not held: signed in at once, and the marks read on the way are gone.
+  await expect(page).not.toHaveURL(/\/login/, { timeout: 5_000 });
+  await expect(page.locator(".dash-topbar-right")).toBeVisible({ timeout: 5_000 });
+  expect(await page.evaluate((keys) => keys.filter((k) => localStorage.getItem(k) !== null), left)).toEqual([]);
+});
+
 test("a request made before a sign-in and answered after it does not sign the new account out", async ({
   page,
   browser,

@@ -142,8 +142,18 @@ fn set_mark(mark: Mark, on: bool) {
     let _ = (mark, on);
 }
 
-/// Whether some tab (this one included) has marked a request of `mark`'s kind on the wire
-/// within [`MARK_FRESH_MS`]. Off the web there is one window: never.
+/// Whether a mark made at `marked_at` is still believed at `now` (milliseconds): made in
+/// the last [`MARK_FRESH_MS`]. One dated after `now` (the clock was set back since) is not:
+/// it would hold every sign-in until the clock caught up.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn mark_is_fresh(marked_at: f64, now: f64) -> bool {
+    marked_at <= now && now - marked_at < MARK_FRESH_MS
+}
+
+/// Whether some tab (this one included) has marked a request of `mark`'s kind on the wire,
+/// and believed ([`mark_is_fresh`]). Marks no longer believed are removed as they are read,
+/// so the ones tabs leave behind (closed mid-request, a clock set back) do not pile up. Off
+/// the web there is one window: never.
 fn marked(mark: Mark) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -152,15 +162,25 @@ fn marked(mark: Mark) -> bool {
         };
         let now = js_sys::Date::now();
         let len = storage.length().unwrap_or(0);
-        (0..len).filter_map(|i| storage.key(i).ok().flatten()).any(|key| {
-            key.starts_with(prefix(mark))
-                && storage
-                    .get_item(&key)
-                    .ok()
-                    .flatten()
-                    .and_then(|t| t.parse::<f64>().ok())
-                    .is_some_and(|t| now - t < MARK_FRESH_MS)
-        })
+        let keys: Vec<String> = (0..len)
+            .filter_map(|i| storage.key(i).ok().flatten())
+            .filter(|key| key.starts_with(prefix(mark)))
+            .collect();
+        let mut any = false;
+        for key in keys {
+            let fresh = storage
+                .get_item(&key)
+                .ok()
+                .flatten()
+                .and_then(|t| t.parse::<f64>().ok())
+                .is_some_and(|t| mark_is_fresh(t, now));
+            if fresh {
+                any = true;
+            } else {
+                let _ = storage.remove_item(&key);
+            }
+        }
+        any
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -426,6 +446,16 @@ mod tests {
         assert_eq!(delay_ms(4), 32_000);
         assert_eq!(delay_ms(5), 60_000);
         assert_eq!(delay_ms(40), 60_000);
+    }
+
+    #[test]
+    fn a_mark_is_believed_for_a_while_and_never_from_the_future() {
+        let now = 1_000_000.0;
+        assert!(mark_is_fresh(now, now));
+        assert!(mark_is_fresh(now - 14_999.0, now));
+        assert!(!mark_is_fresh(now - 15_000.0, now), "too old: the tab went away");
+        assert!(!mark_is_fresh(now + 1.0, now), "dated ahead: the clock was set back");
+        assert!(!mark_is_fresh(now + 3_600_000.0, now));
     }
 
     #[test]
