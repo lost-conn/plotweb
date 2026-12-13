@@ -34,17 +34,22 @@ pub fn login_page() -> NodeHandle {
             password: p,
             remember_me: remember_me.get(),
         };
-        api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
-            match result {
-                Ok(user) => {
-                    crate::account::set_user(store, Some(user));
-                    router::navigate(Route::Dashboard);
+        // Never beside a sign-out on the wire (in any tab): its late answer would remove
+        // the new session's cookie (`logout`).
+        crate::logout::when_clear_to_sign_in(store, move || {
+            api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |result| {
+                crate::logout::sign_in_answered();
+                match result {
+                    Ok(user) => {
+                        crate::account::set_user(store, Some(user));
+                        router::navigate(Route::Dashboard);
+                    }
+                    Err(e) => {
+                        error.set(Some(e.message));
+                    }
                 }
-                Err(e) => {
-                    error.set(Some(e.message));
-                }
-            }
-            submitting.set(false);
+                submitting.set(false);
+            });
         });
     };
 

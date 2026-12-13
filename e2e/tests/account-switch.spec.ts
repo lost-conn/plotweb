@@ -1,4 +1,4 @@
-import { test, expect, APIRequestContext, Browser, Page, WebSocket, request } from "@playwright/test";
+import { test, expect, APIRequestContext, Browser, BrowserContext, Page, WebSocket, request } from "@playwright/test";
 import {
   addChapter,
   createBook,
@@ -450,6 +450,77 @@ test("a second click on sign out sends no second sign-out, so the notice always 
   await expect
     .poll(async () => ((await sessionStatus(page)) === 401) === ((await banner.count()) === 0), { timeout: 15_000 })
     .toBe(true);
+});
+
+/**
+ * The first sign-out never reaches the server; the one sent again does (Alice's session
+ * ends there) but its answer, which removes the session cookie, is slow. Returns once that
+ * one is on its way.
+ */
+async function lateSignOut(routes: Page | BrowserContext, holdMs: number): Promise<() => number> {
+  let sent = 0;
+  await routes.route(/\/api\/auth\/logout/, async (route) => {
+    const n = ++sent;
+    if (n === 1) return route.abort();
+    if (n === 2) {
+      const response = await route.fetch();
+      await new Promise((resolve) => setTimeout(resolve, holdMs));
+      return route.fulfill({ response });
+    }
+    return route.continue();
+  });
+  return () => sent;
+}
+
+/** Sign in on the login page `page` is on, in the app, and wait until it is through. */
+async function signInPatiently(page: Page, creds: Creds) {
+  await page.locator("input[placeholder='Your username']").fill(creds.username);
+  await page.locator("input[placeholder='Your password']").fill(creds.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText(creds.username, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+}
+
+test("a sign-out answered after the next sign-in does not sign the new account out", async ({ page, browser, baseURL }) => {
+  test.setTimeout(90_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await registerNewUser(page, uniqueUser("alice"));
+  const sent = await lateSignOut(page, 4000);
+  await signOut(page);
+  // Sent again on its own; Bob signs in while its answer is on the way.
+  await expect.poll(sent, { timeout: 15_000 }).toBe(2);
+  await signInPatiently(page, bob);
+
+  // Still Bob, after the late answer and a reload.
+  await page.waitForTimeout(5000);
+  expect(await sessionStatus(page)).toBe(200);
+  await page.reload();
+  await expect(page.getByText(bob.username, { exact: false }).first()).toBeVisible({ timeout: 15_000 });
+  await expect(page).not.toHaveURL(/\/login/);
+});
+
+test("a sign-out on the wire in another tab does not sign out the account that signs in here", async ({
+  page,
+  context,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(90_000);
+  const bob = await someoneElse(browser, baseURL!);
+  await registerNewUser(page, uniqueUser("alice"));
+  const sent = await lateSignOut(context, 10_000);
+  await signOut(page);
+  await expect.poll(sent, { timeout: 15_000 }).toBe(2);
+
+  // Bob signs in in another tab while the first tab's sign-out is answered late.
+  const other = await context.newPage();
+  await other.goto("/login");
+  await signInPatiently(other, bob);
+
+  await page.waitForTimeout(11_000);
+  expect(await sessionStatus(other)).toBe(200);
+  await other.reload();
+  await expect(other.getByText(bob.username, { exact: false }).first()).toBeVisible({ timeout: 15_000 });
+  await expect(other).not.toHaveURL(/\/login/);
 });
 
 test("a request made before a sign-in and answered after it does not sign the new account out", async ({

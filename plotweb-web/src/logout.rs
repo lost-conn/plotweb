@@ -31,6 +31,17 @@
 //! A sign-in or registration in the meantime replaces the browser's session, so it settles
 //! the debt ([`settled_by_sign_in`]): sending it then would sign the new account out.
 //!
+//! **A sign-in waits for a sign-out on the wire** ([`when_clear_to_sign_in`]), in this tab
+//! or another. The answer to a sign-out that ended the old session removes the browser's
+//! session cookie, and a browser has one cookie jar: an answer that arrives after the
+//! sign-in would remove the *new* session's cookie and sign that account out. So a sign-in
+//! waits for this tab's sign-out on its way, and for another tab's (each tab marks the one
+//! it has on the wire under its own `localStorage` key, `SENDING_KEY`), sends one still
+//! owed first, and while it is on its way no tab sends one (`SIGNING_IN_KEY`). A mark older
+//! than [`MARK_FRESH_MS`] is taken as left by a tab that went away. The server drops the
+//! removal from any other answer to a request made under an old session
+//! (`auth::keep_session_cookie`).
+//!
 //! On the desktop app the session cookie lives in the app's own (in-memory) cookie jar, so
 //! a sign-out the server did not hear empties the jar instead: the session is left on the
 //! server with nobody holding it.
@@ -48,7 +59,26 @@ use crate::store::{AppStore, Route};
 #[cfg(target_arch = "wasm32")]
 const PENDING_KEY: &str = "plotweb_logout_pending";
 
+/// The `localStorage` keys (`{prefix}{tab}`, the time as value) a tab marks while a
+/// sign-out of its is on the wire: one per tab, so one tab's answer never unmarks another's.
+#[cfg(target_arch = "wasm32")]
+const SENDING_KEY: &str = "plotweb_logout_sending/";
+/// The same while a sign-in or registration of a tab's is on the wire.
+#[cfg(target_arch = "wasm32")]
+const SIGNING_IN_KEY: &str = "plotweb_signing_in/";
+/// How long another tab's mark is believed: a request it has had on the wire longer than
+/// this is taken as lost (the tab went away, or the request hangs).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const MARK_FRESH_MS: f64 = 15_000.0;
+/// How often a sign-in waiting for another tab's sign-out looks again.
+const WAIT_STEP_MS: u32 = 200;
+
 thread_local! {
+    /// A sign-in or registration of this tab's is on the wire.
+    static SIGNING_IN: Cell<bool> = const { Cell::new(false) };
+    /// This tab's own name in the marks.
+    #[cfg(target_arch = "wasm32")]
+    static TAB: String = format!("{:016x}", (js_sys::Math::random() * 2f64.powi(53)) as u64);
     /// Off the web (and in tests): whether a sign-out is owed.
     static PENDING: Cell<bool> = const { Cell::new(false) };
     /// A sign-out is on its way to the server: another is not sent beside it.
@@ -86,6 +116,65 @@ pub(crate) fn pending() -> bool {
     }
 }
 
+/// Which tab-shared mark.
+#[derive(Clone, Copy)]
+enum Mark {
+    Sending,
+    SigningIn,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prefix(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Sending => SENDING_KEY,
+        Mark::SigningIn => SIGNING_IN_KEY,
+    }
+}
+
+/// Mark (or unmark) for every tab that this tab has a request of `mark`'s kind on the wire.
+fn set_mark(mark: Mark, on: bool) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = crate::platform::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let key = TAB.with(|tab| format!("{}{tab}", prefix(mark)));
+        let _ = if on { storage.set_item(&key, &js_sys::Date::now().to_string()) } else { storage.remove_item(&key) };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (mark, on);
+}
+
+/// Whether some tab (this one included) has marked a request of `mark`'s kind on the wire
+/// within [`MARK_FRESH_MS`]. Off the web there is one window: never.
+fn marked(mark: Mark) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(storage) = crate::platform::window().and_then(|w| w.local_storage().ok().flatten()) else {
+            return false;
+        };
+        let now = js_sys::Date::now();
+        let len = storage.length().unwrap_or(0);
+        (0..len).filter_map(|i| storage.key(i).ok().flatten()).any(|key| {
+            key.starts_with(prefix(mark))
+                && storage
+                    .get_item(&key)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.parse::<f64>().ok())
+                    .is_some_and(|t| now - t < MARK_FRESH_MS)
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = mark;
+        false
+    }
+}
+
+/// A sign-in is on the wire, in this tab or another: no sign-out may be sent now (its
+/// answer could arrive after the sign-in's and remove the new session's cookie).
+fn signing_in() -> bool {
+    SIGNING_IN.with(Cell::get) || marked(Mark::SigningIn)
+}
+
 fn set_pending(owed: bool) {
     #[cfg(target_arch = "wasm32")]
     if let Some(storage) = crate::platform::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -102,8 +191,10 @@ fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
     if SENDING.with(|s| s.replace(true)) {
         return;
     }
+    set_mark(Mark::Sending, true);
     api::post::<_, serde_json::Value>("/api/auth/logout", &serde_json::json!({}), move |result| {
         SENDING.with(|s| s.set(false));
+        set_mark(Mark::Sending, false);
         let ended = session_ended(&result);
         if ended {
             set_pending(false);
@@ -187,6 +278,11 @@ pub(crate) fn try_now(store: AppStore) {
     if !pending() {
         return;
     }
+    if signing_in() {
+        // A sign-in on its way settles it, or fails and the timer tries again.
+        schedule_retry(store);
+        return;
+    }
     send(store, move |ended| {
         if ended {
             log::info!("sign-out: the server has ended the session");
@@ -203,6 +299,10 @@ pub(crate) fn try_now(store: AppStore) {
 pub(crate) fn before_reconnect(store: AppStore, then: impl FnOnce() + 'static) {
     if !pending() {
         then();
+        return;
+    }
+    if signing_in() {
+        schedule_retry(store);
         return;
     }
     send(store, move |ended| {
@@ -242,6 +342,13 @@ pub(crate) fn install(store: AppStore) {
 /// owed sign-out is sent first, and while it cannot be, nobody is (no session is trusted
 /// until the server has ended the one that was signed out of).
 pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plotweb_common::User>) {
+    if pending() && signing_in() {
+        // Another tab is signing in: its sign-in settles what is owed. Ask once it has.
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(WAIT_STEP_MS, move || check_session(store, on_done))
+        });
+        return;
+    }
     if !pending() {
         api::get::<plotweb_common::User>("/api/auth/me", on_done);
         return;
@@ -254,6 +361,41 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
             on_done(Err(ApiError { status: 0, message: "signed out on this device".into() }));
         }
     });
+}
+
+/// Run `post`, the sign-in or registration request, once no sign-out is on the wire: this
+/// tab's on its way is waited for, another tab's (its mark) too, and one still owed is
+/// sent first (whatever its answer, the sign-in follows). Until [`sign_in_answered`], no
+/// tab sends a sign-out. See the module's notes.
+pub(crate) fn when_clear_to_sign_in(store: AppStore, post: impl FnOnce() + 'static) {
+    clear_then(store, Box::new(post), false);
+}
+
+fn clear_then(store: AppStore, post: Box<dyn FnOnce()>, tried: bool) {
+    if SENDING.with(Cell::get) {
+        WAITERS.with(|w| w.borrow_mut().push(Box::new(move |_| clear_then(store, post, tried))));
+        return;
+    }
+    if marked(Mark::Sending) {
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(WAIT_STEP_MS, move || clear_then(store, post, tried))
+        });
+        return;
+    }
+    if pending() && !tried {
+        send(store, move |_| clear_then(store, post, true));
+        return;
+    }
+    cancel_retry();
+    SIGNING_IN.with(|s| s.set(true));
+    set_mark(Mark::SigningIn, true);
+    post();
+}
+
+/// The sign-in or registration has been answered, whatever the answer.
+pub(crate) fn sign_in_answered() {
+    SIGNING_IN.with(|s| s.set(false));
+    set_mark(Mark::SigningIn, false);
 }
 
 /// A sign-in or registration replaced the browser's session: nothing is owed any more.
