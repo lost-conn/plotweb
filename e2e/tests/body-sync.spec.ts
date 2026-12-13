@@ -170,5 +170,11 @@ test("body sync: a copy kept aside when the server's is taken is announced at on
   await page.getByRole("button", { name: /View .*Chapter One/ }).click();
   await expect(page.getByText("Kept on this device")).toBeVisible();
   await expect(page.getByText(/Only here\./).last()).toBeVisible();
+
+  // After a reload, with no book open, it is still called by its chapter's title (P7d
+  // review round 2), not by an id.
+  await page.goto("/");
+  await expect(banner).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: 'View chapter "Chapter One"' })).toBeVisible();
   await page.context().close();
 });

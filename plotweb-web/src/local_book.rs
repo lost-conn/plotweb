@@ -552,6 +552,19 @@ pub(crate) fn node_of_body(doc_id: &str) -> Option<String> {
     })
 }
 
+/// The title of the open book's chapter or note whose body is `doc_id`, if it has one: what
+/// a rescued copy of that body is called, after a reload too (P7d review round 2).
+pub(crate) fn title_of_body(doc_id: &str) -> Option<String> {
+    let book = open_book_id()?;
+    let node = node_of_body(doc_id).or_else(|| {
+        ["chapter:", "note:"].iter().find_map(|prefix| doc_id.strip_prefix(prefix)).map(str::to_string)
+    })?;
+    crate::local_project::node_title(&book, &node)
+        .or_else(|| view_store()?.chapters.get().iter().find(|c| c.id == node).map(|c| c.title.clone()))
+        .or_else(|| view_store()?.notes.get().iter().find(|n| n.id == node).map(|n| n.title.clone()))
+        .filter(|title| !title.is_empty())
+}
+
 /// Whether the open project still reads as a flat book (`plotweb_crdt::project::check_legacy`):
 /// what the legacy replay needs to carry `book:` work into it. `None`: not open.
 pub(crate) fn project_is_flat(book_id: &str) -> Option<bool> {

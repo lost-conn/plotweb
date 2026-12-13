@@ -1175,7 +1175,7 @@ pub(crate) async fn preserve_local_copy_in(
             .put(&format!("{base}/delta/{seq:010}"), delta)
             .await?;
     }
-    tag_rescue(backend, &base).await?;
+    tag_rescue(backend, doc_id, &base).await?;
     // Written last: the snapshot's presence is what marks the rescue complete.
     backend.put(&format!("{base}/snapshot"), &doc.snapshot).await?;
     log::warn!(
@@ -1241,7 +1241,7 @@ pub(crate) async fn preserve_local_bytes_in(
     }
     let slot = next_rescue_slot(backend, doc_id).await?;
     let base = format!("{}{slot}", rescue_prefix(doc_id));
-    tag_rescue(backend, &base).await?;
+    tag_rescue(backend, doc_id, &base).await?;
     backend.put(&format!("{base}/snapshot"), bytes).await?;
     log::warn!("local-first: {doc_id}: kept a copy of this device's document as {slot}");
     Ok(true)
@@ -1252,13 +1252,34 @@ fn rescue_account_key(base: &str) -> String {
     format!("{base}/account")
 }
 
-/// Record, beside the rescue at `base`, the account signed in now. Before the snapshot that
-/// completes the rescue, so a complete one always says whose it is (when anyone's).
-async fn tag_rescue(backend: &Rc<dyn Store>, base: &str) -> StorageResult<()> {
+/// Where a rescued body records the title its chapter or note had when it was kept.
+fn rescue_title_key(base: &str) -> String {
+    format!("{base}/title")
+}
+
+/// Record, beside the rescue of `doc_id` at `base`, the account signed in now, and the
+/// title of the chapter or note the body is (the banner names it after a reload too). Before
+/// the snapshot that completes the rescue, so a complete one always says whose it is (when
+/// anyone's).
+async fn tag_rescue(backend: &Rc<dyn Store>, doc_id: &str, base: &str) -> StorageResult<()> {
     if let Some(account) = crate::account::current() {
         backend.put(&rescue_account_key(base), account.as_bytes()).await?;
     }
+    if let Some(title) = crate::local_book::title_of_body(doc_id) {
+        backend.put(&rescue_title_key(base), title.as_bytes()).await?;
+    }
     Ok(())
+}
+
+thread_local! {
+    /// The titles the listed rescues recorded, by `(doc_id, slot)` ([`rescue_title`]).
+    static RESCUE_TITLES: RefCell<HashMap<(String, String), String>> = RefCell::new(HashMap::new());
+}
+
+/// The title the chapter or note had when this rescued copy of its body was kept, if it
+/// recorded one (it is listed: [`announce_rescues`]).
+pub(crate) fn rescue_title(doc_id: &str, slot: &str) -> Option<String> {
+    RESCUE_TITLES.with(|t| t.borrow().get(&(doc_id.to_string(), slot.to_string())).cloned())
 }
 
 /// The rescued copies `account` may see (`None`: nobody is signed in): its own, and those
@@ -1287,6 +1308,10 @@ pub(crate) async fn rescued_copies_of_in(
             && Some(String::from_utf8_lossy(&owner).as_ref()) != account
         {
             continue;
+        }
+        if let Some(title) = backend.get(&rescue_title_key(&base)).await? {
+            let title = String::from_utf8_lossy(&title).into_owned();
+            RESCUE_TITLES.with(|t| t.borrow_mut().insert((doc_id.clone(), slot.clone()), title));
         }
         shown.push((doc_id, slot));
     }
