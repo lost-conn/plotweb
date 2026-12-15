@@ -515,3 +515,63 @@ fn native_value<T>(
 ) -> Result<T, NativeError> {
     apply(p, op)
 }
+
+/// The server's re-derivation of a note's link index from its body text: the very index
+/// a device's save writes, on notes only, written only where it differs.
+#[test]
+fn reindex_body_derives_a_notes_index_exactly_as_a_save_does() {
+    let text = "<p>@Castle and @Three</p>";
+    let mut saved = flat_project();
+    native(&mut saved, |p| set_note_links(p, "n2", text)).unwrap();
+
+    let mut p = flat_project();
+    let body = p.tree().record("n2").unwrap().body.clone().expect("n2 has a body");
+    let mut seen = Vec::new();
+    native(&mut p, |p| {
+        seen = reindex_body(p, &body, text)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    let links = |p: &Project, id: &str| p.tree().record(id).unwrap().facets.links.clone();
+    assert_eq!(links(&p, "n2"), links(&saved, "n2"));
+    let edges = links(&p, "n2").expect("an index");
+    assert!(edges.mentions.iter().any(|e| e.points_at(plotweb_common::LinkTarget::Chapter, "c3")), "{edges:?}");
+    assert_eq!(legacy_view(&p), legacy_view(&saved));
+
+    // In step already: nothing is written.
+    let heads = p.doc_mut().get_heads();
+    native(&mut p, |p| reindex_body(p, &body, text).map(|_| ())).unwrap();
+    assert_eq!(p.doc_mut().get_heads(), heads, "an index in step is not written again");
+
+    // A chapter's prose is never scanned: an included node has no index to derive.
+    let chapter = p.tree().record("c1").unwrap().body.clone().expect("c1 has a body");
+    native(&mut p, |p| {
+        assert!(reindex_body(p, &chapter, "<p>@Castle</p>")?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(links(&p, "c1"), None);
+    assert!(!note_bodies(&p.tree()).contains(&chapter));
+    assert!(note_bodies(&p.tree()).contains(&body));
+
+    // Nor is a node with a role, which opens in the chapter editor even where it does
+    // not count; and only `links` ever moves.
+    native(&mut p, |p| {
+        p.set_fields(&NodeId::from("n4"), |r| r.role = Some(plotweb_common::tree::Role("Scene".into())))?;
+        Ok(())
+    })
+    .unwrap();
+    let n4 = p.tree().record("n4").unwrap().clone();
+    assert!(!edits_as_note(&p.tree(), "n4"));
+    native(&mut p, |p| {
+        assert!(reindex_body(p, n4.body.as_deref().unwrap(), "<p>@Castle</p>")?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(p.tree().record("n4").unwrap(), &n4);
+
+    // An emptied body clears the index, as a save does.
+    native(&mut p, |p| reindex_body(p, &body, "<p>no sigils left</p>").map(|_| ())).unwrap();
+    assert_eq!(links(&p, "n2"), None);
+}

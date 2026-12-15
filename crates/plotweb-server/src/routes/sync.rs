@@ -550,6 +550,11 @@ pub async fn apply_body_update(
         Ok(Ok(changed)) => {
             if changed {
                 note_canonical_change(&state, &book_id, &doc_id);
+                // A note's text moved: its link index is derived again once it is quiet,
+                // in case the device that wrote it never delivers its own (`note_index`).
+                // Only marked here; the work runs on its own task, under the project
+                // lock, never inside this request's hold of the body's.
+                state.note_index.mark(&book_id, &doc_id);
             }
             StatusCode::OK.into_response()
         }

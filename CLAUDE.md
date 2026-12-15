@@ -168,6 +168,16 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   top-level node refuses text 409). A server-made note body is always `note:{id}`. Flat parity:
   `tests/native.rs`. `check_push` also refuses a node with two bodies, a renamed or removed
   body, and a new body not named after its node.
+- **A note's link index is derived again on the server** (`src/note_index.rs`): the index
+  lives in the project, the text in its body document, and a device that stored the text but
+  not the index (a reload within its save's delay) used to leave every device without the
+  note's edges until its next edit. A synced body update marks the body; once quiet
+  (`note_index::QUIET`, 5 s, longer than a device's save plus push) a background pass reads
+  its canonical text and runs `native::reindex_body` (the device's own derivation,
+  `set_note_links`) under the project lock via `projects::edit_native`, writing `links` only,
+  only where it differs, only on nodes the note editor writes (`native::edits_as_note`, which
+  the client's `binder_model::opens_of` also asks), only for this book's bodies, no
+  checkpoint. Tests: `tests/note_index.rs`, e2e `notes-sigils.spec.ts`.
 - **Binder switch (P7a; on for every book since P7d; `src/binder.rs`)**:
   `AppState::is_binder_book` = project-backed, not switched `off`, and covered by a
   **pre-binder backup** (`{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`; P4's

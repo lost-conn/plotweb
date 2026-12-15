@@ -219,6 +219,73 @@ test("a chapter shows which notes say it dramatises them", async ({ page }) => {
   await expect(page.locator(".note-editor-topbar-left")).toContainText("The siege");
 });
 
+test("a reload straight after leaving the note still shows what it dramatises", async ({ page }) => {
+  // The shape this spec used to have, and the one that failed on a busy machine: the
+  // reload comes before the note's index has reached this device's storage or the
+  // server (it is written by the note's save, into the project, and pushed after a
+  // delay), while the text itself was saved at every keystroke and has synced. The
+  // server derives the index again from that text (`note_index`), so the strip appears
+  // after all; on a quiet machine this device's own stored index shows it at once.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  await page.goto(`/book/${bookId}`);
+
+  await openChapter(page, "Three Doors");
+  // Long enough for the server's quiet period and this device's next sync poll.
+  await expect(page.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], {
+    timeout: 60_000,
+  });
+});
+
+test("a device that never got the note's index still sees what it dramatises", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  // The same loss made certain: this device's project never reaches the server once the
+  // sigil is typed, so the note's index exists only here. Its text syncs on its own.
+  // Another device must still be told which notes point at the chapter.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  const chapterId = await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/project:"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  // The text has reached the server; the index has not been sent.
+  await expect
+    .poll(async () => (await serverNotes(page, bookId, ["The siege"]))[0].content ?? "", { timeout: 30_000 })
+    .toContain("@Three-Doors");
+
+  const other = await browser.newContext({ baseURL });
+  await other.addCookies(await page.context().cookies());
+  const second = await other.newPage();
+  await second.goto(`/book/${bookId}`);
+  await openChapter(second, "Three Doors");
+  await expect(second.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], {
+    timeout: 60_000,
+  });
+  // Derived on the server, from the text: the edge names the chapter.
+  expect(JSON.stringify((await serverNotes(page, bookId, ["The siege"]))[0].links ?? {})).toContain(chapterId);
+  await other.close();
+});
+
 test("notes arriving mid-session do not disturb the chapter editor", async ({ page }) => {
   // The "Notes here" strip reads `store.notes` inside the chapter editor's render, so
   // it is fair to ask whether a notes list landing mid-sentence rebuilds the editor

@@ -525,6 +525,8 @@ pub async fn delete(
     // After the row: a checkpoint that was pending or being recorded must find the
     // book gone, or it would recreate the history just deleted.
     crate::checkpoint::delete_book_history(&state, &id).await;
+    // Its bodies' pending link-index work too: the book is gone (`note_index`).
+    state.note_index.forget(&id);
 
     // Once git is frozen the canonical documents are the book, so they go with it
     // (their copies are in the archive).
