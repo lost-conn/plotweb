@@ -406,3 +406,52 @@ async fn a_project_that_cannot_be_checked_is_a_500_never_a_404() {
     let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/{}", projects::doc_id(&book))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a read error, retryable");
 }
+
+/// Phase P, P8a: a scene card reaches the server by sync (no REST route writes one), and
+/// `check_push` refuses one naming no node or holding a value of the wrong shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_card_is_synced_and_a_bad_one_is_refused() {
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let (mut app, book, chapters, note) = project_book().await;
+    let mut device = fetch(&mut app, &book).await;
+    let patch = CardPatch {
+        pov: Some(Some(note.clone())),
+        cast_add: vec![note.clone()],
+        status: Some(Some("draft".into())),
+        synopsis: Some(Some("Two lines of plan.".into())),
+        ..CardPatch::default()
+    };
+    native::apply(&mut device, |p| card::set(p, &chapters[0], patch)).unwrap();
+    let (status, reply) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let stored = project.tree().record(&chapters[0]).unwrap().card.clone();
+    assert_eq!(stored.pov.as_ref().map(|n| n.as_str()), Some(note.as_str()));
+    assert_eq!(stored.synopsis.as_deref(), Some("Two lines of plan."));
+    // The book is as flat as it was: a card is not structure.
+    plotweb_crdt::project::check_legacy(&project).expect("still flat");
+
+    let one = chapters[0].clone();
+    assert_refused(&mut app, &book, "a POV naming no node", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "pov", "nobody").unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "a cast member that is not a node", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "cast:nobody", 1u64).unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "a cast order that is not an integer", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, format!("cast:{note}").as_str(), "first").unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "an over-long synopsis", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "synopsis", "x".repeat(2_001)).unwrap();
+    })
+    .await;
+}

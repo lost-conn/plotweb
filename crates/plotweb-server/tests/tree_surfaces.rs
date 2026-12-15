@@ -675,3 +675,139 @@ async fn the_root_keeps_its_body_and_the_one_the_version_named_is_kept() {
         Some(paragraph_doc("Front edited later.").as_str())
     );
 }
+
+// ── Phase P, P8a: a scene card never reaches a reader ────────────────────────
+
+/// Everything a reader can be shown of `book`: the export bytes in every format, the
+/// author's Preview (the book and each section's page), and a beta reader's live view
+/// (the book, each section, each section's page), plus the chapter list and the count.
+async fn what_readers_see(app: &mut TestApp, book: &str, link: &str, sections: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let md = export(app, book, "format=md").await;
+    out.push(("md".to_string(), String::from_utf8(md).unwrap()));
+    for format in ["docx", "epub", "html", "txt"] {
+        let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/export?format={format}")).await;
+        if status != StatusCode::OK {
+            continue;
+        }
+        let shown = match zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
+            Ok(_) => format!("{:?}", zip_entries(&bytes)),
+            Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+        };
+        out.push((format.to_string(), shown));
+    }
+    let mut urls = vec![
+        format!("/api/books/{book}/reader"),
+        format!("/api/beta/{link}"),
+        format!("/api/books/{book}/chapters"),
+        format!("/api/books/{book}/sections"),
+    ];
+    for s in sections {
+        urls.push(format!("/api/books/{book}/reader/pages/{s}"));
+        urls.push(format!("/api/beta/{link}/pages/{s}"));
+        urls.push(format!("/api/beta/{link}/chapters/{s}"));
+    }
+    for url in urls {
+        let r = app.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.json);
+        out.push((url, r.json.to_string()));
+    }
+    let r = app.get(&format!("/api/books/{book}")).await;
+    out.push(("word_count".to_string(), r.json["word_count"].to_string()));
+    out
+}
+
+async fn new_note(app: &mut TestApp, book: &str, title: &str) -> String {
+    let r = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": title })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    r.id()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_card_never_reaches_a_reader_nor_a_checkpoint() {
+    use plotweb_crdt::project::binder::{self, NewNode};
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let (mut app, book, chapters) = flat_book(true).await;
+    let ines = new_note(&mut app, &book, "Ines Varga").await;
+    let flats = new_note(&mut app, &book, "The Salt Flats").await;
+    let tamsin = new_note(&mut app, &book, "Tamsin Holt").await;
+    // A nested scene, so readers turn through composed pages, not one page a chapter.
+    edit_project(&app, &book, |p| {
+        native::apply(p, |p| binder::create(p, "s1", "Dawn", &chapters[0], 0, NewNode::Section)).unwrap();
+    });
+    write_body(&app, &book, "node:s1", &paragraph_doc("Ines recounts the stones."));
+    let link = beta_link(&mut app, &book).await;
+    let sections: Vec<String> = [chapters[0].as_str(), "s1", chapters[1].as_str(), chapters[2].as_str()]
+        .map(str::to_string)
+        .to_vec();
+
+    let before = what_readers_see(&mut app, &book, &link, &sections).await;
+    let cp = record(&app, &book).await;
+    let flat_before = view(&app, &book).is_flat();
+
+    // Every card field on every section, chapters and the scene.
+    edit_project(&app, &book, |p| {
+        for id in &sections {
+            let patch = CardPatch {
+                pov: Some(Some(ines.clone())),
+                setting: Some(Some(flats.clone())),
+                cast_add: vec![tamsin.clone(), ines.clone()],
+                status: Some(Some("draft".into())),
+                synopsis: Some(Some("Ines recounts the marker stones and finds two missing.".into())),
+                span: Some(Some(plotweb_common::TimeSpan::at(plotweb_common::TimePoint::base_unit(14)))),
+                relative: Some(Some(plotweb_common::RelativeTime {
+                    relation: plotweb_common::TimeRelation::After,
+                    note_id: tamsin.clone(),
+                })),
+                ..CardPatch::default()
+            };
+            native::apply(p, |p| card::set(p, id, patch)).unwrap();
+        }
+    });
+    let v = view(&app, &book);
+    assert!(sections.iter().all(|s| !v.record(s).unwrap().card.is_empty()), "the cards are stored");
+
+    let after = what_readers_see(&mut app, &book, &link, &sections).await;
+    assert_eq!(before.len(), after.len());
+    for ((what, was), (_, now)) in before.iter().zip(&after) {
+        assert_eq!(now, was, "{what} changed with a scene card");
+    }
+    // No checkpoint for a card edit; the book's flatness is untouched.
+    let r = checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    assert_eq!(r, None, "a card edit is not a new version (the last one is {cp})");
+    assert_eq!(view(&app, &book).is_flat(), flat_before);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(plotweb_crdt::project::check_legacy(&project).is_ok(), flat_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_leaves_every_card_as_it_is() {
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let (mut app, book, chapters) = flat_book(true).await;
+    let ines = new_note(&mut app, &book, "Ines").await;
+    let cp = record(&app, &book).await;
+    edit_project(&app, &book, |p| {
+        let patch = CardPatch {
+            pov: Some(Some(ines.clone())),
+            synopsis: Some(Some("A line.".into())),
+            status: Some(Some("idea".into())),
+            ..CardPatch::default()
+        };
+        native::apply(p, |p| card::set(p, &chapters[1], patch)).unwrap();
+        // A chapter deleted after the version, which the restore brings back.
+        let patch = CardPatch { status: Some(Some("revised".into())), ..CardPatch::default() };
+        native::apply(p, |p| card::set(p, &chapters[2], patch)).unwrap();
+        p.delete_subtree(&NodeId::new(chapters[2].as_str())).unwrap();
+    });
+    let cards_before: Vec<_> = chapters.iter().map(|c| view(&app, &book).record(c).unwrap().card.clone()).collect();
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let now = view(&app, &book);
+    assert!(now.tree.is_live(&chapters[2]), "the restore brought the chapter back");
+    let cards_after: Vec<_> = chapters.iter().map(|c| now.record(c).unwrap().card.clone()).collect();
+    assert_eq!(cards_after, cards_before, "a restore leaves every card as it is");
+}
