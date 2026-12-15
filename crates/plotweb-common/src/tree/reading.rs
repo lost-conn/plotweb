@@ -8,7 +8,7 @@
 //! exactly as the chapter list always did.
 //!
 //! [`agent_may`] is the rule the MCP tools enforce: an agent may organise notes, but
-//! nothing inside a manuscript that a reader would see.
+//! nothing inside a manuscript that a reader would see, and no scene card (P8).
 
 use std::fmt;
 
@@ -110,8 +110,11 @@ pub enum AgentEdit<'a> {
     SetExcluded { node: &'a str },
     /// A move under `parent` (a node id or [`NOTES_ROOT`]), at any position.
     Move { node: &'a str, parent: &'a str },
-    /// Colour, timeline facets, pin: planning data, never prose.
+    /// Colour, timeline facets, pin: planning data, never prose. Refused on a node with
+    /// a role (P8): there `span` and `relative` are its scene card's *When*.
     SetFacets { node: &'a str },
+    /// Any field of a scene card (P8, decision Q7 (a)): refused on every node.
+    SetCard { node: &'a str },
 }
 
 /// Why [`agent_may`] refused.
@@ -126,6 +129,8 @@ pub enum AgentRefusal {
     ChangesManuscript(String),
     /// Excluding or including is the author's call, wherever the node is.
     Exclusion(String),
+    /// A scene card (and a scene's time, its *When*) is the author's plan (P8).
+    Card(String),
 }
 
 impl fmt::Display for AgentRefusal {
@@ -144,6 +149,10 @@ impl fmt::Display for AgentRefusal {
                 f,
                 "only the author decides whether {id} counts as part of the manuscript"
             ),
+            AgentRefusal::Card(id) => write!(
+                f,
+                "{id} is a scene: its card and its time are the author's plan; suggest a change in a review comment"
+            ),
         }
     }
 }
@@ -156,11 +165,14 @@ impl std::error::Error for AgentRefusal {}
 /// - rename, write the body of, or move an **included** node (a moved chapter is a
 ///   reordered manuscript, which no tool may do);
 /// - move or create a node so that it **becomes** included (prose by the back door);
-/// - toggle `excluded` on anything.
+/// - toggle `excluded` on anything;
+/// - write a scene card, on any node (P8, decision Q7 (a): read only), or set the facets
+///   of a node with a role, whose `span`/`relative` are its card's *When*.
 ///
 /// Everything else is allowed: notes outside every manuscript (and nodes a manuscript
 /// holds but excludes, such as chapter-local notes) can be created, renamed, moved and
-/// given facets as before, and facets are planning data even on an included node.
+/// given facets as before, and facets are planning data even on an included node
+/// without a role.
 /// Validity of the move itself (cycles, the trash) is [`super::validate_move`]'s job.
 pub fn agent_may(tree: &Tree, edit: AgentEdit<'_>) -> Result<(), AgentRefusal> {
     let known = |id: &str| {
@@ -213,6 +225,16 @@ pub fn agent_may(tree: &Tree, edit: AgentEdit<'_>) -> Result<(), AgentRefusal> {
             }
             Ok(())
         }
-        AgentEdit::SetFacets { node } => known(node),
+        AgentEdit::SetFacets { node } => {
+            known(node)?;
+            if super::cards::has_card(tree, node) {
+                return Err(AgentRefusal::Card(node.to_string()));
+            }
+            Ok(())
+        }
+        AgentEdit::SetCard { node } => {
+            known(node)?;
+            Err(AgentRefusal::Card(node.to_string()))
+        }
     }
 }

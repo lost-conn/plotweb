@@ -1,0 +1,208 @@
+use super::*;
+use crate::tree::{
+    AgentEdit, AgentRefusal, Loc, MANUSCRIPTS_ROOT, NOTES_ROOT, NodeRecord, PosKey, Role, Stamp,
+    TRASH_ROOT, agent_may, materialize,
+};
+use crate::{RelativeTime, TimePoint, TimeSpan};
+
+fn loc(parent: &str, pos: &str) -> Loc {
+    Loc {
+        parent: parent.into(),
+        pos: PosKey::parse(pos).unwrap(),
+        stamp: Stamp { counter: 1, actor: "seed".into() },
+        prev: None,
+    }
+}
+
+fn manuscript(id: &str, pos: &str) -> NodeRecord {
+    let mut r = NodeRecord::new(id, Kind::Manuscript);
+    r.title = id.to_uppercase();
+    r.loc = Some(loc(MANUSCRIPTS_ROOT, pos));
+    r
+}
+
+fn note(id: &str, parent: &str, pos: &str) -> NodeRecord {
+    let mut r = NodeRecord::new(id, Kind::Node);
+    r.title = id.to_uppercase();
+    r.loc = Some(loc(parent, pos));
+    r
+}
+
+fn scene(id: &str, parent: &str, pos: &str) -> NodeRecord {
+    let mut r = note(id, parent, pos);
+    r.role = Some(Role("Scene".into()));
+    r
+}
+
+fn with_pov(mut r: NodeRecord, pov: &str) -> NodeRecord {
+    r.card.pov = Some(pov.into());
+    r
+}
+
+fn with_cast(mut r: NodeRecord, member: &str, order: u64) -> NodeRecord {
+    r.card.cast.insert(member.into(), order);
+    r
+}
+
+fn ids(list: &[NodeId]) -> Vec<&str> {
+    list.iter().map(NodeId::as_str).collect()
+}
+
+/// Two manuscripts and the notes "ines" (a character) and "flats" (a place):
+///
+/// ```text
+/// road            manuscript (first)
+///   ch1           chapter, POV ines
+///     s1          scene, ines in the cast
+///     s2          scene, excluded, POV ines
+///   ch2           chapter, setting flats, ines in the cast
+/// tide            manuscript (second)
+///   t1            chapter, POV ines
+/// notes:  ines, flats, cut (a cut scene, POV ines), plain (a note naming nobody)
+/// trash:  gone (a scene, POV ines)
+/// ```
+fn book() -> Tree {
+    let mut ch1 = with_pov(scene("ch1", "road", "V"), "ines");
+    ch1.role = Some(Role("Chapter".into()));
+    let mut s2 = with_pov(scene("s2", "ch1", "W"), "ines");
+    s2.excluded = true;
+    let mut ch2 = with_cast(scene("ch2", "road", "W"), "ines", 9);
+    ch2.card.setting = Some("flats".into());
+    let mut gone = with_pov(scene("gone", TRASH_ROOT, "V"), "ines");
+    gone.took = Some([NodeId::from("gone")].into());
+    materialize(vec![
+        manuscript("road", "V"),
+        manuscript("tide", "W"),
+        ch1,
+        with_cast(scene("s1", "ch1", "V"), "ines", 4),
+        s2,
+        ch2,
+        with_pov(scene("t1", "tide", "V"), "ines"),
+        note("ines", NOTES_ROOT, "V"),
+        note("flats", NOTES_ROOT, "W"),
+        with_pov(scene("cut", NOTES_ROOT, "X"), "ines"),
+        note("plain", NOTES_ROOT, "Y"),
+        gone,
+    ])
+}
+
+#[test]
+fn appears_in_groups_by_manuscript_in_reading_order_then_cut_scenes() {
+    let tree = book();
+    let found = appears_in(&tree, "ines");
+    let got: Vec<(&str, Option<&str>, Appearance, bool)> = found
+        .entries
+        .iter()
+        .map(|a| (a.scene.as_str(), a.manuscript.as_ref().map(NodeId::as_str), a.how, a.unread))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ch1", Some("road"), Appearance::Pov, false),
+            ("s1", Some("road"), Appearance::With, false),
+            ("s2", Some("road"), Appearance::Pov, true),
+            ("ch2", Some("road"), Appearance::With, false),
+            ("t1", Some("tide"), Appearance::Pov, false),
+            ("cut", None, Appearance::Pov, true),
+        ],
+        "never the trash; excluded in place, cut scenes last"
+    );
+    // Counted: what a reader of a manuscript meets.
+    assert_eq!((found.scenes, found.pov), (4, 2));
+
+    let flats = appears_in(&tree, "flats");
+    assert_eq!(flats.entries.len(), 1);
+    assert_eq!(flats.entries[0].how, Appearance::Setting);
+    assert_eq!(appears_in(&tree, "plain"), AppearsIn::default());
+}
+
+#[test]
+fn a_note_named_twice_on_a_card_is_listed_once_as_the_first_of_pov_setting_with() {
+    let mut s = with_cast(with_pov(scene("s", "m", "V"), "x"), "x", 1);
+    s.card.setting = Some("x".into());
+    let tree = materialize(vec![manuscript("m", "V"), s, note("x", NOTES_ROOT, "V")]);
+    let found = appears_in(&tree, "x");
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.entries[0].how, Appearance::Pov);
+    assert_eq!((found.scenes, found.pov), (1, 1));
+    // A role-less node's stored card is not a card (Q1): it is listed nowhere.
+    let mut plain = with_pov(note("n", "m", "W"), "x");
+    plain.excluded = true;
+    let tree = materialize(vec![manuscript("m", "V"), plain, note("x", NOTES_ROOT, "V")]);
+    assert!(appears_in(&tree, "x").entries.is_empty());
+}
+
+#[test]
+fn cast_is_listed_in_the_order_it_was_added_then_by_title_then_id() {
+    let mut s = scene("s", "m", "V");
+    for (member, order) in [("zed", 3), ("amy", 7), ("bob", 3), ("old", u64::MAX)] {
+        s.card.cast.insert(member.into(), order);
+    }
+    let mut zed = note("zed", NOTES_ROOT, "V");
+    zed.title = "Able".into();
+    let tree = materialize(vec![manuscript("m", "V"), s, zed, note("bob", NOTES_ROOT, "W")]);
+    let card = &tree.record("s").unwrap().card;
+    // zed and bob tie on 3: by title ("Able" < "BOB"); an unreadable order sorts last.
+    assert_eq!(ids(&card.cast_in_order(&tree)), ["zed", "bob", "amy", "old"]);
+    assert!(!card.is_empty() && Card::default().is_empty());
+}
+
+#[test]
+fn which_nodes_have_a_card() {
+    let tree = book();
+    for id in ["ch1", "s1", "s2", "ch2", "t1", "cut", "gone"] {
+        assert!(has_card(&tree, id), "{id}");
+    }
+    for id in ["road", "ines", "plain", "nope"] {
+        assert!(!has_card(&tree, id), "{id}");
+    }
+}
+
+#[test]
+fn the_agent_may_not_write_a_card_nor_a_scenes_time() {
+    let tree = book();
+    for id in ["ch1", "s2", "cut", "gone"] {
+        assert_eq!(agent_may(&tree, AgentEdit::SetFacets { node: id }), Err(AgentRefusal::Card(id.into())));
+    }
+    for id in ["ch1", "ines", "plain"] {
+        assert_eq!(agent_may(&tree, AgentEdit::SetCard { node: id }), Err(AgentRefusal::Card(id.into())));
+    }
+    assert_eq!(agent_may(&tree, AgentEdit::SetFacets { node: "ines" }), Ok(()));
+}
+
+fn dated(mut r: NodeRecord, tick: i64) -> NodeRecord {
+    r.facets.span = Some(TimeSpan::at(TimePoint { tick, precision: 0 }));
+    r
+}
+
+#[test]
+fn scenes_during_an_event_are_listed_by_date_then_the_ones_placed_during_it() {
+    let during = |mut r: NodeRecord, event: &str| {
+        r.facets.relative = Some(RelativeTime { relation: TimeRelation::During, note_id: event.into() });
+        r
+    };
+    let mut excluded = dated(scene("ex", "m", "X"), 15);
+    excluded.excluded = true;
+    let tree = materialize(vec![
+        manuscript("m", "V"),
+        dated(scene("late", "m", "V"), 20),
+        dated(scene("early", "m", "W"), 10),
+        excluded,
+        dated(scene("outside", "m", "Y"), 99),
+        during(scene("vague", "m", "Z"), "siege"),
+        dated(note("siege", NOTES_ROOT, "V"), 10),
+        dated(scene("cut", NOTES_ROOT, "W"), 12),
+    ]);
+    assert_eq!(ids(&during_event(&tree, "siege", Some((10, 30)))), ["early", "late", "vague"]);
+    // Not drawn: only the scenes placed during it.
+    assert_eq!(ids(&during_event(&tree, "siege", None)), ["vague"]);
+}
+
+#[test]
+fn the_status_list_is_the_stored_one_or_the_starting_one() {
+    let keys = |l: Vec<Status>| l.into_iter().map(|s| s.key).collect::<Vec<_>>();
+    assert_eq!(keys(statuses_from_json(None)), ["idea", "draft", "revised"]);
+    assert_eq!(keys(statuses_from_json(Some("not json"))), ["idea", "draft", "revised"]);
+    let stored = r#"[{"key":"outline","label":"Outline"},{"key":"final","label":"Final"}]"#;
+    assert_eq!(keys(statuses_from_json(Some(stored))), ["outline", "final"]);
+}
