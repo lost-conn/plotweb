@@ -2054,7 +2054,7 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             prop_assert_eq!(after.parent(&id), Some(&was_parent), "restored in place");
             Ok(())
         }
-        BinderOp::Card(n, gen) => {
+        BinderOp::Card(n, want) => {
             use plotweb_common::tree::cards;
             use plotweb_crdt::project::card::{self, CardPatch};
             let mut every: Vec<String> = tree.nodes().map(|n| n.record.id.0.clone()).collect();
@@ -2063,13 +2063,13 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             let choose = |t: &Option<Option<Index>>| t.as_ref().map(|t| t.as_ref().map(|i| i.get(&every).clone()));
             let keys = ["idea", "draft", "revised", "someday"];
             let patch = CardPatch {
-                pov: choose(&gen.pov),
-                setting: choose(&gen.setting),
-                cast_add: gen.add.iter().map(|i| i.get(&every).clone()).collect(),
-                cast_remove: gen.remove.iter().map(|i| i.get(&every).clone()).collect(),
-                status: gen.status.map(|k| k.map(|k| keys[k as usize].to_string())),
-                synopsis: gen.synopsis.clone(),
-                span: gen.span.clone(),
+                pov: choose(&want.pov),
+                setting: choose(&want.setting),
+                cast_add: want.add.iter().map(|i| i.get(&every).clone()).collect(),
+                cast_remove: want.remove.iter().map(|i| i.get(&every).clone()).collect(),
+                status: want.status.map(|k| k.map(|k| keys[k as usize].to_string())),
+                synopsis: want.synopsis.clone(),
+                span: want.span.clone(),
                 relative: None,
             };
             let note = |t: &str| t != id && native::is_note(&tree, t);
@@ -2359,13 +2359,15 @@ proptest! {
         want.sort();
         prop_assert_eq!(both, want);
         for d in [&da, &db] {
-            prop_assert_eq!(&d.tree().record("c1").unwrap().card, &card);
+            let t = d.tree();
+            prop_assert_eq!(&t.record("c1").unwrap().card, &card);
         }
         let chosen = [ta.clone(), tb.clone(), "third".to_string()][keep].clone();
         let writer = if by_b { &mut db } else { &mut da };
         native::apply(writer, |p| card::set(p, "c1", syn(&chosen))).unwrap();
         push(&mut server, &mut da)?;
         push(&mut server, &mut db)?;
+        push(&mut server, &mut da)?;
         for d in [&da, &db, &server] {
             let c = d.tree().record("c1").unwrap().card.clone();
             prop_assert_eq!(c.synopsis.as_deref(), Some(chosen.as_str()));

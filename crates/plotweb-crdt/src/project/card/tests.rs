@@ -377,7 +377,7 @@ fn a_push_naming_no_node_or_out_of_shape_is_refused() {
     assert_eq!(pushed(put("status", V::Str("x".repeat(33).into()))), Err(vec![value("status")]));
     // A brand-new node carrying a bad card is checked the same way.
     let r = pushed(|p, _| {
-        let mut r = NodeRecord::new("s9", plotweb_common::tree::Kind::Node);
+        let mut r = plotweb_common::tree::NodeRecord::new("s9", plotweb_common::tree::Kind::Node);
         r.body = Some("node:s9".into());
         r.card.pov = Some("nobody".into());
         p.create_at(r, &NodeId::from("c1"), 0).unwrap();
