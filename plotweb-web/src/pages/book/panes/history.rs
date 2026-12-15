@@ -238,9 +238,9 @@ fn render_history_commit(
                                         }
                                     },
                                 );
-                                // A binder book (P7c) also shows what a restore kept
+                                // A project (P7c) also shows what a restore kept
                                 // aside: the checkpoint taken just before it.
-                                if crate::local_book::is_binder(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
+                                if crate::local_book::is_project(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
                                     let cp = oid2.clone();
                                     api::get::<Vec<AsidePassage>>(
                                         &format!("/api/books/{}/history/{}/aside", bid2, oid2),
@@ -417,6 +417,10 @@ fn render_history_chapter_preview(
                             api::get::<Chapter>(
                                 &format!("/api/books/{}/history/{}/chapters/{}", bid, commit, ch_id),
                                 move |result| {
+                                // Closed, or the page left, meanwhile.
+                                if !preview_el.is_alive() {
+                                    return;
+                                }
                                 if let Ok(full_ch) = result {
                                     let html = crate::pages::editor_utils::sanitize_html(&crate::pages::editor_utils::content_to_display_html(&full_ch.content));
                                     // Setting `preview_content` queues the render of

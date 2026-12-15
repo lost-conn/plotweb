@@ -138,3 +138,43 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
   await deviceA.context().close();
   await deviceB.context().close();
 });
+
+/**
+ * When the server refuses this device's text (409) the editor takes the server's copy and
+ * keeps its own aside. P7d review: the banner that says so came only with the next reload.
+ */
+test("body sync: a copy kept aside when the server's is taken is announced at once", async ({ browser, baseURL }) => {
+  test.setTimeout(120_000);
+  const page = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Refused Novel");
+  await addChapter(page, "Chapter One");
+  const chapter = await serverChapterId(page, bookId, "Chapter One");
+  await openChapter(page, "Chapter One");
+  await typeInEditor(page, "The server has this.");
+  const onServer = async () =>
+    JSON.stringify(await (await page.request.get(`/api/books/${bookId}/chapters/${chapter}`)).json());
+  await expect.poll(onServer, { timeout: 30_000 }).toContain("The server has this.");
+  const banner = page.getByText("never reached the server");
+  await expect(banner).toHaveCount(0);
+
+  let refused = 0;
+  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
+    if (route.request().method() !== "POST" || refused > 0) return route.continue();
+    refused += 1;
+    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+  });
+  await typeInEditor(page, " Only here.");
+  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  await expect(banner).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: /View .*Chapter One/ }).click();
+  await expect(page.getByText("Kept on this device")).toBeVisible();
+  await expect(page.getByText(/Only here\./).last()).toBeVisible();
+
+  // After a reload, with no book open, it is still called by its chapter's title (P7d
+  // review round 2), not by an id.
+  await page.goto("/");
+  await expect(banner).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: 'View chapter "Chapter One"' })).toBeVisible();
+  await page.context().close();
+});

@@ -219,6 +219,15 @@ impl ServerBooks {
 // does change content (persist + re-project). So the seams are split.
 
 /// The signed-in account whose `user:` doc is open, if any.
+/// The tab was signed out, or into another account ([`crate::account`]): the open book
+/// list is closed (its sync stops with it) and an [`enter_user`] still on its way is
+/// abandoned. Nothing stored is touched.
+pub(crate) fn forget_account() {
+    USER.with(|u| *u.borrow_mut() = None);
+    SERVER.with(|s| *s.borrow_mut() = ServerBooks::default());
+    ENTERED.with(|e| e.set(e.get() + 1));
+}
+
 pub(crate) fn open_user_id() -> Option<String> {
     USER.with(|u| u.borrow().as_ref().map(|s| s.user_id.clone()))
 }
@@ -426,7 +435,7 @@ fn open_user(
     // The doc exists now, so it can be synced. No-op unless sync is enabled.
     crate::sync::register_user(&user_id, store);
 
-    spawn(drop_false_rescues(user_id, store));
+    spawn(drop_false_rescues(user_id));
 }
 
 /// Add every server book the local document has never heard of.
@@ -563,7 +572,7 @@ fn as_first_cached(doc: &mut AutoCommit, entry: &ObjId) -> Option<(String, Optio
 /// ([`install_server_user`] before it asked [`holds_own_work`]): each is a banner about
 /// lost work that says nothing the list on screen does not. One that does hold something,
 /// or does not load, stays.
-async fn drop_false_rescues(user_id: String, store: AppStore) {
+async fn drop_false_rescues(user_id: String) {
     let doc_id = format!("user:{user_id}");
     let copies = match crate::local_store::rescued_copies().await {
         Ok(copies) => copies,
@@ -595,10 +604,7 @@ async fn drop_false_rescues(user_id: String, store: AppStore) {
         }
     }
     if dropped {
-        match crate::local_store::rescued_copies().await {
-            Ok(found) => store.rescued.set(found),
-            Err(e) => log::warn!("local-first: could not re-list rescued copies: {e}"),
-        }
+        crate::local_store::announce_rescues().await;
     }
 }
 
@@ -732,8 +738,8 @@ fn ask_missing(ids: Vec<String>, store: AppStore) {
     });
 }
 
-/// The cards to show: the doc's cached `entries` in `updated_at` order (newest first, id
-/// tie-break), each overlaying its cached title / cover onto the fuller [`Book`] in
+/// The cards to show, newest first (`updated_at`, id tie-break): the doc's cached
+/// `entries`, each overlaying its cached title / cover onto the fuller [`Book`] in
 /// `current`. An entry with no such book is rendered from its cached fields alone, unless
 /// the server said that book does not exist ([`ServerBooks::hides`]); it stays in the
 /// document either way. Books in `current` the document has not caught up with follow.
@@ -750,7 +756,11 @@ fn shelf(entries: Vec<Entry>, current: Vec<Book>, server: &ServerBooks) -> Vec<B
         if let Some(mut b) = full {
             b.title = e.title;
             b.cover_image = e.cover_ref;
-            b.updated_at = e.updated_at;
+            // Only the server dates an edit, and nothing refreshes the cached date, so
+            // whichever is later is the fresher one (one format, so order is time order).
+            if e.updated_at > b.updated_at {
+                b.updated_at = e.updated_at;
+            }
             out.push(b);
         } else {
             // Cached-only (offline): render from the subset the doc holds.
@@ -1118,6 +1128,28 @@ mod tests {
 
     fn ids(books: &[Book]) -> Vec<&str> {
         books.iter().map(|b| b.id.as_str()).collect()
+    }
+
+    /// A book edited since its entry was cached shows, and sorts by, the server's date;
+    /// a list older than the entry never takes a card back in time.
+    #[test]
+    fn a_card_is_dated_by_the_later_of_the_server_and_the_cache() {
+        let doc = built(&[
+            book("old", "Idea Machine", "2026-08-01 10:00:00", None),
+            book("b2", "Music", "2026-11-23 04:19:17", None),
+        ]);
+        let rest = vec![
+            book("old", "Idea Machine", "2026-12-12 15:23:47", None),
+            book("b2", "Music", "2026-10-01 00:00:00", None),
+        ];
+        let server = ServerBooks::from_list(rest.clone());
+        let mut shown = rest;
+        // Again over its own result, as every later projection is.
+        for _ in 0..2 {
+            shown = shelf(sorted_entries(&doc), shown, &server);
+            let dates: Vec<_> = shown.iter().map(|b| (b.id.as_str(), b.updated_at.as_str())).collect();
+            assert_eq!(dates, [("old", "2026-12-12 15:23:47"), ("b2", "2026-11-23 04:19:17")]);
+        }
     }
 
     /// A deleted book's entry is asked about, held back meanwhile, and not shown once

@@ -7,7 +7,8 @@
 //! each edit is the matching operation of `plotweb_crdt::project::native` — **the very
 //! code the server's REST and MCP writes run** (P7a) — on this device's copy of the
 //! project, inside one Automerge change with the link relink ([`edit`]), then persisted
-//! and synced as before. The shadow `book:` view stays, read-only, for the old panes.
+//! and synced as before. The shadow `book:` view stays, read-only: the notes list, its
+//! filter, the timeline and Find read it.
 //!
 //! On a flat book (every book until the binder is switched on) each op produces exactly
 //! what the adapter produced, as every reader sees it (legacy view, REST, export, sync),
@@ -38,7 +39,7 @@
 //! `local_book::CONFLICT_NOTICE`. A project that has not loaded yet says so. Either way
 //! nothing is written and the view is put back.
 
-use plotweb_common::{Chapter, FontSettings};
+use plotweb_common::FontSettings;
 use plotweb_crdt::project::Project;
 use plotweb_crdt::project::native::{self, FacetPatch, MetaEdit, NativeError, NoteEdit};
 
@@ -49,6 +50,10 @@ use crate::local_store::BodyKind;
 pub(crate) const WAITING_NOTICE: &str = "This project has moved to a new format and has not finished loading on \
      this device; connect to the internet and reload before changing its chapters or notes.";
 
+/// What a change to a book that has no binder here says ([`local_book::can_edit`]).
+pub(crate) const READ_ONLY_NOTICE: &str = "This project can only be read here for now, so that change was not \
+     made.";
+
 /// Run `op` as one native write on the open project (see the module docs for what is
 /// said when it is not made). `Some` with the op's value if it was made (or had nothing
 /// to change); `None` if it was refused, or `book_id` is not open as a project.
@@ -58,6 +63,10 @@ pub(crate) fn edit<T>(book_id: &str, op: impl FnOnce(&mut Project) -> Result<T, 
         Native::NotOpen => None,
         Native::Waiting => {
             local_book::notice(WAITING_NOTICE);
+            None
+        }
+        Native::ReadOnly => {
+            local_book::notice(READ_ONLY_NOTICE);
             None
         }
         Native::Refused(NativeError::Refused(why)) => {
@@ -100,45 +109,10 @@ fn born_here(doc_id: String) {
 
 // ── Chapters ─────────────────────────────────────────────────────────────────
 
-/// A new chapter at the end of the manuscript, made on this device (no server round
-/// trip: its id is minted here, and the project carries it to the server). The row
-/// the page shows, if it was made.
-pub(crate) fn add_chapter(book_id: &str, title: &str) -> Option<Chapter> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let at = edit(book_id, |p| {
-        native::add_chapter(p, &id, title)?;
-        Ok(native::chapter_ids(p).len().saturating_sub(1))
-    })?;
-    born_here(format!("chapter:{id}"));
-    Some(Chapter {
-        id,
-        book_id: book_id.to_string(),
-        title: title.to_string(),
-        content: String::new(),
-        sort_order: at as i64,
-        word_count: 0,
-        created_at: String::new(),
-        updated_at: String::new(),
-    })
-}
-
+/// The chapter editor's title field. Nested and cut nodes open there too (P7c), so this
+/// is the node's title, whatever it is.
 pub(crate) fn rename_chapter(book_id: &str, id: &str, title: &str) -> bool {
-    // A binder book opens nested and cut nodes in the chapter editor too (P7c): their
-    // title is the node's.
-    if local_book::is_binder(book_id) && !local_book::with_open_project(book_id, |p| native::chapter_ids(p).iter().any(|c| c == id)).unwrap_or(false) {
-        return binder_rename(book_id, id, title);
-    }
-    edit(book_id, |p| native::rename_chapter(p, id, title)).is_some()
-}
-
-/// Drag a chapter to `index` in the list counted without it: one move of that chapter.
-pub(crate) fn move_chapter(book_id: &str, id: &str, index: usize) -> bool {
-    edit(book_id, |p| native::move_chapter(p, id, index)).is_some()
-}
-
-/// The chapter, and whatever is nested under it, to the project's trash.
-pub(crate) fn delete_chapter(book_id: &str, id: &str) -> bool {
-    edit(book_id, |p| native::delete_chapter(p, id)).is_some()
+    binder_rename(book_id, id, title)
 }
 
 // ── Notes ────────────────────────────────────────────────────────────────────
@@ -165,27 +139,13 @@ pub(crate) fn create_note(
     Some(id)
 }
 
-/// `id` under `parent` (`None`: the notes root) at `index`, counted in the list before
-/// it leaves its old place (the notes tree's drop zones).
-pub(crate) fn move_note(book_id: &str, id: &str, parent: Option<&str>, index: usize) -> bool {
-    edit(book_id, |p| native::move_note(p, id, parent, index)).is_some()
-}
-
-/// The note and everything under it to the project's trash.
-pub(crate) fn delete_note(book_id: &str, id: &str) -> bool {
-    edit(book_id, |p| native::delete_note(p, id)).is_some()
-}
-
-pub(crate) fn set_collapsed(book_id: &str, id: &str, collapsed: bool) -> bool {
-    edit(book_id, |p| native::set_collapsed(p, id, collapsed)).is_some()
-}
-
 /// What a note save's structure writes came to (`pages::book::flush`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoteSave {
     /// Made (or nothing to change).
     Saved,
-    /// The project has not loaded on this device yet: nothing written; try again.
+    /// The project has not loaded on this device yet, or the book is read-only here
+    /// (no binder): nothing written; try again.
     Waiting,
     /// Refused: nothing written.
     Refused,
@@ -209,7 +169,7 @@ impl NoteSave {
 
 /// [`edit`] for a note save, keeping "not loaded yet" apart from a refusal.
 fn save_edit(book_id: &str, op: impl FnOnce(&mut Project) -> Result<(), NativeError>) -> NoteSave {
-    if matches!(local_book::structure_of(book_id), Some(local_book::Structure::Waiting)) {
+    if local_book::structure_of(book_id).is_some() && !local_book::can_edit(book_id) {
         return NoteSave::Waiting;
     }
     match edit(book_id, op) {
@@ -228,9 +188,10 @@ pub(crate) fn note_meta(book_id: &str, id: &str, title: Option<&str>, color: Opt
     save_edit(book_id, |p| native::update_note(p, id, edit_))
 }
 
-/// A note's facets, as a patch (`None`: leave it, `Some(None)`: clear it).
-pub(crate) fn note_facets(book_id: &str, id: &str, facets: FacetPatch) {
-    edit(book_id, |p| native::update_note(p, id, NoteEdit { facets, ..Default::default() }));
+/// A note's facets, as a patch (`None`: leave it, `Some(None)`: clear it); whether it was
+/// made.
+pub(crate) fn note_facets(book_id: &str, id: &str, facets: FacetPatch) -> bool {
+    edit(book_id, |p| native::update_note(p, id, NoteEdit { facets, ..Default::default() })).is_some()
 }
 
 /// A note's link index, from the body just saved (resolved against the project's
@@ -251,7 +212,8 @@ pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
 /// need, kept until the book is next opened with its project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QueuedNoteSave {
-    pub title: String,
+    /// The title, if the author changed it ([`crate::pages::book`]'s `flush`).
+    pub title: Option<String>,
     pub color: Option<String>,
     pub content: String,
 }
@@ -266,7 +228,7 @@ impl QueuedNoteSave {
     fn decode(bytes: &[u8]) -> Option<QueuedNoteSave> {
         let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         Some(QueuedNoteSave {
-            title: v.get("title")?.as_str()?.to_string(),
+            title: v.get("title")?.as_str().map(str::to_string),
             color: v.get("color").and_then(|c| c.as_str()).map(str::to_string),
             content: v.get("content")?.as_str()?.to_string(),
         })
@@ -306,7 +268,7 @@ pub(crate) fn apply_queued_note_saves(book_id: &str) {
         };
         for (note_id, bytes) in saves {
             let outcome = match QueuedNoteSave::decode(&bytes) {
-                Some(save) => note_meta(&book, &note_id, Some(&save.title), save.color.as_deref())
+                Some(save) => note_meta(&book, &note_id, save.title.as_deref(), save.color.as_deref())
                     .and(note_links(&book, &note_id, &save.content)),
                 None => NoteSave::Refused,
             };
@@ -448,6 +410,16 @@ pub(crate) fn binder_set_numbering(book_id: &str, root: &str, numbering: plotweb
     edit(book_id, |p| plotweb_crdt::project::binder::set_numbering(p, root, numbering)).is_some()
 }
 
+/// The level whose sections start a new page for readers (a name from the stack).
+pub(crate) fn binder_set_page_level(book_id: &str, root: &str, level: &str) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_page_level(p, root, Some(level))).is_some()
+}
+
+/// Whether readers see the titles of what flows inside a page.
+pub(crate) fn binder_set_show_titles(book_id: &str, root: &str, show: bool) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::binder::set_show_titles(p, root, show)).is_some()
+}
+
 /// Give a bodiless node text of its own, on the author's explicit ask (never on open):
 /// `note:{id}`, the one name anything gives a node after its creation (the server's REST
 /// note write gives the same), so two devices can never name it two ways.
@@ -455,6 +427,23 @@ pub(crate) fn give_text(book_id: &str, id: &str) -> Option<String> {
     // Not `born_here`: another device may name the same document concurrently (that is
     // the point of one name), so this copy is not the only one there will be.
     edit(book_id, |p| native::ensure_body(p, id))
+}
+
+// ── Titles ───────────────────────────────────────────────────────────────────
+
+/// `node_id`'s title on this device's project (`None`: the project is not open here, or
+/// does not hold the node). The truth an editor shows: the server's reply still carries
+/// the old title of a node renamed here a moment ago.
+pub(crate) fn node_title(book_id: &str, node_id: &str) -> Option<String> {
+    local_book::with_open_project(book_id, |p| p.tree().record(node_id).map(|r| r.title.clone())).flatten()
+}
+
+/// [`node_title`] for a note, with its colour.
+pub(crate) fn note_heading(book_id: &str, note_id: &str) -> Option<(String, Option<String>)> {
+    local_book::with_open_project(book_id, |p| {
+        p.tree().record(note_id).map(|r| (r.title.clone(), r.facets.color.clone()))
+    })
+    .flatten()
 }
 
 // ── Body names ───────────────────────────────────────────────────────────────
@@ -567,7 +556,7 @@ pub(crate) fn name_note_body(book_id: &str, node_id: &str, doc_id: &str) -> Nami
     match local_book::edit_native(book_id, |p| name_for_text(p, node_id, doc_id)) {
         Native::Landed { value, .. } => value,
         Native::NotOpen => Naming::Stranded("the project is no longer open on this device".to_string()),
-        Native::Waiting => Naming::NotYet,
+        Native::Waiting | Native::ReadOnly => Naming::NotYet,
         Native::Refused(e) => Naming::Stranded(format!("the naming write was refused: {e}")),
     }
 }
@@ -589,9 +578,9 @@ mod tests {
     /// text) and dropped only once it no longer waits.
     #[test]
     fn a_queued_note_save_round_trips_and_is_kept_only_while_waiting() {
-        let save = QueuedNoteSave { title: "Cast".into(), color: Some("teal".into()), content: "{\"x\":1}".into() };
+        let save = QueuedNoteSave { title: Some("Cast".into()), color: Some("teal".into()), content: "{\"x\":1}".into() };
         assert_eq!(QueuedNoteSave::decode(&save.encode()), Some(save));
-        let plain = QueuedNoteSave { title: "T".into(), color: None, content: String::new() };
+        let plain = QueuedNoteSave { title: None, color: None, content: String::new() };
         assert_eq!(QueuedNoteSave::decode(&plain.encode()), Some(plain));
         assert_eq!(QueuedNoteSave::decode(b"not json"), None);
         assert!(keep_queued(NoteSave::Waiting));

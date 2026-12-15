@@ -50,6 +50,7 @@ fn current(state: BookState, store: AppStore) -> sp::Spine {
 
 /// Open a note from the spine. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
+    state.note_return.set(super::super::BookPane::Timeline);
     super::notes::open_note_row(state, store, id.to_string());
 }
 

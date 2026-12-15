@@ -105,9 +105,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{NoteLinks, RelativeTime, TimeSpan};
 
+mod pages;
 pub mod pos;
 mod reading;
 
+pub use pages::{
+    FlowSection, Opening, Page, PageKind, TextEdges, compose, default_page_level, is_plain,
+    openings, page_level,
+};
 pub use reading::{AgentEdit, AgentRefusal, Section, agent_may, heading_level};
 
 pub use pos::{
@@ -269,12 +274,24 @@ pub struct ManuscriptMeta {
     /// Typography, as the stored JSON string (today's `meta.font_settings`, moved here
     /// because typography is per manuscript).
     pub font_settings_json: String,
+    /// The level that starts a new page for a reader, by name; `None` (nothing stored,
+    /// or a value that is not a word) is the default, and so is a name the stack no
+    /// longer has. Read it through [`ManuscriptMeta::page_level`].
+    pub page_level: Option<String>,
+    /// Whether readers are shown the titles of what flows inside a page (scenes).
+    /// `false` (the default, stored only once changed) puts a scene break there instead.
+    pub show_titles: bool,
 }
 
 impl ManuscriptMeta {
     /// The role a node created at `depth` gets. See [`default_role`].
     pub fn role_for_depth(&self, depth: usize) -> Option<Role> {
         default_role(&self.levels, depth)
+    }
+
+    /// The level that starts a new page, as a 1-based place in the stack ([`page_level`]).
+    pub fn page_level(&self) -> usize {
+        page_level(&self.levels, self.page_level.as_deref())
     }
 }
 

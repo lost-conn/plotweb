@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { createBook, registerNewUser } from "./helpers";
+import { addChapter, createBook, openChapter, registerNewUser } from "./helpers";
 
 /**
  * Typing in the manuscript editor from an **on-screen keyboard**.
@@ -80,41 +80,21 @@ async function softKeyboardEdit(page: Page, inputType: string) {
   }, inputType);
 }
 
+/**
+ * Open a chapter and wait until its text is in the editor. The pane shows at once, but the
+ * editor is filled when the chapter's request is answered, over whatever it held; these
+ * specs send their keystrokes within a few milliseconds of the click, so they have to wait
+ * for that.
+ */
+async function openLoaded(page: Page, title: string) {
+  const answered = page.waitForEvent("requestfinished", (r) => /\/chapters\/[0-9a-f-]{36}$/.test(r.url()));
+  await openChapter(page, title);
+  await answered;
+  await page.waitForTimeout(300);
+}
+
 const editorText = (page: Page) =>
   page.locator("#editor-main [data-pm-editor]").innerText();
-
-/**
- * Dismiss the mobile book sidebar if it is open, by tapping the backdrop beside it —
- * the drawer covers the hamburger that would otherwise toggle it.
- */
-async function closeSidebarDrawer(page: Page) {
-  const backdrop = page.locator(".sidebar-backdrop.open");
-  if ((await backdrop.count()) === 0) return;
-  const size = page.viewportSize();
-  if (!size) throw new Error("no viewport");
-  await backdrop.click({ position: { x: size.width - 20, y: size.height / 2 } });
-  await expect(backdrop).toHaveCount(0);
-}
-
-/**
- * Add a chapter and wait for it in the *main pane* list. (The shared `addChapter`
- * helper waits on the sidebar copy, which is inside the dismissed drawer here.)
- *
- * Post-overlay-tiers, "Add chapter" no longer opens a modal: it appends an
- * empty draft row (`#chapter-inline-title`, focused) directly in the chapters
- * pane, and Enter commits it (see `focus_inline_input` / `commit_new_chapter`
- * in `pages/book/panes/chapters.rs`) — same flow as the shared `addChapter`
- * helper, just asserting on the main-pane row instead of the sidebar copy.
- */
-async function addMobileChapter(page: Page, title: string) {
-  await page.getByRole("button", { name: "Add chapter" }).first().click();
-  const input = page.locator("#chapter-inline-title");
-  await input.waitFor({ state: "visible" });
-  await expect(input).toBeFocused();
-  await input.fill(title);
-  await input.press("Enter");
-  await expect(page.locator(".chapter-rows .crow .t", { hasText: title })).toBeVisible();
-}
 
 /**
  * Tap a keyboard suggestion. A soft keyboard does this by setting a composing region
@@ -194,16 +174,10 @@ test("mobile: an on-screen keyboard types, deletes, and splits paragraphs", asyn
   await registerNewUser(page);
   await createBook(page, "Phone Novel");
 
-  // At this width the book sidebar is a drawer over a backdrop, and it opens with the
-  // book — everything in the main pane is behind it until it's dismissed.
-  await closeSidebarDrawer(page);
-  await addMobileChapter(page, "Chapter One");
-  // Open the chapter from the main pane's list (the sidebar's copy is behind the
-  // drawer, which is exactly how a phone user reaches it).
-  await page.locator(".chapter-rows .crow .t", { hasText: "Chapter One" }).first().click();
-  await page
-    .locator("#editor-main [data-pm-editor]")
-    .waitFor({ state: "visible", timeout: 15_000 });
+  // At this width the binder is a bottom sheet: the helpers bring it up, and opening a
+  // chapter puts it away.
+  await addChapter(page, "Chapter One");
+  await openLoaded(page, "Chapter One");
 
   // A tap inside the editor must focus the hidden capture target — that focus call is
   // what raises the on-screen keyboard, and it has to happen inside the touch gesture.
@@ -271,12 +245,8 @@ test("mobile: a keyboard suggestion replaces the word behind the caret", async (
 
   await registerNewUser(page);
   await createBook(page, "Suggestion Novel");
-  await closeSidebarDrawer(page);
-  await addMobileChapter(page, "Chapter One");
-  await page.locator(".chapter-rows .crow .t", { hasText: "Chapter One" }).first().click();
-  await page
-    .locator("#editor-main [data-pm-editor]")
-    .waitFor({ state: "visible", timeout: 15_000 });
+  await addChapter(page, "Chapter One");
+  await openLoaded(page, "Chapter One");
   await tap(page, cdp, "#editor-main [data-pm-editor]");
 
   // The mirror must carry the caret's text, or the keyboard has nothing to replace.

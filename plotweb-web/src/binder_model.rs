@@ -87,6 +87,8 @@ pub struct BinderRow {
 /// Everything the binder renders.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BinderView {
+    /// The project it is of: the page of another one must not show it.
+    pub book_id: String,
     pub rows: Vec<BinderRow>,
     /// Manuscript roots, in order, with their settings.
     pub manuscripts: Vec<(String, ManuscriptMeta)>,
@@ -131,10 +133,10 @@ pub fn recovery_text(why: Recovery) -> &'static str {
 
 /// The rows of `project`'s binder: each manuscript's tree, the notes tree, and the
 /// trash's own items (not their contents). Children of a collapsed row are left out.
-pub fn build(project: &Project) -> BinderView {
+pub fn build(book_id: &str, project: &Project) -> BinderView {
     let tree = project.tree();
     let metas = project.manuscripts();
-    let mut view = BinderView::default();
+    let mut view = BinderView { book_id: book_id.to_string(), ..Default::default() };
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
         let numerals = binder::numerals(&tree, root.as_str(), &meta);
@@ -531,7 +533,7 @@ mod tests {
     #[test]
     fn a_migrated_book_reads_as_its_chapter_list_and_notes() {
         let p = book();
-        let v = build(&p);
+        let v = build("b", &p);
         let ids: Vec<&str> = v.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec![root(&p).as_str(), "c1", "c2", "c3", "n1"]);
         let nums: Vec<Option<u32>> = v.rows.iter().map(|r| r.numeral).collect();
@@ -555,7 +557,7 @@ mod tests {
         apply(&mut p, |p| binder::set_excluded(p, "c2", true)).unwrap();
         apply(&mut p, |p| binder::cut_to_notes(p, "c3")).unwrap();
         apply(&mut p, |p| binder::delete(p, "n1")).unwrap();
-        let v = build(&p);
+        let v = build("b", &p);
         let s1 = v.row("s1").unwrap();
         assert_eq!((s1.depth, s1.numeral, s1.role.as_deref()), (2, None, Some("Scene")), "scenes are not numbered");
         assert_eq!(v.row("c1").unwrap().counted, vec!["chapter:c1", "node:s1"]);
@@ -578,10 +580,10 @@ mod tests {
         apply(&mut p, |p| binder::set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
         // "New note here" is a role-less excluded note: the note editor.
         apply(&mut p, |p| binder::create(p, "l1", "Local", "c1", 0, NewNode::Note)).unwrap();
-        assert_eq!(build(&p).row("l1").unwrap().opens, Opens::Note);
+        assert_eq!(build("b", &p).row("l1").unwrap().opens, Opens::Note);
         // Include: it takes the role of its depth, and opens as prose.
         apply(&mut p, |p| binder::set_excluded(p, "l1", false)).unwrap();
-        let row = build(&p).row("l1").cloned().unwrap();
+        let row = build("b", &p).row("l1").cloned().unwrap();
         assert_eq!((row.opens, row.role.as_deref()), (Opens::Chapter, Some("Scene")));
         // An included node a merge left role-less still opens in the chapter editor
         // (the note editor would refuse every save of manuscript text).
@@ -591,12 +593,12 @@ mod tests {
         .unwrap();
         let t = p.tree();
         assert!(t.included("c2") && t.record("c2").unwrap().role.is_none());
-        assert_eq!(build(&p).row("c2").unwrap().opens, Opens::Chapter);
+        assert_eq!(build("b", &p).row("c2").unwrap().opens, Opens::Chapter);
         assert_eq!(opens_of(&t, "c2"), Some(Opens::Chapter));
         // Excluded and role-less: a note.
         apply(&mut p, |p| binder::set_excluded(p, "c3", true)).unwrap();
         apply(&mut p, |p| binder::set_role(p, "c3", None)).unwrap();
-        assert_eq!(build(&p).row("c3").unwrap().opens, Opens::Note);
+        assert_eq!(build("b", &p).row("c3").unwrap().opens, Opens::Note);
         assert_eq!(opens_of(&p.tree(), &m), Some(Opens::Manuscript));
     }
 
@@ -604,7 +606,7 @@ mod tests {
     fn a_nest_beyond_the_stack_is_flagged() {
         let mut p = book();
         apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
-        let v = build(&p);
+        let v = build("b", &p);
         assert!(v.row("s1").unwrap().beyond_stack, "a Chapter under a Chapter (Q1)");
         assert!(!v.row("c1").unwrap().beyond_stack);
     }
@@ -614,7 +616,7 @@ mod tests {
         let mut p = book();
         apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
         apply(&mut p, |p| binder::set_collapsed(p, "c1", true)).unwrap();
-        let v = build(&p);
+        let v = build("b", &p);
         assert!(v.row("s1").is_none());
         assert!(v.row("c1").unwrap().has_children && v.row("c1").unwrap().collapsed);
     }
@@ -681,7 +683,7 @@ mod tests {
         let mut p = book();
         let m = root(&p);
         apply(&mut p, |p| binder::create(p, "s1", "Scene", "c1", 0, NewNode::Section)).unwrap();
-        let v = build(&p);
+        let v = build("b", &p);
         let sections: Vec<&str> = v.rows.iter().filter(|r| r.included && r.id != m).map(|r| r.id.as_str()).collect();
         assert_eq!(sections, vec!["c1", "s1", "c2", "c3"]);
         assert_eq!(export_choices(&p.tree(), sections), vec!["c1", "c2", "c3"], "the scene comes with One");

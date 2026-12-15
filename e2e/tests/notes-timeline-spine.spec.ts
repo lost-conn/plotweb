@@ -1,5 +1,5 @@
 import { test, expect, Page, CDPSession } from "@playwright/test";
-import { openNotesPane, registerNewUser } from "./helpers";
+import { openTimeline, registerNewUser } from "./helpers";
 
 /**
  * The notes timeline's phone rendering — a vertical spine (notes revamp, card 7).
@@ -133,11 +133,6 @@ async function seedSpine(page: Page, title: string) {
   return { bookId, ids };
 }
 
-async function openTimeline(page: Page) {
-  await openNotesPane(page);
-  await page.locator(".notes-viewtab", { hasText: "Timeline" }).click();
-}
-
 function spineCard(page: Page, title: string) {
   return page.locator(`.spine-card[data-title="${title}"]`);
 }
@@ -240,7 +235,7 @@ test.describe("phone", () => {
     // (`.tl-chip`, "follow") lives in `.tl`, which is what the phone hides. So this
     // starts at desktop width to set the selection and the filter, then narrows: the
     // point of the test is that the spine reads the *same* `notes_selected` and
-    // `notes_filter` signals the tree and the desktop timeline do — a re-render, not
+    // `notes_filter` signals the desktop timeline does — a re-render, not
     // a second state to keep in sync — not that the phone offers its own picker.
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await ctx.newPage();
@@ -266,7 +261,7 @@ test.describe("phone", () => {
     // itself, and (unlike an ancestor of a match, which is kept and muted) a
     // non-matching *descendant* is simply dropped, so it disappears rather than
     // showing muted.
-    await page.locator(".fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
+    await page.locator("#timeline-pane .fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
     await expect(page.locator(".spine-card")).toHaveCount(1);
     await expect(spineCard(page, "Siege")).toBeVisible();
     await expect(spineCard(page, "Siege")).not.toHaveClass(/is-muted/);
@@ -284,7 +279,7 @@ test.describe("phone", () => {
   test("scrolls under a finger and a tap still opens the card under it", async ({ browser }) => {
     // Short viewport so a modest cast overflows the pane, and a real touch scroll —
     // rinch fires `onclick` on pointerdown, which is exactly what broke a scrollable
-    // list of tappable rows before (see `notes-tree.spec.ts`'s twin of this test).
+    // list of tappable rows before (see `binder-phone.spec.ts`'s twin of this test).
     const ctx = await browser.newContext({
       viewport: { width: 390, height: 500 },
       hasTouch: true,
@@ -308,7 +303,7 @@ test.describe("phone", () => {
     await openTimeline(page);
     await expect(spineCard(page, "Event 01")).toBeVisible();
 
-    const pane = page.locator(".notes-pane");
+    const pane = page.locator("#timeline-pane");
     const overflows = await pane.evaluate((el) => el.scrollHeight > el.clientHeight + 4);
     expect(overflows, "the spine must actually overflow for this to mean anything").toBe(true);
 

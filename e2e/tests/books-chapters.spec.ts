@@ -68,7 +68,8 @@ test("a second account cannot open another user's book by URL", async ({ page })
   await registerNewUser(page);
   await page.goto(`/book/${bookId}`);
 
-  // No chapters/sidebar for a book they don't own; the editor is never reachable.
-  await expect(page.locator(".sidebar-chapter-name")).toHaveCount(0);
+  // Nothing of a book they don't own is listed, in the binder or the plain list.
+  await expect(page.locator("#plain-view")).toBeVisible();
+  await expect(page.locator("#binder .brow, #plain-list .plain-row")).toHaveCount(0);
   await expect(page.getByText("Private Manuscript", { exact: true })).toHaveCount(0);
 });

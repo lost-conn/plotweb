@@ -452,9 +452,95 @@ pub struct BetaReaderView {
     pub last_page: i64,
     #[serde(default)]
     pub bookmarks: Vec<BetaBookmark>,
+    /// The manuscript composed into pages ([`tree::compose`]): chapters with their
+    /// scenes in them, title pages for parts. Absent when each entry of `chapters` is a
+    /// page of its own (a flat book, a copy pinned before pages existed) and from older
+    /// servers: read it as that, each section fetched from `…/chapters/{id}`. `chapters`
+    /// always stays the section list older readers open one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<ReaderPage>>,
 }
 
-/// A reader's saved bookmark (chapter + page in the paginated reader).
+/// One page of a manuscript as a reader turns through it: an entry of the contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPage {
+    /// The id of the section the page opens with.
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: tree::PageKind,
+    /// How many title pages it is listed under.
+    #[serde(default)]
+    pub depth: usize,
+    /// Every section on the page, in order, the first being `id`: where a bookmark, a
+    /// reading position or a comment (all kept by section) is found.
+    pub sections: Vec<String>,
+}
+
+/// A page's text (`GET /api/beta/{token}/pages/{id}`, `GET /api/books/{id}/reader/pages/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPageContent {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: tree::PageKind,
+    pub sections: Vec<ReaderPageSection>,
+}
+
+/// One section's text on a page. Feedback, marks and reading positions name its `id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReaderPageSection {
+    pub id: String,
+    /// What comes before the text.
+    #[serde(default)]
+    pub opening: tree::Opening,
+    /// The section's title, only when `opening` shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The heading level of that title below the page's own (1: one level down).
+    #[serde(default)]
+    pub level: usize,
+    /// Stored content, as [`Chapter::content`].
+    pub content: String,
+}
+
+/// Which of `pages` are the chapters a reader reads: the one rule behind the numbers in
+/// the contents and the chapter and unread counts. Every page is, but a title page with
+/// other pages listed under it: that one is a heading, and what is under it counts. So a
+/// part holding only scenes is a chapter (its text is on its title page), and a book of
+/// nothing but parts has as many chapters as parts.
+pub fn reader_chapters(pages: &[ReaderPage]) -> Vec<bool> {
+    // What is listed under a page comes right after it, one step deeper.
+    let heads_others = |i: usize| pages.get(i + 1).is_some_and(|next| next.depth > pages[i].depth);
+    (0..pages.len()).map(|i| pages[i].kind == tree::PageKind::Text || !heads_others(i)).collect()
+}
+
+/// How many chapters `pages` hold ([`reader_chapters`]).
+pub fn reader_chapter_total(pages: &[ReaderPage]) -> usize {
+    reader_chapters(pages).into_iter().filter(|c| *c).count()
+}
+
+/// The number page `id` goes by: its place among the chapters. None for a heading.
+pub fn reader_chapter_number(pages: &[ReaderPage], id: &str) -> Option<usize> {
+    let chapters = reader_chapters(pages);
+    let at = pages.iter().position(|p| p.id == id).filter(|at| chapters[*at])?;
+    Some(chapters[..=at].iter().filter(|c| **c).count())
+}
+
+/// How many chapters there are, and how many of them come after the page holding section
+/// `last_read`; all of them when nothing was read or it is on no page.
+pub fn reader_chapter_counts(pages: &[ReaderPage], last_read: Option<&str>) -> (usize, usize) {
+    let chapters = reader_chapters(pages);
+    let count = |from: usize| chapters[from..].iter().filter(|c| **c).count();
+    let unread = last_read
+        .and_then(|id| pages.iter().position(|p| p.sections.iter().any(|s| s == id)))
+        .map_or(count(0), |at| count(at + 1));
+    (count(0), unread)
+}
+
+/// A reader's saved bookmark (chapter + page in the paginated reader). `chapter_id` is
+/// the section at the top of the marked page and `page` counts from where that section
+/// starts, so it holds when the sections around it change.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BetaBookmark {
     pub id: String,
@@ -498,11 +584,11 @@ pub struct SharedBook {
     #[serde(default)]
     pub cover_image: Option<String>,
     /// Chapters this link can actually reach (respects `max_chapter_index` /
-    /// `pinned_commit`). `None` if it could not be computed.
+    /// `pinned_commit`), counted as the reader sees them: a chapter with its scenes is
+    /// one ([`reader_chapter_counts`]). `None` if it could not be computed.
     #[serde(default)]
     pub chapter_count: Option<i64>,
-    /// `chapter_count` minus how far into the accessible list `last_chapter_id`
-    /// reaches, clamped at 0. `None` if it could not be computed; everything is
+    /// How many of those come after the one the reader last had open. `None` if it could not be computed; everything is
     /// unread when there is no `last_chapter_id` yet.
     #[serde(default)]
     pub unread_count: Option<i64>,
@@ -877,5 +963,63 @@ mod feedback_source_tests {
             serde_json::from_str(&serde_json::to_string(&fb).unwrap()).unwrap();
         assert!(back.is_agent());
         assert_eq!(back, fb);
+    }
+}
+
+#[cfg(test)]
+mod reader_chapter_tests {
+    use super::*;
+    use tree::PageKind::{self, Text, Title};
+
+    fn page(id: &str, kind: PageKind, depth: usize, sections: &[&str]) -> ReaderPage {
+        ReaderPage {
+            id: id.into(),
+            title: id.to_uppercase(),
+            kind,
+            depth,
+            sections: sections.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// The contents as a reader sees them: each page with its number, if it has one.
+    fn numbers(pages: &[ReaderPage]) -> Vec<Option<usize>> {
+        pages.iter().map(|p| reader_chapter_number(pages, &p.id)).collect()
+    }
+
+    #[test]
+    fn a_part_is_a_heading_to_the_chapters_under_it() {
+        let pages = [
+            page("p1", Title, 0, &["p1", "prologue"]),
+            page("c1", Text, 1, &["c1", "s1"]),
+            page("p2", Title, 0, &["p2"]),
+            page("c2", Text, 1, &["c2"]),
+        ];
+        assert_eq!(numbers(&pages), [None, Some(1), None, Some(2)]);
+        assert_eq!(reader_chapter_total(&pages), 2);
+        assert_eq!(reader_chapter_number(&pages, "s1"), None, "a section is not a page");
+        for (last, unread) in [(None, 2), (Some("p1"), 2), (Some("s1"), 1), (Some("p2"), 1), (Some("c2"), 0), (Some("gone"), 2)] {
+            assert_eq!(reader_chapter_counts(&pages, last), (2, unread), "{last:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_with_nothing_under_it_is_a_chapter() {
+        // Scenes straight in a part read on its title page.
+        let pages = [
+            page("p1", Title, 0, &["p1"]),
+            page("c1", Text, 1, &["c1"]),
+            page("p2", Title, 0, &["p2", "s1", "s2"]),
+        ];
+        assert_eq!(numbers(&pages), [None, Some(1), Some(2)]);
+        assert_eq!(reader_chapter_counts(&pages, Some("c1")), (2, 1));
+        assert_eq!(reader_chapter_counts(&pages, Some("s2")), (2, 0));
+        // Nothing but parts.
+        let parts = [page("p1", Title, 0, &["p1"]), page("p2", Title, 0, &["p2", "s1"])];
+        assert_eq!(numbers(&parts), [Some(1), Some(2)]);
+        assert_eq!(reader_chapter_counts(&parts, Some("p1")), (2, 1));
+        // A part of parts heads them.
+        let nested = [page("v1", Title, 0, &["v1"]), page("p1", Title, 1, &["p1", "s1"]), page("v2", Title, 0, &["v2"])];
+        assert_eq!(numbers(&nested), [None, Some(1), Some(2)]);
+        assert_eq!(reader_chapter_counts(&[], None), (0, 0));
     }
 }

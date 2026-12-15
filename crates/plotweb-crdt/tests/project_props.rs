@@ -1751,6 +1751,9 @@ enum BinderOp {
     Levels(u8),
     /// The manuscript's numbering rule (`true`: restart in each part).
     Numbering(bool),
+    /// The level that starts a reader's page: a place in the stack, or the default.
+    PageLevel(Option<u8>),
+    ShowTitles(bool),
     /// A move, then its Undo (`move_back`: back in place, the roles it gave taken off).
     UndoMove(Index, Index, Index),
     /// A delete, then its Undo (restore in place).
@@ -1776,6 +1779,8 @@ fn binder_op() -> impl Strategy<Value = BinderOp> {
         1 => any::<Index>().prop_map(BinderOp::Restore),
         1 => (0u8..3).prop_map(BinderOp::Levels),
         1 => any::<bool>().prop_map(BinderOp::Numbering),
+        1 => proptest::option::of(0u8..3).prop_map(BinderOp::PageLevel),
+        1 => any::<bool>().prop_map(BinderOp::ShowTitles),
         2 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::UndoMove(n, p, i)),
         1 => any::<Index>().prop_map(BinderOp::UndoDelete),
         1 => any::<Index>().prop_map(BinderOp::UndoRestore),
@@ -1953,6 +1958,18 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             };
             judge(op, &native::apply(p, |p| binder::set_numbering(p, &root, rule)), &Expect::Land)
         }
+        BinderOp::PageLevel(k) => {
+            let Some(root) = root else { return Ok(()) };
+            let level = k.map(|k| ["Part", "Chapter", "Scene"][k as usize]);
+            let stack = p.manuscripts()[&NodeId::from(root.as_str())].levels.clone();
+            let known = level.is_none_or(|l| stack.iter().any(|s| s == l));
+            let expect = if known { Expect::Land } else { Expect::Refuse };
+            judge(op, &native::apply(p, |p| binder::set_page_level(p, &root, level)), &expect)
+        }
+        BinderOp::ShowTitles(show) => {
+            let Some(root) = root else { return Ok(()) };
+            judge(op, &native::apply(p, |p| binder::set_show_titles(p, &root, *show)), &Expect::Land)
+        }
         BinderOp::UndoMove(n, at, i) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
             let parent = at.get(&parents).clone();
@@ -2114,6 +2131,7 @@ proptest! {
         for d in &devs {
             prop_assert_eq!(&d.tree(), &tree);
             prop_assert_eq!(d.meta(), server.meta());
+            prop_assert_eq!(d.manuscripts(), server.manuscripts());
         }
         check_tree(&server, &tree)?;
     }

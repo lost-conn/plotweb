@@ -444,6 +444,18 @@ impl Project {
             self.doc
                 .put(&obj, "font_settings", want.font_settings_json.as_str())?;
         }
+        // How readers see the manuscript in pages. Absent = default, so nothing is
+        // written for a manuscript whose author never chose; older builds neither read
+        // nor write these two keys.
+        let have = have.unwrap_or_default();
+        put_opt(
+            &mut self.doc,
+            &obj,
+            "page_level",
+            Some(have.page_level.as_deref()),
+            want.page_level.as_deref(),
+        )?;
+        put_bool(&mut self.doc, &obj, "show_titles", Some(have.show_titles), want.show_titles, false)?;
         Ok(())
     }
 
@@ -998,6 +1010,8 @@ fn read_manuscript(doc: &AutoCommit, obj: &ObjId) -> ManuscriptMeta {
             .map(|w| Numbering::parse(&w))
             .unwrap_or_default(),
         font_settings_json: get_str(doc, obj, "font_settings").unwrap_or_default(),
+        page_level: get_str(doc, obj, "page_level"),
+        show_titles: get_bool(doc, obj, "show_titles").unwrap_or_default(),
     }
 }
 
@@ -1838,6 +1852,7 @@ pub fn project_from_book(
                 levels: levels.clone(),
                 numbering: Numbering::Continuous,
                 font_settings_json: book.font_settings_json.clone(),
+                ..ManuscriptMeta::default()
             },
         )?;
         for r in &records {

@@ -1,16 +1,17 @@
 import { test, expect, Page, APIRequestContext } from "@playwright/test";
-import * as fs from "fs";
-import * as path from "path";
 import {
   addChapter,
+  chapterRow,
   createBook,
   createNote,
+  importChapters,
   openChapter,
   registerNewUser,
   returnChrome,
   serverNotes,
   typeInEditor,
 } from "./helpers";
+import { FLIPS, NEEDS_FLIPS, projectOn, projectsOff } from "./switches";
 
 /**
  * Phase P, slice P6: projects in the chrome.
@@ -20,7 +21,7 @@ import {
  * edited), with a footer counting manuscripts and notes, and opens straight into its
  * manuscript at `/project/{id}`. An old `/book/{id}` link still opens it.
  *
- * Runs in both suite modes; the project-backed check needs the cut-over server.
+ * The last check moves a book onto its project, and runs with `npm run test:flips`.
  */
 
 /** The dashboard card for `title`. */
@@ -37,8 +38,8 @@ async function expectProjectOpen(page: Page, id: string, title: string) {
   await expect(page).toHaveURL(new RegExp(`/project/${id}$`));
   await expect(page.locator(".book-workspace")).toBeVisible();
   await expect(page.locator(".ws-book-title", { hasText: title })).toBeVisible();
-  // Straight into the manuscript: the same sidebar a book had.
-  await expect(page.locator(".pw-section-header", { hasText: "Manuscript" })).toBeVisible();
+  // Straight into the manuscript, the binder beside it.
+  await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toBeVisible();
 }
 
 async function serverBook(request: APIRequestContext, id: string) {
@@ -57,6 +58,7 @@ async function expectCardText(page: Page, title: string, selector: string, text:
 }
 
 test("a new project is a one-manuscript card and opens straight into its manuscript", async ({ page }) => {
+  test.skip(FLIPS, "no book has its binder there until it is switched: run `npm test`");
   await registerNewUser(page);
   await expect(page.getByText("No projects yet")).toBeVisible();
   await expect(page.getByText("Create your first project to get started")).toBeVisible();
@@ -69,18 +71,16 @@ test("a new project is a one-manuscript card and opens straight into its manuscr
   await expect.poll(async () => (await serverBook(page.request, id)).word_count, { timeout: 30_000 }).toBe(5);
   await returnChrome(page);
   await createNote(page, "Cast");
-  // On a project-backed book the note reaches the server with the device's next project
-  // sync (a 1.5s debounce). `expectCardText` reloads the page, and a reload before that
-  // push leaves the note on this device until the book is reopened (the gap
-  // `project-leave-delivery.spec.ts` records). This test is about the card, so it leaves
-  // once the server has the note.
+  // The note reaches the server with the device's next project sync (a 1.5s debounce). A
+  // reload before that push only delays it (`project-leave-delivery.spec.ts`), but this
+  // test is about the card, so it leaves once the server has the note.
   await serverNotes(page, id, ["Cast"]);
 
   await backToDashboard(page);
   const c = card(page, "Ashfall");
   await expectCardText(page, "Ashfall", ".bk-meta-foot", "1 manuscript · 1 note");
   // Word for word today's book card.
-  await expect(c.locator(".bk-meta-stats")).toHaveText("5 words · 1 chapters");
+  await expect(c.locator(".bk-meta-stats")).toHaveText("5 words · 1 chapter");
   await expect(c.locator(".bk-meta-edited")).toHaveText(/^edited /);
   await expect(c.locator(".bk-mss")).toHaveCount(0);
 
@@ -97,10 +97,11 @@ test("a new project is a one-manuscript card and opens straight into its manuscr
 
   await c.locator(".bk-jacket").click();
   await expectProjectOpen(page, id, "Ashfall");
-  await expect(page.locator(".sidebar-chapter-item", { hasText: "Opening" })).toBeVisible();
+  await expect(chapterRow(page, "Opening")).toBeVisible();
 });
 
 test("an old /book/ link opens the project at its new address", async ({ page }) => {
+  test.skip(FLIPS, "no book has its binder there until it is switched: run `npm test`");
   await registerNewUser(page);
   const id = await createBook(page, "Old Link");
   await page.goto(`/book/${id}`);
@@ -108,22 +109,15 @@ test("an old /book/ link opens the project at its new address", async ({ page })
 });
 
 test("a project-backed project's card reads exactly as its book card did", async ({ page }) => {
-  test.skip(!process.env.PLOTWEB_E2E_CUTOVER, "requires a cut-over server");
-  test.skip(!!process.env.PLOTWEB_E2E_PROJECTS, "flips a book onto its project through the projects file");
-  const projectsFile = path.join(
-    fs.readFileSync(path.join(__dirname, "..", ".e2e-state"), "utf8").trim(),
-    "projects-books",
-  );
+  test.skip(!FLIPS, NEEDS_FLIPS);
   try {
-    await page.addInitScript(() => window.localStorage.setItem("plotweb_sync", "1"));
+    projectsOff();
     await registerNewUser(page);
     const id = await createBook(page, "Flagged");
-    await addChapter(page, "One");
-    await openChapter(page, "One");
-    await typeInEditor(page, "Three words here.");
+    await importChapters(page, id, [{ title: "One", paragraphs: ["Three words here."] }]);
     await expect.poll(async () => (await serverBook(page.request, id)).word_count, { timeout: 30_000 }).toBe(3);
-    await backToDashboard(page);
-    await expectCardText(page, "Flagged", ".bk-meta-stats", "3 words · 1 chapters");
+    expect((await serverBook(page.request, id)).model ?? "book").toBe("book");
+    await expectCardText(page, "Flagged", ".bk-meta-stats", "3 words · 1 chapter");
     // Title, words and chapters, the footer ("edited" may tick over meanwhile).
     const lines = async () =>
       Promise.all(
@@ -132,9 +126,9 @@ test("a project-backed project's card reads exactly as its book card did", async
         ),
       );
     const before = await lines();
-    expect(before).toEqual(["Flagged", "3 words · 1 chapters", "1 manuscript · 0 notes"]);
+    expect(before).toEqual(["Flagged", "3 words · 1 chapter", "1 manuscript · 0 notes"]);
 
-    fs.appendFileSync(projectsFile, `${id}\n`);
+    projectOn(id);
     await expect.poll(async () => (await serverBook(page.request, id)).model ?? "book", { timeout: 15_000 }).toBe(
       "project",
     );
@@ -145,8 +139,8 @@ test("a project-backed project's card reads exactly as its book card did", async
 
     await card(page, "Flagged").locator(".bk-jacket").click();
     await expectProjectOpen(page, id, "Flagged");
-    await expect(page.locator(".sidebar-chapter-item", { hasText: "One" })).toBeVisible();
+    await expect(chapterRow(page, "One")).toBeVisible();
   } finally {
-    fs.rmSync(projectsFile, { force: true });
+    projectsOff();
   }
 });

@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { typeInEditor } from "./helpers";
-import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, serverWords, setLevels, typeTitle } from "./binder-helpers";
+import { binderBook, menu, row, serverSections, serverWords, setLevels, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P7c: the hidden-text audit (`docs/phase-p7-binder.md` §2.1, §7 "Hidden
@@ -8,9 +8,6 @@ import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, serv
  * finds it, the reader preview shows it, and the dashboard counts it. A surface that
  * read the top-level chapter list would miss all three.
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 const WORD = "zephyrine";
 
@@ -52,12 +49,14 @@ test("a nested scene is found by Find, shown in Preview and counted on the dashb
     page.locator(".find-panel .find-group").filter({ has: page.locator(".find-group-title", { hasText: "Undertow" }) }),
   ).toBeVisible({ timeout: 15_000 });
 
-  // Preview: the reader's contents list the scene, and it reads.
+  // Preview: the scene reads inside its chapter (`binder-reader-pages.spec.ts`).
   await page.goto(`/preview/${bookId}`);
   await expect(page.getByText("Preview", { exact: true }).first()).toBeVisible();
   const scene = await page.request.get(`/api/books/${bookId}/sections`);
   const sections = (await scene.json()) as { id: string; title: string; content: string }[];
   expect(sections.map((s) => s.title)).toEqual(["One", "Undertow", "Two"]);
   expect(sections[1].content).toContain(WORD);
-  await expect(page.locator("body")).toContainText("Undertow", { timeout: 15_000 });
+  await page.locator(".reader-topbar .rinch-action-icon").first().click();
+  await page.locator(".reader-chapter-item", { hasText: "One" }).click();
+  await expect(page.locator("#reader-content")).toContainText(WORD, { timeout: 15_000 });
 });

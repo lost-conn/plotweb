@@ -5,7 +5,7 @@ use axum::Router;
 use tower_http::services::{ServeDir, ServeFile};
 
 use plotweb_server::email::EmailService;
-use plotweb_server::{api_router, boot_state, session_layer};
+use plotweb_server::{api_router, boot_state, session_layer, with_sessions};
 
 /// Refuse a command-line tool that writes git or rebuilds the canonical store from it,
 /// once git is a frozen archive (phase F, F6). Returns whether to go on.
@@ -115,15 +115,23 @@ async fn main() {
     .await;
     let git_frozen = !state.git_is_live();
 
-    // Phase P: books flagged with PLOTWEB_PROJECTS_BOOKS get their project document now
-    // (P2; only once the pre-projects backup taken in `boot_state` completed, P4), or are
+    // Phase P: the books PLOTWEB_PROJECTS_BOOKS flags (every book unless it says
+    // otherwise) get their project document now (P2; only once the pre-projects backup taken in `boot_state` completed, P4), or are
     // caught up with edits made on `book:` during a rollback; and every unflagged book
     // whose project holds structure edits `book:` lacks has them folded back into `book:`
-    // (P4: emptying the flag and restarting rolls back without losing anything). All of
-    // it before anything is served, so every repair, catch-up, fold-back and refusal is in
+    // (P4: setting the flag to `off` and restarting rolls back every book `book:` can
+    // show whole). All of it before anything is served, so every repair, catch-up, fold-back and refusal is in
     // the deploy log and decided before any request.
-    if state.projects.is_off() {
-        println!("[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS unset)");
+    if state.cutover.is_empty() {
+        println!(
+            "[projects] no books are project-backed: git is still live and no book is cut over (see the \
+             [f6] lines above). This build shows every book read-only until PLOTWEB_CUTOVER_BOOKS=* is set."
+        );
+    } else if state.projects.is_off() {
+        println!(
+            "[projects] no books are project-backed (PLOTWEB_PROJECTS_BOOKS is off: the rollback). \
+             This build shows such a book read-only."
+        );
     } else {
         println!("[projects] project-backed books: {}", state.projects.describe());
     }
@@ -164,10 +172,10 @@ async fn main() {
     let serve_dir = ServeDir::new(&dist_path).not_found_service(ServeFile::new(&index_path));
 
     let session = session_layer(state.db.clone()).await;
-    let app = Router::new()
-        .merge(api_router(state))
-        .fallback_service(serve_dir)
-        .layer(session);
+    let app = with_sessions(
+        Router::new().merge(api_router(state)).fallback_service(serve_dir),
+        session,
+    );
 
     // Say which books read from the canonical store. Without this the only way to
     // confirm a cutover took effect is to read a chapter and infer it.

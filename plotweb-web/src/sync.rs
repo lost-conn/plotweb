@@ -47,6 +47,7 @@ use automerge::sync::{Message as SyncMessage, State as SyncState, SyncDoc};
 use plotweb_common::client::UpgradeRequired;
 
 use crate::api::{BinError, CanonicalDoc};
+use crate::local_store::Stored;
 use crate::store::{AppStore, SyncHold};
 
 /// How long after a local change before pushing it (coalesces a burst of edits).
@@ -434,6 +435,10 @@ pub fn note_cutover(book_id: &str, cut_over: bool, store: AppStore) {
             set.remove(book_id)
         }
     });
+    if cut_over {
+        // Syncing is allowed for this book now: anything it left unsent can go.
+        deliver_closed_book(book_id);
+    }
     if !changed {
         return;
     }
@@ -484,6 +489,8 @@ pub fn hydrate_cutover(store: AppStore) {
 /// that makes syncing worth attempting again.
 pub fn register_user(user_id: &str, store: AppStore) {
     register(Doc::User(user_id.to_string()), store);
+    couriers_signed_in(user_id);
+    deliver_closed_books();
 }
 
 /// The server's canonical `user:` document, for a device that has none of its own yet
@@ -535,6 +542,9 @@ pub fn register_book(book_id: &str, store: AppStore) {
         Some(crate::local_book::Structure::Project) => {
             // A `book:` registration from before the switch must not run again.
             drop_entry(&format!("book:{book_id}"));
+            // Its own exchange (and a 409's rescue) carries the project from here; once
+            // the book is closed again, its courier starts afresh.
+            forget_stopped_courier(book_id);
             register(Doc::Project(book_id.to_string()), store.clone());
         }
         Some(crate::local_book::Structure::Waiting) => {
@@ -636,7 +646,11 @@ fn register(doc: Doc, store: AppStore) {
             rinch_core::clear_timeout(timer);
         }
     });
-    if !held {
+    if held {
+        // The hold may be older than any registered store (a closed project's delivery
+        // met the 426 at startup): publish it now that the banner can show it.
+        publish_holds();
+    } else {
         begin(&label);
     }
 }
@@ -695,7 +709,26 @@ fn drop_entry(label: &str) {
 /// (with its unsent marker) for the legacy replay.
 fn moved_to_project(book_id: &str) {
     drop_entry(&format!("book:{book_id}"));
+    // Opened while rolled back, it said what it kept: served from its project again, that
+    // no longer holds (review round 2).
+    clear_rollback_notices();
     crate::local_book::switch_to_project(book_id);
+}
+
+fn clear_rollback_notices() {
+    for text in [ROLLBACK_UNSENT_NOTICE, ROLLBACK_NOTICE] {
+        crate::local_book::clear_notice(text);
+    }
+}
+
+/// The open project, which the server had stopped serving (a rollback: [`unregister`]), is
+/// served again: the same document, so its exchange goes on where it stopped, with the
+/// bodies that waited for it after, and the notice no longer holds.
+fn served_again(book_id: &str) {
+    clear_rollback_notices();
+    if let Some(store) = crate::local_book::view_store() {
+        register_book(book_id, store);
+    }
 }
 
 /// Whether `label` holds edits the server has not confirmed (its unsent marker).
@@ -958,10 +991,15 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
     if book_is_held(book_id) {
         return;
     }
-    if server.contains_key(&format!("project:{book_id}"))
-        && crate::local_book::structure_of(book_id) == Some(crate::local_book::Structure::Book)
-    {
-        moved_to_project(book_id);
+    let project = format!("project:{book_id}");
+    if server.contains_key(&project) {
+        match crate::local_book::structure_of(book_id) {
+            Some(crate::local_book::Structure::Book) => moved_to_project(book_id),
+            Some(crate::local_book::Structure::Project) if !ENGINE.with(|e| e.borrow().contains_key(&project)) => {
+                served_again(book_id);
+            }
+            _ => {}
+        }
     }
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
@@ -1200,6 +1238,24 @@ pub(crate) fn identities_agree(ours: Option<&str>, theirs: Option<&str>) -> bool
     }
 }
 
+/// The tab was signed out, or into another account ([`crate::account`]): every
+/// registration is dropped (an answer still on its way finds its cycle gone and changes
+/// nothing), and so is what was counted against the previous account's deliveries. The
+/// unsent set, the holds and the couriers stay: they are about this device's stored work,
+/// which goes to its book whoever signs in next ([`couriers_signed_in`] starts again what a
+/// refusal stopped).
+pub(crate) fn forget_account() {
+    let entries: Vec<Entry> = ENGINE.with(|e| e.borrow_mut().drain().map(|(_, entry)| entry).collect());
+    for entry in entries {
+        if let Some(timer) = entry.timer {
+            rinch_core::clear_timeout(timer);
+        }
+    }
+    AWAITING_STRUCTURE.with(|a| a.borrow_mut().clear());
+    DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
+    BODY_RETRIES.with(|r| r.borrow_mut().clear());
+}
+
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
 fn park_unauthed(label: &str) {
     ENGINE.with(|eng| {
@@ -1332,7 +1388,7 @@ struct Held {
 #[derive(Clone, Debug)]
 struct Pending {
     book_id: String,
-    /// Bumped on every local edit; compared with [`Entry::sent_seq`] when an exchange
+    /// Grows with every local edit ([`next_edit`]); compared with [`Entry::sent_seq`] when an exchange
     /// confirms, so an edit that landed mid-exchange is not cleared by it.
     seq: u64,
 }
@@ -1343,6 +1399,19 @@ thread_local! {
     /// survives a restart — a banner reading "nothing unsent" after a relaunch, for a
     /// book whose edits never left, would be this project's worst bug class again.
     static PENDING: RefCell<HashMap<String, Pending>> = RefCell::new(HashMap::new());
+    /// Source of [`Pending::seq`]; never reused within a session.
+    static EDITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The next local edit's number. One counter for the session, not one per marker: a
+/// document confirmed and then edited again must not start over at a number a delivery
+/// still in flight was sent under, or that delivery would confirm the new edit.
+fn next_edit() -> u64 {
+    EDITS.with(|e| {
+        let next = e.get() + 1;
+        e.set(next);
+        next
+    })
 }
 
 /// What a failed sync request means for the document that made it.
@@ -1486,26 +1555,21 @@ fn note_local_edit(label: &str) {
             .and_then(|entry| entry.doc.book_id().map(str::to_string))
     });
     let Some(book_id) = book else { return };
+    let seq = next_edit();
     let first = PENDING.with(|p| {
-        let mut map = p.borrow_mut();
-        match map.get_mut(label) {
-            Some(pending) => {
-                pending.seq += 1;
-                false
-            }
-            None => {
-                map.insert(
-                    label.to_string(),
-                    Pending {
-                        book_id: book_id.clone(),
-                        seq: 1,
-                    },
-                );
-                true
-            }
-        }
+        p.borrow_mut()
+            .insert(
+                label.to_string(),
+                Pending {
+                    book_id: book_id.clone(),
+                    seq,
+                },
+            )
+            .is_none()
     });
     if first {
+        // Later edits' markers are written as each one lands in the store
+        // ([`content_stored`]).
         persist_unsent(label, Some(&book_id));
         if book_is_held(&book_id) {
             publish_holds();
@@ -1514,6 +1578,121 @@ fn note_local_edit(label: &str) {
             publish_structure_unsent();
         }
     }
+}
+
+// ── The unsent marker, between tabs ──────────────────────────────────────────
+//
+// Two tabs share one store, and a tab on the dashboard delivers what a tab with the book
+// open has stored. `_unsent/{label}` is therefore written by one tab and removed by
+// another, with no transaction over it and the document together. Two rules keep it true
+// whatever the order:
+//
+// - **the writer** stores its content first and then writes the marker, for every edit,
+//   not only the first since the last confirmation ([`content_stored`]);
+// - **the remover** removes the marker first and then reads the content again, and puts
+//   the marker back unless the server holds all of it ([`confirm_stored`]).
+//
+// So an edit landing at any moment is either in that second read (the remover puts the
+// marker back) or lands after it, and then its own marker is written after the removal.
+// (What is left is a tab closed in the few milliseconds between two of its own steps while
+// the other's edit lands in them.)
+
+/// Whether another tab can be using the same store. Natively one process owns it, and a
+/// marker write per keystroke would cost a file sync each.
+const STORE_IS_SHARED: bool = cfg!(any(target_arch = "wasm32", test));
+
+thread_local! {
+    /// Markers being written by [`content_stored`]; `true`: more content landed meanwhile.
+    static MARKING: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+/// Content of `label` just landed in the store: if it holds unsent edits, write its marker
+/// again. Another tab may have delivered the content before it and removed the marker.
+///
+/// One write at a time per document: content landing during one is covered by the write
+/// that follows it, so a burst of keystrokes is not a queue of marker writes.
+pub(crate) fn content_stored(label: &str) {
+    if !STORE_IS_SHARED || !has_unsent(label) {
+        return;
+    }
+    if MARKING.with(|m| m.borrow_mut().insert(label.to_string(), true)).is_some() {
+        return;
+    }
+    let label = label.to_string();
+    crate::local_store::spawn(async move {
+        loop {
+            MARKING.with(|m| m.borrow_mut().insert(label.clone(), false));
+            // Confirmed meanwhile (its own exchange): the marker is gone for good reason.
+            let book = PENDING.with(|p| p.borrow().get(&label).map(|p| p.book_id.clone()));
+            let Some(book) = book else { break };
+            write_marker(&label, Some(&book)).await;
+            if MARKING.with(|m| m.borrow().get(&label) != Some(&true)) {
+                break;
+            }
+        }
+        MARKING.with(|m| m.borrow_mut().remove(&label));
+    });
+}
+
+/// What a delivery left the server holding, as read from the store when it began.
+enum Delivered {
+    Project(Parcel),
+    /// `None`: nothing was stored, so nothing was sent.
+    Body(Option<crate::local_store::PersistedDoc>),
+}
+
+impl Delivered {
+    /// Whether the server now holds everything stored for `label` at this moment. A copy
+    /// that cannot be read whole is never taken as covered.
+    async fn covers_stored(&self, label: &str) -> bool {
+        let outcome = match self {
+            Delivered::Project(parcel) => match label.strip_prefix("project:") {
+                Some(book_id) => stored_project(book_id)
+                    .await
+                    .map(|stored| stored.is_some_and(|stored| parcel.covers(&stored))),
+                None => Ok(false),
+            },
+            Delivered::Body(sent) => stored_body(label).await.map(|stored| match (stored, sent) {
+                (Stored::Absent, _) => true,
+                (Stored::Whole(now), Some(sent)) => headless::covers(sent, &now) == Some(true),
+                (Stored::Whole(_), None) | (Stored::Torn, _) => false,
+            }),
+        };
+        outcome.unwrap_or_else(|e| {
+            log::warn!("sync {label}: could not re-read it after delivery: {e}");
+            false
+        })
+    }
+}
+
+/// The server holds `delivered`, which is everything this tab had edited up to `seq`. Take
+/// `label` out of the unsent set if it is also everything the store holds, and answer
+/// whether it was. See the two rules above.
+async fn confirm_stored(label: &str, seq: u64, delivered: &Delivered) -> bool {
+    if !delivered.covers_stored(label).await {
+        return false;
+    }
+    let book_id = PENDING.with(|p| {
+        p.borrow().get(label).map(|pending| (pending.book_id.clone(), pending.seq <= seq))
+    });
+    let book_id = match book_id {
+        // Already confirmed another way (its book was opened meanwhile).
+        None => return true,
+        Some((_, false)) => return false,
+        Some((book_id, true)) => book_id,
+    };
+    write_marker(label, None).await;
+    let settled = delivered.covers_stored(label).await;
+    if settled && confirm_delivered(label, seq) {
+        return true;
+    }
+    // Unless its own exchange confirmed it while we looked.
+    if has_unsent(label) {
+        log::debug!("sync {label}: more was stored while it was delivered; still unsent");
+        write_marker(label, Some(&book_id)).await;
+        return false;
+    }
+    true
 }
 
 /// Whether `label` is a book's structure document.
@@ -1546,7 +1725,9 @@ fn live_structure_label(book_id: &str) -> String {
     if TEST_PROJECT_BOOKS.with(|t| t.borrow().contains(book_id)) {
         return format!("project:{book_id}");
     }
-    if crate::local_book::is_project(book_id) {
+    // A closed book has no mode: go by what the server last said of it.
+    let closed = crate::local_book::open_book_id().as_deref() != Some(book_id);
+    if crate::local_book::is_project(book_id) || (closed && book_is_project(book_id)) {
         format!("project:{book_id}")
     } else {
         format!("book:{book_id}")
@@ -1593,7 +1774,7 @@ pub(crate) fn mark_unsent(doc_id: &str, book_id: &str) {
             doc_id.to_string(),
             Pending {
                 book_id: book_id.to_string(),
-                seq: 1,
+                seq: next_edit(),
             },
         );
         true
@@ -1727,24 +1908,28 @@ fn publish_holds() {
 
 /// Mirror one document's membership of the unsent set into local storage.
 fn persist_unsent(label: &str, book_id: Option<&str>) {
-    // Unit tests drive the engine without a store; the native backend would otherwise
-    // open this machine's real data directory.
-    #[cfg(not(test))]
-    {
-        let label = label.to_string();
-        let book_id = book_id.map(str::to_string);
-        crate::local_store::spawn(async move {
-            let result = match &book_id {
-                Some(book) => crate::local_store::remember_unsent(&label, book).await,
-                None => crate::local_store::forget_unsent(&label).await,
-            };
-            if let Err(e) = result {
-                log::warn!("sync {label}: could not record its unsent state: {e}");
-            }
-        });
-    }
+    let label = label.to_string();
+    let book_id = book_id.map(str::to_string);
+    crate::local_store::spawn(async move {
+        write_marker(&label, book_id.as_deref()).await;
+    });
+}
+
+/// Write `label`'s marker (`Some`: its book) or remove it.
+async fn write_marker(label: &str, book_id: Option<&str>) {
+    // Unit tests drive the engine without a store unless they bring one; the native
+    // backend would otherwise open this machine's real data directory.
     #[cfg(test)]
-    let _ = (label, book_id);
+    if !crate::local_store::has_test_backend() {
+        return;
+    }
+    let result = match book_id {
+        Some(book) => crate::local_store::remember_unsent(label, book).await,
+        None => crate::local_store::forget_unsent(label).await,
+    };
+    if let Err(e) = result {
+        log::warn!("sync {label}: could not record its unsent state: {e}");
+    }
 }
 
 /// Load the unsent set this device kept from previous sessions, so a book held again
@@ -1760,7 +1945,7 @@ pub fn hydrate_unsent() {
                 PENDING.with(|p| {
                     let mut map = p.borrow_mut();
                     for (label, book_id) in docs {
-                        map.entry(label).or_insert(Pending { book_id, seq: 1 });
+                        map.entry(label).or_insert_with(|| Pending { book_id, seq: next_edit() });
                     }
                 });
                 HYDRATED.with(|h| h.set(true));
@@ -1769,6 +1954,7 @@ pub fn hydrate_unsent() {
                 if let Some(book_id) = crate::local_book::open_book_id() {
                     deliver_unsent(&book_id);
                 }
+                deliver_closed_books();
             }
             Err(e) => log::warn!("sync: could not read the unsent set (sweeps stay off): {e}"),
         }
@@ -1850,6 +2036,11 @@ fn deliver_body(doc_id: &str, book_id: &str) {
         log::debug!("sync {doc_id}: not delivering again this session; kept on this device");
         return;
     }
+    if crate::local_store::is_storing(doc_id) {
+        // Closed a moment ago, its last edits still on their way into the store.
+        retry_closed_bodies(book_id);
+        return;
+    }
     if !DELIVERING.with(|d| d.borrow_mut().insert(doc_id.to_string())) {
         return;
     }
@@ -1868,7 +2059,10 @@ fn delivery_strikes(doc_id: &str) -> u32 {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn delivery_succeeded(doc_id: &str) {
+fn delivery_succeeded(doc_id: &str, book_id: &str) {
+    BODY_RETRIES.with(|r| {
+        r.borrow_mut().remove(book_id);
+    });
     DELIVERY_STRIKES.with(|s| {
         s.borrow_mut().remove(doc_id);
     });
@@ -1877,13 +2071,22 @@ fn delivery_succeeded(doc_id: &str) {
     });
 }
 
+/// `doc_id` could not be delivered whole just now, and nobody is at fault: another tab is
+/// writing it, or the store did not answer. It stays unsent; its courier tries again.
+#[cfg_attr(test, allow(dead_code))]
+fn delivery_waits(doc_id: &str, book_id: &str) {
+    delivery_done(doc_id);
+    retry_closed_bodies(book_id);
+}
+
 /// A delivery of `doc_id` failed, with `err` if the server answered (`None`: this
 /// side could not build it). A `426` holds the book; offline, `5xx`, `401`, `408` and
 /// `429` are passing trouble and cost nothing (the next sweep or book open retries);
 /// anything else counts towards [`MAX_DELIVERY_STRIKES`]. A `404` also waits for the
 /// book's structure to sync: the body may be one the server has not heard of yet (and
 /// costs nothing while that structure is itself unsent).
-/// Never drops the marker or the local copy.
+/// A closed project-backed book has no sweep: its courier is the one that retries
+/// passing trouble ([`retry_closed_bodies`]). Never drops the marker or the local copy.
 fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
     let strike = match err {
         None => true,
@@ -1910,6 +2113,7 @@ fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
             },
         },
     };
+    let passing = err.is_some_and(|e| courier_reaction(e) == CourierReaction::Retry);
     if strike {
         let strikes = DELIVERY_STRIKES.with(|s| {
             let mut map = s.borrow_mut();
@@ -1924,6 +2128,10 @@ fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
         );
     }
     delivery_done(doc_id);
+    if passing {
+        // An open book's sweep tries again; a closed one has only its courier.
+        retry_closed_bodies(book_id);
+    }
 }
 
 /// `book_id`'s structure just synced: retry the bodies that met a 404 waiting for it.
@@ -1961,8 +2169,9 @@ fn local_copy_is_ahead(doc_id: &str, book_id: &str) {
 }
 
 /// The server confirmed it holds everything `label` had when its delivery began
-/// (`seq`): leave the unsent set, unless an edit landed since.
-fn confirm_delivered(label: &str, seq: u64) {
+/// (`seq`): leave the unsent set, unless an edit landed since. Answers whether it left.
+/// In memory only: [`confirm_stored`] has settled the marker.
+fn confirm_delivered(label: &str, seq: u64) -> bool {
     let cleared = PENDING.with(|p| {
         let mut map = p.borrow_mut();
         match map.get(label) {
@@ -1970,12 +2179,35 @@ fn confirm_delivered(label: &str, seq: u64) {
             _ => None,
         }
     });
-    if let Some(book_id) = cleared {
-        log::info!("sync {label}: delivered the changes kept on this device");
-        persist_unsent(label, None);
-        if book_is_held(&book_id) {
-            publish_holds();
-        }
+    let Some(book_id) = cleared else { return false };
+    log::info!("sync {label}: delivered the changes kept on this device");
+    if book_is_held(&book_id) {
+        publish_holds();
+    }
+    if is_structure_label(label) {
+        publish_structure_unsent();
+    }
+    true
+}
+
+/// `doc_id`'s stored copy, read whole ([`Stored`]).
+async fn stored_body(doc_id: &str) -> rinch_storage::StorageResult<Stored> {
+    crate::local_store::DocStore::open(doc_id).await?.load_whole().await
+}
+
+/// The server holds `sent`, all that `doc_id`'s delivery read from the store.
+#[cfg_attr(test, allow(dead_code))]
+async fn body_delivered(
+    doc_id: &str,
+    book_id: &str,
+    seq: u64,
+    sent: Option<crate::local_store::PersistedDoc>,
+) {
+    if confirm_stored(doc_id, seq, &Delivered::Body(sent)).await {
+        delivery_succeeded(doc_id, book_id);
+        delivery_done(doc_id);
+    } else {
+        delivery_waits(doc_id, book_id);
     }
 }
 
@@ -1995,25 +2227,25 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                 }
                 Err(e) => {
                     log::warn!("sync {doc_id}: provenance read failed: {e}");
-                    delivery_done(&doc_id);
+                    delivery_waits(&doc_id, &book_id);
                     return;
                 }
             }
-            let loaded = match crate::local_store::DocStore::open(&doc_id).await {
-                Ok(store) => store.load().await,
-                Err(e) => Err(e),
-            };
-            let persisted = match loaded {
-                Ok(Some(persisted)) => persisted,
+            let persisted = match stored_body(&doc_id).await {
+                Ok(Stored::Whole(persisted)) => persisted,
                 // Nothing durable: nothing to deliver.
-                Ok(None) => {
-                    confirm_delivered(&doc_id, seq);
-                    delivery_done(&doc_id);
+                Ok(Stored::Absent) => {
+                    body_delivered(&doc_id, &book_id, seq, None).await;
+                    return;
+                }
+                Ok(Stored::Torn) => {
+                    log::info!("sync {doc_id}: being rewritten as it was read; later");
+                    delivery_waits(&doc_id, &book_id);
                     return;
                 }
                 Err(e) => {
                     log::warn!("sync {doc_id}: could not load it to deliver: {e}");
-                    delivery_done(&doc_id);
+                    delivery_waits(&doc_id, &book_id);
                     return;
                 }
             };
@@ -2050,11 +2282,9 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                     return;
                 }
                 send_post(&update_url, update, move |result| match result {
-                    Ok(_) => {
-                        delivery_succeeded(&doc_id);
-                        confirm_delivered(&doc_id, seq);
-                        delivery_done(&doc_id);
-                    }
+                    Ok(_) => crate::local_store::spawn(async move {
+                        body_delivered(&doc_id, &book_id, seq, Some(persisted)).await;
+                    }),
                     Err(e) => delivery_failed(&doc_id, &book_id, Some(&e)),
                 });
             });
@@ -2065,6 +2295,489 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
 #[cfg(test)]
 fn start_delivery(doc_id: String, _book_id: String, _seq: u64) {
     SENT.with(|s| s.borrow_mut().push(format!("DELIVER {doc_id}")));
+}
+
+// ── Delivering a closed book's project ───────────────────────────────────────
+//
+// A project-backed book's structure edits travel only in its `project:` exchange (no
+// REST write since P3), and only an open book registers its project. Edits still unsent
+// when the page reloads or the tab closes (made inside the push debounce, or offline)
+// therefore used to wait until this device next opened that book, with every other
+// device, beta reader, agent and dashboard count missing them meanwhile. A **courier**
+// per closed book closes that gap, the way [`deliver_body`] does for closed bodies.
+//
+// It loads the *stored* project into memory, runs the ordinary exchange with that copy,
+// and throws the copy away. What the server sends back lives only in it: **nothing is
+// written to the stored document**, so an editor (here or in another tab) that opens the
+// book meanwhile loses nothing, and there is no local state to replace. Its whole effect
+// on this device is clearing the unsent marker, and only once the server holds every
+// change the store holds *at that moment* ([`project_exchanged`] reads it again: another
+// tab may have written while the exchange ran).
+//
+// What the server's answers mean for it ([`courier_reaction`]):
+//
+// - **409** (the push was refused, or the histories are unrelated): stop. The way out is
+//   `local_book::install_server_project` → `rescue_onto`, which replaces the open
+//   project and tells the author what was left out; with no book open there is nothing
+//   to replace and nowhere to say it. The marker stays, and the next open meets the same
+//   409 and runs the rescue as it always has.
+// - **426**: hold the book, as any document of it would.
+// - **403/404/410** (a rollback, a deleted book, another account's): stop. The notice a
+//   rollback owes the author is given at the next open (`local_book::enter` reads the
+//   marker).
+// - **401**: stop until the next sign-in.
+// - offline, 5xx, 408, 429: try again on the engine's backoff curve.
+//
+// Stopping is for the session and drops nothing.
+//
+// **Bodies follow.** Once the server holds the project, the book's closed unsent bodies go
+// too, or a chapter made and written offline would reach other devices empty. They are the
+// courier's until they land: a closed book has no sweep to retry them, so passing trouble
+// re-arms it, and a later session starts one for a project-backed book with only bodies
+// left to send.
+
+/// Where one closed book's courier stands. Absent: nothing to do, or done.
+enum Courier {
+    /// Waiting for its timer (the first attempt, or a retry after what `Tries` counts).
+    Armed(Tries),
+    /// An exchange is running.
+    InFlight(Tries),
+    /// The server's answer (`status`; 0 when the stored copy itself is the trouble)
+    /// means trying again cannot help while the book is closed.
+    Stopped { status: u16 },
+}
+
+/// What a courier has met in a row. Counted apart: only a copy that will not read ends it,
+/// and an evening offline must not use up those tries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tries {
+    /// Passing trouble with the server or the network.
+    passing: u32,
+    /// Reads of the stored copy that gave no project.
+    unreadable: u32,
+}
+
+thread_local! {
+    /// Couriers by book id.
+    static COURIERS: RefCell<HashMap<String, Courier>> = RefCell::new(HashMap::new());
+    /// The account the couriers last ran for ([`couriers_signed_in`]).
+    static COURIER_USER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Per closed book: passing failures of its bodies' deliveries since one last landed.
+    static BODY_RETRIES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+/// What a failed courier request means ([`courier_failed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CourierReaction {
+    Hold(u32),
+    Stop,
+    Retry,
+}
+
+fn courier_reaction(e: &BinError) -> CourierReaction {
+    match react(e) {
+        Reaction::Hold(required) => CourierReaction::Hold(required),
+        _ => match e.status {
+            408 | 429 => CourierReaction::Retry,
+            400..=499 => CourierReaction::Stop,
+            _ => CourierReaction::Retry,
+        },
+    }
+}
+
+/// Whether `label`'s own registration is carrying it: registered, its document open, and
+/// not parked for a sign-in that may come without the book being opened again.
+fn engine_carries(label: &str) -> bool {
+    let doc = ENGINE.with(|e| {
+        e.borrow()
+            .get(label)
+            .filter(|entry| entry.phase != Phase::Unauthed)
+            .map(|entry| entry.doc.clone())
+    });
+    doc.is_some_and(|doc| doc.still_open())
+}
+
+/// Whether `book_id`'s project holds unsent work the engine is not carrying.
+fn project_waits(book_id: &str) -> bool {
+    let label = format!("project:{book_id}");
+    has_unsent(&label) && !engine_carries(&label)
+}
+
+/// Whether `book_id` is a closed project-backed book with unsent bodies worth sending
+/// (an open book's are its sweep's).
+fn bodies_wait(book_id: &str) -> bool {
+    book_is_project(book_id)
+        && crate::local_book::open_book_id().as_deref() != Some(book_id)
+        && PENDING.with(|p| {
+            p.borrow().iter().any(|(label, pending)| {
+                pending.book_id == book_id
+                    && is_body_label(label)
+                    && delivery_strikes(label) < MAX_DELIVERY_STRIKES
+            })
+        })
+}
+
+/// Whether `book_id` syncs here, is not held, and holds unsent work only a courier can
+/// carry.
+fn courier_wanted(book_id: &str) -> bool {
+    unsent_hydrated()
+        && enabled_for_book(book_id)
+        && !book_is_held(book_id)
+        && crate::client_id::speaks_projects()
+        && (project_waits(book_id) || bodies_wait(book_id))
+}
+
+/// Start a courier for every closed book that holds unsent work.
+fn deliver_closed_books() {
+    let books: std::collections::HashSet<String> =
+        PENDING.with(|p| p.borrow().values().map(|pending| pending.book_id.clone()).collect());
+    for book_id in books {
+        deliver_closed_book(&book_id);
+    }
+}
+
+/// A closed book's body met passing trouble: its courier tries again on the backoff curve.
+/// One timer, however many of its bodies failed at once.
+fn retry_closed_bodies(book_id: &str) {
+    if COURIERS.with(|c| c.borrow().contains_key(book_id)) || !courier_wanted(book_id) {
+        return;
+    }
+    let failures = BODY_RETRIES.with(|r| {
+        let mut map = r.borrow_mut();
+        let n = map.entry(book_id.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    });
+    arm_courier(book_id, Tries::default(), backoff(failures));
+}
+
+/// Start `book_id`'s courier, unless it has one or needs none.
+///
+/// After the push debounce rather than at once: at startup the page may be about to open
+/// this very book, whose own exchange then carries the work.
+fn deliver_closed_book(book_id: &str) {
+    if COURIERS.with(|c| c.borrow().contains_key(book_id)) {
+        return;
+    }
+    arm_courier(book_id, Tries::default(), NUDGE_DEBOUNCE_MS);
+}
+
+fn arm_courier(book_id: &str, tries: Tries, delay_ms: u32) {
+    if !courier_wanted(book_id) {
+        courier_done(book_id);
+        return;
+    }
+    COURIERS.with(|c| {
+        c.borrow_mut()
+            .insert(book_id.to_string(), Courier::Armed(tries));
+    });
+    let book_id = book_id.to_string();
+    detached(|| {
+        rinch_core::set_timeout(delay_ms, move || run_courier(&book_id));
+    });
+}
+
+/// The courier's timer fired: begin the project's exchange, or, with the project already on
+/// the server, send the bodies that are left.
+fn run_courier(book_id: &str) {
+    let tries = COURIERS.with(|c| match c.borrow().get(book_id) {
+        Some(Courier::Armed(tries)) => Some(*tries),
+        _ => None,
+    });
+    let Some(tries) = tries else { return };
+    if !courier_wanted(book_id) {
+        courier_done(book_id);
+        return;
+    }
+    if crate::logout::pending() {
+        // Signed out, the server not told yet: its session may still be open, and nothing
+        // goes under a session the author has left. The next sign-in starts it again
+        // (`register_user`).
+        courier_done(book_id);
+        return;
+    }
+    if !project_waits(book_id) {
+        courier_done(book_id);
+        deliver_unsent(book_id);
+        return;
+    }
+    let label = format!("project:{book_id}");
+    if crate::local_store::is_storing(&label) {
+        // Left a moment ago, its last edits still on their way into the store.
+        arm_courier(book_id, tries, NUDGE_DEBOUNCE_MS);
+        return;
+    }
+    COURIERS.with(|c| {
+        c.borrow_mut()
+            .insert(book_id.to_string(), Courier::InFlight(tries));
+    });
+    let seq = pending_seq(&label);
+    start_project_delivery(book_id.to_string(), seq);
+}
+
+fn courier_done(book_id: &str) {
+    COURIERS.with(|c| {
+        c.borrow_mut().remove(book_id);
+    });
+}
+
+fn stop_courier(book_id: &str, status: u16) {
+    COURIERS.with(|c| {
+        c.borrow_mut()
+            .insert(book_id.to_string(), Courier::Stopped { status });
+    });
+}
+
+/// `book_id` is open on its project: an earlier refusal is the engine's to settle now.
+fn forget_stopped_courier(book_id: &str) {
+    COURIERS.with(|c| {
+        let mut map = c.borrow_mut();
+        if matches!(map.get(book_id), Some(Courier::Stopped { .. })) {
+            map.remove(book_id);
+        }
+    });
+}
+
+/// `user_id` signed in. Couriers stopped for want of a sign-in may run again, and under
+/// another account than before so may all of them: "not yours" was about that account.
+fn couriers_signed_in(user_id: &str) {
+    let switched = COURIER_USER.with(|u| {
+        u.borrow_mut()
+            .replace(user_id.to_string())
+            .is_some_and(|previous| previous != user_id)
+    });
+    COURIERS.with(|c| {
+        c.borrow_mut().retain(|_, courier| match courier {
+            Courier::Stopped { status } => !switched && *status != 401,
+            _ => true,
+        });
+    });
+    if switched {
+        // The same for the bodies: a refusal counted under another account says nothing of
+        // this one.
+        DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
+        BODY_RETRIES.with(|r| r.borrow_mut().clear());
+    }
+}
+
+/// The browser says the network is back: couriers waiting out a backoff go now.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn back_online() {
+    let waiting: Vec<String> = COURIERS.with(|c| {
+        c.borrow()
+            .iter()
+            .filter(|(book_id, courier)| match courier {
+                Courier::Armed(tries) => {
+                    tries.passing > 0 || BODY_RETRIES.with(|r| r.borrow().contains_key(*book_id))
+                }
+                _ => false,
+            })
+            .map(|(book_id, _)| book_id.clone())
+            .collect()
+    });
+    for book_id in waiting {
+        run_courier(&book_id);
+    }
+}
+
+/// A courier's request failed. Never drops the marker or touches the stored copy.
+fn courier_failed(book_id: &str, e: &BinError) {
+    match courier_reaction(e) {
+        CourierReaction::Hold(required) => {
+            hold_book(book_id, required);
+            courier_done(book_id);
+        }
+        CourierReaction::Stop => {
+            log::info!(
+                "sync project:{book_id}: closed delivery not accepted ({}); kept on this device, \
+                 for when the project is next opened",
+                e.status
+            );
+            stop_courier(book_id, e.status);
+        }
+        CourierReaction::Retry => {
+            log::debug!("sync project:{book_id}: closed delivery: {} {}", e.status, e.message);
+            let mut tries = courier_tries(book_id);
+            tries.passing += 1;
+            arm_courier(book_id, tries, backoff(tries.passing));
+        }
+    }
+}
+
+fn courier_tries(book_id: &str) -> Tries {
+    COURIERS.with(|c| match c.borrow().get(book_id) {
+        Some(Courier::Armed(tries) | Courier::InFlight(tries)) => *tries,
+        _ => Tries::default(),
+    })
+}
+
+/// The stored project read: earlier reads that did not are forgotten.
+#[cfg_attr(test, allow(dead_code))]
+fn courier_readable(book_id: &str) {
+    COURIERS.with(|c| {
+        if let Some(Courier::InFlight(tries)) = c.borrow_mut().get_mut(book_id) {
+            tries.unreadable = 0;
+        }
+    });
+}
+
+/// The stored project could not be read. Usually it can a moment later (another tab
+/// publishing a new generation sweeps the one this read had found), so a few more tries;
+/// then stop, with the marker kept: nothing was confirmed.
+#[cfg_attr(test, allow(dead_code))]
+fn courier_unreadable(book_id: &str) {
+    let mut tries = courier_tries(book_id);
+    tries.unreadable += 1;
+    if tries.unreadable >= MAX_DELIVERY_STRIKES {
+        stop_courier(book_id, 0);
+    } else {
+        arm_courier(book_id, tries, backoff(tries.unreadable));
+    }
+}
+
+/// A closed book's project on its way to the server: an in-memory copy of the stored
+/// document and this exchange's protocol state. Never persisted.
+struct Parcel {
+    project: plotweb_crdt::project::Project,
+    state: SyncState,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl Parcel {
+    fn new(project: plotweb_crdt::project::Project) -> Self {
+        Parcel {
+            project,
+            state: SyncState::new(),
+        }
+    }
+
+    /// The next message to send; `None` once the server holds everything we have.
+    fn generate(&mut self) -> Option<Vec<u8>> {
+        self.project
+            .doc_mut()
+            .sync()
+            .generate_sync_message(&mut self.state)
+            .map(|m| m.encode())
+    }
+
+    /// Merge a reply into this copy only.
+    fn receive(&mut self, reply: &[u8]) -> Result<(), String> {
+        let message = SyncMessage::decode(reply).map_err(|e| e.to_string())?;
+        self.project
+            .doc_mut()
+            .sync()
+            .receive_sync_message(&mut self.state, message)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether this copy, all of which the server now holds, has every change `stored`
+    /// has.
+    fn covers(&self, stored: &plotweb_crdt::project::Project) -> bool {
+        use automerge::ReadDoc as _;
+        stored
+            .doc()
+            .clone()
+            .get_heads()
+            .iter()
+            .all(|head| self.project.doc().get_change_by_hash(head).is_some())
+    }
+}
+
+/// The project this device has stored for `book_id`.
+#[cfg_attr(test, allow(dead_code))]
+async fn stored_project(
+    book_id: &str,
+) -> rinch_storage::StorageResult<Option<plotweb_crdt::project::Project>> {
+    let store = crate::local_store::DocStore::open(&format!("project:{book_id}")).await?;
+    crate::local_book::stored_project(&store).await
+}
+
+#[cfg(not(test))]
+fn start_project_delivery(book_id: String, seq: u64) {
+    detached(move || {
+        crate::local_store::spawn(async move {
+            match stored_project(&book_id).await {
+                Ok(Some(project)) => {
+                    courier_readable(&book_id);
+                    project_round(book_id, seq, Parcel::new(project), 0);
+                }
+                Ok(None) => {
+                    log::warn!("sync project:{book_id}: marked unsent, but no readable copy is stored");
+                    courier_unreadable(&book_id);
+                }
+                Err(e) => {
+                    log::warn!("sync project:{book_id}: could not load it to deliver: {e}");
+                    courier_unreadable(&book_id);
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+fn start_project_delivery(book_id: String, _seq: u64) {
+    SENT.with(|s| s.borrow_mut().push(format!("DELIVER project:{book_id}")));
+}
+
+/// One request/response of a courier's exchange, as [`round`] is of an open document's.
+#[cfg_attr(test, allow(dead_code))]
+fn project_round(book_id: String, seq: u64, mut parcel: Parcel, n: u32) {
+    // Held mid-exchange: nothing more leaves for this book.
+    if book_is_held(&book_id) {
+        courier_done(&book_id);
+        return;
+    }
+    let trouble = |message: String| BinError { status: 0, message };
+    if n >= MAX_ROUNDS {
+        log::warn!("sync project:{book_id}: closed delivery did not settle in {MAX_ROUNDS} rounds");
+        courier_failed(&book_id, &trouble("did not settle".into()));
+        return;
+    }
+    let Some(message) = parcel.generate() else {
+        project_exchanged(book_id, seq, parcel);
+        return;
+    };
+    let url = Doc::Project(book_id.clone()).url();
+    send_post(&url, message, move |result| match result {
+        Ok(reply) if reply.is_empty() => project_exchanged(book_id, seq, parcel),
+        Ok(reply) => match parcel.receive(&reply) {
+            Ok(()) => project_round(book_id, seq, parcel, n + 1),
+            Err(e) => {
+                log::warn!("sync project:{book_id}: undecodable reply: {e}");
+                courier_failed(&book_id, &trouble(e));
+            }
+        },
+        Err(e) => courier_failed(&book_id, &e),
+    });
+}
+
+/// The server holds everything in `parcel`. Confirm the delivery only if that is still
+/// everything stored here; otherwise (another tab wrote meanwhile) go round again.
+#[cfg_attr(test, allow(dead_code))]
+fn project_exchanged(book_id: String, seq: u64, parcel: Parcel) {
+    crate::local_store::spawn(async move {
+        // A legacy replay this device had applied is on the server too, whatever was
+        // stored since: say so, or the next open would replay it again.
+        crate::replay::delivered_closed(&book_id, &parcel.project).await;
+        let label = format!("project:{book_id}");
+        let covered = confirm_stored(&label, seq, &Delivered::Project(parcel)).await;
+        project_delivered(&book_id, covered);
+    });
+}
+
+/// End a courier's exchange: `covered`, the server holds every change stored here and the
+/// project has left the unsent set.
+fn project_delivered(book_id: &str, covered: bool) {
+    courier_done(book_id);
+    if project_waits(book_id) {
+        // Edited since, or not covered. The bodies wait for that round too: one it names
+        // would meet a 404.
+        deliver_closed_book(book_id);
+    } else if covered {
+        // Bodies that met a 404 waiting for this structure, then the rest.
+        retry_after_structure(book_id);
+        deliver_unsent(book_id);
+    }
 }
 
 /// Whether a closed body's stored copy (`snapshot` + `deltas`) holds nothing the
@@ -2081,6 +2794,7 @@ pub(crate) fn local_within_server(
 /// The stored body document as plain yrs, for [`start_delivery`] and the sweep's
 /// install check: no editor, no projection, nothing written back.
 mod headless {
+    use crate::local_store::PersistedDoc;
     use yrs::updates::decoder::Decode;
     use yrs::updates::encoder::Encode;
     use yrs::{Doc, OffsetKind, Options, ReadTxn, StateVector, Transact, Update};
@@ -2117,7 +2831,17 @@ mod headless {
     /// Compared as a merge rather than by diffing: a v1 diff always carries the whole
     /// delete set, so it is never empty for a document anyone has deleted from.
     pub(super) fn within(snapshot: &[u8], deltas: &[Vec<u8>], server: &[u8]) -> Option<bool> {
-        let merged = load(server, &[])?;
+        adds_nothing(load(server, &[])?, snapshot, deltas)
+    }
+
+    /// Whether `sent`, a stored document the server has taken, holds everything `now`, the
+    /// same document read again later, does.
+    pub(super) fn covers(sent: &PersistedDoc, now: &PersistedDoc) -> Option<bool> {
+        adds_nothing(load(&sent.snapshot, &sent.deltas)?, &now.snapshot, &now.deltas)
+    }
+
+    /// Whether merging `snapshot` and `deltas` into `merged` changes nothing in it.
+    fn adds_nothing(merged: Doc, snapshot: &[u8], deltas: &[Vec<u8>]) -> Option<bool> {
         let before = merged.transact().snapshot();
         {
             let mut txn = merged.transact_mut();
@@ -2279,6 +3003,15 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
         return;
     }
     if !doc.still_open() {
+        // A project whose book the author left: this registration has nothing more to
+        // drive. Whatever it had not sent goes by courier, from the stored copy.
+        if let Doc::Project(book_id) = &doc {
+            // A refusal its courier met earlier was settled while the book was open.
+            drop_entry(&label);
+            forget_stopped_courier(book_id);
+            deliver_closed_book(book_id);
+            return;
+        }
         finish(&label, true);
         return;
     }
@@ -3483,5 +4216,799 @@ mod upgrade_tests {
         assert_eq!(count_unsent(&pending, "b", Some(&present)), 3, "the structure doc counts");
         assert_eq!(count_unsent(&pending, "b", None), 4, "unknown structure: count all");
         assert_eq!(count_unsent(&pending, "c", None), 1);
+    }
+}
+
+/// The courier of a closed book's project: what starts one, what each answer does to it,
+/// and that the stored copy and its unsent marker only ever change when the server holds
+/// everything.
+#[cfg(test)]
+mod courier_tests {
+    use super::*;
+    use plotweb_crdt::project::{Project, legacy_view, project_from_book};
+
+    fn status(code: u16) -> BinError {
+        BinError { status: code, message: String::new() }
+    }
+
+    fn sent() -> Vec<String> {
+        SENT.with(|s| s.borrow().clone())
+    }
+
+    /// A closed, cut-over book whose project kept unsent edits from an earlier session.
+    fn closed_book(id: &str) -> String {
+        HYDRATED.with(|h| h.set(true));
+        CUTOVER.with(|c| c.borrow_mut().insert(id.to_string()));
+        let label = format!("project:{id}");
+        PENDING.with(|p| p.borrow_mut().insert(label.clone(), Pending { book_id: id.into(), seq: 1 }));
+        label
+    }
+
+    fn armed(id: &str) -> Option<u32> {
+        COURIERS.with(|c| match c.borrow().get(id) {
+            Some(Courier::Armed(tries)) => Some(tries.passing + tries.unreadable),
+            _ => None,
+        })
+    }
+
+    fn stopped(id: &str) -> Option<u16> {
+        COURIERS.with(|c| match c.borrow().get(id) {
+            Some(Courier::Stopped { status }) => Some(*status),
+            _ => None,
+        })
+    }
+
+    fn idle(id: &str) -> bool {
+        COURIERS.with(|c| !c.borrow().contains_key(id))
+    }
+
+    /// Arm `id`'s courier and let its timer fire.
+    fn run(id: &str) {
+        deliver_closed_book(id);
+        run_courier(id);
+    }
+
+    #[test]
+    fn each_closed_unsent_project_is_sent_once() {
+        closed_book("k1");
+        closed_book("k2");
+        // A book's old `book:` document is the legacy replay's, never a courier's.
+        PENDING.with(|p| p.borrow_mut().insert("book:k3".into(), Pending { book_id: "k3".into(), seq: 1 }));
+        deliver_closed_books();
+        deliver_closed_books();
+        assert!(sent().is_empty(), "nothing leaves before the timer: the book may be opening");
+        for id in ["k1", "k2", "k3"] {
+            run_courier(id);
+            run_courier(id);
+        }
+        assert_eq!(sent(), vec!["DELIVER project:k1", "DELIVER project:k2"]);
+    }
+
+    #[test]
+    fn nothing_is_sent_for_a_book_that_must_not_sync() {
+        // Not known to be cut over, held, and before the unsent set is loaded.
+        closed_book("n1");
+        CUTOVER.with(|c| c.borrow_mut().remove("n1"));
+        closed_book("n2");
+        deliver_closed_book("n2");
+        hold_book("n2", 99);
+        run_courier("n2");
+        assert!(idle("n2"), "the hold landed while the timer ran");
+        closed_book("n3");
+        HYDRATED.with(|h| h.set(false));
+        for id in ["n1", "n2", "n3"] {
+            run(id);
+            assert!(idle(id), "{id}");
+        }
+        assert!(sent().is_empty(), "{:?}", sent());
+    }
+
+    #[test]
+    fn learning_that_the_book_syncs_starts_its_courier() {
+        closed_book("lc");
+        CUTOVER.with(|c| c.borrow_mut().remove("lc"));
+        deliver_closed_books();
+        assert!(idle("lc"));
+        // As `note_cutover` does once the cached (or the server's) answer is in.
+        CUTOVER.with(|c| c.borrow_mut().insert("lc".into()));
+        deliver_closed_book("lc");
+        assert_eq!(armed("lc"), Some(0));
+    }
+
+    /// A 409's way out replaces the open project and tells the author: with the book
+    /// closed the courier stops, keeps the marker, and leaves it to the next open.
+    #[test]
+    fn a_refusal_waits_for_the_book_to_be_opened() {
+        let label = closed_book("r");
+        for code in [409, 403, 404, 410, 400] {
+            run("r");
+            courier_failed("r", &status(code));
+            assert_eq!(stopped("r"), Some(code));
+            assert!(has_unsent(&label), "{code}: the marker is never dropped");
+            SENT.with(|s| s.borrow_mut().clear());
+            run("r");
+            deliver_closed_books();
+            assert!(sent().is_empty(), "{code}: not tried again while closed");
+            // Opened (the engine settles it), edited and closed again: a fresh start.
+            forget_stopped_courier("r");
+            assert!(idle("r"));
+        }
+    }
+
+    #[test]
+    fn passing_trouble_is_retried_with_backoff() {
+        let label = closed_book("p");
+        run("p");
+        for (n, code) in [0, 500, 503, 408, 429].into_iter().enumerate() {
+            courier_failed("p", &status(code));
+            assert_eq!(armed("p"), Some(n as u32 + 1), "{code}");
+            assert!(has_unsent(&label));
+            run_courier("p");
+        }
+        assert_eq!(sent().len(), 6, "the first attempt and five retries");
+    }
+
+    #[test]
+    fn a_426_holds_the_whole_book() {
+        let label = closed_book("h");
+        run("h");
+        let upgrade = BinError {
+            status: 426,
+            message: r#"{"error":"upgrade_required","required_schema":99}"#.into(),
+        };
+        courier_failed("h", &upgrade);
+        assert!(book_is_held("h"));
+        assert!(has_unsent(&label));
+        SENT.with(|s| s.borrow_mut().clear());
+        run("h");
+        assert!(sent().is_empty() && idle("h"));
+
+        // Opened now: it joins the hold, and the banner hears of it although no store was
+        // registered when the 426 arrived.
+        let store = AppStore::new();
+        register(Doc::Project("h".into()), store);
+        assert_eq!(store.sync_holds.get().len(), 1);
+        assert_eq!(store.sync_holds.get()[0].required_schema, 99);
+        assert!(sent().is_empty());
+    }
+
+    #[test]
+    fn signing_in_retries_a_401_and_another_account_retries_everything() {
+        closed_book("s1");
+        closed_book("s2");
+        couriers_signed_in("u1");
+        stop_courier("s1", 401);
+        stop_courier("s2", 404);
+        couriers_signed_in("u1");
+        assert!(idle("s1"));
+        assert_eq!(stopped("s2"), Some(404), "the same account gets the same answer");
+        couriers_signed_in("u2");
+        assert!(idle("s2"));
+    }
+
+    #[test]
+    fn only_a_covered_delivery_confirms_and_then_the_bodies_follow() {
+        let label = closed_book("d");
+        PENDING.with(|p| {
+            p.borrow_mut().insert("chapter:d1".into(), Pending { book_id: "d".into(), seq: 1 })
+        });
+        run("d");
+        SENT.with(|s| s.borrow_mut().clear());
+        // Another tab stored more while the exchange ran: not confirmed, sent again.
+        project_delivered("d", false);
+        assert!(has_unsent(&label));
+        assert_eq!(armed("d"), Some(0));
+        assert!(sent().is_empty(), "no body before the structure that names it");
+
+        // Edited here right after it was confirmed: sent again, and still no body, since the
+        // new edit may be what names it.
+        run_courier("d");
+        SENT.with(|s| s.borrow_mut().clear());
+        project_delivered("d", true);
+        assert!(has_unsent(&label));
+        assert_eq!(armed("d"), Some(0));
+        assert!(sent().is_empty(), "{:?}", sent());
+
+        run_courier("d");
+        assert!(confirm_delivered(&label, 1));
+        project_delivered("d", true);
+        assert!(!has_unsent(&label));
+        assert!(idle("d"));
+        assert!(sent().contains(&"DELIVER chapter:d1".to_string()), "{:?}", sent());
+    }
+
+    /// Switching to another book (or to none) leaves the old registration behind; its
+    /// next cycle hands what it had not sent to a courier and ends for good.
+    #[test]
+    fn a_project_left_with_unsent_edits_is_handed_over() {
+        let label = closed_book("l");
+        ENGINE.with(|e| {
+            e.borrow_mut()
+                .insert(label.clone(), Entry::new(Doc::Project("l".into()), Phase::Idle))
+        });
+        start_cycle(&label);
+        assert!(doc_of(&label).is_none(), "nothing polls a closed project");
+        assert_eq!(armed("l"), Some(0));
+        assert!(has_unsent(&label));
+    }
+
+    /// The bodies are the courier's until they land: passing trouble re-arms it, and a
+    /// later session with only a body left to send starts one too.
+    #[test]
+    fn a_closed_books_bodies_are_retried_and_outlive_the_session() {
+        HYDRATED.with(|h| h.set(true));
+        CUTOVER.with(|c| c.borrow_mut().insert("bo".into()));
+        PENDING.with(|p| {
+            p.borrow_mut().insert("chapter:b1".into(), Pending { book_id: "bo".into(), seq: 1 })
+        });
+        deliver_closed_books();
+        assert!(idle("bo"), "a book not known to be project-backed keeps today's rule");
+        PROJECT_BOOKS.with(|p| p.borrow_mut().insert("bo".into()));
+        run("bo");
+        assert_eq!(sent(), vec!["DELIVER chapter:b1"], "the project itself has nothing to send");
+        assert!(idle("bo"));
+
+        delivery_failed("chapter:b1", "bo", Some(&status(503)));
+        assert_eq!(armed("bo"), Some(0));
+        assert_eq!(BODY_RETRIES.with(|r| r.borrow()["bo"]), 1);
+        run_courier("bo");
+        delivery_failed("chapter:b1", "bo", Some(&status(0)));
+        assert_eq!(BODY_RETRIES.with(|r| r.borrow()["bo"]), 2, "each wait is longer");
+        run_courier("bo");
+        assert_eq!(sent().len(), 3);
+
+        // Answers that retrying cannot fix never re-arm it, and end it at three.
+        for _ in 0..MAX_DELIVERY_STRIKES {
+            delivery_failed("chapter:b1", "bo", Some(&status(404)));
+            assert!(idle("bo"));
+        }
+        run("bo");
+        assert_eq!(sent().len(), 3);
+        assert!(has_unsent("chapter:b1"));
+
+        delivery_succeeded("chapter:b1", "bo");
+        assert!(BODY_RETRIES.with(|r| r.borrow().is_empty()));
+    }
+
+    /// Review: a courier in flight when the book was opened can record its 409 after the
+    /// open forgot the earlier ones. The engine settled that refusal; it must not keep
+    /// the next hand-over from happening.
+    #[test]
+    fn a_refusal_met_while_the_book_was_open_does_not_block_the_hand_over() {
+        let label = closed_book("ho");
+        run("ho");
+        stop_courier("ho", 409);
+        ENGINE.with(|e| {
+            e.borrow_mut()
+                .insert(label.clone(), Entry::new(Doc::Project("ho".into()), Phase::Idle))
+        });
+        start_cycle(&label);
+        assert_eq!(armed("ho"), Some(0));
+    }
+
+    /// Review: confirmed and edited again while a delivery is in flight. The new edit
+    /// must not reuse the number that delivery was sent under.
+    #[test]
+    fn a_delivery_never_confirms_an_edit_made_after_its_marker_was_cleared() {
+        HYDRATED.with(|h| h.set(true));
+        let label = "project:re".to_string();
+        ENGINE.with(|e| {
+            e.borrow_mut()
+                .insert(label.clone(), Entry::new(Doc::Project("re".into()), Phase::Idle))
+        });
+        note_local_edit(&label);
+        let in_flight = pending_seq(&label);
+        // The open book's own exchange confirms it, then the author edits again.
+        confirm_delivered(&label, in_flight);
+        assert!(!has_unsent(&label));
+        note_local_edit(&label);
+        assert!(!confirm_delivered(&label, in_flight));
+        assert!(has_unsent(&label));
+    }
+
+    #[test]
+    fn a_copy_that_does_not_read_is_tried_a_few_times_then_left() {
+        let label = closed_book("ur");
+        run("ur");
+        courier_unreadable("ur");
+        assert_eq!(armed("ur"), Some(1));
+        run_courier("ur");
+        courier_unreadable("ur");
+        assert_eq!(armed("ur"), Some(2));
+        run_courier("ur");
+        courier_unreadable("ur");
+        assert_eq!(stopped("ur"), Some(0));
+        assert!(has_unsent(&label));
+    }
+
+    fn sample() -> Project {
+        let book = plotweb_crdt::BookStructure {
+            title: "Courier".into(),
+            chapters: vec![("c1".into(), "One".into())],
+            ..Default::default()
+        };
+        project_from_book("b", &book).expect("projects").project
+    }
+
+    /// The server's half of one exchange: a fresh protocol state per request, as
+    /// `plotweb-server/src/sync.rs` runs it.
+    fn serve(server: &mut Project, message: &[u8]) -> Vec<u8> {
+        let mut state = SyncState::new();
+        let message = SyncMessage::decode(message).unwrap();
+        server.doc_mut().sync().receive_sync_message(&mut state, message).unwrap();
+        server.doc_mut().sync().generate_sync_message(&mut state).map(|m| m.encode()).unwrap_or_default()
+    }
+
+    fn titles(p: &Project) -> Vec<String> {
+        legacy_view(p).chapters.into_iter().map(|(_, title)| title).collect()
+    }
+
+    #[test]
+    fn the_exchange_brings_the_server_up_to_date_and_leaves_the_stored_copy_alone() {
+        use plotweb_crdt::project::native;
+        let mut server = sample();
+        let mut stored = Project::load(&server.save()).unwrap();
+        // Both moved on: a chapter made here, one made elsewhere.
+        native::apply(&mut stored, |p| native::add_chapter(p, "mine", "Made here")).unwrap();
+        native::apply(&mut server, |p| native::add_chapter(p, "theirs", "Made elsewhere")).unwrap();
+        let bytes = stored.save();
+
+        let mut parcel = Parcel::new(Project::load(&bytes).unwrap());
+        let mut rounds = 0;
+        while let Some(message) = parcel.generate() {
+            let reply = serve(&mut server, &message);
+            if reply.is_empty() {
+                break;
+            }
+            parcel.receive(&reply).unwrap();
+            rounds += 1;
+            assert!(rounds < MAX_ROUNDS, "settles");
+        }
+        let mut got = titles(&server);
+        got.sort();
+        assert_eq!(got, vec!["Made elsewhere", "Made here", "One"]);
+        assert_eq!(titles(&stored), vec!["One", "Made here"], "the stored copy is only read");
+
+        assert!(parcel.covers(&stored));
+        // An edit stored after the parcel was packed is not covered by its delivery.
+        native::apply(&mut stored, |p| native::add_chapter(p, "late", "Made since")).unwrap();
+        assert!(!parcel.covers(&stored));
+        assert!(parcel.receive(b"not a message").is_err());
+    }
+
+    // ── Two tabs, one store ─────────────────────────────────────────────────
+    //
+    // These run over a real (temporary) store. The other tab is played by a hook on the
+    // store: it writes at the exact step of this tab's work a test names.
+
+    use crate::local_store::{DocStore, PersistedDoc, use_test_backend};
+    use rinch_storage::{FsStore, StorageFuture, Store};
+
+    /// A store that runs `hook` once, right before or after the `nth` operation whose
+    /// description (`"get key"`, `"delete key"`…) starts with `at`.
+    struct Interrupted {
+        inner: Rc<dyn Store>,
+        hooks: Rc<RefCell<Vec<Hook>>>,
+    }
+
+    struct Hook {
+        at: String,
+        skip: u32,
+        run: Box<dyn FnOnce(Rc<dyn Store>)>,
+    }
+
+    impl Interrupted {
+        fn reached(&self, op: String) {
+            let mut due = Vec::new();
+            {
+                let mut hooks = self.hooks.borrow_mut();
+                let mut i = 0;
+                while i < hooks.len() {
+                    if !op.starts_with(&hooks[i].at) {
+                        i += 1;
+                    } else if hooks[i].skip > 0 {
+                        hooks[i].skip -= 1;
+                        i += 1;
+                    } else {
+                        due.push(hooks.remove(i));
+                    }
+                }
+            }
+            for hook in due {
+                (hook.run)(self.inner.clone());
+            }
+        }
+    }
+
+    impl Store for Interrupted {
+        fn get(&self, key: &str) -> StorageFuture<Option<Vec<u8>>> {
+            self.reached(format!("get {key}"));
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> StorageFuture<()> {
+            self.reached(format!("put {key}"));
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> StorageFuture<()> {
+            self.reached(format!("delete {key}"));
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> StorageFuture<Vec<String>> {
+            self.reached(format!("list {prefix}"));
+            self.inner.list(prefix)
+        }
+    }
+
+    struct Device {
+        _dir: tempfile::TempDir,
+        store: Rc<dyn Store>,
+        hooks: Rc<RefCell<Vec<Hook>>>,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let hooks = Rc::new(RefCell::new(Vec::new()));
+            use_test_backend(Rc::new(Interrupted { inner: store.clone(), hooks: hooks.clone() }));
+            Device { _dir: dir, store, hooks }
+        }
+
+        /// The other tab does `run` just before this tab's operation `at` (after `skip` of
+        /// the same).
+        fn other_tab(&self, at: &str, skip: u32, run: impl FnOnce(Rc<dyn Store>) + 'static) {
+            self.hooks.borrow_mut().push(Hook { at: at.into(), skip, run: Box::new(run) });
+        }
+
+        fn all_ran(&self) -> bool {
+            self.hooks.borrow().is_empty()
+        }
+
+        fn marked(&self, label: &str) -> bool {
+            now(self.store.get(&format!("_unsent/{label}"))).is_some()
+        }
+    }
+
+    /// Resolve a storage future: `FsStore`'s are ready at the first poll.
+    fn now<T>(fut: impl Future<Output = rinch_storage::StorageResult<T>>) -> T {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(fut).poll(&mut cx) {
+            std::task::Poll::Ready(v) => v.unwrap(),
+            std::task::Poll::Pending => panic!("pended"),
+        }
+    }
+
+    /// Another tab stores `snapshot` as `label`'s content and then marks it, as
+    /// [`content_stored`] has it do.
+    fn stored_elsewhere(store: Rc<dyn Store>, label: &str, book: &str, snapshot: &[u8]) {
+        now(DocStore::with_backend(store.clone(), label).publish_snapshot(snapshot));
+        now(store.put(&format!("_unsent/{label}"), book.as_bytes()));
+    }
+
+    /// `text` as a stored body, continuing `from`.
+    fn body(from: &[u8], text: &str) -> Vec<u8> {
+        use yrs::updates::decoder::Decode as _;
+        use yrs::{ReadTxn as _, Text as _, Transact as _};
+        let doc = yrs::Doc::new();
+        let content = doc.get_or_insert_text("t");
+        let mut txn = doc.transact_mut();
+        if !from.is_empty() {
+            txn.apply_update(yrs::Update::decode_v1(from).unwrap()).unwrap();
+        }
+        content.push(&mut txn, text);
+        txn.encode_state_as_update_v1(&yrs::StateVector::default())
+    }
+
+    fn whole(snapshot: &[u8]) -> Option<PersistedDoc> {
+        Some(PersistedDoc { snapshot: snapshot.to_vec(), deltas: Vec::new() })
+    }
+
+    /// A project-backed closed book `id` with an unsent chapter holding `text`, durably.
+    fn closed_chapter(device: &Device, id: &str, text: &str) -> (String, Vec<u8>) {
+        HYDRATED.with(|h| h.set(true));
+        CUTOVER.with(|c| c.borrow_mut().insert(id.into()));
+        PROJECT_BOOKS.with(|p| p.borrow_mut().insert(id.into()));
+        let label = format!("chapter:{id}");
+        let first = body(b"", text);
+        stored_elsewhere(device.store.clone(), &label, id, &first);
+        PENDING.with(|p| p.borrow_mut().insert(label.clone(), Pending { book_id: id.into(), seq: 1 }));
+        (label, first)
+    }
+
+    fn deliver_now(label: &str, book: &str, sent: Option<PersistedDoc>) {
+        let done = async {
+            body_delivered(label, book, 1, sent).await;
+            Ok(())
+        };
+        now(done);
+    }
+
+    #[test]
+    fn a_body_delivered_whole_leaves_the_unsent_set() {
+        let device = Device::new();
+        let (label, first) = closed_chapter(&device, "t1", "Start. ");
+        deliver_now(&label, "t1", whole(&first));
+        assert!(!has_unsent(&label) && !device.marked(&label));
+        assert!(idle("t1"));
+    }
+
+    /// Finding 1: another tab goes on typing in the chapter this one delivers. Wherever its
+    /// next keystroke lands, the marker is there at the end and the delivery is repeated.
+    #[test]
+    fn typing_in_another_tab_keeps_its_marker() {
+        for (n, (at, skip)) in [
+            // Before this tab looks again; between that look and the removal; after the
+            // removal but before the second look.
+            ("get chapter:", 0),
+            ("delete _unsent/", 0),
+            ("get chapter:", 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let device = Device::new();
+            let id = format!("ty{n}");
+            let (label, first) = closed_chapter(&device, &id, "Start. ");
+            let more = body(&first, "More. ");
+            let (l, b) = (label.clone(), id.clone());
+            device.other_tab(at, skip, move |store| stored_elsewhere(store, &l, &b, &more));
+            deliver_now(&label, &id, whole(&first));
+            assert!(device.all_ran(), "case {n} never interrupted");
+            assert!(device.marked(&label), "case {n}: the later text has no marker");
+            assert!(has_unsent(&label), "case {n}");
+            assert!(armed(&id).is_some(), "case {n}: sent again");
+            assert!(DELIVERING.with(|d| d.borrow().is_empty()));
+        }
+        // After the last look: its own marker follows the removal.
+        let device = Device::new();
+        let (label, first) = closed_chapter(&device, "ty9", "Start. ");
+        deliver_now(&label, "ty9", whole(&first));
+        stored_elsewhere(device.store.clone(), &label, "ty9", &body(&first, "More. "));
+        assert!(device.marked(&label));
+    }
+
+    /// The half of it the writing tab owes: content first, then the marker, every time.
+    #[test]
+    fn every_stored_edit_writes_its_marker_again() {
+        let device = Device::new();
+        for (doc, label) in [
+            (Doc::Project("ev".into()), "project:ev"),
+            (Doc::Body { doc_id: "chapter:ev".into(), book_id: "ev".into() }, "chapter:ev"),
+        ] {
+            ENGINE.with(|e| e.borrow_mut().insert(label.into(), Entry::new(doc, Phase::Idle)));
+            let ds = DocStore::with_backend(device.store.clone(), label);
+            let generation = now(ds.publish_snapshot(b"base"));
+            assert!(!device.marked(label), "nothing unsent, nothing marked");
+            for n in 0..3 {
+                note_local_edit(label);
+                // Another tab delivered what was there and removed the marker.
+                now(device.store.delete(&format!("_unsent/{label}")));
+                let key = format!("_unsent/{label}");
+                // Nothing may claim the marker is due before the content is in.
+                assert!(now(device.store.get(&key)).is_none());
+                if n == 1 {
+                    now(ds.publish_snapshot(b"again"));
+                } else {
+                    now(ds.append_delta(&generation, n, b"edit"));
+                }
+                assert!(device.marked(label), "{label}: edit {n}");
+            }
+            // Confirmed by its own exchange: content landing late brings nothing back.
+            ENGINE.with(|e| e.borrow_mut().get_mut(label).unwrap().sent_seq = pending_seq(label));
+            confirm_sent(label);
+            assert!(!device.marked(label));
+            now(ds.append_delta(&generation, 9, b"late"));
+            assert!(!device.marked(label));
+            assert!(MARKING.with(|m| m.borrow().is_empty()));
+        }
+    }
+
+    /// Finding 2, over the real re-read: another tab's structure edit lands at each step of
+    /// this tab's confirmation.
+    #[test]
+    fn a_structure_edit_in_another_tab_keeps_its_marker() {
+        use plotweb_crdt::project::native;
+        let steps = [("get project:", 0), ("delete _unsent/", 0), ("get project:", 2)];
+        for (n, (at, skip)) in steps.into_iter().enumerate() {
+            let device = Device::new();
+            let id = format!("st{n}");
+            let label = closed_book(&id);
+            let mut project = sample();
+            stored_elsewhere(device.store.clone(), &label, &id, &project.save());
+            let parcel = Parcel::new(Project::load(&project.save()).unwrap());
+            native::apply(&mut project, |p| native::add_chapter(p, "late", "Second")).unwrap();
+            let (l, b, more) = (label.clone(), id.clone(), project.save());
+            device.other_tab(at, skip, move |store| stored_elsewhere(store, &l, &b, &more));
+
+            run(&id);
+            project_exchanged(id.clone(), 1, parcel);
+            assert!(device.all_ran(), "case {n} never interrupted");
+            assert!(device.marked(&label), "case {n}: the later edit has no marker");
+            assert!(has_unsent(&label), "case {n}");
+            assert_eq!(armed(&id), Some(0), "case {n}: sent again");
+
+            // Sent again with everything in it: confirmed, marker and all.
+            run_courier(&id);
+            project_exchanged(id.clone(), 1, Parcel::new(project));
+            assert!(!device.marked(&label) && !has_unsent(&label), "case {n}");
+            assert!(idle(&id));
+        }
+    }
+
+    /// The same read when there is nothing readable to compare with: never "covered".
+    #[test]
+    fn a_project_that_cannot_be_read_again_is_not_confirmed() {
+        let device = Device::new();
+        let label = closed_book("nr");
+        stored_elsewhere(device.store.clone(), &label, "nr", b"not a project");
+        run("nr");
+        project_exchanged("nr".into(), 1, Parcel::new(sample()));
+        assert!(has_unsent(&label) && device.marked(&label));
+        assert_eq!(armed("nr"), Some(0));
+    }
+
+    /// Finding 2 in one tab: the book was left while its last edit was still being stored.
+    #[test]
+    fn nothing_is_read_while_this_tab_is_still_storing() {
+        let device = Device::new();
+        let label = closed_book("sl");
+        closed_chapter(&device, "sl", "x");
+        let l = label.clone();
+        device.other_tab(&format!("put {label}/"), 0, move |_| {
+            assert!(crate::local_store::is_storing(&l));
+            run("sl");
+            assert_eq!(armed("sl"), Some(0), "waits its turn");
+            assert!(sent().is_empty(), "{:?}", sent());
+        });
+        now(DocStore::with_backend(
+            Rc::new(Interrupted { inner: device.store.clone(), hooks: device.hooks.clone() }),
+            label.as_str(),
+        )
+        .publish_snapshot(b"one"));
+        assert!(device.all_ran() && !crate::local_store::is_storing(&label));
+        run_courier("sl");
+        assert_eq!(sent(), vec!["DELIVER project:sl"]);
+    }
+
+    /// Finding 7: a generation replaced in the middle of the read.
+    #[test]
+    fn a_torn_read_is_never_taken_for_an_empty_or_shorter_document() {
+        for (at, skip) in [("get chapter:tr/g0/snapshot", 0), ("list chapter:tr/g0/delta", 0)] {
+            let device = Device::new();
+            let ds = DocStore::with_backend(device.store.clone(), "chapter:tr");
+            let generation = now(ds.publish_snapshot(b"base"));
+            now(ds.append_delta(&generation, 0, b"delta"));
+            device.other_tab(at, skip, |store| {
+                now(DocStore::with_backend(store, "chapter:tr").publish_snapshot(b"base+delta"));
+            });
+            match now(stored_body("chapter:tr")) {
+                Stored::Whole(doc) => assert_eq!(doc.snapshot, b"base+delta"),
+                Stored::Absent => panic!("{at}: read as nothing stored"),
+                Stored::Torn => panic!("{at}: the new generation is whole"),
+            }
+            assert!(device.all_ran(), "{at}");
+        }
+        // Its manifest names a snapshot that is gone, for good: not "nothing to deliver".
+        let device = Device::new();
+        let (label, _) = closed_chapter(&device, "gone", "x");
+        now(device.store.delete(&format!("{label}/g0/snapshot")));
+        assert!(matches!(now(stored_body(&label)), Stored::Torn));
+        deliver_now(&label, "gone", None);
+        assert!(has_unsent(&label) && device.marked(&label));
+        assert!(matches!(now(stored_body("chapter:never")), Stored::Absent));
+    }
+
+    /// Finding 3: a replay the courier carried is recorded as replayed, once the server
+    /// holds it and not before.
+    #[test]
+    fn a_replay_delivered_with_the_book_closed_is_marked() {
+        use crate::local_store::{AppliedReplay, applied_replay, remember_applied_replay, replayed_heads};
+        use plotweb_crdt::project::native;
+        let device = Device::new();
+        let label = closed_book("rp");
+        PENDING.with(|p| {
+            p.borrow_mut().insert("book:rp".into(), Pending { book_id: "rp".into(), seq: 1 })
+        });
+        now(device.store.put("_unsent/book:rp", b"rp"));
+        let before = sample();
+        let mut project = Project::load(&sample().save()).unwrap();
+        native::apply(&mut project, |p| native::add_chapter(p, "r", "Replayed")).unwrap();
+        stored_elsewhere(device.store.clone(), &label, "rp", &project.save());
+        let heads = project.doc().clone().get_heads().iter().map(ToString::to_string).collect();
+        let applied = AppliedReplay { project_heads: heads, book_heads: vec!["h1".into()] };
+        now(remember_applied_replay("rp", &applied));
+
+        // A delivery that did not carry it says nothing of it.
+        run("rp");
+        project_exchanged("rp".into(), 1, Parcel::new(before));
+        assert_eq!(now(replayed_heads("rp")), None);
+        assert_eq!(now(applied_replay("rp")), Some(applied));
+        assert!(has_unsent("book:rp"));
+
+        run_courier("rp");
+        project_exchanged("rp".into(), 1, Parcel::new(project));
+        assert_eq!(now(replayed_heads("rp")), Some(vec!["h1".to_string()]));
+        assert_eq!(now(applied_replay("rp")), None);
+        assert!(!has_unsent("book:rp") && !device.marked("book:rp"));
+    }
+
+    /// Finding 4: the 404 of a body whose closed project has not landed is expected.
+    #[test]
+    fn a_404_before_a_closed_projects_structure_landed_is_not_a_strike() {
+        let label = closed_book("px");
+        PROJECT_BOOKS.with(|p| p.borrow_mut().insert("px".into()));
+        PENDING.with(|p| {
+            p.borrow_mut().insert("chapter:px1".into(), Pending { book_id: "px".into(), seq: 1 })
+        });
+        delivery_failed("chapter:px1", "px", Some(&status(404)));
+        assert_eq!(delivery_strikes("chapter:px1"), 0);
+        // With the structure there, a 404 is an answer.
+        assert!(confirm_delivered(&label, 1));
+        delivery_failed("chapter:px1", "px", Some(&status(404)));
+        assert_eq!(delivery_strikes("chapter:px1"), 1);
+    }
+
+    /// Finding 5: signed out (401), then in as someone else, then back.
+    #[test]
+    fn bodies_refused_under_another_account_are_sent_under_their_own() {
+        HYDRATED.with(|h| h.set(true));
+        CUTOVER.with(|c| c.borrow_mut().insert("ps".into()));
+        PROJECT_BOOKS.with(|p| p.borrow_mut().insert("ps".into()));
+        PENDING.with(|p| {
+            p.borrow_mut().insert("chapter:ps1".into(), Pending { book_id: "ps".into(), seq: 1 })
+        });
+        couriers_signed_in("owner");
+        run("ps");
+        delivery_failed("chapter:ps1", "ps", Some(&status(401)));
+        assert_eq!(delivery_strikes("chapter:ps1"), 0, "signed out is nobody's refusal");
+        assert!(idle("ps"), "and nothing is asked again until a sign-in");
+
+        couriers_signed_in("other");
+        for _ in 0..MAX_DELIVERY_STRIKES {
+            run("ps");
+            delivery_failed("chapter:ps1", "ps", Some(&status(404)));
+        }
+        SENT.with(|s| s.borrow_mut().clear());
+        run("ps");
+        assert!(sent().is_empty(), "this account has its answer");
+        couriers_signed_in("owner");
+        run("ps");
+        assert_eq!(sent(), vec!["DELIVER chapter:ps1"]);
+    }
+
+    /// Finding 6: an evening offline does not use up the tries a torn read gets.
+    #[test]
+    fn network_failures_do_not_count_as_unreadable_copies() {
+        closed_book("pu");
+        run("pu");
+        for _ in 0..5 {
+            courier_failed("pu", &status(0));
+            run_courier("pu");
+        }
+        courier_unreadable("pu");
+        assert_eq!(stopped("pu"), None);
+        run_courier("pu");
+        courier_unreadable("pu");
+        run_courier("pu");
+        // One that reads ends the count.
+        courier_readable("pu");
+        courier_failed("pu", &status(0));
+        run_courier("pu");
+        courier_unreadable("pu");
+        assert_eq!(stopped("pu"), None);
+    }
+
+    #[test]
+    fn the_network_coming_back_ends_the_wait() {
+        closed_book("on");
+        closed_book("fresh");
+        run("on");
+        courier_failed("on", &status(0));
+        deliver_closed_book("fresh");
+        SENT.with(|s| s.borrow_mut().clear());
+        back_online();
+        assert_eq!(sent(), vec!["DELIVER project:on"], "a first attempt keeps its own time");
+        back_online();
+        assert_eq!(sent().len(), 1, "one at a time");
     }
 }

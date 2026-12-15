@@ -22,13 +22,6 @@ import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } fr
  * with the content (`save_chapter_body`), which is what puts the alert below back.
  */
 
-// Needs a server started with `PLOTWEB_CUTOVER_BOOKS=*` — the flag is what makes a
-// `sync_owned` declaration mean anything at all.
-test.skip(
-  !process.env.PLOTWEB_E2E_CUTOVER,
-  "requires a cut-over server — run `npm run test:cutover`",
-);
-
 /** The throwaway state directory the launch script published. */
 function stateDir(): string {
   const file = path.join(__dirname, "..", ".e2e-state");

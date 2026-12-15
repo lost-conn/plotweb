@@ -57,11 +57,13 @@ async fn boot_state_takes_the_backup_for_what_the_variable_flags() {
     app.create_chapter(&book, "One").await;
     let other = app.create_book("Later").await;
 
-    // Nothing flagged (empty, or an `@file` that is missing): nothing taken.
-    set_flag("");
+    // Nothing flagged (`off`, here or in an `@file`): nothing taken.
+    set_flag("off");
     app.boot(None).await;
-    let missing = app.backup_root().join("no-such-flag-file");
-    set_flag(&format!("@{}", missing.display()));
+    std::fs::create_dir_all(app.backup_root()).unwrap();
+    let file = app.backup_root().join("flag-file");
+    std::fs::write(&file, "off").unwrap();
+    set_flag(&format!("@{}", file.display()));
     app.boot(None).await;
     assert!(dirs(&app).is_empty());
     assert!(!pre_projects::marker_path(app.backup_root()).exists());

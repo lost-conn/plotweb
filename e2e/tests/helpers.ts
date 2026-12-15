@@ -48,7 +48,8 @@ export async function login(page: Page, username: string, password: string) {
 
 /** Create a book from the dashboard and return its id (from the URL once open). */
 export async function createBook(page: Page, title: string): Promise<string> {
-  await page.getByRole("button", { name: "New project" }).first().click();
+  // A button on an empty shelf, its last tile on any other.
+  await page.getByRole("button", { name: "New project" }).or(page.locator(".bk-new")).first().click();
   await page.locator("input[placeholder='Project title']").fill(title);
   // The visible "Create" button inside the new-project modal.
   await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();
@@ -61,107 +62,168 @@ export async function createBook(page: Page, title: string): Promise<string> {
 }
 
 /**
- * Add a chapter via the chapters pane's inline "Add chapter" row.
- *
- * Post-overlay-tiers (design/01-language.html#overlays, Tier 1), this no
- * longer opens a dialog: clicking "Add chapter" appends an empty draft row
- * (`#chapter-inline-title`, focused) directly in the chapter list, and Enter
- * commits it (see `focus_inline_input` / `commit_new_chapter` in
- * pages/book/panes/chapters.rs).
+ * The binder, the book's only sidebar (phase P, P7d): `#binder > .brows` holds the
+ * manuscript (its first row is the manuscript itself), the notes, then the trash when it
+ * is open.
  */
-export async function addChapter(page: Page, title: string) {
-  await page.getByRole("button", { name: "Add chapter" }).first().click();
-  const input = page.locator("#chapter-inline-title");
-  // The Enter/Escape/blur listeners are wired from a `set_timeout(0, ..)`
-  // inside an effect (`focus_inline_input`, pages/book/panes/chapters.rs) —
-  // they attach a tick after the input mounts, so a `.press("Enter")` fired
-  // immediately after `.fill()` can race ahead of them and land on an input
-  // with no commit handler yet. Waiting for the input to actually be focused
-  // (the synchronous part of that same function, called before the listeners
-  // are wired) is a reasonably tight proxy for "the effect has run".
-  await input.waitFor({ state: "visible" });
+const MANUSCRIPT = 0;
+const NOTES = 1;
+
+/** The rows (`.brow-wrap`) of one part of the binder, the manuscript's own row left out. */
+function binderRows(page: Page, part: 0 | 1) {
+  return page.locator("#binder > .brows").nth(part).locator(".brow-wrap:not(.ms)");
+}
+
+/** Whether the binder is a bottom sheet here (a phone). */
+function isPhone(page: Page): boolean {
+  return (page.viewportSize()?.width ?? 1280) <= 768;
+}
+
+/** On a phone the binder is a bottom sheet: bring it up if it is down. */
+export async function openSheet(page: Page) {
+  if (!isPhone(page)) return;
+  const sheet = page.locator(".book-sidebar");
+  if (!/\bopen\b/.test((await sheet.getAttribute("class")) ?? "")) {
+    await page.locator(".mobile-topbar .rinch-action-icon").first().click();
+  }
+  await expect(sheet).toHaveClass(/\bopen\b/);
+}
+
+/** Wait for the binder: the book is open on this device and can be edited. */
+export async function binderReady(page: Page) {
+  await expect(page.locator("#binder")).toBeAttached({ timeout: 30_000 });
+}
+
+/** Name the row just made: its title is an input, focused, and Enter commits it. */
+async function nameNewRow(page: Page, title: string) {
+  const input = page.locator("#binder input#chapter-inline-title");
+  // The Enter/Escape/blur listeners are wired a tick after the input mounts
+  // (`focus_inline_input`, pages/book/panes/chapters.rs): waiting for the focus, the
+  // synchronous part of the same function, is a tight proxy for "they are there".
   await expect(input).toBeFocused();
   await input.fill(title);
   await input.press("Enter");
-  // The chapter shows up as a row in the chapters pane.
-  await expect(
-    page.locator(".chapter-rows .crow .t", { hasText: title }),
-  ).toBeVisible();
 }
 
 /**
- * Chapter titles as the chapters pane lists them, in order.
- *
- * `span.t` rather than `.t`: a row being renamed — and the draft row "Add
- * chapter" appends — swaps its title for the `#chapter-inline-title` input,
- * which also carries the `t` class.
+ * Add a chapter with the binder's "+" beside Manuscript: the new row is named in place.
  */
-export async function chapterPaneTitles(page: Page): Promise<string[]> {
-  const titles = await page.locator(".chapter-rows .crow span.t").allTextContents();
+export async function addChapter(page: Page, title: string) {
+  await binderReady(page);
+  await openSheet(page);
+  await page.locator("#binder .bsec-add[title='New chapter']").click();
+  await nameNewRow(page, title);
+  await expect(chapterRow(page, title)).toBeVisible();
+}
+
+/** The titles in the binder's manuscript, in order (the manuscript's own row left out). */
+export async function chapterTitles(page: Page): Promise<string[]> {
+  const titles = await binderRows(page, MANUSCRIPT).locator(".btitle").allTextContents();
   return titles.map((t) => t.trim());
 }
 
-/**
- * The chapters-pane row whose title is exactly `title`. Exact on purpose: specs
- * that count rows are looking for a title drawn twice, and a substring match
- * would also count "Chapter One" in "Chapter One Revisited".
- */
-export function chapterRow(page: Page, title: string) {
-  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return page.locator(".chapter-rows .crow", {
-    has: page.locator("span.t", { hasText: new RegExp(`^\\s*${escaped}\\s*$`) }),
-  });
+function exactly(title: string): RegExp {
+  return new RegExp(`^\\s*${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`);
 }
 
 /**
- * Delete a chapter from the chapters pane: the row's red trash action, then
- * the "Delete" button of the confirm dialog it opens. The row's actions are
- * [rename, delete] and only fade in on hover, so hover the row first.
+ * The manuscript row whose title is exactly `title`. Exact on purpose: specs that count
+ * rows are looking for a title drawn twice, and a substring match would also count
+ * "Chapter One" in "Chapter One Revisited".
  */
-export async function deleteChapterFromPane(page: Page, title: string) {
-  const row = chapterRow(page, title);
+export function chapterRow(page: Page, title: string) {
+  return binderRows(page, MANUSCRIPT).filter({ has: page.locator(".btitle", { hasText: exactly(title) }) });
+}
+
+/** The word count on a manuscript row. */
+export function chapterCount(page: Page, title: string) {
+  return chapterRow(page, title).locator(".bw");
+}
+
+/** Pick `item` from a row's ⋯ menu. */
+async function rowMenu(page: Page, row: ReturnType<typeof chapterRow>, item: string) {
+  await openSheet(page);
   await row.hover();
-  await row.locator(".acts .rinch-action-icon").last().click();
-  // `.rinch-modal`, not `__body`: the "Delete "…"?" title sits in the header.
-  const dialog = page.locator(".rinch-modal:visible", { hasText: `Delete "${title}"?` });
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  await row.locator(".bmore").click();
+  await page.locator("#binder .bmenu .bmi", { hasText: new RegExp(`^${item}$`) }).click();
+}
+
+/** Delete a chapter from its row's menu: no dialog, it goes to the trash (with Undo). */
+export async function deleteChapter(page: Page, title: string) {
+  const row = chapterRow(page, title);
+  await rowMenu(page, row, "Delete");
+  await expect(page.locator(".binder-toast")).toContainText(`${title} moved to the trash.`);
   await expect(row).toHaveCount(0);
 }
 
-/**
- * Open the Notes pane from the book sidebar.
- *
- * The sidebar "Notes" section header (`.pw-section-header`, renamed from
- * `.sidebar-section-header` when the sidebar became rows — see
- * `components/section_header.rs`) toggles the notes pane into the main
- * content area (a CSS `display` toggle). Clicking it flips `active_pane` to
- * Notes; we wait for the pane header to be visible before returning.
- */
-export async function openNotesPane(page: Page) {
-  await page
-    .locator(".pw-section-header", { hasText: "Notes" })
-    .getByText("Notes", { exact: true })
-    .click();
-  await expect(page.locator(".notes-pane-header")).toBeVisible();
+/** Rename a chapter in place, from its row's menu. */
+export async function renameChapter(page: Page, title: string, to: string) {
+  await rowMenu(page, chapterRow(page, title), "Rename");
+  await nameNewRow(page, to);
+  await expect(chapterRow(page, to)).toBeVisible();
 }
 
 /**
- * Create a note via the "Add Note" modal (mirrors `addChapter`).
- *
- * Opens the notes pane first (the "Add Note" button lives inside it), fills the
- * title, confirms, and waits for the new note card to appear in the tree.
+ * Drag the chapter `title` to just before or just after `onto`. rinch's drag and drop is
+ * synthetic (pointer events at the document, not HTML5 drag): it starts once the pointer
+ * has moved a few pixels, and a row takes a drop on its top quarter as "before it", on
+ * its bottom quarter as "after it", and on its middle as "inside it".
  */
+export async function dragChapter(page: Page, title: string, where: "before" | "after", onto: string) {
+  const from = await chapterRow(page, title).locator(".brow").boundingBox();
+  if (!from) throw new Error(`no row ${title}`);
+  const x = from.x + from.width / 2;
+  const y = from.y + from.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 6, y, { steps: 2 });
+  await page.waitForTimeout(50);
+  const to = await chapterRow(page, onto).locator(".brow").boundingBox();
+  if (!to) throw new Error(`no row ${onto}`);
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height * (where === "before" ? 0.1 : 0.9), { steps: 8 });
+  await page.mouse.up();
+}
+
+/** The notes row whose title is exactly `title`. */
+export function noteRow(page: Page, title: string) {
+  return binderRows(page, NOTES).filter({ has: page.locator(".btitle", { hasText: exactly(title) }) });
+}
+
+/** The titles in the binder's Notes, in order. */
+export function noteTitles(page: Page) {
+  return binderRows(page, NOTES).locator(".btitle");
+}
+
+/** Make a note with the "+" beside Notes: the new row is named in place. */
 export async function createNote(page: Page, title: string) {
-  await openNotesPane(page);
-  await page.getByRole("button", { name: "Add Note" }).first().click();
-  const modal = page.locator(".rinch-modal__body:visible");
-  await modal.locator("input[placeholder='Enter note title']").fill(title);
-  await modal.getByRole("button", { name: "Add", exact: true }).click();
-  // The note shows up as a card in the tree.
-  await expect(
-    page.locator(".notes-tree .note-card-title", { hasText: title }),
-  ).toBeVisible();
+  await binderReady(page);
+  await openSheet(page);
+  await page.locator("#binder .bsec-add[title='New note']").click();
+  await nameNewRow(page, title);
+  await expect(noteRow(page, title)).toBeVisible();
+}
+
+/** Rename a note in place, from its row's menu. Returns at once: the edit may not be stored yet. */
+export async function renameNote(page: Page, title: string, to: string) {
+  await rowMenu(page, noteRow(page, title), "Rename");
+  await nameNewRow(page, to);
+}
+
+/** Open a note from its row and wait for its editor. */
+export async function openNote(page: Page, title: string) {
+  await binderReady(page);
+  await openSheet(page);
+  await noteRow(page, title).locator(".brow").click();
+  await page.locator("#note-editor-main [data-pm-editor]").waitFor({ state: "visible", timeout: 15_000 });
+  await expect(page.locator(".note-editor-topbar-left")).toContainText(title);
+}
+
+/** Open the notes' timeline from the tools under the binder. */
+export async function openTimeline(page: Page) {
+  await binderReady(page);
+  await openSheet(page);
+  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await expect(page.locator("#timeline-pane")).toBeVisible();
 }
 
 /**
@@ -223,45 +285,15 @@ export async function createBetaLink(
 }
 
 /**
- * Whether the server serves this book from its project (phase P; every book in
- * production since the P4 flip, and every book under `npm run test:projects`).
- *
- * Such a book's structure and bodies travel by sync alone: the client makes no REST
- * chapter or note write for it (`local_book::is_project`; `note_editor::save_note_body`
- * returns before the PUT). A spec that counts REST writes to prove a save happened has
- * to look at what the save does reach instead.
+ * An exit from the note editor makes no REST write: the note's text is persisted per
+ * keystroke into the device's store and syncs from there
+ * (`local_store::OutboundSink::record`), and what the flush writes besides (title, colour,
+ * links) goes into the project. `writes` is the REST note PUTs recorded since the edit. A
+ * PUT here would itself be the bug; the caller's read-back of the text after a reload is
+ * what shows the edit survived.
  */
-export async function isProjectBook(page: Page, bookId: string): Promise<boolean> {
-  const resp = await page.request.get(`/api/books/${bookId}`);
-  expect(resp.ok(), `GET book ${bookId}: ${resp.status()}`).toBeTruthy();
-  return ((await resp.json()) as { model?: string }).model === "project";
-}
-
-/**
- * An exit from the note editor wrote the note it left.
- *
- * `writes` is the REST note PUTs recorded since the edit. On a book served from `book:`
- * the flush's write is one of those, so there must be at least one. A project-backed
- * book makes none, by design: its note body is persisted per keystroke into the
- * device's store and syncs from there (`local_store::OutboundSink::record`), and what the
- * flush writes besides (title, colour, links) goes into the project. There a REST PUT
- * would itself be the bug, so it is asserted absent; the caller's read-back of the text
- * after a reload is what shows the edit survived. Returns whether the book is
- * project-backed.
- */
-export async function expectExitWrite(
-  page: Page,
-  bookId: string,
-  writes: string[],
-  message: string,
-): Promise<boolean> {
-  const project = await isProjectBook(page, bookId);
-  if (project) {
-    expect(writes, "a project-backed book's note never goes over REST").toEqual([]);
-  } else {
-    expect(writes, message).not.toEqual([]);
-  }
-  return project;
+export function expectNoRestWrite(writes: string[]) {
+  expect(writes, "a note never goes over REST").toEqual([]);
 }
 
 /**
@@ -289,6 +321,32 @@ export async function serverChapterId(page: Page, bookId: string, title: string)
   return id;
 }
 
+/** The documents this device's store still marks unsent. */
+export async function unsentLabels(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    const found: string[] = [];
+    for (const { name } of await indexedDB.databases()) {
+      const db = await new Promise<IDBDatabase>((ok, no) => {
+        const open = indexedDB.open(name!);
+        open.onsuccess = () => ok(open.result);
+        open.onerror = () => no(open.error);
+      });
+      for (const store of Array.from(db.objectStoreNames)) {
+        const keys = await new Promise<IDBValidKey[]>((ok, no) => {
+          const all = db.transaction(store).objectStore(store).getAllKeys();
+          all.onsuccess = () => ok(all.result);
+          all.onerror = () => no(all.error);
+        });
+        for (const k of keys) {
+          if (String(k).startsWith("_unsent/")) found.push(String(k).slice("_unsent/".length));
+        }
+      }
+      db.close();
+    }
+    return found;
+  });
+}
+
 /**
  * The server's note list, once it holds every note titled in `titles` (the project-
  * backed counterpart of `serverChapterId`: a note made on the device reaches the server
@@ -311,6 +369,19 @@ export async function serverNotes(
     )
     .toEqual([]);
   return notes;
+}
+
+/** A note with one paragraph of text, made over REST (as another client would). */
+export async function seedNote(page: Page, bookId: string, title: string, text: string) {
+  const made = await page.request.post(`/api/books/${bookId}/notes`, { data: { title } });
+  expect(made.ok(), `create note ${title}: ${made.status()}`).toBeTruthy();
+  const { id } = await made.json();
+  const content = JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+  const put = await page.request.put(`/api/books/${bookId}/notes/${id}`, { data: { content } });
+  expect(put.ok(), `write note ${title}: ${put.status()}`).toBeTruthy();
 }
 
 /**
@@ -344,9 +415,11 @@ export async function importChapters(
     return id;
   });
   await page.reload();
+  // The binder, or the plain list of a book that cannot have one.
+  const last = chapters[chapters.length - 1].title;
   await expect(
-    page.locator(".sidebar-chapter-item", { hasText: chapters[chapters.length - 1].title }),
-  ).toBeVisible();
+    chapterRow(page, last).or(page.locator("#plain-list .plain-row", { hasText: exactly(last) })),
+  ).toBeVisible({ timeout: 30_000 });
   return ids;
 }
 
@@ -395,7 +468,7 @@ export async function openFeedbackSidebar(page: Page) {
 }
 
 /**
- * Open a chapter in the editor by its sidebar name; waits until it's ready.
+ * Open a chapter in the editor from its binder row; waits until it's ready.
  *
  * The prose editor is the model-first `rinch-editor-view` (not a
  * `contenteditable`): it mounts a `[data-pm-editor]` surface inside `#editor-main`,
@@ -403,8 +476,9 @@ export async function openFeedbackSidebar(page: Page) {
  * pane is active — so the surface becoming *visible* is the "chapter loaded" signal.
  */
 export async function openChapter(page: Page, title: string) {
-  const item = page.locator(".sidebar-chapter-item", { hasText: title });
-  await expect(item).toBeVisible();
+  await openSheet(page);
+  const item = chapterRow(page, title).locator(".brow");
+  await expect(item).toBeVisible({ timeout: 15_000 });
   await item.click();
   // Wait for the chapter's editor pane to become active (visible).
   await page

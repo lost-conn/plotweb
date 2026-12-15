@@ -2055,6 +2055,7 @@ dependencies = [
  "html-escape",
  "plotweb-common",
  "pulldown-cmark 0.13.4",
+ "quick-xml 0.37.5",
  "rinch-editor-core",
  "serde_json",
  "thiserror 2.0.18",

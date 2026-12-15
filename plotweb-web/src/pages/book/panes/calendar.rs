@@ -10,9 +10,8 @@
 
 use rinch::prelude::*;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-use plotweb_common::{Calendar, SpanRule, UpdateBookRequest};
+use plotweb_common::{Calendar, SpanRule};
 
-use crate::api;
 use crate::store::AppStore;
 
 use super::super::calendar_form::{self, UnitDraft};
@@ -35,7 +34,7 @@ pub(in crate::pages::book) fn open_calendar(state: BookState, store: AppStore) {
     let from = state.active_pane.get();
     state.calendar_return.set(match from {
         BookPane::NoteEditor(_) => from,
-        _ => BookPane::Notes,
+        _ => BookPane::Timeline,
     });
     state.active_pane.set(BookPane::Calendar);
     store.sidebar_open.set(false);
@@ -61,7 +60,7 @@ fn back(state: BookState, store: AppStore) {
     state.active_pane.set(state.calendar_return.get());
 }
 
-/// A project-backed book's settings save (phase P, P7b) landed in its project on this
+/// A settings save (phase P, P7b) landed in the project on this
 /// device; what it says is decided when shown ([`status_text`]).
 pub(in crate::pages::book) const SAVED_NATIVE: &str = "saved:native";
 
@@ -87,84 +86,37 @@ fn form_calendar(state: BookState) -> Result<Calendar, String> {
     calendar_form::calendar_from(&state.calendar_name_draft.get(), &state.calendar_rows.get())
 }
 
-/// Write the calendar — or `None`, the default — everywhere a book's structure goes: the
-/// local `book:` document, the page's copy of the book, and REST; for a project-backed
-/// book, its project alone (synced by it).
+/// Write the calendar — or `None`, the default — into the project (which syncs it) and
+/// the page's copy of the book.
 fn save(state: BookState, store: AppStore, calendar: Option<Calendar>) {
-    let bid = state.bid_signal.get();
-    let made = crate::local_book::set_calendar(&bid, calendar.as_ref());
-    let status = state.calendar_status;
-    // A project-backed book (phase P, P7b): the native write to its project is the
-    // save, synced by the project; the server's PUT would only write the same field.
-    if crate::local_book::is_project(&bid) {
-        if made {
-            store.current_book.update(|book| {
-                if let Some(b) = book {
-                    b.calendar = calendar.clone();
-                }
-            });
-        }
-        status.set(native_status(made));
-        return;
+    let made = crate::local_project::set_calendar(&state.bid_signal.get(), calendar.as_ref());
+    if made {
+        store.current_book.update(|book| {
+            if let Some(b) = book {
+                b.calendar = calendar;
+            }
+        });
     }
-    store.current_book.update(|book| {
-        if let Some(b) = book {
-            b.calendar = calendar.clone();
-        }
-    });
-    let req = UpdateBookRequest {
-        calendar: Some(calendar),
-        ..Default::default()
-    };
-    status.set(Some("Saving…".to_string()));
-    api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
-        status.set(Some(match result {
-            Ok(_) => "Saved".to_string(),
-            Err(e) => format!("Not saved: {}", e.message),
-        }));
-    });
+    state.calendar_status.set(native_status(made));
 }
 
 /// Set the book's span rule (notes card 6) — how the timeline's ribbon draws a nested
-/// event against the event it is in. Saved on the spot, like a toggle, and written the
-/// way the calendar is: the local `book:` document, the page's copy of the book (so the
-/// timeline redraws without a reload), then REST.
+/// event against the event it is in. Saved on the spot, like a toggle, the way the
+/// calendar is (the page's copy of the book redraws the timeline without a reload).
 ///
 /// Auto-fit is the default, and choosing it stores **nothing** — the same absence a book
 /// that never touched the setting has.
 fn save_span_rule(state: BookState, store: AppStore, rule: SpanRule) {
     let stored = (rule != SpanRule::Fit).then_some(rule);
-    let bid = state.bid_signal.get();
-    let made = crate::local_book::set_span_rule(&bid, stored);
-    let status = state.span_rule_status;
-    // A project-backed book: the native write is the save, as for the calendar.
-    if crate::local_book::is_project(&bid) {
-        if made {
-            store.current_book.update(|book| {
-                if let Some(b) = book {
-                    b.span_rule = stored;
-                }
-            });
-        }
-        status.set(native_status(made));
-        return;
+    let made = crate::local_project::set_span_rule(&state.bid_signal.get(), stored);
+    if made {
+        store.current_book.update(|book| {
+            if let Some(b) = book {
+                b.span_rule = stored;
+            }
+        });
     }
-    store.current_book.update(|book| {
-        if let Some(b) = book {
-            b.span_rule = stored;
-        }
-    });
-    let req = UpdateBookRequest {
-        span_rule: Some(stored),
-        ..Default::default()
-    };
-    status.set(Some("Saving…".to_string()));
-    api::put::<_, serde_json::Value>(&format!("/api/books/{}", bid), &req, move |result| {
-        status.set(Some(match result {
-            Ok(_) => "Saved".to_string(),
-            Err(e) => format!("Not saved: {}", e.message),
-        }));
-    });
+    state.span_rule_status.set(native_status(made));
 }
 
 /// One choice of span rule.

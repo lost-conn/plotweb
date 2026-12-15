@@ -3,9 +3,9 @@
 
 use rinch::prelude::*;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-use plotweb_common::{CreateNoteRequest, LinkTarget, Note, SaveReceipt, UpdateNoteRequest};
+use plotweb_common::{LinkTarget, Note};
+use plotweb_crdt::project::native::FacetPatch;
 
-use crate::api;
 use crate::pages::editor_utils;
 use crate::rinch_backend::Editor;
 use crate::store::AppStore;
@@ -14,65 +14,6 @@ use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
 use super::super::state::BookState;
 use super::super::BookPane;
-
-/// The note editor's half of [`super::chapters::save_chapter_body`], including the same
-/// one-answer fallback: a note body is carried by the same one writer, and lands nowhere in
-/// the same way when the canonical copy cannot be read.
-///
-/// Title and colour are structure, which REST carries either way, so they ride along on
-/// both attempts.
-pub(in crate::pages::book) fn save_note_body(
-    url: String,
-    title: String,
-    content: String,
-    color: Option<String>,
-    cut_over: bool,
-    note_save_status: Signal<&'static str>,
-    save_alert: Signal<Option<String>>,
-) {
-    // Facets are left absent, which means "leave them alone" — this is the body save,
-    // and it must not undate an event as a side effect of a keystroke.
-    let build = move |body: Option<String>| UpdateNoteRequest {
-        title: Some(title.clone()),
-        content: body,
-        color: color.clone(),
-        ..Default::default()
-    };
-    // Held (a 426), or project-backed (phase P: the title is in the project, the body
-    // syncs): nothing goes over REST; the edit is in this device's store.
-    if api::book_of(&url).is_some_and(|b| crate::sync::book_is_held(b) || crate::local_book::is_project(b)) {
-        note_save_status.set("saved");
-        return;
-    }
-    let req = build((!cut_over).then(|| content.clone()));
-    let retry_url = url.clone();
-    api::put::<_, SaveReceipt>(&url, &req, move |result| match result {
-        Ok(receipt) if cut_over && !receipt.is_durable() => {
-            let req = build(Some(content));
-            api::put::<_, SaveReceipt>(&retry_url, &req, move |result| {
-                apply_note_save_receipt(result, note_save_status, save_alert)
-            });
-        }
-        other => apply_note_save_receipt(other, note_save_status, save_alert),
-    });
-}
-
-/// A note body takes the same server path as a chapter's, so the same receipt decides
-/// whether this counts as saved.
-pub(in crate::pages::book) fn apply_note_save_receipt(
-    result: Result<SaveReceipt, api::ApiError>,
-    note_save_status: Signal<&'static str>,
-    save_alert: Signal<Option<String>>,
-) {
-    match result {
-        Ok(receipt) => {
-            note_save_status.set(if receipt.is_durable() { "saved" } else { "error" });
-            save_alert.set(receipt.warning);
-        }
-        Err(e) if e.is_held() => note_save_status.set("saved"),
-        Err(_) => note_save_status.set("error"),
-    }
-}
 
 /// The id of the note currently open, if the note editor is the active pane.
 fn open_note_id(state: BookState) -> Option<String> {
@@ -142,7 +83,7 @@ pub(in crate::pages::book) fn close_sigil_menu(state: BookState) {
 /// The edge itself is never written here. It is derived from the body on the next save
 /// (`plotweb_common::extract_note_links_in`), which is what keeps the index and the
 /// prose from ever disagreeing: this only types what the author would have typed.
-fn take_completion(state: BookState, store: AppStore, book_id: String, index: usize) {
+fn take_completion(state: BookState, book_id: String, index: usize) {
     let (Some(active), Some(row)) = (
         state.sigil_active.get(),
         state.sigil_rows.get().get(index).cloned(),
@@ -152,7 +93,9 @@ fn take_completion(state: BookState, store: AppStore, book_id: String, index: us
     // "Create new" for `@`/`$` makes the note, so the token resolves on the very next
     // save rather than sitting unresolved until the author remembers to write it.
     if row.offer == Offer::Create && active.sigil != Sigil::Tag {
-        create_linked_note(store, &book_id, &row.label, active.sigil == Sigil::Reference);
+        // Into the project, so the rail and the next completion list see it at once.
+        // `$` makes an entity, or the sigil that created it would not offer it again.
+        crate::local_project::create_note(&book_id, &row.label, None, None, active.sigil == Sigil::Reference);
     }
 
     // `sigil + query` is what is on screen; a trailing space commits the token and
@@ -163,48 +106,6 @@ fn take_completion(state: BookState, store: AppStore, book_id: String, index: us
     close_sigil_menu(state);
 }
 
-/// Create the note a "create new" row names, and fold it into the local store so the
-/// rail and the next completion list can see it without a round trip.
-///
-/// `entity` marks it as one, which is what makes it offerable under `$` — a `$` that
-/// created a plain lore note would not be offered by the sigil that created it.
-fn create_linked_note(store: AppStore, book_id: &str, title: &str, entity: bool) {
-    let req = CreateNoteRequest {
-        title: title.to_string(),
-        parent_id: None,
-        color: None,
-    };
-    let bid = book_id.to_string();
-    if crate::local_book::is_project(&bid) {
-        crate::local_project::create_note(&bid, title, None, None, entity);
-        return;
-    }
-    api::post::<_, Note>(&format!("/api/books/{}/notes", bid), &req, move |result| {
-        let Ok(note) = result else { return };
-        let id = note.id.clone();
-        let mut notes = store.notes.get();
-        notes.push(note);
-        store.notes.set(notes);
-        if entity {
-            let req = UpdateNoteRequest {
-                is_entity: Some(true),
-                ..Default::default()
-            };
-            crate::local_book::note_facets(&bid, &id, None, None, Some(true), None, None);
-            api::put::<_, SaveReceipt>(
-                &format!("/api/books/{}/notes/{}", bid, id),
-                &req,
-                move |_| {},
-            );
-            let mut notes = store.notes.get();
-            if let Some(n) = notes.iter_mut().find(|n| n.id == id) {
-                n.is_entity = true;
-            }
-            store.notes.set(notes);
-        }
-    });
-}
-
 /// Drive the open menu from the keyboard.
 ///
 /// Returns whether the key was consumed. Split out from the listener so the decision is
@@ -212,7 +113,7 @@ fn create_linked_note(store: AppStore, book_id: &str, title: &str, entity: bool)
 // Only reachable through the web-only key listener below, which is compiled out on
 // native — the menu is still fully usable there by clicking a row.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn handle_sigil_key(state: BookState, store: AppStore, book_id: &str, key: &str) -> bool {
+fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     let rows = state.sigil_rows.get();
     if state.sigil_active.get().is_none() || rows.is_empty() {
         return false;
@@ -221,7 +122,7 @@ fn handle_sigil_key(state: BookState, store: AppStore, book_id: &str, key: &str)
     match key {
         "ArrowDown" => state.sigil_highlight.set((at + 1) % rows.len()),
         "ArrowUp" => state.sigil_highlight.set((at + rows.len() - 1) % rows.len()),
-        "Enter" | "Tab" => take_completion(state, store, book_id.to_string(), at),
+        "Enter" | "Tab" => take_completion(state, book_id.to_string(), at),
         "Escape" => close_sigil_menu(state),
         _ => return false,
     }
@@ -234,7 +135,7 @@ fn handle_sigil_key(state: BookState, store: AppStore, book_id: &str, key: &str)
 /// [`editor_utils::caret_anchor`]). Rows are `onclick`, and rinch fires `onclick` on
 /// **pointerdown** — which is what makes this work on touch, where a `click` would
 /// arrive after the list had already moved under the finger.
-fn sigil_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, book_id: String) -> NodeHandle {
+fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> NodeHandle {
     let doc = state.sigil_doc;
     rsx! {
         div {
@@ -266,7 +167,7 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, book
                     }},
                     onclick: {
                         let book_id = book_id.clone();
-                        move || take_completion(state, store, book_id.clone(), i)
+                        move || take_completion(state, book_id.clone(), i)
                     },
                     span { class: "sigil-row-glyph", {offer_glyph(&row.offer)} }
                     span { class: "sigil-row-label", {row.label.clone()} }
@@ -300,90 +201,33 @@ fn offer_hint(offer: &Offer) -> &'static str {
 
 // ── Facet strip ──────────────────────────────────────────────────────────────
 
-/// Toggle the entity facet through the patch fields, leaving every other facet absent.
-///
-/// Absent means "leave alone" (`plotweb_common::UpdateNoteRequest`), which is the whole
-/// point of the patch shape: this must not clear a span as a side effect of marking a
-/// character, any more than a keystroke may.
-fn toggle_entity(state: BookState, store: AppStore, book_id: String, note_id: String, on: bool) {
-    crate::local_book::note_facets(&book_id, &note_id, None, None, Some(on), None, None);
-    let mut notes = store.notes.get();
-    if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-        n.is_entity = on;
-    }
-    store.notes.set(notes);
-    // Project-backed (phase P): the facet is in the project, which syncs it.
-    if crate::local_book::is_project(&book_id) {
+/// Write a patch of one note's facets (an absent one is left alone) into the project, and
+/// show it at once. Nothing is shown if it was not made ([`crate::local_project::edit`]
+/// says why).
+fn patch_facets(store: AppStore, book_id: &str, note_id: &str, facets: FacetPatch, show: impl FnOnce(&mut Note)) {
+    if !crate::local_project::note_facets(book_id, note_id, facets) {
         return;
     }
-    let req = UpdateNoteRequest {
-        is_entity: Some(on),
-        ..Default::default()
-    };
-    api::put::<_, SaveReceipt>(
-        &format!("/api/books/{}/notes/{}", book_id, note_id),
-        &req,
-        move |result| apply_note_save_receipt(result, state.note_save_status, state.save_alert),
-    );
-}
-
-/// Pin (or unpin) a note's dates: under the book's auto-fit rule a pinned event is drawn
-/// across its own typed dates only, never stretched to fit the events inside it. A patch
-/// like [`toggle_entity`], and stored the same way — a clear is a `false` tombstone.
-fn toggle_pinned(state: BookState, store: AppStore, book_id: String, note_id: String, on: bool) {
-    crate::local_book::note_facets(&book_id, &note_id, None, None, None, None, Some(on));
-    let mut notes = store.notes.get();
-    if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-        n.pinned = on;
-    }
-    store.notes.set(notes);
-    // Project-backed (phase P): the facet is in the project, which syncs it.
-    if crate::local_book::is_project(&book_id) {
-        return;
-    }
-    let req = UpdateNoteRequest {
-        pinned: Some(on),
-        ..Default::default()
-    };
-    api::put::<_, SaveReceipt>(
-        &format!("/api/books/{}/notes/{}", book_id, note_id),
-        &req,
-        move |result| apply_note_save_receipt(result, state.note_save_status, state.save_alert),
-    );
+    store.notes.update(|notes| {
+        if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
+            show(n);
+        }
+    });
 }
 
 /// Nest a note in time under `parent`, or (`None`) take it out — the ribbon's drag.
 ///
-/// Writes `event_parent` and nothing else: the note's place in the tree (`NoteTree`) is
+/// Writes `event_parent` and nothing else: the note's place in the binder is
 /// a different hierarchy and is not touched, and no span is rewritten — the book's span
-/// rule decides how the nesting is *drawn*. A clear is the `""` tombstone
-/// (`local_book::note_facets`), so a stale note list cannot re-nest it.
+/// rule decides how the nesting is *drawn*.
 pub(in crate::pages::book) fn write_event_parent(
-    state: BookState,
     store: AppStore,
     book_id: &str,
     note_id: &str,
     parent: Option<String>,
 ) {
-    crate::local_book::note_facets(book_id, note_id, None, None, None, Some(parent.clone()), None);
-    let mut notes = store.notes.get();
-    if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-        n.event_parent = parent.clone();
-    }
-    store.notes.set(notes);
-    // Project-backed (phase P): the facet is in the project, which syncs it.
-    if crate::local_book::is_project(&book_id) {
-        return;
-    }
-    let req = UpdateNoteRequest {
-        event_parent: Some(parent),
-        ..Default::default()
-    };
-    api::put::<_, SaveReceipt>(
-        &format!("/api/books/{}/notes/{}", book_id, note_id),
-        &req,
-        move |result| apply_note_save_receipt(result, state.note_save_status, state.save_alert),
-    );
+    let facets = FacetPatch { event_parent: Some(parent.clone()), ..Default::default() };
+    patch_facets(store, book_id, note_id, facets, |n| n.event_parent = parent);
 }
 
 /// What the note's time reads as, in the book's calendar: exactly what the time field
@@ -439,7 +283,7 @@ fn commit_time(state: BookState, store: AppStore, book_id: String, text: String)
             return;
         }
     };
-    write_note_time(state, store, &book_id, &note_id, Some(entry.span), Some(entry.relative));
+    write_note_time(store, &book_id, &note_id, Some(entry.span), Some(entry.relative));
     state.time_error.set(None);
     state.time_editing.set(None);
 }
@@ -448,45 +292,23 @@ fn commit_time(state: BookState, store: AppStore, book_id: String, text: String)
 /// strip's time field and the timeline's holding rail (a drop onto the line), so there
 /// is one place that knows the order and the storage rules.
 ///
-/// Both halves are patches, exactly as on `UpdateNoteRequest`: `None` leaves that facet
-/// alone, `Some(None)` clears it. The local `book:` document goes first, through
-/// `local_book::note_facets`, which writes a cleared facet as a **tombstone** rather
-/// than deleting the key — the rule card 4 found a refetch needs, or a clear made here
-/// is resurrected by the next note list. Then the projected list, so every view redraws
-/// at once, then the server.
+/// Both halves are patches: `None` leaves that facet alone, `Some(None)` clears it.
 pub(in crate::pages::book) fn write_note_time(
-    state: BookState,
     store: AppStore,
     book_id: &str,
     note_id: &str,
     span: Option<Option<plotweb_common::TimeSpan>>,
     relative: Option<Option<plotweb_common::RelativeTime>>,
 ) {
-    crate::local_book::note_facets(book_id, note_id, span.clone(), relative.clone(), None, None, None);
-    let mut notes = store.notes.get();
-    if let Some(n) = notes.iter_mut().find(|n| n.id == note_id) {
-        if let Some(span) = &span {
-            n.span = span.clone();
+    let facets = FacetPatch { span: span.clone(), relative: relative.clone(), ..Default::default() };
+    patch_facets(store, book_id, note_id, facets, |n| {
+        if let Some(span) = span {
+            n.span = span;
         }
-        if let Some(relative) = &relative {
-            n.relative = relative.clone();
+        if let Some(relative) = relative {
+            n.relative = relative;
         }
-    }
-    store.notes.set(notes);
-    // Project-backed (phase P): the facet is in the project, which syncs it.
-    if crate::local_book::is_project(&book_id) {
-        return;
-    }
-    let req = UpdateNoteRequest {
-        span,
-        relative,
-        ..Default::default()
-    };
-    api::put::<_, SaveReceipt>(
-        &format!("/api/books/{}/notes/{}", book_id, note_id),
-        &req,
-        move |result| apply_note_save_receipt(result, state.note_save_status, state.save_alert),
-    );
+    });
 }
 
 /// The line under the field: the state and depth the text reads as, or why it cannot be
@@ -609,7 +431,9 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                     let book_id = book_id.clone();
                     move || {
                         let Some(note) = open_note(state, store) else { return };
-                        toggle_entity(state, store, book_id.clone(), note.id, !note.is_entity);
+                        let on = !note.is_entity;
+                        let facets = FacetPatch { is_entity: Some(on), ..Default::default() };
+                        patch_facets(store, &book_id, &note.id, facets, |n| n.is_entity = on);
                     }
                 },
                 span { class: "note-facet-glyph", "◆" }
@@ -629,7 +453,9 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                         let book_id = pin_book.clone();
                         move || {
                             let Some(note) = open_note(state, store) else { return };
-                            toggle_pinned(state, store, book_id.clone(), note.id, !note.pinned);
+                            let on = !note.pinned;
+                            let facets = FacetPatch { pinned: Some(on), ..Default::default() };
+                            patch_facets(store, &book_id, &note.id, facets, |n| n.pinned = on);
                         }
                     },
                     span { class: "note-facet-glyph", "\u{22a2}" }
@@ -740,49 +566,10 @@ fn edge_glyph(edge: EdgeKind, target: LinkTarget) -> &'static str {
     }
 }
 
-/// Open another note by id: the same load the tree's card click does.
-///
-/// Shared with the chapter editor's "Notes here" strip, which reaches the same notes
-/// from the other end of an `@` edge.
-pub(in crate::pages::book) fn open_note_by_id(
-    state: BookState,
-    store: AppStore,
-    note_id: String,
-) {
-    let book_id = store
-        .current_book
-        .get()
-        .map(|b| b.id)
-        .unwrap_or_default();
-    let url = format!("/api/books/{}/notes/{}", book_id, note_id);
-    // Following a rail link or a "Notes here" chip leaves the note currently open, so it
-    // flushes like every other exit — before the fetch, while the pane still names the
-    // note whose text the model holds.
-    super::super::flush::flush_pending_edits(state, store);
-    // A load is in flight; the model still holds the outgoing note until it lands.
-    state.loaded_note_id.set(None);
-    let bid_open = book_id.clone();
-    let wanted = note_id.clone();
-    api::get::<Note>(&url, move |result| {
-        let result = match result {
-            Err(_) if crate::local_book::is_project(&bid_open) => {
-                store.notes.get().into_iter().find(|n| n.id == wanted).ok_or(())
-            }
-            other => other.map_err(|_| ()),
-        };
-        let Ok(note) = result else { return };
-        state.note_editor_title.set(note.title.clone());
-        state.note_editor_color.set(note.color.clone());
-        close_sigil_menu(state);
-        state.active_pane.set(BookPane::NoteEditor(note.id.clone()));
-        // Opening a note is the one moment it is known-clean: the model now holds
-        // exactly what the server sent.
-        state.note_dirty.set(false);
-        state.loaded_note_id.set(Some(note.id.clone()));
-        let handle = state.note_handle.get();
-        crate::pages::editor_utils::load_note_content(&handle, &note.content);
-        crate::local_store::attach_note(handle, book_id.clone(), note.id.clone(), note.content.clone());
-    });
+/// Open another note by id, from a rail link or the chapter editor's "Notes here" strip.
+pub(in crate::pages::book) fn open_note_by_id(state: BookState, store: AppStore, note_id: String) {
+    close_sigil_menu(state);
+    super::notes::open_note_row(state, store, note_id);
 }
 
 fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
@@ -826,12 +613,12 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
 /// Web-only and compiled out elsewhere: constructing a `Closure` *aborts* off-wasm (see
 /// `crate::platform`), so this cannot be a runtime guard. On desktop the menu is still
 /// fully usable by clicking a row.
-fn install_sigil_keys(state: BookState, store: AppStore, book_id: String) {
+fn install_sigil_keys(state: BookState, book_id: String) {
     // `forget()`-ed, like the book page's own window listeners: it stays bound for the
     // life of the tab, including after this page's scope is gone. Every signal it
     // touches is freed at that point and `Signal::get()` panics on a freed slot, so it
     // checks `is_alive` first — the same guard, and the same reason.
-    let _ = (&state, &store, &book_id);
+    let _ = (&state, &book_id);
     crate::web_only! {
         use wasm_bindgen::JsCast;
         let cb = wasm_bindgen::closure::Closure::wrap(Box::new(move |e: web_sys::Event| {
@@ -841,7 +628,7 @@ fn install_sigil_keys(state: BookState, store: AppStore, book_id: String) {
             let Ok(ev) = e.clone().dyn_into::<web_sys::KeyboardEvent>() else {
                 return;
             };
-            if handle_sigil_key(state, store, &book_id, &ev.key()) {
+            if handle_sigil_key(state, &book_id, &ev.key()) {
                 ev.prevent_default();
                 ev.stop_propagation();
                 ev.stop_immediate_propagation();
@@ -878,17 +665,17 @@ where
     // The editor's change callback runs outside any render scope, so the document
     // handle the caret geometry needs is captured here, once, while there is one.
     state.sigil_doc.set(Some(__scope.doc_weak()));
-    install_sigil_keys(state, store, book_id.clone());
+    install_sigil_keys(state, book_id.clone());
 
     let BookState {
         active_pane,
         note_editor_title,
         note_save_status,
-        save_alert,
         note_editor_color,
         note_handle,
         ..
     } = state;
+    let facet_book = book_id.clone();
     rsx! {
         div {
             style: {move || if matches!(active_pane.get(), BookPane::NoteEditor(_)) { "" } else { "display:none;" }},
@@ -912,7 +699,6 @@ where
                         // "Unsaved".
                         class: {|| format!("note-save-indicator {}", note_save_status.get())},
                         {move || match note_save_status.get() {
-                            "saving" => "Saving...".to_string(),
                             "saved" if saved_here_only() => {
                                 "Saved on this device".to_string()
                             }
@@ -934,29 +720,33 @@ where
                 }
             }
 
-            if save_alert.get().is_some() {
-                div {
-                    style: "padding: 8px 16px 0;",
-                    Alert {
-                        color: "orange",
-                        title: "This note isn't reaching the server",
-                        {move || save_alert.get().unwrap_or_default()}
-                    }
-                }
+            if state.read_only.get() {
+                {super::super::plain_list::render_editor_notice(__scope, state, store)}
             }
 
             div { class: "note-editor-split",
                 div { class: "note-editor-body",
-                    {facet_strip(__scope, state, store, book_id.clone())}
-
-                    TextInput {
-                        label: "Title",
-                        value_fn: move || note_editor_title.get(),
-                        oninput: move |v: String| {
-                            note_editor_title.set(v);
-                            schedule_note_save();
-                        },
+                    // A book that can only be read here shows the note and when it
+                    // happens, with nothing that would change either (P7d).
+                    if state.read_only.get() {
+                        div { class: "note-facets",
+                            div { class: "note-facet-when-read", {move || time_summary(state, store)} }
+                        }
+                        div { class: "note-title-read", {move || note_editor_title.get()} }
+                    } else {
+                        {facet_strip(__scope, state, store, facet_book.clone())}
+                        TextInput {
+                            label: "Title",
+                            value_fn: move || note_editor_title.get(),
+                            oninput: move |v: String| {
+                                note_editor_title.set(v);
+                                schedule_note_save();
+                            },
+                        }
                     }
+                    // Colour and formatting: hidden (CSS, `.is-read-only`) where the book can
+                    // only be read.
+                    div { class: "note-edit-tools",
                     Space { h: "sm" }
                     Text { size: "sm", weight: "500", "Color" }
                     Space { h: "xs" }
@@ -991,6 +781,7 @@ where
                     Space { h: "xs" }
 
                     {editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save)}
+                    }
 
                     div {
                         class: "editor-content",
@@ -1006,7 +797,7 @@ where
                 {context_rail(__scope, state, store)}
             }
 
-            {sigil_menu(__scope, state, store, book_id)}
+            {sigil_menu(__scope, state, book_id)}
         }
     }
 }

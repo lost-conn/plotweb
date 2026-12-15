@@ -1,18 +1,22 @@
 use std::io::Cursor;
 
-use crate::{ExportError, ExportInput, capped_level, content_to_markdown, decode_entities};
+use crate::{ExportError, ExportInput, Opening, capped_level, content_to_markdown, decode_entities};
 use docx_rs::{AlignmentType, BreakType, Docx, LineSpacing, Paragraph, Run};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Render the manuscript as a DOCX. Each section starts with a heading paragraph
-/// (`Heading1` for a chapter, deeper for a nested section, by its level), followed
-/// by its body rendered from Markdown: paragraphs, headings, and inline
+/// Render the manuscript as a DOCX. Each section that shows its title starts with a
+/// heading paragraph (`Heading1` for a chapter, deeper for a nested section, by its
+/// level), one set off by a scene break with [`scene_break`]'s `* * *`, followed by its
+/// body rendered from Markdown: paragraphs, headings, and inline
 /// bold/italic/strikethrough.
 pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
     let mut docx = Docx::new();
 
     for ch in &input.chapters {
-        if ch.level > 0 {
+        if ch.opening == Opening::Break {
+            docx = docx.add_paragraph(scene_break());
+        }
+        if ch.headed() {
             let title = decode_entities(&ch.title);
             docx = docx.add_paragraph(
                 Paragraph::new()
@@ -33,6 +37,15 @@ pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
         .pack(&mut cursor)
         .map_err(|e| ExportError::Render(e.to_string()))?;
     Ok(cursor.into_inner())
+}
+
+/// A scene break: a standalone centered `* * *` paragraph with a little breathing room
+/// above and below.
+fn scene_break() -> Paragraph {
+    Paragraph::new()
+        .align(AlignmentType::Center)
+        .line_spacing(LineSpacing::new().before(240).after(240))
+        .add_run(Run::new().add_text("* * *"))
 }
 
 /// Walk a chapter's Markdown and append its block elements to the document.
@@ -159,14 +172,7 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
                 cur = cur.add_run(Run::new().add_break(BreakType::TextWrapping));
             }
             Event::Rule => {
-                // Scene break: a standalone centered `* * *` paragraph with a
-                // little breathing room above/below, rather than the dropped-
-                // on-the-floor behavior of leaving `Event::Rule` unhandled.
-                let rule = Paragraph::new()
-                    .align(AlignmentType::Center)
-                    .line_spacing(LineSpacing::new().before(240).after(240))
-                    .add_run(Run::new().add_text("* * *"));
-                docx = docx.add_paragraph(rule);
+                docx = docx.add_paragraph(scene_break());
             }
             _ => {}
         }
@@ -244,9 +250,9 @@ mod tests {
             title: "Book".into(),
             description: String::new(),
             chapters: vec![
-                ExportChapter { title: "Part One".into(), content: None, level: 1 },
-                ExportChapter { title: "A scene".into(), content: Some("Scene text.".into()), level: 3 },
-                ExportChapter { title: "Front".into(), content: Some("Front text.".into()), level: 0 },
+                ExportChapter { title: "Part One".into(), content: None, level: 1, opening: Opening::Page { depth: 0 } },
+                ExportChapter { title: "A scene".into(), content: Some("Scene text.".into()), level: 3, opening: Opening::Page { depth: 0 } },
+                ExportChapter { title: "Front".into(), content: Some("Front text.".into()), level: 0, opening: Opening::Page { depth: 0 } },
             ],
         };
         let bytes = render(&input).expect("docx renders");
@@ -256,6 +262,33 @@ mod tests {
         assert!(xml.contains(r#"w:val="Heading1""#) && xml.contains("Part One"), "{xml}");
         assert!(xml.contains(r#"w:val="Heading3""#) && xml.contains("Scene text."), "{xml}");
         assert!(xml.contains("Front text.") && !xml.contains(">Front<"), "{xml}");
+    }
+
+    #[test]
+    fn a_flowing_scene_opens_with_a_break_or_its_title() {
+        let xml = |scene: Opening| {
+            let mut flowing = ExportChapter::chapter("Scene A", "b");
+            flowing.level = 2;
+            flowing.opening = scene;
+            let input = ExportInput {
+                title: "Book".into(),
+                description: String::new(),
+                chapters: vec![ExportChapter::chapter("One", "a"), flowing],
+            };
+            let bytes = render(&input).expect("docx renders");
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid zip");
+            let mut xml = String::new();
+            zip.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+            xml
+        };
+        let hidden = xml(Opening::Break);
+        assert!(hidden.contains("* * *") && !hidden.contains("Scene A"), "{hidden}");
+        assert!(!hidden.contains("Heading2"), "{hidden}");
+        let shown = xml(Opening::Title);
+        assert!(shown.contains("Heading2") && shown.contains("Scene A"), "{shown}");
+        assert!(!shown.contains("* * *"), "{shown}");
+        let plain = xml(Opening::Plain);
+        assert!(!plain.contains("* * *") && !plain.contains("Scene A"), "{plain}");
     }
 
     #[test]

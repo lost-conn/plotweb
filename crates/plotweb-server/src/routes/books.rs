@@ -721,6 +721,7 @@ async fn delete_canonical_book(state: &AppState, id: &str, docs: &[String]) {
 ///   **included** sections (phase P, P5: nothing excluded, in the trash or outside
 ///   the manuscript counts; a flat book's sections are its chapters), falling back to
 ///   git's count for a chapter the store has no body for.
+/// - Chapter count: [`chapter_count`].
 /// - `updated_at`: the latest change to the book's structure or to any of those bodies.
 ///   Git reported `book.json`'s mtime, which a chapter edit never touched, so a book
 ///   being written in looked untouched on the dashboard; this is what "edited" means.
@@ -738,12 +739,19 @@ pub(crate) async fn canonical_book(
     let mut word_count: u64 = 0;
     // The structure's own document: the project for a project-backed book (phase P,
     // P2), whose frozen `book:` copy stops moving once the project exists.
-    let structure_doc = if state.is_project_book(&id) {
-        crate::projects::doc_id(&id)
+    let book_doc = format!("book:{id}");
+    let mut updated_at = if state.is_project_book(&id) {
+        let (created, updated) = super::canonical_times(state, &id, &crate::projects::doc_id(&id));
+        // Making the project (the migration's write, not the author's) is not an edit:
+        // until it changes, the structure was last edited when its `book:` copy was.
+        if created.is_some() && created == updated {
+            super::canonical_times(state, &id, &book_doc).1.or(updated)
+        } else {
+            updated
+        }
     } else {
-        format!("book:{id}")
+        super::canonical_times(state, &id, &book_doc).1
     };
-    let (_, mut updated_at) = super::canonical_times(state, &id, &structure_doc);
     for (chapter_id, doc_id) in crate::manuscript::body_docs(&read.view) {
         word_count += match super::canonical_word_count(state, &id, &doc_id) {
             Some(count) => count,
@@ -770,25 +778,22 @@ pub(crate) async fn canonical_book(
             updated_at = Some(changed);
         }
     }
-    // Decision Q5 (P7): a note edit counts as an edit. Only for a book whose binder is
-    // switched on (P7a), so the card of every other book reads exactly as before:
-    // every live body outside the manuscript's included sections (notes, chapter-local
-    // notes, cut text parked in place); nothing in the trash.
-    let binder = state.is_binder_book(&id);
-    if binder {
-        let counted: std::collections::BTreeSet<String> =
-            crate::manuscript::body_docs(&read.view).into_iter().map(|(_, doc)| doc).collect();
-        let tree = &read.view.tree;
-        for placed in tree.live_nodes() {
-            let Some(doc_id) = placed.record.body.as_deref() else { continue };
-            if counted.contains(doc_id) {
-                continue;
-            }
-            if let (_, Some(changed)) = super::canonical_times(state, &id, doc_id)
-                && updated_at.as_ref().is_none_or(|u| &changed > u)
-            {
-                updated_at = Some(changed);
-            }
+    // Decision Q5 (P7; every book since P7d): a note edit counts as an edit. Every live
+    // body outside the manuscript's included sections (notes, chapter-local notes, cut
+    // text parked in place); nothing in the trash.
+    let counted: std::collections::BTreeSet<String> =
+        crate::manuscript::body_docs(&read.view).into_iter().map(|(_, doc)| doc).collect();
+    let mut others: Vec<String> =
+        read.view.tree.live_nodes().into_iter().filter_map(|placed| placed.record.body.clone()).collect();
+    if read.view.notes_left_out {
+        // A refused migration's tree holds the chapters only.
+        others.extend(read.structure.note_titles.keys().map(|note| format!("note:{note}")));
+    }
+    for doc_id in others.iter().filter(|doc| !counted.contains(*doc)) {
+        if let (_, Some(changed)) = super::canonical_times(state, &id, doc_id)
+            && updated_at.as_ref().is_none_or(|u| &changed > u)
+        {
+            updated_at = Some(changed);
         }
     }
     let (manuscripts, note_count) = project_card(state, &id, read, word_count);
@@ -804,7 +809,7 @@ pub(crate) async fn canonical_book(
             .or_else(|| git.as_ref().map(|g| g.updated_at.clone()))
             .unwrap_or_else(|| created_at.clone()),
         created_at,
-        chapter_count: Some(structure.chapters.len() as i64),
+        chapter_count: Some(chapter_count(read)),
         word_count: Some(word_count),
         font_settings: serde_json::from_str(&structure.font_settings_json)
             .ok()
@@ -822,8 +827,21 @@ pub(crate) async fn canonical_book(
         model: crate::projects::model_of(state, &id),
         manuscripts: Some(manuscripts),
         note_count: Some(note_count),
-        binder: binder.then_some(true),
+        binder: state.is_binder_book(&id).then_some(true),
         id,
+    }
+}
+
+/// How many chapters the manuscript has, for the dashboard card: its included sections
+/// at the level named "Chapter", wherever they sit, so a manuscript of parts does not
+/// count its parts. A level stack with no such level counts its top-level list, as a
+/// flat book's always was.
+fn chapter_count(read: &crate::manuscript::Read) -> i64 {
+    let view = &read.view;
+    let level = view.levels.iter().position(|l| l.trim().eq_ignore_ascii_case("chapter"));
+    match level {
+        Some(i) => view.sections().iter().filter(|s| s.depth > 0 && s.heading == i + 1).count() as i64,
+        None => read.structure.chapters.len() as i64,
     }
 }
 

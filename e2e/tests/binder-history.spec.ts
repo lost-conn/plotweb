@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { typeInEditor } from "./helpers";
-import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, toast, typeTitle } from "./binder-helpers";
+import { binderBook, menu, row, serverSections, toast, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P7c, §4's History gaps on a binder book: a restore the server refuses says
@@ -10,9 +10,6 @@ import { NEEDS_CUTOVER, binderBook, binderReset, menu, row, serverSections, toas
  * text. After a restore, Find still searches a nested scene's text (the page re-reads
  * `/sections`, not `/chapters`).
  */
-
-test.skip(!process.env.PLOTWEB_E2E_CUTOVER, NEEDS_CUTOVER);
-test.afterEach(() => binderReset());
 
 const BOOK = [
   { title: "One", paragraphs: ["The first chapter."] },

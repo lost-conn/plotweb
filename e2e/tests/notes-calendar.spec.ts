@@ -2,8 +2,11 @@ import { test, expect, Page } from "@playwright/test";
 import {
   createBook,
   createNote,
-  expectExitWrite,
-  openNotesPane,
+  expectNoRestWrite,
+  noteRow,
+  openNote,
+  openSheet,
+  openTimeline,
   registerNewUser,
   serverNotes,
 } from "./helpers";
@@ -19,34 +22,21 @@ import {
  *    seasons, 320 days, sixteen bells — is typed into the calendar screen, and notes
  *    are then dated in it.
  * 3. **All five time states round-trip** — exact, approximate, open-ended, relative,
- *    undated — through the server and a reload, and read the same in the facet strip
- *    and the tree gutter.
+ *    undated — through the server and a reload, and read the same in the facet strip.
  * 4. **The calendar link in the time field is an exit** from the note editor, so it
  *    must flush the pending body edit first (`pages/book/flush.rs`).
- * 5. **The `project_notes` hazard.** A span the local `book:` document has not heard
- *    of must still show; a span this device wrote must survive a note-list refetch
- *    even when the server never received it.
+ * 5. **Two writers of a date.** A span set elsewhere must show here; a span this device
+ *    wrote must survive a note-list refetch.
  * 6. **Touch.** The strip's time control and the field's buttons, tapped.
  */
 
 const NOTE_EDITOR = "#note-editor-main [data-pm-editor]";
 const YEAR = 31_536_000;
 
-function row(page: Page, title: string) {
-  return page.locator(".note-row", {
-    has: page.locator(".note-card-title", { hasText: title }),
-  });
-}
-
-async function openNote(page: Page, title: string) {
-  await page.locator(".notes-tree .note-card-title", { hasText: title }).click();
-  await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
-  await expect(page.locator(".note-editor-topbar")).toContainText(title);
-}
-
-async function backToNotes(page: Page) {
-  await page.locator(".note-editor-topbar .rinch-action-icon").first().click();
-  await expect(page.locator(".notes-pane-header")).toBeVisible();
+/** What the note `title` says its time is, read in its facet strip. */
+async function expectWhen(page: Page, title: string, reads: string) {
+  await openNote(page, title);
+  await expect(page.locator("#note-facet-when")).toHaveText(reads);
 }
 
 /** Type into a plain input at a human pace and check it arrived — see `typeInNote`. */
@@ -75,7 +65,7 @@ async function calField(page: Page, rowIndex: number, field: string, value: stri
 
 /** Turn the default calendar into the Accord through the calendar screen. */
 async function defineTheAccord(page: Page) {
-  await openNotesPane(page);
+  await openTimeline(page);
   await page.locator("#notes-calendar button").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
   // Four rows to start with: the default Year / Month / Day / Hour.
@@ -138,8 +128,7 @@ test("a contemporary book dates a note with no setup at all", async ({ page }) =
   expect((await bookJson(page, bookId)).calendar).toBeUndefined();
 
   await page.reload();
-  await openNotesPane(page);
-  await expect(row(page, "The wedding").locator(".note-when")).toHaveText("1817 Mar 4");
+  await expectWhen(page, "The wedding", "1817 Mar 4");
 });
 
 test("an invented calendar: all five time states round-trip through the server and a reload", async ({
@@ -154,7 +143,7 @@ test("an invented calendar: all five time states round-trip through the server a
 
   await defineTheAccord(page);
   await page.locator("#calendar-pane .calendar-head .rinch-action-icon").click();
-  await expect(page.locator(".notes-pane-header")).toBeVisible();
+  await expect(page.locator("#timeline-pane")).toBeVisible();
 
   // Exact: an instant to the bell, running to the next day.
   await openNote(page, "The breach");
@@ -163,7 +152,6 @@ test("an invented calendar: all five time states round-trip through the server a
     "yr 1206, dry, day 12, bell 9 – yr 1206, dry, day 13",
     "yr 1206, dry, day 12, bell 9 – yr 1206, dry, day 13",
   );
-  await backToNotes(page);
 
   // Approximate, typed loosely.
   await openNote(page, "The first frost");
@@ -172,17 +160,14 @@ test("an invented calendar: all five time states round-trip through the server a
   await expect(page.locator(".note-time-preview")).toHaveText("Approximate · known to the Season");
   await page.locator("#note-time-set button").click();
   await expect(page.locator("#note-facet-when")).toHaveText("~yr 1206, low");
-  await backToNotes(page);
 
   // Open-ended.
   await openNote(page, "The exile");
   await setTime(page, "1198 onward", "yr 1198 –");
-  await backToNotes(page);
 
   // Relative, by the title of another note.
   await openNote(page, "The parley");
   await setTime(page, "after the breach", "after The breach");
-  await backToNotes(page);
 
   // Undated: dated, then taken back with the Undated button.
   await openNote(page, "Amberwork");
@@ -198,21 +183,20 @@ test("an invented calendar: all five time states round-trip through the server a
   await expect(page.locator(".note-time-preview.is-error")).toContainText("spring");
   await page.locator("#note-time-cancel button").click();
   await expect(page.locator("#note-facet-when")).toHaveText("Undated");
-  await backToNotes(page);
 
-  const gutters = {
+  const times = {
     "The breach": "yr 1206, dry, day 12, bell 9 – yr 1206, dry, day 13",
     "The first frost": "~yr 1206, low",
     "The exile": "yr 1198 –",
     "The parley": "after The breach",
-    Amberwork: "",
+    Amberwork: "Undated",
   };
-  const checkGutters = async () => {
-    for (const [title, label] of Object.entries(gutters)) {
-      await expect(row(page, title).locator(".note-when")).toHaveText(label);
+  const checkTimes = async () => {
+    for (const [title, label] of Object.entries(times)) {
+      await expectWhen(page, title, label);
     }
   };
-  await checkGutters();
+  await checkTimes();
 
   // The server holds exactly what was typed, in ticks — through the book's calendar.
   const book = await bookJson(page, bookId);
@@ -260,8 +244,7 @@ test("an invented calendar: all five time states round-trip through the server a
 
   // And a reload — the local document, the server and the calendar together.
   await page.reload();
-  await openNotesPane(page);
-  await checkGutters();
+  await checkTimes();
   await openNote(page, "The first frost");
   await expect(page.locator("#note-facet-when")).toHaveText("~yr 1206, low");
   // The field is prefilled with what it reads as, so an unchanged Enter re-dates
@@ -307,24 +290,22 @@ test("the time field's calendar link is an exit that saves the note body", async
   await page.locator("#note-facet-when").click();
   await page.locator("#note-time-calendar").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
-  await expectExitWrite(page, bookId, writes, "leaving for the calendar must write the note");
+  expectNoRestWrite(writes);
 
   await page.goto(`/book/${bookId}`);
-  await openNotesPane(page);
   await openNote(page, "The siege");
   await expect(page.locator(NOTE_EDITOR)).toContainText(text);
 });
 
-test("a span the local document has not heard of still shows, and one it holds survives a refetch", async ({
+test("a span this device has not heard of shows after a reload, and one it holds survives a refetch", async ({
   page,
 }) => {
   await registerNewUser(page);
   const bookId = await createBook(page, "Out Of Band");
   await createNote(page, "The siege");
   await createNote(page, "The parley");
-  // The book has been opened, so its local `book:` document exists and was seeded
-  // with both notes undated. (On a project-backed book the notes were made on this
-  // device and reach the server with its next project sync: waited for.)
+  // Both notes are in this device's project, undated; they reach the server with its
+  // next project sync.
   const ids = new Map(
     (await serverNotes(page, bookId, ["The siege", "The parley"])).map((n) => [n.title, n.id as string]),
   );
@@ -341,27 +322,17 @@ test("a span the local document has not heard of still shows, and one it holds s
   });
   expect(put.ok()).toBeTruthy();
   await page.reload();
-  await openNotesPane(page);
-  await expect(row(page, "The siege").locator(".note-when")).toHaveText("1206");
+  await expectWhen(page, "The siege", "1206");
 
-  // 2. Dated on this device while the server refuses the write. The local document
-  // holds it; a tree edit then refetches the note list, which has not heard of it.
-  // (A project-backed book sends no REST note write to refuse — the date travels in the
-  // project — so there this step only shows the date surviving the refetch and reload.)
-  await page.route(`**/api/books/${bookId}/notes/${ids.get("The parley")}`, (route) =>
-    route.request().method() === "PUT" ? route.abort() : route.continue(),
-  );
+  // 2. Dated on this device; making another note then refetches the note list, and
+  // neither that nor a reload may take the date back.
   await openNote(page, "The parley");
   await setTime(page, "1207", "1207");
-  await backToNotes(page);
   await createNote(page, "The long winter");
-  await expect(row(page, "The parley").locator(".note-when")).toHaveText("1207");
-  await page.unroute(`**/api/books/${bookId}/notes/${ids.get("The parley")}`);
-  // Still there after a reload: the refetch did not delete it from the document.
+  await expectWhen(page, "The parley", "1207");
   await page.reload();
-  await openNotesPane(page);
-  await expect(row(page, "The parley").locator(".note-when")).toHaveText("1207");
-  await expect(row(page, "The siege").locator(".note-when")).toHaveText("1206");
+  await expectWhen(page, "The parley", "1207");
+  await expectWhen(page, "The siege", "1206");
 });
 
 test.describe("on a phone", () => {
@@ -371,7 +342,8 @@ test.describe("on a phone", () => {
     await registerNewUser(page);
     await createBook(page, "Touch Calendar");
     await createNote(page, "The ferry");
-    await page.locator(".notes-tree .note-card-title", { hasText: "The ferry" }).tap();
+    await openSheet(page);
+    await noteRow(page, "The ferry").locator(".brow").tap();
     await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
 
     await page.locator("#note-facet-when").tap();

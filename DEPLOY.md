@@ -60,6 +60,28 @@ only committed content, and there is no committed `dist/` to be omitted — jkba
 builds the frontend from source. (`jkbase repo github` scaffolds a GitHub Actions
 workflow for the same thing.)
 
+### The `release` branch
+
+**Merging to `main` does not deploy.** Work collects on `main`, and goes live when `main`
+is merged into `release`: `.github/workflows/jkbase-deploy.yml` then does the push in B.
+`release` is what was last sent to production.
+
+```bash
+gh pr create --base release --head main --title "Release: ..."
+```
+
+Merge that PR with a merge commit (never squash or rebase: jkbase takes only a
+fast-forward of what it has). An urgent fix that cannot wait for the rest of `main`
+branches from `release`, is merged there, and `release` is then merged back into `main`.
+
+Each deploy costs about 20 build minutes of the project's monthly allowance, so deploy
+when something needs to be live, not per merge. `jkbase usage` shows what is used and
+`jkbase quota` the cap: check before merging into `release`. At the cap jkbase still takes
+the push and the workflow is green, but **no build starts**. That commit then needs a
+newer one on `release`, or `jkbase deploy` from a clean checkout of `release`, once there
+are minutes again. Do not run `jkbase quota --set-build-minutes` without the platform
+operator's admin token: it does not fail, it lowers the cap to the platform default.
+
 ## Environment variables and secrets
 
 jkbase has **no env field in `jkbase.toml`** — every runtime env var (both

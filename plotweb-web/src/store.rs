@@ -72,6 +72,24 @@ pub struct AppStore {
     /// project after every local op and every merged sync round
     /// (`local_book::project`).
     pub binder: Signal<Option<crate::binder_model::BinderView>>,
+    /// The book the page has open and the document its structure is read from, set each
+    /// time its view is rebuilt (`local_book::project`); `None` while it is opening.
+    /// With `binder` it says whether the page shows the binder or, read-only, a plain
+    /// list (`pages::book::plain_list`, P7d).
+    pub opened: Signal<Option<(String, crate::local_book::Structure)>>,
+    /// This device would not open its storage for the open page (a browser set to block
+    /// it), so its project cannot be edited here (`local_book::enter`).
+    pub no_storage: Signal<bool>,
+    /// This tab let go of its account because another tab of the browser signed out or in
+    /// as someone else (`account::follow_other_tab`): the sign-in page says why.
+    pub signed_elsewhere: Signal<bool>,
+    /// The author signed out but the server could not be reached, so the session there is
+    /// still open until it is (`logout`): the sign-in page says so.
+    pub logout_unconfirmed: Signal<bool>,
+    /// The open book's included sections as the server lists them (`/sections`: nested
+    /// ones too, in reading order), without their text: what a book whose project is not
+    /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
+    pub sections: Signal<Vec<Chapter>>,
     /// Word counts by body document (`GET /api/books/{id}/word-counts`), with the open
     /// body's live count laid over them. Read by the binder only.
     pub word_counts: Signal<std::collections::HashMap<String, u64>>,
@@ -113,6 +131,11 @@ impl AppStore {
             structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
+            opened: Signal::new(None),
+            no_storage: Signal::new(false),
+            signed_elsewhere: Signal::new(false),
+            logout_unconfirmed: Signal::new(false),
+            sections: Signal::new(Vec::new()),
             word_counts: Signal::new(std::collections::HashMap::new()),
         }
     }
@@ -146,6 +169,13 @@ pub enum Route {
 }
 
 impl Route {
+    /// Whether the route shows an account's own things (its projects, its settings): only
+    /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
+    /// not ([`crate::router::guard`]).
+    pub fn needs_account(&self) -> bool {
+        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(_))
+    }
+
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),
