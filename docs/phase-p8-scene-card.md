@@ -1,6 +1,6 @@
 # Phase P, slice P8: the scene card (design pass)
 
-Status: **draft for the author** (2026-12-15), written before any code. P7 is built and live.
+Status: **design agreed, decisions taken** (2026-12-15).
 This doc covers what a scene card is and where it shows, how it is stored in the project
 document, how scenes join the timeline, the "Appears in" list on a note, filtering the binder
 by status and POV, what readers never see, old data, the sub-PRs, the risks, and eight
@@ -716,6 +716,22 @@ is P10 itself, built early.
 
 ---
 
-## 11. Decisions (the author)
+## 11. Decisions (the author, 2026-12-15)
 
-*None yet.*
+The author took every recommendation.
+
+1. **Which nodes have a card (Q1): (b), every node with a role** (parts, chapters, scenes, cut
+   scenes). Today's one-level books get cards on their chapters.
+2. **Status list (Q2): (c), the author's own list per project**, starting as idea / draft /
+   revised. P8b ships the starting list; P8d makes it editable.
+3. **What "when" is (Q3): (a), the note time field as it is**, unchanged; "scenes during this
+   event" is worked out from dates. An explicit "part of" can come later.
+4. **Picking POV, setting and cast (Q4): (b), any note**, entities listed first, with search;
+   typing an unknown name creates a new entity note, as `$` does.
+5. **Scenes on the timeline (Q5): (a), a "Manuscripts" zone**, one row per manuscript, a tick
+   per dated scene, excluded and cut scenes behind a toggle.
+6. **Binder rows (Q6): (a), a status dot** coloured by status, status and POV in the tooltip;
+   the full card in the manuscript view and the editor.
+7. **The agent (Q7): (a), read only** for P8; it suggests through review comments.
+8. **Follow mode (Q8): (a), in P10 with panes.** In P8 a chip opens its note, and Back returns
+   to the scene at the same place.
