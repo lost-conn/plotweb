@@ -44,6 +44,17 @@
 //!   writers (a checkpoint restore keeping a body aside, a migration) do not pass
 //!   through here and may name other bodies; what they stored is never held against a
 //!   later push that leaves it alone.
+//! - **A scene card names nodes and holds values of its shape** (phase P, P8a;
+//!   `docs/phase-p8-scene-card.md` §2.9), checked only for a card key this push wrote
+//!   (a value it holds now that it did not, conflicts included): a fresh `pov`,
+//!   `setting` or `cast:{id}` key names a node key of the merged document that is a
+//!   node id ([`PushRefusal::CardTarget`]; keys are never deleted, so a note a correct
+//!   writer saw is always there, trashed or not); a `cast:` value is a non-negative
+//!   integer, a `synopsis` a string of at most 2,000 characters, and a `status` a string
+//!   of at most 32 bytes ([`PushRefusal::CardValue`]). Nothing else about a card: a card
+//!   on a node without a role is not refused (a role can change concurrently; such a
+//!   card is simply not shown), nor a status the project's list does not have (the
+//!   list can change concurrently too).
 //!
 //! # What is deliberately not checked
 //!
@@ -62,9 +73,10 @@ use std::fmt;
 
 use automerge::{AutoCommit, ObjId, ROOT, ReadDoc};
 
+use plotweb_common::tree::cards::{CAST_PREFIX, MAX_STATUS_LEN, MAX_SYNOPSIS_CHARS};
 use plotweb_common::tree::{self, Loc, NodeId};
 
-use super::{get_obj, get_str, raw_locs, read_took};
+use super::{cast_order, get_obj, get_str, raw_locs, read_took};
 
 /// Why a pushed project write was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +107,11 @@ pub enum PushRefusal {
     BodyRenamed { node: String, from: String, to: Option<String> },
     /// A node newly names a body that is not named after the node itself (P7a).
     NotOwnBody { node: String, body: String },
+    /// A freshly written `pov`, `setting` or `cast:` key of a scene card names no node
+    /// of the document (or a reserved id) (P8a).
+    CardTarget { node: String, field: String, target: String },
+    /// A freshly written scene card value is not of its field's shape (P8a).
+    CardValue { node: String, field: String },
 }
 
 impl fmt::Display for PushRefusal {
@@ -129,6 +146,12 @@ impl fmt::Display for PushRefusal {
             },
             PushRefusal::NotOwnBody { node, body } => {
                 write!(f, "node {node}: {body} is not named after the node")
+            }
+            PushRefusal::CardTarget { node, field, target } => {
+                write!(f, "node {node}: its card's {field} names {target:?}, which is not a node")
+            }
+            PushRefusal::CardValue { node, field } => {
+                write!(f, "node {node}: its card's {field} holds a value of the wrong shape")
             }
         }
     }
@@ -279,6 +302,7 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
+        card_refusals(before, was.map(|w| &w.obj), after, &now.obj, id, &new, &mut refusals);
         // The node's body, if this push touched it (any value of it).
         let bodies_before = was.map(|w| w.bodies.as_slice()).unwrap_or_default();
         if now.bodies.as_slice() == bodies_before {
@@ -332,4 +356,78 @@ pub fn check_push(
     }
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// The scene card rules (see the module docs) for one node: `was` is its map in
+/// `before` (none for a node this push made), `now` its map in `after`.
+fn card_refusals(
+    before: &AutoCommit,
+    was: Option<&ObjId>,
+    after: &AutoCommit,
+    now: &ObjId,
+    id: &str,
+    nodes: &BTreeMap<String, NodeState>,
+    refusals: &mut Vec<PushRefusal>,
+) {
+    let names_a_node = |target: &str| NodeId::from(target).is_node_id() && nodes.contains_key(target);
+    for key in after.keys(now) {
+        let is_cast = key.starts_with(CAST_PREFIX);
+        if !is_cast && !matches!(key.as_str(), "pov" | "setting" | "status" | "synopsis") {
+            continue;
+        }
+        // The values this push wrote: op ids the stored node did not hold.
+        let old: Vec<automerge::ObjId> = was
+            .map(|w| {
+                before
+                    .get_all(w, key.as_str())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, op)| op)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fresh: Vec<automerge::Value<'_>> = after
+            .get_all(now, key.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, op)| !old.contains(op))
+            .map(|(v, _)| v)
+            .collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let value = || PushRefusal::CardValue { node: id.to_string(), field: key.clone() };
+        let target = |target: &str| PushRefusal::CardTarget {
+            node: id.to_string(),
+            field: key.clone(),
+            target: target.to_string(),
+        };
+        if let Some(member) = key.strip_prefix(CAST_PREFIX) {
+            if !names_a_node(member) {
+                refusals.push(target(member));
+            }
+            if fresh.iter().any(|v| cast_order(v).is_none()) {
+                refusals.push(value());
+            }
+            continue;
+        }
+        let mut wrong_shape = false;
+        for v in &fresh {
+            let text = v.to_str();
+            match key.as_str() {
+                "pov" | "setting" => match text {
+                    Some(t) if !names_a_node(t) => refusals.push(target(t)),
+                    Some(_) => {}
+                    None => wrong_shape = true,
+                },
+                "synopsis" => {
+                    wrong_shape |= !text.is_some_and(|t| t.chars().count() <= MAX_SYNOPSIS_CHARS)
+                }
+                _ => wrong_shape |= !text.is_some_and(|t| t.len() <= MAX_STATUS_LEN),
+            }
+        }
+        if wrong_shape {
+            refusals.push(value());
+        }
+    }
 }

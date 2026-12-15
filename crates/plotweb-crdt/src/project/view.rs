@@ -7,6 +7,7 @@
 //! seeds, written nowhere. So there is one tree-walking path per surface, not a tree
 //! path beside a chapter-list path, and a flat book reads identically either way.
 
+use plotweb_common::tree::cards::Status;
 use plotweb_common::tree::{self, FlowSection, Kind, NodeId, NodeRecord, Section, Tree};
 
 use super::{
@@ -36,6 +37,9 @@ pub struct ManuscriptView {
     /// says nothing about them and a caller counting notes must ask the book itself.
     /// False for a project and for every book a migration accepts.
     pub notes_left_out: bool,
+    /// The project's scene status list (P8; the starting list for a `book:` book, which
+    /// has no cards).
+    pub statuses: Vec<Status>,
 }
 
 impl ManuscriptView {
@@ -57,6 +61,7 @@ impl ManuscriptView {
             levels: settings.levels,
             tree,
             notes_left_out: false,
+            statuses: project.statuses(),
         }
     }
 
@@ -107,6 +112,7 @@ impl ManuscriptView {
             levels,
             tree: tree::materialize(records),
             notes_left_out,
+            statuses: tree::cards::starting_statuses(),
         })
     }
 
