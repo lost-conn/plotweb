@@ -16,6 +16,8 @@ pub mod local_book;
 pub mod local_dictionary;
 pub mod local_project;
 pub mod local_store;
+pub(crate) mod doc_lock;
+pub(crate) mod stored_merge;
 pub mod local_user;
 pub mod replay;
 pub mod spell;

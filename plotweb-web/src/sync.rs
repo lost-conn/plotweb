@@ -1799,27 +1799,183 @@ fn pending_seq(label: &str) -> u64 {
     PENDING.with(|p| p.borrow().get(label).map_or(0, |pending| pending.seq))
 }
 
+/// Work another tab stored was merged into this tab's open copy of `label` (a body, or a
+/// book's structure): the server may not hold it, so it counts as unsent here and goes
+/// out with the next exchange.
+pub(crate) fn stored_work_merged(label: &str) {
+    if is_body_label(label) {
+        nudge_body(label);
+    } else if let Some(book_id) = label.strip_prefix("project:").or_else(|| label.strip_prefix("book:")) {
+        nudge(book_id, true);
+    }
+}
+
+/// What the server held when an exchange of an open document ended with nothing left to
+/// send: this tab's copy at that moment.
+enum Confirmed {
+    /// A structure document's heads.
+    Structure(Vec<automerge::ChangeHash>),
+    /// A body's snapshot, and the generation this tab stored it in.
+    Body(Vec<u8>, Option<String>),
+}
+
+impl Confirmed {
+    /// This tab's copy of `label`, as it stands.
+    fn capture(label: &str) -> Option<Confirmed> {
+        if let Some(book_id) = label.strip_prefix("project:") {
+            crate::local_book::with_project_doc(book_id, |doc| Confirmed::Structure(doc.get_heads()))
+        } else if let Some(book_id) = label.strip_prefix("book:") {
+            crate::local_book::with_book_doc(book_id, |doc| Confirmed::Structure(doc.get_heads()))
+        } else if is_body_label(label) {
+            crate::local_store::with_body_session(label, |s| {
+                s.handle.collab_snapshot().map(|snapshot| Confirmed::Body(snapshot, s.generation()))
+            })
+            .flatten()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the server, holding this, holds everything stored for `label` now. Another
+    /// tab sharing the store may have stored work this one never read (and closed before
+    /// sending it). Anything that cannot be read or compared counts as not held.
+    async fn holds_stored(&self, label: &str) -> bool {
+        let store = match crate::local_store::DocStore::open(label).await {
+            Ok(store) => store,
+            Err(e) => {
+                log::warn!("sync {label}: could not open it to check what is stored: {e}");
+                return false;
+            }
+        };
+        if let Confirmed::Body(_, Some(generation)) = self
+            && let Ok(true) = store.only_ours(generation).await
+        {
+            return true;
+        }
+        let stored = match store.load_locked().await {
+            Ok(Stored::Absent) => return true,
+            Ok(Stored::Whole(stored)) => stored,
+            Ok(Stored::Torn) => return false,
+            Err(e) => {
+                log::warn!("sync {label}: could not read what is stored: {e}");
+                return false;
+            }
+        };
+        match self {
+            Confirmed::Body(snapshot, _) => {
+                let sent = crate::local_store::PersistedDoc { snapshot: snapshot.clone(), deltas: Vec::new() };
+                headless::covers(&sent, &stored) == Some(true)
+            }
+            Confirmed::Structure(heads) => {
+                let Some(mut theirs) = crate::stored_merge::load_stored(&stored) else {
+                    return false;
+                };
+                let check = |ours: &mut automerge::AutoCommit| {
+                    crate::stored_merge::confirmed_holds(ours, heads, &mut theirs)
+                };
+                let held = match label.strip_prefix("project:") {
+                    Some(book_id) => crate::local_book::with_project_doc(book_id, check),
+                    None => label.strip_prefix("book:").and_then(|b| crate::local_book::with_book_doc(b, check)),
+                };
+                held.unwrap_or(false)
+            }
+        }
+    }
+}
+
 /// The running exchange for `label` ended with the server holding everything we sent:
 /// clear it from the unsent set, unless an edit landed after the exchange began.
+///
+/// For an open document the marker is then removed and what is stored read again
+/// (the remover's rule, "The unsent marker, between tabs"): another tab may have stored
+/// work this tab never had, and it is not on the server. Then it is unsent again, merged
+/// into this tab's copy and sent.
 fn confirm_sent(label: &str) {
     let Some(sent) = ENGINE.with(|e| e.borrow().get(label).map(|entry| entry.sent_seq)) else {
         return;
     };
-    let cleared = PENDING.with(|p| {
+    enum Was {
+        /// Everything this tab had edited is confirmed (and taken out of the set).
+        Cleared(String),
+        /// An edit landed after the exchange began: it is still unsent.
+        Newer,
+        /// This tab had nothing unsent. Another tab may have, and closed.
+        Nothing,
+    }
+    let was = PENDING.with(|p| {
         let mut map = p.borrow_mut();
         match map.get(label) {
-            Some(pending) if pending.seq <= sent => map.remove(label).map(|p| p.book_id),
-            _ => None,
+            Some(pending) if pending.seq <= sent => Was::Cleared(map.remove(label).map(|p| p.book_id).unwrap_or_default()),
+            Some(_) => Was::Newer,
+            None => Was::Nothing,
         }
     });
-    if let Some(book_id) = cleared {
-        persist_unsent(label, None);
+    let book_id = match was {
+        Was::Newer => return,
+        Was::Cleared(book_id) => book_id,
+        Was::Nothing => {
+            // Only a marker this tab did not write says another tab stored work and has
+            // not sent it (one read; nothing when there is none).
+            let book = ENGINE.with(|e| e.borrow().get(label).and_then(|entry| entry.doc.book_id().map(str::to_string)));
+            if let (Some(book), Some(confirmed)) = (book, Confirmed::capture(label)) {
+                let label = label.to_string();
+                crate::local_store::spawn(async move {
+                    if let Ok(true) = crate::local_store::is_unsent(&label).await {
+                        check_stored_after_confirm(label, book, confirmed).await;
+                    }
+                });
+            }
+            return;
+        }
+    };
+    {
+        match Confirmed::capture(label) {
+            Some(confirmed) => {
+                crate::local_store::spawn(check_stored_after_confirm(label.to_string(), book_id.clone(), confirmed));
+            }
+            None => persist_unsent(label, None),
+        }
         if book_is_held(&book_id) {
             publish_holds();
         }
         if is_structure_label(label) {
             publish_structure_unsent();
         }
+    }
+}
+
+/// The remover's rule for an open document whose exchange just confirmed `confirmed`:
+/// remove the marker, read the store, and if it holds work the server does not (another
+/// tab's), mark it again, merge it into this tab's copy and send it.
+async fn check_stored_after_confirm(label: String, book: String, confirmed: Confirmed) {
+    write_marker(&label, None).await;
+    if !confirmed.holds_stored(&label).await {
+        log::info!("sync {label}: another tab stored work the server does not hold yet");
+        // Marked before anything else: whoever ends up sending it (this tab, or a courier
+        // once the book is closed) goes by the marker.
+        write_marker(&label, Some(&book)).await;
+        merge_stored_into_open(&label);
+    }
+}
+
+/// Take what is stored for open document `label` into this tab's copy (and count it
+/// unsent, and send it): the merging publish of [`crate::local_book`] or
+/// [`crate::local_store::republish_body`].
+fn merge_stored_into_open(label: &str) {
+    // Unsent until an exchange confirms everything stored; the merge may find nothing
+    // new for this tab (it already had it), which this still sends and confirms.
+    stored_work_merged(label);
+    if let Some(book_id) = label.strip_prefix("project:") {
+        crate::local_book::persist_project(book_id);
+    } else if let Some(book_id) = label.strip_prefix("book:") {
+        crate::local_book::persist_book(book_id);
+    } else if is_body_label(label) {
+        let doc_id = label.to_string();
+        crate::local_store::spawn(async move {
+            if let Err(e) = crate::local_store::republish_body(&doc_id).await {
+                log::warn!("sync {doc_id}: could not take in what is stored: {e}");
+            }
+        });
     }
 }
 

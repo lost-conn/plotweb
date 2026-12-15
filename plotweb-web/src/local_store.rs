@@ -302,8 +302,16 @@ impl DocStore {
     fn delta_prefix(&self, generation: &str) -> String {
         format!("{}/{}/delta/", self.doc_id, generation)
     }
+    /// A delta's key: its sequence number in this tab's log, then the tab. Two tabs append
+    /// to one generation (whichever is live), each numbering its own deltas from its own
+    /// start, so a key names the tab too: one tab's delta never takes another's key. Read
+    /// back in key order, which keeps each tab's own order; the documents themselves do not
+    /// need more (a delta waiting on another's change is held until it arrives).
     fn delta_key(&self, generation: &str, seq: u64) -> String {
-        format!("{}/{}/delta/{:010}", self.doc_id, generation, seq)
+        format!("{}/{}/delta/{:010}-{}", self.doc_id, generation, seq, tab_tag())
+    }
+    fn line_key(&self) -> String {
+        format!("{}/line", self.doc_id)
     }
 
     async fn read_manifest(&self) -> StorageResult<Option<String>> {
@@ -389,6 +397,156 @@ impl DocStore {
         Ok(())
     }
 
+    // ── Writes that keep what other tabs stored ──────────────────────────────
+    //
+    // The primitives above write one generation over another and sweep the old one, and
+    // know nothing of other tabs. Everything a tab writes while it holds a document goes
+    // through the methods below instead: each runs under the document's lock
+    // ([`crate::doc_lock`]) and reads what is stored before it writes, so what another tab
+    // stored is merged in or kept, never swept. They take the lock themselves: never call
+    // one from inside another (`_unlocked` variants are for steps that already hold it).
+
+    /// What is stored, read under the lock: whole, never torn by another tab's publish.
+    pub(crate) async fn load_locked(&self) -> StorageResult<Stored> {
+        crate::doc_lock::locked(&self.doc_id, self.load_whole()).await
+    }
+
+    /// Publish a structure document: under the lock, `decide` is shown what is stored and
+    /// answers what to publish (`bytes`, normally this tab's copy with the stored one
+    /// merged in) and what to keep aside first (`keep`: a stored copy that cannot be merged,
+    /// kept as a rescued copy rather than swept). `None` when nothing was published.
+    pub(crate) async fn publish_with(&self, decide: impl FnOnce(Stored) -> Publish) -> StorageResult<Option<String>> {
+        crate::doc_lock::locked(&self.doc_id, async {
+            let stored = self.load_whole().await?;
+            let publish = decide(stored);
+            if let Some(keep) = publish.keep {
+                preserve_local_bytes_in(&self.backend, &self.doc_id, &keep).await?;
+            }
+            match publish.bytes {
+                Some(bytes) => Ok(Some(self.publish_snapshot(&bytes).await?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// The document's line ([`Compacted`]), as stored.
+    async fn read_line(&self) -> StorageResult<Option<String>> {
+        Ok(self
+            .backend
+            .get(&self.line_key())
+            .await?
+            .and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    /// Compact a body this tab holds open: merge what is stored into it (`receive`, each
+    /// stored blob in order: what other tabs appended since it last read the store), then
+    /// publish its snapshot (`snapshot`) as the new generation. The caller holds the lock.
+    ///
+    /// Not if another tab has since put a different document in its place (its line moved:
+    /// the server's copy after a §D8 conflict, see [`Self::replace_unlocked`]): two body
+    /// documents of different lines merge by concatenation, so nothing is merged or written
+    /// and the caller adopts the stored one.
+    pub(crate) async fn compact_unlocked(
+        &self,
+        ours: Option<&str>,
+        mut receive: impl FnMut(&[u8]),
+        snapshot: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> StorageResult<Compacted> {
+        let _storing = Storing::begin(&self.doc_id);
+        let stored_line = self.read_line().await?;
+        if line_moved(stored_line.as_deref(), ours) {
+            return Ok(Compacted::LineMoved);
+        }
+        match self.load_whole().await? {
+            Stored::Whole(doc) => {
+                for blob in std::iter::once(&doc.snapshot).chain(doc.deltas.iter()) {
+                    receive(blob);
+                }
+            }
+            Stored::Absent => {}
+            Stored::Torn => log::warn!("local-first: {}: the stored copy did not read whole", self.doc_id),
+        }
+        let Some(snapshot) = snapshot() else {
+            return Ok(Compacted::Nothing);
+        };
+        let line = match stored_line {
+            Some(line) => line,
+            None => {
+                let line = ours.map(str::to_string).unwrap_or_else(new_line);
+                self.backend.put(&self.line_key(), line.as_bytes()).await?;
+                line
+            }
+        };
+        let generation = self.publish_snapshot(&snapshot).await?;
+        Ok(Compacted::Published { generation, line })
+    }
+
+    /// [`Self::compact_unlocked`], taking the lock.
+    pub(crate) async fn compact(
+        &self,
+        ours: Option<&str>,
+        receive: impl FnMut(&[u8]),
+        snapshot: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> StorageResult<Compacted> {
+        crate::doc_lock::locked(&self.doc_id, self.compact_unlocked(ours, receive, snapshot)).await
+    }
+
+    /// Put `bytes` in place of whatever is stored, as a new line: a document that is not a
+    /// continuation of the stored one (a fresh seed, the server's copy after a §D8
+    /// conflict). Every tab still holding the old one finds its line moved at its next
+    /// write and adopts this one rather than merging into it. The caller holds the lock
+    /// (and has kept what was stored, if it must be kept). Returns the generation and line.
+    pub(crate) async fn replace_unlocked(&self, bytes: &[u8]) -> StorageResult<(String, String)> {
+        let line = new_line();
+        // Before the content: a line that moved with old content under it only makes a
+        // tab adopt what it already had, while new content under the old line would be
+        // merged into the old document.
+        self.backend.put(&self.line_key(), line.as_bytes()).await?;
+        let generation = self.publish_snapshot(bytes).await?;
+        Ok((generation, line))
+    }
+
+    /// Append a body tab's delta to the live generation, under the lock: whichever
+    /// generation is live now (another tab may have compacted since this one did:
+    /// appending to the old one would put it where no read looks and the next sweep
+    /// deletes), else `fallback`. Not if the line moved ([`Self::compact_unlocked`]).
+    pub(crate) async fn append_live(
+        &self,
+        ours: Option<&str>,
+        fallback: &str,
+        seq: u64,
+        delta: &[u8],
+    ) -> StorageResult<Appended> {
+        crate::doc_lock::locked(&self.doc_id, async {
+            let _storing = Storing::begin(&self.doc_id);
+            if line_moved(self.read_line().await?.as_deref(), ours) {
+                return Ok(Appended::LineMoved);
+            }
+            let generation = self.read_manifest().await?.unwrap_or_else(|| fallback.to_string());
+            self.backend.put(&self.delta_key(&generation, seq), delta).await?;
+            crate::sync::content_stored(&self.doc_id);
+            Ok(Appended::Stored)
+        })
+        .await
+    }
+
+    /// Whether everything stored is this tab's own, by key alone: one generation, `ours`,
+    /// whose deltas this tab appended. What the store holds is then what this tab holds
+    /// (a cheap answer to "did another tab store anything?").
+    pub(crate) async fn only_ours(&self, ours: &str) -> StorageResult<bool> {
+        if self.read_manifest().await?.as_deref() != Some(ours) {
+            return Ok(false);
+        }
+        let tag = format!("-{}", tab_tag());
+        Ok(self
+            .backend
+            .list(&self.delta_prefix(ours))
+            .await?
+            .iter()
+            .all(|key| key.ends_with(&tag)))
+    }
+
     /// Delete the generations this document no longer needs.
     ///
     /// Only **generation** keys (`{doc_id}/g7/…`). The sweep used to take everything
@@ -423,6 +581,69 @@ impl DocStore {
     }
 }
 
+/// What a structure publish writes ([`DocStore::publish_with`]).
+pub(crate) struct Publish {
+    /// The document to publish; `None`: publish nothing.
+    pub bytes: Option<Vec<u8>>,
+    /// A stored copy to keep as a rescued copy first.
+    pub keep: Option<Vec<u8>>,
+}
+
+/// What [`DocStore::compact_unlocked`] did.
+pub(crate) enum Compacted {
+    /// Published as `generation`, on `line`.
+    Published { generation: String, line: String },
+    /// Another tab put a different document in its place: nothing written.
+    LineMoved,
+    /// This tab's copy gave no snapshot: nothing written.
+    Nothing,
+}
+
+/// What [`DocStore::append_live`] did.
+pub(crate) enum Appended {
+    /// Appended to the live generation.
+    Stored,
+    /// Another tab put a different document in its place: nothing written.
+    LineMoved,
+}
+
+/// A body document's **line**: which document its generations continue, stored beside it
+/// (`{doc_id}/line`, metadata the sweep keeps). Compactions and appends continue it;
+/// only a replacement starts a new one. A tab remembers the line it holds, and a write
+/// that finds another one stored knows another tab replaced the document. No line stored
+/// (written before lines) or none held matches anything.
+fn line_moved(stored: Option<&str>, ours: Option<&str>) -> bool {
+    matches!((stored, ours), (Some(stored), Some(ours)) if stored != ours)
+}
+
+fn new_line() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+thread_local! {
+    /// This tab's mark on the delta keys it writes ([`DocStore::delta_key`]).
+    static TAB: String = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+}
+
+fn tab_tag() -> String {
+    TAB.with(Clone::clone)
+}
+
+thread_local! {
+    /// The next delta number this tab writes, any document, any session of it: with the
+    /// tab's mark, a key this tab never wrote before (an adopted document's generation may
+    /// already hold this tab's deltas).
+    static NEXT_DELTA: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_delta_seq() -> u64 {
+    NEXT_DELTA.with(|n| {
+        let seq = n.get();
+        n.set(seq + 1);
+        seq
+    })
+}
+
 /// Next generation id after `prev` (`"g3"` → `"g4"`), or `"g0"` when there is none.
 /// Monotonic across opens, so a delta key is never reused within a doc's lifetime.
 fn next_gen(prev: Option<&str>) -> String {
@@ -448,7 +669,8 @@ fn next_gen(prev: Option<&str>) -> String {
 struct OutboundSink {
     store: DocStore,
     generation: RefCell<Option<String>>,
-    seq: Cell<u64>,
+    /// The line ([`Compacted`]) this session's document continues, once known.
+    line: RefCell<Option<String>>,
     pending: RefCell<Vec<Vec<u8>>>,
 }
 
@@ -457,7 +679,7 @@ impl OutboundSink {
         Rc::new(Self {
             store,
             generation: RefCell::new(None),
-            seq: Cell::new(0),
+            line: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
         })
     }
@@ -477,25 +699,90 @@ impl OutboundSink {
         crate::sync::nudge_body(&doc_id);
     }
 
-    /// Publish the generation and flush any buffered deltas to it in order.
-    fn publish(&self, generation: String) {
+    /// The document is stored as `generation` on `line`: flush any buffered deltas to it
+    /// in order.
+    fn publish(&self, generation: String, line: Option<String>) {
         *self.generation.borrow_mut() = Some(generation.clone());
+        if line.is_some() {
+            *self.line.borrow_mut() = line;
+        }
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         for delta in pending {
             self.persist(generation.clone(), delta);
         }
     }
 
+    /// Store one delta: in whichever generation is live by then (another tab may have
+    /// compacted the document since this one did, [`DocStore::append_live`]). If another
+    /// tab put a different document in its place, this tab adopts that one instead
+    /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside.
     fn persist(&self, generation: String, delta: Vec<u8>) {
-        let seq = self.seq.get();
-        self.seq.set(seq + 1);
+        let seq = next_delta_seq();
         let store = self.store.clone();
+        let line = self.line.borrow().clone();
         spawn(async move {
-            if let Err(e) = store.append_delta(&generation, seq, &delta).await {
-                log::warn!("local-first: append delta failed: {e}");
+            match store.append_live(line.as_deref(), &generation, seq, &delta).await {
+                Ok(Appended::Stored) => {}
+                Ok(Appended::LineMoved) => {
+                    if let Err(e) = adopt_moved_line(store.doc_id()).await {
+                        log::warn!("local-first: {}: could not take the stored document: {e}", store.doc_id());
+                    }
+                }
+                Err(e) => log::warn!("local-first: append delta failed: {e}"),
             }
         });
     }
+}
+
+/// Another tab put a different document in place of the body this tab holds open (the
+/// server's copy, after a §D8 conflict there): keep this tab's copy as a rescued copy and
+/// open the stored one in the editor, as that tab did. Nothing is merged across the two
+/// (they would concatenate). A no-op once this tab holds the stored line.
+async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
+    let Some((handle, book_id, kind, store, line)) = with_body_session(doc_id, |s| {
+        (s.handle.clone(), s.book_id.clone(), s.kind, s.sink.store.clone(), s.sink.line.borrow().clone())
+    }) else {
+        return Ok(());
+    };
+    let adopted = crate::doc_lock::locked(doc_id, async {
+        let stored_line = store.read_line().await?;
+        if !line_moved(stored_line.as_deref(), line.as_deref()) {
+            return Ok(None);
+        }
+        let Stored::Whole(stored) = store.load_whole().await? else {
+            return Ok(None);
+        };
+        if let Some(ours) = handle.collab_snapshot() {
+            preserve_local_bytes_in(&store.backend, doc_id, &ours).await?;
+        }
+        let sink = OutboundSink::new(store.clone());
+        let out = sink.clone();
+        if handle
+            .start_collaboration_guest(&stored.snapshot, move |delta| out.record(delta))
+            .is_err()
+        {
+            log::warn!("local-first: {doc_id}: the stored document is outside the collab scope");
+            return Ok(None);
+        }
+        for delta in &stored.deltas {
+            handle.collab_receive(delta);
+        }
+        let generation = store.read_manifest().await?.unwrap_or_default();
+        sink.publish(generation, stored_line);
+        Ok::<_, rinch_storage::StorageError>(Some(sink))
+    })
+    .await?;
+    let Some(sink) = adopted else { return Ok(()) };
+    log::warn!("local-first: {doc_id}: another tab replaced this document; kept this tab's copy and took it");
+    register_body_session(BodySession {
+        doc_id: doc_id.to_string(),
+        book_id,
+        kind,
+        handle,
+        sink,
+    });
+    announce_rescues().await;
+    Ok(())
 }
 
 // ── Which document each editor surface is bound to ───────────────────────────
@@ -761,6 +1048,13 @@ pub(crate) struct BodySession {
     kind: BodyKind,
     pub handle: EditorHandle,
     sink: Rc<OutboundSink>,
+}
+
+impl BodySession {
+    /// The generation this session last stored its document as.
+    pub(crate) fn generation(&self) -> Option<String> {
+        self.sink.generation.borrow().clone()
+    }
 }
 
 thread_local! {
@@ -1534,8 +1828,6 @@ pub(crate) async fn read_rescued_copy_in(
 /// Installing goes through `start_collaboration_guest`, which loads the document and
 /// *then* attaches, so the load is never recorded into the session we are replacing.
 pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
-    preserve_local_copy(doc_id).await?;
-
     let Some((handle, book_id, kind, store)) = with_body_session(doc_id, |s| {
         (
             s.handle.clone(),
@@ -1544,21 +1836,37 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
             s.sink.store.clone(),
         )
     }) else {
+        // Not open here: kept and replaced all the same, as before.
+        preserve_local_copy(doc_id).await?;
         return Ok(false);
     };
 
+    // Kept, replaced and published as one step: another tab's delta landing in between
+    // would be in neither the kept copy nor the new one. A new line: every other tab
+    // holding this body adopts the server's copy at its next write rather than merging
+    // its own (unrelated) one into it.
     let sink = OutboundSink::new(store.clone());
-    let out = sink.clone();
-    if handle
-        .start_collaboration_guest(bytes, move |delta| out.record(delta))
-        .is_err()
-    {
-        log::warn!("local-first: {doc_id}: server document is outside the collab scope");
+    let installed = crate::doc_lock::locked(doc_id, async {
+        let kept = preserve_local_copy_in(&store.backend, doc_id).await?;
+        let out = sink.clone();
+        if handle
+            .start_collaboration_guest(bytes, move |delta| out.record(delta))
+            .is_err()
+        {
+            log::warn!("local-first: {doc_id}: server document is outside the collab scope");
+            return Ok::<_, rinch_storage::StorageError>((kept, false));
+        }
+        let (generation, line) = store.replace_unlocked(bytes).await?;
+        sink.publish(generation, Some(line));
+        Ok((kept, true))
+    })
+    .await?;
+    if installed.0 {
+        announce_rescues().await;
+    }
+    if !installed.1 {
         return Ok(false);
     }
-
-    let generation = store.publish_snapshot(bytes).await?;
-    sink.publish(generation);
     mark_body_shares_server_history(doc_id).await?;
 
     // The server's copy: a document it holds, so one to sync.
@@ -1613,18 +1921,28 @@ pub(crate) async fn install_headless_body(
         return Ok(HeadlessInstall::Open);
     }
     let store = DocStore::open(doc_id).await?;
-    if let Some(local) = store.load().await? {
-        match crate::sync::local_within_server(&local.snapshot, &local.deltas, bytes) {
-            Some(true) => {}
-            Some(false) => return Ok(HeadlessInstall::LocalAhead),
-            None => return Ok(HeadlessInstall::Unreadable),
+    // Read, checked and replaced as one step: what another tab appends in between would
+    // otherwise be swept unchecked. The server's copy holds all of ours, so it continues
+    // the same document (its line is kept).
+    let checked = crate::doc_lock::locked(doc_id, async {
+        if let Some(local) = store.load().await? {
+            match crate::sync::local_within_server(&local.snapshot, &local.deltas, bytes) {
+                Some(true) => {}
+                Some(false) => return Ok(HeadlessInstall::LocalAhead),
+                None => return Ok(HeadlessInstall::Unreadable),
+            }
         }
+        // Checked again after the awaits: an editor that opened meanwhile owns it now.
+        if body_is_open(doc_id) {
+            return Ok(HeadlessInstall::Open);
+        }
+        store.publish_snapshot(bytes).await?;
+        Ok::<_, rinch_storage::StorageError>(HeadlessInstall::Installed)
+    })
+    .await?;
+    if checked != HeadlessInstall::Installed {
+        return Ok(checked);
     }
-    // Checked again after the awaits: an editor that opened meanwhile owns it now.
-    if body_is_open(doc_id) {
-        return Ok(HeadlessInstall::Open);
-    }
-    store.publish_snapshot(bytes).await?;
     let backend = backend().await?;
     backend
         .put(&fingerprint_key(doc_id), fingerprint.as_bytes())
@@ -1972,21 +2290,32 @@ pub(crate) fn body_is_open(doc_id: &str) -> bool {
 /// stored snapshot (plus a delta log that never saw those changes) behind the CRDT,
 /// so a reopen would silently lose the merged content. Publishing a fresh generation
 /// and re-pointing the sink keeps subsequent local deltas anchored to it.
+///
+/// What other tabs stored since this one last read the document is merged into the
+/// session first (and so shown in the editor, and sent): the new base must hold it, or
+/// it would be swept. Merged work this tab had not seen counts as unsent here.
 pub(crate) async fn republish_body(doc_id: &str) -> StorageResult<()> {
-    let Some((store, sink, snapshot)) = with_body_session(doc_id, |session| {
-        (
-            session.sink.store.clone(),
-            session.sink.clone(),
-            session.handle.collab_snapshot(),
-        )
+    let Some((store, sink, handle)) = with_body_session(doc_id, |session| {
+        (session.sink.store.clone(), session.sink.clone(), session.handle.clone())
     }) else {
         return Ok(());
     };
-    let Some(snapshot) = snapshot else {
-        return Ok(());
-    };
-    let generation = store.publish_snapshot(&snapshot).await?;
-    sink.publish(generation);
+    let line = sink.line.borrow().clone();
+    let mut merged = false;
+    let compacted = store
+        .compact(line.as_deref(), |blob| merged |= handle.collab_receive(blob), || handle.collab_snapshot())
+        .await?;
+    match compacted {
+        Compacted::Published { generation, line } => {
+            sink.publish(generation, Some(line));
+            if merged {
+                log::info!("local-first: {doc_id}: took in what another tab stored");
+                crate::sync::stored_work_merged(doc_id);
+            }
+        }
+        Compacted::LineMoved => adopt_moved_line(doc_id).await?,
+        Compacted::Nothing => {}
+    }
     Ok(())
 }
 
@@ -2012,6 +2341,20 @@ async fn attach_body_inner(
         return Ok(None);
     }
 
+    // Read, adopted (or seeded) and compacted as one step: what another tab appends in
+    // between would be swept by this compaction, and two tabs seeding one new body at
+    // once would make two documents of it. The editor work inside is synchronous.
+    crate::doc_lock::locked(doc_id, attach_body_locked(handle, &store, doc_id, seed_content, kind)).await
+}
+
+/// [`attach_body_inner`]'s step under the document's lock.
+async fn attach_body_locked(
+    handle: &EditorHandle,
+    store: &DocStore,
+    doc_id: &str,
+    seed_content: &str,
+    kind: BodyKind,
+) -> StorageResult<Option<Rc<OutboundSink>>> {
     // One-time recovery for documents written before the surface-binding fix; also
     // decides whether adopting a stored body doc is safe right now.
     let adoptable = body_docs_adoptable(&store.backend).await?;
@@ -2033,7 +2376,7 @@ async fn attach_body_inner(
             {
                 // Base snapshot unreadable / out of the staged collab scope — the
                 // editor is still untouched, so re-seed from REST and host afresh.
-                return seed_and_host_kind(handle, &store, seed_content, kind).await;
+                return seed_and_host_kind(handle, store, seed_content, kind).await;
             }
             // Replay the persisted delta log to reach the last-saved content.
             // `collab_receive` integrates without re-broadcasting, so `sink` stays
@@ -2043,14 +2386,19 @@ async fn attach_body_inner(
             }
             // Compact the replayed session into a fresh generation snapshot: bounds
             // the log and gives this session's future deltas a clean base + prefix.
-            let snapshot = handle
-                .collab_snapshot()
-                .unwrap_or_else(|| persisted.snapshot.clone());
-            let generation = store.publish_snapshot(&snapshot).await?;
-            sink.publish(generation);
+            // Nothing to merge: the lock has been held since the read.
+            let fallback = persisted.snapshot.clone();
+            match store
+                .compact_unlocked(None, |_| {}, || Some(handle.collab_snapshot().unwrap_or(fallback)))
+                .await?
+            {
+                Compacted::Published { generation, line } => sink.publish(generation, Some(line)),
+                // Unreachable: no line held, and a snapshot was given.
+                Compacted::LineMoved | Compacted::Nothing => {}
+            }
             Ok(Some(sink))
         }
-        None => seed_and_host_kind(handle, &store, seed_content, kind).await,
+        None => seed_and_host_kind(handle, store, seed_content, kind).await,
     }
 }
 
@@ -2162,8 +2510,10 @@ async fn seed_and_host_kind(
             return Ok(None);
         }
     };
-    let generation = store.publish_snapshot(&snapshot).await?;
-    sink.publish(generation);
+    // A document of its own (nothing readable was stored), so a line of its own. The
+    // caller holds the lock ([`attach_body_inner`]).
+    let (generation, line) = store.replace_unlocked(&snapshot).await?;
+    sink.publish(generation, Some(line));
     Ok(Some(sink))
 }
 
@@ -2753,5 +3103,152 @@ mod tests {
         // Not a document at all: no listing (the viewer says the bytes are still kept).
         let junk = PersistedDoc { snapshot: b"junk".to_vec(), deltas: Vec::new() };
         assert!(structure_listing(&junk).is_none());
+    }
+}
+
+/// Two tabs typing in one body, and one compacting while the other appends: nothing
+/// either stored is lost. Plain yrs documents stand in for the editors' sessions (the
+/// store does not know the difference).
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use yrs::updates::decoder::Decode;
+    use yrs::{GetString, ReadTxn, StateVector, Text, Transact, Update};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        fn noop(_: *const ()) {}
+        fn clone_raw(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_raw, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        match Box::pin(fut).as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("fs-backed storage future unexpectedly pended"),
+        }
+    }
+
+    fn type_in(doc: &yrs::Doc, words: &str) -> Vec<u8> {
+        let text = doc.get_or_insert_text("t");
+        let before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let len = text.len(&txn);
+            text.insert(&mut txn, len, words);
+        }
+        doc.transact().encode_diff_v1(&before)
+    }
+
+    fn whole(doc: &yrs::Doc) -> Vec<u8> {
+        doc.transact().encode_state_as_update_v1(&StateVector::default())
+    }
+
+    fn apply(doc: &yrs::Doc, bytes: &[u8]) {
+        doc.transact_mut().apply_update(Update::decode_v1(bytes).unwrap()).unwrap();
+    }
+
+    fn read_back(ds: &DocStore) -> String {
+        let doc = yrs::Doc::new();
+        let stored = block_on(ds.load()).unwrap().expect("stored");
+        for blob in std::iter::once(&stored.snapshot).chain(stored.deltas.iter()) {
+            apply(&doc, blob);
+        }
+        let text = doc.get_or_insert_text("t");
+        text.get_string(&doc.transact())
+    }
+
+    fn published(c: Compacted) -> (String, String) {
+        match c {
+            Compacted::Published { generation, line } => (generation, line),
+            _ => panic!("expected a publish"),
+        }
+    }
+
+    #[test]
+    fn a_delta_appended_after_another_tab_compacted_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(backend, "chapter:two-tabs");
+
+        // Tab A opens the chapter and types.
+        let a = yrs::Doc::new();
+        type_in(&a, "Alpha. ");
+        let (gen_a, line) = published(block_on(ds.compact(None, |_| {}, || Some(whole(&a)))).unwrap());
+
+        // Tab B opens it (compacting into a generation of its own) and types.
+        let b = yrs::Doc::new();
+        let (gen_b, line_b) =
+            published(block_on(ds.compact(Some(&line), |blob| apply(&b, blob), || Some(whole(&b)))).unwrap());
+        assert_ne!(gen_a, gen_b);
+        assert_eq!(line, line_b, "a compaction continues the line");
+        let delta_b = type_in(&b, "Beta. ");
+        assert!(matches!(
+            block_on(ds.append_live(Some(&line), &gen_b, next_delta_seq(), &delta_b)).unwrap(),
+            Appended::Stored
+        ));
+
+        // A keeps typing into the generation it knows, which B's compaction swept: the
+        // delta goes to the live one.
+        let delta_a = type_in(&a, "Gamma. ");
+        block_on(ds.append_live(Some(&line), &gen_a, next_delta_seq(), &delta_a)).unwrap();
+        let text = read_back(&ds);
+        assert!(text.contains("Alpha") && text.contains("Beta") && text.contains("Gamma"), "{text:?}");
+
+        // What the old append did: into the swept generation, where no read looks.
+        let delta_a = type_in(&a, "Delta. ");
+        block_on(ds.append_delta(&gen_a, next_delta_seq(), &delta_a)).unwrap();
+        assert!(!read_back(&ds).contains("Delta"), "the old way loses it");
+
+        // A compacts: it takes in B's text, and the store keeps everything both stored.
+        published(block_on(ds.compact(Some(&line), |blob| apply(&a, blob), || Some(whole(&a)))).unwrap());
+        let in_a = a.get_or_insert_text("t").get_string(&a.transact());
+        assert!(in_a.contains("Beta"), "A's session shows B's text: {in_a:?}");
+        let text = read_back(&ds);
+        assert!(["Alpha", "Beta", "Gamma", "Delta"].iter().all(|w| text.contains(w)), "{text:?}");
+    }
+
+    #[test]
+    fn a_tab_whose_document_was_replaced_writes_nothing_into_the_new_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(backend, "chapter:replaced");
+        let a = yrs::Doc::new();
+        type_in(&a, "Ours. ");
+        let (gen_a, line) = published(block_on(ds.compact(None, |_| {}, || Some(whole(&a)))).unwrap());
+
+        // Another tab puts the server's copy (another history) in its place.
+        let server = yrs::Doc::new();
+        type_in(&server, "Theirs. ");
+        let (_, new_line) = block_on(ds.replace_unlocked(&whole(&server))).unwrap();
+        assert_ne!(line, new_line);
+
+        let delta = type_in(&a, "More of ours. ");
+        assert!(matches!(
+            block_on(ds.append_live(Some(&line), &gen_a, next_delta_seq(), &delta)).unwrap(),
+            Appended::LineMoved
+        ));
+        assert!(matches!(
+            block_on(ds.compact(Some(&line), |_| panic!("nothing is merged"), || Some(whole(&a)))).unwrap(),
+            Compacted::LineMoved
+        ));
+        assert_eq!(read_back(&ds), "Theirs. ");
+    }
+
+    #[test]
+    fn only_this_tabs_own_deltas_count_as_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(backend.clone(), "chapter:whose");
+        let a = yrs::Doc::new();
+        let (generation, line) = published(block_on(ds.compact(None, |_| {}, || Some(whole(&a)))).unwrap());
+        assert!(block_on(ds.only_ours(&generation)).unwrap());
+        let delta = type_in(&a, "mine");
+        block_on(ds.append_live(Some(&line), &generation, next_delta_seq(), &delta)).unwrap();
+        assert!(block_on(ds.only_ours(&generation)).unwrap());
+        block_on(backend.put(&format!("chapter:whose/{generation}/delta/0000000000-othertab"), &delta)).unwrap();
+        assert!(!block_on(ds.only_ours(&generation)).unwrap());
+        assert!(!block_on(ds.only_ours("g99")).unwrap());
     }
 }

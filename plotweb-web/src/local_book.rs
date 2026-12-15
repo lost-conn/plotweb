@@ -97,6 +97,17 @@ use crate::store::AppStore;
 /// edits during a publish just replace the pending bytes (coalescing), so the last
 /// write always reflects the final state — never an older snapshot landing last.
 ///
+/// **Other tabs.** The store is shared by every tab of the browser, and another tab may
+/// have stored work this one never read (made there, and the tab closed before sending
+/// it). So a publish is not "this tab's copy over whatever is stored": under the
+/// document's lock ([`crate::doc_lock`]) it reads what is stored, merges it into the copy
+/// this tab holds ([`crate::stored_merge`]; the open book's own document when it is still
+/// open, so the page shows it and sync sends it, else the bytes queued here), and
+/// publishes the union. A stored copy that must not be merged (another history, or work a
+/// rescue of this tab set aside) is kept as a rescued copy first, never swept. A
+/// **replacement** ([`Persister::replace`]: a 409's rescue, the server's copy) is published
+/// as it is: merging would bring back what it left out.
+///
 /// The publish itself is a real IndexedDB round trip (on web), so it does not land
 /// in the same tick as the edit that queued it. A caller that flips something
 /// observable — a DOM-visible `AppStore` signal — right after queuing a persist is
@@ -109,10 +120,20 @@ use crate::store::AppStore;
 #[derive(Clone)]
 struct Persister {
     store: DocStore,
-    pending: Rc<RefCell<Option<Vec<u8>>>>,
+    pending: Rc<RefCell<Option<Outgoing>>>,
     busy: Rc<Cell<bool>>,
     /// Callbacks waiting for the drain loop to empty `pending` and go idle.
     waiters: Rc<RefCell<Vec<Box<dyn FnOnce()>>>>,
+}
+
+/// The next publish a [`Persister`] owes.
+struct Outgoing {
+    /// This tab's copy when it was queued: what is published if the book is no longer
+    /// open by then (with what is stored merged in).
+    bytes: Vec<u8>,
+    /// A replacement is waiting in it: publish it as it is, merging nothing. Kept by
+    /// every later edit until it is published.
+    replace: bool,
 }
 
 impl Persister {
@@ -126,7 +147,18 @@ impl Persister {
     }
 
     fn persist(&self, bytes: Vec<u8>) {
-        *self.pending.borrow_mut() = Some(bytes);
+        {
+            let mut pending = self.pending.borrow_mut();
+            let replace = pending.as_ref().is_some_and(|o| o.replace);
+            *pending = Some(Outgoing { bytes, replace });
+        }
+        self.drain();
+    }
+
+    /// Publish `bytes` in place of what is stored, merging nothing into it (see the type's
+    /// docs).
+    fn replace(&self, bytes: Vec<u8>) {
+        *self.pending.borrow_mut() = Some(Outgoing { bytes, replace: true });
         self.drain();
     }
 
@@ -152,9 +184,16 @@ impl Persister {
             loop {
                 let next = pending.borrow_mut().take();
                 match next {
-                    Some(b) => {
-                        if let Err(e) = store.publish_snapshot(&b).await {
-                            log::warn!("local-first book: publish failed: {e}");
+                    Some(outgoing) => {
+                        let label = store.doc_id().to_string();
+                        let merged = Cell::new(false);
+                        let published = store
+                            .publish_with(|stored| decide_publish(&label, outgoing, stored, &merged))
+                            .await;
+                        match published {
+                            Ok(_) if merged.get() => after_store_merge(&label),
+                            Ok(_) => {}
+                            Err(e) => log::warn!("local-first book: publish failed: {e}"),
                         }
                     }
                     None => break,
@@ -166,6 +205,128 @@ impl Persister {
             }
         });
     }
+}
+
+thread_local! {
+    /// Per structure document: the changes a replacement of this tab left out (a 409's
+    /// rescue, a set-aside copy). A stored copy holding any of them is never merged back.
+    static SET_ASIDE: RefCell<HashMap<String, std::collections::HashSet<automerge::ChangeHash>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `before` was replaced by `after` in this tab: remember what it left out.
+fn remember_set_aside(label: &str, before: &mut AutoCommit, after: &mut AutoCommit) {
+    let left_out = crate::stored_merge::left_out(before, after);
+    if !left_out.is_empty() {
+        SET_ASIDE.with(|s| s.borrow_mut().entry(label.to_string()).or_default().extend(left_out));
+    }
+}
+
+/// What a [`Persister`] publishes for structure document `label`, given what is `stored`
+/// (under the document's lock). Sets `merged` when another tab's work was merged into the
+/// open book's copy.
+fn decide_publish(
+    label: &str,
+    outgoing: Outgoing,
+    stored: crate::local_store::Stored,
+    merged: &Cell<bool>,
+) -> crate::local_store::Publish {
+    use crate::local_store::{Publish, Stored};
+    use crate::stored_merge::{Merge, holds_all, load_stored, merge_stored};
+    let as_queued = |bytes: Vec<u8>| Publish { bytes: Some(bytes), keep: None };
+    let mut theirs = match stored {
+        Stored::Absent => return as_queued(outgoing.bytes),
+        Stored::Torn => {
+            log::warn!("local-first: {label}: what is stored did not read whole; publishing this tab's copy");
+            return as_queued(outgoing.bytes);
+        }
+        Stored::Whole(doc) => match load_stored(&doc) {
+            Some(theirs) => theirs,
+            None => {
+                log::warn!("local-first: {label}: what is stored does not load; keeping it aside");
+                return Publish { bytes: Some(outgoing.bytes), keep: Some(doc.snapshot) };
+            }
+        },
+    };
+    // Kept aside if it holds anything `ours` lacks, by history and by content.
+    let keep_unless_within = |theirs: &mut AutoCommit, ours: &[u8]| -> Option<Vec<u8>> {
+        let mut ours = AutoCommit::load(ours).ok()?;
+        (!holds_all(&mut ours, theirs) && !crate::local_store::adds_nothing(theirs, &ours)).then(|| theirs.save())
+    };
+    if outgoing.replace {
+        let keep = keep_unless_within(&mut theirs, &outgoing.bytes);
+        return Publish { bytes: Some(outgoing.bytes), keep };
+    }
+    let set_aside = SET_ASIDE.with(|s| s.borrow().get(label).cloned().unwrap_or_default());
+    let (merge, bytes) = match merge_into_open(label, &mut theirs, &set_aside) {
+        Some(done) => done,
+        // Not open here any more: what was queued, with what is stored merged in.
+        None => match AutoCommit::load(&outgoing.bytes) {
+            Ok(mut ours) => {
+                let merge = merge_stored(&mut ours, &mut theirs, &set_aside);
+                (merge, ours.save())
+            }
+            Err(_) => return as_queued(outgoing.bytes),
+        },
+    };
+    match merge {
+        Merge::Nothing => as_queued(bytes),
+        Merge::Added => {
+            log::info!("local-first: {label}: took in what another tab stored");
+            merged.set(true);
+            as_queued(bytes)
+        }
+        Merge::Unrelated | Merge::SetAside | Merge::Unreadable => {
+            log::warn!("local-first: {label}: what is stored cannot be merged here ({merge:?}); keeping it aside");
+            let keep = keep_unless_within(&mut theirs, &bytes);
+            Publish { bytes: Some(bytes), keep }
+        }
+    }
+}
+
+/// Merge `theirs` into the open book's copy of `label`, if it is open in this tab as that
+/// document: the project (and its shadow rebuilt), or the `book:` document. Returns what
+/// was done and the copy to publish.
+fn merge_into_open(
+    label: &str,
+    theirs: &mut AutoCommit,
+    set_aside: &std::collections::HashSet<automerge::ChangeHash>,
+) -> Option<(crate::stored_merge::Merge, Vec<u8>)> {
+    use crate::stored_merge::{Merge, merge_stored};
+    BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let state = slot.as_mut()?;
+        let book_id = state.book_id.clone();
+        match &mut state.mode {
+            Mode::Project(project) if label == format!("project:{book_id}") => {
+                let merge = merge_stored(project.doc_mut(), theirs, set_aside);
+                if merge == Merge::Added {
+                    state.doc = shadow_of(project);
+                }
+                Some((merge, project.save()))
+            }
+            Mode::Book if label == format!("book:{book_id}") => {
+                let merge = merge_stored(&mut state.doc, theirs, set_aside);
+                Some((merge, state.doc.save()))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Another tab's work was merged into the open book's copy of `label`: show it, and send
+/// it (it counts as unsent here).
+fn after_store_merge(label: &str) {
+    let book_id = label
+        .strip_prefix("project:")
+        .or_else(|| label.strip_prefix("book:"))
+        .unwrap_or_default();
+    if open_book_id().as_deref() == Some(book_id)
+        && let Some(store) = VIEW.with(|v| *v.borrow())
+    {
+        project(store);
+    }
+    crate::sync::stored_work_merged(label);
 }
 
 // ── Open book state (one at a time) ──────────────────────────────────────────
@@ -390,14 +551,17 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
         if crate::local_store::adds_nothing(&state.doc, &doc) {
             log::info!("local-first: {doc_id}: this device's copy was only a projection; nothing to keep");
         } else {
+            let doc_id = doc_id.clone();
             crate::local_store::spawn(async move {
                 if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
                     log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
                 }
             });
         }
+        let mut doc = doc;
+        remember_set_aside(&doc_id, &mut state.doc, &mut doc);
         state.doc = doc;
-        state.persister.persist(state.doc.save());
+        state.persister.replace(state.doc.save());
         true
     })
 }
@@ -633,6 +797,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
         }
         let Mode::Project(project) = &mut state.mode else { return false };
         let doc_id = format!("project:{book_id}");
+        // What this copy held, to remember what the replacement leaves out.
+        let mut before = project.doc().clone();
         if crate::local_store::adds_nothing(project.doc(), fresh.doc()) {
             log::info!("local-first: {doc_id}: this device's copy adds nothing; not keeping it");
             *project = fresh;
@@ -695,7 +861,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                 }
             }
         }
-        state.persister.persist(project.save());
+        remember_set_aside(&doc_id, &mut before, project.doc_mut());
+        state.persister.replace(project.save());
         state.doc = shadow_of(project);
         true
     });
@@ -1286,7 +1453,8 @@ async fn after_replay(
         LegacyCopy::Spent => {
             let mut fresh = AutoCommit::new();
             build_doc(&mut fresh, book, chapters, notes, tree);
-            if let Err(e) = ds.publish_snapshot(&fresh.save()).await {
+            let replacement = crate::local_store::Publish { bytes: Some(fresh.save()), keep: None };
+            if let Err(e) = ds.publish_with(|_| replacement).await {
                 log::warn!("local-first book: {label}: could not replace the replayed copy ({e}); using it");
                 return doc;
             }
@@ -1307,8 +1475,14 @@ async fn after_replay(
 /// or what is stored does not read (logged). Reads only.
 pub(crate) async fn stored_project(ds: &DocStore) -> rinch_storage::StorageResult<Option<Project>> {
     let doc_id = ds.doc_id();
-    let Some(persisted) = ds.load().await? else {
-        return Ok(None);
+    // Under the lock: never a copy torn by another tab's publish.
+    let persisted = match ds.load_locked().await? {
+        crate::local_store::Stored::Whole(persisted) => persisted,
+        crate::local_store::Stored::Absent => return Ok(None),
+        crate::local_store::Stored::Torn => {
+            log::warn!("local-first project: {doc_id} did not read whole");
+            return Ok(None);
+        }
     };
     let mut doc = match AutoCommit::load(&persisted.snapshot) {
         Ok(doc) => doc,
@@ -3471,5 +3645,117 @@ mod tests {
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), Some(heads));
         block_on(crate::local_store::forget_replayed_in(&store, "b")).unwrap();
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), None);
+    }
+
+    // ── Two tabs, one store ──────────────────────────────────────────────────
+
+    fn doc_with(key: &str) -> AutoCommit {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, key, "x").unwrap();
+        doc.commit();
+        doc
+    }
+
+    fn stored_keys(ds: &DocStore) -> Vec<String> {
+        let persisted = block_on(ds.load()).unwrap().expect("stored");
+        crate::stored_merge::load_stored(&persisted).expect("loads").keys(ROOT).collect()
+    }
+
+    fn rescued(store: &Rc<dyn Store>, doc_id: &str) -> usize {
+        block_on(crate::local_store::rescued_copies_in(store))
+            .unwrap()
+            .iter()
+            .filter(|(doc, _)| doc == doc_id)
+            .count()
+    }
+
+    /// The reported loss: tab A made a note and stored it, and closed before sending it;
+    /// tab B, which never read it, saved a structure edit. B's publish keeps A's note.
+    #[test]
+    fn a_publish_keeps_what_another_tab_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:two-tabs");
+
+        let mut opened = doc_with("seed");
+        // Tab A.
+        let mut a = opened.fork();
+        a.put(ROOT, "note_made_in_a", "x").unwrap();
+        a.commit();
+        block_on(ds.publish_snapshot(&a.save())).unwrap();
+        // Tab B, from the copy both opened.
+        let mut b = opened.fork();
+        b.put(ROOT, "edit_made_in_b", "x").unwrap();
+        b.commit();
+        Persister::new(ds.clone()).persist(b.save());
+
+        assert_eq!(stored_keys(&ds), vec!["edit_made_in_b", "note_made_in_a", "seed"]);
+        assert_eq!(rescued(&store, "project:two-tabs"), 0, "nothing needed keeping aside");
+    }
+
+    /// The opposite order: B stored first, then A (which never read B's edit) published.
+    #[test]
+    fn a_publish_keeps_what_was_stored_before_it_whichever_tab_came_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store, "project:reverse");
+        let mut opened = doc_with("seed");
+        let mut b = opened.fork();
+        b.put(ROOT, "edit_made_in_b", "x").unwrap();
+        b.commit();
+        Persister::new(ds.clone()).persist(b.save());
+        let mut a = opened.fork();
+        a.put(ROOT, "note_made_in_a", "x").unwrap();
+        a.commit();
+        Persister::new(ds.clone()).persist(a.save());
+        assert_eq!(stored_keys(&ds), vec!["edit_made_in_b", "note_made_in_a", "seed"]);
+    }
+
+    /// A stored copy of another history is not merged (it would concatenate): it is kept
+    /// as a rescued copy, then published over.
+    #[test]
+    fn a_stored_copy_of_another_history_is_kept_aside_not_merged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "book:apart");
+        let mut theirs = doc_with("seed");
+        theirs.put(ROOT, "only_theirs", "x").unwrap();
+        theirs.commit();
+        block_on(ds.publish_snapshot(&theirs.save())).unwrap();
+
+        Persister::new(ds.clone()).persist(doc_with("ours").save());
+        assert_eq!(stored_keys(&ds), vec!["ours"]);
+        assert_eq!(rescued(&store, "book:apart"), 1, "the other copy is kept, not swept");
+    }
+
+    /// A replacement (a 409's rescue) is published as it is: what it left out is not
+    /// merged back from the store, and the stored copy is kept aside since it holds more.
+    #[test]
+    fn a_replacement_merges_nothing_back_and_keeps_the_stored_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:rescued");
+        let mut server = doc_with("seed");
+        let mut refused = server.fork();
+        refused.put(ROOT, "refused", "x").unwrap();
+        refused.commit();
+        block_on(ds.publish_snapshot(&refused.save())).unwrap();
+
+        let persister = Persister::new(ds.clone());
+        persister.replace(server.clone().save());
+        assert_eq!(stored_keys(&ds), vec!["seed"]);
+        assert_eq!(rescued(&store, "project:rescued"), 1);
+
+        // Later edits after the replacement merge as usual, and what the rescue left out
+        // stays out even if another tab stores it again.
+        let mut before = refused.clone();
+        let mut after = server.clone();
+        remember_set_aside("project:rescued", &mut before, &mut after);
+        block_on(ds.publish_snapshot(&refused.save())).unwrap();
+        let mut next = server.fork();
+        next.put(ROOT, "next_edit", "x").unwrap();
+        next.commit();
+        persister.persist(next.save());
+        assert_eq!(stored_keys(&ds), vec!["next_edit", "seed"]);
     }
 }
