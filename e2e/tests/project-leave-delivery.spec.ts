@@ -334,9 +334,12 @@ test("the dashboard in a second tab leaves the marker of an edit still being sto
   release();
   await expect.poll(() => noteTitles(second, bookId), { timeout: 15_000 }).toContain("First");
 
-  // Stored at last, after the second tab was done: it has its marker.
+  // Stored at last. Either the second tab's delivery waited for that write (a delivery
+  // reads the store under the document's lock, `doc_lock.rs`) and sent it too, or it was
+  // done first and the edit has its marker. Never neither.
   await page.waitForTimeout(6_000);
-  expect(await unsentLabels(second)).toContain(`project:${bookId}`);
+  const sent = (await noteTitles(second, bookId)).includes("Second");
+  if (!sent) expect(await unsentLabels(second)).toContain(`project:${bookId}`);
   await page.close();
   await toDashboard(second);
   await expect.poll(() => noteTitles(second, bookId), { timeout: 45_000 }).toContain("Second");
