@@ -186,8 +186,18 @@ pub async fn parts(state: &AppState, book_id: &str) -> Result<Vec<Part>, String>
 
 /// [`parts`], with the rules their pages are composed by.
 pub async fn manuscript(state: &AppState, book_id: &str) -> Result<(Vec<Part>, PageRules), String> {
+    let (parts, rules, _) = manuscript_and_view(state, book_id).await?;
+    Ok((parts, rules))
+}
+
+/// [`manuscript`], with the tree it was read from (`None` for a book with none), for a
+/// caller that also shows what the tree holds beside the text (the MCP scene cards).
+pub async fn manuscript_and_view(
+    state: &AppState,
+    book_id: &str,
+) -> Result<(Vec<Part>, PageRules, Option<ManuscriptView>), String> {
     let Some(read) = read(state, book_id).await else {
-        return Ok((legacy_parts(state, book_id).await?, PageRules::LEGACY));
+        return Ok((legacy_parts(state, book_id).await?, PageRules::LEGACY, None));
     };
     let rules = PageRules::of(&read.view);
     let git = match state.live_git() {
@@ -199,7 +209,7 @@ pub async fn manuscript(state: &AppState, book_id: &str) -> Result<(Vec<Part>, P
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
         out.push(build_part(state, book_id, &read, index, &section, git)?);
     }
-    Ok((out, rules))
+    Ok((out, rules, Some(read.view)))
 }
 
 /// A page of a live book, with the text of its sections.
@@ -275,19 +285,28 @@ pub async fn page(
 
 /// One section with its text, if `id` is a section of the book's manuscript.
 pub async fn part(state: &AppState, book_id: &str, id: &str) -> Result<Option<Part>, String> {
+    Ok(part_and_view(state, book_id, id).await?.0)
+}
+
+/// [`part`], with the tree it was read from (`None` for a book with none).
+pub async fn part_and_view(
+    state: &AppState,
+    book_id: &str,
+    id: &str,
+) -> Result<(Option<Part>, Option<ManuscriptView>), String> {
     let Some(read) = read(state, book_id).await else {
-        return Ok(crate::routes::chapters::get_chapter_inner(state, book_id, id)
-            .await?
-            .map(legacy_part));
+        let part = crate::routes::chapters::get_chapter_inner(state, book_id, id).await?.map(legacy_part);
+        return Ok((part, None));
     };
     let Some((index, section)) = read.view.section(id) else {
-        return Ok(None);
+        return Ok((None, Some(read.view)));
     };
     let git = match state.live_git() {
         Some(git) if is_own_chapter_body(&read.view, &section) => git.get_chapter(book_id, id).await.ok(),
         _ => None,
     };
-    build_part(state, book_id, &read, index, &section, git).map(Some)
+    let part = build_part(state, book_id, &read, index, &section, git)?;
+    Ok((Some(part), Some(read.view)))
 }
 
 /// The sections of the book as plain chapters, in reading order (`sort_order` = place).

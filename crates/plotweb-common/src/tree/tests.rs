@@ -877,8 +877,9 @@ fn an_agent_may_organise_notes() {
         AgentEdit::Move { node: "local", parent: "c2" },
         // A recovered orphan is not included.
         AgentEdit::Rename { node: "orphan" },
-        // Facets are planning data even on a chapter.
-        AgentEdit::SetFacets { node: "c1" },
+        // Facets are planning data even on an included node without a role.
+        AgentEdit::SetFacets { node: "s1" },
+        AgentEdit::SetFacets { node: "local" },
     ] {
         assert_eq!(agent_may(&tree, edit), Ok(()), "{edit:?}");
     }
@@ -920,6 +921,15 @@ fn an_agent_may_not_touch_anything_a_reader_sees() {
             AgentEdit::Create { parent: MANUSCRIPTS_ROOT },
             AgentRefusal::NoSuchNode(MANUSCRIPTS_ROOT.into()),
         ),
+        // P8: a scene card is read only to the agent, on every node, and so are the
+        // facets of a node with a role (its span and relative are the card's When).
+        (AgentEdit::SetFacets { node: "c1" }, AgentRefusal::Card("c1".into())),
+        (AgentEdit::SetCard { node: "c1" }, AgentRefusal::Card("c1".into())),
+        (AgentEdit::SetCard { node: "s1" }, AgentRefusal::Card("s1".into())),
+        (AgentEdit::SetCard { node: "n1" }, AgentRefusal::Card("n1".into())),
+        (AgentEdit::SetCard { node: "local" }, AgentRefusal::Card("local".into())),
+        (AgentEdit::SetCard { node: "m" }, AgentRefusal::Card("m".into())),
+        (AgentEdit::SetCard { node: "nope" }, AgentRefusal::NoSuchNode("nope".into())),
     ] {
         assert_eq!(agent_may(&tree, edit), Err(why), "{edit:?}");
     }

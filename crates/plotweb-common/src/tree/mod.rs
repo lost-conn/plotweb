@@ -105,6 +105,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{NoteLinks, RelativeTime, TimeSpan};
 
+pub mod cards;
 mod pages;
 pub mod pos;
 mod reading;
@@ -113,6 +114,7 @@ pub use pages::{
     FlowSection, Opening, Page, PageKind, TextEdges, compose, default_page_level, is_plain,
     openings, page_level,
 };
+pub use cards::Card;
 pub use reading::{AgentEdit, AgentRefusal, Section, agent_may, heading_level};
 
 pub use pos::{
@@ -476,6 +478,9 @@ pub struct NodeRecord {
     /// branch on it.
     pub body: Option<String>,
     pub facets: Facets,
+    /// The scene card (phase P, P8): read on every node, shown only on a node with a
+    /// role ([`cards::has_card`]). Its *When* is `facets.span`/`facets.relative`.
+    pub card: Card,
     /// `None` when the stored loc is missing or unreadable: the node is then an orphan.
     pub loc: Option<Loc>,
     /// The winning stored loc exists but cannot be read ([`LocRead::Unreadable`]):
@@ -491,7 +496,7 @@ pub struct NodeRecord {
 }
 
 impl NodeRecord {
-    /// A blank node of `kind`: numbered, included, no body, no facets, no loc.
+    /// A blank node of `kind`: numbered, included, no body, no facets, no card, no loc.
     pub fn new(id: impl Into<NodeId>, kind: Kind) -> Self {
         NodeRecord {
             id: id.into(),
@@ -502,6 +507,7 @@ impl NodeRecord {
             excluded: false,
             body: None,
             facets: Facets::default(),
+            card: Card::default(),
             loc: None,
             loc_unreadable: false,
             took: None,
