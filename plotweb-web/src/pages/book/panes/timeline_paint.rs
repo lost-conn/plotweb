@@ -13,12 +13,16 @@
 //!
 //! So every shape also carries its paint as presentation attributes, from the functions
 //! here, and the desktop build lays the drawing's words over it as HTML
-//! ([`texts`], drawn by `timeline::text_layer`, native only).
+//! ([`texts`], drawn by `timeline::words_layer`, native only). The words are sized like
+//! the SVG's text, which scales with the drawing: the layer's font size follows the
+//! canvas's measured width (`timeline::track_scale`).
 //!
 //! **The browser is unchanged.** A stylesheet rule beats a presentation attribute, and
 //! every attribute set here is one a rule in `css.rs` also sets on the same element in
-//! every state, so on the web the rules decide exactly as before; the HTML words are
-//! not built there at all. The values mirror those rules: change one, change the other.
+//! every state, so on the web the rules decide exactly as before (and the attributes
+//! stay at their unlit values there, subscribing to nothing: `timeline::lit_paint`); the
+//! HTML words are not built there at all. The values mirror those rules: change one,
+//! change the other: the `mirrors_css` test fails when they part.
 //! (Upstream rinch cascades SVG paint from stylesheets since #3308, so a later repin can
 //! drop the attributes; it still draws no `<text>`.)
 
@@ -32,8 +36,13 @@ const SURFACE: &str = "var(--rinch-color-surface)";
 const TEAL: &str = "var(--rinch-color-teal-6)";
 const ORANGE: &str = "var(--rinch-color-orange-6)";
 
-/// Whether this build lays the drawing's words over it as HTML (see the module header).
-pub(super) const HTML_TEXT: bool = cfg!(not(target_arch = "wasm32"));
+/// The desktop build: the one that reads the paint attributes and gets the HTML words
+/// (see the module header).
+pub(super) const NATIVE: bool = cfg!(not(target_arch = "wasm32"));
+
+/// The SVG's text size, in its own units (`.tl-svg text`); the words' layer is this
+/// many px times the drawing's scale, and each word's size is in `em` of it.
+pub(super) const WORD_UNITS: f32 = 11.0;
 
 /// A shape's paint, as presentation attributes. `""` is "not set": an empty attribute is
 /// ignored by both renderers, so the element inherits as it would without it.
@@ -292,5 +301,92 @@ mod tests {
         assert_eq!(end.style(100.0), "right:10.000%; bottom:50.000%;");
         let mid = word("tl-word-escape", "!", 456.0, 50.0, Anchor::Middle);
         assert!(mid.style(100.0).starts_with("left:50.000%;"));
+    }
+}
+
+
+#[cfg(test)]
+mod mirrors_css {
+    use super::*;
+    use crate::pages::book::css::NOTES_CSS;
+
+    /// The value `prop` is given in the rule whose selector list contains `sel` exactly.
+    fn decl(sel: &str, prop: &str) -> Option<String> {
+        let mut rest = NOTES_CSS;
+        while let Some(open) = rest.find('{') {
+            let head = &rest[..open];
+            let close = open + rest[open..].find('}')?;
+            let body = &rest[open + 1..close];
+            let selectors = head.rsplit(|c| c == '}' || c == '/').next().unwrap_or("");
+            if selectors.split(',').any(|s| s.trim() == sel) {
+                for d in body.split(';') {
+                    if let Some((k, v)) = d.split_once(':') {
+                        if k.trim() == prop {
+                            return Some(v.trim().to_string());
+                        }
+                    }
+                }
+            }
+            rest = &rest[close + 1..];
+        }
+        None
+    }
+
+    fn eq(sel: &str, prop: &str, want: &str) {
+        let got = decl(sel, prop);
+        assert_eq!(got.as_deref(), Some(want), "{sel} {{ {prop} }} drifted from timeline_paint");
+    }
+
+    #[test]
+    fn every_paint_matches_its_rule() {
+        eq(".tl-tick line", "stroke", tick(false).stroke);
+        eq(".tl-tick line", "stroke-width", tick(false).width);
+        eq(".tl-tick.is-major line", "stroke", tick(true).stroke);
+        eq(".tl-axis", "stroke", AXIS.stroke);
+        eq(".tl-axis", "stroke-width", AXIS.width);
+        eq(".tl-zone-rule line", "stroke", ZONE_RULE.stroke);
+        eq(".tl-zone-rule line", "stroke-dasharray", ZONE_RULE.dash);
+        eq(".tl-band", "fill", band(false, false).fill);
+        eq(".tl-band", "stroke", band(false, false).stroke);
+        eq(".tl-band", "stroke-width", band(false, false).width);
+        eq(".tl-band.is-fuzzy", "stroke-dasharray", band(true, false).dash);
+        eq(".tl-band.is-on", "fill", band(false, true).fill);
+        eq(".tl-band.is-on", "stroke", band(false, true).stroke);
+        eq(".tl-leader", "stroke", leader(false).stroke);
+        eq(".tl-leader", "stroke-width", leader(false).width);
+        eq(".tl-caption.is-on .tl-leader", "stroke", leader(true).stroke);
+        eq(".tl-lane line", "stroke", lane(false).stroke);
+        eq(".tl-lane line", "stroke-width", lane(false).width);
+        eq(".tl-lane.is-on line", "stroke", lane(true).stroke);
+        eq(".tl-lane.is-on line", "stroke-width", lane(true).width);
+        eq(".tl-life", "stroke", life(false, false).stroke);
+        eq(".tl-life", "stroke-width", life(false, false).width);
+        eq(".tl-life", "stroke-linecap", LIFE_CAP);
+        eq(".tl-life.is-fuzzy", "stroke-dasharray", life(true, false).dash);
+        eq(".tl-life.is-on", "stroke", life(false, true).stroke);
+        eq(".tl-tie", "stroke", tie(false).stroke);
+        eq(".tl-tie", "stroke-width", tie(false).width);
+        eq(".tl-mark.is-on .tl-tie", "stroke", tie(true).stroke);
+        eq(".tl-dot", "fill", dot(false).fill);
+        eq(".tl-dot.is-on", "fill", dot(true).fill);
+        eq(".tl-contain", "fill", CONTAIN.fill);
+        eq(".tl-contain", "stroke", CONTAIN.stroke);
+        eq(".tl-contain", "stroke-width", CONTAIN.width);
+        eq(".tl-clip", "fill", CLIP.fill);
+        eq(".tl-clip", "stroke", CLIP.stroke);
+        eq(".tl-clip", "stroke-width", CLIP.width);
+        eq(".tl-escape circle", "fill", ESCAPE.fill);
+        eq(".tl-event-bar", "fill", SURFACE);
+        eq(".tl-event-bar", "stroke", BORDER);
+        eq(".tl-event-bar", "stroke-width", "1");
+        eq(".tl-event.depth-1 .tl-event-bar", "fill", "color-mix(in srgb, var(--rinch-color-text) 5%, var(--rinch-color-surface))");
+        eq(".tl-event.is-fuzzy .tl-event-bar", "stroke-dasharray", "3 3");
+        eq(".tl-event.is-derived .tl-event-bar", "fill", "transparent");
+        eq(".tl-event.is-derived .tl-event-bar", "stroke-dasharray", "1 3");
+        eq(".tl-event.is-derived .tl-event-bar", "stroke", DIMMED);
+        eq(".tl-event.is-pinned .tl-event-bar", "stroke-width", "2");
+        eq(".tl-event.is-on .tl-event-bar", "stroke", TEAL);
+        eq(".tl-event.is-on .tl-event-bar", "stroke-width", "2");
+        eq(".tl-event.is-escaping .tl-event-bar", "stroke", ORANGE);
     }
 }

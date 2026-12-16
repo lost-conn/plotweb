@@ -1006,27 +1006,30 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 /* The drawing's words as HTML, for the desktop build, whose renderer draws no SVG
    `<text>` (panes/timeline_paint.rs). Never built on the web. Each mirrors the rule
-   for its `text` above; the zone names come uppercased. */
+   for its `text` above, its size in `em` of the layer's, which the code sets to the
+   SVG's 11 units at the drawing's scale; the zone names come uppercased. A word's box
+   ends at the baseline (`bottom`), so it is moved down by the descent below it. */
 .tl-words {
     position: absolute;
     inset: 0;
     pointer-events: none;
+    font-size: 11px;
 }
 .tl-word {
     position: absolute;
     white-space: nowrap;
     line-height: 1;
-    font-size: 11px;
+    transform: translateY(0.2em);
     color: var(--rinch-color-text);
 }
 .tl-word-tick {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10px;
+    font-size: 0.9091em;
     color: var(--rinch-color-dimmed);
 }
 .tl-word-zone {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 9px;
+    font-size: 0.8182em;
     letter-spacing: 0.08em;
     color: var(--rinch-color-placeholder);
 }
@@ -1034,7 +1037,7 @@ pub(super) const NOTES_CSS: &str = r#"
     opacity: 0.5;
 }
 .tl-word-caption {
-    font-size: 10px;
+    font-size: 0.9091em;
     color: var(--rinch-color-dimmed);
 }
 .tl-word-label.is-beside {
@@ -1050,7 +1053,7 @@ pub(super) const NOTES_CSS: &str = r#"
     font-weight: 600;
 }
 .tl-word-escape {
-    font-size: 9px;
+    font-size: 0.8182em;
     font-weight: 700;
     color: #fff;
 }
