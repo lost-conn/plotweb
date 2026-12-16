@@ -180,11 +180,17 @@ pub fn note_bodies(tree: &Tree) -> BTreeSet<String> {
 /// body's text, exactly as a device's save of the note does ([`set_note_links`]: the same
 /// scan, resolved against the same titles). Only the `links` field is written, and only
 /// where it differs, so a run over an index already in step writes nothing. Returns the
-/// notes it looked at (none when `doc_id` is no note's body: a chapter's prose is never
-/// scanned).
+/// notes it derived again (none when `doc_id` is no note's body: a chapter's prose is
+/// never scanned).
 ///
-/// The server runs this after a body document moves (`plotweb-server`'s `note_index`):
-/// the index lives in the project and the text in its own document, so a device that
+/// One exception to "exactly as a save": a note whose stored index resolves an edge this
+/// copy's derivation leaves unresolved ([`plotweb_common::NoteLinks::resolves_less_than`]) is left alone:
+/// its writer knew a node this copy does not have yet, and its own index is on its way.
+///
+/// The server runs this after a body document moves (`plotweb-server`'s `note_index`),
+/// on its own: not through [`apply`], whose [`relink`] would re-resolve every node's
+/// edges against the server's copy and could undo what a device resolved the same way.
+/// The index lives in the project and the text in its own document, so a device that
 /// stored the text but not the index (a reload or a closed tab within its save's delay)
 /// would otherwise leave every device without the note's edges until its next edit. Two
 /// writers deriving from the same text write the same value, so their merge holds it.
@@ -196,10 +202,23 @@ pub fn reindex_body(p: &mut Project, doc_id: &str, content: &str) -> Result<Vec<
         .map(|placed| placed.record.id.as_str().to_string())
         .filter(|id| edits_as_note(&tree, id))
         .collect();
-    for id in &notes {
-        set_note_links(p, id, content)?;
+    if notes.is_empty() {
+        return Ok(notes);
     }
-    Ok(notes)
+    let index = link_index(p);
+    let mut derived_again = Vec::new();
+    for id in notes {
+        let derived = extract_note_links_in(content, &index);
+        let stored = tree.record(&id).and_then(|r| r.facets.links.clone()).unwrap_or_default();
+        if derived.resolves_less_than(&stored) {
+            continue;
+        }
+        p.set_fields(&node(&id), |r| {
+            r.facets.links = (!derived.is_empty()).then_some(derived);
+        })?;
+        derived_again.push(id);
+    }
+    Ok(derived_again)
 }
 
 /// The body document `id` names, naming **`note:{id}`** on it first (in this change) if

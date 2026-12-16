@@ -206,23 +206,46 @@ pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
     save_edit(book_id, |p| native::set_note_links(p, id, content))
 }
 
-// ── Note saves while the project is loading ─────────────────────────────────
+// ── Note saves kept on the device until their project is stored ─────────────
+//
+// A note save writes the note's title, colour and link index into the project, and the
+// project is stored as a whole snapshot: several IndexedDB round trips, queued behind
+// the edit. The note's text went into its own document at every keystroke, one small
+// write each. A reload, a closed tab or a killed app in between used to keep the text and
+// lose the save: the chapter's "Notes here" strip, the note's rail and the timeline were
+// wrong on every device until the note was next edited (the server's own derivation,
+// `note_index`, now heals the index too, but only once the body has been quiet a while).
+//
+// So the save itself is kept too, in `localStorage`, written before the save returns
+// (`plotweb_note_save/{book}/{note}`, [`keep_until_stored`]; an IndexedDB write issued as
+// the page goes does not survive it), and forgotten once the project that holds it is
+// stored. A save still kept when the book next opens with its project is made again
+// unless the project already holds it ([`apply_queued_note_saves`]). A save made while
+// the project had not loaded at all (`Structure::Waiting`) is kept the same way in the
+// store (`_note_saves/{book}/{note}`), which is also where a save goes that
+// `localStorage` cannot take.
 
-/// A note save made while the project had not loaded on this device: what its writes
-/// need, kept until the book is next opened with its project.
+/// A note save kept on this device: made while the project had not loaded (`made` is
+/// `None`), or made and not yet known to be stored (`made`: the project's heads just
+/// after it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QueuedNoteSave {
     /// The title, if the author changed it ([`crate::pages::book`]'s `flush`).
     pub title: Option<String>,
     pub color: Option<String>,
     pub content: String,
+    /// The project's heads once the save was made on it, hex. A project holding all of
+    /// them holds the save, and it is not made again.
+    pub made: Option<Vec<String>>,
 }
 
 impl QueuedNoteSave {
     fn encode(&self) -> Vec<u8> {
-        serde_json::json!({ "title": self.title, "color": self.color, "content": self.content })
-            .to_string()
-            .into_bytes()
+        let mut v = serde_json::json!({ "title": self.title, "color": self.color, "content": self.content });
+        if let Some(made) = &self.made {
+            v["made"] = serde_json::json!(made);
+        }
+        v.to_string().into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Option<QueuedNoteSave> {
@@ -231,32 +254,118 @@ impl QueuedNoteSave {
             title: v.get("title")?.as_str().map(str::to_string),
             color: v.get("color").and_then(|c| c.as_str()).map(str::to_string),
             content: v.get("content")?.as_str()?.to_string(),
+            made: v
+                .get("made")
+                .and_then(|m| m.as_array())
+                .map(|m| m.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()),
         })
+    }
+
+    /// Whether `project` already holds this save: it was made on a project, and every head
+    /// that project had just after it is in this one. A head that does not parse counts
+    /// as missing (the save is made again; making it again writes only what differs).
+    fn held_by(&self, project: &Project) -> bool {
+        use automerge::ReadDoc;
+        let Some(made) = &self.made else { return false };
+        let heads: Option<Vec<automerge::ChangeHash>> = made.iter().map(|h| h.parse().ok()).collect();
+        heads.is_some_and(|heads| project.doc().get_missing_deps(&heads).is_empty())
     }
 }
 
-/// Whether a queued save is kept after trying it: only while the project is still not
-/// here. Made, refused (the note is gone, say) or stranded, it is done with; the body
-/// is in its own document either way.
-fn keep_queued(outcome: NoteSave) -> bool {
-    outcome == NoteSave::Waiting
+/// The open project's heads (`None`: `book_id` is not open as a project here).
+pub(crate) fn project_heads(book_id: &str) -> Option<Vec<automerge::ChangeHash>> {
+    local_book::open_project_heads(book_id)
+}
+
+/// A note save was just made on the open project (its heads were `before` it): keep it on
+/// this device, in `localStorage` before this returns, until the project holding it is
+/// stored; then forget it, if it is still the latest kept for the note. Nothing is kept for
+/// a save that changed nothing. See this section's header.
+pub(crate) fn keep_until_stored(book_id: &str, note_id: &str, before: &[automerge::ChangeHash], save: QueuedNoteSave) {
+    let Some(after) = project_heads(book_id) else { return };
+    if after == before {
+        return;
+    }
+    let save = QueuedNoteSave { made: Some(after.iter().map(|h| h.to_string()).collect()), ..save };
+    let bytes = save.encode();
+    // In `localStorage`, written before this returns; else in the store, written as the
+    // project is (and as likely to be lost with it, but kept if the page stays).
+    let local = crate::local_store::keep_note_save_now(book_id, note_id, &bytes);
+    if !local {
+        keep(book_id, note_id, bytes.clone());
+    }
+    let (book, note) = (book_id.to_string(), note_id.to_string());
+    local_book::on_stored(book_id, move |stored| {
+        if !stored {
+            // Kept: made again at the next open unless the project holds it by then.
+            return;
+        }
+        if local {
+            crate::local_store::forget_kept_note_save_if(&book, &note, &bytes);
+            return;
+        }
+        crate::local_store::spawn(async move {
+            if let Err(e) = crate::local_store::forget_queued_note_save_if(&book, &note, &bytes).await {
+                log::warn!("local-first project: note {note}: could not forget its stored save: {e}");
+            }
+        });
+    });
 }
 
 /// Keep `save` as `note_id`'s latest save until `book_id` is next opened with its
 /// project (`Structure::Waiting` lasts the session; reloading online brings it). No
 /// timer: nothing here reads the page once it is gone.
 pub(crate) fn queue_note_save(book_id: &str, note_id: &str, save: QueuedNoteSave) {
+    keep(book_id, note_id, save.encode());
+}
+
+/// Keep `bytes` as `note_id`'s latest save in the store.
+fn keep(book_id: &str, note_id: &str, bytes: Vec<u8>) {
     let (book, note) = (book_id.to_string(), note_id.to_string());
     crate::local_store::spawn(async move {
-        if let Err(e) = crate::local_store::queue_note_save(&book, &note, &save.encode()).await {
-            log::warn!("local-first project: note {note}: could not keep its save for later: {e}");
+        if let Err(e) = crate::local_store::queue_note_save(&book, &note, &bytes).await {
+            log::warn!("local-first project: note {note}: could not keep its save: {e}");
         }
     });
 }
 
-/// `book_id` has just opened with its project: make the note saves kept while it was
-/// loading, then forget them. Called once the open book is installed, outside its borrow.
+/// Whether a kept save is kept after trying it: only while the project is still not
+/// here. Made, refused (the note is gone, say) or stranded, it is done with; the body
+/// is in its own document either way.
+fn keep_queued(outcome: NoteSave) -> bool {
+    outcome == NoteSave::Waiting
+}
+
+fn done_with(outcome: NoteSave) -> bool {
+    !keep_queued(outcome)
+}
+
+/// Make a kept save on the open project, unless the project already holds it.
+fn make_kept(book: &str, note_id: &str, bytes: &[u8]) -> NoteSave {
+    let outcome = match QueuedNoteSave::decode(bytes) {
+        // Stored after all (the page went before it could forget it), or pushed and back
+        // from the server: nothing to make.
+        Some(save) if local_book::with_open_project(book, |p| save.held_by(p)) == Some(true) => NoteSave::Saved,
+        Some(save) => note_meta(book, note_id, save.title.as_deref(), save.color.as_deref())
+            .and(note_links(book, note_id, &save.content)),
+        None => NoteSave::Refused,
+    };
+    if outcome != NoteSave::Saved {
+        log::warn!("local-first project: note {note_id}: a save kept on this device: {outcome:?}");
+    }
+    outcome
+}
+
+/// `book_id` has just opened with its project: make the note saves kept on this device
+/// (while it was loading, or not yet known to be stored when the page went), then forget
+/// them. Called once the open book is installed, outside its borrow.
 pub(crate) fn apply_queued_note_saves(book_id: &str) {
+    // `localStorage` first, now: nothing else gets to write the project before them.
+    for (note_id, bytes) in crate::local_store::kept_note_saves(book_id) {
+        if done_with(make_kept(book_id, &note_id, &bytes)) {
+            crate::local_store::forget_kept_note_save_if(book_id, &note_id, &bytes);
+        }
+    }
     let book = book_id.to_string();
     crate::local_store::spawn(async move {
         let saves = match crate::local_store::queued_note_saves(&book).await {
@@ -267,15 +376,7 @@ pub(crate) fn apply_queued_note_saves(book_id: &str) {
             }
         };
         for (note_id, bytes) in saves {
-            let outcome = match QueuedNoteSave::decode(&bytes) {
-                Some(save) => note_meta(&book, &note_id, save.title.as_deref(), save.color.as_deref())
-                    .and(note_links(&book, &note_id, &save.content)),
-                None => NoteSave::Refused,
-            };
-            if outcome != NoteSave::Saved {
-                log::warn!("local-first project: note {note_id}: a save kept while the project loaded: {outcome:?}");
-            }
-            if !keep_queued(outcome)
+            if done_with(make_kept(&book, &note_id, &bytes))
                 && let Err(e) = crate::local_store::forget_queued_note_save(&book, &note_id).await
             {
                 log::warn!("local-first project: note {note_id}: could not forget its kept save: {e}");
@@ -578,9 +679,16 @@ mod tests {
     /// text) and dropped only once it no longer waits.
     #[test]
     fn a_queued_note_save_round_trips_and_is_kept_only_while_waiting() {
-        let save = QueuedNoteSave { title: Some("Cast".into()), color: Some("teal".into()), content: "{\"x\":1}".into() };
+        let save = QueuedNoteSave {
+            title: Some("Cast".into()),
+            color: Some("teal".into()),
+            content: "{\"x\":1}".into(),
+            made: None,
+        };
         assert_eq!(QueuedNoteSave::decode(&save.encode()), Some(save));
-        let plain = QueuedNoteSave { title: None, color: None, content: String::new() };
+        let made = QueuedNoteSave { made: Some(vec!["ab".repeat(32)]), ..QueuedNoteSave::decode(b"{\"title\":null,\"content\":\"\"}").unwrap() };
+        assert_eq!(QueuedNoteSave::decode(&made.encode()), Some(made));
+        let plain = QueuedNoteSave { title: None, color: None, content: String::new(), made: None };
         assert_eq!(QueuedNoteSave::decode(&plain.encode()), Some(plain));
         assert_eq!(QueuedNoteSave::decode(b"not json"), None);
         assert!(keep_queued(NoteSave::Waiting));
@@ -590,6 +698,26 @@ mod tests {
         assert_eq!(NoteSave::Saved.and(NoteSave::Waiting), NoteSave::Waiting);
         assert_eq!(NoteSave::Waiting.and(NoteSave::Refused), NoteSave::Refused);
         assert_eq!(NoteSave::Refused.and(NoteSave::Stranded), NoteSave::Stranded);
+    }
+
+    /// A save kept until its project is stored is made again at the next open only where
+    /// the project does not already hold it: a copy stored before the save lacks its
+    /// heads, the copy it was made on (or any later one) has them.
+    #[test]
+    fn a_kept_save_is_held_only_by_a_project_that_has_its_heads() {
+        use automerge::transaction::Transactable;
+        let mut project = Project::new(&plotweb_crdt::project::ProjectMeta::default());
+        let stored_before = Project::load(&project.save()).unwrap();
+        project.doc_mut().put(automerge::ROOT, "touched", 1).unwrap();
+        let made: Vec<String> = project.doc_mut().get_heads().iter().map(|h| h.to_string()).collect();
+        let save = QueuedNoteSave { title: None, color: None, content: String::new(), made: Some(made) };
+        assert!(save.held_by(&project));
+        assert!(save.held_by(&Project::load(&project.save()).unwrap()));
+        assert!(!save.held_by(&stored_before), "the save was lost with the reload: made again");
+        // Kept while the project had not loaded: always made.
+        assert!(!QueuedNoteSave { made: None, ..save.clone() }.held_by(&project));
+        // A head that does not parse is missing, never "held".
+        assert!(!QueuedNoteSave { made: Some(vec!["zz".into()]), ..save }.held_by(&project));
     }
 
     /// A flat project plus a top-level node and a note that name no body (what the

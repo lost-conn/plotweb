@@ -105,6 +105,11 @@ async fn a_note_body_with_a_sigil_and_no_index_gets_its_index_on_the_server() {
     assert!(!names(&links(&mut app, &book, &note).await, "chapter", &chapter));
 }
 
+/// How many times the book's project has been written in this process.
+fn writes(book: &str) -> u64 {
+    sync::project_writes(&projects::doc_id(book))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_the_device_delivered_is_not_written_again() {
     let (mut app, book, chapter, note) = book(true).await;
@@ -119,46 +124,176 @@ async fn an_index_the_device_delivered_is_not_written_again() {
     });
     type_into(&mut app, &book, &doc, text).await;
     let before = sync::canonical_snapshot(app.crdt_dir(), &projects::doc_id(&book)).unwrap();
+    let (written, reads) = (writes(&book), app.state().note_index.body_reads());
     assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 0);
+    // It was looked at (the text read and derived), and found in step: nothing written.
+    assert_eq!(app.state().note_index.body_reads(), reads + 1, "the note's text was read and derived");
+    assert_eq!(writes(&book), written, "an index in step is not written");
     assert_eq!(sync::canonical_snapshot(app.crdt_dir(), &projects::doc_id(&book)).unwrap(), before);
     assert!(names(&links(&mut app, &book, &note).await, "chapter", &chapter));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chapters_prose_is_never_scanned_for_sigils() {
+async fn a_chapters_quiet_moment_never_reads_its_text_or_writes_the_project() {
     let (mut app, book, chapter, note) = book(true).await;
-    let doc = body_of(&app, &book, &chapter);
-    type_into(&mut app, &book, &doc, "the siege of @The-siege").await;
+    let chapter_doc = body_of(&app, &book, &chapter);
+    let note_doc = body_of(&app, &book, &note);
+    // A second note whose stored index resolves a chapter this copy does not have (a
+    // device made it; its structure has not arrived): a relink would unresolve it, so any
+    // write of the project through the usual path would show here.
+    let r = app
+        .post(&format!("/api/books/{book}/notes"), &json!({ "title": "Elsewhere", "parent_id": null, "color": null }))
+        .await;
+    assert!(r.status.is_success(), "{}: {}", r.status, r.json);
+    let other = r.json["id"].as_str().unwrap().to_string();
+    let resolved = plotweb_common::NoteLinks {
+        mentions: vec![plotweb_common::NoteLink {
+            text: "Ghost".into(),
+            target: LinkTarget::Chapter,
+            id: Some("c-not-here-yet".into()),
+        }],
+        ..Default::default()
+    };
+    edit_project(&app, &book, |p| {
+        p.change(|p| {
+            p.set_fields(&plotweb_common::tree::NodeId::from(other.as_str()), |r| {
+                r.facets.links = Some(resolved.clone())
+            })
+        })
+        .unwrap();
+    });
+
+    type_into(&mut app, &book, &chapter_doc, "the siege of @The-siege").await;
+    let (written, loads, reads) =
+        (writes(&book), app.state().note_index.project_loads(), app.state().note_index.body_reads());
     assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 0);
+    assert_eq!(writes(&book), written, "a chapter's quiet moment never writes the project");
+    assert_eq!(app.state().note_index.project_loads(), loads + 1, "the project was read to learn whose body it is");
+    assert_eq!(app.state().note_index.body_reads(), reads, "a chapter's text is never read");
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
     assert_eq!(project.tree().record(&chapter).unwrap().facets.links, None);
     assert_eq!(project.tree().record(&note).unwrap().facets.links, None);
+    assert_eq!(project.tree().record(&other).unwrap().facets.links, Some(resolved.clone()));
 
-    // Known now, while the project has not moved: no project read at all next time.
-    type_into(&mut app, &book, &doc, "the siege of @The-siege, again").await;
-    assert_eq!(note_index::reindex(app.state(), &book, &doc).await, Ok(Reindexed::Unchanged));
+    // Known now, while the project has not moved: not even the project is read next time.
+    type_into(&mut app, &book, &chapter_doc, "the siege of @The-siege, again").await;
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 0);
+    assert_eq!(app.state().note_index.project_loads(), loads + 1, "no project read for a known chapter");
+    assert_eq!(writes(&book), written);
+
+    // The same flush does derive a note's index (so the zeros above are the guard's), and
+    // writes that note's index only: the other note keeps what its device resolved.
+    type_into(&mut app, &book, &note_doc, "dramatised in @Three-Doors").await;
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 1);
+    assert_eq!(writes(&book), written + 1);
+    assert!(names(&links(&mut app, &book, &note).await, "chapter", &chapter));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().record(&other).unwrap().facets.links, Some(resolved));
+    assert_eq!(project.tree().record(&chapter).unwrap().facets.links, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_book_not_served_from_its_project_is_left_alone() {
-    let (mut app, book, _chapter, note) = book(false).await;
+    let (mut app, book, chapter, note) = book(false).await;
     let doc = format!("note:{note}");
     // A `book:`-served book: its device writes the index into `book:` itself.
     let content = common::paragraph_doc("dramatised in @Three-Doors");
     common::write_body(&app, &book, &doc, &content);
+    let book_doc = format!("book:{book}");
+    let before = sync::canonical_snapshot(app.crdt_dir(), &book_doc).unwrap();
     app.state().note_index.mark(&book, &doc);
     assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 0);
     assert!(projects::load_blocking(app.crdt_dir(), &book).unwrap().is_none(), "no project made");
-    let _ = links(&mut app, &book, &note).await;
+    assert_eq!(app.state().note_index.project_loads(), 0, "nothing read");
+    assert_eq!(app.state().note_index.body_reads(), 0);
+    assert_eq!(sync::canonical_snapshot(app.crdt_dir(), &book_doc).unwrap(), before, "book: untouched");
+
+    // Served from its project, the same body's index is derived: the zeros were the guard's.
+    app.flag_projects("*");
+    app.state().note_index.mark(&book, &doc);
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 1);
+    assert!(names(&links(&mut app, &book, &note).await, "chapter", &chapter));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_books_pending_bodies_are_dropped() {
     let (mut app, book, _chapter, note) = book(true).await;
     let doc = body_of(&app, &book, &note);
+    // Another book of the same author, with a note waiting too.
+    let kept = app.create_book("Kept").await;
+    let kept_chapter = app.create_chapter(&kept, "Three Doors").await;
+    let r = app
+        .post(&format!("/api/books/{kept}/notes"), &json!({ "title": "Kept note", "parent_id": null, "color": null }))
+        .await;
+    assert!(r.status.is_success(), "{}: {}", r.status, r.json);
+    let kept_note = r.json["id"].as_str().unwrap().to_string();
+    let kept_doc = body_of(&app, &kept, &kept_note);
+
     type_into(&mut app, &book, &doc, "dramatised in @Three-Doors").await;
-    assert_eq!(app.state().note_index.len(), 1);
+    type_into(&mut app, &kept, &kept_doc, "dramatised in @Three-Doors").await;
+    assert_eq!(app.state().note_index.len(), 2);
     let r = app.delete(&format!("/api/books/{book}")).await;
     assert!(r.status.is_success(), "{}", r.status);
+    assert_eq!(app.state().note_index.len(), 1, "the deleted book's body is dropped, the other kept");
+
+    let loads = app.state().note_index.project_loads();
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 1);
+    assert_eq!(app.state().note_index.project_loads(), loads + 1, "only the kept book's project was read");
+    assert!(names(&links(&mut app, &kept, &kept_note).await, "chapter", &kept_chapter));
+}
+
+/// Whether node `id`'s index, in the stored project, has an `@` edge to `chapter` (a
+/// chapter-local note is not in REST's notes list).
+fn points_at_chapter(app: &TestApp, book: &str, id: &str, chapter: &str) -> bool {
+    let (project, _) = projects::load_blocking(app.crdt_dir(), book).unwrap().unwrap();
+    let links = project.tree().record(id).expect("the node").facets.links.clone();
+    links.is_some_and(|l| l.mentions.iter().any(|e| e.points_at(LinkTarget::Chapter, chapter)))
+}
+
+/// A restore puts a note's text back but carries no link index: the bodies it rewrote are
+/// derived again, as after a synced update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_brought_back_by_a_restore_gets_its_index_again() {
+    let (mut app, book, chapter, _note) = book(true).await;
+    // A chapter-local note (role-less, excluded, inside the manuscript): written in the
+    // note editor, and part of every checkpoint.
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::native::apply(p, |p| {
+            plotweb_crdt::project::binder::create(
+                p,
+                "margin",
+                "Margin",
+                &chapter,
+                0,
+                plotweb_crdt::project::binder::NewNode::Note,
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    });
+    let doc = body_of(&app, &book, "margin");
+
+    type_into(&mut app, &book, &doc, "seen from @Three-Doors").await;
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 1);
+    assert!(points_at_chapter(&app, &book, "margin", &chapter));
+    plotweb_server::checkpoint::flush(app.state(), Duration::ZERO, Duration::ZERO).await;
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let version = r.json.as_array().unwrap().iter().find_map(|e| {
+        let oid = e["oid"].as_str()?;
+        oid.starts_with("cp-").then(|| oid.to_string())
+    });
+    let version = version.expect("a checkpoint with the sigil");
+
+    type_into(&mut app, &book, &doc, "seen from nowhere").await;
+    assert_eq!(note_index::flush(app.state(), Duration::ZERO).await, 1);
+    plotweb_server::checkpoint::flush(app.state(), Duration::ZERO, Duration::ZERO).await;
+    assert!(!points_at_chapter(&app, &book, "margin", &chapter));
     assert!(app.state().note_index.is_empty());
+
+    let r = app.post(&format!("/api/books/{book}/history/{version}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(app.state().note_index.len() >= 1, "the restored note's body was marked");
+    note_index::flush(app.state(), Duration::ZERO).await;
+    assert!(points_at_chapter(&app, &book, "margin", &chapter), "the index is derived again");
 }

@@ -168,16 +168,32 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   top-level node refuses text 409). A server-made note body is always `note:{id}`. Flat parity:
   `tests/native.rs`. `check_push` also refuses a node with two bodies, a renamed or removed
   body, and a new body not named after its node.
-- **A note's link index is derived again on the server** (`src/note_index.rs`): the index
+- **A note's link index is kept on the device, and derived again on the server**: the index
   lives in the project, the text in its body document, and a device that stored the text but
   not the index (a reload within its save's delay) used to leave every device without the
-  note's edges until its next edit. A synced body update marks the body; once quiet
-  (`note_index::QUIET`, 5 s, longer than a device's save plus push) a background pass reads
-  its canonical text and runs `native::reindex_body` (the device's own derivation,
-  `set_note_links`) under the project lock via `projects::edit_native`, writing `links` only,
-  only where it differs, only on nodes the note editor writes (`native::edits_as_note`, which
-  the client's `binder_model::opens_of` also asks), only for this book's bodies, no
-  checkpoint. Tests: `tests/note_index.rs`, e2e `notes-sigils.spec.ts`.
+  note's edges until its next edit. **Client** (`local_project::keep_until_stored`): a note
+  save that moved the project is also kept in `localStorage` (`plotweb_note_save/{book}/{note}`,
+  written before the save returns, with the project's heads after it; an IndexedDB write
+  issued as the page goes is lost with it, even committed at once, and the project's own
+  snapshot takes several round trips), and forgotten once the project is stored
+  (`local_book::on_stored`) if still the latest. At the next open a kept save is made again
+  unless the project holds those heads (`apply_queued_note_saves`, as is a save made while
+  the project was loading, kept in the store as `_note_saves/{book}/{note}`). The book page
+  flushes the open note and a waiting chapter title on `pagehide` and on `visibilitychange`
+  to hidden (`flush::flush_on_hide`). **Server** (`src/note_index.rs`), the backstop: a synced body update
+  or a checkpoint restore that rewrote a body marks it; once quiet (`note_index::QUIET`, 5 s)
+  a background pass, under the project lock (`projects::decide`), reads the project first and
+  stops there unless a live node the note editor writes (`native::edits_as_note`, which the
+  client's `binder_model::opens_of` also asks) names the body: a chapter's prose is never read
+  and never writes the project (remembered per book by `sync::project_writes`, so not even
+  the project is read again). Otherwise it reads the canonical text (this book's bodies only)
+  and runs `native::reindex_body` (the device's derivation, `set_note_links`) in a change of
+  its own, **not** `native::apply` (its relink would re-resolve every node against the
+  server's copy), writing that note's `links` only, only where it differs, and never over a
+  stored index that resolves an edge the server's copy cannot (`NoteLinks::resolves_less_than`:
+  a node made on a device whose structure has not arrived). No checkpoint. Tests:
+  `tests/note_index.rs` (counts project writes, project reads and body reads), e2e
+  `notes-sigils.spec.ts`.
 - **Binder switch (P7a; on for every book since P7d; `src/binder.rs`)**:
   `AppState::is_binder_book` = project-backed, not switched `off`, and covered by a
   **pre-binder backup** (`{backups}/pre-binder-<UTC>/`, marker `pre-binder.json`; P4's

@@ -159,6 +159,22 @@ impl NoteLinks {
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty() && self.mentions.is_empty() && self.refs.is_empty()
     }
+
+    /// Whether this index, derived from a body, leaves unresolved an `@` or `$` edge that
+    /// `stored` (the index a writer gave the same note) resolves, written the same way:
+    /// that writer knew a note or chapter this copy does not have yet (made on a device
+    /// whose structure has not arrived), and writing this index over it would undo what
+    /// it resolved. The server's re-derivation (`plotweb_crdt::project::native::
+    /// reindex_body`) leaves such a note alone.
+    pub fn resolves_less_than(&self, stored: &NoteLinks) -> bool {
+        fn lost(derived: &[NoteLink], stored: &[NoteLink]) -> bool {
+            derived
+                .iter()
+                .filter(|l| l.id.is_none())
+                .any(|l| stored.iter().any(|s| s.id.is_some() && s.text == l.text))
+        }
+        lost(&self.mentions, &stored.mentions) || lost(&self.refs, &stored.refs)
+    }
 }
 
 /// Titles a sigil token can resolve against, folded once so lookups are cheap.
@@ -437,6 +453,26 @@ fn scan_sigils(text: &str, index: &LinkIndex) -> NoteLinks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_resolves_less_only_where_it_leaves_a_resolved_edge_unresolved() {
+        let link = |text: &str, id: Option<&str>| NoteLink {
+            text: text.into(),
+            target: if id.is_some() { LinkTarget::Chapter } else { LinkTarget::Note },
+            id: id.map(str::to_string),
+        };
+        let stored = NoteLinks { mentions: vec![link("Ghost", Some("c9"))], ..Default::default() };
+        let derived = NoteLinks { mentions: vec![link("Ghost", None)], ..Default::default() };
+        assert!(derived.resolves_less_than(&stored));
+        // Resolved both ways, or unresolved both ways: nothing is lost.
+        assert!(!stored.resolves_less_than(&stored));
+        assert!(!derived.resolves_less_than(&derived));
+        // A `$` edge is not an `@` edge, and another token is another edge.
+        let as_ref = NoteLinks { refs: vec![link("Ghost", None)], ..Default::default() };
+        assert!(!as_ref.resolves_less_than(&stored));
+        let other = NoteLinks { mentions: vec![link("Castle", None)], ..Default::default() };
+        assert!(!other.resolves_less_than(&stored));
+    }
 
     fn texts(edges: &[NoteLink]) -> Vec<String> {
         edges.iter().map(|e| e.text.clone()).collect()

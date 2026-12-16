@@ -575,3 +575,40 @@ fn reindex_body_derives_a_notes_index_exactly_as_a_save_does() {
     native(&mut p, |p| reindex_body(p, &body, "<p>no sigils left</p>").map(|_| ())).unwrap();
     assert_eq!(links(&p, "n2"), None);
 }
+
+/// The server's pass runs `reindex_body` in a change of its own, never through `apply`:
+/// its relink would re-resolve every node's edges against the server's copy. And a note
+/// whose stored index resolves an edge the server's copy cannot (a node made on a device
+/// whose structure has not arrived) is left alone.
+#[test]
+fn reindex_body_writes_only_its_notes_and_never_unresolves_what_a_device_resolved() {
+    use plotweb_common::{LinkTarget, NoteLink, NoteLinks};
+    let resolved = |text: &str, id: &str| NoteLinks {
+        mentions: vec![NoteLink { text: text.into(), target: LinkTarget::Chapter, id: Some(id.into()) }],
+        ..Default::default()
+    };
+    let mut p = flat_project();
+    let body = p.tree().record("n2").unwrap().body.clone().expect("n2 has a body");
+    // n2 names "Ghost", a chapter a device made and resolved; n3's index names another
+    // such chapter. Neither is in this copy yet.
+    p.change(|p| {
+        p.set_fields(&NodeId::from("n2"), |r| r.facets.links = Some(resolved("Ghost", "c-new")))?;
+        p.set_fields(&NodeId::from("n3"), |r| r.facets.links = Some(resolved("Elsewhere", "c-other")))?;
+        Ok::<(), NativeError>(())
+    })
+    .unwrap();
+    let n3 = p.tree().record("n3").unwrap().clone();
+
+    let heads = p.doc_mut().get_heads();
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Ghost</p>")).unwrap();
+    assert!(seen.is_empty(), "a device's resolution is not undone: {seen:?}");
+    assert_eq!(p.doc_mut().get_heads(), heads, "nothing written");
+
+    // A real change of text is written, and only n2's index moves: n3's stays resolved.
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Castle</p>")).unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    assert_eq!(p.tree().record("n3").unwrap(), &n3);
+    let n2 = p.tree().record("n2").unwrap().facets.links.clone().expect("an index");
+    assert_eq!(n2.mentions.len(), 1);
+    assert_eq!(n2.mentions[0].text, "Castle");
+}

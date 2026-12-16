@@ -111,6 +111,9 @@ struct Persister {
     store: DocStore,
     pending: Rc<RefCell<Option<Vec<u8>>>>,
     busy: Rc<Cell<bool>>,
+    /// Whether the last publish landed (`true` before any): each snapshot is whole, so
+    /// the last one holding is all that matters to [`Persister::when_stored`].
+    last_ok: Rc<Cell<bool>>,
     /// Callbacks waiting for the drain loop to empty `pending` and go idle.
     waiters: Rc<RefCell<Vec<Box<dyn FnOnce()>>>>,
 }
@@ -121,6 +124,7 @@ impl Persister {
             store,
             pending: Rc::new(RefCell::new(None)),
             busy: Rc::new(Cell::new(false)),
+            last_ok: Rc::new(Cell::new(true)),
             waiters: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -137,6 +141,13 @@ impl Persister {
         self.drain();
     }
 
+    /// [`Persister::when_settled`], told whether the document as it stood at this call
+    /// is stored: the last publish of the drain landed.
+    fn when_stored(&self, f: impl FnOnce(bool) + 'static) {
+        let last_ok = self.last_ok.clone();
+        self.when_settled(move || f(last_ok.get()));
+    }
+
     /// Ensure a drain loop is running; a no-op if one already is (it will pick up
     /// whatever `persist`/`when_settled` just queued on its next iteration).
     fn drain(&self) {
@@ -148,14 +159,17 @@ impl Persister {
         let pending = self.pending.clone();
         let busy = self.busy.clone();
         let waiters = self.waiters.clone();
+        let last_ok = self.last_ok.clone();
         spawn(async move {
             loop {
                 let next = pending.borrow_mut().take();
                 match next {
                     Some(b) => {
-                        if let Err(e) = store.publish_snapshot(&b).await {
+                        let stored = store.publish_snapshot(&b).await;
+                        if let Err(e) = &stored {
                             log::warn!("local-first book: publish failed: {e}");
                         }
+                        last_ok.set(stored.is_ok());
                     }
                     None => break,
                 }
@@ -955,6 +969,19 @@ pub(crate) fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R)
     })
 }
 
+/// The open project's heads, if `book_id` is open in project mode (reading them commits
+/// nothing pending: every write here is its own change).
+pub(crate) fn open_project_heads(book_id: &str) -> Option<Vec<automerge::ChangeHash>> {
+    BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let state = slot.as_mut().filter(|s| s.book_id == book_id)?;
+        match &mut state.mode {
+            Mode::Project(project) => Some(project.doc_mut().get_heads()),
+            _ => None,
+        }
+    })
+}
+
 /// The open project's legacy view, if `book_id` is open in project mode.
 pub(crate) fn project_view(book_id: &str) -> Option<BookStructure> {
     BOOK.with(|b| {
@@ -1026,6 +1053,21 @@ pub fn on_settled(book_id: &str, f: impl FnOnce() + 'static) {
     match persister {
         Some(p) => p.when_settled(f),
         None => f(),
+    }
+}
+
+/// [`on_settled`], told whether the open book's document, as it stands now, is stored
+/// on this device (`false`: its last publish failed, or `book_id` is not open).
+pub(crate) fn on_stored(book_id: &str, f: impl FnOnce(bool) + 'static) {
+    let persister = BOOK.with(|b| {
+        b.borrow()
+            .as_ref()
+            .filter(|s| s.book_id == book_id)
+            .map(|s| s.persister.clone())
+    });
+    match persister {
+        Some(p) => p.when_stored(f),
+        None => f(false),
     }
 }
 

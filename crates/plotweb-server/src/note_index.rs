@@ -16,12 +16,18 @@
 //! a device's save runs, so two writers that saw the same text write the same value and
 //! their merge holds it. Rules:
 //!
-//! - **Only the index.** `reindex_body` writes nothing but `links`, and only on the live
-//!   nodes the note editor writes (`native::edits_as_note`: no role, not included); a
-//!   chapter's prose is never scanned. Where the index is already in step nothing is
-//!   written, so the project moves only when a device's index was lost or is still on its
-//!   way (the quiet period is longer than a device's save plus its push, so in the usual
-//!   case the device's own index has arrived first).
+//! - **Only the index, only of that body's notes.** `reindex_body` writes nothing but
+//!   `links`, and only on the live nodes the note editor writes (`native::edits_as_note`:
+//!   no role, not included), in a change of its own (no relink: that would re-resolve
+//!   every node against the server's copy). A note whose stored index resolves an edge
+//!   the server's copy cannot is left alone (the device knew a node that has not arrived).
+//!   Where the index is already in step nothing is written, so the project moves only when
+//!   a device's index was lost or is still on its way (the quiet period is longer than a
+//!   device's save plus its push, so in the usual case the device's own index has arrived
+//!   first; and a device keeps its save until its project is stored, making it again at
+//!   the next open if it went: `local_project::keep_until_stored` in the client).
+//! - **Nothing for prose.** The project is read first; unless a live note names the body,
+//!   the body is not read and nothing is written.
 //! - **Under the project lock**, through [`crate::projects::decide`] and
 //!   [`crate::projects::edit_native`], like every other server write of the structure, and
 //!   only for a book served from its project. The pass runs on its own task and never
@@ -34,9 +40,12 @@
 //!   marked) for the body update itself.
 //! - **Cheap for prose.** Which bodies are notes' is remembered per book with the
 //!   project's write count it was read at (`sync::project_writes`), so a chapter body's
-//!   quiet moments cost no project read while the project has not moved.
+//!   quiet moments cost no project read either while the project has not moved.
+//! - **Restores too.** A checkpoint restore rewrites bodies but carries no `links`, so
+//!   every body it rewrote is marked like a synced update (`checkpoint`).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +65,10 @@ pub struct NoteIndexQueue {
     pending: Arc<StdMutex<HashMap<(String, String), Instant>>>,
     /// Book id → (the project's write count when read, its notes' body documents).
     note_bodies: Arc<StdMutex<HashMap<String, (u64, BTreeSet<String>)>>>,
+    /// How many times the pass has read a project, and a body's text (for tests: a
+    /// chapter's quiet moment reads no text and, once its project is known, no project).
+    project_loads: Arc<AtomicU64>,
+    body_reads: Arc<AtomicU64>,
 }
 
 impl NoteIndexQueue {
@@ -77,6 +90,16 @@ impl NoteIndexQueue {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Projects read by the pass so far, in this process.
+    pub fn project_loads(&self) -> u64 {
+        self.project_loads.load(Ordering::Relaxed)
+    }
+
+    /// Body texts read by the pass so far, in this process.
+    pub fn body_reads(&self) -> u64 {
+        self.body_reads.load(Ordering::Relaxed)
     }
 
     /// Drop everything held for `book_id` (the book is being deleted).
@@ -124,7 +147,11 @@ pub enum Reindexed {
 }
 
 /// Derive the index of `doc_id`'s notes from its canonical text, now. `Err` when it could
-/// not be done (an unreadable body or owner, a failed project write).
+/// not be done (an unreadable project, body or owner, a failed project write).
+///
+/// Cheapest first: a body known to be no note's costs nothing; otherwise the project is
+/// read (under its lock) and, unless a live note names the body, that is all: the body is
+/// not read and nothing is written. Only then is the text read and the index derived.
 pub async fn reindex(state: &AppState, book_id: &str, doc_id: &str) -> Result<Reindexed, String> {
     if !crate::sync::is_body_doc(doc_id) || !state.is_project_book(book_id) {
         return Ok(Reindexed::Unchanged);
@@ -140,47 +167,78 @@ pub async fn reindex(state: &AppState, book_id: &str, doc_id: &str) -> Result<Re
         crate::projects::Mode::Unavailable(e) => return Err(format!("cannot tell which structure is live: {e}")),
     }
 
-    let content = {
-        let (st, book, doc) = (state.clone(), book_id.to_string(), doc_id.to_string());
-        match tokio::task::spawn_blocking(move || crate::routes::read_canonical_body(&st, &book, &doc)).await {
-            Ok(crate::routes::BodyRead::Content(c)) => c,
-            // Another book's body, or none: nothing of this book's to derive from.
-            Ok(crate::routes::BodyRead::Absent) => return Ok(Reindexed::Unchanged),
-            Ok(crate::routes::BodyRead::Unreadable(e)) => return Err(e),
-            Err(e) => return Err(format!("read worker failed: {e}")),
-        }
-    };
-
-    let found: Arc<StdMutex<(BTreeSet<String>, Vec<String>)>> = Arc::default();
-    let out = found.clone();
-    let doc = doc_id.to_string();
-    let outcome = crate::projects::edit_native(state, book_id, move |p| {
-        let bodies = plotweb_crdt::project::native::note_bodies(&p.tree());
-        let notes = plotweb_crdt::project::native::reindex_body(p, &doc, &content)?;
-        *out.lock().unwrap() = (bodies, notes);
-        Ok(())
-    })
-    .await;
+    let (st, book, doc) = (state.clone(), book_id.to_string(), doc_id.to_string());
+    let step = tokio::task::spawn_blocking(move || step_blocking(&st, &book, &doc))
+        .await
+        .map_err(|e| format!("index worker failed: {e}"))?;
     // Read with the lock still held: no other write of the project can count in between.
     let writes = crate::sync::project_writes(&crate::projects::doc_id(book_id));
-    let (bodies, notes) = std::mem::take(&mut *found.lock().unwrap());
     drop(decision);
 
-    use crate::projects::Outcome;
-    match outcome {
-        Outcome::Applied(changed) => {
+    let (bodies, written) = match step {
+        Step::Unreadable(e) => return Err(e),
+        Step::Done { bodies, outcome: Err(e) } => {
+            // What was read still says which bodies are notes'.
             state.note_index.remember(book_id, writes, bodies);
-            if !changed {
-                return Ok(Reindexed::Unchanged);
-            }
-            let project = crate::projects::doc_id(book_id);
-            if let Some(target) = crate::mirror::target_of_doc(&project) {
-                state.mirror.mark(book_id, &project, target);
-            }
-            Ok(Reindexed::Written(notes))
+            return Err(e);
         }
-        Outcome::Refused(e) | Outcome::Conflict(e) | Outcome::Failed(e) => Err(e),
+        Step::Done { bodies, outcome: Ok(written) } => (bodies, written),
+    };
+    state.note_index.remember(book_id, writes, bodies);
+    let Some(notes) = written else {
+        return Ok(Reindexed::Unchanged);
+    };
+    let project = crate::projects::doc_id(book_id);
+    if let Some(target) = crate::mirror::target_of_doc(&project) {
+        state.mirror.mark(book_id, &project, target);
     }
+    Ok(Reindexed::Written(notes))
+}
+
+/// What [`step_blocking`] came to.
+enum Step {
+    /// The project could not be read.
+    Unreadable(String),
+    /// The project was read: its notes' body documents, and `Ok(Some(notes))` when the
+    /// index of `notes` was written, `Ok(None)` when nothing was (no note's body, no text
+    /// of this book's, or in step already).
+    Done { bodies: BTreeSet<String>, outcome: Result<Option<Vec<String>>, String> },
+}
+
+/// The work of [`reindex`] past its lock: blocking, **the caller holds the project lock**.
+fn step_blocking(state: &AppState, book_id: &str, doc_id: &str) -> Step {
+    state.note_index.project_loads.fetch_add(1, Ordering::Relaxed);
+    let mut project = match crate::projects::load_blocking(&state.crdt_dir, book_id) {
+        Ok(Some((project, _))) => project,
+        Ok(None) => return Step::Unreadable(format!("{}: no project document", crate::projects::doc_id(book_id))),
+        Err(e) => return Step::Unreadable(e),
+    };
+    let bodies = plotweb_crdt::project::native::note_bodies(&project.tree());
+    if !bodies.contains(doc_id) {
+        // A chapter's prose (or a body no live note names): not read, nothing written.
+        return Step::Done { bodies, outcome: Ok(None) };
+    }
+    state.note_index.body_reads.fetch_add(1, Ordering::Relaxed);
+    let content = match crate::routes::read_canonical_body(state, book_id, doc_id) {
+        crate::routes::BodyRead::Content(c) => c,
+        // Another book's body, or none: nothing of this book's to derive from.
+        crate::routes::BodyRead::Absent => return Step::Done { bodies, outcome: Ok(None) },
+        crate::routes::BodyRead::Unreadable(e) => return Step::Done { bodies, outcome: Err(e) },
+    };
+    let mut notes = Vec::new();
+    // A change of its own, not `native::apply`: its relink would re-resolve every node's
+    // edges against this copy (`reindex_body`'s docs).
+    let outcome = crate::projects::write_loaded_blocking(&state.crdt_dir, book_id, &mut project, |p| {
+        notes = p.change(|p| plotweb_crdt::project::native::reindex_body(p, doc_id, &content))?;
+        Ok(())
+    });
+    use crate::projects::Outcome;
+    let outcome = match outcome {
+        Outcome::Applied(true) => Ok(Some(notes)),
+        Outcome::Applied(false) => Ok(None),
+        Outcome::Refused(e) | Outcome::Conflict(e) | Outcome::Failed(e) => Err(e),
+    };
+    Step::Done { bodies, outcome }
 }
 
 /// Derive the index again for every body quiet for `quiet`. Returns how many project
@@ -191,10 +249,7 @@ pub async fn flush(state: &AppState, quiet: Duration) -> usize {
         match reindex(state, &book_id, &doc_id).await {
             Ok(Reindexed::Written(notes)) => {
                 written += 1;
-                println!(
-                    "[links] book {book_id}: index of note(s) {} derived again from {doc_id}",
-                    notes.join(", ")
-                );
+                println!("[links] book {book_id}: {doc_id}: index derived again for {}", described(&notes));
             }
             Ok(Reindexed::Unchanged) => {}
             // Not queued again: the body's next update tries again, and a store that
@@ -203,6 +258,15 @@ pub async fn flush(state: &AppState, quiet: Duration) -> usize {
         }
     }
     written
+}
+
+/// `notes` for a log line.
+fn described(notes: &[String]) -> String {
+    match notes {
+        [] => "no note".to_string(),
+        [one] => format!("note {one}"),
+        many => format!("notes {}", many.join(", ")),
+    }
 }
 
 /// The background pass. Quiet books cost nothing.

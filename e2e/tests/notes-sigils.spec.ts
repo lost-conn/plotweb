@@ -221,11 +221,11 @@ test("a chapter shows which notes say it dramatises them", async ({ page }) => {
 
 test("a reload straight after leaving the note still shows what it dramatises", async ({ page }) => {
   // The shape this spec used to have, and the one that failed on a busy machine: the
-  // reload comes before the note's index has reached this device's storage or the
-  // server (it is written by the note's save, into the project, and pushed after a
-  // delay), while the text itself was saved at every keystroke and has synced. The
-  // server derives the index again from that text (`note_index`), so the strip appears
-  // after all; on a quiet machine this device's own stored index shows it at once.
+  // reload comes before the note's save (its index, written into the project) has been
+  // stored on this device or pushed, while the text itself was saved at every keystroke.
+  // The device keeps the save in one small write until the project is stored, and makes
+  // it again on opening (`local_project::keep_until_stored`), so the strip shows at once;
+  // the server's own derivation from the synced text (`note_index`) is the backstop.
   test.setTimeout(120_000);
   await registerNewUser(page);
   const bookId = await createBook(page, "Both Ways");
@@ -238,13 +238,92 @@ test("a reload straight after leaving the note still shows what it dramatises", 
   await typeInNote(page, "dramatised in @Three-Doors");
   await page.locator("#sigil-menu .sigil-row").first().click();
   await leaveNote(page);
-  await page.goto(`/book/${bookId}`);
+  // Long enough for the backstop too: the server's quiet period and the next sync poll.
+  await reloadAndAwaitStrip(page, bookId, 60_000);
+});
 
+/** Open the book again at once, wait for the chapter's strip, and log how long it took. */
+async function reloadAndAwaitStrip(page: Page, bookId: string, timeout: number) {
+  const started = Date.now();
+  await page.goto(`/book/${bookId}`);
   await openChapter(page, "Three Doors");
-  // Long enough for the server's quiet period and this device's next sync poll.
-  await expect(page.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], {
-    timeout: 60_000,
+  const opened = Date.now();
+  await expect(page.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], { timeout });
+  const shown = Date.now();
+  console.log(`[strip] ${test.info().title}: ${shown - started} ms after the reload, ${shown - opened} ms after the chapter opened`);
+}
+
+test("a reload before the note's save is stored makes the save again from this device", async ({ page }) => {
+  // Nothing reaches the server once the note is open (every sync request fails), so the
+  // server cannot derive anything: what the reloaded page shows is this device's alone.
+  // The reload comes straight after leaving the note, before its save's project write
+  // has been stored; the save kept beside it is made again when the book opens.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  await reloadAndAwaitStrip(page, bookId, 15_000);
+});
+
+test("a reload while the note is still being written keeps its save", async ({ page }) => {
+  // The same, without leaving the note: its save is still waiting for the editor's
+  // pause when the page goes, so the page writes it as it hides (`pagehide`).
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await reloadAndAwaitStrip(page, bookId, 15_000);
+});
+
+test("a note save kept on this device is made when the book opens", async ({ page }) => {
+  // What a reload leaves when it comes before the note's project write was stored: the
+  // save kept beside it in `localStorage` (`plotweb_note_save/{book}/{note}`, with the
+  // project's heads just after it). Made here by hand, with heads the stored project does
+  // not have, so the race is not left to chance; nothing reaches the server, so the strip
+  // is this device's work.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  const note = (await serverNotes(page, bookId, ["The siege"])).find((n) => n.title === "The siege")!;
+  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await openChapter(page, "Three Doors");
+  await expect(page.locator(".chapter-backlinks")).toHaveCount(0);
+
+  const key = `plotweb_note_save/${bookId}/${note.id}`;
+  const save = JSON.stringify({
+    title: null,
+    color: null,
+    content: JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "dramatised in @Three-Doors" }] }],
+    }),
+    made: ["ab".repeat(32)],
   });
+  await page.evaluate(([key, save]) => localStorage.setItem(key, save), [key, save]);
+
+  await reloadAndAwaitStrip(page, bookId, 15_000);
+  // Made, and stored: the kept save is forgotten.
+  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), key), { timeout: 15_000 }).toBeNull();
 });
 
 test("a device that never got the note's index still sees what it dramatises", async ({

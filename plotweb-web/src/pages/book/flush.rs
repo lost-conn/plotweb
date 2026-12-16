@@ -139,6 +139,19 @@ pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppSt
     }
 }
 
+/// The page is going away or out of sight (`pagehide`, or `visibilitychange` to hidden):
+/// write what is waiting for the project now, while the page can still issue writes. Only
+/// the structure's own writes (a chapter title, the open note's save): a chapter's prose is
+/// in its document already, and its save on the debounce stays where it is. The note's save
+/// is kept in `localStorage` in the same moment (`local_project::keep_until_stored`): an
+/// IndexedDB write issued here does not survive the page going.
+pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
+    flush_chapter_title(state, store);
+    if let BookPane::NoteEditor(id) = state.active_pane.get() {
+        flush_note(state, id);
+    }
+}
+
 /// The chapter half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that
 /// `do_switch_chapter_inner` already applied to the very same save-on-leave write.
 fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
@@ -220,6 +233,7 @@ fn flush_note(state: BookState, note_id: String) {
     // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
     let (title_edit, color_edit) =
         heading_edits(&state.note_heading_saved.get(), &title_val, color_val.as_deref());
+    let before = crate::local_project::project_heads(&bid);
     let meta = crate::local_project::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
     // And the link index derived from the body just serialized. It lives in the
     // project so the timeline can be drawn without opening every note, and it is refreshed
@@ -229,6 +243,22 @@ fn flush_note(state: BookState, note_id: String) {
     use crate::local_project::NoteSave;
     match meta.and(links) {
         NoteSave::Saved => {
+            // The project is stored a moment later, in several round trips: until it is,
+            // the save is also kept in `localStorage`, written now, so a reload in between
+            // makes it again (`local_project::keep_until_stored`).
+            if let Some(before) = before {
+                crate::local_project::keep_until_stored(
+                    &bid,
+                    &note_id,
+                    &before,
+                    crate::local_project::QueuedNoteSave {
+                        title: title_edit,
+                        color: color_edit,
+                        content,
+                        made: None,
+                    },
+                );
+            }
             state.note_heading_saved.set((title_val, color_val));
             state.note_save_status.set("saved");
         }
@@ -242,7 +272,7 @@ fn flush_note(state: BookState, note_id: String) {
             crate::local_project::queue_note_save(
                 &bid,
                 &note_id,
-                crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content },
+                crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content, made: None },
             );
             state.note_save_status.set("queued");
         }
