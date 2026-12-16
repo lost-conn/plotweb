@@ -1835,8 +1835,8 @@ pub(crate) async fn forget_queued_note_save_if_in(
 // another tab has switched account) the save is kept in the store as above instead.
 // Nothing else cleans `localStorage`, so entries that can no longer be made are swept
 // ([`sweep_kept_note_saves`]): every one past its age when an account signs in, and the
-// signed-in account's for books its list no longer has when the dashboard has the
-// server's list.
+// signed-in account's for books the server says it has no more, asked from the dashboard
+// (`local_project::sweep_kept_saves_of_missing`).
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const KEPT_PREFIX: &str = "plotweb_note_save/";
@@ -1916,8 +1916,21 @@ pub(crate) fn kept_note_saves(book_id: &str) -> Vec<(String, Vec<u8>)> {
     }
 }
 
+/// `note_id`'s save kept in `localStorage`, if any.
+pub(crate) fn kept_note_save(book_id: &str, note_id: &str) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        kept_storage()?.get_item(&kept_key(book_id, note_id)).ok().flatten().map(String::into_bytes)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (book_id, note_id);
+        None
+    }
+}
+
 /// Every save kept in `localStorage`, for any book, as `(book_id, note_id, save)`.
-fn all_kept_note_saves() -> Vec<(String, String, String)> {
+pub(crate) fn all_kept_note_saves() -> Vec<(String, String, String)> {
     #[cfg(target_arch = "wasm32")]
     {
         let Some(storage) = kept_storage() else { return Vec::new() };

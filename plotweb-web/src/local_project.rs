@@ -227,25 +227,56 @@ pub(crate) fn note_links(book_id: &str, id: &str, content: &str) -> NoteSave {
 // - the link index derived again from the note's text **as this device stores it now**,
 //   never from a copy kept with the save (the entry holds no text), and only while the
 //   note's index is still the one it had before the save;
-// - not at all once older than [`KEPT_FOR_SECS`].
+// Two saves of one note before either is stored keep one entry: the later edits over
+// the earlier ones, and every value the note held before either ([`Was`] holds a set),
+// so the second never undoes the first, whichever of them the project kept.
 // A save made while the project had not loaded at all (`Structure::Waiting`) is kept the
 // same way in the store (`_note_saves/{book}/{note}`), as is one `localStorage` cannot
-// take. The desktop app has no `localStorage`: a save there is kept in the store only,
+// take; those are never dropped for age (an author offline for days keeps them). Only
+// `localStorage` is swept: of entries past [`KEPT_FOR_SECS`], and of the account's
+// entries for books the server says it has no more ([`sweep_kept_saves_of_missing`]). The desktop app has no `localStorage`: a save there is kept in the store only,
 // which a reload does not threaten (there is none).
 
-/// How long a kept save may be made again. Past it the save is dropped: the text is in
-/// its own document, and the server derives the index from it.
+/// How long a save kept in `localStorage` stays there: past it the sign-in sweep removes
+/// it (its project write was almost always stored long before; the text is in its own
+/// document, and the server derives the index from it). The store's queue is never aged.
 pub(crate) const KEPT_FOR_SECS: i64 = 24 * 60 * 60;
 
 /// What a note held just before a save, so the save made again later writes only what
-/// nobody has changed since. `None` in a field: not known, not checked (a save from
-/// before this record, or one made while the project had not loaded: no index known).
+/// nobody has changed since: each field is every value the note may hold if nothing but
+/// this device's own saves moved it (one, or more once two saves are kept as one:
+/// [`QueuedNoteSave::merged_onto`]). `None` in a field: not known, not checked (a save
+/// from before this record, or one made while the project had not loaded: no index
+/// known).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Was {
-    pub title: Option<String>,
-    pub color: Option<Option<String>>,
-    /// [`links_digest`] of the note's stored index.
-    pub links: Option<String>,
+    pub title: Option<Vec<String>>,
+    pub color: Option<Vec<Option<String>>>,
+    /// [`links_digest`]s of the note's stored index.
+    pub links: Option<Vec<String>>,
+}
+
+impl Was {
+    /// What a note holds now: one value a field.
+    pub(crate) fn one(title: String, color: Option<String>, links: Option<String>) -> Was {
+        Was { title: Some(vec![title]), color: Some(vec![color]), links: links.map(|l| vec![l]) }
+    }
+
+    /// Every value either allows; a field either does not check is not checked.
+    fn union(&self, other: &Was) -> Was {
+        fn both<T: Clone + PartialEq>(a: &Option<Vec<T>>, b: &Option<Vec<T>>) -> Option<Vec<T>> {
+            let (a, b) = (a.as_ref()?, b.as_ref()?);
+            let mut all = a.clone();
+            all.extend(b.iter().filter(|v| !a.contains(v)).cloned());
+            Some(all)
+        }
+        Was { title: both(&self.title, &other.title), color: both(&self.color, &other.color), links: both(&self.links, &other.links) }
+    }
+}
+
+/// Whether `value` is one `allowed` lets through (`None`: not checked).
+fn allows<T: PartialEq>(allowed: &Option<Vec<T>>, value: &T) -> bool {
+    allowed.as_ref().is_none_or(|all| all.contains(value))
 }
 
 /// A short, stable fingerprint of a stored link index (FNV-1a over its JSON), so a kept
@@ -269,11 +300,11 @@ pub(crate) fn note_was(book_id: &str, note_id: &str) -> Option<Was> {
 fn was_in(project: &Project, note_id: &str) -> Option<Was> {
     let tree = project.tree();
     let record = tree.record(note_id)?;
-    Some(Was {
-        title: Some(record.title.clone()),
-        color: Some(record.facets.color.clone()),
-        links: Some(links_digest(record.facets.links.as_ref())),
-    })
+    Some(Was::one(
+        record.title.clone(),
+        record.facets.color.clone(),
+        Some(links_digest(record.facets.links.as_ref())),
+    ))
 }
 
 /// A note save kept on this device: made while the project had not loaded (`made` is
@@ -346,9 +377,11 @@ impl QueuedNoteSave {
             title: v.get("title")?.as_str().map(str::to_string),
             color: text(&v, "color"),
             was: Was {
-                title: was.and_then(|w| text(w, "title")),
-                color: was.and_then(|w| w.get("color")).map(|c| c.as_str().map(str::to_string)),
-                links: was.and_then(|w| text(w, "links")),
+                title: was.and_then(|w| w.get("title")).map(|t| one_or_many(t, |v| v.as_str().map(str::to_string))),
+                color: was
+                    .and_then(|w| w.get("color"))
+                    .map(|c| one_or_many(c, |v| Some(v.as_str().map(str::to_string)))),
+                links: was.and_then(|w| w.get("links")).map(|l| one_or_many(l, |v| v.as_str().map(str::to_string))),
             },
             made: v
                 .get("made")
@@ -357,6 +390,21 @@ impl QueuedNoteSave {
             at: v.get("at").and_then(|a| a.as_i64()),
             account: text(&v, "account"),
         })
+    }
+
+    /// This save, made after `earlier` (kept for the same note and not yet stored), as one
+    /// entry: this save's edits over the earlier's, and every value the note may hold
+    /// before either. A save of another account's is not merged (this one replaces it).
+    pub(crate) fn merged_onto(self, earlier: &QueuedNoteSave) -> QueuedNoteSave {
+        if earlier.account != self.account {
+            return self;
+        }
+        QueuedNoteSave {
+            title: self.title.or_else(|| earlier.title.clone()),
+            color: self.color.or_else(|| earlier.color.clone()),
+            was: earlier.was.union(&self.was),
+            ..self
+        }
     }
 
     /// Whether `project` already holds this save: it was made on a project, and every head
@@ -378,7 +426,15 @@ impl QueuedNoteSave {
     fn index_unchanged(&self, project: &Project, note_id: &str) -> bool {
         let tree = project.tree();
         let Some(record) = tree.record(note_id) else { return false };
-        self.was.links.as_ref().is_none_or(|was| *was == links_digest(record.facets.links.as_ref()))
+        allows(&self.was.links, &links_digest(record.facets.links.as_ref()))
+    }
+}
+
+/// A `was` field: a list, or (as a hand-written or earlier entry may hold) one value.
+fn one_or_many<T>(value: &serde_json::Value, read: impl Fn(&serde_json::Value) -> Option<T>) -> Vec<T> {
+    match value.as_array() {
+        Some(all) => all.iter().filter_map(&read).collect(),
+        None => read(value).into_iter().collect(),
     }
 }
 
@@ -404,12 +460,12 @@ fn remake(save: &QueuedNoteSave, project: &Project, note_id: &str) -> Remake {
         .title
         .clone()
         .filter(|title| *title != record.title)
-        .filter(|_| save.was.title.as_ref().is_none_or(|was| *was == record.title));
+        .filter(|_| allows(&save.was.title, &record.title));
     let color = save
         .color
         .clone()
         .filter(|color| record.facets.color.as_ref() != Some(color))
-        .filter(|_| save.was.color.as_ref().is_none_or(|was| *was == record.facets.color));
+        .filter(|_| allows(&save.was.color, &record.facets.color));
     let index_from = save
         .index_unchanged(project, note_id)
         .then(|| record.body.clone().unwrap_or_else(|| format!("note:{note_id}")));
@@ -431,12 +487,17 @@ pub(crate) fn keep_until_stored(book_id: &str, note_id: &str, before: &[automerg
         return;
     }
     let save = QueuedNoteSave { made: Some(after.iter().map(|h| h.to_string()).collect()), ..save };
+    // An earlier save of this note not yet stored is kept in this one (see the header).
+    let save = match crate::local_store::kept_note_save(book_id, note_id).as_deref().and_then(QueuedNoteSave::decode) {
+        Some(earlier) => save.merged_onto(&earlier),
+        None => save,
+    };
     let bytes = save.encode();
     // In `localStorage`, written before this returns; else in the store, written as the
     // project is (and as likely to be lost with it, but kept if the page stays).
     let local = crate::local_store::keep_note_save_now(book_id, note_id, &bytes);
     if !local {
-        keep(book_id, note_id, bytes.clone());
+        keep(book_id, note_id, save.clone());
     }
     let (book, note) = (book_id.to_string(), note_id.to_string());
     local_book::on_stored(book_id, move |stored| {
@@ -460,21 +521,33 @@ pub(crate) fn keep_until_stored(book_id: &str, note_id: &str, before: &[automerg
 /// project (`Structure::Waiting` lasts the session; reloading online brings it). No
 /// timer: nothing here reads the page once it is gone.
 pub(crate) fn queue_note_save(book_id: &str, note_id: &str, save: QueuedNoteSave) {
-    keep(book_id, note_id, save.encode());
+    keep(book_id, note_id, save);
 }
 
-/// Keep `bytes` as `note_id`'s latest save in the store.
-fn keep(book_id: &str, note_id: &str, bytes: Vec<u8>) {
+/// Keep `save` as `note_id`'s latest save in the store, over an earlier one kept there
+/// ([`QueuedNoteSave::merged_onto`]).
+fn keep(book_id: &str, note_id: &str, save: QueuedNoteSave) {
     let (book, note) = (book_id.to_string(), note_id.to_string());
     crate::local_store::spawn(async move {
-        if let Err(e) = crate::local_store::queue_note_save(&book, &note, &bytes).await {
+        let earlier = match crate::local_store::queued_note_saves(&book).await {
+            Ok(saves) => saves.into_iter().find(|(id, _)| *id == note).and_then(|(_, b)| QueuedNoteSave::decode(&b)),
+            Err(e) => {
+                log::warn!("local-first project: note {note}: could not read its kept save: {e}");
+                None
+            }
+        };
+        let save = match earlier {
+            Some(earlier) => save.merged_onto(&earlier),
+            None => save,
+        };
+        if let Err(e) = crate::local_store::queue_note_save(&book, &note, &save.encode()).await {
             log::warn!("local-first project: note {note}: could not keep its save: {e}");
         }
     });
 }
 
 /// Whether a kept save is kept after trying it: only while the project is still not
-/// here. Made, refused (the note is gone, say), too old or stranded, it is done with;
+/// here. Made, refused (the note is gone, say) or stranded, it is done with;
 /// the body is in its own document either way.
 fn keep_queued(outcome: NoteSave) -> bool {
     outcome == NoteSave::Waiting
@@ -483,11 +556,8 @@ fn keep_queued(outcome: NoteSave) -> bool {
 /// Make a kept save on the open project, as far as nothing has changed since (see this
 /// section's header).
 async fn make_kept(book: &str, note_id: &str, bytes: &[u8]) -> NoteSave {
+    // Never dropped here for age: only the `localStorage` sweep ages entries.
     let Some(save) = QueuedNoteSave::decode(bytes) else { return NoteSave::Refused };
-    if save.too_old(crate::platform::now_epoch_secs()) {
-        log::info!("local-first project: note {note_id}: a save kept on this device is too old to make again");
-        return NoteSave::Refused;
-    }
     let Some(plan) = local_book::with_open_project(book, |p| remake(&save, p, note_id)) else {
         return NoteSave::Waiting;
     };
@@ -549,29 +619,61 @@ pub(crate) fn apply_queued_note_saves(book_id: &str) {
     });
 }
 
-/// Whether the sweep removes a save kept in `localStorage` for `book_id`: unreadable, too
-/// old to be made again, or made under the signed-in account (`listed.0`) for a book its
-/// list (`listed.1`, the server's) no longer has. `listed` is `None` where no list is
-/// known (at sign-in): only age counts then.
-fn sweeps(book_id: &str, save: &str, now: i64, listed: Option<(&str, &std::collections::HashSet<String>)>) -> bool {
-    let Some(save) = QueuedNoteSave::decode(save.as_bytes()) else { return true };
-    if save.too_old(now) || save.at.is_none() {
-        return true;
-    }
-    listed.is_some_and(|(account, books)| save.account.as_deref() == Some(account) && !books.contains(book_id))
+/// Whether the sign-in sweep removes a save kept in `localStorage`: unreadable, or past
+/// [`KEPT_FOR_SECS`] (or with no time, which no build of this writes).
+fn aged(save: &str, now: i64) -> bool {
+    QueuedNoteSave::decode(save.as_bytes()).is_none_or(|save| save.at.is_none() || save.too_old(now))
 }
 
-/// Remove the saves kept in `localStorage` that can no longer be made (see [`sweeps`]).
-/// `listed`: the signed-in account and the ids of the books the server lists for it.
-pub(crate) fn sweep_kept_saves(listed: Option<(&str, &[String])>) {
+/// Whether a save kept in `localStorage` for `book_id` was made under `account` and names
+/// a book the server's list for it (`listed`) does not: one to ask the server about.
+fn unlisted(book_id: &str, save: &str, account: &str, listed: &std::collections::HashSet<String>) -> bool {
+    !listed.contains(book_id)
+        && QueuedNoteSave::decode(save.as_bytes()).is_some_and(|save| save.account.as_deref() == Some(account))
+}
+
+/// Remove the saves kept in `localStorage` past their age, whoever made them (at every
+/// sign-in).
+pub(crate) fn sweep_kept_saves() {
     let now = crate::platform::now_epoch_secs();
-    let listed = listed.map(|(account, books)| (account, books.iter().cloned().collect::<std::collections::HashSet<_>>()));
-    let gone = crate::local_store::sweep_kept_note_saves(|book, _note, save| {
-        sweeps(book, save, now, listed.as_ref().map(|(account, books)| (*account, books)))
-    });
+    let gone = crate::local_store::sweep_kept_note_saves(|_book, _note, save| aged(save, now));
     if gone > 0 {
-        log::info!("local-first project: {gone} note save(s) kept on this device removed (old, or their book is gone)");
+        log::info!("local-first project: {gone} note save(s) kept on this device removed (past their age)");
     }
+}
+
+/// The dashboard has the server's list of `account`'s books (`listed`): remove the saves
+/// that account kept in `localStorage` for books the server says it has no more. Never on
+/// the list alone (a list that came back empty after a failure would take every one):
+/// only for ids `POST /api/books/missing` names as missing; no answer removes nothing.
+pub(crate) fn sweep_kept_saves_of_missing(account: &str, listed: &[String]) {
+    let listed: std::collections::HashSet<String> = listed.iter().cloned().collect();
+    let mut ask: Vec<String> = crate::local_store::all_kept_note_saves()
+        .into_iter()
+        .filter(|(book, _, save)| unlisted(book, save, account, &listed))
+        .map(|(book, _, _)| book)
+        .collect();
+    ask.sort();
+    ask.dedup();
+    ask.truncate(plotweb_common::MAX_MISSING_BOOK_IDS);
+    if ask.is_empty() {
+        return;
+    }
+    let account = account.to_string();
+    let request = plotweb_common::MissingBooksRequest { ids: ask };
+    rinch_core::reactive::unowned(|| {
+        crate::api::post::<_, plotweb_common::MissingBooksResponse>("/api/books/missing", &request, move |result| {
+            let Ok(answer) = result else { return };
+            let missing: std::collections::HashSet<String> = answer.missing.into_iter().collect();
+            let gone = crate::local_store::sweep_kept_note_saves(|book, _note, save| {
+                missing.contains(book)
+                    && QueuedNoteSave::decode(save.as_bytes()).is_some_and(|s| s.account.as_deref() == Some(account.as_str()))
+            });
+            if gone > 0 {
+                log::info!("local-first project: {gone} note save(s) kept on this device removed (their book is gone)");
+            }
+        })
+    });
 }
 
 // ── Book metadata ────────────────────────────────────────────────────────────
@@ -872,7 +974,11 @@ mod tests {
         let save = QueuedNoteSave {
             title: Some("Cast".into()),
             color: Some("teal".into()),
-            was: Was { title: Some("Old".into()), color: Some(None), links: Some(links_digest(None)) },
+            was: Was {
+                title: Some(vec!["Old".into(), "Older".into()]),
+                color: Some(vec![None, Some("red".into())]),
+                links: Some(vec![links_digest(None)]),
+            },
             made: Some(vec!["ab".repeat(32)]),
             at: Some(1_000),
             account: Some("u1".into()),
@@ -932,7 +1038,8 @@ mod tests {
     /// before the project is stored, the note is renamed and edited on another device,
     /// and this browser opens the book later. The kept save writes nothing over that:
     /// not the old title, not an index (and never one from old text: it holds none).
-    /// Untouched fields are still made, and a save past its age is not made at all.
+    /// Untouched fields are still made. Age never stops one being made (an offline author's
+    /// queued renames, days old, are made; only `localStorage` is swept for age).
     #[test]
     fn a_kept_save_is_made_only_where_nothing_changed_since() {
         let mut p = with_bodiless();
@@ -979,16 +1086,79 @@ mod tests {
         );
         // A note that is gone: nothing to make.
         assert_eq!(remake(&save, &p, "nobody"), Remake::Gone);
-        // Past its age a save is dropped, whatever it holds.
-        assert!(!save.too_old(now + KEPT_FOR_SECS));
-        assert!(save.too_old(now + KEPT_FOR_SECS + 1));
-        assert!(!QueuedNoteSave { at: None, ..save }.too_old(i64::MAX));
+        // Days old (a save queued offline in the store): made all the same.
+        let fresh = with_bodiless();
+        let days_old = QueuedNoteSave { at: Some(0), was: was_in(&fresh, "n1").unwrap(), ..save };
+        assert!(days_old.too_old(now), "past the age only the sweep uses");
+        assert_eq!(
+            remake(&days_old, &fresh, "n1"),
+            Remake::Make {
+                title: Some("Renamed here".into()),
+                color: Some("teal".into()),
+                index_from: Some("note:n1".into()),
+            }
+        );
     }
 
-    /// `localStorage` is swept of saves that can no longer be made: unreadable, too old,
-    /// and the signed-in account's for books its list no longer has; never another
-    /// account's for a book this list does not name (it is that account's), and nothing
-    /// for a list not known (sign-in: only age counts).
+    /// Two saves of one note before either is stored are kept as one: the later's edits
+    /// over the earlier's, and every value the note held before either. So whichever of
+    /// them the project kept, nothing is lost and nothing undone: the earlier's rename is
+    /// not dropped by the later save (which did not change the title), and the later's
+    /// colour still lands over a project that kept only the earlier save.
+    #[test]
+    fn two_unstored_saves_of_one_note_keep_both() {
+        let mut p = with_bodiless();
+        let stored_before = Project::load(&p.save()).unwrap();
+        let first = QueuedNoteSave {
+            title: Some("Renamed".into()),
+            color: None,
+            was: was_in(&p, "n1").unwrap(),
+            made: Some(vec!["ab".repeat(32)]),
+            at: Some(1),
+            account: Some("u1".into()),
+        };
+        native::apply(&mut p, |p| native::update_note(p, "n1", NoteEdit { title: Some("Renamed".into()), ..Default::default() }))
+            .unwrap();
+        let stored_first = Project::load(&p.save()).unwrap();
+        // The second save changes only the colour, over the first's title.
+        let second = QueuedNoteSave {
+            title: None,
+            color: Some("teal".into()),
+            was: was_in(&p, "n1").unwrap(),
+            made: Some(vec!["cd".repeat(32)]),
+            at: Some(2),
+            account: Some("u1".into()),
+        };
+        let merged = second.clone().merged_onto(&first);
+        assert_eq!(merged.title.as_deref(), Some("Renamed"), "the first's rename is kept");
+        assert_eq!(merged.color.as_deref(), Some("teal"));
+        assert_eq!(merged.made, second.made);
+        // Nothing stored: both are made.
+        assert_eq!(
+            remake(&merged, &stored_before, "n1"),
+            Remake::Make { title: Some("Renamed".into()), color: Some("teal".into()), index_from: Some("note:n1".into()) }
+        );
+        // The first stored, not the second: the colour still lands.
+        assert_eq!(
+            remake(&merged, &stored_first, "n1"),
+            Remake::Make { title: None, color: Some("teal".into()), index_from: Some("note:n1".into()) }
+        );
+        // Without the merge the second alone would have lost the rename.
+        assert_eq!(
+            remake(&second, &stored_before, "n1"),
+            Remake::Make { title: None, color: Some("teal".into()), index_from: Some("note:n1".into()) }
+        );
+        // Another account's earlier save is replaced, not merged.
+        let other = QueuedNoteSave { account: Some("u2".into()), ..first };
+        assert_eq!(second.clone().merged_onto(&other), second);
+        // It reads back as it was written.
+        assert_eq!(QueuedNoteSave::decode(&merged.encode()), Some(merged));
+    }
+
+    /// `localStorage` is swept of saves that can no longer be made: at sign-in, the
+    /// unreadable and those past their age, whoever made them; from the dashboard, only the
+    /// signed-in account's for books the server's list lacks are asked about (and then
+    /// removed only if the server says they are missing, never on the list alone).
     #[test]
     fn the_sweep_removes_only_saves_that_can_no_longer_be_made() {
         let now = 10 * KEPT_FOR_SECS;
@@ -1006,15 +1176,16 @@ mod tests {
             )
             .unwrap()
         };
-        let books: std::collections::HashSet<String> = ["listed".to_string()].into();
-        let listed = Some(("u1", &books));
-        assert!(!sweeps("listed", &kept(now, "u1"), now, listed));
-        assert!(sweeps("deleted", &kept(now, "u1"), now, listed), "a book the list no longer has");
-        assert!(!sweeps("deleted", &kept(now, "u2"), now, listed), "another account's book");
-        assert!(!sweeps("deleted", &kept(now, "u1"), now, None), "no list: age only");
-        assert!(sweeps("listed", &kept(now - KEPT_FOR_SECS - 1, "u1"), now, None), "too old");
-        assert!(sweeps("listed", "not json", now, None));
-        assert!(sweeps("listed", r#"{"title":"T","color":null}"#, now, None), "no time: from no build of this");
+        assert!(!aged(&kept(now, "u1"), now));
+        assert!(!aged(&kept(now - KEPT_FOR_SECS, "u1"), now));
+        assert!(aged(&kept(now - KEPT_FOR_SECS - 1, "u1"), now), "too old");
+        assert!(aged("not json", now));
+        assert!(aged(r#"{"title":"T","color":null}"#, now), "no time: from no build of this");
+        let listed: std::collections::HashSet<String> = ["listed".to_string()].into();
+        assert!(!unlisted("listed", &kept(now, "u1"), "u1", &listed));
+        assert!(unlisted("deleted", &kept(now, "u1"), "u1", &listed), "asked about");
+        assert!(!unlisted("deleted", &kept(now, "u2"), "u1", &listed), "another account's book");
+        assert!(!unlisted("deleted", "not json", "u1", &listed));
         // And the entry stays well under the cap.
         assert!(kept(now, "u1").len() < crate::local_store::KEPT_MAX_BYTES / 4);
     }

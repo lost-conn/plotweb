@@ -208,13 +208,16 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   colour, a digest of its index), the project's heads after it, when and by whom; **never
   the text**; at most `KEPT_MAX_BYTES` (else it goes to the store only). At the next open a
   kept save is made again (`apply_queued_note_saves`) unless the project holds those heads,
-  and only where nothing changed since: the title/colour only if the note still has its
+  and only where nothing changed since: the title/colour only if the note still has a
   `Was` value, the index derived again from the note's **stored body** (never a copy) only
-  if the index is still the one it had; none past `KEPT_FOR_SECS` (24 h). A save made while
-  the project was loading is kept the same way in the store (`_note_saves/{book}/{note}`).
-  `local_project::sweep_kept_saves` clears `localStorage` of entries past their age (every
-  sign-in) and of the account's entries for books the server's list no longer has (the
-  dashboard). The desktop has no `localStorage`: its saves go to the store only (no reload
+  if the index is still one it had; never refused for age. Two saves of one note before
+  either is stored are one entry (`QueuedNoteSave::merged_onto`: later edits over earlier,
+  `Was` the union). A save made while the project was loading is kept the same way in the
+  store (`_note_saves/{book}/{note}`), never aged. Only `localStorage` is swept:
+  `sweep_kept_saves` removes entries past `KEPT_FOR_SECS` (24 h) at every sign-in, and
+  `sweep_kept_saves_of_missing` (the dashboard) the account's entries for books
+  `POST /api/books/missing` names missing (never on `GET /api/books` alone, which answers
+  `[]` on a store error). The desktop has no `localStorage`: its saves go to the store only (no reload
   to survive there). The book page
   flushes the open note and a waiting chapter title on `pagehide` and on `visibilitychange`
   to hidden (`flush::flush_on_hide`). **Server** (`src/note_index.rs`), the backstop: a synced body update

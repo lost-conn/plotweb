@@ -62,7 +62,7 @@ pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
     if user.is_some() {
         store.signed_elsewhere.set(false);
         // Note saves kept in `localStorage` past their age, whoever made them.
-        crate::local_project::sweep_kept_saves(None);
+        crate::local_project::sweep_kept_saves();
         // A sign-in replaced the browser's session: a sign-out still owed for the last
         // one must not be sent now (it would end this one).
         crate::logout::settled_by_sign_in(store);

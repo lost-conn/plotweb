@@ -270,11 +270,7 @@ fn flush_note(state: BookState, note_id: String) {
             // The project is not here, so what the note held is what this editor showed
             // (its index is not known: it is derived from the stored text when made).
             let (shown_title, shown_color) = heading_saved;
-            let was = crate::local_project::Was {
-                title: Some(shown_title),
-                color: Some(shown_color),
-                links: None,
-            };
+            let was = crate::local_project::Was::one(shown_title, shown_color, None);
             crate::local_project::queue_note_save(
                 &bid,
                 &note_id,
