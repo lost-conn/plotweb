@@ -35,6 +35,13 @@ const TEXT: &str = "var(--rinch-color-text)";
 const SURFACE: &str = "var(--rinch-color-surface)";
 const TEAL: &str = "var(--rinch-color-teal-6)";
 const ORANGE: &str = "var(--rinch-color-orange-6)";
+/// The manuscripts' tones (P8c), in binder order: `tone-0` … `tone-3`.
+const TONES: [&str; 4] = [
+    "var(--rinch-color-violet-6)",
+    "var(--rinch-color-orange-6)",
+    "var(--rinch-color-blue-6)",
+    "var(--rinch-color-pink-6)",
+];
 
 /// The desktop build: the one that reads the paint attributes and gets the HTML words
 /// (see the module header).
@@ -147,6 +154,57 @@ pub(super) const CLIP: Paint = Paint { fill: "none", stroke: ORANGE, width: "1.5
 /// `.tl-escape circle`.
 pub(super) const ESCAPE: Paint = Paint { fill: ORANGE, ..NONE };
 
+// ── The Manuscripts zone (P8c) ──
+
+/// A row's colour: its manuscript's tone, or dimmed for the Cut row (`tone` `None`,
+/// class `is-cut`).
+fn tone(t: Option<usize>) -> &'static str {
+    match t {
+        Some(i) => TONES[i % TONES.len()],
+        None => DIMMED,
+    }
+}
+
+/// `.tl-ms-line`, `.tl-ms-row.is-cut .tl-ms-line`.
+pub(super) fn ms_line(cut: bool) -> Paint {
+    if cut {
+        Paint { stroke: BORDER, width: "1", dash: "4 3", ..NONE }
+    } else {
+        Paint { stroke: HAIRLINE, width: "1", ..NONE }
+    }
+}
+
+/// `.tl-ms-row.tone-N .tl-ms-band`, `.tl-ms-row.is-cut .tl-ms-band` (its `opacity` the
+/// native renderer reads from CSS).
+pub(super) fn ms_band(t: Option<usize>) -> Paint {
+    Paint { fill: tone(t), ..NONE }
+}
+
+/// `.tl-scene-mark` under its row's tone and every `.tl-scene` modifier, in the
+/// stylesheet's order (equally specific, so the later wins): the tone, then fuzzy,
+/// excluded, cut, and the open scene (`is-on`).
+pub(super) fn scene_mark(t: &tl::SceneTick, on: bool) -> Paint {
+    let c = tone(t.tone);
+    let mut p = Paint { fill: c, stroke: c, width: "1", dash: "" };
+    if t.fuzzy {
+        p.dash = "2 2";
+    }
+    if t.place == tl::Place::Excluded {
+        p.fill = SURFACE;
+        p.width = "1.5";
+    }
+    if t.place == tl::Place::Cut {
+        p.fill = "none";
+        p.dash = "3 2";
+        p.width = "1.5";
+    }
+    if on {
+        p.stroke = TEXT;
+        p.width = "2";
+    }
+    p
+}
+
 /// Where a word hangs from its point, as SVG's `text-anchor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Anchor {
@@ -159,8 +217,8 @@ pub(super) enum Anchor {
 /// and anchor as its SVG `<text>`, and the class of the rule that styles it there.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Text {
-    /// `tl-word-{kind}` plus modifiers: `tick`, `zone`, `lane`, `label` (with
-    /// `is-beside`, `is-muted`), `caption`, `escape`.
+    /// `tl-word-{kind}` plus modifiers: `tick`, `zone`, `ms` (a manuscript row's name),
+    /// `lane`, `label` (with `is-beside`, `is-muted`), `caption`, `escape`.
     pub class: String,
     pub text: String,
     pub x: f32,
@@ -204,8 +262,16 @@ pub(super) fn texts(l: &Layout) -> Vec<Text> {
         out.push(word("tl-word-tick", &t.label, t.x + 3.0, 16.0, Anchor::Start));
     }
     // The zone names are uppercase through `text-transform` on the web; spelled so here.
-    if let (Some((_, y1)), true) = (l.ribbon_y, l.lanes_on) {
-        out.push(word("tl-word-zone", "WHO", tl::plot_x0() - 10.0, y1 + 1.0, Anchor::End));
+    // WHO sits on the rule over the lanes, which is under the ribbon or under the
+    // Manuscripts zone (with the ribbon off too): the SVG's own condition.
+    if let Some(y) = l.lanes_rule_y {
+        out.push(word("tl-word-zone", "WHO", tl::plot_x0() - 10.0, y - 3.0, Anchor::End));
+    }
+    if let Some((y0, _)) = l.ms_zone {
+        out.push(word("tl-word-zone", "MANUSCRIPTS", tl::plot_x0() - 10.0, y0 + 11.0, Anchor::End));
+    }
+    for r in &l.ms_rows {
+        out.push(word("tl-word-ms", &r.label, tl::plot_x0() - 10.0, r.y + 4.0, Anchor::End));
     }
     for c in &l.captions {
         let who = l
@@ -291,6 +357,59 @@ mod tests {
         assert_eq!(event_bar(&escaping, true).stroke, ORANGE);
         assert_eq!(event_bar(&escaping, true).width, "2");
         assert!(event_bar(&tl::Bar { depth: 5, ..bar() }, false).fill.starts_with("color-mix("));
+    }
+
+    fn scene_tick(tone: Option<usize>, place: tl::Place) -> tl::SceneTick {
+        tl::SceneTick {
+            id: "s".into(),
+            title: "Dawn".into(),
+            row: None,
+            tone,
+            x0: 200.0,
+            x1: 200.0,
+            bar: false,
+            y: 80.0,
+            fuzzy: false,
+            open: false,
+            place,
+            tip: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_scene_mark_follows_the_stylesheets_order() {
+        let c = TONES[1];
+        assert_eq!(scene_mark(&scene_tick(Some(1), tl::Place::Included), false), Paint { fill: c, stroke: c, width: "1", dash: "" });
+        let fuzzy_cut = tl::SceneTick { fuzzy: true, ..scene_tick(None, tl::Place::Cut) };
+        // Cut comes after fuzzy: its dashes win.
+        assert_eq!(scene_mark(&fuzzy_cut, false), Paint { fill: "none", stroke: DIMMED, width: "1.5", dash: "3 2" });
+        let ex = scene_mark(&scene_tick(Some(0), tl::Place::Excluded), true);
+        assert_eq!((ex.fill, ex.stroke, ex.width), (SURFACE, TEXT, "2"), "open is the last rule");
+    }
+
+    #[test]
+    fn the_zone_names_and_manuscript_names_are_words_where_the_svg_draws_them() {
+        let l = Layout {
+            lanes_rule_y: Some(120.0),
+            ms_zone: Some((60.0, 110.0)),
+            ms_rows: vec![tl::MsRow {
+                id: Some("m1".into()),
+                title: "The Salt Road".into(),
+                label: "The Salt Road".into(),
+                tone: Some(0),
+                y: 87.0,
+                y_last: 87.0,
+                band: None,
+                opens: false,
+            }],
+            ..Layout::default()
+        };
+        let w = texts(&l);
+        let find = |t: &str| w.iter().find(|x| x.text == t).unwrap();
+        assert_eq!((find("WHO").y, find("WHO").class.as_str()), (117.0, "tl-word-zone"));
+        assert_eq!(find("MANUSCRIPTS").y, 71.0);
+        assert_eq!((find("The Salt Road").y, find("The Salt Road").class.as_str()), (91.0, "tl-word-ms"));
+        assert!(w.iter().all(|x| x.text != "EVENTS"), "no ribbon, no EVENTS: WHO shows under the Manuscripts zone alone");
     }
 
     #[test]
@@ -388,5 +507,53 @@ mod mirrors_css {
         eq(".tl-event.is-on .tl-event-bar", "stroke", TEAL);
         eq(".tl-event.is-on .tl-event-bar", "stroke-width", "2");
         eq(".tl-event.is-escaping .tl-event-bar", "stroke", ORANGE);
+    }
+
+    #[test]
+    fn every_manuscripts_zone_paint_matches_its_rule() {
+        // The second zone rule is `.tl-zone-rule` too (`tl-zone-rule tl-ms-zone`).
+        eq(".tl-ms-line", "stroke", ms_line(false).stroke);
+        eq(".tl-ms-line", "stroke-width", ms_line(false).width);
+        eq(".tl-ms-row.is-cut .tl-ms-line", "stroke", ms_line(true).stroke);
+        eq(".tl-ms-row.is-cut .tl-ms-line", "stroke-dasharray", ms_line(true).dash);
+        for i in 0..TONES.len() {
+            eq(&format!(".tl-ms-row.tone-{i} .tl-ms-band"), "fill", ms_band(Some(i)).fill);
+            let m = scene_mark(&tests_tick(Some(i), tl::Place::Included), false);
+            eq(&format!(".tl-scene.tone-{i} .tl-scene-mark"), "fill", m.fill);
+            eq(&format!(".tl-scene.tone-{i} .tl-scene-mark"), "stroke", m.stroke);
+        }
+        eq(".tl-ms-row.is-cut .tl-ms-band", "fill", ms_band(None).fill);
+        eq(".tl-scene.is-cut .tl-scene-mark", "stroke", ms_band(None).fill);
+        eq(".tl-scene-mark", "stroke-width", "1");
+        let fuzzy = scene_mark(&tl::SceneTick { fuzzy: true, ..tests_tick(Some(0), tl::Place::Included) }, false);
+        eq(".tl-scene.is-fuzzy .tl-scene-mark", "stroke-dasharray", fuzzy.dash);
+        let ex = scene_mark(&tests_tick(Some(0), tl::Place::Excluded), false);
+        eq(".tl-scene.is-excluded .tl-scene-mark", "fill", ex.fill);
+        eq(".tl-scene.is-excluded .tl-scene-mark", "stroke-width", ex.width);
+        let cut = scene_mark(&tests_tick(None, tl::Place::Cut), false);
+        eq(".tl-scene.is-cut .tl-scene-mark", "stroke-dasharray", cut.dash);
+        eq(".tl-scene.is-cut .tl-scene-mark", "stroke-width", cut.width);
+        let on = scene_mark(&tests_tick(Some(0), tl::Place::Included), true);
+        eq(".tl-scene.is-on .tl-scene-mark", "stroke", on.stroke);
+        eq(".tl-scene.is-on .tl-scene-mark", "stroke-width", on.width);
+        // The cut row's marks: the cut rule's fill beats the dimmed tone's (both set it).
+        assert_eq!(cut.fill, "none");
+    }
+
+    fn tests_tick(tone: Option<usize>, place: tl::Place) -> tl::SceneTick {
+        tl::SceneTick {
+            id: "s".into(),
+            title: "Dawn".into(),
+            row: None,
+            tone,
+            x0: 0.0,
+            x1: 0.0,
+            bar: false,
+            y: 0.0,
+            fuzzy: false,
+            open: false,
+            place,
+            tip: String::new(),
+        }
     }
 }

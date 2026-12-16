@@ -1033,6 +1033,9 @@ pub(super) const NOTES_CSS: &str = r#"
     letter-spacing: 0.08em;
     color: var(--rinch-color-placeholder);
 }
+.tl-word-ms {
+    color: var(--rinch-color-dimmed);
+}
 .tl-word-lane.is-muted {
     opacity: 0.5;
 }

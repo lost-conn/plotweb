@@ -128,6 +128,12 @@ fn is_open_scene(state: BookState, id: &str) -> bool {
     state.loaded_chapter_id.get().as_deref() == Some(id)
 }
 
+/// [`is_open_scene`], for the paint attributes only the desktop reads, as [`lit_paint`]:
+/// on the web the stylesheet decides, so they stay unlit and subscribe to nothing.
+fn open_paint(state: BookState, id: &str) -> bool {
+    paint::NATIVE && is_open_scene(state, id)
+}
+
 /// "Show excluded and cut" (§3.3).
 fn toggle_unread(state: BookState) {
     state.timeline_unread.set(!state.timeline_unread.get());
@@ -635,13 +641,20 @@ fn ms_row_node(__scope: &mut RenderScope, r: tl::MsRow) -> NodeHandle {
     let label = r.label.clone();
     let (y, y_last) = (r.y, r.y_last);
     let band = r.band;
+    let (lp, bp) = (paint::ms_line(r.id.is_none()), paint::ms_band(r.tone));
     rsx! {
         g {
             class: {class.clone()},
             data-id: {id.clone()},
-            line { class: "tl-ms-line", x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
+            line {
+                class: "tl-ms-line",
+                stroke: {lp.stroke}, stroke-width: {lp.width}, stroke-dasharray: {lp.dash},
+                x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
             if let Some((x0, x1)) = band {
-                rect { class: "tl-ms-band", x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: {n(y_last - y + 16.0)}, rx: "4" }
+                rect {
+                    class: "tl-ms-band",
+                    fill: {bp.fill},
+                    x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: {n(y_last - y + 16.0)}, rx: "4" }
             }
             text { class: "tl-ms-name", x: {n(tl::plot_x0() - 10.0)}, y: {n(y + 4.0)}, text-anchor: "end", {label.clone()} }
         }
@@ -666,14 +679,28 @@ fn scene_node(__scope: &mut RenderScope, state: BookState, t: tl::SceneTick) -> 
     let id = t.id.clone();
     let lit_id = t.id.clone();
     let (x0, x1, y, bar) = (t.x0, t.x1, t.y, t.bar);
+    // The mark's paint unlit and lit (the open scene's: stroke and width change), and
+    // what tells which, once per attribute that asks.
+    let (off, on) = (paint::scene_mark(&t, false), paint::scene_mark(&t, true));
+    let [k1, k2, k3, k4]: [String; 4] = std::array::from_fn(|_| t.id.clone());
     rsx! {
         g {
             class: {format!("{}{}", class, if is_open_scene(state, &lit_id) { " is-on" } else { "" })},
             data-id: {id.clone()},
             if bar {
-                rect { class: "tl-scene-mark", x: {n(x0)}, y: {n(y - 5.0)}, width: {n((x1 - x0).max(3.0))}, height: "10", rx: "2" }
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k1) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k2) { on.width } else { off.width }},
+                    x: {n(x0)}, y: {n(y - 5.0)}, width: {n((x1 - x0).max(3.0))}, height: "10", rx: "2" }
             } else {
-                rect { class: "tl-scene-mark", x: {n(x0 - 1.5)}, y: {n(y - 10.0)}, width: "3", height: "20", rx: "1.5" }
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k3) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k4) { on.width } else { off.width }},
+                    x: {n(x0 - 1.5)}, y: {n(y - 10.0)}, width: "3", height: "20", rx: "1.5" }
             }
         }
     }
@@ -1259,6 +1286,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         if current(state, store).ms_zone.is_some() {
                             g { class: "tl-zone-rule tl-ms-zone",
                                 line {
+                                    stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
                                     x1: {n(tl::plot_x0() - 6.0)},
                                     y1: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0))},
                                     x2: {n(tl::plot_x1())},
