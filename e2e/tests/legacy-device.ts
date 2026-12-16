@@ -108,3 +108,19 @@ export async function legacyReorder(page: Page, bookId: string, chapterIds: stri
 export async function legacyParagraph(page: Page, bookId: string, chapterId: string, text: string) {
   await edit(page, bookId, `chapter:${chapterId}`, ["append", text]);
 }
+
+/**
+ * A second manuscript in the book's project, holding one scene whose POV is the note
+ * `povNoteId` (P8c). Nothing in the UI makes a second manuscript yet (P9 will), so this
+ * makes it with the project operations the client runs and leaves it unsent, for the
+ * client to push when the book next opens. Not legacy work: it only borrows the tool.
+ */
+export async function secondManuscript(
+  page: Page,
+  bookId: string,
+  ms: { id: string; title: string },
+  scene: { id: string; title: string },
+  povNoteId: string,
+) {
+  await edit(page, bookId, `project:${bookId}`, ["manuscript", ms.id, ms.title, scene.id, scene.title, povNoteId]);
+}

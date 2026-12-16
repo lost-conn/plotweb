@@ -1,0 +1,140 @@
+import { test, expect, Page } from "@playwright/test";
+import { createNote, openChapter, openNote, serverNotes } from "./helpers";
+import { binderBook, menu, row } from "./binder-helpers";
+import { secondManuscript } from "./legacy-device";
+
+/**
+ * Phase P, P8c: a note's "Appears in" (`docs/phase-p8-scene-card.md` §4.1). Every scene
+ * whose card names the note, in every manuscript (binder order), then cut scenes; each
+ * says where it is and how the note is in it (POV / setting / with), excluded and cut
+ * ones kept and said; the heading counts only the scenes a reader meets. Clicking an
+ * entry opens the scene, and Back returns to the note.
+ */
+
+const BOOK = [
+  { title: "Dawn", paragraphs: ["Ines counted the marker stones twice."] },
+  { title: "Noon", paragraphs: ["The flats shimmered."] },
+  { title: "Dusk", paragraphs: ["An alternate ending."] },
+  { title: "Night", paragraphs: ["A scene that did not make it."] },
+];
+
+const chip = (page: Page, field: string) => page.locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+
+async function pick(page: Page, field: string, choice: string) {
+  await chip(page, field).locator(".sc-add").click();
+  const picker = page.locator("#scene-card-picker");
+  await expect(picker).toBeVisible();
+  await picker.locator(".sc-opt", { hasText: choice }).first().click();
+  await expect(picker).toBeHidden();
+  await expect(chip(page, field).filter({ hasText: choice })).toBeVisible();
+}
+
+/** On a phone the card folds to a line: set the POV from its sheet. */
+async function pickOnPhone(page: Page, field: string, choice: string) {
+  await page.locator("#scene-card-fold").click();
+  const sheet = page.locator("#scene-card-sheet");
+  await expect(sheet).toBeVisible();
+  await sheet.locator(`.sc-chip[data-field=${field}] .sc-add`).click();
+  const picker = page.locator("#scene-card-picker");
+  await picker.locator(".sc-opt", { hasText: choice }).first().click();
+  await expect(picker).toBeHidden();
+  await sheet.locator(".sc-sheet-head .sc-picker-x").click();
+  await expect(sheet).toBeHidden();
+}
+
+const appears = (page: Page) => page.locator("#note-appears");
+
+test("a character in two manuscripts, with an excluded and a cut scene, and the counts", async ({ page }) => {
+  test.setTimeout(240_000);
+  const bookId = await binderBook(page, "The Salt Road", BOOK);
+  await createNote(page, "Ines Varga");
+  await createNote(page, "Tamsin Holt");
+
+  await openChapter(page, "Dawn");
+  await pick(page, "pov", "Ines Varga");
+  await openChapter(page, "Noon");
+  await pick(page, "cast", "Ines Varga");
+  await openChapter(page, "Dusk");
+  await pick(page, "pov", "Ines Varga");
+  await openChapter(page, "Night");
+  await pick(page, "pov", "Ines Varga");
+  await menu(page, "Dusk", "Exclude");
+  await menu(page, "Night", "Cut to notes");
+
+  // A note no card names has no "Appears in" at all.
+  await openNote(page, "Tamsin Holt");
+  await expect(appears(page)).toHaveCount(0);
+
+  // Opening the note reads; it writes nothing (no structure push while it is open).
+  await openNote(page, "Ines Varga");
+  await expect(appears(page)).toBeVisible();
+  await expect(appears(page).locator(".note-rail-heading")).toHaveText("Appears in 2 scenes · POV in 1");
+
+  // A second manuscript, made outside the UI (P9 makes them), with Ines as POV.
+  const ines = (await serverNotes(page, bookId, ["Ines Varga"])).find((n) => n.title === "Ines Varga")!.id as string;
+  await secondManuscript(page, bookId, { id: crypto.randomUUID(), title: "Tidewater" }, { id: crypto.randomUUID(), title: "Low water" }, ines);
+  await page.goto(`/project/${bookId}`);
+  await expect(row(page, "Dawn")).toBeVisible({ timeout: 30_000 });
+  // The server takes it (the push is accepted): two manuscripts.
+  await expect
+    .poll(async () => ((await (await page.request.get(`/api/books/${bookId}`)).json()).manuscripts ?? []).length, { timeout: 30_000 })
+    .toBe(2);
+
+  await openNote(page, "Ines Varga");
+  await expect(appears(page).locator(".note-rail-heading")).toHaveText("Appears in 3 scenes · POV in 2");
+  // Manuscripts in binder order, then cut scenes; each entry says where and how.
+  await expect(appears(page).locator(".note-scenes-ms")).toHaveText(["The Salt Road", "Tidewater", "Not in a manuscript"]);
+  const entries = appears(page).locator(".note-scene");
+  await expect(entries.locator(".note-rail-label")).toHaveText(["Dawn", "Noon", "Dusk", "Low water", "Night"]);
+  await expect(entries.locator(".note-scene-detail")).toHaveText([
+    "Chapter 1 · POV",
+    "Chapter 2 · with",
+    "Chapter · POV · excluded",
+    "Chapter 1 · POV",
+    "POV · cut",
+  ]);
+  // Excluded and cut are said in words and dimmed, and every entry is a named button.
+  await expect(entries.nth(2)).toHaveClass(/is-unread/);
+  await expect(entries.nth(4)).toHaveClass(/is-unread/);
+  await expect(entries.nth(0)).toHaveAttribute("role", "button");
+  await expect(entries.nth(0)).toHaveAttribute("aria-label", "Open scene Dawn, Chapter 1, POV");
+  await expect(entries.nth(2)).toHaveAttribute("aria-label", /excluded/);
+
+  // An entry opens its scene; Back returns to the note.
+  await entries.nth(1).click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Noon");
+  await page.locator(".editor-topbar-left button").first().click();
+  await expect(page.locator(".note-editor-topbar-left")).toContainText("Ines Varga");
+  await expect(appears(page)).toBeVisible();
+
+  // By keyboard too: the scene in the other manuscript.
+  await appears(page).locator(".note-scene", { hasText: "Low water" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Low water");
+  await page.locator(".editor-topbar-left button").first().click();
+  await expect(page.locator(".note-editor-topbar-left")).toContainText("Ines Varga");
+
+  // Opened from the binder, the scene's Back goes where it always did.
+  await openChapter(page, "Dawn");
+  await page.locator(".editor-topbar-left button").first().click();
+  await expect(page.locator(".note-editor-topbar-left")).toBeHidden();
+});
+
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 800 }, hasTouch: true, isMobile: true });
+
+  test("the rail sits under the note and its entries open their scenes", async ({ page }) => {
+    test.setTimeout(180_000);
+    await binderBook(page, "Phone Road", BOOK.slice(0, 2));
+    await createNote(page, "Ines Varga");
+    await openChapter(page, "Dawn");
+    await pickOnPhone(page, "pov", "Ines Varga");
+    await openNote(page, "Ines Varga");
+    await expect(appears(page).locator(".note-rail-heading")).toHaveText("Appears in 1 scene · POV in 1");
+    const body = await page.locator("#note-editor-main").boundingBox();
+    const rail = await appears(page).boundingBox();
+    expect(rail!.y).toBeGreaterThan(body!.y);
+    await appears(page).locator(".note-scene").first().tap();
+    await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
+  });
+});
