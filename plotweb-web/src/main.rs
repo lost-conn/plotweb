@@ -10,6 +10,7 @@
 pub mod api;
 pub mod binder_model;
 pub mod scene_card_model;
+pub mod scenes_model;
 pub mod chrome_settings;
 pub mod client_id;
 pub mod find;
