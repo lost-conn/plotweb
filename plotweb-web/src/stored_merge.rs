@@ -16,8 +16,11 @@
 //!   concatenate, not converge — the §D8 rule), or
 //! - it holds a change this tab set aside (`refused`): a 409's rescue or a set-aside copy
 //!   left those out on purpose, and merging another tab's stale copy would bring them
-//!   back behind the server's refusal. Its other changes are merged (another tab's own
-//!   work); only the refused ones and what was built on them are left out.
+//!   back behind the server's refusal. Its other changes are merged; the refused ones
+//!   and every change that descends from one are left out here. That is usually most of
+//!   another tab's later work (a tab that merged the refused change builds everything
+//!   after on it), so for a project the caller then carries that work over by content,
+//!   leaving out only the refused nodes (`local_book::carry_stored`).
 //!
 //! The caller keeps such a stored copy as a rescued copy before publishing over it, and
 //! announces it (nothing is dropped silently). Pure: no store, no tab state.
@@ -40,8 +43,8 @@ pub(crate) enum Merge {
     /// The stored copy holds a change this tab set aside, and nothing else `ours` lacks
     /// that does not build on one. Unchanged.
     SetAside,
-    /// The stored copy holds a change this tab set aside: its changes that do not build
-    /// on one are in `ours` now, the rest left out.
+    /// The stored copy holds a change this tab set aside: its changes that do not descend
+    /// from one are in `ours` now, the rest left out (by history; see the module docs).
     Partly,
     /// The stored copy's changes would not apply. Unchanged.
     Unreadable,
