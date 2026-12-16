@@ -429,5 +429,7 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await expect(line).toHaveText("+ Synopsis");
   await expect(line).toBeFocused();
   await page.reload();
-  await expect(card(page).locator(".sc-full .sc-syn")).toHaveText("+ Synopsis", { timeout: 30_000 });
+  await openChapter(page, "Dawn");
+  await expect(chip(page, "status")).toContainText("draft");
+  await expect(card(page).locator(".sc-full .sc-syn")).toHaveText("+ Synopsis");
 });
