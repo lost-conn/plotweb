@@ -236,11 +236,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
     let Some(note) = open_note(state, store) else {
         return String::new();
     };
-    let text = time_entry::format_entry(
+    let notes = store.notes.get();
+    let text = time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     );
     if text.is_empty() { "Undated".to_string() } else { text }
 }
@@ -249,11 +251,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
 /// typed — so an unchanged Enter writes back exactly what was there.
 fn open_time_editor(state: BookState, store: AppStore) {
     let Some(note) = open_note(state, store) else { return };
-    state.time_draft.set(time_entry::format_entry(
+    let notes = store.notes.get();
+    state.time_draft.set(time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     ));
     state.time_error.set(None);
     state.time_editing.set(Some(note.id));
@@ -271,10 +275,12 @@ fn time_editor_open(state: BookState) -> bool {
 /// question, so nothing here clamps, stretches or warns.
 fn commit_time(state: BookState, store: AppStore, book_id: String, text: String) {
     let Some(note_id) = open_note_id(state) else { return };
-    let entry = match time_entry::parse_entry(
+    let notes = store.notes.get();
+    let entry = match time_entry::parse_entry_in(
         &text,
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
         &note_id,
     ) {
         Ok(entry) => entry,
@@ -319,7 +325,9 @@ fn time_preview(state: BookState, store: AppStore) -> (bool, String) {
     }
     let cal = super::calendar::book_calendar(store);
     let self_id = open_note_id(state).unwrap_or_default();
-    match time_entry::parse_entry(&state.time_draft.get(), &cal, &store.notes.get(), &self_id) {
+    let notes = store.notes.get();
+    let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+    match time_entry::parse_entry_in(&state.time_draft.get(), &cal, &notes, &scenes, &self_id) {
         Ok(entry) => (false, time_entry::describe(&entry, &cal)),
         Err(e) => (true, e),
     }
@@ -649,8 +657,7 @@ fn during_now(state: BookState, store: AppStore) -> Vec<crate::scenes_model::Rai
     };
     let calendar = super::calendar::book_calendar(store);
     let rib = tl::ribbon_of(&tl::notes_only(&notes, &scenes), &calendar, super::timeline::book_span_rule(store));
-    // The drawn extent, inclusive: up to the tick before its end.
-    let drawn = rib.drawn.get(&id).map(|d| (d.start, d.end.map_or(i64::MAX, |e| e.saturating_sub(1))));
+    let drawn = rib.drawn.get(&id).map(|d| crate::scenes_model::during_extent(d.start, d.end));
     let ids = crate::local_book::with_open_project(&bid, |p| {
         plotweb_common::tree::cards::during_event(&p.tree(), &id, drawn)
     })
@@ -727,7 +734,7 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
     // Worked out once per change of what it reads, not once per read.
     let during = Memo::new(move || during_now(state, store));
     let during_rows = move || scene_rows(&during.get());
-    rsx! {
+    let rail = rsx! {
         aside { class: "note-rail",
             {rail_group(__scope, state, store, "References", "is-out", sigils::outbound)}
             {rail_group(__scope, state, store, "Mentioned by", "is-in", |n, notes, _| {
@@ -758,7 +765,10 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
                 }
             }
         }
-    }
+    };
+    // Its scene entries, for Back from a scene opened from them (P8c).
+    super::super::scene_nav::remember_note_rail(&rail);
+    rail
 }
 
 /// Wire Up/Down/Enter/Tab/Escape to the menu.
