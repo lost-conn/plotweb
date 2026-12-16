@@ -381,24 +381,31 @@ fn close_picker(state: BookState) {
     let field = state.card.picker.get().map(|(_, f)| f);
     state.card.picker.set(None);
     if let Some(field) = field {
-        focus_in_card(state, format!(".sc-chip[data-field={}] [tabindex=\"0\"]", chip_name(&field)));
+        focus_in_card(state, opener(&field));
     }
 }
 
-/// The `data-field` of the chip a picker for `field` is opened from.
-fn chip_name(field: &Field) -> &'static str {
+/// Where the keyboard goes back to when a picker for `field` closes, best first: the
+/// chip it was opened from (a cast member's ▾, or + With), else the field's first stop
+/// (a member taken off has no chip any more: + With).
+fn opener(field: &Field) -> Vec<String> {
+    let first = |name: &str| format!(".sc-chip[data-field={name}] [tabindex=\"0\"]");
     match field {
-        Field::Pov => "pov",
-        Field::Setting => "setting",
-        Field::Cast(_) => "cast",
-        Field::Status => "status",
-        Field::When => "when",
+        Field::Pov => vec![first("pov")],
+        Field::Setting => vec![first("setting")],
+        Field::Cast(Some(member)) => {
+            vec![format!(".sc-chip[data-key=\"cast:{member}\"] .sc-edit"), ".sc-chip[data-key=\"cast:+\"] .sc-add".into()]
+        }
+        Field::Cast(None) => vec![".sc-chip[data-key=\"cast:+\"] .sc-add".into()],
+        Field::Status => vec![first("status")],
+        Field::When => vec![first("when")],
     }
 }
 
-/// Once drawn, give the keyboard to the first stop matching `selector` in the card
-/// being seen: in the sheet while it is open, else in the editor's card.
-fn focus_in_card(state: BookState, selector: String) {
+/// Once drawn, give the keyboard to the first stop matching one of `selectors` (tried in
+/// order) in the card being seen: in the sheet while it is open, else in the editor's
+/// card.
+fn focus_in_card(state: BookState, selectors: Vec<String>) {
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(0, move || {
             if !state.live() {
@@ -406,7 +413,8 @@ fn focus_in_card(state: BookState, selector: String) {
             }
             let scope = if state.card.sheet.get() { "#scene-card-sheet" } else { "#scene-card" };
             let el = EDITOR_ROOT.with(|r| {
-                r.borrow().as_ref().and_then(|root| root.query_selector(scope)).and_then(|s| s.query_selector(&selector))
+                let scope = r.borrow().as_ref().and_then(|root| root.query_selector(scope))?;
+                selectors.iter().find_map(|sel| scope.query_selector(sel))
             });
             if let Some(el) = el {
                 el.focus();
@@ -919,6 +927,7 @@ fn press_edit(state: BookState, store: AppStore, field: Option<Field>) {
 /// something is a keyboard stop (`role="button"`, Enter or Space) with a spoken name.
 fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row: ChipRow) -> NodeHandle {
     let class = row.class.clone();
+    let row_key = row.key.clone();
     let name = row.name;
     let add = row.add;
     let has_edit = row.field.is_some();
@@ -943,6 +952,7 @@ fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row
         span {
             class: {class.clone()},
             data-field: name,
+            data-key: {row_key.clone()},
             if add {
                 span {
                     class: "sc-add",
@@ -1143,7 +1153,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
     let open_sheet = move || {
         flush_synopsis(state, store);
         state.card.sheet.set(true);
-        focus_in_card(state, ".sc-picker-x".to_string());
+        focus_in_card(state, vec![".sc-picker-x".to_string()]);
     };
     let close_sheet = move || {
         flush_synopsis(state, store);
