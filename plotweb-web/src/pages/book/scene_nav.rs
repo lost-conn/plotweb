@@ -67,6 +67,29 @@ fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
     }
 }
 
+/// Give the keyboard to something once laid out: `f` focuses it and says whether it was
+/// there. Tried a moment later only if it was not (a reopened page still drawing), never
+/// again once it was: a late second try would take the keyboard back from whatever the
+/// author has pressed since.
+pub(super) fn focus_once_drawn(state: BookState, f: impl Fn() -> bool + 'static) {
+    let f = std::rc::Rc::new(f);
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if !state.live() || f() {
+                return;
+            }
+            let f = f.clone();
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(250, move || {
+                    if state.live() {
+                        f();
+                    }
+                })
+            });
+        })
+    });
+}
+
 /// Open scene `id` from the timeline (a tick, or an entry on the phone spine).
 pub(super) fn open_from_timeline(state: BookState, store: AppStore, id: &str) {
     state.timeline_scroll.set(timeline_place());
@@ -105,16 +128,15 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
                         s.set_scroll_left(across);
                     }
                 }
-                focus_tick(&scene);
             });
+            focus_once_drawn(state, move || focus_tick(&scene));
         }
         BookPane::NoteEditor(note) => {
             super::panes::note_editor::open_note_by_id(state, store, note);
-            twice(state, move || {
+            focus_once_drawn(state, move || {
                 let entry = format!(".note-scene[data-id=\"{scene}\"]");
-                if let Some(el) = NOTE_RAIL.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(&entry))) {
-                    el.focus();
-                }
+                let el = NOTE_RAIL.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(&entry)));
+                el.map(|el| el.focus()).is_some()
             });
         }
         other => state.active_pane.set(other),
@@ -156,19 +178,23 @@ pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, e
                 el.scroll_into_view();
             }
         }
-        focus_tick(&scene_id);
     });
+    focus_once_drawn(state, move || focus_tick(&scene_id));
 }
 
 /// Give the keyboard to scene `id` on the timeline: its tick, or its entry on the phone
 /// spine. Both are tried, the spine first: the one the screen hides takes no focus in a
 /// browser, and the native shell (which always shows the drawing) ends on the tick.
-fn focus_tick(id: &str) {
+/// `true` if either was there.
+fn focus_tick(id: &str) -> bool {
+    let mut found = false;
     for selector in [format!(".spine-scene[data-id=\"{id}\"]"), format!(".tl-hit-scene[data-id=\"{id}\"]")] {
         if let Some(el) = timeline_node(&selector) {
             el.focus();
+            found = true;
         }
     }
+    found
 }
 
 /// The timeline's "Back to …": the scene it was opened from, at its scroll place, with

@@ -370,24 +370,19 @@ pub(super) fn return_to_scene(state: BookState, store: AppStore, scene: &str, to
 /// Give the keyboard back to the *When* chip once the scene shows again (the timeline's
 /// "Back to …", P8c): its value on the desktop card, or the phone's fold line, which
 /// holds it. Both are tried, the fold line first: the one the screen hides takes no
-/// focus in a browser. Twice, as [`return_to_scene`] scrolls: a reopened chapter draws
-/// its card again.
+/// focus in a browser.
 pub(super) fn focus_when(state: BookState) {
-    for delay in [0, 250] {
-        rinch_core::reactive::unowned(|| {
-            rinch_core::set_timeout(delay, move || {
-                if !state.live() {
-                    return;
-                }
-                let Some(root) = EDITOR_ROOT.with(|r| r.borrow().clone()) else { return };
-                for selector in ["#scene-card-fold", "#scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
-                    if let Some(el) = root.query_selector(selector) {
-                        el.focus();
-                    }
-                }
-            })
-        });
-    }
+    super::scene_nav::focus_once_drawn(state, move || {
+        let Some(root) = EDITOR_ROOT.with(|r| r.borrow().clone()) else { return false };
+        let mut found = false;
+        for selector in ["#scene-card-fold", "#scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
+            if let Some(el) = root.query_selector(selector) {
+                el.focus();
+                found = true;
+            }
+        }
+        found
+    });
 }
 
 /// A dated *When* chip's value: the timeline, at this scene's tick (§1.1, §3.1).
