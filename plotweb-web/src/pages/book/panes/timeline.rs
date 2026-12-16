@@ -34,6 +34,7 @@ use crate::store::AppStore;
 use super::super::ribbon::{self, Nest};
 use super::super::state::BookState;
 use super::super::timeline_layout::{self as tl, Layout};
+use super::timeline_paint as paint;
 
 /// The book's span rule — its own, or auto-fit.
 pub(in crate::pages::book) fn book_span_rule(store: AppStore) -> SpanRule {
@@ -251,6 +252,12 @@ fn lit(state: BookState, id: &str, who: &[String]) -> bool {
     }
 }
 
+/// [`lit`], for the paint attributes only the desktop reads (`timeline_paint`): on the
+/// web the stylesheet decides, so they stay at their unlit value and subscribe to nothing.
+fn lit_paint(state: BookState, id: &str, who: &[String]) -> bool {
+    paint::NATIVE && lit(state, id, who)
+}
+
 fn lane_key(lane: &tl::Lane) -> String {
     format!("{:?}", tl::Lane { on: false, ..lane.clone() })
 }
@@ -290,10 +297,11 @@ fn follow_chip(__scope: &mut RenderScope, state: BookState, lane: tl::Lane) -> N
 fn tick_node(__scope: &mut RenderScope, t: tl::Tick) -> NodeHandle {
     let label = t.label.clone();
     let (x, major) = (t.x, t.major);
+    let p = paint::tick(major);
     rsx! {
         g {
             class: {if major { "tl-tick is-major" } else { "tl-tick" }},
-            line { x1: {n(x)}, y1: "24", x2: {n(x)}, y2: "10000" }
+            line { stroke: {p.stroke}, stroke-width: {p.width}, x1: {n(x)}, y1: "24", x2: {n(x)}, y2: "10000" }
             text { x: {n(x + 3.0)}, y: "16", {label.clone()} }
         }
     }
@@ -306,6 +314,7 @@ fn contain_node(__scope: &mut RenderScope, b: tl::Band) -> NodeHandle {
     rsx! {
         rect {
             class: "tl-contain",
+            fill: {paint::CONTAIN.fill}, stroke: {paint::CONTAIN.stroke}, stroke-width: {paint::CONTAIN.width},
             data-id: {id.clone()},
             x: {n(x0)}, y: {n(y0)},
             width: {n(x1 - x0)}, height: {n(y1 - y0)},
@@ -344,27 +353,37 @@ fn bar_node(__scope: &mut RenderScope, state: BookState, b: tl::Bar) -> NodeHand
     let title = b.title.clone();
     let (x0, x1, y) = (b.x0, b.x1, b.y);
     let (cs, ce, es, ee) = (b.clipped_start, b.clipped_end, b.escapes_start, b.escapes_end);
+    // The bar's paint unlit and lit (only its stroke changes), and what tells which,
+    // once per attribute that asks: each dynamic attribute is its own `move` closure.
+    let (off, on) = (paint::event_bar(&b, false), paint::event_bar(&b, true));
+    let [k1, k2]: [(String, Vec<String>); 2] = std::array::from_fn(|_| (b.id.clone(), b.who.clone()));
     rsx! {
         g {
             class: {format!("{}{}", class, if lit(state, &lit_id, &who) { " is-on" } else { "" })},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            rect { class: "tl-event-bar", x: {n(x0)}, y: {n(y)}, width: {n(x1 - x0)}, height: {n(tl::ROW_H)}, rx: "2" }
+            rect {
+                class: "tl-event-bar",
+                fill: {off.fill},
+                stroke: {if lit_paint(state, &k1.0, &k1.1) { on.stroke } else { off.stroke }},
+                stroke-width: {if lit_paint(state, &k2.0, &k2.1) { on.width } else { off.width }},
+                stroke-dasharray: {off.dash},
+                x: {n(x0)}, y: {n(y)}, width: {n(x1 - x0)}, height: {n(tl::ROW_H)}, rx: "2" }
             if cs {
-                path { class: "tl-clip tl-clip-start", d: {clip_path(x0 - 1.5, y)} }
+                path { class: "tl-clip tl-clip-start", fill: {paint::CLIP.fill}, stroke: {paint::CLIP.stroke}, stroke-width: {paint::CLIP.width}, d: {clip_path(x0 - 1.5, y)} }
             }
             if ce {
-                path { class: "tl-clip tl-clip-end", d: {clip_path(x1 - 1.5, y)} }
+                path { class: "tl-clip tl-clip-end", fill: {paint::CLIP.fill}, stroke: {paint::CLIP.stroke}, stroke-width: {paint::CLIP.width}, d: {clip_path(x1 - 1.5, y)} }
             }
             if es {
                 g { class: "tl-escape tl-escape-start",
-                    circle { cx: {n(x0)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
+                    circle { fill: {paint::ESCAPE.fill}, cx: {n(x0)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
                     text { x: {n(x0)}, y: {n(y + tl::ROW_H / 2.0 + 3.5)}, text-anchor: "middle", "!" }
                 }
             }
             if ee {
                 g { class: "tl-escape tl-escape-end",
-                    circle { cx: {n(x1)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
+                    circle { fill: {paint::ESCAPE.fill}, cx: {n(x1)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
                     text { x: {n(x1)}, y: {n(y + tl::ROW_H / 2.0 + 3.5)}, text-anchor: "middle", "!" }
                 }
             }
@@ -404,9 +423,14 @@ fn band_node(__scope: &mut RenderScope, state: BookState, m: tl::Mark) -> NodeHa
     let lit_id = m.id.clone();
     let who: Vec<String> = m.dots.iter().map(|d| d.lane.clone()).collect();
     let (x0, x1, y0, y1) = (m.x0, m.x1, m.lane_y0, m.y1);
+    let (off, on) = (paint::band(m.fuzzy, false), paint::band(m.fuzzy, true));
+    let [k1, k2]: [(String, Vec<String>); 2] = std::array::from_fn(|_| (lit_id.clone(), who.clone()));
     rsx! {
         rect {
             class: {format!("{}{}", class, if lit(state, &lit_id, &who) { " is-on" } else { "" })},
+            fill: {if lit_paint(state, &k1.0, &k1.1) { on.fill } else { off.fill }},
+            stroke: {if lit_paint(state, &k2.0, &k2.1) { on.stroke } else { off.stroke }},
+            stroke-width: {off.width}, stroke-dasharray: {off.dash},
             x: {n(x0)}, y: {n(y0 - 10.0)},
             width: {n(x1 - x0)}, height: {n(y1 - y0 + 20.0)},
             rx: "2",
@@ -425,11 +449,15 @@ fn caption_node(
     let text = c.text.clone();
     let (x, y) = (c.x, c.y);
     let (lx, ly0, ly1) = (c.leader_x, c.leader_y0, c.leader_y1);
+    let (k, who_k) = (c.id.clone(), who.clone());
     rsx! {
         g {
             class: {if lit(state, &lit_id, &who) { "tl-caption is-on" } else { "tl-caption" }},
             data-id: {id.clone()},
-            line { class: "tl-leader", x1: {n(lx)}, y1: {n(ly0)}, x2: {n(lx)}, y2: {n(ly1)} }
+            line {
+                class: "tl-leader",
+                stroke: {paint::leader(lit_paint(state, &k, &who_k)).stroke}, stroke-width: {paint::leader(false).width},
+                x1: {n(lx)}, y1: {n(ly0)}, x2: {n(lx)}, y2: {n(ly1)} }
             text { x: {n(x)}, y: {n(y)}, {text.clone()} }
         }
     }
@@ -442,12 +470,16 @@ fn lane_node(__scope: &mut RenderScope, state: BookState, lane: tl::Lane) -> Nod
     let title = lane.title.clone();
     let label = lane.label.clone();
     let y = lane.y;
+    let [k1, k2]: [String; 2] = std::array::from_fn(|_| lane.id.clone());
     rsx! {
         g {
             class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            line { x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
+            line {
+                stroke: {paint::lane(lit_paint(state, &k1, &[])).stroke},
+                stroke-width: {paint::lane(lit_paint(state, &k2, &[])).width},
+                x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
             g {
                 class: "tl-lane-name",
                 text {
@@ -468,8 +500,14 @@ fn life_node(__scope: &mut RenderScope, state: BookState, life: tl::Life) -> Nod
     );
     let lit_id = life.id.clone();
     let (x0, x1, y) = (life.x0, life.x1, life.y);
+    let (fuzzy, k) = (life.fuzzy, life.id.clone());
+    let p = paint::life(fuzzy, false);
     rsx! {
-        line { class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })}, x1: {n(x0)}, y1: {n(y)}, x2: {n(x1)}, y2: {n(y)} }
+        line {
+            class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })},
+            stroke: {paint::life(fuzzy, lit_paint(state, &k, &[])).stroke},
+            stroke-width: {p.width}, stroke-dasharray: {p.dash}, stroke-linecap: {paint::LIFE_CAP},
+            x1: {n(x0)}, y1: {n(y)}, x2: {n(x1)}, y2: {n(y)} }
     }
 }
 
@@ -480,12 +518,16 @@ fn mark_node(__scope: &mut RenderScope, state: BookState, m: tl::Mark) -> NodeHa
     let title = m.title.clone();
     let dots = m.dots.clone();
     let (cx, y0, y1) = (m.cx, m.y0, m.y1);
+    let (k, who_k) = (m.id.clone(), who.clone());
     rsx! {
         g {
             class: {if lit(state, &lit_id, &who) { "tl-mark is-on" } else { "tl-mark" }},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            line { class: "tl-tie", x1: {n(cx)}, y1: {n(y0)}, x2: {n(cx)}, y2: {n(y1)} }
+            line {
+                class: "tl-tie",
+                stroke: {paint::tie(lit_paint(state, &k, &who_k)).stroke}, stroke-width: {paint::tie(false).width},
+                x1: {n(cx)}, y1: {n(y0)}, x2: {n(cx)}, y2: {n(y1)} }
             for d in dots.clone() {
                 g { key: {format!("{:?}", tl::Dot { on: false, ..d.clone() })}, {dot_node(__scope, state, cx, d.clone())} }
             }
@@ -689,13 +731,110 @@ fn handle_node(__scope: &mut RenderScope, state: BookState, b: tl::Bar, height: 
     }
 }
 
+/// Every bar with the drawing's height, from one layout (a handle is placed in
+/// percentages of it): not a layout per bar.
+fn bars_with_height(state: BookState, store: AppStore) -> Vec<(tl::Bar, f32)> {
+    let l = current(state, store);
+    let h = l.height;
+    l.bars.into_iter().map(|b| (b, h)).collect()
+}
+
+/// The drawing's words as HTML, for the desktop build (see `timeline_paint`): one
+/// layout per run, each word with the drawing's height. Hidden from assistive tech:
+/// the click targets over the drawing already carry every name.
+///
+/// Sized like the SVG's own `<text>`, which scales with the drawing: the layer's
+/// `font-size` is the words' 11 user units times the canvas's width over the
+/// viewBox's, measured after layout whenever the window is resized or the pane
+/// changes ([`track_scale`]), and every word's size is in `em` of it.
+fn words_layer(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let scale = Signal::new(1.0f32);
+    let layer = rsx! {
+        div {
+            class: "tl-words",
+            aria-hidden: "true",
+            style: {move || format!("font-size:{:.2}px;", paint::WORD_UNITS * scale.get())},
+            for w in words(state, store) {
+                div { key: {format!("{:?}", w)}, style: "display: contents;",
+                    {word_node(__scope, state, w.0.clone(), w.1)}
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    track_scale(layer.clone(), state, scale);
+    #[cfg(target_arch = "wasm32")]
+    let _ = scale;
+    layer
+}
+
+fn words(state: BookState, store: AppStore) -> Vec<(paint::Text, f32)> {
+    let l = current(state, store);
+    paint::texts(&l).into_iter().map(|t| (t, l.height)).collect()
+}
+
+/// Keep `scale` at the canvas's width over the viewBox's. The words layer covers the
+/// canvas exactly, so its width is the canvas's. Layout is not synchronous on the
+/// desktop, so the width is read on a short timer once nothing is pending; a pane
+/// that is hidden (width 0) is measured again when the pane changes.
+#[cfg(not(target_arch = "wasm32"))]
+fn track_scale(layer: NodeHandle, state: BookState, scale: Signal<f32>) {
+    let pane = state.active_pane;
+    let _ = rinch_core::Effect::new(move || {
+        let _ = rinch::window::window_size();
+        let _ = pane.get();
+        measure_scale(layer.clone(), scale, 0);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn measure_scale(layer: NodeHandle, scale: Signal<f32>, attempt: u32) {
+    // About a second of frames, then wait for the next resize or pane change.
+    const MAX_WAITS: u32 = 60;
+    rinch_core::set_timeout(if attempt == 0 { 0 } else { 16 }, move || {
+        let Some(now) = scale.try_get() else { return }; // the pane is gone
+        let w = layer.client_width() as f32;
+        if layer.layout_pending() || w <= 1.0 {
+            if attempt < MAX_WAITS {
+                measure_scale(layer, scale, attempt + 1);
+            }
+            return;
+        }
+        let s = w / tl::W;
+        if (s - now).abs() > 0.002 {
+            scale.set(s);
+        }
+    });
+}
+
+/// One of the drawing's words, laid over it as HTML (native only; see `timeline_paint`).
+fn word_node(__scope: &mut RenderScope, state: BookState, t: paint::Text, height: f32) -> NodeHandle {
+    let style = t.style(height);
+    let class = t.class.clone();
+    let text = t.text.clone();
+    let (lit_id, who) = (t.lit_id.clone(), t.who.clone());
+    rsx! {
+        div {
+            class: {format!(
+                "tl-word {}{}",
+                class,
+                if lit_id.as_deref().is_some_and(|id| lit(state, id, &who)) { " is-on" } else { "" },
+            )},
+            style: {style.clone()},
+            {text.clone()}
+        }
+    }
+}
+
 fn dot_node(__scope: &mut RenderScope, state: BookState, cx: f32, d: tl::Dot) -> NodeHandle {
     let lane_a = d.lane.clone();
     let lane_b = d.lane.clone();
+    let lane_c = d.lane.clone();
     let y = d.y;
     rsx! {
         circle {
             class: {if lit(state, &lane_a, &[]) { "tl-dot is-on" } else { "tl-dot" }},
+            fill: {paint::dot(lit_paint(state, &lane_c, &[])).fill},
             cx: {n(cx)}, cy: {n(y)},
             r: {if lit(state, &lane_b, &[]) { "5" } else { "3.5" }},
         }
@@ -853,6 +992,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         }
                         line {
                             class: "tl-axis",
+                            stroke: {paint::AXIS.stroke}, stroke-width: {paint::AXIS.width},
                             x1: {n(tl::plot_x0())}, y1: "24", x2: {n(tl::plot_x1())}, y2: "24",
                         }
 
@@ -860,6 +1000,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         if current(state, store).ribbon_y.is_some() && current(state, store).lanes_on {
                             g { class: "tl-zone-rule",
                                 line {
+                                    stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
                                     x1: {n(tl::plot_x0() - 6.0)},
                                     y1: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 4.0)},
                                     x2: {n(tl::plot_x1())},
@@ -936,6 +1077,12 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 
                     }
 
+                    // The drawing's words, as HTML, where the SVG's `<text>` is not drawn
+                    // (the desktop build: see `timeline_paint`). Under the click targets.
+                    if paint::NATIVE {
+                        {words_layer(__scope, state, store)}
+                    }
+
                     div { class: "tl-hits",
                         // The empty ribbon: dropping a bar here takes it out of whatever
                         // it is in. Beneath the bars' own targets, and armed only while a
@@ -979,9 +1126,9 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                                 {bar_hit_node(__scope, state, store, hit.clone())}
                             }
                         }
-                        for b in current(state, store).bars {
-                            div { key: {format!("{}|{:?}|{}", bar_key(&b), current(state, store).height, "h")}, style: "display: contents;",
-                                {handle_node(__scope, state, b.clone(), current(state, store).height)}
+                        for bh in bars_with_height(state, store) {
+                            div { key: {format!("{}|{:?}|{}", bar_key(&bh.0), bh.1, "h")}, style: "display: contents;",
+                                {handle_node(__scope, state, bh.0.clone(), bh.1)}
                             }
                         }
                     }

@@ -1004,6 +1004,59 @@ pub(super) const NOTES_CSS: &str = r#"
 .tl-dot.is-on {
     fill: var(--rinch-color-teal-6);
 }
+/* The drawing's words as HTML, for the desktop build, whose renderer draws no SVG
+   `<text>` (panes/timeline_paint.rs). Never built on the web. Each mirrors the rule
+   for its `text` above, its size in `em` of the layer's, which the code sets to the
+   SVG's 11 units at the drawing's scale; the zone names come uppercased. A word's box
+   ends at the baseline (`bottom`), so it is moved down by the descent below it. */
+.tl-words {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    font-size: 11px;
+}
+.tl-word {
+    position: absolute;
+    white-space: nowrap;
+    line-height: 1;
+    transform: translateY(0.2em);
+    color: var(--rinch-color-text);
+}
+.tl-word-tick {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9091em;
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-zone {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.8182em;
+    letter-spacing: 0.08em;
+    color: var(--rinch-color-placeholder);
+}
+.tl-word-lane.is-muted {
+    opacity: 0.5;
+}
+.tl-word-caption {
+    font-size: 0.9091em;
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-label.is-beside {
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-label.is-muted {
+    opacity: 0.6;
+}
+.tl-word-lane.is-on,
+.tl-word-caption.is-on,
+.tl-word-label.is-on {
+    color: var(--rinch-color-teal-6);
+    font-weight: 600;
+}
+.tl-word-escape {
+    font-size: 0.8182em;
+    font-weight: 700;
+    color: #fff;
+}
 /* ── The event ribbon (card 6) ── */
 .tl-zones {
     display: flex;
