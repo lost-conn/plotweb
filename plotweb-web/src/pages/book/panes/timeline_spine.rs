@@ -38,6 +38,21 @@ use crate::store::AppStore;
 use super::super::spine_layout::{self as sp, Card, Loose, Row, SceneEntry};
 use super::super::state::BookState;
 
+/// The spine, worked out once per change of what it reads. While the timeline is not
+/// the pane on screen (every pane stays mounted) it keeps the last one and reads nothing
+/// else, so typing elsewhere recomputes nothing here (P8c review).
+fn spine_memo(state: BookState, store: AppStore) -> Memo<sp::Spine> {
+    let last: std::rc::Rc<std::cell::RefCell<sp::Spine>> = Default::default();
+    Memo::new(move || {
+        if !matches!(state.active_pane.get(), super::super::BookPane::Timeline) {
+            return last.borrow().clone();
+        }
+        let s = current(state, store);
+        *last.borrow_mut() = s.clone();
+        s
+    })
+}
+
 fn current(state: BookState, store: AppStore) -> sp::Spine {
     let notes = store.notes.get();
     let filter = state.notes_filter.get();
@@ -224,8 +239,7 @@ fn loose_node(__scope: &mut RenderScope, state: BookState, store: AppStore, l: L
 }
 
 /// What the spine says of its scenes: how many have no date, how many the toggle hides.
-fn scenes_status(state: BookState, store: AppStore) -> String {
-    let spine = current(state, store);
+fn scenes_status(spine: &sp::Spine) -> String {
     let mut parts = Vec::new();
     if spine.scenes_undated > 0 {
         parts.push(format!(
@@ -243,6 +257,7 @@ fn scenes_status(state: BookState, store: AppStore) -> String {
 pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let unread = state.timeline_unread;
     let toggle = move || unread.set(!unread.get());
+    let spine = spine_memo(state, store);
     rsx! {
         div { class: "tl-spine", id: "notes-timeline-spine",
             if super::timeline::has_scenes(state, store) {
@@ -263,27 +278,27 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         },
                         "excluded & cut"
                     }
-                    span { class: "spine-status", {move || scenes_status(state, store)} }
+                    span { class: "spine-status", {move || scenes_status(&spine.get())} }
                 }
             }
-            if current(state, store).undated && current(state, store).not_yet_dated.is_empty() {
+            if spine.get().undated && spine.get().not_yet_dated.is_empty() {
                 div { class: "tl-hint",
                     "Nothing on the line is dated yet."
                 }
             }
-            if !current(state, store).rows.is_empty() {
+            if !spine.get().rows.is_empty() {
                 div { class: "spine",
-                    for row in current(state, store).rows {
+                    for row in spine.get().rows {
                         div { key: {row_key(&row)}, style: "display: contents;",
                             {row_node(__scope, state, store, row.clone())}
                         }
                     }
                 }
             }
-            if !current(state, store).not_yet_dated.is_empty() {
+            if !spine.get().not_yet_dated.is_empty() {
                 div { class: "spine-loose", id: "spine-loose",
                     div { class: "spine-loose-heading", "not yet dated" }
-                    for l in current(state, store).not_yet_dated {
+                    for l in spine.get().not_yet_dated {
                         div { key: {loose_key(&l)}, style: "display: contents;",
                             {loose_node(__scope, state, store, l.clone())}
                         }
