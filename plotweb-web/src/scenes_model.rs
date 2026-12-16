@@ -47,6 +47,9 @@ pub struct SceneLine {
     pub place: Place,
     /// Its role and number ("Chapter 2"), the role alone when it is not numbered.
     pub label: String,
+    /// Where it sits, as a rail entry says it ([`place_label`]; "" when cut): the same
+    /// words in "Appears in" and "Scenes during this event".
+    pub place_label: String,
     /// The *When*: the node's own time facets.
     pub span: Option<TimeSpan>,
     pub relative: Option<RelativeTime>,
@@ -189,6 +192,7 @@ pub fn scene_lines(tree: &Tree, labels: &BTreeMap<String, String>, statuses: &[S
         };
         out.push(SceneLine {
             id: id.0.clone(),
+            place_label: if place == Place::Cut { String::new() } else { place_label(tree, id.as_str(), labels) },
             title: record.title.clone(),
             manuscript: manuscript.map(|m| m.0.clone()),
             place,
@@ -295,6 +299,13 @@ pub fn appears_views(tree: &Tree, labels: &BTreeMap<String, String>) -> BTreeMap
         .collect()
 }
 
+/// The extent [`cards::during_event`] reads, from the one the ribbon draws: its end is
+/// the first tick after the event, so the last tick in it is one before; an event that
+/// runs on runs to the end of time.
+pub fn during_extent(start: i64, end: Option<i64>) -> (i64, i64) {
+    (start, end.map_or(i64::MAX, |e| e.saturating_sub(1)))
+}
+
 /// "Scenes during this event" (§4.3) from [`cards::during_event`]'s answer, as rail
 /// groups (every scene it gives is included, so no cut group).
 pub fn during_groups(ids: &[NodeId], scenes: &[SceneLine], manuscripts: &[(String, String)]) -> Vec<RailGroup> {
@@ -307,7 +318,7 @@ pub fn during_groups(ids: &[NodeId], scenes: &[SceneLine], manuscripts: &[(Strin
                 RailScene {
                     scene: s.id.clone(),
                     title: s.shown_title(),
-                    place_label: s.label.clone(),
+                    place_label: s.place_label.clone(),
                     how: None,
                     place: s.place,
                 },

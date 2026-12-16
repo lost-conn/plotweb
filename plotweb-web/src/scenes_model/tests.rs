@@ -163,6 +163,32 @@ fn scenes_during_an_event_are_the_included_ones_dated_inside_it_or_placed_during
 }
 
 #[test]
+fn a_nested_scene_is_placed_by_the_same_words_in_both_lists() {
+    // P8c review: "Scenes during this event" said the scene's own label ("Scene") where
+    // "Appears in" said where it sits ("Chapter 1").
+    let mut p = book();
+    let root = m1(&p);
+    apply(&mut p, |p| binder::set_levels(p, &root, &["Chapter".into(), "Scene".into()])).unwrap();
+    apply(&mut p, |p| binder::create(p, "s1", "At the stones", "c1", 0, binder::NewNode::Section)).unwrap();
+    set(&mut p, "s1", CardPatch { span: Some(Some(year(14))), ..pov("ines") });
+    let v = binder_model::build("b", &p);
+    let appears = &v.appears["ines"].groups[0].entries[0];
+    assert_eq!(appears.scene, "s1");
+    let ids = cards::during_event(&p.tree(), "survey", Some(during_extent(year(14).start.tick, Some(year(16).start.tick))));
+    let during = &during_groups(&ids, &v.scenes, &v.manuscript_titles)[0].entries[0];
+    assert_eq!(during.scene, "s1");
+    assert_eq!(appears.place_label, "Chapter 1");
+    assert_eq!(during.place_label, appears.place_label);
+}
+
+#[test]
+fn the_drawn_extent_ends_a_tick_before_the_next_unit_and_an_open_one_never() {
+    assert_eq!(during_extent(10, Some(20)), (10, 19));
+    assert_eq!(during_extent(10, None), (10, i64::MAX));
+    assert_eq!(during_extent(i64::MIN, Some(i64::MIN)), (i64::MIN, i64::MIN), "no wrap at the edge");
+}
+
+#[test]
 fn rail_rows_flatten_groups_with_their_headings() {
     let mut p = book();
     set(&mut p, "c1", pov("ines"));
