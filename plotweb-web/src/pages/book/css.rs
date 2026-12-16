@@ -2384,7 +2384,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .s-unknown { color: var(--rinch-color-placeholder); border-style: dashed; }
 .sc-syn {
     margin: 6px 0 2px; font-style: italic; color: var(--rinch-color-placeholder); font-size: 14px;
-    white-space: pre-wrap; cursor: text; border-radius: 6px; padding: 2px 4px; margin-left: -4px;
+    white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; border-radius: 6px; padding: 2px 4px; margin-left: -4px;
     font-family: var(--pw-font-ui, inherit);
 }
 .sc-syn:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
@@ -2399,7 +2399,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .sc-also { margin: 6px 0; padding: 8px 10px; border: 1px dashed var(--rinch-color-orange-6, #fd7e14); border-radius: 8px; font-size: 13px; }
 .sc-also-head { color: var(--rinch-color-orange-7, #d9480f); margin-bottom: 4px; }
 .sc-also-item { display: flex; gap: 10px; align-items: baseline; margin-bottom: 4px; }
-.sc-also-text { flex: 1; white-space: pre-wrap; font-style: italic; }
+.sc-also-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-style: italic; }
 .sc-also-keep { cursor: pointer; font-weight: 600; text-decoration: underline; white-space: nowrap; }
 .sc-also-keep.mine { display: inline-block; margin-top: 2px; }
 .sc-fold { display: none; }
