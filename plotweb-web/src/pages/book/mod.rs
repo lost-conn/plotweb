@@ -27,6 +27,7 @@ mod notes_filter;
 mod panes;
 mod plain_list;
 mod scene_card;
+mod scene_nav;
 pub(crate) mod sigils;
 mod spine_layout;
 mod stall;
@@ -1085,6 +1086,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
     let open_timeline_pane = move || {
         flush_pending_edits();
+        state.timeline_back.set(None);
         active_pane.set(BookPane::Timeline);
         store.sidebar_open.set(false);
     };
@@ -1158,7 +1160,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
     let go_back_to_chapters = move || {
         flush_pending_edits();
-        active_pane.set(BookPane::Chapters);
+        // A scene opened from the timeline or a note's rail goes back there (P8c).
+        if !scene_nav::back_from_scene(state, store) {
+            active_pane.set(BookPane::Chapters);
+        }
     };
 
     rsx! {

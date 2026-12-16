@@ -16,6 +16,15 @@
 //! instead of left to right), groups overlapping siblings into a "same time" row, and
 //! places relative/undated notes that the ribbon has nowhere to draw.
 //!
+//! # Scenes (phase P, P8c)
+//!
+//! Dated scenes are entries of their own ([`Row::Scene`]), in their manuscript's colour,
+//! interleaved with the top-level events by date (a scene goes after the events that
+//! start when it does, and one placed "before" an event goes above it). Which scenes,
+//! where on the axis and the excluded/cut toggle are [`super::timeline_layout`]'s rules
+//! ([`tl::place_scene`], [`tl::scene_shown`]); a node with a role is never a note here
+//! ([`tl::notes_only`]).
+//!
 //! Pure functions over the note list, host-tested like [`super::notes_filter`],
 //! [`super::ribbon`] and [`super::timeline_layout`]. `panes::timeline_spine` turns a
 //! [`Spine`] into HTML and does nothing else.
@@ -63,7 +72,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use plotweb_common::{fold_token, Calendar, Note, SpanRule, TimePoint, TimeRelation};
 
 use super::notes_filter::Filter;
-use super::timeline_layout::{self as tl, participants};
+use super::timeline_layout::{self as tl, participants, Place, SceneInput};
 
 /// The span rule's effect on how an event is drawn, shown as text where the ribbon
 /// would draw a marker.
@@ -116,6 +125,24 @@ pub struct Card {
 pub enum Row {
     Card(Card),
     Simultaneous { depth: usize, items: Vec<Card> },
+    Scene(SceneEntry),
+}
+
+/// A scene on the spine: it opens in the chapter editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneEntry {
+    pub id: String,
+    pub title: String,
+    /// Its *When* as typed.
+    pub when: String,
+    /// Its manuscript's title ("Cut" for a cut scene).
+    pub manuscript: String,
+    /// Its manuscript's colour (`None`: cut).
+    pub tone: Option<usize>,
+    pub place: Place,
+    pub fuzzy: bool,
+    /// The spoken name and tooltip (title, place, *When*, POV, status).
+    pub tip: String,
 }
 
 /// A note with nothing to place it: no span, no relative constraint that resolves to a
@@ -135,12 +162,17 @@ pub struct SpineInput<'a> {
     pub calendar: &'a Calendar,
     pub selected: Option<&'a str>,
     pub rule: SpanRule,
+    pub scenes: SceneInput<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Spine {
     pub rows: Vec<Row>,
     pub not_yet_dated: Vec<Loose>,
+    /// Scenes the spine would show that have no *When* (or one placed against nothing
+    /// drawn), and dated excluded or cut ones the toggle hides.
+    pub scenes_undated: usize,
+    pub scenes_hidden: usize,
     /// Nothing is drawn on the spine at all — a placeholder hint, the phone reading of
     /// `timeline_layout::Layout::undated`.
     pub undated: bool,
@@ -182,6 +214,7 @@ fn row_depth(rows: &[Row], idx: usize) -> usize {
     match &rows[idx] {
         Row::Card(c) => c.depth,
         Row::Simultaneous { depth, .. } => *depth,
+        Row::Scene(_) => 0,
     }
 }
 
@@ -292,7 +325,10 @@ impl<'a> Ctx<'a> {
 }
 
 pub fn layout(input: &SpineInput) -> Spine {
-    let SpineInput { notes, filter, calendar, selected, rule } = *input;
+    let SpineInput { notes, filter, calendar, selected, rule, scenes } = *input;
+    // A node with a role is a scene, drawn as a scene entry only (§3.3).
+    let notes_owned = tl::notes_only(notes, scenes.scenes);
+    let notes: &[Note] = &notes_owned;
     let entities: HashSet<&str> = notes.iter().filter(|n| n.is_entity).map(|n| n.id.as_str()).collect();
     let by_id: HashMap<&str, &Note> = notes.iter().map(|n| (n.id.as_str(), n)).collect();
 
@@ -403,11 +439,98 @@ pub fn layout(input: &SpineInput) -> Spine {
         .collect();
     not_yet_dated_cards.sort_by(|a, b| fold_token(&a.title).cmp(&fold_token(&b.title)).then(a.id.cmp(&b.id)));
 
+    let (final_rows, scenes_undated, scenes_hidden) = with_scenes(final_rows, scenes, calendar, &rib, notes);
+
     Spine {
         undated: final_rows.is_empty(),
         rows: final_rows,
         not_yet_dated: not_yet_dated_cards,
+        scenes_undated,
+        scenes_hidden,
     }
+}
+
+/// The top-level rows' starts, for interleaving scenes: an event's drawn start, a
+/// simultaneous group's earliest. Inline relative notes have none and are passed over.
+fn root_start(row: &Row, rib: &tl::Ribbon) -> Option<i64> {
+    match row {
+        Row::Card(c) if c.depth == 0 => rib.drawn.get(&c.id).map(|d| d.start),
+        Row::Simultaneous { depth: 0, items } => items.iter().filter_map(|c| rib.drawn.get(&c.id)).map(|d| d.start).min(),
+        _ => None,
+    }
+}
+
+/// `rows` with the shown, placed scenes interleaved at the top level by date; and how
+/// many scenes could not be placed, and how many the toggle hides.
+fn with_scenes(
+    rows: Vec<Row>,
+    scenes: SceneInput,
+    calendar: &Calendar,
+    rib: &tl::Ribbon,
+    notes: &[Note],
+) -> (Vec<Row>, usize, usize) {
+    let mut undated = 0;
+    let mut hidden = 0;
+    // (tick, bias, walk order, entry): bias -1 goes above an event starting at the same
+    // tick ("before" it), +1 below.
+    let mut placed: Vec<(i64, i8, usize, SceneEntry)> = Vec::new();
+    let when_notes = if scenes.scenes.is_empty() { Vec::new() } else { tl::when_targets(notes, scenes.scenes) };
+    for (order, sc) in scenes.scenes.iter().enumerate() {
+        let placing = tl::place_scene(sc, scenes.scenes, calendar, rib);
+        let p = match (tl::scene_shown(sc, scenes.unread), placing) {
+            (true, Some(p)) => p,
+            (true, None) => {
+                undated += 1;
+                continue;
+            }
+            (false, Some(_)) => {
+                hidden += 1;
+                continue;
+            }
+            (false, None) => continue,
+        };
+        let before = sc.span.is_none()
+            && sc.relative.as_ref().is_some_and(|r| r.relation == TimeRelation::Before);
+        let at = sc.manuscript.as_ref().and_then(|m| scenes.manuscripts.iter().position(|(id, _)| id == m));
+        let (manuscript, tone) = match (sc.place, at) {
+            (Place::Cut, _) => ("Cut".to_string(), None),
+            (_, Some(i)) => (scenes.manuscripts[i].1.clone(), Some(i % crate::scenes_model::TONES)),
+            (_, None) => (String::new(), None),
+        };
+        let when = super::time_entry::format_entry(sc.span.as_ref(), sc.relative.as_ref(), calendar, &when_notes);
+        placed.push((
+            p.start,
+            if before { -1 } else { 1 },
+            order,
+            SceneEntry {
+                id: sc.id.clone(),
+                title: sc.shown_title(),
+                tip: tl::scene_tip(sc, &when),
+                when,
+                manuscript,
+                tone,
+                place: sc.place,
+                fuzzy: p.fuzzy,
+            },
+        ));
+    }
+    placed.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let mut out: Vec<Row> = Vec::with_capacity(rows.len() + placed.len());
+    let mut pending = placed.into_iter().peekable();
+    for row in rows {
+        if let Some(start) = root_start(&row, rib) {
+            while let Some((tick, bias, _, _)) = pending.peek() {
+                if (start, 0i8) > (*tick, *bias) {
+                    out.push(Row::Scene(pending.next().unwrap().3));
+                } else {
+                    break;
+                }
+            }
+        }
+        out.push(row);
+    }
+    out.extend(pending.map(|(_, _, _, e)| Row::Scene(e)));
+    (out, undated, hidden)
 }
 
 #[cfg(test)]
@@ -468,6 +591,7 @@ mod tests {
             calendar: &cal(),
             selected: None,
             rule: SpanRule::Fit,
+            scenes: SceneInput::default(),
         })
     }
 
@@ -478,6 +602,7 @@ mod tests {
             .flat_map(|r| match r {
                 Row::Card(c) => vec![(c.id.clone(), c.depth)],
                 Row::Simultaneous { depth, items } => items.iter().map(|c| (c.id.clone(), *depth)).collect(),
+                Row::Scene(s) => vec![(format!("scene:{}", s.id), 0)],
             })
             .collect()
     }
@@ -537,6 +662,7 @@ mod tests {
             calendar: &cal(),
             selected: None,
             rule: SpanRule::Clamp,
+            scenes: SceneInput::default(),
         });
         let Row::Card(child) = &spine.rows[1] else { panic!() };
         assert_eq!(child.badge, Some(Badge::Clamped));
@@ -548,6 +674,7 @@ mod tests {
             calendar: &cal(),
             selected: None,
             rule: SpanRule::Free,
+            scenes: SceneInput::default(),
         });
         let Row::Card(child) = &spine.rows[1] else { panic!() };
         assert_eq!(child.badge, Some(Badge::Escapes));
@@ -653,7 +780,7 @@ mod tests {
         breach.event_parent = Some("siege".into());
         let notes = [siege, breach];
         let filter = Filter::default().cycled(&Term::Tag("war".into()));
-        let spine = layout(&SpineInput { notes: &notes, filter: &filter, calendar: &cal(), selected: None, rule: SpanRule::Fit });
+        let spine = layout(&SpineInput { notes: &notes, filter: &filter, calendar: &cal(), selected: None, rule: SpanRule::Fit, scenes: SceneInput::default() });
         assert_eq!(spine.rows.len(), 1, "the breach does not match #war");
         let Row::Card(siege_card) = &spine.rows[0] else { panic!() };
         assert!(!siege_card.muted, "the siege itself matches");
@@ -665,7 +792,7 @@ mod tests {
         let mut siege = dated("siege", "Siege", at(1206));
         refs(&mut siege, &["vess"]);
         let notes = [vess, siege];
-        let spine = layout(&SpineInput { notes: &notes, filter: &Filter::default(), calendar: &cal(), selected: Some("vess"), rule: SpanRule::Fit });
+        let spine = layout(&SpineInput { notes: &notes, filter: &Filter::default(), calendar: &cal(), selected: Some("vess"), rule: SpanRule::Fit, scenes: SceneInput::default() });
         let Row::Card(siege_card) = &spine.rows[0] else { panic!() };
         assert!(siege_card.on);
         assert_eq!(siege_card.who_titles, vec!["Vess".to_string()]);
@@ -676,5 +803,87 @@ mod tests {
         let spine = input(&[note("lore", "Just lore")]);
         assert!(spine.undated);
         assert!(spine.rows.is_empty());
+    }
+
+    // ── Scenes (P8c) ─────────────────────────────────────────────────────────
+
+    fn scene(id: &str, ms: Option<&str>, place: Place, span: Option<TimeSpan>) -> crate::scenes_model::SceneLine {
+        crate::scenes_model::SceneLine {
+            id: id.into(),
+            title: id.into(),
+            manuscript: ms.map(str::to_string),
+            place,
+            label: "Chapter".into(),
+            span,
+            relative: None,
+            pov: None,
+            status: None,
+        }
+    }
+
+    fn with(notes: &[Note], scenes: &[crate::scenes_model::SceneLine], unread: bool) -> Spine {
+        let ms = vec![("m1".to_string(), "The Salt Road".to_string()), ("m2".to_string(), "Tidewater".to_string())];
+        layout(&SpineInput {
+            notes,
+            filter: &Filter::default(),
+            calendar: &cal(),
+            selected: None,
+            rule: SpanRule::Fit,
+            scenes: SceneInput { scenes, manuscripts: &ms, unread },
+        })
+    }
+
+    #[test]
+    fn scenes_are_entries_of_their_own_between_the_events_by_date() {
+        let notes = vec![dated("a", "Flood", at(1204)), dated("b", "Winter", at(1208))];
+        let mut before = scene("before-winter", Some("m1"), Place::Included, None);
+        before.relative = Some(plotweb_common::RelativeTime {
+            relation: plotweb_common::TimeRelation::Before,
+            note_id: "b".into(),
+        });
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(at(1206))),
+            scene("low", Some("m2"), Place::Included, Some(at(1200))),
+            before,
+            scene("undated", Some("m1"), Place::Included, None),
+        ];
+        let spine = with(&notes, &scenes, false);
+        let ids: Vec<String> = card_ids(&spine).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["scene:low", "a", "scene:dawn", "scene:before-winter", "b"]);
+        assert_eq!(spine.scenes_undated, 1);
+        let low = spine.rows.iter().find_map(|r| match r { Row::Scene(s) if s.id == "low" => Some(s.clone()), _ => None }).unwrap();
+        assert_eq!((low.manuscript.as_str(), low.tone), ("Tidewater", Some(1)));
+        assert!(low.when.contains("1200"));
+    }
+
+    #[test]
+    fn excluded_and_cut_scenes_are_hidden_until_asked_for_and_then_say_so() {
+        let scenes = vec![
+            scene("alt", Some("m1"), Place::Excluded, Some(at(1206))),
+            scene("gone", None, Place::Cut, Some(at(1207))),
+        ];
+        let off = with(&[], &scenes, false);
+        assert!(off.rows.is_empty());
+        assert_eq!(off.scenes_hidden, 2);
+        let on = with(&[], &scenes, true);
+        let entries: Vec<(String, String, Place)> = on
+            .rows
+            .iter()
+            .filter_map(|r| match r { Row::Scene(s) => Some((s.id.clone(), s.manuscript.clone(), s.place)), _ => None })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![("alt".into(), "The Salt Road".into(), Place::Excluded), ("gone".into(), "Cut".into(), Place::Cut)]
+        );
+    }
+
+    #[test]
+    fn a_cut_scene_in_the_notes_list_is_not_also_an_event_card() {
+        // The notes list holds the cut scene (it lives in the notes tree).
+        let notes = vec![dated("gone", "Gone", at(1207)), dated("a", "Flood", at(1204))];
+        let scenes = vec![scene("gone", None, Place::Cut, Some(at(1207)))];
+        let spine = with(&notes, &scenes, true);
+        let ids: Vec<String> = card_ids(&spine).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["a", "scene:gone"]);
     }
 }

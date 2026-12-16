@@ -310,6 +310,17 @@ pub(super) struct BookState {
     /// Which timeline zones are on (card 6). The pane keeps at least one on.
     pub timeline_ribbon: Signal<bool>,
     pub timeline_lanes: Signal<bool>,
+    /// The Manuscripts zone's "Show excluded and cut" (P8c, §3.3): off by default.
+    pub timeline_unread: Signal<bool>,
+    /// The timeline was opened from a scene's *When* chip: that scene and the chapter
+    /// editor's scroll place, for the timeline's "Back to …" (P8c).
+    pub timeline_back: Signal<Option<(String, f64)>>,
+    /// A scene opened from the timeline or a note's rail (P8c): the scene, and where the
+    /// chapter editor's back arrow returns while that scene is the one shown.
+    pub scene_return: Signal<Option<(String, BookPane)>>,
+    /// The timeline's place when a tick opened a scene (its page's scroll, and the
+    /// drawing's sideways scroll), restored by Back.
+    pub timeline_scroll: Signal<Option<(f64, f64)>>,
     /// The ribbon bar being dragged by its handle, to nest it or take it out.
     pub ribbon_dragging: Signal<Option<String>>,
     /// What that drag is over: `Some(Some(id))` a bar, `Some(None)` the empty ribbon.
@@ -493,6 +504,10 @@ impl BookState {
             timeline_drop: Signal::new(None),
             timeline_ribbon: Signal::new(true),
             timeline_lanes: Signal::new(true),
+            timeline_unread: Signal::new(false),
+            timeline_back: Signal::new(None),
+            scene_return: Signal::new(None),
+            timeline_scroll: Signal::new(None),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
             ribbon_refusal: Signal::new(None),

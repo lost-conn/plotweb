@@ -1,0 +1,141 @@
+//! Opening a scene from where it shows outside its editor, and Back (phase P, P8c;
+//! `docs/phase-p8-scene-card.md` §3.2, §4.2, decision 8: follow mode is P10).
+//!
+//! * A tick on the timeline (or a scene on the phone spine) opens the scene in the
+//!   chapter editor, as a binder click does; the editor's back arrow returns to the
+//!   timeline at the place it was left.
+//! * An entry of a note's "Appears in" or "Scenes during this event" opens the scene;
+//!   Back returns to the note.
+//! * A scene's *When* chip opens the timeline at that scene's tick; the timeline's
+//!   "Back to …" returns to the scene at the scroll place it was left at.
+//!
+//! Each opening is an exit from what was being edited: it goes through
+//! [`super::binder::open_row`] (or [`super::flush::flush_pending_edits`]) first. A return
+//! is remembered with the scene it belongs to, so a scene opened since by other means
+//! (the binder, Find) goes back where it always did.
+
+use std::cell::RefCell;
+
+use rinch::prelude::*;
+
+use crate::binder_model::Opens;
+use crate::store::AppStore;
+
+use super::BookPane;
+use super::state::BookState;
+
+thread_local! {
+    /// The timeline page (`#timeline-pane`), for its scroll place and its ticks.
+    static TIMELINE_ROOT: RefCell<Option<NodeHandle>> = const { RefCell::new(None) };
+}
+
+/// The timeline page registers itself here once it is built.
+pub(super) fn remember_timeline(root: &NodeHandle) {
+    TIMELINE_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
+}
+
+fn timeline_node(selector: &str) -> Option<NodeHandle> {
+    TIMELINE_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(selector)))
+}
+
+/// The timeline's place: the page's scroll, and the drawing's sideways scroll.
+fn timeline_place() -> Option<(f64, f64)> {
+    let page = TIMELINE_ROOT.with(|r| r.borrow().clone())?;
+    let across = timeline_node(".tl-scroll").map_or(0.0, |s| s.scroll_left());
+    Some((page.scroll_top(), across))
+}
+
+/// Run `f` once laid out, and again once a page switch has surely landed, while the
+/// book page is still the one open.
+fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
+    for delay in [0, 250] {
+        let f = f.clone();
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(delay, move || {
+                if state.live() {
+                    f();
+                }
+            })
+        });
+    }
+}
+
+/// Open scene `id` from the timeline (a tick, or an entry on the phone spine).
+pub(super) fn open_from_timeline(state: BookState, store: AppStore, id: &str) {
+    state.timeline_scroll.set(timeline_place());
+    state.timeline_back.set(None);
+    super::binder::open_row(state, store, id, Opens::Chapter);
+    state.scene_return.set(Some((id.to_string(), BookPane::Timeline)));
+}
+
+/// Open scene `scene` from note `note`'s rail.
+pub(super) fn open_from_note(state: BookState, store: AppStore, scene: &str, note: &str) {
+    super::panes::note_editor::close_sigil_menu(state);
+    super::binder::open_row(state, store, scene, Opens::Chapter);
+    state.scene_return.set(Some((scene.to_string(), BookPane::NoteEditor(note.to_string()))));
+}
+
+/// The chapter editor's back arrow, for a scene opened from the timeline or a note:
+/// `true` if it went back there (else the arrow does what it always did).
+pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
+    let Some((scene, to)) = state.scene_return.get() else { return false };
+    state.scene_return.set(None);
+    let showing = matches!(state.active_pane.get(), BookPane::Editor(id) if id == scene);
+    if !showing {
+        return false;
+    }
+    match to {
+        BookPane::Timeline => {
+            state.active_pane.set(BookPane::Timeline);
+            store.sidebar_open.set(false);
+            if let Some((top, across)) = state.timeline_scroll.get() {
+                twice(state, move || {
+                    if let Some(page) = TIMELINE_ROOT.with(|r| r.borrow().clone()) {
+                        page.set_scroll_top(top);
+                    }
+                    if let Some(s) = timeline_node(".tl-scroll") {
+                        s.set_scroll_left(across);
+                    }
+                });
+            }
+        }
+        BookPane::NoteEditor(note) => super::panes::note_editor::open_note_by_id(state, store, note),
+        other => state.active_pane.set(other),
+    }
+    true
+}
+
+/// A scene's *When* chip: the timeline, scrolled to that scene's tick. Its "Back to …"
+/// returns to the scene.
+pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, editor_top: f64) {
+    super::flush::flush_pending_edits(state, store);
+    state.scene_return.set(None);
+    state.timeline_back.set(Some((scene.to_string(), editor_top)));
+    state.active_pane.set(BookPane::Timeline);
+    store.sidebar_open.set(false);
+    let desk = format!(".tl-hit-scene[data-id=\"{scene}\"]");
+    let phone = format!(".spine-scene[data-id=\"{scene}\"]");
+    twice(state, move || {
+        for selector in [&desk, &phone] {
+            if let Some(el) = timeline_node(selector) {
+                el.scroll_into_view();
+            }
+        }
+    });
+}
+
+/// The timeline's "Back to …": the scene it was opened from, at its scroll place.
+pub(super) fn back_to_scene(state: BookState, store: AppStore) {
+    let Some((scene, top)) = state.timeline_back.get() else { return };
+    state.timeline_back.set(None);
+    super::scene_card::return_to_scene(state, store, &scene, top);
+}
+
+/// The title of the scene the timeline's "Back to …" returns to.
+pub(super) fn back_title(state: BookState, store: AppStore) -> Option<String> {
+    let (scene, _) = state.timeline_back.get()?;
+    store.binder.with(|b| {
+        b.as_ref()
+            .and_then(|v| v.scenes.iter().find(|s| s.id == scene).map(|s| s.shown_title()))
+    })
+}

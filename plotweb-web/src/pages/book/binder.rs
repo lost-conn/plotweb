@@ -177,6 +177,9 @@ fn open_inside(state: BookState, id: &str) -> bool {
 /// editor (none), decision 2.
 pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens) {
     state.binder_menu.set(None);
+    // Opened from here, the editor's back arrow goes where it always did (a caller that
+    // opens a scene from the timeline or a note sets its own return after, P8c).
+    state.scene_return.set(None);
     match opens {
         Opens::Manuscript => {
             super::flush::flush_pending_edits(state, store);
