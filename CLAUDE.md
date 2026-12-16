@@ -89,15 +89,20 @@ project write in `binder_model::build`, `BinderView.scenes` (every live card nod
 with its place: included / excluded / cut), `appears` (every named note's "Appears in", one
 `cards::appearances` walk, never per note) and `manuscript_titles`. The timeline
 (`timeline_layout`, `spine_layout`) takes them as `SceneInput`: a Manuscripts zone between ribbon
-and lanes (a row per manuscript, colour = binder index mod 4, a Cut row), excluded and cut only
+and lanes (a row per manuscript, colour = binder index mod 4, a Cut row; scenes whose targets would
+overlap stack onto extra lines of their row; only the first manuscript's band opens the manuscript
+view until P9), excluded and cut only
 under "excluded & cut" (`timeline_unread`), relative-only scenes ticked softly beside their
 anchor; **notes zones drop every scene id** (`timeline_layout::notes_only`: a cut scene sits in the
 notes list and must not be an event too). The note rail shows "Appears in" and, for a dated
 non-entity note, "Scenes during this event" (`cards::during_event` with the ribbon's drawn extent).
 A tick, spine entry or rail entry opens the scene (`scene_nav`); the editor's Back returns there
-(`scene_return`, only while that scene is shown; a binder open clears it). A dated *When* chip
-opens the timeline at its tick ("Back to …"); its ▾ edits; *When* may name a scene
-(`timeline_layout::when_targets`). Reading never writes.
+(`scene_return`, only while that scene is shown; a binder open clears it), focus on what was
+pressed. A *When* chip opens the timeline at its tick ("Back to …", turning "excluded & cut" on
+if needed) only when `timeline_layout::tick_place` says it has one; its ▾ edits. A *When* or a
+note's time may name a scene (`scene_targets`, read by `time_entry::{parse,format}_entry_in`
+after the notes: a name a note and a scene share is the note's). The timeline and spine layouts
+are memos, kept as they are while the timeline is not the pane shown. Reading never writes.
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 
