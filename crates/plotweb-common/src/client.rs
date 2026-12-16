@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 /// `plotweb_common::tree`); the server requires 2 for project-backed books (P2/P4).
 /// P7b bumped it to 3 ([`NATIVE_SCHEMA`]): the client writes a project with native tree
 /// operations, so it can edit a book that is no longer flat. P7c bumped it to 4
-/// ([`BINDER_SCHEMA`]): the client has the binder. A device below this shows "needs
-/// update" in Settings → Devices.
-pub const CLIENT_SCHEMA: u32 = 4;
+/// ([`BINDER_SCHEMA`]): the client has the binder. P8b bumped it to 5 ([`CARD_SCHEMA`]):
+/// the client shows and edits scene cards. A device below this shows "needs update" in
+/// Settings → Devices.
+pub const CLIENT_SCHEMA: u32 = 5;
 
 /// The first schema that speaks project documents. A client below it must never see
 /// one: the server answers 426 for a project-backed book.
@@ -48,6 +49,13 @@ pub const NATIVE_SCHEMA: u32 = 3;
 /// so it would show a binder book as its top-level chapter list with nested scenes out of
 /// reach. Every other project-backed book keeps requiring [`PROJECT_SCHEMA`].
 pub const BINDER_SCHEMA: u32 = 4;
+
+/// The first schema that shows and edits scene cards (phase P, P8b;
+/// `docs/phase-p8-scene-card.md` §2.9). **Nothing requires it**: a binder book still
+/// requires [`BINDER_SCHEMA`]. A P7 build reads no card key and its writes leave them
+/// alone, so it loses nothing; it only does not show them. The bump is there so
+/// Settings → Devices names the builds that cannot see cards (P7b's precedent).
+pub const CARD_SCHEMA: u32 = 5;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

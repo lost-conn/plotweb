@@ -1,0 +1,458 @@
+use super::*;
+use crate::binder_model::{self, OutlineItem};
+use plotweb_crdt::BookStructure;
+use plotweb_crdt::project::binder;
+use plotweb_crdt::project::native::{FacetPatch, NoteEdit, apply};
+use plotweb_crdt::project::{legacy_view, project_from_book};
+
+/// Three chapters (each with a card: a role), and three notes: Ines (an entity), the
+/// Salt Flats, Tamsin (an entity).
+fn book() -> Project {
+    let mut b = BookStructure { title: "Salt".into(), ..Default::default() };
+    b.chapters = vec![("c1".into(), "Dawn".into()), ("c2".into(), "Noon".into()), ("c3".into(), "Dusk".into())];
+    b.add_note("ines", "Ines Varga", None, None);
+    b.add_note("flats", "The Salt Flats", None, None);
+    b.add_note("tamsin", "Tamsin Holt", None, None);
+    let mut p = project_from_book("b", &b).unwrap().project;
+    for id in ["ines", "tamsin"] {
+        let facets = FacetPatch { is_entity: Some(true), ..Default::default() };
+        apply(&mut p, |p| native::update_note(p, id, NoteEdit { facets, ..Default::default() })).unwrap();
+    }
+    p
+}
+
+fn set(p: &mut Project, id: &str, patch: CardPatch) {
+    apply(p, |p| card_op::set(p, id, patch)).unwrap();
+}
+
+fn data(p: &Project, id: &str) -> CardData {
+    CardData::of(&p.tree(), id)
+}
+
+fn status(key: &str) -> CardPatch {
+    CardPatch { status: Some(Some(key.into())), ..Default::default() }
+}
+
+#[test]
+fn a_status_takes_its_tone_from_its_place_in_the_list() {
+    let list = cards::starting_statuses();
+    assert_eq!(status_view(&list, "idea").tone, Tone::First);
+    assert_eq!(status_view(&list, "draft").tone, Tone::Middle);
+    assert_eq!(status_view(&list, "revised").tone, Tone::Last);
+    let gone = status_view(&list, "final");
+    assert_eq!((gone.tone, gone.label.as_str()), (Tone::Unknown, "final"), "an old key shows itself, dim");
+}
+
+#[test]
+fn the_card_view_names_notes_by_id_and_shows_the_trash() {
+    let mut p = book();
+    set(
+        &mut p,
+        "c1",
+        CardPatch {
+            pov: Some(Some("ines".into())),
+            setting: Some(Some("flats".into())),
+            cast_add: vec!["tamsin".into(), "ines".into()],
+            synopsis: Some(Some("Two stones are missing.".into())),
+            ..status("draft")
+        },
+    );
+    // A rename shows at once; a trashed setting shows as such, nothing rewritten.
+    apply(&mut p, |p| native::update_note(p, "ines", NoteEdit { title: Some("Ines V.".into()), ..Default::default() }))
+        .unwrap();
+    apply(&mut p, |p| binder::delete(p, "flats")).unwrap();
+    let v = binder_model::build("b", &p);
+    let card = view(&v, "c1").unwrap();
+    assert!(card.editable);
+    assert_eq!(card.pov.as_ref().unwrap().shown(), "Ines V.");
+    let setting = card.setting.as_ref().unwrap();
+    assert_eq!(setting.shown(), "The Salt Flats (in the trash)");
+    assert!(!setting.opens(), "a trashed note offers Restore, not Open");
+    let cast: Vec<&str> = card.cast.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(cast, vec!["tamsin"], "the POV, also in the cast, shows once");
+    assert_eq!(card.status.as_ref().map(|s| s.tone), Some(Tone::Middle));
+    assert_eq!(card.synopsis.as_deref(), Some("Two stones are missing."));
+    assert!(view(&v, "ines").is_none(), "a note has no card");
+
+    // An id no node has (a damaged document): a dim chip, never an error.
+    let missing = Chip { id: "zz".into(), named: Named::Missing };
+    assert_eq!(missing.shown(), "A note that is no longer here");
+    assert!(!missing.opens());
+}
+
+#[test]
+fn a_trashed_scene_shows_its_card_read_only() {
+    let mut p = book();
+    set(&mut p, "c2", status("idea"));
+    apply(&mut p, |p| binder::delete(p, "c2")).unwrap();
+    let card = view(&binder_model::build("b", &p), "c2").unwrap();
+    assert!(!card.editable);
+    assert_eq!(card.status.unwrap().key, "idea");
+}
+
+#[test]
+fn a_binder_row_has_a_status_dot_and_says_status_and_pov_on_hover() {
+    let mut p = book();
+    set(&mut p, "c1", CardPatch { pov: Some(Some("ines".into())), ..status("draft") });
+    set(&mut p, "c2", status("revised"));
+    let v = binder_model::build("b", &p);
+    let c1 = v.row("c1").unwrap();
+    assert_eq!(c1.status.as_ref().map(|s| s.tone), Some(Tone::Middle));
+    assert_eq!(c1.pov.as_deref(), Some("Ines Varga"));
+    assert_eq!(c1.tip(), "Chapter \u{b7} draft \u{b7} POV Ines Varga");
+    let c2 = v.row("c2").unwrap();
+    assert_eq!(c2.status.as_ref().map(|s| s.tone), Some(Tone::Last));
+    assert_eq!(c2.tip(), "Chapter \u{b7} revised");
+    let c3 = v.row("c3").unwrap();
+    assert!(c3.status.is_none(), "no status, no dot");
+    assert_eq!(c3.tip(), "Chapter");
+    assert!(v.row("ines").unwrap().status.is_none());
+    // Any card edit changes the view, so the editor's card redraws.
+    let before = v.clone();
+    set(&mut p, "c3", CardPatch { synopsis: Some(Some("Night falls.".into())), ..Default::default() });
+    assert_ne!(binder_model::build("b", &p), before);
+}
+
+#[test]
+fn the_manuscript_outline_shows_chapters_as_cards_and_containers_as_headings() {
+    let mut p = book();
+    let m = p.tree().manuscripts()[0].0.clone();
+    apply(&mut p, |p| binder::set_levels(p, &m, &["Chapter".into(), "Scene".into()])).unwrap();
+    apply(&mut p, |p| binder::create(p, "s1", "Marker stones", "c1", 0, binder::NewNode::Section)).unwrap();
+    set(&mut p, "s1", CardPatch { pov: Some(Some("ines".into())), synopsis: Some(Some("Two missing.".into())), ..status("draft") });
+    apply(&mut p, |p| binder::set_excluded(p, "c3", true)).unwrap();
+    let items = binder_model::outline(&p, &m);
+    let shape: Vec<String> = items
+        .iter()
+        .map(|i| match i {
+            OutlineItem::Heading(t) => format!("H {} [{}]", t.title, t.line),
+            OutlineItem::Cards(ts) => format!("C {}", ts.iter().map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ")),
+        })
+        .collect();
+    assert_eq!(shape, vec!["H Dawn [1 item]", "C Marker stones", "C Noon, Dusk"]);
+    let OutlineItem::Cards(scene) = &items[1] else { panic!() };
+    assert_eq!(scene[0].line, "Two missing.");
+    assert_eq!(scene[0].pov.as_deref(), Some("Ines Varga"));
+    assert_eq!(scene[0].status.as_ref().map(|s| s.label.as_str()), Some("draft"));
+    let OutlineItem::Cards(rest) = &items[2] else { panic!() };
+    assert!(rest[1].dimmed && rest[1].counted.is_empty(), "an excluded chapter is dim and not counted");
+}
+
+#[test]
+fn pickers_offer_notes_without_a_card_entities_first_and_searchable() {
+    let mut p = book();
+    // A cut scene keeps its role, so its card: never offered.
+    apply(&mut p, |p| binder::cut_to_notes(p, "c3")).unwrap();
+    let all: Vec<String> = candidates(&p.tree(), "c1", "").into_iter().map(|c| c.title).collect();
+    assert_eq!(all, vec!["Ines Varga", "Tamsin Holt", "The Salt Flats"]);
+    let found: Vec<String> = candidates(&p.tree(), "c1", "salt").into_iter().map(|c| c.title).collect();
+    assert_eq!(found, vec!["The Salt Flats"]);
+    let some = candidates(&p.tree(), "c1", "ines");
+    assert_eq!(offers_new("ines varga", &some), None, "that one exists");
+    assert_eq!(offers_new("  Archivist ", &some).as_deref(), Some("Archivist"));
+    assert_eq!(offers_new(" ", &some), None);
+}
+
+#[test]
+fn an_edit_patches_only_what_changes() {
+    let mut p = book();
+    set(
+        &mut p,
+        "c1",
+        CardPatch {
+            pov: Some(Some("ines".into())),
+            cast_add: vec!["tamsin".into()],
+            synopsis: Some(Some("Same.".into())),
+            ..status("draft")
+        },
+    );
+    let d = data(&p, "c1");
+    assert_eq!(pick_patch(&d, &Field::Pov, "ines"), None, "picking what it is writes nothing");
+    assert_eq!(pick_patch(&d, &Field::Cast(None), "tamsin"), None);
+    let swap = pick_patch(&d, &Field::Cast(Some("tamsin".into())), "flats").unwrap();
+    assert_eq!((swap.cast_remove, swap.cast_add), (vec!["tamsin".to_string()], vec!["flats".to_string()]));
+    let pov = pick_patch(&d, &Field::Pov, "flats").unwrap();
+    assert_eq!(pov, CardPatch { pov: Some(Some("flats".into())), ..Default::default() }, "the POV alone");
+    assert_eq!(status_patch(&d, Some("draft")), None);
+    assert_eq!(status_patch(&d, None), Some(CardPatch { status: Some(None), ..Default::default() }));
+    assert_eq!(synopsis_patch(&d, "Same."), None, "an unchanged synopsis is not written");
+    assert_eq!(synopsis_patch(&d, "  "), Some(CardPatch { synopsis: Some(None), ..Default::default() }));
+    assert_eq!(remove_patch(&d, &Field::Setting), None, "nothing to take off");
+    assert_eq!(remove_patch(&d, &Field::When), None);
+    assert_eq!(when_patch(&d, None, None), None);
+}
+
+/// The server's copy and a device copy that both start from it (as `local_book`'s).
+fn server_and_device(p: Project) -> (Project, Project) {
+    let mut server = p;
+    let device = Project::load(&server.save()).unwrap();
+    (server, device)
+}
+
+#[test]
+fn a_rescue_carries_card_work_from_both_sides_per_field_and_member() {
+    let mut start = book();
+    set(&mut start, "c1", CardPatch { pov: Some(Some("ines".into())), ..Default::default() });
+    let (mut server, mut device) = server_and_device(start);
+    set(&mut device, "c1", CardPatch { cast_add: vec!["tamsin".into()], ..status("draft") });
+    set(&mut server, "c1", CardPatch { cast_add: vec!["flats".into()], synopsis: Some(Some("Theirs.".into())), ..Default::default() });
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    let d = data(&carried, "c1");
+    assert_eq!(d.pov.as_deref(), Some("ines"));
+    assert_eq!(d.status.as_deref(), Some("draft"));
+    assert_eq!(d.synopsis.as_deref(), Some("Theirs."));
+    let mut cast = d.cast.clone();
+    cast.sort();
+    assert_eq!(cast, vec!["flats", "tamsin"], "both devices' cast members");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_rescue_never_rewrites_a_card_key_this_device_did_not_change() {
+    // The POV note became a scene on the server (moved into the manuscript: a role, so
+    // a card of its own). This device changed only the status. Rewriting the POV now
+    // would name a node the writer saw have a card: refused by card::set here, and by
+    // the server's push check.
+    let mut start = book();
+    set(&mut start, "c1", CardPatch { pov: Some(Some("ines".into())), ..Default::default() });
+    let (mut server, mut device) = server_and_device(start);
+    let m = server.tree().manuscripts()[0].0.clone();
+    apply(&mut server, |p| binder::move_node(p, "ines", &m, 0)).unwrap();
+    assert!(cards::has_card(&server.tree(), "ines"));
+    set(&mut device, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let before = fresh.doc().clone().get_heads();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert!(dropped.is_empty(), "the untouched POV is never part of the carry: {dropped:?}");
+    let d = data(&carried, "c1");
+    assert_eq!(d.status.as_deref(), Some("revised"));
+    assert_eq!(d.pov.as_deref(), Some("ines"), "kept as it was, by id");
+    assert_ne!(carried.doc().clone().get_heads(), before, "the status was written");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_rescue_keeps_the_servers_card_field_when_both_changed_it() {
+    let (mut server, mut device) = server_and_device(book());
+    set(&mut device, "c1", CardPatch { synopsis: Some(Some("Ours.".into())), ..status("draft") });
+    set(&mut server, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    let d = data(&carried, "c1");
+    assert_eq!(d.status.as_deref(), Some("revised"), "theirs on a conflict");
+    assert_eq!(d.synopsis.as_deref(), Some("Ours."), "the rest still lands");
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].contains("status") && dropped[0].contains("Dawn"), "{dropped:?}");
+}
+
+#[test]
+fn a_rescue_leaves_a_refused_nodes_card_as_the_server_has_it() {
+    let (mut server, mut device) = server_and_device(book());
+    set(&mut device, "c1", status("draft"));
+    set(&mut device, "c2", status("idea"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let refused: BTreeSet<String> = std::iter::once("c1".to_string()).collect();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &refused).unwrap();
+    assert_eq!(data(&carried, "c1").status, None);
+    assert_eq!(data(&carried, "c2").status.as_deref(), Some("idea"));
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+}
+
+#[test]
+fn a_legacy_replay_leaves_every_card_key_alone() {
+    // The replay (and the rescue's structure half) writes through the legacy adapter,
+    // which never reads or writes card keys: a card set before survives a rename and
+    // a new chapter, and no change of the replay touches it.
+    let mut p = book();
+    set(
+        &mut p,
+        "c1",
+        CardPatch { pov: Some(Some("ines".into())), cast_add: vec!["tamsin".into()], synopsis: Some(Some("Kept.".into())), ..status("draft") },
+    );
+    let card = data(&p, "c1");
+    let before = legacy_view(&p);
+    let mut after = before.clone();
+    after.chapters[0].1 = "Dawn, renamed".into();
+    after.chapters.push(("c4".into(), "Four".into()));
+    plotweb_crdt::project::apply_legacy_edit(&mut p, &before, &after).unwrap();
+    assert_eq!(data(&p, "c1"), card);
+    assert_eq!(p.tree().record("c1").unwrap().title, "Dawn, renamed");
+}
+
+#[test]
+fn on_a_nested_book_a_rescue_still_carries_the_cards_and_sets_the_structure_work_aside() {
+    // Not flat: "Noon" is a scene inside "Dawn". The legacy half cannot run there, so
+    // this device's structure work is set aside (one line, first); its card work is
+    // carried all the same. A scene made only here, which the server's copy does not
+    // have, is one line for its card, not one per field.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    assert!(cards::has_card(&start.tree(), "c2"));
+    let (mut server, mut device) = server_and_device(start);
+    apply(&mut device, |p| binder::rename(p, "c3", "Dusk, renamed")).unwrap();
+    apply(&mut device, |p| binder::create(p, "c5", "New scene", "c1", 1, binder::NewNode::Section)).unwrap();
+    set(&mut device, "c5", CardPatch { pov: Some(Some("ines".into())), ..status("draft") });
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..status("draft") });
+    set(&mut server, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    let d = data(&carried, "c2");
+    assert_eq!(d.status.as_deref(), Some("draft"), "the card work is carried on a nested book");
+    assert_eq!(d.synopsis.as_deref(), Some("Ours."));
+    assert_eq!(data(&carried, "c1").status.as_deref(), Some("revised"), "the server's own change kept");
+    assert_eq!(carried.tree().record("c3").unwrap().title, "Dusk", "the structure work set aside");
+    assert!(carried.tree().record("c5").is_none());
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert_eq!(dropped[0], crate::local_book::STRUCTURE_SET_ASIDE, "plain words, no refusal text");
+    assert!(dropped[1].contains("New scene") && dropped[1].contains("does not have"), "{dropped:?}");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn on_a_nested_book_card_work_alone_is_carried_without_a_set_aside_line() {
+    // Card fields and the *When* are not structure work: nothing to set aside, nothing said.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..status("draft") });
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(data(&carried, "c2").synopsis.as_deref(), Some("Ours."));
+}
+
+#[test]
+fn a_chapter_nested_here_is_never_trashed_when_the_server_only_changed_a_status() {
+    // The trap: this device made "Noon" a scene in "Dawn"; the server's copy is still flat
+    // and changed only a status. The legacy view of this copy cannot show the scene, so a
+    // diff of legacy views would read it as deleted and trash it. The structure is not
+    // carried; the scene stays where the server has it, live.
+    let (mut server, mut device) = server_and_device(book());
+    apply(&mut device, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    set(&mut server, "c3", status("draft"));
+    assert!(plotweb_crdt::project::check_legacy(&server).is_ok(), "the server's copy is flat");
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    let tree = carried.tree();
+    assert!(tree.root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "c2 is not trashed");
+    let chapters: Vec<String> = legacy_view(&carried).chapters.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(chapters, vec!["c1", "c2", "c3"], "the server's structure, whole");
+    assert_eq!(data(&carried, "c3").status.as_deref(), Some("draft"));
+    assert_eq!(dropped, vec![crate::local_book::STRUCTURE_SET_ASIDE.to_string()], "said once, in plain words");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_card_line_names_the_scene_by_the_servers_title_when_the_rename_was_set_aside() {
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    apply(&mut device, |p| binder::rename(p, "c2", "Noon, renamed")).unwrap();
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..Default::default() });
+    set(&mut server, "c2", CardPatch { synopsis: Some(Some("Theirs.".into())), ..Default::default() });
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(carried.tree().record("c2").unwrap().title, "Noon", "the rename was set aside");
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert_eq!(dropped[0], crate::local_book::STRUCTURE_SET_ASIDE);
+    assert!(dropped[1].contains("\"Noon\"") && !dropped[1].contains("renamed"), "{dropped:?}");
+}
+
+#[test]
+fn on_a_nested_book_a_notes_when_is_structure_work_and_is_said_set_aside() {
+    // carry_cards carries a When only on a node with a card: a note's dated here is
+    // structure work, set aside with the rest on a nested book, and said.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    let span = TimeSpan {
+        start: plotweb_common::TimePoint::base_unit(1204),
+        end: None,
+        approximate: false,
+        open_ended: false,
+    };
+    let facets = FacetPatch { span: Some(Some(span)), ..Default::default() };
+    apply(&mut device, |p| native::update_note(p, "flats", NoteEdit { facets, ..Default::default() })).unwrap();
+    set(&mut server, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(dropped, vec![crate::local_book::STRUCTURE_SET_ASIDE.to_string()]);
+    assert_eq!(carried.tree().record("flats").unwrap().facets.span, None, "kept only in the rescued copy");
+}
+
+#[test]
+fn a_synopsis_over_the_limit_keeps_its_first_two_thousand_characters() {
+    let long = "é".repeat(cards::MAX_SYNOPSIS_CHARS + 5);
+    let (cut, was_cut) = cap_synopsis(&long);
+    assert!(was_cut);
+    assert_eq!(cut.chars().count(), cards::MAX_SYNOPSIS_CHARS);
+    assert_eq!(cap_synopsis("Short."), ("Short.".to_string(), false));
+    let d = data(&book(), "c1");
+    let patch = synopsis_patch(&d, &long).unwrap();
+    assert_eq!(patch.synopsis, Some(Some(cut)), "never the whole (refused) text");
+}
+
+#[test]
+fn a_card_refusal_is_said_in_its_own_words() {
+    for why in [card_op::NOT_A_NOTE, card_op::UNKNOWN_STATUS, card_op::BAD_RELATIVE, card_op::SYNOPSIS_TOO_LONG] {
+        assert!(refusal_text(why).is_some(), "{why}");
+    }
+    assert_eq!(refusal_text("something else"), None);
+}
+
+#[test]
+fn a_trashed_pov_is_named_in_the_trash_in_the_binder_and_the_outline() {
+    let mut p = book();
+    set(&mut p, "c1", CardPatch { pov: Some(Some("ines".into())), ..Default::default() });
+    apply(&mut p, |p| binder::delete(p, "ines")).unwrap();
+    let view = binder_model::build("b", &p);
+    let row = view.rows.iter().find(|r| r.id == "c1").unwrap();
+    assert_eq!(row.pov.as_deref(), Some("Ines Varga (in the trash)"));
+    assert!(row.tip().contains("Ines Varga (in the trash)"), "{}", row.tip());
+    let m = p.tree().manuscripts()[0].0.clone();
+    let tile = binder_model::outline(&p, &m)
+        .into_iter()
+        .find_map(|i| match i {
+            OutlineItem::Cards(tiles) => tiles.into_iter().find(|t| t.id == "c1"),
+            OutlineItem::Heading(t) if t.id == "c1" => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tile.pov.as_deref(), Some("Ines Varga (in the trash)"));
+}
+
+#[test]
+fn escape_puts_back_only_over_what_this_field_wrote() {
+    let card = |synopsis: Option<&str>, also: &[&str]| CardData {
+        synopsis: synopsis.map(str::to_string),
+        also: also.iter().map(|s| s.to_string()).collect(),
+        live: true,
+        ..Default::default()
+    };
+    let mine = Some("A first try.".to_string());
+    // A pause saved "A first try."; Escape puts back what the field opened with.
+    let patch = escape_patch(&card(Some("A first try."), &[]), "Was.", Some(&mine)).unwrap();
+    assert_eq!(patch.synopsis, Some(Some("Was.".into())));
+    // Opened empty: putting back means taking the synopsis off.
+    let patch = escape_patch(&card(Some("A first try."), &[]), "", Some(&mine)).unwrap();
+    assert_eq!(patch.synopsis, Some(None));
+    // Nothing written by this field: nothing to undo.
+    assert_eq!(escape_patch(&card(Some("Was."), &[]), "Was.", None), None);
+    // Another device's text arrived while the field was open: left as it is.
+    assert_eq!(escape_patch(&card(Some("From the other device."), &[]), "Was.", Some(&mine)), None);
+    // A conflict is open (this field's text is one side of it): not settled by Escape.
+    assert_eq!(escape_patch(&card(Some("A first try."), &["Theirs."]), "Was.", Some(&mine)), None);
+}
+
+#[test]
+fn a_pause_never_saves_while_a_conflict_is_shown() {
+    assert!(pause_saves(&CardData { synopsis: Some("Mine.".into()), live: true, ..Default::default() }));
+    let conflict = CardData { synopsis: Some("Mine.".into()), also: vec!["Theirs.".into()], live: true, ..Default::default() };
+    assert!(!pause_saves(&conflict));
+}

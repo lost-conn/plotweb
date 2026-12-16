@@ -26,6 +26,7 @@ mod modals;
 mod notes_filter;
 mod panes;
 mod plain_list;
+mod scene_card;
 pub(crate) mod sigils;
 mod spine_layout;
 mod stall;
@@ -1150,7 +1151,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         // of the logic.
         panes::note_editor::close_sigil_menu(state);
         flush_pending_edits();
-        active_pane.set(state.note_return.get());
+        // Back to where the note was opened from; a scene a card chip left, at the
+        // scroll place it was left at (P8b).
+        scene_card::go_back(state, store);
     };
 
     let go_back_to_chapters = move || {

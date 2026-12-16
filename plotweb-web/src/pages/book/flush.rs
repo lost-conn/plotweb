@@ -131,6 +131,7 @@ pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppSt
 /// Call this from *every* exit, before the pane changes. Safe to call when nothing is
 /// pending or no editor is open — it no-ops.
 pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
+    super::scene_card::flush_synopsis(state, store);
     flush_chapter_title(state, store);
     match state.active_pane.get() {
         BookPane::Editor(id) => flush_chapter(state, store, id),
@@ -141,12 +142,14 @@ pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppSt
 
 /// The page is going away or out of sight (`pagehide`, or `visibilitychange` to hidden):
 /// write what is waiting for the project now, while the page can still issue writes. Only
-/// the structure's own writes (a chapter title, the open note's save): a chapter's prose is
+/// the structure's own writes (a chapter title, the open note's save, a synopsis being typed): a chapter's prose is
 /// in its document already, and its save on the debounce stays where it is. The note's save
 /// is kept in `localStorage` in the same moment (`local_project::keep_until_stored`): an
 /// IndexedDB write issued here does not survive the page going.
 pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
     flush_chapter_title(state, store);
+    // A synopsis being typed is saved too; its field stays open for the author's return.
+    super::scene_card::save_synopsis_now(state, store);
     if let BookPane::NoteEditor(id) = state.active_pane.get() {
         flush_note(state, id);
     }

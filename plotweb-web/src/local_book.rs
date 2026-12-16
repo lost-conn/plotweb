@@ -302,7 +302,8 @@ thread_local! {
         RefCell::new(HashMap::new());
     /// Per project: the nodes a 409 rescue of this tab left out (what the server's refusal
     /// named). A stored copy's work built on a left-out change is carried over leaving out
-    /// these ([`carry_stored`]). Absent when the copy was set aside whole.
+    /// these ([`carry_stored`]). Absent when the copy was set aside whole, or its
+    /// structure work was ([`StructureCarry::SetAside`]).
     static SET_ASIDE_NODES: RefCell<HashMap<String, std::collections::BTreeSet<String>>> =
         RefCell::new(HashMap::new());
 }
@@ -509,22 +510,27 @@ fn merge_into_open(
 /// A stored copy holds changes a 409 rescue of this tab left out, and other work built on
 /// them (another tab merged this tab's refused change before the refusal, then went on
 /// editing: every later change of that tab descends from it, so [`merge_stored`] cannot take
-/// it). Carry that work over the way the rescue carried this tab's own: a three-way
-/// [`rescue_onto`] from the state both copies share, leaving out only the nodes the refusal
-/// named (and genuine conflicts). `false` when there is nothing to carry it by: the refusal
-/// set the copy aside whole (no nodes named), or the rescue cannot be made: either copy, or
-/// the state they share, is not flat (a diff of legacy views would read a nested node as
-/// deleted). So for a binder book with scenes, or another tab that nested something, this
-/// never carries: the stored copy is kept aside and announced, and that is all.
+/// it). Carry that work over the way the rescue carried this tab's own: [`rescue`] from the
+/// state both copies share, leaving out only the nodes the refusal named (and genuine
+/// conflicts). `false` when nothing is carried: the refusal set the copy aside whole or
+/// set its structure work aside (no nodes recorded), the copies share no history, the
+/// structure cannot be carried ([`StructureCarry::SetAside`]: either copy, or the state
+/// they share, is not flat, since a diff of legacy views would read a nested node as
+/// deleted, or the legacy edit is refused), or there is nothing to write. So for a binder
+/// book with scenes, or another tab that nested something, this never carries: the stored
+/// copy is kept aside and announced, and that is all.
 ///
-/// Limits, by design. It carries only what the legacy view shows (titles, order, notes and
-/// their tree, facets, book settings): a binder-only change (role, excluded, numbering,
-/// levels) or a card key of the other tab's is only in the kept copy, which the
-/// announcement says. It never writes card keys. A node the other tab created is created
-/// again here under the same id, so if that tab is still open, its copy holds two
-/// conflicting objects for the node until its own 409 rescue replaces its copy (it holds
-/// the refused change too), and each publish of this tab meanwhile may keep another copy
-/// of its newer work aside.
+/// When it carries, it carries the other tab's scene cards too, as the rescue carries
+/// this tab's (P8b): per node and field over the shared state, never a key the other tab
+/// did not change; a field this tab changed too keeps this tab's, with a line.
+///
+/// Limits, by design. The structure half carries only what the legacy view shows (titles,
+/// order, notes and their tree, facets, book settings): a binder-only change (role,
+/// excluded, numbering, levels) of the other tab's is only in the kept copy, which the
+/// announcement says. A node the other tab created is created again here under the same
+/// id, so if that tab is still open, its copy holds two conflicting objects for the node
+/// until its own 409 rescue replaces its copy (it holds the refused change too), and each
+/// publish of this tab meanwhile may keep another copy of its newer work aside.
 ///
 /// [`merge_stored`]: crate::stored_merge::merge_stored
 fn carry_stored(label: &str, project: &mut Project, theirs: &mut AutoCommit, decided: &Decided) -> bool {
@@ -534,9 +540,13 @@ fn carry_stored(label: &str, project: &mut Project, theirs: &mut AutoCommit, dec
     let carried = Project::load(&theirs.save())
         .map_err(|e| e.to_string())
         .and_then(|stored| Project::load(&project.save()).map_err(|e| e.to_string()).map(|open| (stored, open)))
-        .and_then(|(stored, open)| rescue_onto(&stored, open, &nodes));
+        .and_then(|(stored, open)| rescue(&stored, open, &nodes));
     match carried {
-        Ok((mut carried, dropped)) => {
+        Ok(Rescue { structure: StructureCarry::SetAside, .. }) => {
+            log::info!("local-first: {label}: another tab's stored work not carried over: its structure cannot be");
+            false
+        }
+        Ok(Rescue { project: mut carried, dropped, structure: StructureCarry::Carried }) => {
             if project.doc_mut().get_heads() == carried.doc_mut().get_heads() {
                 return false;
             }
@@ -1100,7 +1110,7 @@ pub(crate) fn persist_project(book_id: &str) {
 
 /// Replace the open project with the server's canonical copy (a 409: the server
 /// refused what this device pushed, or the histories are unrelated), then carry this
-/// device's own structure work onto it again ([`rescue_onto`]): only what conflicts, or
+/// device's own structure work onto it again ([`rescue`]): only what conflicts, or
 /// what the server named in its refusal (`reason`), is left out, and the notice lists
 /// it. This device's whole copy is kept as a rescued copy first, unless it adds nothing.
 pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) -> bool {
@@ -1136,7 +1146,7 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
             let rescued = match &refused {
                 Some(refused) => Project::load(bytes)
                     .map_err(|e| e.to_string())
-                    .and_then(|copy| rescue_onto(project, copy, refused)),
+                    .and_then(|copy| rescue(project, copy, refused)),
                 None => Err(format!("refused {MAX_RESCUES} times this session")),
             };
             // What a later publish may carry over from another tab's stored copy, leaving
@@ -1146,7 +1156,7 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                 // This refusal's nodes only: an earlier round's were left out then, and what
                 // was done with them since is ordinary work again.
                 match (&refused, &rescued) {
-                    (Some(refused), Ok(_)) => {
+                    (Some(refused), Ok(Rescue { structure: StructureCarry::Carried, .. })) => {
                         map.insert(doc_id.clone(), refused.clone());
                     }
                     _ => {
@@ -1155,7 +1165,7 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                 }
             });
             match rescued {
-                Ok((carried, dropped)) => {
+                Ok(Rescue { project: carried, dropped, .. }) => {
                     log::info!(
                         "local-first: {doc_id}: refused; carried this device's work onto the \
                          server's copy ({} item(s) left out)",
@@ -1165,16 +1175,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                         log::info!("local-first: {doc_id}: left out: {d}");
                     }
                     *project = carried;
-                    if let Some(first) = dropped.first() {
-                        let more = match dropped.len() {
-                            1 => String::new(),
-                            n => format!(" (and {} more)", n - 1),
-                        };
-                        notice(format!(
-                            "Some changes to this project's chapters or notes could not be synced and \
-                             were left out: {first}{more}. Everything else was kept, and this \
-                             device keeps a copy of how it was."
-                        ));
+                    if let Some(text) = rescue_notice(&dropped) {
+                        notice(text);
                     }
                 }
                 Err(why) => {
@@ -1207,6 +1209,24 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
         crate::replay::project_replaced(book_id);
     }
     installed
+}
+
+/// The notice after a 409 rescue that left `dropped` out (none when it left nothing out).
+/// When all it left out is the structure work it set aside, that line says everything
+/// (what was kept, and the copy) on its own.
+fn rescue_notice(dropped: &[String]) -> Option<String> {
+    let first = dropped.first()?;
+    if dropped.len() == 1 && first == STRUCTURE_SET_ASIDE {
+        return Some(format!("Some changes to this project's chapters or notes could not be synced and were left out: {first}."));
+    }
+    let more = match dropped.len() {
+        1 => String::new(),
+        n => format!(" (and {} more)", n - 1),
+    };
+    Some(format!(
+        "Some changes to this project's chapters or notes could not be synced and were left out: \
+         {first}{more}. Everything else was kept, and this device keeps a copy of how it was."
+    ))
 }
 
 /// How many refusals of one book's project this session carries work over from (each
@@ -1257,49 +1277,148 @@ fn shared_heads(ours: &AutoCommit, canonical: &AutoCommit) -> Vec<automerge::Cha
     heads
 }
 
-/// This device's structure work carried onto the server's copy after a refusal: a
+/// [`rescue`] as a tuple, for the tests.
+#[cfg(test)]
+pub(crate) fn rescue_onto(
+    ours: &Project,
+    fresh: Project,
+    refused: &std::collections::BTreeSet<String>,
+) -> Result<(Project, Vec<String>), String> {
+    rescue(ours, fresh, refused).map(|r| (r.project, r.dropped))
+}
+
+/// What [`rescue`] made.
+pub(crate) struct Rescue {
+    pub(crate) project: Project,
+    /// What was left out, one plain line each.
+    pub(crate) dropped: Vec<String>,
+    pub(crate) structure: StructureCarry,
+}
+
+/// What became of the structure half of a [`rescue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StructureCarry {
+    /// Carried (or there was nothing to carry).
+    Carried,
+    /// Not made: the server's structure is kept whole.
+    SetAside,
+}
+
+/// The line for structure work a rescue set aside: plain words, never the refusal's own
+/// text (which is logged).
+pub(crate) const STRUCTURE_SET_ASIDE: &str =
+    "the changes made here to the chapters and notes (they could not be combined with the server's copy; this device keeps a copy of them)";
+
+/// This device's work carried onto the server's copy after a refusal: its structure, as a
 /// three-way [`plotweb_crdt::project::replay_plan`] of the two copies' legacy views over
 /// the state they last shared (what the server acknowledged), delivered as one legacy
-/// edit on `fresh`. Left out, each with one plain line: what changed on both sides
-/// (theirs kept), what the server's refusal named (`refused`: theirs kept), and a re-add
-/// of a node `fresh` already has, live or in its trash (never brought back from it).
+/// edit on `fresh`; then its scene cards (`scene_card_model::carry_cards`, P8b), per node
+/// and field, never a key this device did not change. Left out, each with one plain
+/// line: what changed on both sides (theirs kept), what the server's refusal named
+/// (`refused`: theirs kept), and a re-add of a node `fresh` already has, live or in its
+/// trash (never brought back from it).
 ///
-/// `Err` when the copies share no history (nothing to diff against), when `ours` or the
-/// state they share is not flat, or when the edit cannot be made: the caller then sets
-/// the whole copy aside, as before.
+/// The structure half needs all three flat (`ours`, the state they share, and `fresh`),
+/// because the plan is a diff of legacy views: a node the legacy view cannot show (a
+/// chapter made a scene, a note moved into the manuscript, anything nested) is simply
+/// absent from it, and a diff reads that absence as a deletion. Carried onto a flat copy
+/// it would trash the node, and that would be sent. So when any of them is not flat, or
+/// the legacy edit is refused, `fresh` keeps the server's structure whole
+/// ([`StructureCarry::SetAside`]), and one plain line says this device's structure work
+/// was set aside, if it has any beyond the shared state (the caller keeps its whole copy
+/// as a rescued copy). The cards are carried all the same: they need no flatness.
 ///
-/// Flat on both sides, because the plan is a diff of legacy views: a node the legacy view
-/// cannot show (a chapter made a scene, a note moved into the manuscript, anything nested)
-/// is simply absent from it, and a diff reads that absence as a deletion. Carried onto a
-/// flat copy it would trash the node, and that would be sent.
-pub(crate) fn rescue_onto(
+/// That includes a server copy that is not flat while this device's is: the structure
+/// work is set aside then too, by design (it is announced and kept, never lost), rather
+/// than diffing legacy views of a copy that cannot show all of its nodes.
+///
+/// `Err` only when the copies share no history (nothing to diff against) or a copy does
+/// not read: the caller then sets the whole copy aside, as before.
+pub(crate) fn rescue(
     ours: &Project,
     mut fresh: Project,
     refused: &std::collections::BTreeSet<String>,
-) -> Result<(Project, Vec<String>), String> {
+) -> Result<Rescue, String> {
     let shared = shared_heads(ours.doc(), fresh.doc());
     if shared.is_empty() {
         return Err("this device's copy shares no history with the server's".into());
     }
-    if let Err(why) = plotweb_crdt::project::check_legacy(ours) {
-        return Err(format!("the copy to carry from is not flat ({why:?})"));
-    }
     let mut ours_doc = ours.doc().clone();
     let mut base_doc = ours_doc.fork_at(&shared).map_err(|e| format!("fork at the shared state: {e}"))?;
-    let base = Project::load(&base_doc.save()).map_err(|e| format!("the shared state does not read: {e}"))?;
-    if let Err(why) = plotweb_crdt::project::check_legacy(&base) {
-        return Err(format!("the state both copies share is not flat ({why:?})"));
+    let base_project =
+        Project::load(&base_doc.save()).map_err(|e| format!("the shared state does not read: {e}"))?;
+    let flat = plotweb_crdt::project::check_legacy(ours)
+        .map_err(|why| format!("the copy carried from: {why}"))
+        .and_then(|()| {
+            plotweb_crdt::project::check_legacy(&base_project).map_err(|why| format!("the state both copies share: {why}"))
+        })
+        .and_then(|()| plotweb_crdt::project::check_legacy(&fresh).map_err(|why| format!("the server's copy: {why}")));
+    let mut dropped = Vec::new();
+    let refusal = match flat {
+        Err(why) => Some(why),
+        Ok(()) => {
+            let base = legacy_view(&base_project);
+            let theirs = legacy_view(&fresh);
+            let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
+            dropped = std::mem::take(&mut plan.conflicts);
+            dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
+            dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
+            if plan.after == theirs {
+                None
+            } else {
+                let before = fresh.save();
+                match apply_legacy_edit(&mut fresh, &theirs, &plan.after) {
+                    Ok(_) => None,
+                    Err(e) => {
+                        fresh = Project::load(&before)
+                            .map_err(|e| format!("the server's copy does not read again: {e}"))?;
+                        Some(format!("the legacy edit: {e}"))
+                    }
+                }
+            }
+        }
+    };
+    let structure = match refusal {
+        None => StructureCarry::Carried,
+        Some(why) => {
+            log::info!("local-first: rescue: structure work set aside ({why})");
+            // What the plan had left out goes with the rest: none of it was made.
+            dropped.clear();
+            if structure_moved(&base_project, ours) {
+                dropped.push(STRUCTURE_SET_ASIDE.to_string());
+            }
+            StructureCarry::SetAside
+        }
+    };
+    // Scene cards (P8b), which the legacy view does not carry: per node and field, and
+    // never a key this device did not change.
+    dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
+    Ok(Rescue { project: fresh, dropped, structure })
+}
+
+/// Whether `ours` holds structure work over `base`: anything in its tree (placement,
+/// titles, bodies, roles, facets) or its metadata other than what [`rescue`] carries on
+/// its own, the card and its *When* of a node with a card (`carry_cards` carries
+/// nothing else: a note's or a role-less excluded node's *When* is structure work).
+fn structure_moved(base: &Project, ours: &Project) -> bool {
+    type Shape = (std::collections::BTreeMap<String, plotweb_common::tree::Placed>, plotweb_crdt::project::ProjectMeta);
+    fn shape(p: &Project) -> Shape {
+        let tree = p.tree();
+        let nodes = tree
+            .nodes()
+            .map(|placed| {
+                let mut placed = placed.clone();
+                if plotweb_common::tree::cards::has_card(&tree, placed.record.id.as_str()) {
+                    placed.record.card = Default::default();
+                    placed.record.facets.span = None;
+                    placed.record.facets.relative = None;
+                }
+                (placed.record.id.to_string(), placed)
+            })
+            .collect();
+        (nodes, p.meta())
     }
-    let base = legacy_view(&base);
-    let theirs = legacy_view(&fresh);
-    let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
-    let mut dropped = std::mem::take(&mut plan.conflicts);
-    dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
-    dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
-    if plan.after != theirs {
-        apply_legacy_edit(&mut fresh, &theirs, &plan.after).map_err(|e| e.to_string())?;
-    }
-    Ok((fresh, dropped))
+    shape(base) != shape(ours)
 }
 
 /// Put back the server's version of every node it refused (`refused`) in `after`: a
@@ -3983,10 +4102,22 @@ mod tests {
         assert_eq!(rescued(&store, "project:b"), 2, "A's copy and B's copy");
     }
 
-    /// The carry brings only what the legacy view shows: a scene card the other tab set
-    /// stays in its kept copy, and no card key is written here.
     #[test]
-    fn a_carry_writes_no_card_keys() {
+    fn a_rescue_that_only_set_the_structure_aside_says_it_once() {
+        assert_eq!(rescue_notice(&[]), None);
+        let only = rescue_notice(&[STRUCTURE_SET_ASIDE.to_string()]).unwrap();
+        assert!(only.ends_with(&format!("{STRUCTURE_SET_ASIDE}.")), "{only}");
+        assert!(!only.contains("Everything else was kept"), "{only}");
+        let more = rescue_notice(&[STRUCTURE_SET_ASIDE.to_string(), "a card field".to_string()]).unwrap();
+        assert!(more.contains("(and 1 more)") && more.contains("Everything else was kept"), "{more}");
+    }
+
+    /// The carry brings the other tab's card work as the 409 rescue brings this tab's
+    /// (P8b): the one card key it changed (c1's synopsis) is written here, and no other
+    /// card key on any node; the kept copy is still kept. (Before P8b met #117 this test
+    /// asserted the opposite, that no card key is written at all.)
+    #[test]
+    fn a_carry_writes_only_the_card_keys_the_other_tab_changed() {
         use plotweb_crdt::project::{card, native};
         let (open, store) = after_a_refused_change(|b| {
             native::apply(b, |p| native::rename_chapter(p, "c1", "B after the merge")).unwrap();
@@ -3997,18 +4128,37 @@ mod tests {
             assert_eq!(b.tree().record("c1").unwrap().card.synopsis.as_deref(), Some("B's synopsis"));
         });
         assert_eq!(legacy_view(&open).chapters[0].1, "B after the merge", "the rename is carried");
-        assert_eq!(open.tree().record("c1").unwrap().card.synopsis, None, "the card is not");
+        assert_eq!(open.tree().record("c1").unwrap().card.synopsis.as_deref(), Some("B's synopsis"), "so is the card field");
         let doc = open.doc();
         let (_, nodes) = doc.get(ROOT, "nodes").unwrap().unwrap();
         for id in doc.keys(&nodes).collect::<Vec<_>>() {
             let (_, node) = doc.get(&nodes, id.as_str()).unwrap().unwrap();
             let keys: Vec<String> = doc.keys(&node).collect();
-            assert!(
-                !keys.iter().any(|k| ["pov", "setting", "status", "synopsis"].contains(&k.as_str()) || k.starts_with("cast:")),
-                "node {id} has a card key: {keys:?}"
-            );
+            let card: Vec<&String> = keys
+                .iter()
+                .filter(|k| ["pov", "setting", "status", "synopsis", "synopsis_also"].contains(&k.as_str()) || k.starts_with("cast:"))
+                .collect();
+            let expected: Vec<&str> = if id == "c1" { vec!["synopsis"] } else { vec![] };
+            assert_eq!(card, expected, "node {id}'s card keys");
         }
-        assert_eq!(rescued(&store, "project:b"), 1, "B's copy, card and all, is kept");
+        assert_eq!(rescued(&store, "project:b"), 1, "B's copy is kept, as before");
+    }
+
+    /// A stored copy whose structure cannot be carried (the other tab nested a chapter) is
+    /// not carried at all, its card neither: kept aside and announced, as #117 has it.
+    #[test]
+    fn a_stored_copy_with_a_nested_chapter_carries_nothing_not_even_its_card() {
+        use plotweb_crdt::project::{binder, card, native};
+        let (open, store) = after_a_refused_change(|b| {
+            native::apply(b, |p| {
+                card::set(p, "c1", card::CardPatch { synopsis: Some(Some("B's synopsis".into())), ..Default::default() })
+            })
+            .unwrap();
+            native::apply(b, |p| binder::move_node(p, "c2", "c1", 0).map(|_| ())).unwrap();
+        });
+        assert_eq!(open.tree().record("c1").unwrap().card.synopsis, None, "the card is not carried");
+        assert!(open.tree().root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "c2 is live");
+        assert_eq!(rescued(&store, "project:b"), 1, "B's copy is kept aside");
     }
 
     /// The open tab's copy after a stored copy built on a refused change is published into
@@ -4070,8 +4220,9 @@ mod tests {
     }
 
     /// The 409 rescue itself: this device nested a chapter, the server refused the push.
-    /// Its work cannot be carried by legacy views (the scene would read as deleted), so the
-    /// server's copy is taken whole and this device's copy kept.
+    /// Its structure work cannot be carried by legacy views (the scene would read as
+    /// deleted), so the server's structure is taken whole, this device's copy kept, and
+    /// only its cards (none here) carried.
     #[test]
     fn a_409_after_nesting_takes_the_servers_copy_and_keeps_this_one() {
         use plotweb_crdt::project::{binder, native};
@@ -4094,7 +4245,8 @@ mod tests {
         assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()], "c2 is not trashed");
         assert!(open.tree().root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT));
         assert_eq!(rescued(&store, "project:b"), 1, "this device's nested copy is kept");
-        assert!(SET_ASIDE_NODES.with(|n| n.borrow().get("project:b").is_none()), "set aside whole");
+        // Its structure work set aside: nothing is carried from a stored copy after it.
+        assert!(SET_ASIDE_NODES.with(|n| n.borrow().get("project:b").is_none()), "structure set aside");
     }
 
     /// Natively a replacement's publish (and its keep, which asks the open book for the

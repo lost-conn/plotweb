@@ -73,7 +73,11 @@ pub(crate) fn edit<T>(book_id: &str, op: impl FnOnce(&mut Project) -> Result<T, 
             log::warn!("local-first project: edit not made: {why}");
             // Taking the role off a part that counts (the row changed under the menu):
             // said in its own words (P7c review).
-            if let Some(text) = crate::binder_model::op_refusal_text(&why) {
+            // A card write's refusal too (P8b): a target that is not a note, a status
+            // no longer in the list, a time placed against nothing it can be.
+            if let Some(text) =
+                crate::binder_model::op_refusal_text(&why).or_else(|| crate::scene_card_model::refusal_text(&why))
+            {
                 local_book::notice(text);
             }
             None
@@ -819,6 +823,44 @@ pub(crate) fn give_text(book_id: &str, id: &str) -> Option<String> {
     // Not `born_here`: another device may name the same document concurrently (that is
     // the point of one name), so this copy is not the only one there will be.
     edit(book_id, |p| native::ensure_body(p, id))
+}
+
+// ── Scene cards (P8b) ─────────────────────────────────────────────────────────
+
+/// Edit node `id`'s scene card: one `plotweb_crdt::project::card::set` in one native
+/// change, on this device's copy (no REST write: sync carries it). The caller passes
+/// only what changed (`crate::scene_card_model`'s patch builders). A refusal writes
+/// nothing and is said as every structure refusal is ([`edit`]).
+pub(crate) fn set_card(book_id: &str, id: &str, patch: plotweb_crdt::project::card::CardPatch) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::card::set(p, id, patch)).is_some()
+}
+
+/// A new entity note titled `title` at the end of the notes (as `$` makes one), named
+/// in scene `id`'s card `field` in the same change. Its id, if made.
+pub(crate) fn set_card_to_new_note(
+    book_id: &str,
+    id: &str,
+    field: &crate::scene_card_model::Field,
+    title: &str,
+) -> Option<String> {
+    let note = uuid::Uuid::new_v4().to_string();
+    edit(book_id, |p| {
+        native::create_note(p, &note, title, None, None, None)?;
+        let facets = FacetPatch { is_entity: Some(true), ..Default::default() };
+        native::update_note(p, &note, NoteEdit { facets, ..Default::default() })?;
+        let have = crate::scene_card_model::CardData {
+            cast: match field {
+                crate::scene_card_model::Field::Cast(Some(old)) => vec![old.clone()],
+                _ => Vec::new(),
+            },
+            ..Default::default()
+        };
+        let patch = crate::scene_card_model::pick_patch(&have, field, &note)
+            .ok_or_else(|| NativeError::Refused("nothing to name".into()))?;
+        plotweb_crdt::project::card::set(p, id, patch)
+    })?;
+    born_here(format!("note:{note}"));
+    Some(note)
 }
 
 // ── Titles ───────────────────────────────────────────────────────────────────

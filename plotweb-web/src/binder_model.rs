@@ -84,6 +84,30 @@ pub struct BinderRow {
     /// Its role is the stack's last level, reached by nesting deeper than the stack
     /// goes (Q1: shown, not silently surprising).
     pub beyond_stack: bool,
+    /// Its scene card's status (P8b, Q6 (a)): the dot before the word count.
+    pub status: Option<crate::scene_card_model::StatusView>,
+    /// Its scene card's POV, by title (the row's tooltip).
+    pub pov: Option<String>,
+}
+
+impl BinderRow {
+    /// The row's tooltip: its role (and why, beyond the stack), then the card's status
+    /// and POV (Q6 (a)).
+    pub fn tip(&self) -> String {
+        let role = match (&self.role, self.beyond_stack) {
+            (Some(role), true) => format!(
+                "{role}: nested deeper than the level stack goes, so it takes its last level. Set the levels in the manuscript view."
+            ),
+            (Some(role), false) => role.clone(),
+            (None, _) => String::new(),
+        };
+        let card = crate::scene_card_model::row_tip(self.status.as_ref(), self.pov.as_deref());
+        match (role.is_empty(), card.is_empty()) {
+            (_, true) => role,
+            (true, false) => card,
+            (false, false) => format!("{role} \u{b7} {card}"),
+        }
+    }
 }
 
 /// Everything the binder renders.
@@ -99,6 +123,12 @@ pub struct BinderView {
     pub trash_count: usize,
     /// How many live notes the notes root holds (top level).
     pub notes_count: usize,
+    /// Every scene card (P8b), by node id, trashed nodes' too.
+    pub cards: BTreeMap<String, crate::scene_card_model::CardData>,
+    /// What each node a card names is now (live, in the trash, missing).
+    pub named: BTreeMap<String, crate::scene_card_model::Named>,
+    /// The project's status list (`meta.statuses`, or the starting one).
+    pub statuses: Vec<plotweb_common::tree::cards::Status>,
 }
 
 impl BinderView {
@@ -139,6 +169,8 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     let tree = project.tree();
     let metas = project.manuscripts();
     let mut view = BinderView { book_id: book_id.to_string(), ..Default::default() };
+    (view.cards, view.named) = crate::scene_card_model::collect(&tree);
+    view.statuses = project.statuses();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
         let numerals = binder::numerals(&tree, root.as_str(), &meta);
@@ -146,6 +178,7 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         let deepest = meta.levels.last().cloned();
         let ctx = Ctx {
             tree: &tree,
+            statuses: &view.statuses,
             area: Area::Manuscript(root.0.clone()),
             numerals: &numerals,
             hide_numeral_of: if deepest_hidden { deepest } else { None },
@@ -160,7 +193,8 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         view.manuscripts.push((root.0.clone(), meta));
     }
     let none = BTreeMap::new();
-    let ctx = Ctx { tree: &tree, area: Area::Notes, numerals: &none, hide_numeral_of: None, levels: Vec::new() };
+    let statuses = view.statuses.clone();
+    let ctx = Ctx { tree: &tree, statuses: &statuses, area: Area::Notes, numerals: &none, hide_numeral_of: None, levels: Vec::new() };
     for note in tree.top_notes() {
         push(&ctx, note, 0, &mut view.rows);
     }
@@ -179,6 +213,7 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
 #[derive(Clone)]
 struct Ctx<'a> {
     tree: &'a Tree,
+    statuses: &'a [plotweb_common::tree::cards::Status],
     area: Area,
     numerals: &'a BTreeMap<NodeId, u32>,
     hide_numeral_of: Option<String>,
@@ -214,6 +249,7 @@ fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
         Vec::new()
     };
     let tree_depth = tree.depth(id.as_str()).unwrap_or(0);
+    let card = plotweb_common::tree::cards::has_card(tree, id.as_str()).then_some(&record.card);
     let beyond_stack = in_manuscript
         && !is_root
         && !ctx.levels.is_empty()
@@ -240,6 +276,10 @@ fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
         opens: opens_of(tree, id.as_str()).unwrap_or(Opens::Note),
         counted,
         beyond_stack,
+        status: card
+            .and_then(|c| c.status.as_deref())
+            .map(|k| crate::scene_card_model::status_view(ctx.statuses, k)),
+        pov: card.and_then(|c| c.pov.as_ref()).map(|p| crate::scene_card_model::target_name(tree, p.as_str())),
     })
 }
 
@@ -258,6 +298,102 @@ fn collect_counted(tree: &Tree, id: &NodeId, out: &mut Vec<String>) {
 /// The sum of `docs`' counts in `counts`.
 pub fn words_of(docs: &[String], counts: &HashMap<String, u64>) -> u64 {
     docs.iter().filter_map(|d| counts.get(d)).sum()
+}
+
+// ── The manuscript view's outline (P8b) ──────────────────────────────────────
+
+/// One item of the manuscript view's outline (§1.2; the mockup's `outline()`): a node
+/// that holds others is a heading, and the nodes that hold nothing are cards, those
+/// side by side grouped into one row of cards.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutlineItem {
+    Heading(Tile),
+    Cards(Vec<Tile>),
+}
+
+/// A section in the outline: what its heading or card shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub id: String,
+    /// Nesting below the manuscript root (1 for the top level).
+    pub depth: usize,
+    pub numeral: Option<u32>,
+    pub role: Option<String>,
+    pub title: String,
+    /// The card's synopsis, else "" (a card), or "3 items" for a heading.
+    pub line: String,
+    /// The card's POV, by title.
+    pub pov: Option<String>,
+    pub status: Option<crate::scene_card_model::StatusView>,
+    /// The bodies its word count adds up (none when it is not counted).
+    pub counted: Vec<String>,
+    /// Inside the manuscript but not counted (excluded, or under an excluded node).
+    pub dimmed: bool,
+    pub opens: Opens,
+}
+
+/// The outline of manuscript `root` of `project`: every section, collapsed rows
+/// included, in binder order. Numerals are the binder's.
+pub fn outline(project: &Project, root: &str) -> Vec<OutlineItem> {
+    let tree = project.tree();
+    let meta = project.manuscripts().get(root).cloned().unwrap_or_default();
+    let numerals = binder::numerals(&tree, root, &meta);
+    let hide = (meta.levels.len() > 1).then(|| meta.levels.last().cloned()).flatten();
+    let statuses = project.statuses();
+    let mut out = Vec::new();
+    outline_walk(&tree, root, 1, &numerals, hide.as_deref(), &statuses, &mut out);
+    out
+}
+
+fn outline_walk(
+    tree: &Tree,
+    id: &str,
+    depth: usize,
+    numerals: &BTreeMap<NodeId, u32>,
+    hide: Option<&str>,
+    statuses: &[plotweb_common::tree::cards::Status],
+    out: &mut Vec<OutlineItem>,
+) {
+    for child in tree.children(id) {
+        let Some(record) = tree.record(child.as_str()) else { continue };
+        let kids = tree.children(child.as_str()).len();
+        let role = record.role.as_ref().map(|r| r.0.clone());
+        let included = tree.included(child.as_str());
+        let card = plotweb_common::tree::cards::has_card(tree, child.as_str()).then_some(&record.card);
+        let tile = Tile {
+            id: child.0.clone(),
+            depth,
+            numeral: numerals.get(child).copied().filter(|_| hide.is_none() || role.as_deref() != hide),
+            role: role.clone(),
+            title: record.title.clone(),
+            line: match (kids, card.and_then(|c| c.synopsis.clone())) {
+                (_, Some(text)) if kids == 0 => text,
+                (0, None) => String::new(),
+                (1, _) => "1 item".to_string(),
+                (n, _) => format!("{n} items"),
+            },
+            pov: card.and_then(|c| c.pov.as_ref()).map(|p| crate::scene_card_model::target_name(tree, p.as_str())),
+            status: card.and_then(|c| c.status.as_deref()).map(|k| crate::scene_card_model::status_view(statuses, k)),
+            counted: if included {
+                let mut docs = Vec::new();
+                collect_counted(tree, child, &mut docs);
+                docs
+            } else {
+                Vec::new()
+            },
+            dimmed: !included,
+            opens: opens_of(tree, child.as_str()).unwrap_or(Opens::Chapter),
+        };
+        if kids == 0 {
+            match out.last_mut() {
+                Some(OutlineItem::Cards(row)) if row.last().is_some_and(|t| t.depth == depth) => row.push(tile),
+                _ => out.push(OutlineItem::Cards(vec![tile])),
+            }
+        } else {
+            out.push(OutlineItem::Heading(tile));
+            outline_walk(tree, child.as_str(), depth + 1, numerals, hide, statuses, out);
+        }
+    }
 }
 
 // ── Drops ────────────────────────────────────────────────────────────────────

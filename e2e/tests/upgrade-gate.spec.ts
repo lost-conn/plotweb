@@ -13,6 +13,13 @@ import {
 } from "./helpers";
 import { stateDir } from "./switches";
 
+/** The schema this build reports (`plotweb_common::client::CLIENT_SCHEMA`). */
+const CLIENT_SCHEMA = Number(
+  /pub const CLIENT_SCHEMA: u32 = (\d+);/.exec(
+    fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plotweb-common", "src", "client.rs"), "utf8"),
+  )![1],
+);
+
 /**
  * Phase P, slice P0: the upgrade gate and the devices list.
  *
@@ -79,7 +86,7 @@ test("Settings lists this device with its version and schema", async ({ page, ba
   const row = section.locator(".device-row", { hasText: "This device" });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("Web browser");
-  await expect(row).toContainText(/Version \d+\.\d+\.\d+ · schema 4/);
+  await expect(row).toContainText(new RegExp(`Version \\d+\\.\\d+\\.\\d+ · schema ${CLIENT_SCHEMA}`));
   await expect(row.locator(".device-badge.update")).toHaveCount(0);
   await expect(section).toContainText("Every device is on the current version.");
 });
