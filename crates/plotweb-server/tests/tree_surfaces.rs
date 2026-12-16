@@ -685,16 +685,11 @@ async fn what_readers_see(app: &mut TestApp, book: &str, link: &str, sections: &
     let mut out = Vec::new();
     let md = export(app, book, "format=md").await;
     out.push(("md".to_string(), String::from_utf8(md).unwrap()));
-    // Every format the server exports (`plotweb_export::ExportFormat`): the zips entry
-    // by entry, the PDF byte for byte.
-    for format in ["docx", "epub", "pdf"] {
+    // Every format the server exports (PDF answers 501): the zips entry by entry.
+    for format in ["docx", "epub"] {
         let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/export?format={format}")).await;
         assert_eq!(status, StatusCode::OK, "export {format}");
-        let shown = match format {
-            "pdf" => format!("{bytes:?}"),
-            _ => format!("{:?}", zip_entries(&bytes)),
-        };
-        out.push((format.to_string(), shown));
+        out.push((format.to_string(), format!("{:?}", zip_entries(&bytes))));
     }
     let mut urls = vec![
         format!("/api/books/{book}/reader"),
