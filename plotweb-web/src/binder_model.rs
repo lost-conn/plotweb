@@ -279,9 +279,7 @@ fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
         status: card
             .and_then(|c| c.status.as_deref())
             .map(|k| crate::scene_card_model::status_view(ctx.statuses, k)),
-        pov: card.and_then(|c| c.pov.as_ref()).map(|p| {
-            tree.record(p.as_str()).map(|r| r.title.clone()).unwrap_or_else(|| "a note that is no longer here".into())
-        }),
+        pov: card.and_then(|c| c.pov.as_ref()).map(|p| crate::scene_card_model::target_name(tree, p.as_str())),
     })
 }
 
@@ -374,7 +372,7 @@ fn outline_walk(
                 (1, _) => "1 item".to_string(),
                 (n, _) => format!("{n} items"),
             },
-            pov: card.and_then(|c| c.pov.as_ref()).and_then(|p| tree.record(p.as_str())).map(|r| r.title.clone()),
+            pov: card.and_then(|c| c.pov.as_ref()).map(|p| crate::scene_card_model::target_name(tree, p.as_str())),
             status: card.and_then(|c| c.status.as_deref()).map(|k| crate::scene_card_model::status_view(statuses, k)),
             counted: if included {
                 let mut docs = Vec::new();

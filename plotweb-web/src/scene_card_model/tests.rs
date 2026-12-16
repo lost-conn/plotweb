@@ -282,3 +282,74 @@ fn a_legacy_replay_leaves_every_card_key_alone() {
     assert_eq!(data(&p, "c1"), card);
     assert_eq!(p.tree().record("c1").unwrap().title, "Dawn, renamed");
 }
+
+#[test]
+fn on_a_nested_book_a_rescue_still_carries_the_cards_and_sets_the_structure_work_aside() {
+    // Not flat: "Noon" is a scene inside "Dawn". The legacy half cannot run there, so
+    // this device's structure work is set aside (one line, first); its card work is
+    // carried all the same. A scene made only here, which the server's copy does not
+    // have, is one line for its card, not one per field.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    assert!(cards::has_card(&start.tree(), "c2"));
+    let (mut server, mut device) = server_and_device(start);
+    apply(&mut device, |p| binder::rename(p, "c3", "Dusk, renamed")).unwrap();
+    apply(&mut device, |p| binder::create(p, "c5", "New scene", "c1", 1, binder::NewNode::Section)).unwrap();
+    set(&mut device, "c5", CardPatch { pov: Some(Some("ines".into())), ..status("draft") });
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..status("draft") });
+    set(&mut server, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    let d = data(&carried, "c2");
+    assert_eq!(d.status.as_deref(), Some("draft"), "the card work is carried on a nested book");
+    assert_eq!(d.synopsis.as_deref(), Some("Ours."));
+    assert_eq!(data(&carried, "c1").status.as_deref(), Some("revised"), "the server's own change kept");
+    assert_eq!(carried.tree().record("c3").unwrap().title, "Dusk", "the structure work set aside");
+    assert!(carried.tree().record("c5").is_none());
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert!(dropped[0].contains("set aside"), "{dropped:?}");
+    assert!(dropped[1].contains("New scene") && dropped[1].contains("does not have"), "{dropped:?}");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_synopsis_over_the_limit_keeps_its_first_two_thousand_characters() {
+    let long = "é".repeat(cards::MAX_SYNOPSIS_CHARS + 5);
+    let (cut, was_cut) = cap_synopsis(&long);
+    assert!(was_cut);
+    assert_eq!(cut.chars().count(), cards::MAX_SYNOPSIS_CHARS);
+    assert_eq!(cap_synopsis("Short."), ("Short.".to_string(), false));
+    let d = data(&book(), "c1");
+    let patch = synopsis_patch(&d, &long).unwrap();
+    assert_eq!(patch.synopsis, Some(Some(cut)), "never the whole (refused) text");
+}
+
+#[test]
+fn a_card_refusal_is_said_in_its_own_words() {
+    for why in [card_op::NOT_A_NOTE, card_op::UNKNOWN_STATUS, card_op::BAD_RELATIVE, card_op::SYNOPSIS_TOO_LONG] {
+        assert!(refusal_text(why).is_some(), "{why}");
+    }
+    assert_eq!(refusal_text("something else"), None);
+}
+
+#[test]
+fn a_trashed_pov_is_named_in_the_trash_in_the_binder_and_the_outline() {
+    let mut p = book();
+    set(&mut p, "c1", CardPatch { pov: Some(Some("ines".into())), ..Default::default() });
+    apply(&mut p, |p| binder::delete(p, "ines")).unwrap();
+    let view = binder_model::build("b", &p);
+    let row = view.rows.iter().find(|r| r.id == "c1").unwrap();
+    assert_eq!(row.pov.as_deref(), Some("Ines Varga (in the trash)"));
+    assert!(row.tip().contains("Ines Varga (in the trash)"), "{}", row.tip());
+    let m = p.tree().manuscripts()[0].0.clone();
+    let tile = binder_model::outline(&p, &m)
+        .into_iter()
+        .find_map(|i| match i {
+            OutlineItem::Cards(tiles) => tiles.into_iter().find(|t| t.id == "c1"),
+            OutlineItem::Heading(t) if t.id == "c1" => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tile.pov.as_deref(), Some("Ines Varga (in the trash)"));
+}

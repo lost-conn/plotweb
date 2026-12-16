@@ -798,7 +798,16 @@ pub(crate) fn rescue_onto(
     dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
     dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
     if plan.after != theirs {
-        apply_legacy_edit(&mut fresh, &theirs, &plan.after).map_err(|e| e.to_string())?;
+        // The legacy half needs a flat project; on a nested one (or any other refusal)
+        // the structure work is set aside, said in one line first, and the cards are
+        // carried all the same: they need no flatness (P8b review).
+        let before = fresh.save();
+        if let Err(e) = apply_legacy_edit(&mut fresh, &theirs, &plan.after) {
+            fresh = Project::load(&before).map_err(|e| format!("the server's copy does not read again: {e}"))?;
+            dropped = vec![format!(
+                "this device's changes to the chapters and notes ({e}; they were set aside, and this device keeps a copy)"
+            )];
+        }
     }
     // Scene cards (P8b), which the legacy view does not carry: per node and field, and
     // never a key this device did not change.

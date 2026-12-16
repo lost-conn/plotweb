@@ -387,8 +387,46 @@ pub fn status_patch(data: &CardData, key: Option<&str>) -> Option<CardPatch> {
 /// blank text is no synopsis). Typing the winning text again does not settle a
 /// conflict: keeping one is the author's explicit choice ([`keep_synopsis`]).
 pub fn synopsis_patch(data: &CardData, text: &str) -> Option<CardPatch> {
-    let want = (!text.trim().is_empty()).then(|| text.to_string());
+    let (text, _) = cap_synopsis(text);
+    let want = (!text.trim().is_empty()).then_some(text);
     (want != data.synopsis).then(|| CardPatch { synopsis: Some(want), ..Default::default() })
+}
+
+/// Said when a synopsis was cut to its limit (the desktop field has no `maxlength`).
+pub const SYNOPSIS_CUT_NOTICE: &str =
+    "A synopsis holds at most 2,000 characters, so only the first 2,000 were saved.";
+
+/// `text` cut to the synopsis limit ([`cards::MAX_SYNOPSIS_CHARS`] characters), and
+/// whether it was cut. A longer one would be refused whole.
+pub fn cap_synopsis(text: &str) -> (String, bool) {
+    match text.char_indices().nth(cards::MAX_SYNOPSIS_CHARS) {
+        Some((at, _)) => (text[..at].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// A POV (or any card target) by name, as the binder's tooltip and the outline show
+/// it: its title, "(in the trash)" after a trashed one's, and a note that is gone said
+/// so.
+pub fn target_name(tree: &Tree, id: &str) -> String {
+    match tree.record(id) {
+        Some(r) if tree.is_live(id) => untitled(&r.title),
+        Some(r) => format!("{} (in the trash)", untitled(&r.title)),
+        None => "a note that is no longer here".to_string(),
+    }
+}
+
+/// What the author is told when a card write is refused, in its own words (the
+/// structure notice; `None`: not a card refusal).
+pub fn refusal_text(why: &str) -> Option<&'static str> {
+    Some(match why {
+        w if w == card_op::NOT_A_NOTE => "A scene card can name only a note, not a part of the manuscript.",
+        w if w == card_op::UNKNOWN_STATUS => "That status is no longer in this project's list. Pick one from the list.",
+        w if w == card_op::BAD_RELATIVE => "A scene can be placed in time only against another note or scene.",
+        w if w == card_op::SYNOPSIS_TOO_LONG => "A synopsis holds at most 2,000 characters.",
+        w if w == card_op::NO_CARD => "Only a part of the manuscript with a role has a scene card.",
+        _ => return None,
+    })
 }
 
 /// Keep `text` as the synopsis, settling a conflict between two devices' texts (a
@@ -434,6 +472,12 @@ pub fn carry_cards(base: &Project, ours: &Project, fresh: &mut Project, refused:
         let title = untitled(&placed.record.title);
         if refused.contains(id) {
             lines.push(format!("a change to the scene card of \"{title}\" (the server refused it)"));
+            continue;
+        }
+        // A node the server's copy does not have (its structure work set aside, or
+        // removed there): one line for the card, not one per field.
+        if ft.record(id).is_none() {
+            lines.push(format!("the scene card of \"{title}\" (the server's copy does not have it)"));
             continue;
         }
         let (patches, conflicts) = three_way(&was, &mine, &theirs);

@@ -73,7 +73,11 @@ pub(crate) fn edit<T>(book_id: &str, op: impl FnOnce(&mut Project) -> Result<T, 
             log::warn!("local-first project: edit not made: {why}");
             // Taking the role off a part that counts (the row changed under the menu):
             // said in its own words (P7c review).
-            if let Some(text) = crate::binder_model::op_refusal_text(&why) {
+            // A card write's refusal too (P8b): a target that is not a note, a status
+            // no longer in the list, a time placed against nothing it can be.
+            if let Some(text) =
+                crate::binder_model::op_refusal_text(&why).or_else(|| crate::scene_card_model::refusal_text(&why))
+            {
                 local_book::notice(text);
             }
             None
