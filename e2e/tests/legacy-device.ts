@@ -17,7 +17,15 @@ import { Page } from "@playwright/test";
  * Leaves the page on `/health`, which is this origin without the app; go on from there.
  */
 
-const TOOL = path.join(__dirname, "..", "..", "target", "debug", "examples", "legacy_edit");
+// Where cargo put it: `CARGO_TARGET_DIR` when set (a relative one is the repo root's,
+// as cargo reads it from there), else the repo's own `target/`.
+const REPO_ROOT = path.join(__dirname, "..", "..");
+const TOOL = path.join(
+  path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR || "target"),
+  "debug",
+  "examples",
+  "legacy_edit",
+);
 
 /** The stored pieces of `doc`: its live generation's snapshot, then its deltas. */
 async function stored(page: Page, doc: string): Promise<{ generation: string; pieces: Array<[string, string]> }> {
