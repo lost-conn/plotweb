@@ -307,10 +307,61 @@ fn on_a_nested_book_a_rescue_still_carries_the_cards_and_sets_the_structure_work
     assert_eq!(carried.tree().record("c3").unwrap().title, "Dusk", "the structure work set aside");
     assert!(carried.tree().record("c5").is_none());
     assert_eq!(dropped.len(), 2, "{dropped:?}");
-    assert!(dropped[0].contains("set aside"), "{dropped:?}");
+    assert_eq!(dropped[0], crate::local_book::STRUCTURE_SET_ASIDE, "plain words, no refusal text");
     assert!(dropped[1].contains("New scene") && dropped[1].contains("does not have"), "{dropped:?}");
     let stored = Project::load(&server.save()).unwrap();
     plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn on_a_nested_book_card_work_alone_is_carried_without_a_set_aside_line() {
+    // Card fields and the *When* are not structure work: nothing to set aside, nothing said.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..status("draft") });
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(data(&carried, "c2").synopsis.as_deref(), Some("Ours."));
+}
+
+#[test]
+fn a_chapter_nested_here_is_never_trashed_when_the_server_only_changed_a_status() {
+    // The trap: this device made "Noon" a scene in "Dawn"; the server's copy is still flat
+    // and changed only a status. The legacy view of this copy cannot show the scene, so a
+    // diff of legacy views would read it as deleted and trash it. The structure is not
+    // carried; the scene stays where the server has it, live.
+    let (mut server, mut device) = server_and_device(book());
+    apply(&mut device, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    set(&mut server, "c3", status("draft"));
+    assert!(plotweb_crdt::project::check_legacy(&server).is_ok(), "the server's copy is flat");
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    let tree = carried.tree();
+    assert!(tree.root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "c2 is not trashed");
+    let chapters: Vec<String> = legacy_view(&carried).chapters.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(chapters, vec!["c1", "c2", "c3"], "the server's structure, whole");
+    assert_eq!(data(&carried, "c3").status.as_deref(), Some("draft"));
+    assert_eq!(dropped, vec![crate::local_book::STRUCTURE_SET_ASIDE.to_string()], "said once, in plain words");
+    let stored = Project::load(&server.save()).unwrap();
+    plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_card_line_names_the_scene_by_the_servers_title_when_the_rename_was_set_aside() {
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    apply(&mut device, |p| binder::rename(p, "c2", "Noon, renamed")).unwrap();
+    set(&mut device, "c2", CardPatch { synopsis: Some(Some("Ours.".into())), ..Default::default() });
+    set(&mut server, "c2", CardPatch { synopsis: Some(Some("Theirs.".into())), ..Default::default() });
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(carried.tree().record("c2").unwrap().title, "Noon", "the rename was set aside");
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    assert_eq!(dropped[0], crate::local_book::STRUCTURE_SET_ASIDE);
+    assert!(dropped[1].contains("\"Noon\"") && !dropped[1].contains("renamed"), "{dropped:?}");
 }
 
 #[test]

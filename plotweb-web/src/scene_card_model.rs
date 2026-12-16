@@ -469,7 +469,11 @@ pub fn carry_cards(base: &Project, ours: &Project, fresh: &mut Project, refused:
         }
         let ft = fresh.tree();
         let theirs = CardData::of(&ft, id);
-        let title = untitled(&placed.record.title);
+        // The server's title where it has the node (a rename made here may have been set
+        // aside with the structure), else the shared state's, else this device's own.
+        let title = untitled(
+            ft.record(id).or_else(|| bt.record(id)).map_or(placed.record.title.as_str(), |r| r.title.as_str()),
+        );
         if refused.contains(id) {
             lines.push(format!("a change to the scene card of \"{title}\" (the server refused it)"));
             continue;
