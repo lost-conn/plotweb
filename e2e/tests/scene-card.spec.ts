@@ -25,12 +25,10 @@ function picker(page: Page) {
   return page.locator("#scene-card-picker");
 }
 
-/** Open `field`'s picker from its + chip or its ▾, then pick `choice` (searching for it). */
-async function pick(page: Page, field: string, choice: string, opts: { nth?: number; search?: string } = {}) {
-  const c = chip(page, field).nth(opts.nth ?? 0);
-  const plus = c.locator(".sc-add");
-  if (await plus.count()) await plus.click();
-  else await c.locator(".sc-edit").click();
+/** Open the empty `field`'s picker from its "+" chip (for the cast, "+ With"), then
+ * pick `choice` (searching for it first when `search` is given). */
+async function pick(page: Page, field: string, choice: string, opts: { search?: string } = {}) {
+  await chip(page, field).locator(".sc-add").click();
   await expect(picker(page)).toBeVisible();
   if (opts.search !== undefined) {
     await picker(page).locator(".sc-search input").fill(opts.search);
@@ -106,7 +104,7 @@ test("set every field, reload and see it; the server holds it; no REST structure
   await pick(page, "setting", "The Salt Flats");
   await pick(page, "cast", "Tamsin Holt");
   // A new name makes a new entity note, as `$` does.
-  await pick(page, "cast", "New note: Archivist", { nth: 1, search: "Archivist" });
+  await pick(page, "cast", "New note: Archivist", { search: "Archivist" });
   await expect(chip(page, "cast").filter({ hasText: "Archivist" })).toBeVisible();
   await expect(row(page, "Archivist")).toBeVisible();
   await pick(page, "status", "draft");
