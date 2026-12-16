@@ -1305,3 +1305,131 @@ async fn the_agent_writes_nothing_when_the_tree_cannot_be_read() {
     assert!(err.contains("could not be read"), "{err}");
     call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": ideas, "title": "Renamed" })).await;
 }
+
+// ── Phase P, P8a: scene cards are read only to the agent ────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_scene_cards_and_where_a_note_appears_but_writes_no_card() {
+    use plotweb_common::tree::{agent_may, AgentEdit, AgentRefusal};
+    use plotweb_crdt::project::binder::{self, NewNode};
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, ideas) = tree_book(&mut app, false).await;
+    let ines = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "Ines Varga" })).await.id();
+    let flats = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "The Salt Flats" })).await.id();
+    let token = mint(&mut app, "agent", Value::Null).await;
+    // The chapter holds a scene and an excluded scene; a third scene is cut to the notes.
+    common::edit_project(&app, &book, |p| {
+        let set = |p: &mut plotweb_crdt::project::Project, id: &str, patch: CardPatch| {
+            native::apply(p, |p| card::set(p, id, patch)).unwrap();
+        };
+        native::apply(p, |p| binder::create(p, "s1", "Dawn", &ch, 0, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::create(p, "s2", "Alternate", &ch, 1, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::set_excluded(p, "s2", true)).unwrap();
+        native::apply(p, |p| binder::create(p, "s3", "Cut", &ch, 2, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::cut_to_notes(p, "s3").map(|_| ())).unwrap();
+        set(p, &ch, CardPatch {
+            pov: Some(Some(ines.clone())),
+            setting: Some(Some(flats.clone())),
+            status: Some(Some("revised".into())),
+            synopsis: Some(Some("Ines recounts the marker stones.".into())),
+            span: Some(Some(plotweb_common::TimeSpan::at(plotweb_common::TimePoint::base_unit(14)))),
+            ..CardPatch::default()
+        });
+        set(p, "s1", CardPatch { cast_add: vec![ines.clone()], status: Some(Some("draft".into())), ..CardPatch::default() });
+        set(p, "s2", CardPatch { pov: Some(Some(ines.clone())), ..CardPatch::default() });
+        set(p, "s3", CardPatch { pov: Some(Some(ines.clone())), ..CardPatch::default() });
+    });
+    common::write_body(&app, &book, "node:s1", &doc_json(&["Dawn on the flats."]));
+
+    // book_outline: each section with a filled-in card carries it, only its set fields.
+    let outline = call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+    let chapters = outline["chapters"].as_array().unwrap();
+    let ids: Vec<&str> = chapters.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [ch.as_str(), "s1"], "{outline}");
+    let card = &chapters[0]["card"];
+    assert_eq!(card["status"], "revised", "{card}");
+    assert_eq!(card["pov"], json!({ "id": ines, "title": "Ines Varga" }));
+    assert_eq!(card["setting"], json!({ "id": flats, "title": "The Salt Flats" }));
+    assert_eq!(card["synopsis"], "Ines recounts the marker stones.");
+    assert_eq!(card["when"]["span"]["start"]["tick"], json!(plotweb_common::TimePoint::base_unit(14).tick));
+    assert!(card["when"]["text"].as_str().is_some_and(|t| t.contains("14")), "{card}");
+    assert!(card.get("cast").is_none(), "only the fields set: {card}");
+    assert_eq!(chapters[1]["card"], json!({ "status": "draft", "status_label": "draft", "cast": [{ "id": ines, "title": "Ines Varga" }] }));
+
+    // read_chapter: the same card beside the title.
+    let r = call(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": ch })).await;
+    let meta: Value = serde_json::from_str(&texts(&r)[0]).unwrap();
+    assert_eq!(meta["card"], *card);
+
+    // read_note and list_notes: where the note appears, in reading order, then cut.
+    let r = call(&mut app, &token, "read_note", json!({ "book_id": book, "note_id": ines })).await;
+    let note: Value = serde_json::from_str(&texts(&r)[0]).unwrap();
+    let appears = &note["appears_in"];
+    assert_eq!((appears["scenes"].clone(), appears["pov_in"].clone()), (json!(2), json!(1)), "{appears}");
+    let entries: Vec<(String, String, bool, bool)> = appears["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap().to_string(),
+                e["as"].as_str().unwrap().to_string(),
+                e["excluded"] == json!(true),
+                e["cut"] == json!(true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (ch.clone(), "pov".to_string(), false, false),
+            ("s1".to_string(), "with".to_string(), false, false),
+            ("s2".to_string(), "pov".to_string(), true, false),
+            ("s3".to_string(), "pov".to_string(), false, true),
+        ]
+    );
+    let listed = call_ok(&mut app, &token, "list_notes", json!({ "book_id": book })).await;
+    let of = |id: &str| listed["notes"].as_array().unwrap().iter().find(|n| n["id"] == json!(id)).unwrap().clone();
+    assert_eq!(of(&ines)["appears_in"], *appears);
+    assert!(of(&ideas).get("appears_in").is_none(), "a note no card names has none");
+
+    // manuscript_stats: scenes per status, in the list's order, then no status.
+    let stats = call_ok(&mut app, &token, "manuscript_stats", json!({ "book_id": book })).await;
+    let by: Vec<(Value, u64)> = stats["scenes_by_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["status"].clone(), r["scenes"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(by, [(json!("idea"), 0), (json!("draft"), 1), (json!("revised"), 1), (Value::Null, 0)], "{stats}");
+
+    // No writes: a scene's time, colour or facets, even where `update_note` reaches it
+    // (an excluded or cut scene is not included), and the rule itself.
+    let cards_before = |app: &TestApp| -> Vec<plotweb_common::tree::NodeRecord> {
+        let t = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+        [ch.as_str(), "s1", "s2", "s3"].iter().map(|id| t.record(id).unwrap().clone()).collect()
+    };
+    let before = cards_before(&app);
+    for scene in ["s2", "s3"] {
+        for args in [
+            json!({ "book_id": book, "note_id": scene, "facets": { "span": { "start": { "tick": 1, "precision": 0 } } } }),
+            json!({ "book_id": book, "note_id": scene, "facets": { "relative": null } }),
+            json!({ "book_id": book, "note_id": scene, "color": "teal" }),
+            json!({ "book_id": book, "note_id": scene, "pinned": true }),
+        ] {
+            let err = call_err(&mut app, &token, "update_note", args.clone()).await;
+            assert!(err.contains("author's plan"), "{args}: {err}");
+        }
+    }
+    assert_eq!(cards_before(&app), before, "nothing of a scene was written");
+    let tree = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+    for scene in [ch.as_str(), "s1", "s2", "s3"] {
+        assert_eq!(agent_may(&tree, AgentEdit::SetCard { node: scene }), Err(AgentRefusal::Card(scene.into())));
+        assert_eq!(agent_may(&tree, AgentEdit::SetFacets { node: scene }), Err(AgentRefusal::Card(scene.into())));
+    }
+    // A note's facets stay the agent's to organise.
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": ines, "facets": { "is_entity": true } })).await;
+}
