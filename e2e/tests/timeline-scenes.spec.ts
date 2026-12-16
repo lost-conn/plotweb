@@ -121,8 +121,9 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await expect(chip(page, "when").locator(".sc-val")).toBeFocused();
   // Its ▾ still edits.
   await chip(page, "when").locator(".sc-edit").click();
-  await expect(page.locator("#scene-card-picker .sc-when input")).toBeVisible();
+  await expect(page.locator("#scene-card-picker .sc-when input")).toBeFocused();
   await page.keyboard.press("Escape");
+  await expect(page.locator("#scene-card-picker")).toBeHidden();
 
   // An excluded scene's When: its tick shows only with "excluded & cut" on, so the chip
   // turns that on rather than opening a timeline without it.
