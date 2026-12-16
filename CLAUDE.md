@@ -68,12 +68,16 @@ a card, entities first), patches that name **only what changed**, and `carry_car
 prose in the chapter editor for any node with a card, editable only in an open binder book
 (none in `plain_list`); on a phone (≤768px) it folds to one line and opens as a sheet. Writes
 are `local_project::set_card` (`card::set` via `local_book::edit_native`, never REST); the
-synopsis saves on Enter, blur or a pause and a conflict shows both texts until one is kept; a
+synopsis saves on Enter, blur, a pause or the page hiding (cut to 2,000 characters with a notice),
+Escape puts back what it said when the field opened, and a conflict shows both texts until one is
+kept (keeping closes the field first, unsaved, so it cannot write its text back); a
 chip opens its note and Back returns to the scene at its scroll place (`scene_card::go_back`).
 `BinderView` carries the cards (`cards`, `named`, `statuses`: a card edit must change it to
 redraw), the binder row a status dot, and the manuscript view an outline of cards
 (`binder_model::outline`). The 409 rescue carries card fields three-way (`carry_cards`, after
-the legacy edit; a field both sides changed keeps the server's and is listed); a replay has
+the legacy edit; a field both sides changed keeps the server's and is listed; on a nested book,
+where the legacy half is refused, the structure work is set aside in one line and the cards are
+carried all the same); a replay has
 none to carry (`book:` has no card and legacy writes leave the keys alone).
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
