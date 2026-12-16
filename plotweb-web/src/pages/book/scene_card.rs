@@ -376,8 +376,57 @@ fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
     });
 }
 
+/// Close the picker and give the keyboard back to the chip that opened it.
 fn close_picker(state: BookState) {
+    let field = state.card.picker.get().map(|(_, f)| f);
     state.card.picker.set(None);
+    if let Some(field) = field {
+        focus_in_card(state, format!(".sc-chip[data-field={}] [tabindex=\"0\"]", chip_name(&field)));
+    }
+}
+
+/// The `data-field` of the chip a picker for `field` is opened from.
+fn chip_name(field: &Field) -> &'static str {
+    match field {
+        Field::Pov => "pov",
+        Field::Setting => "setting",
+        Field::Cast(_) => "cast",
+        Field::Status => "status",
+        Field::When => "when",
+    }
+}
+
+/// Once drawn, give the keyboard to the first stop matching `selector` in the card
+/// being seen: in the sheet while it is open, else in the editor's card.
+fn focus_in_card(state: BookState, selector: String) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if !state.live() {
+                return;
+            }
+            let scope = if state.card.sheet.get() { "#scene-card-sheet" } else { "#scene-card" };
+            let el = EDITOR_ROOT.with(|r| {
+                r.borrow().as_ref().and_then(|root| root.query_selector(scope)).and_then(|s| s.query_selector(&selector))
+            });
+            if let Some(el) = el {
+                el.focus();
+            }
+        })
+    });
+}
+
+/// Once drawn, give the keyboard to the element `#id` (the fold line, after its sheet).
+fn focus_id(state: BookState, id: &'static str) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if !state.live() {
+                return;
+            }
+            if let Some(el) = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(id))) {
+                el.focus();
+            }
+        })
+    });
 }
 
 /// The open picker, while its node is still the one on screen and can be edited.
@@ -601,6 +650,7 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                 role: "dialog",
                 aria-modal: "true",
                 aria-label: {move || picker_title(state)},
+                data-trap-focus: {move || if shown() { "true" } else { "false" }},
                 style: {move || if shown() { "" } else { "display:none;" }},
                 onkeydown: move |e: &rinch::prelude::KeyEventData| {
                     if e.key == "Escape" {
@@ -1088,13 +1138,17 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             .unwrap_or_default()
     };
     let pill = move || card().and_then(|c| c.status);
+    // The keyboard goes into the sheet when it opens, and back to the fold line when it
+    // closes.
     let open_sheet = move || {
         flush_synopsis(state, store);
         state.card.sheet.set(true);
+        focus_in_card(state, ".sc-picker-x".to_string());
     };
     let close_sheet = move || {
         flush_synopsis(state, store);
         state.card.sheet.set(false);
+        focus_id(state, "#scene-card-fold");
     };
     // Another node opened: a picker or sheet left open for the last one closes (not
     // to come back when that node is opened again).
@@ -1160,6 +1214,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             role: "dialog",
             aria-modal: "true",
             aria-label: "Scene card",
+            data-trap-focus: {move || if state.card.sheet.get() && card().is_some() { "true" } else { "false" }},
             style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 // Escape in the synopsis field is the field's own (it stops there).

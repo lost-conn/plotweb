@@ -232,14 +232,12 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     let data_id = tile.id.clone();
     let (id, opens) = (tile.id.clone(), tile.opens);
     let key_id = id.clone();
-    let aria = format!("Open {label}");
     rsx! {
         div {
             class: {class.clone()},
             data-id: {data_id.clone()},
             tabindex: "0",
             role: "button",
-            aria-label: {aria.clone()},
             onclick: move || super::super::binder::open_row(state, store, &id, opens),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
@@ -257,7 +255,8 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     }
 }
 
-/// A scene card in the outline: title, synopsis line, POV, words, status pill.
+/// A scene card in the outline: title, synopsis line, POV, words, status pill. Like a
+/// heading, named by its own text (an `aria-label` would hide the rest of it).
 fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, tile: binder_model::Tile) -> NodeHandle {
     let class = if tile.dimmed { "mv-card ex" } else { "mv-card" };
     let data_id = tile.id.clone();
@@ -271,14 +270,12 @@ fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, til
     let pill_label = tile.status.as_ref().map(|s| s.label.clone()).unwrap_or_default();
     let counted = tile.counted.clone();
     let key_id = id.clone();
-    let aria = format!("Open {title}");
     rsx! {
         div {
             class: class,
             data-id: {data_id.clone()},
             tabindex: "0",
             role: "button",
-            aria-label: {aria.clone()},
             onclick: move || super::super::binder::open_row(state, store, &id, opens),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
