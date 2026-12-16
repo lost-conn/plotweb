@@ -365,6 +365,28 @@ fn a_card_line_names_the_scene_by_the_servers_title_when_the_rename_was_set_asid
 }
 
 #[test]
+fn on_a_nested_book_a_notes_when_is_structure_work_and_is_said_set_aside() {
+    // carry_cards carries a When only on a node with a card: a note's dated here is
+    // structure work, set aside with the rest on a nested book, and said.
+    let mut start = book();
+    apply(&mut start, |p| binder::move_node(p, "c2", "c1", 0)).unwrap();
+    let (mut server, mut device) = server_and_device(start);
+    let span = TimeSpan {
+        start: plotweb_common::TimePoint::base_unit(1204),
+        end: None,
+        approximate: false,
+        open_ended: false,
+    };
+    let facets = FacetPatch { span: Some(Some(span)), ..Default::default() };
+    apply(&mut device, |p| native::update_note(p, "flats", NoteEdit { facets, ..Default::default() })).unwrap();
+    set(&mut server, "c1", status("revised"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(dropped, vec![crate::local_book::STRUCTURE_SET_ASIDE.to_string()]);
+    assert_eq!(carried.tree().record("flats").unwrap().facets.span, None, "kept only in the rescued copy");
+}
+
+#[test]
 fn a_synopsis_over_the_limit_keeps_its_first_two_thousand_characters() {
     let long = "é".repeat(cards::MAX_SYNOPSIS_CHARS + 5);
     let (cut, was_cut) = cap_synopsis(&long);
