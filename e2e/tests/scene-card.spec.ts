@@ -314,14 +314,16 @@ test("two devices offline: both cast members land, and a synopsis conflict shows
   const other = (await card(page).locator(".sc-full .sc-also-text").first().textContent())!.trim();
   expect([shown, other].sort()).toEqual(["Written on the first device.", "Written on the second device."]);
   // "Keep this one" pressed while the synopsis field is open, with a little typed in
-  // it: the field closes first, unsaved, so neither its blur (the press itself, or the
-  // click into the prose) nor its pause save writes its text over the one kept.
+  // it: the field closes first, unsaved, so neither its blur (the click into the prose
+  // after) nor its pause save writes its text over the one kept. The press is a bare
+  // click event, as a tap or a script gives it: a mouse press would focus the link and
+  // blur the field before the handler runs, and so hide a regression here.
   await card(page).locator(".sc-full .sc-syn").click();
   await expect(card(page).locator(".sc-full .sc-syn-input")).toBeFocused();
   await page.keyboard.press("End");
   await page.keyboard.type(" Then more.");
   await expect(card(page).locator(".sc-full .sc-syn-input")).toHaveValue(/Then more\.$/);
-  await card(page).locator(".sc-full .sc-also-item .sc-also-keep").first().click();
+  await card(page).locator(".sc-full .sc-also-item .sc-also-keep").first().dispatchEvent("click");
   await expect(card(page).locator(".sc-full .sc-syn-input")).toHaveCount(0);
   await page.locator("#editor-main [data-pm-editor]").click();
   await page.waitForTimeout(1_500);
