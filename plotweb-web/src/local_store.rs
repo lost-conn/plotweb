@@ -413,19 +413,35 @@ impl DocStore {
 
     /// Publish a structure document: under the lock, `decide` is shown what is stored and
     /// answers what to publish (`bytes`, normally this tab's copy with the stored one
-    /// merged in) and what to keep aside first (`keep`: a stored copy that cannot be merged,
-    /// kept as a rescued copy rather than swept). `None` when nothing was published.
-    pub(crate) async fn publish_with(&self, decide: impl FnOnce(Stored) -> Publish) -> StorageResult<Option<String>> {
+    /// merged in) and what to keep aside first (`keep`: copies that cannot be merged,
+    /// kept as rescued copies rather than swept).
+    ///
+    /// `unchanged`: the generation this writer last published. While the manifest still
+    /// names it, nothing else has written the document since (generations only count up,
+    /// under this lock), so nothing is read and `decide` is shown `None`.
+    pub(crate) async fn publish_with(
+        &self,
+        unchanged: Option<&str>,
+        decide: impl FnOnce(Option<Stored>) -> Publish,
+    ) -> StorageResult<Published> {
         crate::doc_lock::locked(&self.doc_id, async {
-            let stored = self.load_whole().await?;
+            let current = self.read_manifest().await?;
+            let stored = match (unchanged, current.as_deref()) {
+                (Some(ours), Some(now)) if ours == now => None,
+                _ => Some(self.load_whole().await?),
+            };
             let publish = decide(stored);
-            if let Some(keep) = publish.keep {
-                preserve_local_bytes_in(&self.backend, &self.doc_id, &keep).await?;
+            let mut kept = 0;
+            for keep in &publish.keep {
+                if preserve_local_bytes_in(&self.backend, &self.doc_id, keep).await? {
+                    kept += 1;
+                }
             }
-            match publish.bytes {
-                Some(bytes) => Ok(Some(self.publish_snapshot(&bytes).await?)),
-                None => Ok(None),
-            }
+            let generation = match publish.bytes {
+                Some(bytes) => Some(self.publish_snapshot(&bytes).await?),
+                None => None,
+            };
+            Ok(Published { generation, kept })
         })
         .await
     }
@@ -585,8 +601,18 @@ impl DocStore {
 pub(crate) struct Publish {
     /// The document to publish; `None`: publish nothing.
     pub bytes: Option<Vec<u8>>,
-    /// A stored copy to keep as a rescued copy first.
-    pub keep: Option<Vec<u8>>,
+    /// Copies to keep as rescued copies first (the caller announces them: see
+    /// [`Published::kept`]).
+    pub keep: Vec<Vec<u8>>,
+}
+
+/// What [`DocStore::publish_with`] did.
+pub(crate) struct Published {
+    /// The generation published, if anything was.
+    pub generation: Option<String>,
+    /// How many rescued copies were kept. The caller announces them
+    /// ([`announce_rescues`]), outside the lock: a copy nobody is told about is lost work.
+    pub kept: usize,
 }
 
 /// What [`DocStore::compact_unlocked`] did.
@@ -1499,6 +1525,18 @@ pub(crate) async fn preserve_local_copy_in(
     backend: &Rc<dyn Store>,
     doc_id: &str,
 ) -> StorageResult<bool> {
+    rescue_locked(doc_id, preserve_local_copy_unlocked(backend, doc_id)).await
+}
+
+/// Run a rescue of `doc_id` while no other tab rescues it: a slot is picked by listing
+/// the taken ones ([`next_rescue_slot`]), so two tabs picking at once would pick the same
+/// one and one copy would be written over. Its own lock, never the document's: a rescue
+/// runs inside a publish that holds that one (and takes no other lock itself).
+async fn rescue_locked<T>(doc_id: &str, step: impl Future<Output = T>) -> T {
+    crate::doc_lock::locked(&format!("_rescue/{doc_id}"), step).await
+}
+
+async fn preserve_local_copy_unlocked(backend: &Rc<dyn Store>, doc_id: &str) -> StorageResult<bool> {
     let store = DocStore::with_backend(backend.clone(), doc_id);
     let Some(doc) = store.load().await? else {
         return Ok(false);
@@ -1574,12 +1612,15 @@ pub(crate) async fn preserve_local_bytes_in(
     if bytes.is_empty() {
         return Ok(false);
     }
-    let slot = next_rescue_slot(backend, doc_id).await?;
-    let base = format!("{}{slot}", rescue_prefix(doc_id));
-    tag_rescue(backend, doc_id, &base).await?;
-    backend.put(&format!("{base}/snapshot"), bytes).await?;
-    log::warn!("local-first: {doc_id}: kept a copy of this device's document as {slot}");
-    Ok(true)
+    rescue_locked(doc_id, async {
+        let slot = next_rescue_slot(backend, doc_id).await?;
+        let base = format!("{}{slot}", rescue_prefix(doc_id));
+        tag_rescue(backend, doc_id, &base).await?;
+        backend.put(&format!("{base}/snapshot"), bytes).await?;
+        log::warn!("local-first: {doc_id}: kept a copy of this device's document as {slot}");
+        Ok(true)
+    })
+    .await
 }
 
 /// Where a rescue records the account it was kept for (signed in when it was kept).
@@ -1847,7 +1888,17 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
     // its own (unrelated) one into it.
     let sink = OutboundSink::new(store.clone());
     let installed = crate::doc_lock::locked(doc_id, async {
-        let kept = preserve_local_copy_in(&store.backend, doc_id).await?;
+        let stored = store.load().await?;
+        let mut kept = preserve_local_copy_in(&store.backend, doc_id).await?;
+        // The editor's own copy too, unless the stored one holds it all: a keystroke not
+        // yet stored (its delta still on its way) is only there.
+        if let Some(live) = handle.collab_snapshot() {
+            let live = PersistedDoc { snapshot: live, deltas: Vec::new() };
+            let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true));
+            if !held {
+                kept |= preserve_local_bytes_in(&store.backend, doc_id, &live.snapshot).await?;
+            }
+        }
         let out = sink.clone();
         if handle
             .start_collaboration_guest(bytes, move |delta| out.record(delta))

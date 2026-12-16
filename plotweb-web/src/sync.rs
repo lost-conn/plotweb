@@ -1805,9 +1805,17 @@ fn pending_seq(label: &str) -> u64 {
 pub(crate) fn stored_work_merged(label: &str) {
     if is_body_label(label) {
         nudge_body(label);
-    } else if let Some(book_id) = label.strip_prefix("project:").or_else(|| label.strip_prefix("book:")) {
-        nudge(book_id, true);
+    } else if label.starts_with("project:") || label.starts_with("book:") {
+        // The label itself, never `nudge` (whose `structure_of` borrows the open book:
+        // this can run inside a write that holds it, natively).
+        note_local_edit(label);
+        arm_timer(label, NUDGE_DEBOUNCE_MS);
     }
+}
+
+/// Whether body `sent` holds every change of `now` (`None`: either does not read).
+pub(crate) fn body_covers(sent: &crate::local_store::PersistedDoc, now: &crate::local_store::PersistedDoc) -> Option<bool> {
+    headless::covers(sent, now)
 }
 
 /// What the server held when an exchange of an open document ended with nothing left to
@@ -1917,10 +1925,16 @@ fn confirm_sent(label: &str) {
             // Only a marker this tab did not write says another tab stored work and has
             // not sent it (one read; nothing when there is none).
             let book = ENGINE.with(|e| e.borrow().get(label).and_then(|entry| entry.doc.book_id().map(str::to_string)));
-            if let (Some(book), Some(confirmed)) = (book, Confirmed::capture(label)) {
+            if let Some(book) = book {
                 let label = label.to_string();
                 crate::local_store::spawn(async move {
-                    if let Ok(true) = crate::local_store::is_unsent(&label).await {
+                    if let Ok(true) = crate::local_store::is_unsent(&label).await
+                        // Captured only now, and only while this tab still has nothing
+                        // unsent: then its copy is what the server confirmed (an edit of
+                        // its own since runs its own exchange, and this check after it).
+                        && !has_unsent(&label)
+                        && let Some(confirmed) = Confirmed::capture(&label)
+                    {
                         check_stored_after_confirm(label, book, confirmed).await;
                     }
                 });
@@ -1933,6 +1947,10 @@ fn confirm_sent(label: &str) {
             Some(confirmed) => {
                 crate::local_store::spawn(check_stored_after_confirm(label.to_string(), book_id.clone(), confirmed));
             }
+            // No copy here to compare what is stored with: a body synced headless, or a
+            // document closed meanwhile. Cleared as before, without reading the store, so
+            // work another tab stored in the moment before is not re-marked here. (Kept
+            // instead, every headless body's marker would outlive its confirmation.)
             None => persist_unsent(label, None),
         }
         if book_is_held(&book_id) {
@@ -4956,6 +4974,47 @@ mod courier_tests {
             now(ds.append_delta(&generation, 9, b"late"));
             assert!(!device.marked(label));
             assert!(MARKING.with(|m| m.borrow().is_empty()));
+        }
+    }
+
+    /// An open book's own exchange confirmed what this tab held. Another tab stored more
+    /// (and its marker) just before this one removed the marker: the store is read again,
+    /// the marker put back, and the other tab's work merged in and counted unsent.
+    #[test]
+    fn an_open_books_confirmation_marks_again_what_another_tab_stored() {
+        use automerge::transaction::Transactable as _;
+        use automerge::{AutoCommit, ROOT, ReadDoc as _};
+        for (n, interrupted) in [false, true].into_iter().enumerate() {
+            let device = Device::new();
+            let id = format!("oc{n}");
+            let label = format!("book:{id}");
+            let ds = DocStore::with_backend(device.store.clone(), &label);
+            let mut base = AutoCommit::new();
+            base.put(ROOT, "seed", "x").unwrap();
+            base.commit();
+            now(ds.publish_snapshot(&base.save()));
+            crate::local_book::open_book_doc_for_test(&id, base.fork(), ds.clone());
+            ENGINE.with(|e| e.borrow_mut().insert(label.clone(), Entry::new(Doc::Book(id.clone()), Phase::Idle)));
+            note_local_edit(&label);
+            now(device.store.put(&format!("_unsent/{label}"), id.as_bytes()));
+            if interrupted {
+                let mut other = base.fork();
+                other.put(ROOT, "from_another_tab", "x").unwrap();
+                other.commit();
+                let (l, b, more) = (label.clone(), id.clone(), other.save());
+                device.other_tab("delete _unsent/", 0, move |store| stored_elsewhere(store, &l, &b, &more));
+            }
+
+            ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().sent_seq = pending_seq(&label));
+            confirm_sent(&label);
+            assert!(device.all_ran(), "case {n} never interrupted");
+            assert_eq!(device.marked(&label), interrupted, "case {n}");
+            assert_eq!(has_unsent(&label), interrupted, "case {n}");
+            let keys = crate::local_book::with_book_doc(&id, |doc| doc.keys(ROOT).collect::<Vec<_>>()).unwrap();
+            let expect: Vec<&str> = if interrupted { vec!["from_another_tab", "seed"] } else { vec!["seed"] };
+            assert_eq!(keys, expect, "case {n}: shown in this tab");
+            ENGINE.with(|e| e.borrow_mut().remove(&label));
+            PENDING.with(|p| p.borrow_mut().remove(&label));
         }
     }
 

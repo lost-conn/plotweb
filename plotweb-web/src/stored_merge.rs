@@ -16,10 +16,11 @@
 //!   concatenate, not converge — the §D8 rule), or
 //! - it holds a change this tab set aside (`refused`): a 409's rescue or a set-aside copy
 //!   left those out on purpose, and merging another tab's stale copy would bring them
-//!   back behind the server's refusal.
+//!   back behind the server's refusal. Its other changes are merged (another tab's own
+//!   work); only the refused ones and what was built on them are left out.
 //!
-//! The caller keeps such a stored copy as a rescued copy before publishing over it
-//! (nothing is dropped silently). Pure: no store, no tab state.
+//! The caller keeps such a stored copy as a rescued copy before publishing over it, and
+//! announces it (nothing is dropped silently). Pure: no store, no tab state.
 
 use std::collections::HashSet;
 
@@ -36,8 +37,12 @@ pub(crate) enum Merge {
     Added,
     /// The stored copy shares no history with `ours`. Unchanged.
     Unrelated,
-    /// The stored copy holds a change this tab set aside. Unchanged.
+    /// The stored copy holds a change this tab set aside, and nothing else `ours` lacks
+    /// that does not build on one. Unchanged.
     SetAside,
+    /// The stored copy holds a change this tab set aside: its changes that do not build
+    /// on one are in `ours` now, the rest left out.
+    Partly,
     /// The stored copy's changes would not apply. Unchanged.
     Unreadable,
 }
@@ -78,10 +83,21 @@ pub(crate) fn merge_stored(ours: &mut AutoCommit, theirs: &mut AutoCommit, refus
     if missing.iter().any(|c| c.deps().is_empty()) {
         return Merge::Unrelated;
     }
-    if missing.iter().any(|c| refused.contains(&c.hash())) {
+    // A refused change, and every change built on one, stays out. `missing` is in causal
+    // order (each change after its dependencies), so one pass finds them all.
+    let mut out: HashSet<ChangeHash> = HashSet::new();
+    for c in &missing {
+        if refused.contains(&c.hash()) || c.deps().iter().any(|d| out.contains(d)) {
+            out.insert(c.hash());
+        }
+    }
+    let partly = !out.is_empty();
+    let apply: Vec<Change> = missing.into_iter().filter(|c| !out.contains(&c.hash())).collect();
+    if apply.is_empty() {
         return Merge::SetAside;
     }
-    match ours.apply_changes(missing) {
+    match ours.apply_changes(apply) {
+        Ok(()) if partly => Merge::Partly,
         Ok(()) => Merge::Added,
         Err(e) => {
             log::warn!("local-first: a stored copy's changes would not apply: {e}");
@@ -184,6 +200,31 @@ mod tests {
         // Without the record it would have come back.
         assert_eq!(merge_stored(&mut ours, &mut stored, &HashSet::new()), Merge::Added);
         let _ = &mut server;
+    }
+
+    /// Another tab's own work stored beside a change this tab's rescue left out is merged;
+    /// the refused change, and what was built on it, are not.
+    #[test]
+    fn another_tabs_own_work_beside_a_refused_change_is_merged() {
+        let mut server = doc_with("seed");
+        let mut before_rescue = server.fork();
+        before_rescue.put(ROOT, "refused_by_the_server", "r").unwrap();
+        before_rescue.commit();
+        let mut stored = before_rescue.fork();
+        stored.put(ROOT, "on_top", "t").unwrap();
+        stored.commit();
+        // Tab B's own edit, from the server's copy, merged into the same stored copy.
+        let mut b = server.fork();
+        b.put(ROOT, "own_work_of_b", "b").unwrap();
+        b.commit();
+        stored.merge(&mut b).unwrap();
+
+        let mut ours = server.fork();
+        let refused = left_out(&mut before_rescue, &mut ours);
+        assert_eq!(merge_stored(&mut ours, &mut stored, &refused), Merge::Partly);
+        assert_eq!(keys(&ours), vec!["own_work_of_b", "seed"]);
+        // Nothing more to take, and still not the refused part.
+        assert_eq!(merge_stored(&mut ours, &mut stored, &refused), Merge::SetAside);
     }
 
     #[test]
