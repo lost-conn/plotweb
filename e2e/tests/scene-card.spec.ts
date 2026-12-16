@@ -313,7 +313,15 @@ test("two devices offline: both cast members land, and a synopsis conflict shows
   const shown = (await card(page).locator(".sc-full .sc-syn").textContent())!.trim();
   const other = (await card(page).locator(".sc-full .sc-also-text").first().textContent())!.trim();
   expect([shown, other].sort()).toEqual(["Written on the first device.", "Written on the second device."]);
+  // "Keep this one" pressed while the synopsis field is open: the field closes first,
+  // so neither its blur (the click into the prose) nor its pause save writes its own
+  // text back over the one kept.
+  await card(page).locator(".sc-full .sc-syn").click();
+  await expect(card(page).locator(".sc-full .sc-syn-input")).toBeFocused();
   await card(page).locator(".sc-full .sc-also-item .sc-also-keep").first().click();
+  await expect(card(page).locator(".sc-full .sc-syn-input")).toHaveCount(0);
+  await page.locator("#editor-main [data-pm-editor]").click();
+  await page.waitForTimeout(1_500);
   for (const p of [page, b.page]) {
     await expect(card(p).locator(".sc-full .sc-also")).toBeHidden({ timeout: 60_000 });
     await expect(card(p).locator(".sc-full .sc-syn")).toHaveText(other, { timeout: 60_000 });
@@ -369,4 +377,57 @@ test("the POV chip follows a rename; a cut or excluded scene keeps its card; rea
   const preview = await (await page.request.get(`/api/books/${bookId}/reader`)).text();
   expect(preview).not.toContain("Synopsis of");
   expect(preview).not.toContain("Ines Varga-Holt");
+});
+
+test("the card works from the keyboard; Escape puts the synopsis back", async ({ page }) => {
+  test.setTimeout(180_000);
+  await binderBook(page, "Key Road", BOOK);
+  await createNote(page, "Ines Varga");
+  await openChapter(page, "Dawn");
+
+  // A "+" chip is a keyboard stop with a name; Enter opens its picker, whose search
+  // field has the keyboard, and Enter there picks the first match.
+  const addPov = chip(page, "pov").locator(".sc-add");
+  await expect(addPov).toHaveAttribute("role", "button");
+  await expect(addPov).toHaveAttribute("aria-label", "Add POV");
+  await addPov.focus();
+  await page.keyboard.press("Enter");
+  await expect(picker(page)).toBeVisible();
+  await expect(picker(page)).toHaveAttribute("aria-modal", "true");
+  await expect(picker(page).locator(".sc-search input")).toBeFocused();
+  await page.keyboard.type("Ines");
+  await page.keyboard.press("Enter");
+  await expect(picker(page)).toBeHidden();
+  await expect(chip(page, "pov")).toContainText("Ines Varga");
+
+  // The status list: its first row has the keyboard; Escape closes the picker.
+  await chip(page, "status").locator(".sc-add").focus();
+  await page.keyboard.press("Enter");
+  await expect(picker(page)).toBeVisible();
+  await expect(picker(page).locator(".sc-opt").first()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(picker(page)).toBeHidden();
+  await expect(chip(page, "status")).toHaveText("+ Status");
+
+  // The binder's dot is named for a screen reader.
+  await chip(page, "status").locator(".sc-add").click();
+  await picker(page).locator(".sc-opt", { hasText: "draft" }).click();
+  await expect(row(page, "Dawn").locator(".bdot")).toHaveAttribute("aria-label", "Status: draft");
+
+  // The synopsis: Enter opens the field; a pause saves; Escape closes it and puts
+  // back what it said before (nothing), and the line has the keyboard again.
+  const line = card(page).locator(".sc-full .sc-syn");
+  await line.focus();
+  await page.keyboard.press("Enter");
+  const field = card(page).locator(".sc-full .sc-syn-input");
+  await expect(field).toBeFocused();
+  await expect(page.locator(".sc-syn-input")).toHaveCount(1);
+  await page.keyboard.type("A first try.");
+  await page.waitForTimeout(1_500);
+  await page.keyboard.press("Escape");
+  await expect(field).toHaveCount(0);
+  await expect(line).toHaveText("+ Synopsis");
+  await expect(line).toBeFocused();
+  await page.reload();
+  await expect(card(page).locator(".sc-full .sc-syn")).toHaveText("+ Synopsis", { timeout: 30_000 });
 });

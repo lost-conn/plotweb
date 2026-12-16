@@ -67,6 +67,14 @@ for (const width of [390, 360]) {
       await expect(picker).toBeHidden();
       await expect(sheet(page).locator(".sc-chip[data-field=pov]")).toContainText("Ines Varga");
 
+      // The synopsis is typed in the sheet: one field, the sheet's, and Enter saves.
+      await sheet(page).locator(".sc-syn").click();
+      await expect(page.locator(".sc-syn-input")).toHaveCount(1);
+      await expect(sheet(page).locator(".sc-syn-input")).toBeFocused();
+      await page.keyboard.type("Marker stones.");
+      await page.keyboard.press("Enter");
+      await expect(sheet(page).locator(".sc-syn")).toHaveText("Marker stones.");
+
       // Close the sheet: the folded line says it.
       await sheet(page).locator(".sc-sheet-head .sc-picker-x").click();
       await expect(sheet(page)).toBeHidden();
