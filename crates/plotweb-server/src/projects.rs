@@ -1703,15 +1703,29 @@ pub fn edit_native_blocking(
     book_id: &str,
     edit: impl FnOnce(&mut Project) -> Result<(), NativeError>,
 ) -> Outcome<String> {
-    use plotweb_crdt::project::ProjectError;
     let doc = doc_id(book_id);
     let mut project = match load_blocking(crdt_dir, book_id) {
         Ok(Some((project, _))) => project,
         Ok(None) => return Outcome::Failed(format!("{doc}: no project document")),
         Err(e) => return Outcome::Failed(e),
     };
+    write_loaded_blocking(crdt_dir, book_id, &mut project, |p| plotweb_crdt::project::native::apply(p, edit))
+}
+
+/// The second half of [`edit_native_blocking`], for a caller that loaded the project
+/// itself (with [`load_blocking`], under the same [`Decision`]): run `edit` (which makes
+/// its own change) and save the project only if it moved. `note_index` reads the project
+/// first to learn whether there is anything to do.
+pub fn write_loaded_blocking(
+    crdt_dir: &Path,
+    book_id: &str,
+    project: &mut Project,
+    edit: impl FnOnce(&mut Project) -> Result<(), NativeError>,
+) -> Outcome<String> {
+    use plotweb_crdt::project::ProjectError;
+    let doc = doc_id(book_id);
     let heads = project.doc_mut().get_heads();
-    let result = plotweb_crdt::project::native::apply(&mut project, edit);
+    let result = edit(project);
     match result {
         Ok(()) => {}
         Err(NativeError::Refused(e)) => return Outcome::Refused(e),

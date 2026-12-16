@@ -164,6 +164,7 @@ async fn main() {
     let times_state = state.clone();
     let beta_state = state.clone();
     let history_state = state.clone();
+    let links_state = state.clone();
     let history_boot_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
@@ -222,6 +223,12 @@ async fn main() {
     // baseline for one with no checkpoint yet). Idempotent.
     tokio::spawn(plotweb_server::checkpoint::run(history_state));
     tokio::spawn(plotweb_server::checkpoint::run_boot(history_boot_state));
+
+    // A note's link index is derived from its text but stored in the project: derive it
+    // again on the server once a note body goes quiet, so a device that stored the text
+    // but lost the index (a reload within its save's delay) leaves no device without
+    // the note's edges. Writes only an index that is out of step; see `note_index`.
+    tokio::spawn(plotweb_server::note_index::run(links_state));
 
     // Boot is done: hand the listener over to the app.
     gate.open(app);

@@ -122,6 +122,9 @@ struct Persister {
     store: DocStore,
     pending: Rc<RefCell<Option<Outgoing>>>,
     busy: Rc<Cell<bool>>,
+    /// Whether the last publish landed (`true` before any): each snapshot is whole, so
+    /// the last one holding is all that matters to [`Persister::when_stored`].
+    last_ok: Rc<Cell<bool>>,
     /// Callbacks waiting for the drain loop to empty `pending` and go idle.
     waiters: Rc<RefCell<Vec<Box<dyn FnOnce()>>>>,
     /// The generation this persister last published: while the store still names it,
@@ -134,7 +137,7 @@ struct Outgoing {
     /// This tab's copy when it was queued: what is published if the book is no longer
     /// open by then (with what is stored merged in).
     bytes: Vec<u8>,
-    /// A replacement is waiting in it: publish it as it is, merging nothing. Kept by
+    /// A replacement is waiting in it: publish it merging nothing of what it replaced. Kept by
     /// every later edit until it is published.
     replace: bool,
     /// The copies replacements replaced, to keep as rescued copies in the same step (the
@@ -148,6 +151,7 @@ impl Persister {
             store,
             pending: Rc::new(RefCell::new(None)),
             busy: Rc::new(Cell::new(false)),
+            last_ok: Rc::new(Cell::new(true)),
             waiters: Rc::new(RefCell::new(Vec::new())),
             last: Rc::new(RefCell::new(None)),
         }
@@ -188,6 +192,13 @@ impl Persister {
         self.drain();
     }
 
+    /// [`Persister::when_settled`], told whether the document as it stood at this call
+    /// is stored: the last publish of the drain landed.
+    fn when_stored(&self, f: impl FnOnce(bool) + 'static) {
+        let last_ok = self.last_ok.clone();
+        self.when_settled(move || f(last_ok.get()));
+    }
+
     /// Ensure a drain loop is running; a no-op if one already is (it will pick up
     /// whatever `persist`/`when_settled` just queued on its next iteration).
     fn drain(&self) {
@@ -200,6 +211,7 @@ impl Persister {
         let busy = self.busy.clone();
         let waiters = self.waiters.clone();
         let last = self.last.clone();
+        let last_ok = self.last_ok.clone();
         spawn(async move {
             loop {
                 let next = pending.borrow_mut().take();
@@ -222,6 +234,9 @@ impl Persister {
                             .await;
                         match published {
                             Ok(done) => {
+                                // Stored: the document as it stood when this was queued,
+                                // and more if another tab's work was taken in.
+                                last_ok.set(true);
                                 // Only a generation that is this tab's copy may skip the read
                                 // next time; one holding more (merged into the queued bytes,
                                 // not the open copy) must be read and merged again.
@@ -244,6 +259,7 @@ impl Persister {
                             }
                             Err(e) => {
                                 log::warn!("local-first book: publish failed: {e}");
+                                last_ok.set(false);
                                 if let Some(owed) = retry {
                                     // Merged with anything queued since: the newer copy is
                                     // published, still as a replacement, keeping every copy.
@@ -1453,6 +1469,19 @@ pub(crate) fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R)
     })
 }
 
+/// The open project's heads, if `book_id` is open in project mode (reading them commits
+/// nothing pending: every write here is its own change).
+pub(crate) fn open_project_heads(book_id: &str) -> Option<Vec<automerge::ChangeHash>> {
+    BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let state = slot.as_mut().filter(|s| s.book_id == book_id)?;
+        match &mut state.mode {
+            Mode::Project(project) => Some(project.doc_mut().get_heads()),
+            _ => None,
+        }
+    })
+}
+
 /// The open project's legacy view, if `book_id` is open in project mode.
 pub(crate) fn project_view(book_id: &str) -> Option<BookStructure> {
     BOOK.with(|b| {
@@ -1524,6 +1553,21 @@ pub fn on_settled(book_id: &str, f: impl FnOnce() + 'static) {
     match persister {
         Some(p) => p.when_settled(f),
         None => f(),
+    }
+}
+
+/// [`on_settled`], told whether the open book's document, as it stands now, is stored
+/// on this device (`false`: its last publish failed, or `book_id` is not open).
+pub(crate) fn on_stored(book_id: &str, f: impl FnOnce(bool) + 'static) {
+    let persister = BOOK.with(|b| {
+        b.borrow()
+            .as_ref()
+            .filter(|s| s.book_id == book_id)
+            .map(|s| s.persister.clone())
+    });
+    match persister {
+        Some(p) => p.when_stored(f),
+        None => f(false),
     }
 }
 
@@ -4159,6 +4203,42 @@ mod tests {
         persister.persist(newer.save());
         assert_eq!(stored_keys(&ds), vec!["newer", "seed"], "published as a replacement: nothing merged back");
         assert_eq!(rescued(&fs, "project:replace-fails"), 1, "the replaced copy is kept");
+    }
+
+    /// `when_stored` (what #118's kept note saves wait on) through the locked publish: told
+    /// `false` while publishes fail (a replacement among them stays owed), `true` once one
+    /// lands, merging what another tab stored included.
+    #[test]
+    fn when_stored_says_whether_the_last_publish_landed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let fail = Rc::new(Cell::new(false));
+        let store: Rc<dyn Store> = Rc::new(RescueFails { inner: fs.clone(), fail: fail.clone(), prefix: "" });
+        let ds = DocStore::with_backend(store, "project:stored");
+        let mut seed = doc_with("seed");
+        let mut other = seed.fork();
+        other.put(ROOT, "other_tab", "x").unwrap();
+        other.commit();
+        block_on(ds.publish_snapshot(&other.save())).unwrap();
+        let persister = Persister::new(ds.clone());
+        let told = Rc::new(Cell::new(None));
+        let tell = |told: &Rc<Cell<Option<bool>>>| {
+            let told = told.clone();
+            move |stored| told.set(Some(stored))
+        };
+
+        fail.set(true);
+        persister.replace(seed.save(), None);
+        persister.when_stored(tell(&told));
+        assert_eq!(told.take(), Some(false));
+        fail.set(false);
+        let mut mine = seed.fork();
+        mine.put(ROOT, "mine", "x").unwrap();
+        mine.commit();
+        persister.persist(mine.save());
+        persister.when_stored(tell(&told));
+        assert_eq!(told.take(), Some(true));
+        assert_eq!(stored_keys(&ds), vec!["mine", "other_tab", "seed"], "the other tab's work taken in");
     }
 
     /// Two replacements before the first is published: the copies both replaced are kept.

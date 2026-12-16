@@ -219,6 +219,165 @@ test("a chapter shows which notes say it dramatises them", async ({ page }) => {
   await expect(page.locator(".note-editor-topbar-left")).toContainText("The siege");
 });
 
+test("a reload straight after leaving the note still shows what it dramatises", async ({ page }) => {
+  // The shape this spec used to have, and the one that failed on a busy machine: the
+  // reload comes before the note's save (its index, written into the project) has been
+  // stored on this device or pushed, while the text itself was saved at every keystroke.
+  // The device keeps the save in one small write until the project is stored, and makes
+  // it again on opening (`local_project::keep_until_stored`), so the strip shows at once;
+  // the server's own derivation from the synced text (`note_index`) is the backstop.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  // Long enough for the backstop too: the server's quiet period and the next sync poll.
+  await reloadAndAwaitStrip(page, bookId, 60_000);
+});
+
+/** Open the book again at once, wait for the chapter's strip, and log how long it took. */
+async function reloadAndAwaitStrip(page: Page, bookId: string, timeout: number) {
+  const started = Date.now();
+  await page.goto(`/book/${bookId}`);
+  await openChapter(page, "Three Doors");
+  const opened = Date.now();
+  await expect(page.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], { timeout });
+  const shown = Date.now();
+  console.log(`[strip] ${test.info().title}: ${shown - started} ms after the reload, ${shown - opened} ms after the chapter opened`);
+}
+
+test("a reload before the note's save is stored makes the save again from this device", async ({ page }) => {
+  // Nothing reaches the server once the note is open (every sync request fails), so the
+  // server cannot derive anything: what the reloaded page shows is this device's alone.
+  // The reload comes straight after leaving the note, before its save's project write
+  // has been stored; the save kept beside it is made again when the book opens.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  await reloadAndAwaitStrip(page, bookId, 15_000);
+});
+
+test("a reload while the note is still being written keeps its save", async ({ page }) => {
+  // The same, without leaving the note: its save is still waiting for the editor's
+  // pause when the page goes, so the page writes it as it hides (`pagehide`).
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await reloadAndAwaitStrip(page, bookId, 15_000);
+});
+
+test("a note save kept on this device is made when the book opens, only where nothing changed since", async ({
+  page,
+}) => {
+  // What a reload leaves when it comes before the note's project write was stored: the
+  // save kept in `localStorage` (`plotweb_note_save/{book}/{note}`: the heading, what the
+  // note held before it, the project's heads just after it, when it was made; never the
+  // text, the index is derived again from the stored body). Planted here by hand, with
+  // heads the stored project does not have, so the race is not left to chance. One
+  // save's note still has the title it had before the save: it is renamed. The other's
+  // was renamed since (here, another device): its old rename is not made over that.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  await createNote(page, "The march");
+  const notes = await serverNotes(page, bookId, ["The siege", "The march"]);
+  const siege = notes.find((n) => n.title === "The siege")!;
+  const march = notes.find((n) => n.title === "The march")!;
+
+  const at = Math.floor(Date.now() / 1000);
+  const made = ["ab".repeat(32)];
+  const planted: Array<[string, string]> = [
+    [
+      `plotweb_note_save/${bookId}/${siege.id}`,
+      JSON.stringify({ title: "Siege of Ash", color: null, was: { title: "The siege" }, made, at }),
+    ],
+    [
+      `plotweb_note_save/${bookId}/${march.id}`,
+      JSON.stringify({ title: "March of Ash", color: null, was: { title: "A title it had elsewhere" }, made, at }),
+    ],
+  ];
+  await page.evaluate((planted) => planted.forEach(([key, save]) => localStorage.setItem(key, save)), planted);
+
+  await page.goto(`/book/${bookId}`);
+  await openChapter(page, "Three Doors");
+  await serverNotes(page, bookId, ["Siege of Ash", "The march"]);
+  // Both are done with and forgotten; the second never wrote its title.
+  await expect
+    .poll(() => page.evaluate((keys) => keys.map((k) => localStorage.getItem(k)), planted.map(([k]) => k)), {
+      timeout: 15_000,
+    })
+    .toEqual([null, null]);
+  const after = await serverNotes(page, bookId, ["Siege of Ash", "The march"]);
+  expect(after.some((n) => n.title === "March of Ash")).toBe(false);
+});
+
+test("a device that never got the note's index still sees what it dramatises", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  // The same loss made certain: this device's project never reaches the server once the
+  // sigil is typed, so the note's index exists only here. Its text syncs on its own.
+  // Another device must still be told which notes point at the chapter.
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Both Ways");
+  await addChapter(page, "Three Doors");
+  await createNote(page, "The siege");
+  const chapterId = await serverChapterId(page, bookId, "Three Doors");
+  await serverNotes(page, bookId, ["The siege"]);
+
+  await page.route((url) => url.pathname.includes("/sync/project:"), (route) => route.abort());
+  await openNote(page, "The siege");
+  await typeInNote(page, "dramatised in @Three-Doors");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await leaveNote(page);
+  // The text has reached the server; the index has not been sent.
+  await expect
+    .poll(async () => (await serverNotes(page, bookId, ["The siege"]))[0].content ?? "", { timeout: 30_000 })
+    .toContain("@Three-Doors");
+
+  const other = await browser.newContext({ baseURL });
+  await other.addCookies(await page.context().cookies());
+  const second = await other.newPage();
+  await second.goto(`/book/${bookId}`);
+  await openChapter(second, "Three Doors");
+  await expect(second.locator(".chapter-backlinks .chapter-backlink")).toHaveText(["The siege"], {
+    timeout: 60_000,
+  });
+  // Derived on the server, from the text: the edge names the chapter.
+  expect(JSON.stringify((await serverNotes(page, bookId, ["The siege"]))[0].links ?? {})).toContain(chapterId);
+  await other.close();
+});
+
 test("notes arriving mid-session do not disturb the chapter editor", async ({ page }) => {
   // The "Notes here" strip reads `store.notes` inside the chapter editor's render, so
   // it is fair to ask whether a notes list landing mid-sentence rebuilds the editor
