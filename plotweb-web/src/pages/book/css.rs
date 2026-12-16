@@ -1399,12 +1399,29 @@ pub(super) const NOTES_CSS: &str = r#"
 
 /* ── The Manuscripts zone (P8c): a row per manuscript, a tick per dated scene ──
    Each manuscript draws in its own tone (its place in the binder); excluded
-   scenes are hollow and cut ones dashed, so neither is told by colour alone. */
-.tone-0 { --ms: var(--rinch-color-violet-6); }
-.tone-1 { --ms: var(--rinch-color-orange-6); }
-.tone-2 { --ms: var(--rinch-color-blue-6); }
-.tone-3 { --ms: var(--rinch-color-pink-6); }
-.is-cut { --ms: var(--rinch-color-dimmed); }
+   scenes are hollow and cut ones dashed, so neither is told by colour alone.
+   Spelled out per tone rather than through a custom property set on the
+   element, which the native renderer does not resolve. */
+.tl-ms-row.tone-0 .tl-ms-band { fill: var(--rinch-color-violet-6); }
+.tl-scene.tone-0 .tl-scene-mark { fill: var(--rinch-color-violet-6); stroke: var(--rinch-color-violet-6); }
+.spine-scene.tone-0, .spine-scene.tone-0.is-on { border-left-color: var(--rinch-color-violet-6); }
+.note-scenes-ms.tone-0 .note-scenes-dot { background: var(--rinch-color-violet-6); }
+.tl-ms-row.tone-1 .tl-ms-band { fill: var(--rinch-color-orange-6); }
+.tl-scene.tone-1 .tl-scene-mark { fill: var(--rinch-color-orange-6); stroke: var(--rinch-color-orange-6); }
+.spine-scene.tone-1, .spine-scene.tone-1.is-on { border-left-color: var(--rinch-color-orange-6); }
+.note-scenes-ms.tone-1 .note-scenes-dot { background: var(--rinch-color-orange-6); }
+.tl-ms-row.tone-2 .tl-ms-band { fill: var(--rinch-color-blue-6); }
+.tl-scene.tone-2 .tl-scene-mark { fill: var(--rinch-color-blue-6); stroke: var(--rinch-color-blue-6); }
+.spine-scene.tone-2, .spine-scene.tone-2.is-on { border-left-color: var(--rinch-color-blue-6); }
+.note-scenes-ms.tone-2 .note-scenes-dot { background: var(--rinch-color-blue-6); }
+.tl-ms-row.tone-3 .tl-ms-band { fill: var(--rinch-color-pink-6); }
+.tl-scene.tone-3 .tl-scene-mark { fill: var(--rinch-color-pink-6); stroke: var(--rinch-color-pink-6); }
+.spine-scene.tone-3, .spine-scene.tone-3.is-on { border-left-color: var(--rinch-color-pink-6); }
+.note-scenes-ms.tone-3 .note-scenes-dot { background: var(--rinch-color-pink-6); }
+.tl-ms-row.is-cut .tl-ms-band { fill: var(--rinch-color-dimmed); }
+.tl-scene.is-cut .tl-scene-mark { fill: var(--rinch-color-dimmed); stroke: var(--rinch-color-dimmed); }
+.spine-scene.is-cut, .spine-scene.is-cut.is-on { border-left-color: var(--rinch-color-dimmed); }
+.note-scenes-ms.is-cut .note-scenes-dot { background: var(--rinch-color-dimmed); }
 .tl-ms-line {
     stroke: var(--pw-hairline);
     stroke-width: 1;
@@ -1414,7 +1431,6 @@ pub(super) const NOTES_CSS: &str = r#"
     stroke-dasharray: 4 3;
 }
 .tl-ms-band {
-    fill: var(--ms);
     opacity: 0.18;
 }
 .tl-svg .tl-ms-name {
@@ -1422,8 +1438,6 @@ pub(super) const NOTES_CSS: &str = r#"
     fill: var(--rinch-color-dimmed);
 }
 .tl-scene-mark {
-    fill: var(--ms);
-    stroke: var(--ms);
     stroke-width: 1;
 }
 .tl-scene.is-fuzzy .tl-scene-mark {
@@ -1481,7 +1495,7 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 .spine-scene {
     border: 1px solid var(--rinch-color-border);
-    border-left: 4px solid var(--ms);
+    border-left: 4px solid var(--rinch-color-dimmed);
     border-radius: var(--pw-radius-sm);
     background: var(--rinch-color-surface);
     padding: var(--pw-space-xs) var(--pw-space-sm);
@@ -1502,8 +1516,9 @@ pub(super) const NOTES_CSS: &str = r#"
     border-right-style: dashed;
 }
 .spine-scene.is-on {
-    border-color: var(--rinch-color-teal-6);
-    border-left-color: var(--ms);
+    border-top-color: var(--rinch-color-teal-6);
+    border-right-color: var(--rinch-color-teal-6);
+    border-bottom-color: var(--rinch-color-teal-6);
 }
 .spine-scene-where {
     font-size: var(--pw-text-2xs);
@@ -1522,7 +1537,6 @@ pub(super) const NOTES_CSS: &str = r#"
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--ms);
     flex-shrink: 0;
 }
 .note-scenes-ms.is-cut .note-scenes-dot {
