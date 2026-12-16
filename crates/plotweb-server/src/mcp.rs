@@ -567,8 +567,24 @@ fn card_json(view: &ManuscriptView, calendar: &Calendar, id: &str) -> Option<Val
 
 /// The scenes whose cards name `note` (P8a, "Appears in"), `None` when none does.
 fn appears_in_json(view: &ManuscriptView, note: &str) -> Option<Value> {
-    let tree = &view.tree;
-    let found = cards::appears_in(tree, note);
+    appears_json(&view.tree, &cards::appears_in(&view.tree, note))
+}
+
+/// "Appears in" for every note in `notes`, from one walk of the tree
+/// ([`cards::appearances`]): the notes no card names are left out.
+fn appearances_json(view: &ManuscriptView, notes: &[String]) -> HashMap<String, Value> {
+    let all = cards::appearances(&view.tree);
+    notes
+        .iter()
+        .filter_map(|n| {
+            let found = all.get(n.as_str())?;
+            Some((n.clone(), appears_json(&view.tree, found)?))
+        })
+        .collect()
+}
+
+/// One note's "Appears in" as the read tools show it, `None` when it is empty.
+fn appears_json(tree: &Tree, found: &cards::AppearsIn) -> Option<Value> {
     if found.entries.is_empty() {
         return None;
     }
@@ -594,9 +610,10 @@ fn appears_in_json(view: &ManuscriptView, note: &str) -> Option<Value> {
 }
 
 impl PlotwebMcp {
-    /// The book's tree for the card read-outs (P8a): `None` for a book with none (not
-    /// cut over) or one that cannot be read just now (the reads then show no cards
-    /// rather than failing).
+    /// The book's tree for the card read-outs of the note tools (P8a): `None` for a
+    /// book with none (not cut over) or one that cannot be read just now (the reads then
+    /// show no cards rather than failing). The manuscript tools take theirs from the
+    /// read that gave them the text ([`Self::manuscript_and_view`]).
     async fn tree_view(&self, book_id: &str) -> Option<ManuscriptView> {
         crate::manuscript::read(&self.state, book_id).await.map(|r| r.view)
     }
@@ -613,7 +630,16 @@ impl PlotwebMcp {
     /// Every included section of a book's manuscript, in reading order, with its
     /// served body as plain text (a flat book: its chapters).
     async fn manuscript(&self, book_id: &str) -> Result<Vec<ChapterText>, CallToolResult> {
-        let listed = crate::manuscript::parts(&self.state, book_id)
+        Ok(self.manuscript_and_view(book_id).await?.0)
+    }
+
+    /// [`Self::manuscript`], with the tree the sections were read from (`None` for a
+    /// book with none), for the scene cards.
+    async fn manuscript_and_view(
+        &self,
+        book_id: &str,
+    ) -> Result<(Vec<ChapterText>, Option<ManuscriptView>), CallToolResult> {
+        let (listed, _, view) = crate::manuscript::manuscript_and_view(&self.state, book_id)
             .await
             .map_err(|e| {
                 eprintln!("[mcp] read the manuscript of {book_id}: {e}");
@@ -621,7 +647,7 @@ impl PlotwebMcp {
             })?;
         // The manuscript walk already serves a cut-over book's bodies from the
         // canonical store (F3); this only splits them into text blocks.
-        Ok(listed
+        let texts: Vec<ChapterText> = listed
             .into_iter()
             .map(|part| ChapterText {
                 word_count: part.chapter.word_count,
@@ -630,7 +656,8 @@ impl PlotwebMcp {
                 id: part.chapter.id,
                 title: part.chapter.title,
             })
-            .collect())
+            .collect();
+        Ok((texts, view))
     }
 
     /// One included section (a chapter of a flat book), or the tool's answer.
@@ -640,9 +667,19 @@ impl PlotwebMcp {
         id: &str,
         what: &str,
     ) -> Result<crate::manuscript::Part, CallToolResult> {
-        match crate::manuscript::part(&self.state, book_id, id).await {
-            Ok(Some(part)) => Ok(part),
-            Ok(None) => Err(tool_error("chapter not found")),
+        Ok(self.section_and_view(book_id, id, what).await?.0)
+    }
+
+    /// [`Self::section`], with the tree it was read from (`None` for a book with none).
+    async fn section_and_view(
+        &self,
+        book_id: &str,
+        id: &str,
+        what: &str,
+    ) -> Result<(crate::manuscript::Part, Option<ManuscriptView>), CallToolResult> {
+        match crate::manuscript::part_and_view(&self.state, book_id, id).await {
+            Ok((Some(part), view)) => Ok((part, view)),
+            Ok((None, _)) => Err(tool_error("chapter not found")),
             Err(e) => {
                 eprintln!("[mcp] {what}: {e}");
                 Err(tool_error("this chapter's stored text could not be read"))
@@ -816,11 +853,10 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let manuscript = match self.manuscript(&p.book_id).await {
+        let (manuscript, view) = match self.manuscript_and_view(&p.book_id).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
-        let view = self.tree_view(&p.book_id).await;
         let calendar = view.as_ref().map(calendar_of);
         // A nested section also says how deep it sits (a flat book has none), and a
         // section with a filled-in scene card carries it (P8a).
@@ -902,8 +938,8 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let part = match self.section(&p.book_id, &p.chapter_id, "read_chapter").await {
-            Ok(part) => part,
+        let (part, view) = match self.section_and_view(&p.book_id, &p.chapter_id, "read_chapter").await {
+            Ok(found) => found,
             Err(e) => return Ok(e),
         };
         let body = text::readable_text(&part.chapter.content, legacy_format(&part));
@@ -913,8 +949,8 @@ impl PlotwebMcp {
             "title": ch.title,
             "word_count": plotweb_git::chapter::count_words(&ch.content),
         });
-        if let Some(view) = self.tree_view(&p.book_id).await
-            && let Some(card) = card_json(&view, &calendar_of(&view), &ch.id)
+        if let Some(view) = &view
+            && let Some(card) = card_json(view, &calendar_of(view), &ch.id)
         {
             meta["card"] = card;
         }
@@ -991,7 +1027,7 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let manuscript = match self.manuscript(&p.book_id).await {
+        let (manuscript, view) = match self.manuscript_and_view(&p.book_id).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
@@ -1007,7 +1043,7 @@ impl PlotwebMcp {
         });
         // Scenes per status (P8a): every included section with a card, by its status in
         // the project's list order, then keys the list no longer has, then no status.
-        if let Some(view) = self.tree_view(&p.book_id).await {
+        if let Some(view) = view {
             let mut counts: Vec<(Option<String>, Option<String>, u64, u64)> = view
                 .statuses
                 .iter()
@@ -1069,14 +1105,27 @@ impl PlotwebMcp {
             .iter()
             .flat_map(|(p, kids)| kids.iter().map(move |k| (k.as_str(), p.as_str())))
             .collect();
-        let view = self.tree_view(&p.book_id).await;
+        // "Appears in" for every note from one walk of the tree, off the async workers
+        // (a book of many notes and scenes is real work).
+        let mut appears = match self.tree_view(&p.book_id).await {
+            Some(view) => {
+                let ids: Vec<String> = resp.notes.iter().map(|n| n.id.clone()).collect();
+                tokio::task::spawn_blocking(move || appearances_json(&view, &ids))
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("[mcp] list_notes: appears_in worker failed: {e}");
+                        HashMap::new()
+                    })
+            }
+            None => HashMap::new(),
+        };
         let listed: Vec<Value> = resp
             .notes
             .iter()
             .map(|n| {
                 let mut summary = Self::note_summary(n, parent_of.get(n.id.as_str()).copied());
-                if let Some(appears) = view.as_ref().and_then(|v| appears_in_json(v, &n.id)) {
-                    summary["appears_in"] = appears;
+                if let Some(found) = appears.remove(n.id.as_str()) {
+                    summary["appears_in"] = found;
                 }
                 summary
             })

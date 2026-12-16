@@ -117,6 +117,27 @@ fn appears_in_groups_by_manuscript_in_reading_order_then_cut_scenes() {
 }
 
 #[test]
+fn appearances_answers_appears_in_for_every_node_at_once() {
+    let mut s = with_cast(with_pov(scene("s", "road", "X"), "x"), "x", 1);
+    s.card.setting = Some("flats".into());
+    s.card.cast.insert("ghost".into(), 2); // a member the tree does not have
+    let mut nodes = vec![s, note("x", NOTES_ROOT, "Z")];
+    nodes.extend(book().nodes().map(|n| n.record.clone()));
+    let tree = materialize(nodes);
+    let all = appearances(&tree);
+    for id in ["ines", "flats", "x", "ghost", "plain", "ch1", "road", "nope"] {
+        assert_eq!(
+            all.get(id).cloned().unwrap_or_default(),
+            appears_in(&tree, id),
+            "{id}"
+        );
+    }
+    // Only nodes some live card names have an entry.
+    let named: Vec<&str> = all.keys().map(NodeId::as_str).collect();
+    assert_eq!(named, ["flats", "ghost", "ines", "x"]);
+}
+
+#[test]
 fn a_note_named_twice_on_a_card_is_listed_once_as_the_first_of_pov_setting_with() {
     let mut s = with_cast(with_pov(scene("s", "m", "V"), "x"), "x", 1);
     s.card.setting = Some("x".into());

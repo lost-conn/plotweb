@@ -174,42 +174,67 @@ pub struct AppearsIn {
 }
 
 /// Every live scene whose card names `note` as its POV, setting or a cast member,
-/// computed from the structure alone (no body is opened). Never the trash.
+/// computed from the structure alone (no body is opened). Never the trash. For many
+/// notes at once use [`appearances`], which walks the tree once.
 pub fn appears_in(tree: &Tree, note: &str) -> AppearsIn {
     let mut out = AppearsIn::default();
+    each_scene(tree, |id, card, manuscript, unread| {
+        if let Some(how) = card.names(note) {
+            out.add(id, manuscript, how, unread);
+        }
+    });
+    out
+}
+
+/// [`appears_in`] for every node some card names, in one walk of the tree: the same
+/// answer for each (a node no live card names has no entry).
+pub fn appearances(tree: &Tree) -> BTreeMap<NodeId, AppearsIn> {
+    let mut out: BTreeMap<NodeId, AppearsIn> = BTreeMap::new();
+    each_scene(tree, |id, card, manuscript, unread| {
+        for target in card.targets() {
+            if let Some(how) = card.names(target.as_str()) {
+                out.entry(target.clone()).or_default().add(id, manuscript, how, unread);
+            }
+        }
+    });
+    out
+}
+
+impl AppearsIn {
+    fn add(&mut self, scene: &NodeId, manuscript: Option<&NodeId>, how: Appearance, unread: bool) {
+        if !unread {
+            self.scenes += 1;
+            if how == Appearance::Pov {
+                self.pov += 1;
+            }
+        }
+        self.entries.push(Appearing { scene: scene.clone(), manuscript: manuscript.cloned(), how, unread });
+    }
+}
+
+/// Every live node with a card, once each, in [`AppearsIn::entries`]' order: each
+/// manuscript in binder order and reading order, then the notes tree (cut scenes).
+/// `unread`: a cut scene, or one a reader of its manuscript would not meet.
+fn each_scene(tree: &Tree, mut visit: impl FnMut(&NodeId, &Card, Option<&NodeId>, bool)) {
     let mut seen: BTreeSet<NodeId> = BTreeSet::new();
-    let mut visit = |id: &NodeId, manuscript: Option<&NodeId>, out: &mut AppearsIn| {
+    let mut walk = |id: &NodeId, manuscript: Option<&NodeId>| {
         if !tree.is_live(id.as_str()) || !has_card(tree, id.as_str()) || !seen.insert(id.clone()) {
             return;
         }
-        let Some(how) = tree.record(id.as_str()).and_then(|r| r.card.names(note)) else {
-            return;
-        };
+        let Some(record) = tree.record(id.as_str()) else { return };
         let unread = manuscript.is_none() || !tree.included(id.as_str());
-        if !unread {
-            out.scenes += 1;
-            if how == Appearance::Pov {
-                out.pov += 1;
-            }
-        }
-        out.entries.push(Appearing {
-            scene: id.clone(),
-            manuscript: manuscript.cloned(),
-            how,
-            unread,
-        });
+        visit(id, &record.card, manuscript, unread);
     };
     for root in tree.manuscripts() {
         for id in tree.subtree(root.as_str()) {
-            visit(&id, Some(root), &mut out);
+            walk(&id, Some(root));
         }
     }
     for top in tree.top_notes() {
         for id in tree.subtree(top.as_str()) {
-            visit(&id, None, &mut out);
+            walk(&id, None);
         }
     }
-    out
 }
 
 /// The included scenes that happen during event `event` (§4.3, "Scenes during this
