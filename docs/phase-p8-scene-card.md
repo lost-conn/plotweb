@@ -191,7 +191,9 @@ of `{key, label}` in order, last-writer-wins as a whole (two devices editing the
 once is rare, and the loser's edit is one rename). Colour comes from the place in the list,
 from dim to amber to teal, so there is no colour picker. A scene whose key is no longer in
 the list shows the key itself, dim, and the filter still offers it, so nothing vanishes. No
-key in the list is the default; a new scene has no status.
+key in the list is the default; a new scene has no status. A key is at most
+`MAX_STATUS_LEN` (32 bytes), enforced by `card::set` and by `check_push`, so P8d's list
+editor must keep its keys within it (labels are free).
 
 ### 2.5 How POV, setting and cast point at notes
 
@@ -211,9 +213,13 @@ it would be lost by restoring the note. Reading by id makes each of these cases 
 question.
 
 **What may be pointed at.** The card ops (§2.7) accept a live node that is not a manuscript
-root and is not included: a note, wherever it is filed (`native::is_note`). A scene cannot
-be a POV. Readers tolerate anything (an id that later moved into a manuscript is shown with
-its title).
+root, is not included and has **no card of its own**: a note, wherever it is filed
+(`native::is_note` and not `cards::has_card`). A scene cannot be a POV, setting or cast
+member, not even a cut or excluded one (which the note tools otherwise reach as a note).
+`check_push` refuses a freshly written target with a card only when the writer saw it have
+one (the op giving it its role is in the writing change's history), so a note another
+device made a scene concurrently is never refused (§2.9). Readers tolerate anything (an id
+that later moved into a manuscript, or became a scene, is shown with its title).
 
 **Why cast is one key per member.** The natural shape, a list or a map under one `cast`
 key, has a hole: the first time two devices each add a cast member to a scene offline,
@@ -289,9 +295,12 @@ can undo:
 
 - a freshly written `pov`, `setting` or `cast:` key names a node key of the merged document
   that is not reserved (`PushRefusal::CardTarget`). Keys are never deleted, so a note a
-  correct writer saw is always there, trashed or not;
-- a `cast:` value is an integer, and a `synopsis` value is a string of at most 2,000
-  characters (`PushRefusal::CardValue`);
+  correct writer saw is always there, trashed or not. Nor may it name a node with a card
+  (§2.5) **the writer saw have one**: the op that gave the target its winning role is in
+  the history of the change that wrote the target. A role given concurrently is not
+  refused;
+- a `cast:` value is an integer, a `synopsis` value is a string of at most 2,000
+  characters, and a `status` a string of at most 32 bytes (`PushRefusal::CardValue`);
 - nothing else about the card: in particular a card on a node without a role is not
   refused (a role can change concurrently; such a card is simply not shown).
 

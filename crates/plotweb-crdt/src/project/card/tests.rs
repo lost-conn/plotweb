@@ -116,11 +116,19 @@ fn a_card_names_only_notes() {
     assert_eq!(set_card(&mut p, "s1", cast("c1")), refused(NOT_A_NOTE));
     let setting = CardPatch { setting: Some(Some("s1".into())), ..CardPatch::default() };
     assert_eq!(set_card(&mut p, "s1", setting), refused(NOT_A_NOTE));
-    // A note wherever it is filed: in the notes, chapter-local (excluded), a cut scene.
-    for target in ["ines", "l1", "c3"] {
+    // Not a scene either, though the tools reach it as a note: a cut one (c3) or an
+    // excluded one (x1) has a card of its own.
+    on_device(&mut p, |p| binder::create(p, "x1", "Alternate", "c1", 2, NewNode::Section)).unwrap();
+    on_device(&mut p, |p| binder::set_excluded(p, "x1", true)).unwrap();
+    for target in ["c3", "x1"] {
+        assert_eq!(set_card(&mut p, "s1", pov(target)), refused(NOT_A_NOTE), "{target}");
+        assert_eq!(set_card(&mut p, "s1", cast(target)), refused(NOT_A_NOTE), "{target}");
+    }
+    // A note wherever it is filed: in the notes, chapter-local (excluded).
+    for target in ["ines", "l1"] {
         set_card(&mut p, "s1", pov(target)).unwrap();
     }
-    assert!(card(&p, "s1").pov.is_some_and(|n| n.as_str() == "c3"));
+    assert!(card(&p, "s1").pov.is_some_and(|n| n.as_str() == "l1"));
 }
 
 #[test]
@@ -386,6 +394,42 @@ fn a_push_naming_no_node_or_out_of_shape_is_refused() {
         r,
         Err(vec![PushRefusal::CardTarget { node: "s9".into(), field: "pov".into(), target: "nobody".into() }])
     );
+}
+
+#[test]
+fn a_push_naming_a_scene_it_knew_is_refused_but_not_one_made_a_scene_concurrently() {
+    use automerge::ScalarValue as V;
+    // c3 is a cut scene: it has a card of its own, and the device knew it.
+    let put = |key: &'static str, v: V| move |p: &mut Project, obj: &ObjId| {
+        p.doc_mut().put(obj, key, v).unwrap();
+    };
+    assert_eq!(pushed(put("pov", V::Str("c3".into()))), Err(vec![target("pov", "c3")]));
+    assert_eq!(pushed(put("setting", V::Str("c1".into()))), Err(vec![target("setting", "c1")]));
+    assert_eq!(pushed(put("cast:c3", V::Uint(2))), Err(vec![target("cast:c3", "c3")]));
+
+    // One device names Ines while another files her into a chapter (she takes a role
+    // there, so she has a card): the namer never saw it, and is not refused.
+    let mut server = book();
+    let mut namer = Project::load(&server.save()).unwrap();
+    let mut filer = Project::load(&server.save()).unwrap();
+    on_device(&mut filer, |p| binder::move_node(p, "ines", "c1", 0)).unwrap();
+    assert!(plotweb_common::tree::cards::has_card(&filer.tree(), "ines"));
+    set_card(&mut namer, "s1", CardPatch { pov: Some(Some("ines".into())), ..CardPatch::default() }).unwrap();
+    let before = server.doc().clone();
+    server.doc_mut().merge(filer.doc_mut()).unwrap();
+    check_push(&before, server.doc(), |_| false).unwrap();
+    let before = server.doc().clone();
+    server.doc_mut().merge(namer.doc_mut()).unwrap();
+    check_push(&before, server.doc(), |_| false).expect("a concurrent role is not the namer's fault");
+    // Once it has seen her role, naming her is refused.
+    let mut synced = Project::load(&server.save()).unwrap();
+    let obj = node_obj(&synced, "s1");
+    synced.doc_mut().put(&obj, "cast:ines", 9u64).unwrap();
+    synced.doc_mut().commit();
+    let before = server.doc().clone();
+    let mut after = server.doc().clone();
+    after.merge(synced.doc_mut()).unwrap();
+    assert_eq!(check_push(&before, &after, |_| false), Err(vec![target("cast:ines", "ines")]));
 }
 
 #[test]

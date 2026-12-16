@@ -55,8 +55,9 @@ pub struct CardPatch {
 
 /// Edit node `id`'s card. Refuses, writing nothing, when the node is not live or has no
 /// role ([`NO_CARD`]), a POV, setting or added cast member is not a note
-/// ([`super::native::is_note`]: a live node that is not included, wherever it is filed)
-/// or is the node itself ([`NOT_A_NOTE`]), the synopsis is over 2,000 characters, the
+/// ([`super::native::is_note`]: a live node that is not included, wherever it is filed,
+/// and has no card of its own, so never a scene, excluded or cut) or is the node itself
+/// ([`NOT_A_NOTE`]), the synopsis is over 2,000 characters, the
 /// status is not in the project's list ([`Project::statuses`]), or the *When* is placed
 /// against the node itself or a node the project does not have. Clearing a field or
 /// removing a member never checks what it named (a trashed or vanished note can always
@@ -66,7 +67,7 @@ pub fn set(p: &mut Project, id: &str, patch: CardPatch) -> Result<(), NativeErro
     if !tree.is_live(id) || !cards::has_card(&tree, id) {
         return Err(NativeError::Refused(NO_CARD.to_string()));
     }
-    let note = |target: &str| target != id && is_note(&tree, target);
+    let note = |target: &str| target != id && is_note(&tree, target) && !cards::has_card(&tree, target);
     for target in patch
         .pov
         .iter()

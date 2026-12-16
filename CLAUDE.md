@@ -56,8 +56,8 @@ project's next stamp counter; never one object, so concurrent adds both land and
 remove). Its *When* is the node's `span`/`relative` facets, unchanged. `ROOT.schema` stays 1
 (older builds neither read nor write the keys); the keys and shapes become frozen format once P8b
 ships. The only writer is `project::card::set(p, id, CardPatch)` inside `native::apply` (refuses a
-node that is not live or has no role, a target that is not a note per `native::is_note` or is the
-node, an over-long synopsis, a status not in the list); **no REST route** writes a card, it
+node that is not live or has no role, a target that is not a note per `native::is_note`, has a
+card of its own (never a scene, cut or excluded ones included) or is the node, an over-long synopsis, a status not in the list); **no REST route** writes a card, it
 reaches the server by sync. Readers never see one (export, Preview, beta: byte-identical, test in
 `tests/tree_surfaces.rs`), checkpoints do not record it (a card edit makes none; a restore leaves
 cards alone), `check_legacy` ignores it (a card never makes a book non-flat). `cards::appears_in`
@@ -191,7 +191,9 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   top-level node refuses text 409). A server-made note body is always `note:{id}`. Flat parity:
   `tests/native.rs`. `check_push` also refuses a node with two bodies, a renamed or removed
   body, and a new body not named after its node, and (P8a) a freshly written card key naming no
-  node (`CardTarget`: `pov`, `setting`, `cast:{id}`) or of the wrong shape (`CardValue`: a cast
+  node, or a node with a card the writer saw have one (its role op is in the writing change's
+  history; a concurrent role is never refused) (`CardTarget`: `pov`, `setting`, `cast:{id}`),
+  or of the wrong shape (`CardValue`: a cast
   order not a non-negative integer, a synopsis not a string of ≤ 2,000 chars, a status not a
   string of ≤ 32 bytes); a card on a role-less node is not refused.
 - **Binder switch (P7a; on for every book since P7d; `src/binder.rs`)**:

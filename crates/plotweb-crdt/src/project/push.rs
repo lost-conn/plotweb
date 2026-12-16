@@ -49,7 +49,11 @@
 //!   (a value it holds now that it did not, conflicts included): a fresh `pov`,
 //!   `setting` or `cast:{id}` key names a node key of the merged document that is a
 //!   node id ([`PushRefusal::CardTarget`]; keys are never deleted, so a note a correct
-//!   writer saw is always there, trashed or not); a `cast:` value is a non-negative
+//!   writer saw is always there, trashed or not), and not a node with a card of its own
+//!   (a scene, cut or excluded ones included) **that the writer saw have one**: the op
+//!   giving it its role is in the writing change's history. A note another device made
+//!   a scene concurrently is not refused (no correct client could have known); a
+//!   `cast:` value is a non-negative
 //!   integer, a `synopsis` a string of at most 2,000 characters, and a `status` a string
 //!   of at most 32 bytes ([`PushRefusal::CardValue`]). Nothing else about a card: a card
 //!   on a node without a role is not refused (a role can change concurrently; such a
@@ -68,13 +72,13 @@
 //! already safe and visible (the "recovered" badge). Decided in P7's design pass (§2.3);
 //! not a gap to close.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use automerge::{AutoCommit, ObjId, ROOT, ReadDoc};
+use automerge::{AutoCommit, ChangeHash, ObjId, ROOT, ReadDoc};
 
 use plotweb_common::tree::cards::{CAST_PREFIX, MAX_STATUS_LEN, MAX_SYNOPSIS_CHARS};
-use plotweb_common::tree::{self, Loc, NodeId};
+use plotweb_common::tree::{self, Kind, Loc, NodeId};
 
 use super::{cast_order, get_obj, get_str, raw_locs, read_took};
 
@@ -148,7 +152,7 @@ impl fmt::Display for PushRefusal {
                 write!(f, "node {node}: {body} is not named after the node")
             }
             PushRefusal::CardTarget { node, field, target } => {
-                write!(f, "node {node}: its card's {field} names {target:?}, which is not a node")
+                write!(f, "node {node}: its card's {field} names {target:?}, which is not a note it may name")
             }
             PushRefusal::CardValue { node, field } => {
                 write!(f, "node {node}: its card's {field} holds a value of the wrong shape")
@@ -237,6 +241,7 @@ pub fn check_push(
 
     let old = nodes_of(before);
     let new = nodes_of(after);
+    let mut suspects: Vec<Suspect> = Vec::new();
     for (id, was) in &old {
         match new.get(id) {
             None => refusals.push(PushRefusal::NodeDeleted(id.clone())),
@@ -302,7 +307,7 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
-        card_refusals(before, was.map(|w| &w.obj), after, &now.obj, id, &new, &mut refusals);
+        card_refusals(before, was.map(|w| &w.obj), after, &now.obj, id, &new, &mut refusals, &mut suspects);
         // The node's body, if this push touched it (any value of it).
         let bodies_before = was.map(|w| w.bodies.as_slice()).unwrap_or_default();
         if now.bodies.as_slice() == bodies_before {
@@ -354,8 +359,79 @@ pub fn check_push(
             });
         }
     }
+    refusals.extend(names_a_card_it_saw(after, suspects));
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// A freshly written card target that has a card of its own now (a scene: P8a's
+/// decision, a card names only notes without one), to be refused only if the writer
+/// saw it so ([`names_a_card_it_saw`]).
+struct Suspect {
+    refusal: PushRefusal,
+    /// The op that wrote the target.
+    wrote: automerge::ObjId,
+    /// The op that gave the target its role (the winning `role` value).
+    role: automerge::ObjId,
+}
+
+/// The suspects whose writer **saw** the target's role: the change holding the op that
+/// gave it the role is the writing change or one of its ancestors. A role given
+/// concurrently (another device made the note a scene while this one named it) is not
+/// the writer's fault and is never refused: such a target simply is not shown as one.
+fn names_a_card_it_saw(after: &AutoCommit, suspects: Vec<Suspect>) -> Vec<PushRefusal> {
+    if suspects.is_empty() {
+        return Vec::new();
+    }
+    // Rare (a correct client never names a node with a card), so the history is read
+    // only here, from a copy (reading changes needs `&mut`).
+    let mut doc = after.clone();
+    let changes = doc.get_changes(&[]);
+    let holding = |op: &automerge::ObjId| -> Option<ChangeHash> {
+        let automerge::ObjId::Id(counter, actor, _) = op else { return None };
+        changes
+            .iter()
+            .find(|c| c.actor_id() == actor && c.start_op().get() <= *counter && *counter <= c.max_op())
+            .map(|c| c.hash())
+    };
+    let deps: HashMap<ChangeHash, Vec<ChangeHash>> =
+        changes.iter().map(|c| (c.hash(), c.deps().to_vec())).collect();
+    let saw = |by: ChangeHash, seen: ChangeHash| {
+        let mut stack = vec![by];
+        let mut visited = HashSet::new();
+        while let Some(h) = stack.pop() {
+            if h == seen {
+                return true;
+            }
+            if visited.insert(h) {
+                stack.extend(deps.get(&h).into_iter().flatten().copied());
+            }
+        }
+        false
+    };
+    suspects
+        .into_iter()
+        .filter(|s| match (holding(&s.wrote), holding(&s.role)) {
+            (Some(by), Some(seen)) => saw(by, seen),
+            // An op in no change (not committed): nothing to tell, so nothing refused.
+            _ => false,
+        })
+        .map(|s| s.refusal)
+        .collect()
+}
+
+/// The winning `role` op of node `target` if it has a card in `doc` (a node, not a
+/// manuscript root, with a role).
+fn card_of(doc: &AutoCommit, nodes: &BTreeMap<String, NodeState>, target: &str) -> Option<automerge::ObjId> {
+    let obj = &nodes.get(target)?.obj;
+    let kind = get_str(doc, obj, "kind").map(|k| Kind::parse(&k)).unwrap_or_default();
+    if kind != Kind::Node {
+        return None;
+    }
+    match doc.get(obj, "role").ok().flatten() {
+        Some((v, op)) if v.to_str().is_some() => Some(op),
+        _ => None,
+    }
 }
 
 /// The scene card rules (see the module docs) for one node: `was` is its map in
@@ -368,6 +444,7 @@ fn card_refusals(
     id: &str,
     nodes: &BTreeMap<String, NodeState>,
     refusals: &mut Vec<PushRefusal>,
+    suspects: &mut Vec<Suspect>,
 ) {
     let names_a_node = |target: &str| NodeId::from(target).is_node_id() && nodes.contains_key(target);
     for key in after.keys(now) {
@@ -386,12 +463,11 @@ fn card_refusals(
                     .collect()
             })
             .unwrap_or_default();
-        let fresh: Vec<automerge::Value<'_>> = after
+        let fresh: Vec<(automerge::Value<'_>, automerge::ObjId)> = after
             .get_all(now, key.as_str())
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, op)| !old.contains(op))
-            .map(|(v, _)| v)
             .collect();
         if fresh.is_empty() {
             continue;
@@ -402,22 +478,31 @@ fn card_refusals(
             field: key.clone(),
             target: target.to_string(),
         };
+        // A target naming a node that has a card now: refused only if the writer saw
+        // it have one (checked once every node is through, [`names_a_card_it_saw`]).
+        let mut suspect = |t: &str, wrote: &automerge::ObjId| {
+            if let Some(role) = card_of(after, nodes, t) {
+                suspects.push(Suspect { refusal: target(t), wrote: wrote.clone(), role });
+            }
+        };
         if let Some(member) = key.strip_prefix(CAST_PREFIX) {
             if !names_a_node(member) {
                 refusals.push(target(member));
+            } else if let Some((_, op)) = fresh.iter().find(|(v, _)| cast_order(v).is_some()) {
+                suspect(member, op);
             }
-            if fresh.iter().any(|v| cast_order(v).is_none()) {
+            if fresh.iter().any(|(v, _)| cast_order(v).is_none()) {
                 refusals.push(value());
             }
             continue;
         }
         let mut wrong_shape = false;
-        for v in &fresh {
+        for (v, op) in &fresh {
             let text = v.to_str();
             match key.as_str() {
                 "pov" | "setting" => match text {
                     Some(t) if !names_a_node(t) => refusals.push(target(t)),
-                    Some(_) => {}
+                    Some(t) => suspect(t, op),
                     None => wrong_shape = true,
                 },
                 "synopsis" => {

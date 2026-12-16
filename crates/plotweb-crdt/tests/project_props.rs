@@ -2072,7 +2072,7 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
                 span: want.span.clone(),
                 relative: None,
             };
-            let note = |t: &str| t != id && native::is_note(&tree, t);
+            let note = |t: &str| t != id && native::is_note(&tree, t) && !cards::has_card(&tree, t);
             let targets_ok = patch.pov.iter().chain(patch.setting.iter()).flatten().chain(patch.cast_add.iter()).all(|t| note(t));
             let status_ok = !matches!(&patch.status, Some(Some(k)) if k == "someday");
             let lands = tree.is_live(&id) && cards::has_card(&tree, &id) && targets_ok && status_ok;
