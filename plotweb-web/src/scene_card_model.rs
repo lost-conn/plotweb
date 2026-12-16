@@ -392,6 +392,25 @@ pub fn synopsis_patch(data: &CardData, text: &str) -> Option<CardPatch> {
     (want != data.synopsis).then(|| CardPatch { synopsis: Some(want), ..Default::default() })
 }
 
+/// Escape in the synopsis field: put back `was` (what the synopsis said when the field
+/// opened) only if the card still holds exactly what this field session last wrote
+/// (`saved`; `None` when it wrote nothing) and no conflict is shown. Anything else (a
+/// text from another device that arrived meanwhile, a conflict) is not this field's to
+/// undo: the field just closes.
+pub fn escape_patch(data: &CardData, was: &str, saved: Option<&Option<String>>) -> Option<CardPatch> {
+    let saved = saved?;
+    if &data.synopsis != saved || !data.also.is_empty() {
+        return None;
+    }
+    synopsis_patch(data, was)
+}
+
+/// Whether a pause in typing saves the synopsis: not while a conflict is shown, so a
+/// pause never settles one quietly (Enter, a click away and Keep still do).
+pub fn pause_saves(data: &CardData) -> bool {
+    data.also.is_empty()
+}
+
 /// Said when a synopsis was cut to its limit (the desktop field has no `maxlength`).
 pub const SYNOPSIS_CUT_NOTICE: &str =
     "A synopsis holds at most 2,000 characters, so only the first 2,000 were saved.";

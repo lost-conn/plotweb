@@ -44,6 +44,9 @@ pub struct CardState {
     synopsis: Signal<Option<(String, String)>>,
     /// What the synopsis said when the field was opened (Escape puts it back).
     synopsis_was: Signal<Option<String>>,
+    /// What this field session last wrote (`None`: nothing yet). Escape puts `was` back
+    /// only over exactly this.
+    synopsis_saved: Signal<Option<Option<String>>>,
     synopsis_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// The open picker: the node and which part of its card.
     picker: Signal<Option<(String, Field)>>,
@@ -63,6 +66,7 @@ impl CardState {
         CardState {
             synopsis: Signal::new(None),
             synopsis_was: Signal::new(None),
+            synopsis_saved: Signal::new(None),
             synopsis_timer: Signal::new(None),
             picker: Signal::new(None),
             query: Signal::new(String::new()),
@@ -146,6 +150,7 @@ fn write(state: BookState, id: &str, patch: Option<plotweb_crdt::project::card::
 
 fn start_synopsis(state: BookState, id: &str, text: &str) {
     state.card.synopsis_was.set(Some(text.to_string()));
+    state.card.synopsis_saved.set(None);
     state.card.synopsis.set(Some((id.to_string(), text.to_string())));
 }
 
@@ -189,7 +194,11 @@ fn save_synopsis(state: BookState, store: AppStore) {
         crate::local_book::notice(model::SYNOPSIS_CUT_NOTICE);
     }
     if let Some(data) = data_of(state, store, &id).filter(|d| d.live) {
-        write(state, &id, model::synopsis_patch(&data, &text));
+        let patch = model::synopsis_patch(&data, &text);
+        if let Some(wrote) = patch.as_ref().and_then(|p| p.synopsis.clone()) {
+            state.card.synopsis_saved.set(Some(wrote));
+        }
+        write(state, &id, patch);
     }
 }
 
@@ -202,14 +211,17 @@ pub(super) fn save_synopsis_now(state: BookState, store: AppStore) {
 }
 
 /// Escape: close the field and put back what the synopsis said when it was opened,
-/// undoing a save made by a pause in this edit.
+/// undoing a save made by a pause in this edit, but only while the card still holds
+/// what this edit wrote and shows no conflict ([`model::escape_patch`]): a text another
+/// device wrote meanwhile is never overwritten.
 fn cancel_synopsis(state: BookState, store: AppStore) {
     cancel_timer(state);
     let Some((id, _)) = state.card.synopsis.get() else { return };
     state.card.synopsis.set(None);
     let was = state.card.synopsis_was.get().unwrap_or_default();
+    let saved = state.card.synopsis_saved.get();
     if let Some(data) = data_of(state, store, &id).filter(|d| d.live) {
-        write(state, &id, model::synopsis_patch(&data, &was));
+        write(state, &id, model::escape_patch(&data, &was, saved.as_ref()));
     }
 }
 
@@ -244,7 +256,10 @@ fn typed(state: BookState, store: AppStore, text: String) {
                 return;
             }
             state.card.synopsis_timer.set(None);
-            save_synopsis(state, store);
+            let Some((id, _)) = state.card.synopsis.get() else { return };
+            if data_of(state, store, &id).is_some_and(|d| model::pause_saves(&d)) {
+                save_synopsis(state, store);
+            }
         })
     });
     state.card.synopsis_timer.set(Some(handle));

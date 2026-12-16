@@ -404,3 +404,33 @@ fn a_trashed_pov_is_named_in_the_trash_in_the_binder_and_the_outline() {
         .unwrap();
     assert_eq!(tile.pov.as_deref(), Some("Ines Varga (in the trash)"));
 }
+
+#[test]
+fn escape_puts_back_only_over_what_this_field_wrote() {
+    let card = |synopsis: Option<&str>, also: &[&str]| CardData {
+        synopsis: synopsis.map(str::to_string),
+        also: also.iter().map(|s| s.to_string()).collect(),
+        live: true,
+        ..Default::default()
+    };
+    let mine = Some("A first try.".to_string());
+    // A pause saved "A first try."; Escape puts back what the field opened with.
+    let patch = escape_patch(&card(Some("A first try."), &[]), "Was.", Some(&mine)).unwrap();
+    assert_eq!(patch.synopsis, Some(Some("Was.".into())));
+    // Opened empty: putting back means taking the synopsis off.
+    let patch = escape_patch(&card(Some("A first try."), &[]), "", Some(&mine)).unwrap();
+    assert_eq!(patch.synopsis, Some(None));
+    // Nothing written by this field: nothing to undo.
+    assert_eq!(escape_patch(&card(Some("Was."), &[]), "Was.", None), None);
+    // Another device's text arrived while the field was open: left as it is.
+    assert_eq!(escape_patch(&card(Some("From the other device."), &[]), "Was.", Some(&mine)), None);
+    // A conflict is open (this field's text is one side of it): not settled by Escape.
+    assert_eq!(escape_patch(&card(Some("A first try."), &["Theirs."]), "Was.", Some(&mine)), None);
+}
+
+#[test]
+fn a_pause_never_saves_while_a_conflict_is_shown() {
+    assert!(pause_saves(&CardData { synopsis: Some("Mine.".into()), live: true, ..Default::default() }));
+    let conflict = CardData { synopsis: Some("Mine.".into()), also: vec!["Theirs.".into()], live: true, ..Default::default() };
+    assert!(!pause_saves(&conflict));
+}
