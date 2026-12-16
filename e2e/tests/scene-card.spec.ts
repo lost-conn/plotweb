@@ -313,11 +313,14 @@ test("two devices offline: both cast members land, and a synopsis conflict shows
   const shown = (await card(page).locator(".sc-full .sc-syn").textContent())!.trim();
   const other = (await card(page).locator(".sc-full .sc-also-text").first().textContent())!.trim();
   expect([shown, other].sort()).toEqual(["Written on the first device.", "Written on the second device."]);
-  // "Keep this one" pressed while the synopsis field is open: the field closes first,
-  // so neither its blur (the click into the prose) nor its pause save writes its own
-  // text back over the one kept.
+  // "Keep this one" pressed while the synopsis field is open, with a little typed in
+  // it: the field closes first, unsaved, so neither its blur (the press itself, or the
+  // click into the prose) nor its pause save writes its text over the one kept.
   await card(page).locator(".sc-full .sc-syn").click();
   await expect(card(page).locator(".sc-full .sc-syn-input")).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" Then more.");
+  await expect(card(page).locator(".sc-full .sc-syn-input")).toHaveValue(/Then more\.$/);
   await card(page).locator(".sc-full .sc-also-item .sc-also-keep").first().click();
   await expect(card(page).locator(".sc-full .sc-syn-input")).toHaveCount(0);
   await page.locator("#editor-main [data-pm-editor]").click();
