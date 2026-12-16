@@ -2347,13 +2347,17 @@ pub(super) const BINDER_CSS: &str = r#"
 .book-workspace.is-read-only .note-edit-tools { display: none; }
 
 /* The scene card (P8b; mockup `.chips`, `.chip`, `.pill`, `.syn`, `.cards`, `.sc`). */
+/* In the prose column under the title (the mockup's `.doc`): the editor's measure and
+   its 48px side padding, centred as `.editor-content` is, so the card reads as the
+   scene's own heading matter, not as a second toolbar. */
 .scene-card {
-    padding: 6px 20px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
+    width: 100%; max-width: var(--pw-measure); margin: 0 auto;
+    padding: 6px 48px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
     transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
 .editor-layout.is-writing .scene-card { opacity: 0; pointer-events: none; }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.sc-chip-slot { display: contents; }
+.sc-chip-slot, .sc-opt-slot { display: contents; }
 .sc-chip {
     display: inline-flex; align-items: center; gap: 4px; font-size: 13px; line-height: 1.4;
     border: 1px solid var(--rinch-color-border); border-radius: 999px; padding: 2px 6px 2px 10px;
@@ -2417,7 +2421,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .sc-when-preview { font-size: 12px; color: var(--rinch-color-placeholder); margin-top: 4px; }
 .sc-when-preview.is-error { color: var(--rinch-color-red-6); }
 .sc-when-actions { margin-top: 8px; }
-.sc-picker-list { overflow-y: auto; padding: 4px 6px; }
+.sc-picker-list { overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px; }
 .sc-opt { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; }
 .sc-opt:hover { background: var(--pw-hover, rgba(127,127,127,.1)); }
 .sc-opt.on { font-weight: 600; }
@@ -2425,7 +2429,8 @@ pub(super) const BINDER_CSS: &str = r#"
 .sc-opt.new { color: var(--rinch-color-teal-7, #087f5b); font-weight: 600; }
 .sc-opt.sc-remove { margin: 0 6px 6px; color: var(--rinch-color-red-6); border-top: 1px solid var(--pw-hairline); border-radius: 0; }
 
-.bdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; }
+/* Its own space before it: the event facet's orange dash sits just left of it. */
+.bdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; margin-left: 4px; }
 .bdot.s-unknown { background: transparent; border: 1px dashed currentColor; }
 
 .manuscript-view .mv-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 16px 0 8px; cursor: pointer; font-weight: 600; }
@@ -2447,7 +2452,7 @@ pub(super) const BINDER_CSS: &str = r#"
 
 @media (max-width: 768px) {
     /* The card folds to one line under the title; a tap opens it as a bottom sheet. */
-    .scene-card { padding: 2px 12px 4px; }
+    .scene-card { max-width: none; padding: 2px 12px 4px; }
     .scene-card > .sc-full { display: none; }
     .sc-fold {
         display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
@@ -2461,7 +2466,7 @@ pub(super) const BINDER_CSS: &str = r#"
     .sc-sheet-backdrop { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 250; }
     .sc-sheet {
         display: flex; flex-direction: column; position: fixed; left: 0; right: 0; bottom: 0; z-index: 251;
-        max-height: 80vh; overflow-y: auto; background: var(--rinch-color-body);
+        max-height: 80vh; overflow-y: auto; overscroll-behavior: contain; background: var(--rinch-color-body);
         border-radius: 12px 12px 0 0; box-shadow: var(--pw-shadow-3, 0 -8px 30px rgba(0,0,0,.3));
         padding-bottom: env(safe-area-inset-bottom, 0);
     }

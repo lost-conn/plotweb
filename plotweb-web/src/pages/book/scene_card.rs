@@ -42,11 +42,15 @@ const PICKER_ROWS: usize = 60;
 pub struct CardState {
     /// The synopsis being typed: the node it is for, and the text.
     synopsis: Signal<Option<(String, String)>>,
+    /// What the synopsis said when the field was opened (Escape puts it back).
+    synopsis_was: Signal<Option<String>>,
     synopsis_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// The open picker: the node and which part of its card.
     picker: Signal<Option<(String, Field)>>,
     query: Signal<String>,
     when_draft: Signal<String>,
+    /// The *When* as the picker opened with it: Set on it unchanged writes nothing.
+    when_initial: Signal<String>,
     when_error: Signal<Option<String>>,
     /// The phone's bottom sheet is open.
     sheet: Signal<bool>,
@@ -58,10 +62,12 @@ impl CardState {
     pub fn new() -> Self {
         CardState {
             synopsis: Signal::new(None),
+            synopsis_was: Signal::new(None),
             synopsis_timer: Signal::new(None),
             picker: Signal::new(None),
             query: Signal::new(String::new()),
             when_draft: Signal::new(String::new()),
+            when_initial: Signal::new(String::new()),
             when_error: Signal::new(None),
             sheet: Signal::new(false),
             back: Signal::new(None),
@@ -139,7 +145,29 @@ fn write(state: BookState, id: &str, patch: Option<plotweb_crdt::project::card::
 // ── The synopsis ─────────────────────────────────────────────────────────────
 
 fn start_synopsis(state: BookState, id: &str, text: &str) {
+    state.card.synopsis_was.set(Some(text.to_string()));
     state.card.synopsis.set(Some((id.to_string(), text.to_string())));
+}
+
+/// A key that presses what has the keyboard (`role="button"`): Enter or Space.
+fn presses(e: &rinch::prelude::KeyEventData) -> bool {
+    e.key == "Enter" || e.is_space()
+}
+
+/// Give the keyboard back to the synopsis line once the field has closed (Enter,
+/// Escape): the one in the sheet while the sheet is open, else the card's.
+fn focus_synopsis_line(state: BookState) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if !state.live() {
+                return;
+            }
+            let id = if state.card.sheet.get() { "#scene-card-syn-sheet" } else { "#scene-card-syn" };
+            if let Some(el) = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(id))) {
+                el.focus();
+            }
+        })
+    });
 }
 
 fn cancel_timer(state: BookState) {
@@ -150,11 +178,49 @@ fn cancel_timer(state: BookState) {
 }
 
 /// Save the synopsis being typed, if it differs from the card's (the field stays open).
+/// A text over the limit keeps its first 2,000 characters, and says so (the browser's
+/// `maxlength` stops typing there; the desktop app's field does not).
 fn save_synopsis(state: BookState, store: AppStore) {
     cancel_timer(state);
     let Some((id, text)) = state.card.synopsis.get() else { return };
+    let (text, cut) = model::cap_synopsis(&text);
+    if cut {
+        state.card.synopsis.set(Some((id.clone(), text.clone())));
+        crate::local_book::notice(model::SYNOPSIS_CUT_NOTICE);
+    }
     if let Some(data) = data_of(state, store, &id).filter(|d| d.live) {
         write(state, &id, model::synopsis_patch(&data, &text));
+    }
+}
+
+/// The page is being hidden or left (`flush::flush_on_hide`): save what is typed, and
+/// keep the field open for when the author comes back.
+pub(super) fn save_synopsis_now(state: BookState, store: AppStore) {
+    if state.card.synopsis.get().is_some() {
+        save_synopsis(state, store);
+    }
+}
+
+/// Escape: close the field and put back what the synopsis said when it was opened,
+/// undoing a save made by a pause in this edit.
+fn cancel_synopsis(state: BookState, store: AppStore) {
+    cancel_timer(state);
+    let Some((id, _)) = state.card.synopsis.get() else { return };
+    state.card.synopsis.set(None);
+    let was = state.card.synopsis_was.get().unwrap_or_default();
+    if let Some(data) = data_of(state, store, &id).filter(|d| d.live) {
+        write(state, &id, model::synopsis_patch(&data, &was));
+    }
+}
+
+/// Keep `text` as the synopsis (a conflict between two devices' texts). The field is
+/// closed first, unsaved: left open, its blur, Enter or pause would write its own text
+/// back over the one kept.
+fn keep_text(state: BookState, store: AppStore, id: &str, text: &str) {
+    cancel_timer(state);
+    state.card.synopsis.set(None);
+    if data_of(state, store, id).is_some_and(|d| d.live) && card_now(state, store).is_some_and(|c| c.editable && c.id == id) {
+        write(state, id, Some(model::keep_synopsis(text)));
     }
 }
 
@@ -185,7 +251,8 @@ fn typed(state: BookState, store: AppStore, text: String) {
 }
 
 /// The synopsis field, focused once it is in the document (Enter or a click away saves,
-/// Shift+Enter is a new line, Escape puts back what was there).
+/// Shift+Enter is a new line, Escape closes it and puts back what the synopsis said
+/// when it was opened).
 fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let field = rsx! {
         textarea {
@@ -198,11 +265,12 @@ fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) 
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" && !e.shift {
                     flush_synopsis(state, store);
+                    focus_synopsis_line(state);
                     return true;
                 }
                 if e.key == "Escape" {
-                    cancel_timer(state);
-                    state.card.synopsis.set(None);
+                    cancel_synopsis(state, store);
+                    focus_synopsis_line(state);
                     return true;
                 }
                 false
@@ -210,6 +278,9 @@ fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) 
             onblur: move || flush_synopsis(state, store),
         }
     };
+    // Focused at once if it can be (keys typed in the same instant land in it), and
+    // again once it is surely in the document.
+    field.focus();
     let target = field.clone();
     rinch_core::set_timeout(0, move || target.focus());
     field
@@ -272,9 +343,22 @@ fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
     state.card.when_error.set(None);
     if field == Field::When {
         let text = data_of(state, store, id).map(|d| when_text(store, &d)).unwrap_or_default();
+        state.card.when_initial.set(text.clone());
         state.card.when_draft.set(text);
     }
     state.card.picker.set(Some((id.to_string(), field)));
+    // The keyboard goes to the picker: its field, or (the status list) its first row.
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if !state.live() {
+                return;
+            }
+            let picker = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector("#scene-card-picker")));
+            if let Some(el) = picker.and_then(|p| p.query_selector("input").or_else(|| p.query_selector(".sc-opt"))) {
+                el.focus();
+            }
+        })
+    });
 }
 
 fn close_picker(state: BookState) {
@@ -317,6 +401,12 @@ fn set_status(state: BookState, store: AppStore, key: Option<String>) {
 
 fn commit_when(state: BookState, store: AppStore) {
     let Some((id, _, data)) = picker_now(state, store) else { return };
+    // Set on the time as the picker showed it: nothing changed, nothing written (its
+    // text, read back, need not give exactly what the card holds).
+    if state.card.when_draft.get() == state.card.when_initial.get() {
+        close_picker(state);
+        return;
+    }
     let cal = super::panes::calendar::book_calendar(store);
     match super::time_entry::parse_entry(&state.card.when_draft.get(), &cal, &store.notes.get(), &id) {
         Ok(entry) => {
@@ -425,6 +515,48 @@ fn pick_rows(state: BookState, store: AppStore) -> Vec<PickRow> {
     }
 }
 
+/// One row of a picker's list: a keyboard stop, chosen by click, Enter or Space.
+fn render_pick_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row: PickRow) -> NodeHandle {
+    let class = row.class.clone();
+    let label = row.label.clone();
+    let aria = row.label.clone();
+    let (w1, w2) = (row.what.clone(), row.what.clone());
+    rsx! {
+        div {
+            class: {class.clone()},
+            tabindex: "0",
+            role: "button",
+            aria-label: {aria.clone()},
+            onclick: move || choose(state, store, w1.clone()),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if presses(e) {
+                    choose(state, store, w2.clone());
+                    return true;
+                }
+                false
+            },
+            {label.clone()}
+        }
+    }
+}
+
+/// A picker row chosen, by click or key.
+fn choose(state: BookState, store: AppStore, what: PickWhat) {
+    match what {
+        PickWhat::Note(n) => pick(state, store, &n),
+        PickWhat::New(t) => pick_new(state, store, &t),
+        PickWhat::Status(k) => set_status(state, store, k),
+    }
+}
+
+/// The picker's Restore: the trashed note its field names comes back.
+fn restore_target(state: BookState, store: AppStore) {
+    if let Some((target, _)) = picker_target(state, store) {
+        close_picker(state);
+        crate::local_project::binder_restore(&bid(state), &target);
+    }
+}
+
 fn picker_title(state: BookState) -> String {
     match state.card.picker.get().map(|(_, f)| f) {
         Some(Field::Cast(None)) => "Add to the cast".into(),
@@ -452,10 +584,33 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                 class: "sc-picker",
                 id: "scene-card-picker",
                 role: "dialog",
+                aria-modal: "true",
+                aria-label: {move || picker_title(state)},
                 style: {move || if shown() { "" } else { "display:none;" }},
+                onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                    if e.key == "Escape" {
+                        close_picker(state);
+                        return true;
+                    }
+                    false
+                },
                 div { class: "sc-picker-head",
                     span { {move || picker_title(state)} }
-                    span { class: "sc-picker-x", onclick: move || close_picker(state), "\u{2715}" }
+                    span {
+                        class: "sc-picker-x",
+                        tabindex: "0",
+                        role: "button",
+                        aria-label: "Close",
+                        onclick: move || close_picker(state),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if presses(e) {
+                                close_picker(state);
+                                return true;
+                            }
+                            false
+                        },
+                        "\u{2715}"
+                    }
                 }
                 if picker_target(state, store).is_some_and(|(_, n)| matches!(n, Named::Trashed(_))) {
                     div { class: "sc-picker-gone",
@@ -468,11 +623,15 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                         span {
                             class: "sc-picker-act",
                             id: "scene-card-restore",
-                            onclick: move || {
-                                if let Some((target, _)) = picker_target(state, store) {
-                                    close_picker(state);
-                                    crate::local_project::binder_restore(&bid(state), &target);
+                            tabindex: "0",
+                            role: "button",
+                            onclick: move || restore_target(state, store),
+                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                if presses(e) {
+                                    restore_target(state, store);
+                                    return true;
                                 }
+                                false
                             },
                             "Restore"
                         }
@@ -520,23 +679,27 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                 }
                 div { class: "sc-picker-list",
                     for row in pick_rows(state, store) {
-                        div {
-                            key: format!("{row:?}"),
-                            class: {row.class.clone()},
-                            onclick: {
-                                let what = row.what.clone();
-                                move || match what.clone() {
-                                    PickWhat::Note(n) => pick(state, store, &n),
-                                    PickWhat::New(t) => pick_new(state, store, &t),
-                                    PickWhat::Status(k) => set_status(state, store, k),
-                                }
-                            },
-                            {row.label.clone()}
+                        div { key: format!("{row:?}"), class: "sc-opt-slot",
+                            {render_pick_row(__scope, state, store, row.clone())}
                         }
                     }
                 }
                 if can_remove() {
-                    div { class: "sc-opt sc-remove", id: "scene-card-remove", onclick: move || remove(state, store), "Remove" }
+                    div {
+                        class: "sc-opt sc-remove",
+                        id: "scene-card-remove",
+                        tabindex: "0",
+                        role: "button",
+                        onclick: move || remove(state, store),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if presses(e) {
+                                remove(state, store);
+                                return true;
+                            }
+                            false
+                        },
+                        "Remove"
+                    }
                 }
             }
         }
@@ -669,23 +832,48 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
     rows
 }
 
+/// What a chip's value does when pressed: open the note it names, else edit (a time,
+/// a status, a trashed or missing note: as its ▾ does).
+fn press_value(state: BookState, store: AppStore, opens: Option<String>, field: Option<Field>) {
+    let open = open_id(state).unwrap_or_default();
+    match (opens, field) {
+        (Some(note), _) => open_note(state, store, &open, &note),
+        (None, Some(f)) => open_picker(state, store, &open, f),
+        (None, None) => {}
+    }
+}
+
+fn press_edit(state: BookState, store: AppStore, field: Option<Field>) {
+    if let Some(f) = field {
+        open_picker(state, store, &open_id(state).unwrap_or_default(), f);
+    }
+}
+
 /// One chip: "+ POV" for an empty field; else its label, its value (which opens the
-/// note it names, or edits when there is none) and its ▾.
+/// note it names, or edits when there is none) and its ▾. Every part that does
+/// something is a keyboard stop (`role="button"`, Enter or Space) with a spoken name.
 fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row: ChipRow) -> NodeHandle {
-    let open = move || open_id(state).unwrap_or_default();
     let class = row.class.clone();
     let name = row.name;
     let add = row.add;
     let has_edit = row.field.is_some();
     let add_text = format!("+ {}", row.label);
+    let add_aria = format!("Add {}", if row.label == "With" { "a cast member" } else { row.label });
     let label = row.label.to_string();
     let value = row.value.clone();
     let value_class = match row.pill {
         Some(tone) => format!("sc-val sc-pill {tone}"),
         None => "sc-val".to_string(),
     };
-    let (f1, f2, f3) = (row.field.clone(), row.field.clone(), row.field.clone());
-    let opens = row.opens.clone();
+    let value_acts = row.opens.is_some() || row.field.is_some();
+    let value_aria = match &row.opens {
+        Some(_) => format!("Open {}: {}", row.label, row.value),
+        None => format!("Change {}: {}", row.label, row.value),
+    };
+    let edit_aria = format!("Change {}", row.label);
+    let (f1, f2, f3, f4, f5, f6) =
+        (row.field.clone(), row.field.clone(), row.field.clone(), row.field.clone(), row.field.clone(), row.field.clone());
+    let (o1, o2) = (row.opens.clone(), row.opens.clone());
     rsx! {
         span {
             class: {class.clone()},
@@ -693,34 +881,54 @@ fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row
             if add {
                 span {
                     class: "sc-add",
-                    onclick: move || {
-                        if let Some(f) = f1.clone() {
-                            open_picker(state, store, &open(), f);
+                    tabindex: "0",
+                    role: "button",
+                    aria-label: {add_aria.clone()},
+                    onclick: move || press_edit(state, store, f1.clone()),
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if presses(e) {
+                            press_edit(state, store, f2.clone());
+                            return true;
                         }
+                        false
                     },
                     {add_text.clone()}
                 }
             } else {
                 em { {label.clone()} }
-                span {
-                    class: {value_class.clone()},
-                    onclick: move || match (opens.clone(), f2.clone()) {
-                        (Some(note), _) => open_note(state, store, &open(), &note),
-                        // Nothing to open (a time, a status, a trashed or missing
-                        // note): the value edits, as its ▾ does.
-                        (None, Some(f)) => open_picker(state, store, &open(), f),
-                        (None, None) => {}
-                    },
-                    {value.clone()}
+                if value_acts {
+                    span {
+                        class: {value_class.clone()},
+                        tabindex: "0",
+                        role: "button",
+                        aria-label: {value_aria.clone()},
+                        onclick: move || press_value(state, store, o1.clone(), f3.clone()),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if presses(e) {
+                                press_value(state, store, o2.clone(), f4.clone());
+                                return true;
+                            }
+                            false
+                        },
+                        {value.clone()}
+                    }
+                } else {
+                    span { class: {value_class.clone()}, {value.clone()} }
                 }
                 if has_edit {
                     span {
                         class: "sc-edit",
                         title: "Change",
-                        onclick: move || {
-                            if let Some(f) = f3.clone() {
-                                open_picker(state, store, &open(), f);
+                        tabindex: "0",
+                        role: "button",
+                        aria-label: {edit_aria.clone()},
+                        onclick: move || press_edit(state, store, f5.clone()),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if presses(e) {
+                                press_edit(state, store, f6.clone());
+                                return true;
                             }
+                            false
                         },
                         "\u{25be}"
                     }
@@ -741,9 +949,26 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
     let card = move || card_now(state, store);
     let chips = move || card().map(|c| chip_rows(state, store, &c)).unwrap_or_default();
     let open = move || open_id(state).unwrap_or_default();
+    // The field is drawn only where the card is seen: in the sheet while it is open,
+    // else in the editor (one textarea, never two).
     let editing = move || {
         let id = open();
-        state.card.synopsis.get().is_some_and(|(s, _)| s == id) && card().is_some_and(|c| c.editable)
+        state.card.sheet.get() == in_sheet
+            && state.card.synopsis.get().is_some_and(|(s, _)| s == id)
+            && card().is_some_and(|c| c.editable)
+    };
+    let edit_synopsis = move || {
+        if let Some(c) = card().filter(|c| c.editable) {
+            start_synopsis(state, &c.id, c.synopsis.as_deref().unwrap_or(""));
+        }
+    };
+    // "Keep the one above": the text being typed there, if the field is open.
+    let keep_mine = move || {
+        if let Some(c) = card().filter(|c| c.editable) {
+            let typed = state.card.synopsis.get().filter(|(s, _)| *s == c.id).map(|(_, t)| t);
+            let text = typed.or_else(|| c.synopsis.clone()).unwrap_or_default();
+            keep_text(state, store, &c.id, &text);
+        }
     };
     let also = move || -> Vec<String> { card().map(|c| c.also).unwrap_or_default() };
     rsx! {
@@ -764,10 +989,21 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
                         Some(c) if c.editable => "sc-syn empty",
                         _ => "sc-syn empty read",
                     }},
-                    onclick: move || {
-                        if let Some(c) = card().filter(|c| c.editable) {
-                            start_synopsis(state, &c.id, c.synopsis.as_deref().unwrap_or(""));
+                    id: if in_sheet { "scene-card-syn-sheet" } else { "scene-card-syn" },
+                    tabindex: {move || if card().is_some_and(|c| c.editable) { "0" } else { "-1" }},
+                    role: "button",
+                    aria-label: {move || match card() {
+                        Some(c) if c.editable && c.synopsis.is_some() => "Edit the synopsis".to_string(),
+                        Some(c) if c.editable => "Add a synopsis".to_string(),
+                        _ => "Synopsis".to_string(),
+                    }},
+                    onclick: move || edit_synopsis(),
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if presses(e) {
+                            edit_synopsis();
+                            return true;
                         }
+                        false
                     },
                     {move || match card() {
                         Some(c) => c.synopsis.unwrap_or_else(|| if c.editable { "+ Synopsis".to_string() } else { String::new() }),
@@ -783,13 +1019,21 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
                             div { class: "sc-also-text", {format!("{text}")} }
                             span {
                                 class: "sc-also-keep",
+                                tabindex: "0",
+                                role: "button",
+                                aria-label: "Keep this synopsis",
                                 onclick: {
                                     let text = String::clone(&text);
-                                    move || {
-                                        let id = open();
-                                        if card().is_some_and(|c| c.editable) {
-                                            write(state, &id, Some(model::keep_synopsis(&text)));
+                                    move || keep_text(state, store, &open(), &text)
+                                },
+                                onkeydown: {
+                                    let text = String::clone(&text);
+                                    move |e: &rinch::prelude::KeyEventData| {
+                                        if presses(e) {
+                                            keep_text(state, store, &open(), &text);
+                                            return true;
                                         }
+                                        false
                                     }
                                 },
                                 "Keep this one"
@@ -798,10 +1042,16 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
                     }
                     span {
                         class: "sc-also-keep mine",
-                        onclick: move || {
-                            if let Some(c) = card().filter(|c| c.editable) {
-                                write(state, &c.id, Some(model::keep_synopsis(c.synopsis.as_deref().unwrap_or(""))));
+                        tabindex: "0",
+                        role: "button",
+                        aria-label: "Keep the synopsis above",
+                        onclick: move || keep_mine(),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if presses(e) {
+                                keep_mine();
+                                return true;
                             }
+                            false
                         },
                         "Keep the one above"
                     }
@@ -823,6 +1073,28 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             .unwrap_or_default()
     };
     let pill = move || card().and_then(|c| c.status);
+    let open_sheet = move || {
+        flush_synopsis(state, store);
+        state.card.sheet.set(true);
+    };
+    let close_sheet = move || {
+        flush_synopsis(state, store);
+        state.card.sheet.set(false);
+    };
+    // Another node opened: a picker or sheet left open for the last one closes (not
+    // to come back when that node is opened again).
+    let shown_for: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
+    __scope.create_effect(move || {
+        let now = open_id(state);
+        let mut last = shown_for.borrow_mut();
+        if *last != now {
+            if last.is_some() {
+                state.card.picker.set(None);
+                state.card.sheet.set(false);
+            }
+            *last = now;
+        }
+    });
     rsx! {
         Fragment {
         div {
@@ -833,9 +1105,16 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             div {
                 class: "sc-fold",
                 id: "scene-card-fold",
-                onclick: move || {
-                    flush_synopsis(state, store);
-                    state.card.sheet.set(true);
+                tabindex: "0",
+                role: "button",
+                aria-label: "Open the scene card",
+                onclick: move || open_sheet(),
+                onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                    if presses(e) {
+                        open_sheet();
+                        return true;
+                    }
+                    false
                 },
                 if folded().is_empty() && pill().is_none() {
                     span { class: "sc-fold-empty", "+ Scene card" }
@@ -858,23 +1137,38 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         div {
             class: "sc-sheet-backdrop",
             style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
-            onclick: move || {
-                flush_synopsis(state, store);
-                state.card.sheet.set(false);
-            },
+            onclick: move || close_sheet(),
         }
         div {
             class: "sc-sheet",
             id: "scene-card-sheet",
+            role: "dialog",
+            aria-modal: "true",
+            aria-label: "Scene card",
             style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                // Escape in the synopsis field is the field's own (it stops there).
+                if e.key == "Escape" && state.card.picker.get().is_none() {
+                    close_sheet();
+                    return true;
+                }
+                false
+            },
             div { class: "sheet-grab" }
             div { class: "sc-sheet-head",
                 span { "Scene card" }
                 span {
                     class: "sc-picker-x",
-                    onclick: move || {
-                        flush_synopsis(state, store);
-                        state.card.sheet.set(false);
+                    tabindex: "0",
+                    role: "button",
+                    aria-label: "Close",
+                    onclick: move || close_sheet(),
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if presses(e) {
+                            close_sheet();
+                            return true;
+                        }
+                        false
                     },
                     "\u{2715}"
                 }

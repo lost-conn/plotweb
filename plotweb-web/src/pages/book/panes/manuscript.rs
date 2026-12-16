@@ -231,11 +231,23 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     let has_line = !line.is_empty();
     let data_id = tile.id.clone();
     let (id, opens) = (tile.id.clone(), tile.opens);
+    let key_id = id.clone();
+    let aria = format!("Open {label}");
     rsx! {
         div {
             class: {class.clone()},
             data-id: {data_id.clone()},
+            tabindex: "0",
+            role: "button",
+            aria-label: {aria.clone()},
             onclick: move || super::super::binder::open_row(state, store, &id, opens),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::binder::open_row(state, store, &key_id, opens);
+                    return true;
+                }
+                false
+            },
             span { class: "mv-head-title", {label.clone()} }
             {render_words(__scope, store, words.clone(), true)}
             if has_line {
@@ -258,11 +270,23 @@ fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, til
     let pill_class = pill_class.unwrap_or_default();
     let pill_label = tile.status.as_ref().map(|s| s.label.clone()).unwrap_or_default();
     let counted = tile.counted.clone();
+    let key_id = id.clone();
+    let aria = format!("Open {title}");
     rsx! {
         div {
             class: class,
             data-id: {data_id.clone()},
+            tabindex: "0",
+            role: "button",
+            aria-label: {aria.clone()},
             onclick: move || super::super::binder::open_row(state, store, &id, opens),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::binder::open_row(state, store, &key_id, opens);
+                    return true;
+                }
+                false
+            },
             div { class: "mv-card-title", {title.clone()} }
             div { class: "mv-card-syn", {line.clone()} }
             div { class: "mv-card-meta",
