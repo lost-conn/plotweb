@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { createNote, openChapter, openNote, serverNotes } from "./helpers";
+import { createNote, openChapter, openNote, serverNotes, unsentLabels } from "./helpers";
 import { binderBook, menu, row } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
 
@@ -44,6 +44,40 @@ async function pickOnPhone(page: Page, field: string, choice: string) {
 
 const appears = (page: Page) => page.locator("#note-appears");
 
+/** The server's heads for the book's project. */
+async function projectHeads(page: Page, bookId: string): Promise<string[]> {
+  const heads = await (await page.request.get(`/api/books/${bookId}/sync/heads`)).json();
+  return heads[`project:${bookId}`] ?? [];
+}
+
+/** Wait until this device has nothing of the project left to send. */
+async function settled(page: Page) {
+  await expect
+    .poll(async () => (await unsentLabels(page)).filter((l) => l.startsWith("project:")), { timeout: 30_000 })
+    .toEqual([]);
+}
+
+/** Date the open note by typing into its time field (as `notes-calendar.spec.ts`). */
+async function setTime(page: Page, text: string, reads: string) {
+  await page.locator("#note-facet-when").click();
+  const input = page.locator("#note-time-editor input");
+  await expect(input).toBeVisible();
+  await input.fill(text);
+  await input.press("Enter");
+  await expect(page.locator("#note-time-editor")).toBeHidden();
+  await expect(page.locator("#note-facet-when")).toHaveText(reads);
+}
+
+/** Date the open scene from its card's *When*. */
+async function dateScene(page: Page, when: string) {
+  await chip(page, "when").locator(".sc-add").click();
+  const input = page.locator("#scene-card-picker .sc-when input");
+  await input.fill(when);
+  await input.press("Enter");
+  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(chip(page, "when")).toContainText(when);
+}
+
 test("a character in two manuscripts, with an excluded and a cut scene, and the counts", async ({ page }) => {
   test.setTimeout(240_000);
   const bookId = await binderBook(page, "The Salt Road", BOOK);
@@ -65,10 +99,17 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
   await openNote(page, "Tamsin Holt");
   await expect(appears(page)).toHaveCount(0);
 
-  // Opening the note reads; it writes nothing (no structure push while it is open).
+  // Opening the note reads; it writes nothing: nothing of the project left unsent here,
+  // and the server's project unmoved, a push debounce and more after it opened.
+  await settled(page);
+  const before = await projectHeads(page, bookId);
+  expect(before.length).toBeGreaterThan(0);
   await openNote(page, "Ines Varga");
   await expect(appears(page)).toBeVisible();
   await expect(appears(page).locator(".note-rail-heading")).toHaveText("Appears in 2 scenes · POV in 1");
+  await page.waitForTimeout(3_000);
+  expect((await unsentLabels(page)).filter((l) => l.startsWith("project:"))).toEqual([]);
+  expect(await projectHeads(page, bookId)).toEqual(before);
 
   // A second manuscript, made outside the UI (P9 makes them), with Ines as POV.
   const ines = (await serverNotes(page, bookId, ["Ines Varga"])).find((n) => n.title === "Ines Varga")!.id as string;
@@ -100,12 +141,13 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
   await expect(entries.nth(0)).toHaveAttribute("aria-label", "Open scene Dawn, Chapter 1, POV");
   await expect(entries.nth(2)).toHaveAttribute("aria-label", /excluded/);
 
-  // An entry opens its scene; Back returns to the note.
+  // An entry opens its scene; Back returns to the note, the keyboard on that entry.
   await entries.nth(1).click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Noon");
   await page.locator(".editor-topbar-left button").first().click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Ines Varga");
   await expect(appears(page)).toBeVisible();
+  await expect(entries.nth(1)).toBeFocused();
 
   // By keyboard too: the scene in the other manuscript.
   await appears(page).locator(".note-scene", { hasText: "Low water" }).focus();
@@ -122,6 +164,38 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
   await expect(page.locator("#manuscript-view")).toBeVisible();
   await page.waitForTimeout(500);
   await expect(page.locator(".note-editor-topbar-left")).toBeHidden();
+});
+
+test("an event lists the scenes during it, by date, and a note can be placed against a scene", async ({ page }) => {
+  test.setTimeout(240_000);
+  await binderBook(page, "Survey Year", BOOK.slice(0, 3));
+  await createNote(page, "Royal Survey");
+  await createNote(page, "Rumour");
+  await openChapter(page, "Dawn");
+  await dateScene(page, "1208");
+  await openChapter(page, "Noon");
+  await dateScene(page, "1206");
+  await openChapter(page, "Dusk");
+  await dateScene(page, "1220");
+
+  await openNote(page, "Royal Survey");
+  await expect(page.locator("#note-during")).toHaveCount(0);
+  await setTime(page, "1205 – 1210", "1205 – 1210");
+  const during = page.locator("#note-during");
+  await expect(during).toBeVisible();
+  await expect(during.locator(".note-rail-heading")).toHaveText("Scenes during this event, by date");
+  // Inside the event as the ribbon draws it, earliest first; Dusk (1220) is after it.
+  await expect(during.locator(".note-scene .note-rail-label")).toHaveText(["Noon", "Dawn"]);
+  await expect(during.locator(".note-scene-detail")).toHaveText(["Chapter 2", "Chapter 1"]);
+  await during.locator(".note-scene", { hasText: "Dawn" }).click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
+  await page.locator(".editor-topbar-left button").first().click();
+  await expect(page.locator(".note-editor-topbar-left")).toContainText("Royal Survey");
+  await expect(during.locator(".note-scene", { hasText: "Dawn" })).toBeFocused();
+
+  // A note's own time can name a scene, and says it by its title.
+  await openNote(page, "Rumour");
+  await setTime(page, "after Noon", "after Noon");
 });
 
 test.describe("on a phone", () => {

@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { openChapter, openTimeline } from "./helpers";
+import { createNote, openChapter, openTimeline } from "./helpers";
 import { binderBook, menu } from "./binder-helpers";
 
 /**
@@ -98,8 +98,9 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await expect(page.locator("#timeline-pane")).toBeHidden();
   await page.locator(".editor-topbar-left button").first().click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
-  // The open scene's tick is marked.
+  // The open scene's tick is marked, and has the keyboard back.
   await expect(tick(page, "Noon")).toHaveClass(/is-on/);
+  await expect(tick(page, "Noon")).toBeFocused();
 
   // By keyboard.
   await tick(page, "Dawn").focus();
@@ -110,20 +111,56 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await chip(page, "when").locator(".sc-val").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
   await expect(tick(page, "Dawn")).toBeInViewport();
+  await expect(tick(page, "Dawn")).toBeFocused();
   const back = page.locator("#timeline-back");
   await expect(back).toHaveText(/Dawn/);
   await back.click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
   await expect(page.locator("#timeline-pane")).toBeHidden();
+  // The keyboard is back on the chip it left from.
+  await expect(chip(page, "when").locator(".sc-val")).toBeFocused();
   // Its ▾ still edits.
   await chip(page, "when").locator(".sc-edit").click();
   await expect(page.locator("#scene-card-picker .sc-when input")).toBeVisible();
   await page.keyboard.press("Escape");
+
+  // An excluded scene's When: its tick shows only with "excluded & cut" on, so the chip
+  // turns that on rather than opening a timeline without it.
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await openChapter(page, "Dusk");
+  await expect(chip(page, "when").locator(".sc-val")).toHaveAttribute("aria-label", /Show on the timeline/);
+  await chip(page, "when").locator(".sc-val").click();
+  await expect(page.locator("#timeline-pane")).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(tick(page, "Dusk")).toBeInViewport();
+  await expect(tick(page, "Dusk")).toBeFocused();
+});
+
+test("scenes on one date each keep a tick of their own", async ({ page }) => {
+  test.setTimeout(240_000);
+  await binderBook(page, "Same Day", BOOK.slice(0, 2));
+  await openChapter(page, "Dawn");
+  await date(page, "1206");
+  await openChapter(page, "Noon");
+  await date(page, "1206");
+  await openTimeline(page);
+  const [a, b] = [await tick(page, "Dawn").boundingBox(), await tick(page, "Noon").boundingBox()];
+  expect(a!.x).toBeCloseTo(b!.x, 0);
+  // One above the other: the two targets do not overlap.
+  expect(a!.y + a!.height <= b!.y || b!.y + b!.height <= a!.y).toBe(true);
+  // A click on each opens that one.
+  for (const title of ["Dawn", "Noon"]) {
+    await tick(page, title).click();
+    await expect(page.locator(".editor-title-input input")).toHaveValue(title);
+    await page.locator(".editor-topbar-left button").first().click();
+    await expect(page.locator("#timeline-pane")).toBeVisible();
+  }
 });
 
 test("a scene's When can name another scene, and is ticked softly after it", async ({ page }) => {
   test.setTimeout(240_000);
   await binderBook(page, "Flood Year", BOOK.slice(0, 2));
+  await createNote(page, "Dawn patrol");
   await openChapter(page, "Dawn");
   await date(page, "1206");
   await openChapter(page, "Noon");
@@ -138,6 +175,18 @@ test("a scene's When can name another scene, and is ticked softly after it", asy
   const x = async (t: string) => (await tick(page, t).boundingBox())!.x;
   expect(await x("Dawn")).toBeLessThanOrEqual(await x("Noon"));
   await expect(page.locator("#timeline-pane .tl-scene.is-fuzzy")).toHaveCount(1);
+
+  // A prefix a note and a scene share is the note's, as it was before scenes could be
+  // named: "after Daw" is the note "Dawn patrol", not the scene "Dawn".
+  await openChapter(page, "Noon");
+  await chip(page, "when").locator(".sc-edit").click();
+  const again = page.locator("#scene-card-picker .sc-when input");
+  await again.fill("after Daw");
+  await again.press("Enter");
+  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(chip(page, "when")).toContainText("after Dawn patrol");
+  // Placed against a note the timeline does not draw: no tick, so its value edits.
+  await expect(chip(page, "when").locator(".sc-val")).toHaveAttribute("aria-label", /^Change When/);
 });
 
 test.describe("on a phone", () => {
