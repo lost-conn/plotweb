@@ -23,6 +23,7 @@ pub mod manuscript;
 pub mod mcp;
 pub mod mirror;
 pub mod native;
+pub mod note_index;
 pub mod owners;
 pub mod projects;
 pub mod quarantine;
@@ -78,6 +79,9 @@ pub struct AppState {
     /// Cut-over books whose canonical documents moved since their last version-history
     /// checkpoint (phase F, F5; see [`checkpoint`]).
     pub checkpoints: checkpoint::CheckpointQueue,
+    /// Note bodies that moved, whose notes' link index the server derives again once
+    /// they are quiet (see [`note_index`]).
+    pub note_index: note_index::NoteIndexQueue,
     /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
     /// boot — see [`f6`].
     pub storage: f6::Storage,
@@ -392,6 +396,7 @@ pub async fn build_state_with(
             mirror::MirrorQueue::new()
         },
         checkpoints: checkpoint::CheckpointQueue::new(),
+        note_index: note_index::NoteIndexQueue::new(),
         storage: if frozen {
             f6::Storage::frozen(archive_root)
         } else {

@@ -156,6 +156,72 @@ pub fn set_note_links(p: &mut Project, id: &str, body: &str) -> Result<(), Nativ
     Ok(())
 }
 
+/// Whether `id` is written in the **note editor**: a node (not a manuscript root) with no
+/// role that is not included. A node with a role, or an included one, opens in the
+/// chapter editor (the client's `binder_model::opens_of` asks this), whose prose is
+/// never scanned for sigils, so only a node this says yes to has a link index derived
+/// from its body. Says nothing about liveness: a trashed note still opens as a note.
+pub fn edits_as_note(tree: &Tree, id: &str) -> bool {
+    !NodeId::from(id).is_reserved()
+        && tree.record(id).is_some_and(|r| r.kind == Kind::Node && r.role.is_none())
+        && !tree.included(id)
+}
+
+/// The body documents of the live nodes written in the note editor ([`edits_as_note`]):
+/// the only bodies whose text a link index is derived from.
+pub fn note_bodies(tree: &Tree) -> BTreeSet<String> {
+    tree.live_nodes()
+        .filter(|placed| edits_as_note(tree, placed.record.id.as_str()))
+        .filter_map(|placed| placed.record.body.clone())
+        .collect()
+}
+
+/// Derive the link index of every live note whose body is `doc_id` from `content`, that
+/// body's text, exactly as a device's save of the note does ([`set_note_links`]: the same
+/// scan, resolved against the same titles). Only the `links` field is written, and only
+/// where it differs, so a run over an index already in step writes nothing. Returns the
+/// notes it derived again (none when `doc_id` is no note's body: a chapter's prose is
+/// never scanned).
+///
+/// One exception to "exactly as a save": an `@`/`$` edge this copy's derivation leaves
+/// unresolved keeps the id the stored index gives the same token
+/// ([`plotweb_common::NoteLinks::keeping_resolved`]): its writer knew a node this copy does
+/// not have yet. Only that edge; the rest of the index is derived as usual.
+///
+/// The server runs this after a body document moves (`plotweb-server`'s `note_index`),
+/// on its own: not through [`apply`], whose [`relink`] would re-resolve every node's
+/// edges against the server's copy and could undo what a device resolved the same way.
+/// The index lives in the project and the text in its own document, so a device that
+/// stored the text but not the index (a reload or a closed tab within its save's delay)
+/// would otherwise leave every device without the note's edges until its next edit. Two
+/// writers deriving from the same text write the same value, so their merge holds it.
+pub fn reindex_body(p: &mut Project, doc_id: &str, content: &str) -> Result<Vec<String>, NativeError> {
+    let tree = p.tree();
+    let notes: Vec<String> = tree
+        .live_nodes()
+        .filter(|placed| placed.record.body.as_deref() == Some(doc_id))
+        .map(|placed| placed.record.id.as_str().to_string())
+        .filter(|id| edits_as_note(&tree, id))
+        .collect();
+    if notes.is_empty() {
+        return Ok(notes);
+    }
+    let index = link_index(p);
+    let mut derived_again = Vec::new();
+    for id in notes {
+        let stored = tree.record(&id).and_then(|r| r.facets.links.clone()).unwrap_or_default();
+        let derived = extract_note_links_in(content, &index).keeping_resolved(&stored);
+        if derived == stored {
+            continue;
+        }
+        p.set_fields(&node(&id), |r| {
+            r.facets.links = (!derived.is_empty()).then_some(derived);
+        })?;
+        derived_again.push(id);
+    }
+    Ok(derived_again)
+}
+
 /// The body document `id` names, naming **`note:{id}`** on it first (in this change) if
 /// it has none: see the module docs for why it is always that name. `Refused` if the
 /// project has no such node, or it is a manuscript root (whose front matter is the

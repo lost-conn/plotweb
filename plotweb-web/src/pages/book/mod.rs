@@ -643,6 +643,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref()).ok();
         mousemove.forget();
+
+        // The page going away (a reload, a closed tab, another site) or out of sight
+        // (a phone switching apps, which may then kill it without `pagehide`): write
+        // what waits for the project now, while writes can still be issued
+        // (`flush::flush_on_hide`). The note's own debounce would otherwise never fire.
+        let hide = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+            bail_if_stale!();
+            let hidden = event.type_() == "pagehide"
+                || crate::platform::window().and_then(|w| w.document()).is_some_and(|d| d.hidden());
+            if hidden {
+                flush::flush_on_hide(state, store);
+            }
+        }) as Box<dyn FnMut(_)>);
+        window.add_event_listener_with_callback("pagehide", hide.as_ref().unchecked_ref()).ok();
+        if let Some(document) = window.document() {
+            document
+                .add_event_listener_with_callback("visibilitychange", hide.as_ref().unchecked_ref())
+                .ok();
+        }
+        hide.forget();
     }
 
     // ── Native (desktop) key shortcuts ──────────────────────────
