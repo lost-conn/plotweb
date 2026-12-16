@@ -757,7 +757,8 @@ fn shared_heads(ours: &AutoCommit, canonical: &AutoCommit) -> Vec<automerge::Cha
 /// This device's structure work carried onto the server's copy after a refusal: a
 /// three-way [`plotweb_crdt::project::replay_plan`] of the two copies' legacy views over
 /// the state they last shared (what the server acknowledged), delivered as one legacy
-/// edit on `fresh`. Left out, each with one plain line: what changed on both sides
+/// edit on `fresh`, then its scene cards (`scene_card_model::carry_cards`, P8b). Left
+/// out, each with one plain line: what changed on both sides
 /// (theirs kept), what the server's refusal named (`refused`: theirs kept), and a re-add
 /// of a node `fresh` already has, live or in its trash (never brought back from it).
 ///
@@ -774,9 +775,9 @@ pub(crate) fn rescue_onto(
     }
     let mut ours_doc = ours.doc().clone();
     let mut base_doc = ours_doc.fork_at(&shared).map_err(|e| format!("fork at the shared state: {e}"))?;
-    let base = Project::load(&base_doc.save())
-        .map(|p| legacy_view(&p))
-        .map_err(|e| format!("the shared state does not read: {e}"))?;
+    let base_project =
+        Project::load(&base_doc.save()).map_err(|e| format!("the shared state does not read: {e}"))?;
+    let base = legacy_view(&base_project);
     let theirs = legacy_view(&fresh);
     let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
     let mut dropped = std::mem::take(&mut plan.conflicts);
@@ -785,6 +786,9 @@ pub(crate) fn rescue_onto(
     if plan.after != theirs {
         apply_legacy_edit(&mut fresh, &theirs, &plan.after).map_err(|e| e.to_string())?;
     }
+    // Scene cards (P8b), which the legacy view does not carry: per node and field, and
+    // never a key this device did not change.
+    dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
     Ok((fresh, dropped))
 }
 
