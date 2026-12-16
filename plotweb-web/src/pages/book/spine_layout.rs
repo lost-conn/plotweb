@@ -227,6 +227,8 @@ struct Ctx<'a> {
     rule: SpanRule,
     calendar: &'a Calendar,
     notes: &'a [Note],
+    /// The scenes a relative note may be placed against ([`tl::scene_targets`]).
+    scene_notes: &'a [Note],
     selected: Option<&'a str>,
 }
 
@@ -275,7 +277,8 @@ impl<'a> Ctx<'a> {
     fn relative_card(&self, n: &Note, depth: usize) -> Card {
         let who = participants(n, self.entities);
         let who_titles = self.who_titles(&who);
-        let when = super::time_entry::format_entry(None, n.relative.as_ref(), self.calendar, self.notes);
+        let when =
+            super::time_entry::format_entry_in(None, n.relative.as_ref(), self.calendar, self.notes, self.scene_notes);
         Card {
             id: n.id.clone(),
             title: n.title.clone(),
@@ -329,6 +332,7 @@ pub fn layout(input: &SpineInput) -> Spine {
     // A node with a role is a scene, drawn as a scene entry only (§3.3).
     let notes_owned = tl::notes_only(notes, scenes.scenes);
     let notes: &[Note] = &notes_owned;
+    let scene_notes = if scenes.scenes.is_empty() { Vec::new() } else { tl::scene_targets(notes, scenes.scenes) };
     let entities: HashSet<&str> = notes.iter().filter(|n| n.is_entity).map(|n| n.id.as_str()).collect();
     let by_id: HashMap<&str, &Note> = notes.iter().map(|n| (n.id.as_str(), n)).collect();
 
@@ -363,6 +367,7 @@ pub fn layout(input: &SpineInput) -> Spine {
         rule,
         calendar,
         notes,
+        scene_notes: &scene_notes,
         selected,
     };
     let mut rows: Vec<Row> = Vec::new();
@@ -439,7 +444,7 @@ pub fn layout(input: &SpineInput) -> Spine {
         .collect();
     not_yet_dated_cards.sort_by(|a, b| fold_token(&a.title).cmp(&fold_token(&b.title)).then(a.id.cmp(&b.id)));
 
-    let (final_rows, scenes_undated, scenes_hidden) = with_scenes(final_rows, scenes, calendar, &rib, notes);
+    let (final_rows, scenes_undated, scenes_hidden) = with_scenes(final_rows, scenes, calendar, &rib, notes, &scene_notes);
 
     Spine {
         undated: final_rows.is_empty(),
@@ -468,13 +473,13 @@ fn with_scenes(
     calendar: &Calendar,
     rib: &tl::Ribbon,
     notes: &[Note],
+    scene_notes: &[Note],
 ) -> (Vec<Row>, usize, usize) {
     let mut undated = 0;
     let mut hidden = 0;
     // (tick, bias, walk order, entry): bias -1 goes above an event starting at the same
     // tick ("before" it), +1 below.
     let mut placed: Vec<(i64, i8, usize, SceneEntry)> = Vec::new();
-    let when_notes = if scenes.scenes.is_empty() { Vec::new() } else { tl::when_targets(notes, scenes.scenes) };
     for (order, sc) in scenes.scenes.iter().enumerate() {
         let placing = tl::place_scene(sc, scenes.scenes, calendar, rib);
         let p = match (tl::scene_shown(sc, scenes.unread), placing) {
@@ -497,7 +502,7 @@ fn with_scenes(
             (_, Some(i)) => (scenes.manuscripts[i].1.clone(), Some(i % crate::scenes_model::TONES)),
             (_, None) => (String::new(), None),
         };
-        let when = super::time_entry::format_entry(sc.span.as_ref(), sc.relative.as_ref(), calendar, &when_notes);
+        let when = super::time_entry::format_entry_in(sc.span.as_ref(), sc.relative.as_ref(), calendar, notes, scene_notes);
         placed.push((
             p.start,
             if before { -1 } else { 1 },
@@ -814,6 +819,7 @@ mod tests {
             manuscript: ms.map(str::to_string),
             place,
             label: "Chapter".into(),
+            place_label: "Chapter".into(),
             span,
             relative: None,
             pov: None,
