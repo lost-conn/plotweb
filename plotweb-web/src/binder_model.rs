@@ -41,10 +41,12 @@ pub fn opens_of(tree: &Tree, id: &str) -> Option<Opens> {
     let record = tree.record(id)?;
     Some(if record.kind == Kind::Manuscript {
         Opens::Manuscript
-    } else if record.role.is_some() || tree.included(id) {
-        Opens::Chapter
-    } else {
+    } else if plotweb_crdt::project::native::edits_as_note(tree, id) {
+        // The one rule, shared with the server's re-derivation of a note's link index
+        // (`native::reindex_body`): only what opens here has its body scanned for sigils.
         Opens::Note
+    } else {
+        Opens::Chapter
     })
 }
 

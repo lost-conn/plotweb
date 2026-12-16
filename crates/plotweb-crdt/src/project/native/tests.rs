@@ -515,3 +515,110 @@ fn native_value<T>(
 ) -> Result<T, NativeError> {
     apply(p, op)
 }
+
+/// The server's re-derivation of a note's link index from its body text: the very index
+/// a device's save writes, on notes only, written only where it differs.
+#[test]
+fn reindex_body_derives_a_notes_index_exactly_as_a_save_does() {
+    let text = "<p>@Castle and @Three</p>";
+    let mut saved = flat_project();
+    native(&mut saved, |p| set_note_links(p, "n2", text)).unwrap();
+
+    let mut p = flat_project();
+    let body = p.tree().record("n2").unwrap().body.clone().expect("n2 has a body");
+    let mut seen = Vec::new();
+    native(&mut p, |p| {
+        seen = reindex_body(p, &body, text)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    let links = |p: &Project, id: &str| p.tree().record(id).unwrap().facets.links.clone();
+    assert_eq!(links(&p, "n2"), links(&saved, "n2"));
+    let edges = links(&p, "n2").expect("an index");
+    assert!(edges.mentions.iter().any(|e| e.points_at(plotweb_common::LinkTarget::Chapter, "c3")), "{edges:?}");
+    assert_eq!(legacy_view(&p), legacy_view(&saved));
+
+    // In step already: nothing is written.
+    let heads = p.doc_mut().get_heads();
+    native(&mut p, |p| reindex_body(p, &body, text).map(|_| ())).unwrap();
+    assert_eq!(p.doc_mut().get_heads(), heads, "an index in step is not written again");
+
+    // A chapter's prose is never scanned: an included node has no index to derive.
+    let chapter = p.tree().record("c1").unwrap().body.clone().expect("c1 has a body");
+    native(&mut p, |p| {
+        assert!(reindex_body(p, &chapter, "<p>@Castle</p>")?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(links(&p, "c1"), None);
+    assert!(!note_bodies(&p.tree()).contains(&chapter));
+    assert!(note_bodies(&p.tree()).contains(&body));
+
+    // Nor is a node with a role, which opens in the chapter editor even where it does
+    // not count; and only `links` ever moves.
+    native(&mut p, |p| {
+        p.set_fields(&NodeId::from("n4"), |r| r.role = Some(plotweb_common::tree::Role("Scene".into())))?;
+        Ok(())
+    })
+    .unwrap();
+    let n4 = p.tree().record("n4").unwrap().clone();
+    assert!(!edits_as_note(&p.tree(), "n4"));
+    native(&mut p, |p| {
+        assert!(reindex_body(p, n4.body.as_deref().unwrap(), "<p>@Castle</p>")?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(p.tree().record("n4").unwrap(), &n4);
+
+    // An emptied body clears the index, as a save does.
+    native(&mut p, |p| reindex_body(p, &body, "<p>no sigils left</p>").map(|_| ())).unwrap();
+    assert_eq!(links(&p, "n2"), None);
+}
+
+/// The server's pass runs `reindex_body` in a change of its own, never through `apply`:
+/// its relink would re-resolve every node's edges against the server's copy. And an edge
+/// the stored index resolves and the server's copy cannot (a node made on a device whose
+/// structure has not arrived) keeps its id, while the rest of the index is written.
+#[test]
+fn reindex_body_writes_only_its_notes_and_never_unresolves_what_a_device_resolved() {
+    use plotweb_common::{LinkTarget, NoteLink, NoteLinks};
+    let resolved = |text: &str, id: &str| NoteLinks {
+        mentions: vec![NoteLink { text: text.into(), target: LinkTarget::Chapter, id: Some(id.into()) }],
+        ..Default::default()
+    };
+    let mut p = flat_project();
+    let body = p.tree().record("n2").unwrap().body.clone().expect("n2 has a body");
+    // n2 names "Ghost", a chapter a device made and resolved; n3's index names another
+    // such chapter. Neither is in this copy yet.
+    p.change(|p| {
+        p.set_fields(&NodeId::from("n2"), |r| r.facets.links = Some(resolved("Ghost", "c-new")))?;
+        p.set_fields(&NodeId::from("n3"), |r| r.facets.links = Some(resolved("Elsewhere", "c-other")))?;
+        Ok::<(), NativeError>(())
+    })
+    .unwrap();
+    let n3 = p.tree().record("n3").unwrap().clone();
+
+    let heads = p.doc_mut().get_heads();
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Ghost</p>")).unwrap();
+    assert!(seen.is_empty(), "a device's resolution is not undone: {seen:?}");
+    assert_eq!(p.doc_mut().get_heads(), heads, "nothing written");
+
+    // More text beside it: the rest is written (Castle resolving here, to n3), and only
+    // Ghost keeps the device's id (one edge this copy cannot resolve does not hold back
+    // the note's index).
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Ghost and @Castle #war</p>")).unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    let n2 = p.tree().record("n2").unwrap().facets.links.clone().expect("an index");
+    let mentions: Vec<(String, Option<String>)> = n2.mentions.iter().map(|l| (l.text.clone(), l.id.clone())).collect();
+    assert_eq!(mentions, vec![("Ghost".into(), Some("c-new".into())), ("Castle".into(), Some("n3".into()))]);
+    assert_eq!(n2.tags, vec!["war".to_string()]);
+
+    // A real change of text is written, and only n2's index moves: n3's stays resolved.
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Castle</p>")).unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    assert_eq!(p.tree().record("n3").unwrap(), &n3);
+    let n2 = p.tree().record("n2").unwrap().facets.links.clone().expect("an index");
+    assert_eq!(n2.mentions.len(), 1);
+    assert_eq!(n2.mentions[0].text, "Castle");
+}

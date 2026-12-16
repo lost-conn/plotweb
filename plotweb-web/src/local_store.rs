@@ -1799,11 +1799,183 @@ pub(crate) async fn queued_note_saves_in(
     Ok(found)
 }
 
-/// `note_id`'s waiting save was made (or can never be): forget it.
-pub(crate) async fn forget_queued_note_save(book_id: &str, note_id: &str) -> StorageResult<()> {
+/// Forget `note_id`'s kept save if it is still `save` (a later save keeps its own record
+/// until its own project is stored).
+pub(crate) async fn forget_queued_note_save_if(book_id: &str, note_id: &str, save: &[u8]) -> StorageResult<()> {
     let backend = backend().await?;
-    backend.delete(&note_save_key(book_id, note_id)).await
+    forget_queued_note_save_if_in(&backend, book_id, note_id, save).await
 }
+
+pub(crate) async fn forget_queued_note_save_if_in(
+    backend: &Rc<dyn Store>,
+    book_id: &str,
+    note_id: &str,
+    save: &[u8],
+) -> StorageResult<()> {
+    let key = note_save_key(book_id, note_id);
+    if backend.get(&key).await?.as_deref() == Some(save) {
+        backend.delete(&key).await?;
+    }
+    Ok(())
+}
+
+// ── Note saves kept until their project is stored (in `localStorage`) ────────
+//
+// A note save made on the open project is stored with the project, a snapshot published
+// in several IndexedDB round trips. A page that goes before they finish (a reload, a
+// closed tab) takes them with it: an IndexedDB write the page has issued, even one it
+// asked to commit at once, does not survive the page going in the same moment (seen in
+// Chrome). `localStorage` does: a write there is made before `setItem` returns. So the
+// save is kept there (`plotweb_note_save/{book}/{note}`, the latest per note) until the
+// project holding it is stored, and made again when the book next opens if it is still
+// there (`local_project::keep_until_stored`, `apply_queued_note_saves`). It holds no text
+// (the index is derived again from the note's stored body), only the heading, what the
+// note held before the save and when it was made, so it is small, and it is capped
+// ([`KEPT_MAX_BYTES`]); where it cannot be written (larger, no `localStorage`, full, or
+// another tab has switched account) the save is kept in the store as above instead.
+// Nothing else cleans `localStorage`, so entries that can no longer be made are swept
+// ([`sweep_kept_note_saves`]): every one past its age when an account signs in, and the
+// signed-in account's for books the server says it has no more, asked from the dashboard
+// (`local_project::sweep_kept_saves_of_missing`).
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const KEPT_PREFIX: &str = "plotweb_note_save/";
+
+/// The largest kept save written to `localStorage` (a heading, a few hashes, a time).
+/// One larger goes to the store's queue only, so `localStorage`, which other things of
+/// this browser's need (the account key, `account.rs`), is never filled by these.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) const KEPT_MAX_BYTES: usize = 2048;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn kept_key(book_id: &str, note_id: &str) -> String {
+    format!("{KEPT_PREFIX}{book_id}/{note_id}")
+}
+
+#[cfg(target_arch = "wasm32")]
+fn kept_storage() -> Option<web_sys::Storage> {
+    crate::platform::window().and_then(|w| w.local_storage().ok().flatten())
+}
+
+/// Keep `save` as `note_id`'s latest save until its project is stored, synchronously.
+/// `false`: not kept (off the web, no `localStorage`, full, or refused by the account
+/// gate, like every write of this tab's after another tab switched account).
+pub(crate) fn keep_note_save_now(book_id: &str, note_id: &str, save: &[u8]) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if save.len() > KEPT_MAX_BYTES {
+            return false;
+        }
+        let (Some(storage), Ok(text)) = (kept_storage(), std::str::from_utf8(save)) else {
+            return false;
+        };
+        crate::account::writes_allowed() && storage.set_item(&kept_key(book_id, note_id), text).is_ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (book_id, note_id, save);
+        false
+    }
+}
+
+/// Forget `note_id`'s kept save if it is still `save` (a later save keeps its own until
+/// its own project is stored).
+pub(crate) fn forget_kept_note_save_if(book_id: &str, note_id: &str, save: &[u8]) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = kept_storage() {
+        let key = kept_key(book_id, note_id);
+        if storage.get_item(&key).ok().flatten().as_deref().map(str::as_bytes) == Some(save) {
+            let _ = storage.remove_item(&key);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (book_id, note_id, save);
+}
+
+/// Every save kept for `book_id` in `localStorage`, as `(note_id, save)`.
+pub(crate) fn kept_note_saves(book_id: &str) -> Vec<(String, Vec<u8>)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(storage) = kept_storage() else { return Vec::new() };
+        let prefix = format!("{KEPT_PREFIX}{book_id}/");
+        let mut found = Vec::new();
+        for i in 0..storage.length().unwrap_or(0) {
+            let Some(key) = storage.key(i).ok().flatten() else { continue };
+            let Some(note_id) = key.strip_prefix(&prefix) else { continue };
+            if let Some(save) = storage.get_item(&key).ok().flatten() {
+                found.push((note_id.to_string(), save.into_bytes()));
+            }
+        }
+        found.sort();
+        found
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = book_id;
+        Vec::new()
+    }
+}
+
+/// `note_id`'s save kept in `localStorage`, if any.
+pub(crate) fn kept_note_save(book_id: &str, note_id: &str) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        kept_storage()?.get_item(&kept_key(book_id, note_id)).ok().flatten().map(String::into_bytes)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (book_id, note_id);
+        None
+    }
+}
+
+/// Every save kept in `localStorage`, for any book, as `(book_id, note_id, save)`.
+pub(crate) fn all_kept_note_saves() -> Vec<(String, String, String)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(storage) = kept_storage() else { return Vec::new() };
+        let mut found = Vec::new();
+        for i in 0..storage.length().unwrap_or(0) {
+            let Some(key) = storage.key(i).ok().flatten() else { continue };
+            let Some((book, note)) = key.strip_prefix(KEPT_PREFIX).and_then(|rest| rest.split_once('/')) else {
+                continue;
+            };
+            let save = storage.get_item(&key).ok().flatten().unwrap_or_default();
+            found.push((book.to_string(), note.to_string(), save));
+        }
+        found
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Vec::new()
+}
+
+/// Remove the kept saves `drop` picks (`(book_id, note_id, save)` → remove it): see this
+/// section's header. Returns how many went.
+pub(crate) fn sweep_kept_note_saves(drop: impl Fn(&str, &str, &str) -> bool) -> usize {
+    let gone: Vec<(String, String)> = all_kept_note_saves()
+        .into_iter()
+        .filter(|(book, note, save)| drop(book, note, save))
+        .map(|(book, note, _)| (book, note))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = kept_storage() {
+        for (book, note) in &gone {
+            let _ = storage.remove_item(&kept_key(book, note));
+        }
+    }
+    gone.len()
+}
+
+/// The content of the body document `doc_id` as this device stores it (the `DocNode`
+/// JSON the editor saves), or `None` when there is none to read whole (not stored here,
+/// or being replaced by another tab) or it does not load.
+pub(crate) async fn stored_body_content(doc_id: &str) -> StorageResult<Option<String>> {
+    match DocStore::open(doc_id).await?.load_whole().await? {
+        Stored::Whole(doc) => Ok(project_rescue(&doc)),
+        _ => Ok(None),
+    }
+}
+
 
 const UNSENT_PREFIX: &str = "_unsent/";
 
@@ -2379,6 +2551,22 @@ mod tests {
             block_on(queued_note_saves_in(&reopened, "bk")).unwrap(),
             vec![("n1".to_string(), b"latest".to_vec()), ("n2".to_string(), b"other".to_vec())]
         );
+    }
+
+    #[test]
+    fn a_stored_save_forgets_its_record_only_while_it_is_the_latest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(queue_note_save_in(&backend, "bk", "n1", b"first")).unwrap();
+        block_on(queue_note_save_in(&backend, "bk", "n1", b"second")).unwrap();
+        // The first save's project is stored: the second is not yet, and keeps its record.
+        block_on(forget_queued_note_save_if_in(&backend, "bk", "n1", b"first")).unwrap();
+        assert_eq!(
+            block_on(queued_note_saves_in(&backend, "bk")).unwrap(),
+            vec![("n1".to_string(), b"second".to_vec())]
+        );
+        block_on(forget_queued_note_save_if_in(&backend, "bk", "n1", b"second")).unwrap();
+        assert!(block_on(queued_note_saves_in(&backend, "bk")).unwrap().is_empty());
     }
 
     #[test]

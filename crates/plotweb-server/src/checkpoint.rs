@@ -1563,7 +1563,12 @@ async fn finish_restore(
             // Marked even when the text did not change: a chapter brought back may have
             // no git file yet, and the mirror's body pass is what fills it. Only a
             // `chapter:` body has a git file.
-            Ok(Ok(_)) => {
+            Ok(Ok(changed)) => {
+                // A note's text brought back carries no link index: derive it again, as
+                // for a synced body update (`note_index`; a chapter's costs nothing).
+                if changed {
+                    state.note_index.mark(book_id, &doc_id);
+                }
                 if crate::mirror::target_of_doc(&doc_id).is_some() {
                     state.mirror.mark(
                         book_id,
