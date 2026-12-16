@@ -88,6 +88,19 @@ pub fn format_entry(
     calendar: &Calendar,
     notes: &[Note],
 ) -> String {
+    format_entry_in(span, relative, calendar, notes, &[])
+}
+
+/// [`format_entry`], naming what it is placed against from `notes`, else from `also`
+/// (the scenes, [`super::timeline_layout::scene_targets`]: a placement against a scene
+/// is said by its title, never as "another note").
+pub fn format_entry_in(
+    span: Option<&TimeSpan>,
+    relative: Option<&RelativeTime>,
+    calendar: &Calendar,
+    notes: &[Note],
+    also: &[Note],
+) -> String {
     let mut out = String::new();
     if let Some(span) = span {
         if span.approximate {
@@ -109,6 +122,7 @@ pub fn format_entry(
         }
         let target = notes
             .iter()
+            .chain(also)
             .find(|n| n.id == rel.note_id)
             .map(|n| n.title.clone())
             .unwrap_or_else(|| "another note".to_string());
@@ -151,6 +165,20 @@ pub fn parse_entry(
     notes: &[Note],
     self_id: &str,
 ) -> Result<TimeEntry, String> {
+    parse_entry_in(text, calendar, notes, &[], self_id)
+}
+
+/// [`parse_entry`], where a relation may also name one of `also` (the scenes,
+/// [`super::timeline_layout::scene_targets`]). The notes come first: a title or a prefix
+/// that a note and a scene share is the note's, so a short name that found a note
+/// before there were scenes still finds it.
+pub fn parse_entry_in(
+    text: &str,
+    calendar: &Calendar,
+    notes: &[Note],
+    also: &[Note],
+    self_id: &str,
+) -> Result<TimeEntry, String> {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("undated") {
         return Ok(TimeEntry::default());
@@ -158,7 +186,7 @@ pub fn parse_entry(
 
     let (span_text, relative) = match split_relation(text) {
         Some((before, relation, target)) => {
-            (before, Some(resolve_target(relation, target, notes, self_id)?))
+            (before, Some(resolve_target(relation, target, notes, also, self_id)?))
         }
         None => (text, None),
     };
@@ -219,10 +247,13 @@ fn split_relation_slow(text: &str) -> Option<(&str, TimeRelation, &str)> {
 
 /// Find the note a relation names: by title, or by the `@`/`$` token the sigils write,
 /// compared the way sigils compare them ([`fold_token`]). A unique prefix will do.
+/// `notes` are looked in before `also` at each step (exact title, then prefix), so a tie
+/// between a note and a scene is the note's.
 fn resolve_target(
     relation: TimeRelation,
     target: &str,
     notes: &[Note],
+    also: &[Note],
     self_id: &str,
 ) -> Result<RelativeTime, String> {
     let word = relation_word(relation);
@@ -230,18 +261,22 @@ fn resolve_target(
     if key.is_empty() {
         return Err(format!("{word} what? Name a note."));
     }
-    let candidates: Vec<&Note> = notes.iter().filter(|n| n.id != self_id).collect();
+    let candidates: Vec<&Note> = notes.iter().chain(also).filter(|n| n.id != self_id).collect();
     let exact: Vec<&&Note> = candidates.iter().filter(|n| fold_token(&n.title) == key).collect();
     let found = match exact.as_slice() {
         [one] => Some(**one),
         [first, ..] => Some(**first),
         [] => {
-            let prefixed: Vec<&&Note> = candidates
-                .iter()
-                .filter(|n| fold_token(&n.title).starts_with(&key))
-                .collect();
-            match prefixed.as_slice() {
-                [one] => Some(**one),
+            fn prefixed<'n>(among: &'n [Note], self_id: &str, key: &str) -> Vec<&'n Note> {
+                among
+                    .iter()
+                    .filter(|n| n.id != self_id && fold_token(&n.title).starts_with(key))
+                    .collect()
+            }
+            let in_notes = prefixed(notes, self_id, &key);
+            let found = if in_notes.is_empty() { prefixed(also, self_id, &key) } else { in_notes };
+            match found.as_slice() {
+                [one] => Some(*one),
                 [] => None,
                 many => {
                     return Err(format!(
@@ -258,7 +293,7 @@ fn resolve_target(
             relation,
             note_id: note.id.clone(),
         }),
-        None if notes.iter().any(|n| n.id == self_id && fold_token(&n.title) == key) => {
+        None if notes.iter().chain(also).any(|n| n.id == self_id && fold_token(&n.title) == key) => {
             Err("A note can’t be placed relative to itself.".into())
         }
         None => Err(format!("No note is called “{target}”.")),
@@ -512,6 +547,26 @@ mod tests {
         assert_eq!(parse("   "), Ok(TimeEntry::default()));
         assert_eq!(state_of(None, None), TimeState::Undated);
         assert_eq!(format_entry(None, None, &accord(), &cast()), "");
+    }
+
+    #[test]
+    fn a_name_a_note_and_a_scene_share_is_the_notes() {
+        // P8c: scenes can be named too, after the notes. "after Ines" found the note
+        // before there were scenes, and still does when a chapter starts the same way.
+        let notes = vec![note("ines", "Ines Varga"), note("self", "The Breach")];
+        let scenes = vec![note("ch", "Ines at the stones"), note("dawn", "Dawn")];
+        let cal = accord();
+        let rel = |text: &str| parse_entry_in(text, &cal, &notes, &scenes, "self").map(|e| e.relative.unwrap().note_id);
+        assert_eq!(rel("after Ines").unwrap(), "ines", "a prefix tie is the note's");
+        assert_eq!(rel("after Ines at").unwrap(), "ch", "a prefix only a scene has is the scene's");
+        assert_eq!(rel("after Dawn").unwrap(), "dawn");
+        // Two scenes sharing a prefix, and no note: still refused.
+        let two = vec![note("a", "Dusk falls"), note("b", "Dusk again")];
+        assert!(parse_entry_in("after Dusk", &cal, &notes, &two, "self").is_err());
+        // Shown by the scene's title, never as "another note".
+        let e = parse_entry_in("after Dawn", &cal, &notes, &scenes, "self").unwrap();
+        assert_eq!(format_entry_in(None, e.relative.as_ref(), &cal, &notes, &scenes), "after Dawn");
+        assert_eq!(format_entry(None, e.relative.as_ref(), &cal, &notes), "after another note");
     }
 
     #[test]
