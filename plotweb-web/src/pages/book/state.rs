@@ -284,6 +284,9 @@ pub(super) struct BookState {
     /// Where the note editor's back arrow goes: the timeline if the note was opened from
     /// there, else the manuscript.
     pub note_return: Signal<BookPane>,
+    /// The scene card's state (P8b): the synopsis being typed, the open picker, the
+    /// phone's sheet, where Back returns to.
+    pub card: super::scene_card::CardState,
     /// The shared filter: chips cycling off / must / any of / without, applied
     /// identically by every notes view. See [`super::notes_filter`].
     pub notes_filter: Signal<super::notes_filter::Filter>,
@@ -482,6 +485,7 @@ impl BookState {
             span_rule_status: Signal::new(None),
             calendar_return: Signal::new(BookPane::Timeline),
             note_return: Signal::new(BookPane::Chapters),
+            card: super::scene_card::CardState::new(),
             notes_filter: Signal::new(super::notes_filter::Filter::default()),
             notes_selected: Signal::new(None),
             timeline_order: Signal::new(Default::default()),

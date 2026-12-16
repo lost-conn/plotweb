@@ -1,0 +1,886 @@
+//! The scene card in the manuscript editor (phase P, P8b; `docs/phase-p8-scene-card.md`
+//! §1.1, §1.3): between the editor's topbar and its formatting toolbar, under the
+//! binder's banners. A row of chips (POV, Where, When, one With per cast member, the
+//! status pill, Words, **+ With**) and the synopsis below it. On a phone (≤768px, CSS
+//! only) it folds to one line under the title, and a tap opens it whole as a bottom
+//! sheet.
+//!
+//! A chip's **value** opens what it names (the POV note: Back returns to the scene at
+//! the same scroll place, [`go_back`]); its **▾** opens a picker (any note without a
+//! card of its own, entities first, with search and "New note: …"; the status list;
+//! the time field). An empty field is a dim **+** chip.
+//!
+//! Every write is `crate::local_project::set_card` (one `card::set` in one native
+//! change on this device's copy, through `local_book::edit_native`; a refusal rolls
+//! back and shows the structure notice there) with a patch from
+//! `crate::scene_card_model`, which names only what changed: nothing is written when
+//! a pick, a status, a time or a synopsis says what the card already holds. Opening a
+//! node writes nothing. The card is drawn only for a book with its binder on
+//! (`state.read_only` is false); a book that can only be read here shows none.
+//!
+//! Built as its own component, handed the open node only through `active_pane`, so the
+//! merged editor planned after P7 can take it over.
+
+use std::cell::RefCell;
+
+use rinch::prelude::*;
+
+use crate::scene_card_model::{self as model, CardView, Field, Named};
+use crate::store::AppStore;
+
+use super::state::BookState;
+use super::BookPane;
+
+/// After how long without typing the synopsis is saved (the note title's debounce).
+const SYNOPSIS_PAUSE_MS: u32 = 800;
+
+/// How many notes a picker lists at once (the search narrows the rest).
+const PICKER_ROWS: usize = 60;
+
+/// The card's own state, part of [`BookState`].
+#[derive(Clone, Copy)]
+pub struct CardState {
+    /// The synopsis being typed: the node it is for, and the text.
+    synopsis: Signal<Option<(String, String)>>,
+    synopsis_timer: Signal<Option<rinch_core::TimeoutHandle>>,
+    /// The open picker: the node and which part of its card.
+    picker: Signal<Option<(String, Field)>>,
+    query: Signal<String>,
+    when_draft: Signal<String>,
+    when_error: Signal<Option<String>>,
+    /// The phone's bottom sheet is open.
+    sheet: Signal<bool>,
+    /// Where Back goes after a chip opened a note: the scene, and its scroll place.
+    back: Signal<Option<(String, f64)>>,
+}
+
+impl CardState {
+    pub fn new() -> Self {
+        CardState {
+            synopsis: Signal::new(None),
+            synopsis_timer: Signal::new(None),
+            picker: Signal::new(None),
+            query: Signal::new(String::new()),
+            when_draft: Signal::new(String::new()),
+            when_error: Signal::new(None),
+            sheet: Signal::new(false),
+            back: Signal::new(None),
+        }
+    }
+}
+
+thread_local! {
+    /// The chapter editor's layout, for its scroll place (`.editor-scroll`).
+    static EDITOR_ROOT: RefCell<Option<NodeHandle>> = const { RefCell::new(None) };
+}
+
+/// The chapter editor registers its layout here once it is built.
+pub(super) fn remember_editor(root: &NodeHandle) {
+    EDITOR_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
+}
+
+fn editor_scroller() -> Option<NodeHandle> {
+    EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(".editor-scroll")))
+}
+
+fn bid(state: BookState) -> String {
+    state.bid_signal.get()
+}
+
+/// The node the chapter editor shows, if it has a card here (a binder book only).
+fn open_id(state: BookState) -> Option<String> {
+    match state.active_pane.get() {
+        BookPane::Editor(id) if !state.read_only.get() => Some(id),
+        _ => None,
+    }
+}
+
+/// The open node's card, as the binder view holds it (redrawn when it changes).
+fn card_now(state: BookState, store: AppStore) -> Option<CardView> {
+    let id = open_id(state)?;
+    store.binder.with(|b| b.as_ref().filter(|v| v.book_id == bid(state)).and_then(|v| model::view(v, &id)))
+}
+
+fn data_of(state: BookState, store: AppStore, id: &str) -> Option<model::CardData> {
+    store.binder.with(|b| {
+        b.as_ref().filter(|v| v.book_id == bid(state)).and_then(|v| v.cards.get(id).cloned())
+    })
+}
+
+/// The *When* as the time field writes it ("" when there is none), naming a scene it is
+/// placed against by its title too.
+fn when_text(store: AppStore, data: &model::CardData) -> String {
+    let notes = store.notes.get();
+    let text = super::time_entry::format_entry(
+        data.span.as_ref(),
+        data.relative.as_ref(),
+        &super::panes::calendar::book_calendar(store),
+        &notes,
+    );
+    match &data.relative {
+        Some(rel) if !notes.iter().any(|n| n.id == rel.note_id) => {
+            let named = store.binder.with(|b| b.as_ref().and_then(|v| v.named.get(&rel.note_id).cloned()));
+            match named {
+                Some(Named::Live(t)) | Some(Named::Trashed(t)) => text.replace("another note", &t),
+                _ => text,
+            }
+        }
+        _ => text,
+    }
+}
+
+/// Write `patch` to node `id`'s card, if there is anything to write.
+fn write(state: BookState, id: &str, patch: Option<plotweb_crdt::project::card::CardPatch>) {
+    if let Some(patch) = patch {
+        crate::local_project::set_card(&bid(state), id, patch);
+    }
+}
+
+// ── The synopsis ─────────────────────────────────────────────────────────────
+
+fn start_synopsis(state: BookState, id: &str, text: &str) {
+    state.card.synopsis.set(Some((id.to_string(), text.to_string())));
+}
+
+fn cancel_timer(state: BookState) {
+    if let Some(h) = state.card.synopsis_timer.get() {
+        rinch_core::clear_timeout(h);
+        state.card.synopsis_timer.set(None);
+    }
+}
+
+/// Save the synopsis being typed, if it differs from the card's (the field stays open).
+fn save_synopsis(state: BookState, store: AppStore) {
+    cancel_timer(state);
+    let Some((id, text)) = state.card.synopsis.get() else { return };
+    if let Some(data) = data_of(state, store, &id).filter(|d| d.live) {
+        write(state, &id, model::synopsis_patch(&data, &text));
+    }
+}
+
+/// Every exit from the editor (`flush::flush_pending_edits`), a blur and Enter: save the
+/// synopsis being typed and close the field.
+pub(super) fn flush_synopsis(state: BookState, store: AppStore) {
+    if state.card.synopsis.get().is_none() {
+        return;
+    }
+    save_synopsis(state, store);
+    state.card.synopsis.set(None);
+}
+
+fn typed(state: BookState, store: AppStore, text: String) {
+    let Some((id, _)) = state.card.synopsis.get() else { return };
+    state.card.synopsis.set(Some((id, text)));
+    cancel_timer(state);
+    let handle = rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(SYNOPSIS_PAUSE_MS, move || {
+            if !state.live() {
+                return;
+            }
+            state.card.synopsis_timer.set(None);
+            save_synopsis(state, store);
+        })
+    });
+    state.card.synopsis_timer.set(Some(handle));
+}
+
+/// The synopsis field, focused once it is in the document (Enter or a click away saves,
+/// Shift+Enter is a new line, Escape puts back what was there).
+fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let field = rsx! {
+        textarea {
+            class: "sc-syn-input",
+            rows: "2",
+            maxlength: "2000",
+            placeholder: "A line or two: what happens here",
+            value: {move || state.card.synopsis.get().map(|(_, t)| t).unwrap_or_default()},
+            oninput: move |v: String| typed(state, store, v),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" && !e.shift {
+                    flush_synopsis(state, store);
+                    return true;
+                }
+                if e.key == "Escape" {
+                    cancel_timer(state);
+                    state.card.synopsis.set(None);
+                    return true;
+                }
+                false
+            },
+            onblur: move || flush_synopsis(state, store),
+        }
+    };
+    let target = field.clone();
+    rinch_core::set_timeout(0, move || target.focus());
+    field
+}
+
+// ── Opening what a chip names, and Back ──────────────────────────────────────
+
+/// A chip's value: open the note it names. Back ([`go_back`]) returns to this scene at
+/// the same scroll place.
+fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
+    flush_synopsis(state, store);
+    let top = editor_scroller().map_or(0.0, |s| s.scroll_top());
+    state.card.sheet.set(false);
+    state.card.picker.set(None);
+    state.card.back.set(Some((scene.to_string(), top)));
+    state.note_return.set(BookPane::Editor(scene.to_string()));
+    super::panes::note_editor::open_note_by_id(state, store, note.to_string());
+}
+
+/// The note editor's back arrow: where it came from. A scene a card chip left is shown
+/// again at the scroll place it was left at (reopened first if the editor has since
+/// loaded something else).
+pub(super) fn go_back(state: BookState, store: AppStore) {
+    let to = state.note_return.get();
+    let back = state.card.back.get();
+    state.card.back.set(None);
+    match (to, back) {
+        (BookPane::Editor(scene), Some((left, top))) if left == scene => {
+            state.note_return.set(BookPane::Chapters);
+            if state.loaded_chapter_id.get().as_deref() == Some(scene.as_str()) {
+                state.active_pane.set(BookPane::Editor(scene));
+            } else {
+                super::panes::chapters::do_switch_chapter(state, store, &scene);
+            }
+            // Twice: once laid out, and again once a reopened chapter has its text.
+            for delay in [0, 250] {
+                rinch_core::reactive::unowned(|| {
+                    rinch_core::set_timeout(delay, move || {
+                        if state.live()
+                            && let Some(s) = editor_scroller()
+                        {
+                            s.set_scroll_top(top);
+                        }
+                    })
+                });
+            }
+        }
+        (BookPane::Editor(scene), None) if state.loaded_chapter_id.get().as_deref() != Some(scene.as_str()) => {
+            super::panes::chapters::do_switch_chapter(state, store, &scene);
+        }
+        (to, _) => state.active_pane.set(to),
+    }
+}
+
+// ── Pickers ──────────────────────────────────────────────────────────────────
+
+fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
+    flush_synopsis(state, store);
+    state.card.query.set(String::new());
+    state.card.when_error.set(None);
+    if field == Field::When {
+        let text = data_of(state, store, id).map(|d| when_text(store, &d)).unwrap_or_default();
+        state.card.when_draft.set(text);
+    }
+    state.card.picker.set(Some((id.to_string(), field)));
+}
+
+fn close_picker(state: BookState) {
+    state.card.picker.set(None);
+}
+
+/// The open picker, while its node is still the one on screen and can be edited.
+fn picker_now(state: BookState, store: AppStore) -> Option<(String, Field, model::CardData)> {
+    let (id, field) = state.card.picker.get()?;
+    if open_id(state).as_deref() != Some(id.as_str()) {
+        return None;
+    }
+    let data = data_of(state, store, &id).filter(|d| d.live)?;
+    Some((id, field, data))
+}
+
+fn pick(state: BookState, store: AppStore, note: &str) {
+    let Some((id, field, data)) = picker_now(state, store) else { return };
+    close_picker(state);
+    write(state, &id, model::pick_patch(&data, &field, note));
+}
+
+fn pick_new(state: BookState, store: AppStore, title: &str) {
+    let Some((id, field, _)) = picker_now(state, store) else { return };
+    close_picker(state);
+    crate::local_project::set_card_to_new_note(&bid(state), &id, &field, title);
+}
+
+fn remove(state: BookState, store: AppStore) {
+    let Some((id, field, data)) = picker_now(state, store) else { return };
+    close_picker(state);
+    write(state, &id, model::remove_patch(&data, &field));
+}
+
+fn set_status(state: BookState, store: AppStore, key: Option<String>) {
+    let Some((id, _, data)) = picker_now(state, store) else { return };
+    close_picker(state);
+    write(state, &id, model::status_patch(&data, key.as_deref()));
+}
+
+fn commit_when(state: BookState, store: AppStore) {
+    let Some((id, _, data)) = picker_now(state, store) else { return };
+    let cal = super::panes::calendar::book_calendar(store);
+    match super::time_entry::parse_entry(&state.card.when_draft.get(), &cal, &store.notes.get(), &id) {
+        Ok(entry) => {
+            close_picker(state);
+            write(state, &id, model::when_patch(&data, entry.span, entry.relative));
+        }
+        Err(e) => state.card.when_error.set(Some(e)),
+    }
+}
+
+fn when_preview(state: BookState, store: AppStore) -> (bool, String) {
+    if let Some(e) = state.card.when_error.get() {
+        return (true, e);
+    }
+    let cal = super::panes::calendar::book_calendar(store);
+    let self_id = state.card.picker.get().map(|(id, _)| id).unwrap_or_default();
+    match super::time_entry::parse_entry(&state.card.when_draft.get(), &cal, &store.notes.get(), &self_id) {
+        Ok(entry) => (false, super::time_entry::describe(&entry, &cal)),
+        Err(e) => (true, e),
+    }
+}
+
+/// The note the open picker's field names now, and what it is (for Restore).
+fn picker_target(state: BookState, store: AppStore) -> Option<(String, Named)> {
+    let (_, field, data) = picker_now(state, store)?;
+    let target = field.current(&data)?.clone();
+    let named = store.binder.with(|b| b.as_ref().and_then(|v| v.named.get(&target).cloned()))?;
+    Some((target, named))
+}
+
+/// One row of a picker's list, flattened for the loop.
+#[derive(Clone, Debug, PartialEq)]
+struct PickRow {
+    key: String,
+    label: String,
+    class: String,
+    what: PickWhat,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PickWhat {
+    Note(String),
+    New(String),
+    Status(Option<String>),
+}
+
+fn pick_rows(state: BookState, store: AppStore) -> Vec<PickRow> {
+    let Some((id, field, data)) = picker_now(state, store) else { return Vec::new() };
+    match field {
+        Field::Status => {
+            let statuses = store.binder.with(|b| b.as_ref().map(|v| v.statuses.clone())).unwrap_or_default();
+            let mut rows: Vec<PickRow> = statuses
+                .iter()
+                .map(|s| {
+                    let tone = model::status_view(&statuses, &s.key).tone;
+                    let on = data.status.as_deref() == Some(s.key.as_str());
+                    PickRow {
+                        key: s.key.clone(),
+                        label: s.label.clone(),
+                        class: format!("sc-opt sc-status {}{}", tone.class(), if on { " on" } else { "" }),
+                        what: PickWhat::Status(Some(s.key.clone())),
+                    }
+                })
+                .collect();
+            rows.push(PickRow {
+                key: "~none".into(),
+                label: "No status".into(),
+                class: format!("sc-opt sc-status{}", if data.status.is_none() { " on" } else { "" }),
+                what: PickWhat::Status(None),
+            });
+            rows
+        }
+        Field::When => Vec::new(),
+        field => {
+            let query = state.card.query.get();
+            let current = field.current(&data).cloned();
+            let found = crate::local_book::with_open_project(&bid(state), |p| {
+                model::candidates(&p.tree(), &id, &query)
+            })
+            .unwrap_or_default();
+            let new = model::offers_new(&query, &found);
+            let mut rows: Vec<PickRow> = found
+                .into_iter()
+                .take(PICKER_ROWS)
+                .map(|c| PickRow {
+                    key: c.id.clone(),
+                    class: format!(
+                        "sc-opt{}{}",
+                        if c.entity { " entity" } else { "" },
+                        if current.as_deref() == Some(c.id.as_str()) { " on" } else { "" }
+                    ),
+                    label: if c.title.is_empty() { "Untitled".into() } else { c.title },
+                    what: PickWhat::Note(c.id),
+                })
+                .collect();
+            if let Some(name) = new {
+                rows.push(PickRow {
+                    key: "~new".into(),
+                    label: format!("New note: {name}"),
+                    class: "sc-opt new".into(),
+                    what: PickWhat::New(name),
+                });
+            }
+            rows
+        }
+    }
+}
+
+fn picker_title(state: BookState) -> String {
+    match state.card.picker.get().map(|(_, f)| f) {
+        Some(Field::Cast(None)) => "Add to the cast".into(),
+        Some(f) => f.label().to_string(),
+        None => String::new(),
+    }
+}
+
+/// The picker: a centred dialog on a desktop, a full-height sheet on a phone (CSS).
+pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let shown = move || picker_now(state, store).is_some();
+    let is_when = move || matches!(state.card.picker.get(), Some((_, Field::When)));
+    let is_status = move || matches!(state.card.picker.get(), Some((_, Field::Status)));
+    let can_remove = move || {
+        picker_now(state, store).is_some_and(|(_, field, data)| model::remove_patch(&data, &field).is_some())
+    };
+    rsx! {
+        Fragment {
+            div {
+                class: "sc-picker-backdrop",
+                style: {move || if shown() { "" } else { "display:none;" }},
+                onclick: move || close_picker(state),
+            }
+            div {
+                class: "sc-picker",
+                id: "scene-card-picker",
+                role: "dialog",
+                style: {move || if shown() { "" } else { "display:none;" }},
+                div { class: "sc-picker-head",
+                    span { {move || picker_title(state)} }
+                    span { class: "sc-picker-x", onclick: move || close_picker(state), "\u{2715}" }
+                }
+                if picker_target(state, store).is_some_and(|(_, n)| matches!(n, Named::Trashed(_))) {
+                    div { class: "sc-picker-gone",
+                        span {
+                            {move || match picker_target(state, store) {
+                                Some((_, Named::Trashed(t))) => format!("\u{201c}{}\u{201d} is in the trash. ", if t.is_empty() { "Untitled".to_string() } else { t }),
+                                _ => String::new(),
+                            }}
+                        }
+                        span {
+                            class: "sc-picker-act",
+                            id: "scene-card-restore",
+                            onclick: move || {
+                                if let Some((target, _)) = picker_target(state, store) {
+                                    close_picker(state);
+                                    crate::local_project::binder_restore(&bid(state), &target);
+                                }
+                            },
+                            "Restore"
+                        }
+                    }
+                }
+                if is_when() {
+                    div { class: "sc-when",
+                        TextInput {
+                            class: "sc-when-input",
+                            placeholder: "Y.T. 14 · ~1206 · 1181 – 1211 · after Dawn",
+                            value_fn: move || state.card.when_draft.get(),
+                            oninput: move |v: String| {
+                                state.card.when_draft.set(v);
+                                state.card.when_error.set(None);
+                            },
+                            onsubmit: move || commit_when(state, store),
+                        }
+                        div {
+                            class: {move || if when_preview(state, store).0 { "sc-when-preview is-error" } else { "sc-when-preview" }},
+                            {move || when_preview(state, store).1}
+                        }
+                        div { class: "sc-when-actions",
+                            Button { size: "xs", onclick: move || commit_when(state, store), "Set" }
+                        }
+                    }
+                }
+                if !is_when() && !is_status() {
+                    div { class: "sc-search",
+                        TextInput {
+                            class: "sc-search-input",
+                            placeholder: "Search notes, or type a new name",
+                            value_fn: move || state.card.query.get(),
+                            oninput: move |v: String| state.card.query.set(v),
+                            onsubmit: move || {
+                                if let Some(row) = pick_rows(state, store).into_iter().next() {
+                                    match row.what {
+                                        PickWhat::Note(n) => pick(state, store, &n),
+                                        PickWhat::New(t) => pick_new(state, store, &t),
+                                        PickWhat::Status(_) => {}
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+                div { class: "sc-picker-list",
+                    for row in pick_rows(state, store) {
+                        div {
+                            key: format!("{row:?}"),
+                            class: {row.class.clone()},
+                            onclick: {
+                                let what = row.what.clone();
+                                move || match what.clone() {
+                                    PickWhat::Note(n) => pick(state, store, &n),
+                                    PickWhat::New(t) => pick_new(state, store, &t),
+                                    PickWhat::Status(k) => set_status(state, store, k),
+                                }
+                            },
+                            {row.label.clone()}
+                        }
+                    }
+                }
+                if can_remove() {
+                    div { class: "sc-opt sc-remove", id: "scene-card-remove", onclick: move || remove(state, store), "Remove" }
+                }
+            }
+        }
+    }
+}
+
+// ── The card ─────────────────────────────────────────────────────────────────
+
+/// One chip, flattened so the loop body is a single element.
+#[derive(Clone, Debug, PartialEq)]
+struct ChipRow {
+    key: String,
+    /// `data-field`: pov, setting, when, cast, status, words.
+    name: &'static str,
+    label: &'static str,
+    value: String,
+    class: String,
+    /// An empty field: the whole chip is "+ label".
+    add: bool,
+    /// The status pill's tone class.
+    pill: Option<&'static str>,
+    /// The note its value opens.
+    opens: Option<String>,
+    field: Option<Field>,
+}
+
+fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow> {
+    let editable = card.editable;
+    let mut rows = Vec::new();
+    let named = |name: &'static str, label: &'static str, chip: &Option<model::Chip>, field: Field, rows: &mut Vec<ChipRow>| {
+        match chip {
+            Some(c) => rows.push(ChipRow {
+                key: format!("{name}:{}", c.id),
+                name,
+                label,
+                value: c.shown(),
+                class: format!("sc-chip{}", c.class()),
+                add: false,
+                pill: None,
+                opens: c.opens().then(|| c.id.clone()),
+                field: editable.then_some(field),
+            }),
+            None if editable => rows.push(ChipRow {
+                key: format!("{name}:+"),
+                name,
+                label,
+                value: String::new(),
+                class: "sc-chip add".into(),
+                add: true,
+                pill: None,
+                opens: None,
+                field: Some(field),
+            }),
+            None => {}
+        }
+    };
+    named("pov", "POV", &card.pov, Field::Pov, &mut rows);
+    named("setting", "Where", &card.setting, Field::Setting, &mut rows);
+    let when = when_text(store, &card.data);
+    if !when.is_empty() || editable {
+        rows.push(ChipRow {
+            key: format!("when:{when}"),
+            name: "when",
+            label: "When",
+            value: when.clone(),
+            class: if when.is_empty() { "sc-chip add".into() } else { "sc-chip".into() },
+            add: when.is_empty(),
+            pill: None,
+            opens: None,
+            field: editable.then_some(Field::When),
+        });
+    }
+    for member in &card.cast {
+        named("cast", "With", &Some(member.clone()), Field::Cast(Some(member.id.clone())), &mut rows);
+    }
+    match &card.status {
+        Some(s) => rows.push(ChipRow {
+            key: format!("status:{}", s.key),
+            name: "status",
+            label: "Status",
+            value: s.label.clone(),
+            class: "sc-chip status".into(),
+            add: false,
+            pill: Some(s.tone.class()),
+            opens: None,
+            field: editable.then_some(Field::Status),
+        }),
+        None if editable => rows.push(ChipRow {
+            key: "status:+".into(),
+            name: "status",
+            label: "Status",
+            value: String::new(),
+            class: "sc-chip add".into(),
+            add: true,
+            pill: None,
+            opens: None,
+            field: Some(Field::Status),
+        }),
+        None => {}
+    }
+    let words = store
+        .binder
+        .with(|b| b.as_ref().and_then(|v| v.row(&card.id).map(|r| r.counted.clone())))
+        .map(|docs| crate::binder_model::words_of(&docs, &store.word_counts.get()))
+        .unwrap_or_else(|| state.editor_word_count.get() as u64);
+    rows.push(ChipRow {
+        key: format!("words:{words}"),
+        name: "words",
+        label: "Words",
+        value: crate::binder_model::group(words),
+        class: "sc-chip words".into(),
+        add: false,
+        pill: None,
+        opens: None,
+        field: None,
+    });
+    if editable {
+        rows.push(ChipRow {
+            key: "cast:+".into(),
+            name: "cast",
+            label: "With",
+            value: String::new(),
+            class: "sc-chip add".into(),
+            add: true,
+            pill: None,
+            opens: None,
+            field: Some(Field::Cast(None)),
+        });
+    }
+    rows
+}
+
+/// One chip: "+ POV" for an empty field; else its label, its value (which opens the
+/// note it names, or edits when there is none) and its ▾.
+fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row: ChipRow) -> NodeHandle {
+    let open = move || open_id(state).unwrap_or_default();
+    let class = row.class.clone();
+    let name = row.name;
+    let add = row.add;
+    let has_edit = row.field.is_some();
+    let add_text = format!("+ {}", row.label);
+    let label = row.label.to_string();
+    let value = row.value.clone();
+    let value_class = match row.pill {
+        Some(tone) => format!("sc-val sc-pill {tone}"),
+        None => "sc-val".to_string(),
+    };
+    let (f1, f2, f3) = (row.field.clone(), row.field.clone(), row.field.clone());
+    let opens = row.opens.clone();
+    rsx! {
+        span {
+            class: {class.clone()},
+            data-field: name,
+            if add {
+                span {
+                    class: "sc-add",
+                    onclick: move || {
+                        if let Some(f) = f1.clone() {
+                            open_picker(state, store, &open(), f);
+                        }
+                    },
+                    {add_text.clone()}
+                }
+            } else {
+                em { {label.clone()} }
+                span {
+                    class: {value_class.clone()},
+                    onclick: move || match (opens.clone(), f2.clone()) {
+                        (Some(note), _) => open_note(state, store, &open(), &note),
+                        // Nothing to open (a time, a status, a trashed or missing
+                        // note): the value edits, as its ▾ does.
+                        (None, Some(f)) => open_picker(state, store, &open(), f),
+                        (None, None) => {}
+                    },
+                    {value.clone()}
+                }
+                if has_edit {
+                    span {
+                        class: "sc-edit",
+                        title: "Change",
+                        onclick: move || {
+                            if let Some(f) = f3.clone() {
+                                open_picker(state, store, &open(), f);
+                            }
+                        },
+                        "\u{25be}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The other texts a synopsis conflict holds (none without a card).
+fn also_texts(card: Option<CardView>) -> Vec<String> {
+    card.map(|c| c.also).unwrap_or_default()
+}
+
+/// The whole card: chips and synopsis. Drawn in the editor and again in the phone's
+/// sheet (`in_sheet`).
+fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_sheet: bool) -> NodeHandle {
+    let card = move || card_now(state, store);
+    let chips = move || card().map(|c| chip_rows(state, store, &c)).unwrap_or_default();
+    let open = move || open_id(state).unwrap_or_default();
+    let editing = move || {
+        let id = open();
+        state.card.synopsis.get().is_some_and(|(s, _)| s == id) && card().is_some_and(|c| c.editable)
+    };
+    let also = move || -> Vec<String> { card().map(|c| c.also).unwrap_or_default() };
+    rsx! {
+        div { class: if in_sheet { "sc-full in-sheet" } else { "sc-full" },
+            div { class: "sc-chips",
+                for row in chips() {
+                    span { key: {row.key.clone()}, class: "sc-chip-slot",
+                        {render_chip(__scope, state, store, row.clone())}
+                    }
+                }
+            }
+            if editing() {
+                {synopsis_field(__scope, state, store)}
+            } else {
+                div {
+                    class: {move || match card() {
+                        Some(c) if c.synopsis.is_some() => if c.editable { "sc-syn" } else { "sc-syn read" },
+                        Some(c) if c.editable => "sc-syn empty",
+                        _ => "sc-syn empty read",
+                    }},
+                    onclick: move || {
+                        if let Some(c) = card().filter(|c| c.editable) {
+                            start_synopsis(state, &c.id, c.synopsis.as_deref().unwrap_or(""));
+                        }
+                    },
+                    {move || match card() {
+                        Some(c) => c.synopsis.unwrap_or_else(|| if c.editable { "+ Synopsis".to_string() } else { String::new() }),
+                        None => String::new(),
+                    }}
+                }
+            }
+            if !also().is_empty() {
+                div { class: "sc-also",
+                    div { class: "sc-also-head", "Also written on another device:" }
+                    for text in also_texts(card()) {
+                        div { key: {text.clone()}, class: "sc-also-item",
+                            div { class: "sc-also-text", {format!("{text}")} }
+                            span {
+                                class: "sc-also-keep",
+                                onclick: {
+                                    let text = String::clone(&text);
+                                    move || {
+                                        let id = open();
+                                        if card().is_some_and(|c| c.editable) {
+                                            write(state, &id, Some(model::keep_synopsis(&text)));
+                                        }
+                                    }
+                                },
+                                "Keep this one"
+                            }
+                        }
+                    }
+                    span {
+                        class: "sc-also-keep mine",
+                        onclick: move || {
+                            if let Some(c) = card().filter(|c| c.editable) {
+                                write(state, &c.id, Some(model::keep_synopsis(c.synopsis.as_deref().unwrap_or(""))));
+                            }
+                        },
+                        "Keep the one above"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The card above the chapter's prose (desktop), its folded line (phone) and its sheet.
+pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let card = move || card_now(state, store);
+    let folded = move || {
+        card()
+            .map(|c| {
+                let when = when_text(store, &c.data);
+                model::folded(&c, &when)
+            })
+            .unwrap_or_default()
+    };
+    let pill = move || card().and_then(|c| c.status);
+    rsx! {
+        Fragment {
+        div {
+            class: "scene-card",
+            id: "scene-card",
+            style: {move || if card().is_some() { "" } else { "display:none;" }},
+            {render_full(__scope, state, store, false)}
+            div {
+                class: "sc-fold",
+                id: "scene-card-fold",
+                onclick: move || {
+                    flush_synopsis(state, store);
+                    state.card.sheet.set(true);
+                },
+                if folded().is_empty() && pill().is_none() {
+                    span { class: "sc-fold-empty", "+ Scene card" }
+                }
+                for part in folded() {
+                    span { key: format!("{}:{}", part.0, part.1), class: "sc-fold-part",
+                        em { {part.0.to_string()} }
+                        {part.1.clone()}
+                    }
+                }
+                if pill().is_some() {
+                    span {
+                        class: {move || format!("sc-pill {}", pill().map(|s| s.tone.class()).unwrap_or(""))},
+                        {move || pill().map(|s| s.label).unwrap_or_default()}
+                    }
+                }
+                span { class: "sc-fold-more", "\u{25be}" }
+            }
+        }
+        div {
+            class: "sc-sheet-backdrop",
+            style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
+            onclick: move || {
+                flush_synopsis(state, store);
+                state.card.sheet.set(false);
+            },
+        }
+        div {
+            class: "sc-sheet",
+            id: "scene-card-sheet",
+            style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
+            div { class: "sheet-grab" }
+            div { class: "sc-sheet-head",
+                span { "Scene card" }
+                span {
+                    class: "sc-picker-x",
+                    onclick: move || {
+                        flush_synopsis(state, store);
+                        state.card.sheet.set(false);
+                    },
+                    "\u{2715}"
+                }
+            }
+            {render_full(__scope, state, store, true)}
+        }
+        }
+    }
+}

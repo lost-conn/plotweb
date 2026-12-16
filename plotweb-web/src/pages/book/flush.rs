@@ -131,6 +131,7 @@ pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppSt
 /// Call this from *every* exit, before the pane changes. Safe to call when nothing is
 /// pending or no editor is open — it no-ops.
 pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
+    super::scene_card::flush_synopsis(state, store);
     flush_chapter_title(state, store);
     match state.active_pane.get() {
         BookPane::Editor(id) => flush_chapter(state, store, id),

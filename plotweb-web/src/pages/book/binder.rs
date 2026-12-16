@@ -355,6 +355,9 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
         (Some(role), false) => role.clone(),
         (None, _) => String::new(),
     };
+    // Role, then the card's status and POV (P8b, Q6 (a)).
+    let row_tip = row.tip();
+    let dot = row.status.as_ref().map(|s| format!("bdot {}", s.tone.class()));
     let in_trash = row.area == Area::Trash;
     let has_children = row.has_children;
     let collapsed = row.collapsed;
@@ -390,7 +393,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
             } else {
                 div {
                     class: "brow",
-                    title: {role_tip.clone()},
+                    title: {row_tip.clone()},
                     draggable: draggable,
                     ondragstart: move || {
                         state.binder_menu.set(None);
@@ -437,6 +440,9 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     }
                     if row.recovered.is_some() {
                         span { class: "bpill", title: {tip.clone()}, "recovered" }
+                    }
+                    if dot.is_some() {
+                        span { class: {dot.clone().unwrap_or_default()}, title: {row_tip.clone()} }
                     }
                     if show_words {
                         span { class: "bw",

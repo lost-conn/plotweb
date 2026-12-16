@@ -475,7 +475,7 @@ where
         spell_menu.set(None);
     };
 
-    rsx! {
+    let layout = rsx! {
         div {
             class: {move || if editor_writing.get() { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
@@ -554,6 +554,11 @@ where
             } else {
                 {super::super::binder::render_editor_banner(__scope, state, store)}
             }
+
+            // The scene card (P8b): chips and synopsis, folded to a line on a phone.
+            // Hidden on a book that can only be read here, and on a node without one.
+            {super::super::scene_card::render(__scope, state, store)}
+            {super::super::scene_card::render_picker(__scope, state, store)}
 
             // Formatting toolbar: no selection-driven popover — see the doc comment
             // on `editor_toolbar` in editor_utils.rs. Anchoring to the caret *is*
@@ -690,5 +695,8 @@ where
                 }
             }
         }
-    }
+    };
+    // Its scroll place, which Back from a card chip's note returns to (P8b).
+    super::super::scene_card::remember_editor(&layout);
+    layout
 }
