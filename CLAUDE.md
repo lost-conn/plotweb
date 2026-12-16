@@ -201,12 +201,21 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   not the index (a reload within its save's delay) used to leave every device without the
   note's edges until its next edit. **Client** (`local_project::keep_until_stored`): a note
   save that moved the project is also kept in `localStorage` (`plotweb_note_save/{book}/{note}`,
-  written before the save returns, with the project's heads after it; an IndexedDB write
-  issued as the page goes is lost with it, even committed at once, and the project's own
-  snapshot takes several round trips), and forgotten once the project is stored
-  (`local_book::on_stored`) if still the latest. At the next open a kept save is made again
-  unless the project holds those heads (`apply_queued_note_saves`, as is a save made while
-  the project was loading, kept in the store as `_note_saves/{book}/{note}`). The book page
+  written before the save returns; an IndexedDB write issued as the page goes is lost with
+  it, even committed at once, and the project's own snapshot takes several round trips),
+  and forgotten once the project is stored (`local_book::on_stored`) if still the latest.
+  The entry holds the heading, what the note held just before the save (`Was`: title,
+  colour, a digest of its index), the project's heads after it, when and by whom; **never
+  the text**; at most `KEPT_MAX_BYTES` (else it goes to the store only). At the next open a
+  kept save is made again (`apply_queued_note_saves`) unless the project holds those heads,
+  and only where nothing changed since: the title/colour only if the note still has its
+  `Was` value, the index derived again from the note's **stored body** (never a copy) only
+  if the index is still the one it had; none past `KEPT_FOR_SECS` (24 h). A save made while
+  the project was loading is kept the same way in the store (`_note_saves/{book}/{note}`).
+  `local_project::sweep_kept_saves` clears `localStorage` of entries past their age (every
+  sign-in) and of the account's entries for books the server's list no longer has (the
+  dashboard). The desktop has no `localStorage`: its saves go to the store only (no reload
+  to survive there). The book page
   flushes the open note and a waiting chapter title on `pagehide` and on `visibilitychange`
   to hidden (`flush::flush_on_hide`). **Server** (`src/note_index.rs`), the backstop: a synced body update
   or a checkpoint restore that rewrote a body marks it; once quiet (`note_index::QUIET`, 5 s)
@@ -217,9 +226,10 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   the project is read again). Otherwise it reads the canonical text (this book's bodies only)
   and runs `native::reindex_body` (the device's derivation, `set_note_links`) in a change of
   its own, **not** `native::apply` (its relink would re-resolve every node against the
-  server's copy), writing that note's `links` only, only where it differs, and never over a
-  stored index that resolves an edge the server's copy cannot (`NoteLinks::resolves_less_than`:
-  a node made on a device whose structure has not arrived). No checkpoint. Tests:
+  server's copy), writing that note's `links` only, only where it differs; an edge the
+  server's copy leaves unresolved keeps the id the stored index gives the same token
+  (`NoteLinks::keeping_resolved`: a node made on a device whose structure has not arrived),
+  and only that edge. No checkpoint. Tests:
   `tests/note_index.rs` (counts project writes, project reads and body reads), e2e
   `notes-sigils.spec.ts`.
 - **Binder switch (P7a; on for every book since P7d; `src/binder.rs`)**:

@@ -577,9 +577,9 @@ fn reindex_body_derives_a_notes_index_exactly_as_a_save_does() {
 }
 
 /// The server's pass runs `reindex_body` in a change of its own, never through `apply`:
-/// its relink would re-resolve every node's edges against the server's copy. And a note
-/// whose stored index resolves an edge the server's copy cannot (a node made on a device
-/// whose structure has not arrived) is left alone.
+/// its relink would re-resolve every node's edges against the server's copy. And an edge
+/// the stored index resolves and the server's copy cannot (a node made on a device whose
+/// structure has not arrived) keeps its id, while the rest of the index is written.
 #[test]
 fn reindex_body_writes_only_its_notes_and_never_unresolves_what_a_device_resolved() {
     use plotweb_common::{LinkTarget, NoteLink, NoteLinks};
@@ -603,6 +603,16 @@ fn reindex_body_writes_only_its_notes_and_never_unresolves_what_a_device_resolve
     let seen = p.change(|p| reindex_body(p, &body, "<p>@Ghost</p>")).unwrap();
     assert!(seen.is_empty(), "a device's resolution is not undone: {seen:?}");
     assert_eq!(p.doc_mut().get_heads(), heads, "nothing written");
+
+    // More text beside it: the rest is written (Castle resolving here, to n3), and only
+    // Ghost keeps the device's id (one edge this copy cannot resolve does not hold back
+    // the note's index).
+    let seen = p.change(|p| reindex_body(p, &body, "<p>@Ghost and @Castle #war</p>")).unwrap();
+    assert_eq!(seen, vec!["n2".to_string()]);
+    let n2 = p.tree().record("n2").unwrap().facets.links.clone().expect("an index");
+    let mentions: Vec<(String, Option<String>)> = n2.mentions.iter().map(|l| (l.text.clone(), l.id.clone())).collect();
+    assert_eq!(mentions, vec![("Ghost".into(), Some("c-new".into())), ("Castle".into(), Some("n3".into()))]);
+    assert_eq!(n2.tags, vec!["war".to_string()]);
 
     // A real change of text is written, and only n2's index moves: n3's stays resolved.
     let seen = p.change(|p| reindex_body(p, &body, "<p>@Castle</p>")).unwrap();

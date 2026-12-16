@@ -431,6 +431,10 @@ pub fn dashboard_page() -> NodeHandle {
             }
             store.books.set(books.clone());
             if let Some(user) = store.current_user.get() {
+                // The server's list: note saves kept here for this account's books that
+                // it no longer has can never be made (`local_project::sweep_kept_saves`).
+                let ids: Vec<String> = books.iter().map(|b| b.id.clone()).collect();
+                crate::local_project::sweep_kept_saves(Some((&user.id, &ids)));
                 crate::local_user::enter_user(user.id, books, store);
             }
         }

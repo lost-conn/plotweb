@@ -292,38 +292,51 @@ test("a reload while the note is still being written keeps its save", async ({ p
   await reloadAndAwaitStrip(page, bookId, 15_000);
 });
 
-test("a note save kept on this device is made when the book opens", async ({ page }) => {
+test("a note save kept on this device is made when the book opens, only where nothing changed since", async ({
+  page,
+}) => {
   // What a reload leaves when it comes before the note's project write was stored: the
-  // save kept beside it in `localStorage` (`plotweb_note_save/{book}/{note}`, with the
-  // project's heads just after it). Made here by hand, with heads the stored project does
-  // not have, so the race is not left to chance; nothing reaches the server, so the strip
-  // is this device's work.
+  // save kept in `localStorage` (`plotweb_note_save/{book}/{note}`: the heading, what the
+  // note held before it, the project's heads just after it, when it was made; never the
+  // text, the index is derived again from the stored body). Planted here by hand, with
+  // heads the stored project does not have, so the race is not left to chance. One
+  // save's note still has the title it had before the save: it is renamed. The other's
+  // was renamed since (here, another device): its old rename is not made over that.
   test.setTimeout(120_000);
   await registerNewUser(page);
   const bookId = await createBook(page, "Both Ways");
   await addChapter(page, "Three Doors");
   await createNote(page, "The siege");
-  await serverChapterId(page, bookId, "Three Doors");
-  const note = (await serverNotes(page, bookId, ["The siege"])).find((n) => n.title === "The siege")!;
-  await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
+  await createNote(page, "The march");
+  const notes = await serverNotes(page, bookId, ["The siege", "The march"]);
+  const siege = notes.find((n) => n.title === "The siege")!;
+  const march = notes.find((n) => n.title === "The march")!;
+
+  const at = Math.floor(Date.now() / 1000);
+  const made = ["ab".repeat(32)];
+  const planted: Array<[string, string]> = [
+    [
+      `plotweb_note_save/${bookId}/${siege.id}`,
+      JSON.stringify({ title: "Siege of Ash", color: null, was: { title: "The siege" }, made, at }),
+    ],
+    [
+      `plotweb_note_save/${bookId}/${march.id}`,
+      JSON.stringify({ title: "March of Ash", color: null, was: { title: "A title it had elsewhere" }, made, at }),
+    ],
+  ];
+  await page.evaluate((planted) => planted.forEach(([key, save]) => localStorage.setItem(key, save)), planted);
+
+  await page.goto(`/book/${bookId}`);
   await openChapter(page, "Three Doors");
-  await expect(page.locator(".chapter-backlinks")).toHaveCount(0);
-
-  const key = `plotweb_note_save/${bookId}/${note.id}`;
-  const save = JSON.stringify({
-    title: null,
-    color: null,
-    content: JSON.stringify({
-      type: "doc",
-      content: [{ type: "paragraph", content: [{ type: "text", text: "dramatised in @Three-Doors" }] }],
-    }),
-    made: ["ab".repeat(32)],
-  });
-  await page.evaluate(([key, save]) => localStorage.setItem(key, save), [key, save]);
-
-  await reloadAndAwaitStrip(page, bookId, 15_000);
-  // Made, and stored: the kept save is forgotten.
-  await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), key), { timeout: 15_000 }).toBeNull();
+  await serverNotes(page, bookId, ["Siege of Ash", "The march"]);
+  // Both are done with and forgotten; the second never wrote its title.
+  await expect
+    .poll(() => page.evaluate((keys) => keys.map((k) => localStorage.getItem(k)), planted.map(([k]) => k)), {
+      timeout: 15_000,
+    })
+    .toEqual([null, null]);
+  const after = await serverNotes(page, bookId, ["Siege of Ash", "The march"]);
+  expect(after.some((n) => n.title === "March of Ash")).toBe(false);
 });
 
 test("a device that never got the note's index still sees what it dramatises", async ({

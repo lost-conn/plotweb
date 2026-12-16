@@ -1828,13 +1828,26 @@ pub(crate) async fn forget_queued_note_save_if_in(
 // Chrome). `localStorage` does: a write there is made before `setItem` returns. So the
 // save is kept there (`plotweb_note_save/{book}/{note}`, the latest per note) until the
 // project holding it is stored, and made again when the book next opens if it is still
-// there (`local_project::keep_until_stored`, `apply_queued_note_saves`). It is small (a
-// note's text and heading) and short-lived; where it cannot be written (no
-// `localStorage`, full, or another tab has switched account) the save is kept in the
-// store as above instead.
+// there (`local_project::keep_until_stored`, `apply_queued_note_saves`). It holds no text
+// (the index is derived again from the note's stored body), only the heading, what the
+// note held before the save and when it was made, so it is small, and it is capped
+// ([`KEPT_MAX_BYTES`]); where it cannot be written (larger, no `localStorage`, full, or
+// another tab has switched account) the save is kept in the store as above instead.
+// Nothing else cleans `localStorage`, so entries that can no longer be made are swept
+// ([`sweep_kept_note_saves`]): every one past its age when an account signs in, and the
+// signed-in account's for books its list no longer has when the dashboard has the
+// server's list.
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const KEPT_PREFIX: &str = "plotweb_note_save/";
 
+/// The largest kept save written to `localStorage` (a heading, a few hashes, a time).
+/// One larger goes to the store's queue only, so `localStorage`, which other things of
+/// this browser's need (the account key, `account.rs`), is never filled by these.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) const KEPT_MAX_BYTES: usize = 2048;
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn kept_key(book_id: &str, note_id: &str) -> String {
     format!("{KEPT_PREFIX}{book_id}/{note_id}")
 }
@@ -1850,6 +1863,9 @@ fn kept_storage() -> Option<web_sys::Storage> {
 pub(crate) fn keep_note_save_now(book_id: &str, note_id: &str, save: &[u8]) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
+        if save.len() > KEPT_MAX_BYTES {
+            return false;
+        }
         let (Some(storage), Ok(text)) = (kept_storage(), std::str::from_utf8(save)) else {
             return false;
         };
@@ -1900,11 +1916,53 @@ pub(crate) fn kept_note_saves(book_id: &str) -> Vec<(String, Vec<u8>)> {
     }
 }
 
-/// `note_id`'s waiting save was made (or can never be): forget it.
-pub(crate) async fn forget_queued_note_save(book_id: &str, note_id: &str) -> StorageResult<()> {
-    let backend = backend().await?;
-    backend.delete(&note_save_key(book_id, note_id)).await
+/// Every save kept in `localStorage`, for any book, as `(book_id, note_id, save)`.
+fn all_kept_note_saves() -> Vec<(String, String, String)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(storage) = kept_storage() else { return Vec::new() };
+        let mut found = Vec::new();
+        for i in 0..storage.length().unwrap_or(0) {
+            let Some(key) = storage.key(i).ok().flatten() else { continue };
+            let Some((book, note)) = key.strip_prefix(KEPT_PREFIX).and_then(|rest| rest.split_once('/')) else {
+                continue;
+            };
+            let save = storage.get_item(&key).ok().flatten().unwrap_or_default();
+            found.push((book.to_string(), note.to_string(), save));
+        }
+        found
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Vec::new()
 }
+
+/// Remove the kept saves `drop` picks (`(book_id, note_id, save)` → remove it): see this
+/// section's header. Returns how many went.
+pub(crate) fn sweep_kept_note_saves(drop: impl Fn(&str, &str, &str) -> bool) -> usize {
+    let gone: Vec<(String, String)> = all_kept_note_saves()
+        .into_iter()
+        .filter(|(book, note, save)| drop(book, note, save))
+        .map(|(book, note, _)| (book, note))
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = kept_storage() {
+        for (book, note) in &gone {
+            let _ = storage.remove_item(&kept_key(book, note));
+        }
+    }
+    gone.len()
+}
+
+/// The content of the body document `doc_id` as this device stores it (the `DocNode`
+/// JSON the editor saves), or `None` when there is none to read whole (not stored here,
+/// or being replaced by another tab) or it does not load.
+pub(crate) async fn stored_body_content(doc_id: &str) -> StorageResult<Option<String>> {
+    match DocStore::open(doc_id).await?.load_whole().await? {
+        Stored::Whole(doc) => Ok(project_rescue(&doc)),
+        _ => Ok(None),
+    }
+}
+
 
 const UNSENT_PREFIX: &str = "_unsent/";
 

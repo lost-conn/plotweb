@@ -19,8 +19,9 @@
 //! - **Only the index, only of that body's notes.** `reindex_body` writes nothing but
 //!   `links`, and only on the live nodes the note editor writes (`native::edits_as_note`:
 //!   no role, not included), in a change of its own (no relink: that would re-resolve
-//!   every node against the server's copy). A note whose stored index resolves an edge
-//!   the server's copy cannot is left alone (the device knew a node that has not arrived).
+//!   every node against the server's copy). An edge the server's copy leaves unresolved
+//!   keeps the id the stored index gives it (the device knew a node that has not arrived);
+//!   the rest of the index is written.
 //!   Where the index is already in step nothing is written, so the project moves only when
 //!   a device's index was lost or is still on its way (the quiet period is longer than a
 //!   device's save plus its push, so in the usual case the device's own index has arrived

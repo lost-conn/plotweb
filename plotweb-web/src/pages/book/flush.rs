@@ -231,9 +231,12 @@ fn flush_note(state: BookState, note_id: String) {
 
     // The title and colour go into the book's structure, and only those the author changed
     // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
-    let (title_edit, color_edit) =
-        heading_edits(&state.note_heading_saved.get(), &title_val, color_val.as_deref());
+    let heading_saved = state.note_heading_saved.get();
+    let (title_edit, color_edit) = heading_edits(&heading_saved, &title_val, color_val.as_deref());
+    // What the note holds before this save, so a save made again later (below) writes
+    // only what nobody has changed since.
     let before = crate::local_project::project_heads(&bid);
+    let was = crate::local_project::note_was(&bid, &note_id);
     let meta = crate::local_project::note_meta(&bid, &note_id, title_edit.as_deref(), color_edit.as_deref());
     // And the link index derived from the body just serialized. It lives in the
     // project so the timeline can be drawn without opening every note, and it is refreshed
@@ -246,17 +249,12 @@ fn flush_note(state: BookState, note_id: String) {
             // The project is stored a moment later, in several round trips: until it is,
             // the save is also kept in `localStorage`, written now, so a reload in between
             // makes it again (`local_project::keep_until_stored`).
-            if let Some(before) = before {
+            if let (Some(before), Some(was)) = (before, was) {
                 crate::local_project::keep_until_stored(
                     &bid,
                     &note_id,
                     &before,
-                    crate::local_project::QueuedNoteSave {
-                        title: title_edit,
-                        color: color_edit,
-                        content,
-                        made: None,
-                    },
+                    crate::local_project::QueuedNoteSave::new(title_edit, color_edit, was),
                 );
             }
             state.note_heading_saved.set((title_val, color_val));
@@ -269,10 +267,18 @@ fn flush_note(state: BookState, note_id: String) {
         // already. No retry timer: this runs on every exit, leaving the book included,
         // and a timer would outlive the page whose signals it reads.
         NoteSave::Waiting => {
+            // The project is not here, so what the note held is what this editor showed
+            // (its index is not known: it is derived from the stored text when made).
+            let (shown_title, shown_color) = heading_saved;
+            let was = crate::local_project::Was {
+                title: Some(shown_title),
+                color: Some(shown_color),
+                links: None,
+            };
             crate::local_project::queue_note_save(
                 &bid,
                 &note_id,
-                crate::local_project::QueuedNoteSave { title: title_edit, color: color_edit, content, made: None },
+                crate::local_project::QueuedNoteSave::new(title_edit, color_edit, was),
             );
             state.note_save_status.set("queued");
         }

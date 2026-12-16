@@ -183,9 +183,10 @@ pub fn note_bodies(tree: &Tree) -> BTreeSet<String> {
 /// notes it derived again (none when `doc_id` is no note's body: a chapter's prose is
 /// never scanned).
 ///
-/// One exception to "exactly as a save": a note whose stored index resolves an edge this
-/// copy's derivation leaves unresolved ([`plotweb_common::NoteLinks::resolves_less_than`]) is left alone:
-/// its writer knew a node this copy does not have yet, and its own index is on its way.
+/// One exception to "exactly as a save": an `@`/`$` edge this copy's derivation leaves
+/// unresolved keeps the id the stored index gives the same token
+/// ([`plotweb_common::NoteLinks::keeping_resolved`]): its writer knew a node this copy does
+/// not have yet. Only that edge; the rest of the index is derived as usual.
 ///
 /// The server runs this after a body document moves (`plotweb-server`'s `note_index`),
 /// on its own: not through [`apply`], whose [`relink`] would re-resolve every node's
@@ -208,9 +209,9 @@ pub fn reindex_body(p: &mut Project, doc_id: &str, content: &str) -> Result<Vec<
     let index = link_index(p);
     let mut derived_again = Vec::new();
     for id in notes {
-        let derived = extract_note_links_in(content, &index);
         let stored = tree.record(&id).and_then(|r| r.facets.links.clone()).unwrap_or_default();
-        if derived.resolves_less_than(&stored) {
+        let derived = extract_note_links_in(content, &index).keeping_resolved(&stored);
+        if derived == stored {
             continue;
         }
         p.set_fields(&node(&id), |r| {
