@@ -42,6 +42,7 @@ for (const width of [390, 360]) {
       expect(fb!.x + fb!.width).toBeLessThanOrEqual(width);
 
       // A tap opens the sheet, flush with the bottom, full width.
+      await expect(sheet(page)).not.toHaveAttribute("data-trap-focus");
       await fold.click();
       await expect(sheet(page)).toBeVisible();
       const sb = await sheet(page).boundingBox();
@@ -50,6 +51,7 @@ for (const width of [390, 360]) {
       // The keyboard is in the sheet (its close button), which keeps Tab inside it.
       await expect(sheet(page).locator(".sc-sheet-head .sc-picker-x")).toBeFocused();
       await expect(sheet(page)).toHaveAttribute("data-trap-focus");
+      await tabStaysIn(page, "#scene-card-sheet");
 
       // The POV picker: a full-height sheet with its search field.
       await sheet(page).locator(".sc-chip[data-field=pov] .sc-add").click();
@@ -82,6 +84,7 @@ for (const width of [390, 360]) {
       await sheet(page).locator(".sc-sheet-head .sc-picker-x").click();
       await expect(sheet(page)).toBeHidden();
       await expect(fold).toBeFocused();
+      await expect(sheet(page)).not.toHaveAttribute("data-trap-focus");
       await expect(fold).toContainText("Ines Varga");
       await expect(fold).toContainText("revised");
       const after = await fold.boundingBox();
@@ -92,4 +95,17 @@ for (const width of [390, 360]) {
       await expect(row(page, "Dawn").locator(".bdot")).toHaveClass(/s-last/);
     });
   });
+}
+
+/** Tab once more than `root` has stops: the keyboard never leaves it (it wraps). */
+async function tabStaysIn(page: Page, root: string) {
+  const stops = await page.evaluate(
+    (sel) => document.querySelectorAll(`${sel} [tabindex="0"], ${sel} input, ${sel} textarea, ${sel} button`).length,
+    root,
+  );
+  expect(stops).toBeGreaterThan(1);
+  for (let i = 0; i <= stops; i++) {
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate((sel) => !!document.activeElement?.closest(sel), root), `Tab ${i + 1} of ${stops + 1}`).toBe(true);
+  }
 }

@@ -400,19 +400,23 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await expect(picker(page)).toBeVisible();
   await expect(picker(page)).toHaveAttribute("aria-modal", "true");
   await expect(picker(page).locator(".sc-search input")).toBeFocused();
-  await expect(picker(page)).toHaveAttribute("data-trap-focus");
   await page.keyboard.type("Ines");
   await page.keyboard.press("Enter");
   await expect(picker(page)).toBeHidden();
   await expect(chip(page, "pov")).toContainText("Ines Varga");
 
-  // The status list: its first row has the keyboard; Escape closes the picker.
+  // The status list: its first row has the keyboard, Tab stays in the picker (a live
+  // focus trap only while it is open), and Escape closes it.
+  await expect(picker(page)).not.toHaveAttribute("data-trap-focus");
   await chip(page, "status").locator(".sc-add").focus();
   await page.keyboard.press("Enter");
   await expect(picker(page)).toBeVisible();
   await expect(picker(page).locator(".sc-opt").first()).toBeFocused();
+  await expect(picker(page)).toHaveAttribute("data-trap-focus");
+  await tabStaysIn(page, "#scene-card-picker");
   await page.keyboard.press("Escape");
   await expect(picker(page)).toBeHidden();
+  await expect(picker(page)).not.toHaveAttribute("data-trap-focus");
   await expect(chip(page, "status")).toHaveText("+ Status");
   // The keyboard is back on the chip that opened the picker.
   await expect(chip(page, "status").locator(".sc-add")).toBeFocused();
@@ -441,3 +445,16 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await expect(chip(page, "status")).toContainText("draft");
   await expect(card(page).locator(".sc-full .sc-syn")).toHaveText("+ Synopsis");
 });
+
+/** Tab once more than `root` has stops: the keyboard never leaves it (it wraps). */
+async function tabStaysIn(page: Page, root: string) {
+  const stops = await page.evaluate(
+    (sel) => document.querySelectorAll(`${sel} [tabindex="0"], ${sel} input, ${sel} textarea, ${sel} button`).length,
+    root,
+  );
+  expect(stops).toBeGreaterThan(1);
+  for (let i = 0; i <= stops; i++) {
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate((sel) => !!document.activeElement?.closest(sel), root), `Tab ${i + 1} of ${stops + 1}`).toBe(true);
+  }
+}
