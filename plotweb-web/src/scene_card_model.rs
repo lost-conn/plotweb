@@ -1,0 +1,545 @@
+//! The scene card's view (phase P, P8b; `docs/phase-p8-scene-card.md` §1, §2).
+//!
+//! Pure, like [`crate::binder_model`]: what a card shows (chips, the status pill, the
+//! synopsis and any text another device wrote at the same time), what the pickers
+//! offer, which [`CardPatch`] an edit makes, and the rescue's carrying of card work
+//! onto the server's copy after a refusal ([`carry_cards`]). The page
+//! (`pages::book::scene_card`) renders these and writes through
+//! `crate::local_project::set_card`; nothing here touches a signal.
+//!
+//! **An edit writes only what changed.** Every patch builder answers `None` when the
+//! card already holds what was asked, and a patch names only the fields that differ.
+//! The server's push check refuses a freshly written POV, setting or cast key naming a
+//! node the writer saw have a card of its own, so rewriting a key nobody changed could
+//! turn an untouched card into a refusal (§2.9). The rescue follows the same rule.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use plotweb_common::tree::cards::{self, Status};
+use plotweb_common::tree::Tree;
+use plotweb_common::{RelativeTime, TimeSpan};
+use plotweb_crdt::project::card::{self as card_op, CardPatch};
+use plotweb_crdt::project::native::{self, NativeError};
+use plotweb_crdt::project::Project;
+
+/// What one node's card holds, as the binder view carries it (so the card redraws
+/// exactly when something it shows changed).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardData {
+    pub pov: Option<String>,
+    pub setting: Option<String>,
+    /// In the order the members were added (`Card::cast_in_order`).
+    pub cast: Vec<String>,
+    pub status: Option<String>,
+    pub synopsis: Option<String>,
+    /// The other texts of a synopsis two devices wrote at once (shown until one is
+    /// kept).
+    pub also: Vec<String>,
+    /// The *When*: the node's own time facets.
+    pub span: Option<TimeSpan>,
+    pub relative: Option<RelativeTime>,
+    /// Not in the trash (a trashed node's card is read only).
+    pub live: bool,
+}
+
+impl CardData {
+    fn of(tree: &Tree, id: &str) -> CardData {
+        let Some(record) = tree.record(id) else { return CardData::default() };
+        let card = &record.card;
+        CardData {
+            pov: card.pov.as_ref().map(|n| n.0.clone()),
+            setting: card.setting.as_ref().map(|n| n.0.clone()),
+            cast: card.cast_in_order(tree).into_iter().map(|n| n.0).collect(),
+            status: card.status.clone(),
+            synopsis: card.synopsis.clone(),
+            also: card.synopsis_also.clone(),
+            span: record.facets.span.clone(),
+            relative: record.facets.relative.clone(),
+            live: tree.is_live(id),
+        }
+    }
+
+    /// Nothing set, the *When* included.
+    pub fn is_empty(&self) -> bool {
+        self.pov.is_none()
+            && self.setting.is_none()
+            && self.cast.is_empty()
+            && self.status.is_none()
+            && self.synopsis.is_none()
+            && self.also.is_empty()
+            && self.span.is_none()
+            && self.relative.is_none()
+    }
+}
+
+/// What a node a card names is now (§2.5: read by id, nothing rewritten).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Named {
+    /// A live node, with its title.
+    Live(String),
+    /// In the trash, with its title.
+    Trashed(String),
+    /// No node of the project has the id (a damaged or hand-edited document).
+    Missing,
+}
+
+/// Every card of the project (live and trashed nodes with a role), and what each node
+/// they name is now. Built with the binder's rows ([`crate::binder_model::build`]).
+pub fn collect(tree: &Tree) -> (BTreeMap<String, CardData>, BTreeMap<String, Named>) {
+    let mut out = BTreeMap::new();
+    let mut named = BTreeMap::new();
+    for placed in tree.nodes() {
+        let id = placed.record.id.as_str();
+        if !cards::has_card(tree, id) {
+            continue;
+        }
+        let data = CardData::of(tree, id);
+        let targets = data
+            .pov
+            .iter()
+            .chain(data.setting.iter())
+            .chain(data.cast.iter())
+            .chain(data.relative.iter().map(|r| &r.note_id));
+        for target in targets {
+            named.entry(target.clone()).or_insert_with(|| named_of(tree, target));
+        }
+        out.insert(id.to_string(), data);
+    }
+    (out, named)
+}
+
+fn named_of(tree: &Tree, id: &str) -> Named {
+    match tree.record(id) {
+        Some(r) if tree.is_live(id) => Named::Live(r.title.clone()),
+        Some(r) => Named::Trashed(r.title.clone()),
+        None => Named::Missing,
+    }
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+
+/// A status's colour: its place in the project's list, from dim to amber to teal
+/// (§2.4), or a key the list no longer has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    First,
+    Middle,
+    Last,
+    Unknown,
+}
+
+impl Tone {
+    pub fn class(self) -> &'static str {
+        match self {
+            Tone::First => "s-first",
+            Tone::Middle => "s-mid",
+            Tone::Last => "s-last",
+            Tone::Unknown => "s-unknown",
+        }
+    }
+}
+
+/// A status as shown: its label (the key itself when the list no longer has it) and
+/// tone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusView {
+    pub key: String,
+    pub label: String,
+    pub tone: Tone,
+}
+
+pub fn status_view(statuses: &[Status], key: &str) -> StatusView {
+    let at = statuses.iter().position(|s| s.key == key);
+    let tone = match at {
+        None => Tone::Unknown,
+        Some(0) => Tone::First,
+        Some(i) if i + 1 == statuses.len() => Tone::Last,
+        Some(_) => Tone::Middle,
+    };
+    let label = at.map(|i| statuses[i].label.clone()).unwrap_or_else(|| key.to_string());
+    StatusView { key: key.to_string(), label, tone }
+}
+
+// ── The card ─────────────────────────────────────────────────────────────────
+
+/// What a chip naming a note shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    pub id: String,
+    pub named: Named,
+}
+
+impl Chip {
+    /// The chip's value: the note's title, "(in the trash)" after it, or a dim line for
+    /// an id the project does not have.
+    pub fn shown(&self) -> String {
+        match &self.named {
+            Named::Live(t) => untitled(t),
+            Named::Trashed(t) => format!("{} (in the trash)", untitled(t)),
+            Named::Missing => "A note that is no longer here".to_string(),
+        }
+    }
+
+    /// A click on the value opens the note (a trashed or missing one has nothing to
+    /// open: its ▾ offers Restore or Remove).
+    pub fn opens(&self) -> bool {
+        matches!(self.named, Named::Live(_))
+    }
+
+    pub fn class(&self) -> &'static str {
+        match self.named {
+            Named::Live(_) => "",
+            Named::Trashed(_) => " gone",
+            Named::Missing => " missing",
+        }
+    }
+}
+
+fn untitled(t: &str) -> String {
+    if t.is_empty() { "Untitled".to_string() } else { t.to_string() }
+}
+
+/// One card, as the editor shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardView {
+    pub id: String,
+    /// Live (a trashed node's card is shown read only).
+    pub editable: bool,
+    pub pov: Option<Chip>,
+    pub setting: Option<Chip>,
+    /// The cast without the POV (named twice, the chip shows once).
+    pub cast: Vec<Chip>,
+    pub status: Option<StatusView>,
+    pub synopsis: Option<String>,
+    pub also: Vec<String>,
+    pub data: CardData,
+}
+
+/// Node `id`'s card from the binder view; `None` for a node without one.
+pub fn view(binder: &crate::binder_model::BinderView, id: &str) -> Option<CardView> {
+    let data = binder.cards.get(id)?.clone();
+    let chip = |target: &String| Chip {
+        id: target.clone(),
+        named: binder.named.get(target).cloned().unwrap_or(Named::Missing),
+    };
+    Some(CardView {
+        id: id.to_string(),
+        editable: data.live,
+        pov: data.pov.as_ref().map(chip),
+        setting: data.setting.as_ref().map(chip),
+        cast: data.cast.iter().filter(|c| Some(*c) != data.pov.as_ref()).map(chip).collect(),
+        status: data.status.as_deref().map(|k| status_view(&binder.statuses, k)),
+        synopsis: data.synopsis.clone(),
+        also: data.also.clone(),
+        data,
+    })
+}
+
+/// The folded line a phone shows under the title (§1.3): POV, When and the status, as
+/// (label, value) pairs; the status is given apart (a pill). `when` is the *When* as
+/// the calendar writes it ("" when there is none).
+pub fn folded(card: &CardView, when: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(pov) = &card.pov {
+        out.push(("POV", pov.shown()));
+    }
+    if !when.is_empty() {
+        out.push(("When", when.to_string()));
+    }
+    out
+}
+
+/// The binder row's tooltip line for a card: "draft · POV Ines Varga" (Q6).
+pub fn row_tip(status: Option<&StatusView>, pov: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = status {
+        parts.push(s.label.clone());
+    }
+    if let Some(p) = pov {
+        parts.push(format!("POV {}", untitled(p)));
+    }
+    parts.join(" \u{b7} ")
+}
+
+// ── Pickers ──────────────────────────────────────────────────────────────────
+
+/// Which part of a card a picker edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    Pov,
+    Setting,
+    /// A cast member's ▾ (`Some`: replace or remove that member) or **+ With** (`None`).
+    Cast(Option<String>),
+    Status,
+    When,
+}
+
+impl Field {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Field::Pov => "POV",
+            Field::Setting => "Where",
+            Field::Cast(_) => "With",
+            Field::Status => "Status",
+            Field::When => "When",
+        }
+    }
+
+    /// The note the field names now, if it names one.
+    pub fn current<'a>(&'a self, data: &'a CardData) -> Option<&'a String> {
+        match self {
+            Field::Pov => data.pov.as_ref(),
+            Field::Setting => data.setting.as_ref(),
+            Field::Cast(member) => member.as_ref(),
+            Field::Status | Field::When => None,
+        }
+    }
+}
+
+/// A note a picker offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub id: String,
+    pub title: String,
+    pub entity: bool,
+}
+
+/// What POV, setting and cast may name for scene `scene` (Q4 (b)): every note without a
+/// card of its own (wherever it is filed; never a scene, nor the scene itself),
+/// entities first, then the rest, each by title; narrowed to titles containing `query`
+/// (case and spacing ignored).
+pub fn candidates(tree: &Tree, scene: &str, query: &str) -> Vec<Candidate> {
+    let want = plotweb_common::fold_token(query);
+    let mut out: Vec<Candidate> = native::notes(tree)
+        .into_iter()
+        .filter(|id| id != scene && !cards::has_card(tree, id))
+        .filter_map(|id| {
+            let r = tree.record(&id)?;
+            Some(Candidate { title: r.title.clone(), entity: r.facets.entity, id })
+        })
+        .filter(|c| want.is_empty() || plotweb_common::fold_token(&c.title).contains(&want))
+        .collect();
+    out.sort_by(|a, b| {
+        (!a.entity, a.title.to_lowercase(), &a.id).cmp(&(!b.entity, b.title.to_lowercase(), &b.id))
+    });
+    out
+}
+
+/// The "New note: …" a picker offers for what was typed: `None` when nothing is typed
+/// or a candidate already has that title.
+pub fn offers_new(query: &str, candidates: &[Candidate]) -> Option<String> {
+    let name = query.trim();
+    let key = plotweb_common::fold_token(name);
+    if key.is_empty() || candidates.iter().any(|c| plotweb_common::fold_token(&c.title) == key) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+// ── Patches: only what changes ───────────────────────────────────────────────
+
+/// Picking note `pick` in `field`'s picker; `None` when the card already says so.
+pub fn pick_patch(data: &CardData, field: &Field, pick: &str) -> Option<CardPatch> {
+    let pick = pick.to_string();
+    match field {
+        Field::Pov if data.pov.as_ref() != Some(&pick) => {
+            Some(CardPatch { pov: Some(Some(pick)), ..Default::default() })
+        }
+        Field::Setting if data.setting.as_ref() != Some(&pick) => {
+            Some(CardPatch { setting: Some(Some(pick)), ..Default::default() })
+        }
+        Field::Cast(None) if !data.cast.contains(&pick) => {
+            Some(CardPatch { cast_add: vec![pick], ..Default::default() })
+        }
+        Field::Cast(Some(old)) if *old != pick => {
+            let cast_add = if data.cast.contains(&pick) { Vec::new() } else { vec![pick] };
+            Some(CardPatch { cast_remove: vec![old.clone()], cast_add, ..Default::default() })
+        }
+        _ => None,
+    }
+}
+
+/// **Remove** in `field`'s picker; `None` when there is nothing to take off.
+pub fn remove_patch(data: &CardData, field: &Field) -> Option<CardPatch> {
+    match field {
+        Field::Pov => data.pov.as_ref().map(|_| CardPatch { pov: Some(None), ..Default::default() }),
+        Field::Setting => data.setting.as_ref().map(|_| CardPatch { setting: Some(None), ..Default::default() }),
+        Field::Cast(Some(m)) if data.cast.contains(m) => {
+            Some(CardPatch { cast_remove: vec![m.clone()], ..Default::default() })
+        }
+        Field::Cast(_) => None,
+        Field::Status => data.status.as_ref().map(|_| CardPatch { status: Some(None), ..Default::default() }),
+        Field::When => (data.span.is_some() || data.relative.is_some()).then(|| CardPatch {
+            span: data.span.as_ref().map(|_| None),
+            relative: data.relative.as_ref().map(|_| None),
+            ..Default::default()
+        }),
+    }
+}
+
+/// A status picked (`None`: no status); `None` when it already has it.
+pub fn status_patch(data: &CardData, key: Option<&str>) -> Option<CardPatch> {
+    (data.status.as_deref() != key)
+        .then(|| CardPatch { status: Some(key.map(str::to_string)), ..Default::default() })
+}
+
+/// The synopsis as typed; `None` when it reads as what the card holds (an empty or
+/// blank text is no synopsis). Typing the winning text again does not settle a
+/// conflict: keeping one is the author's explicit choice ([`keep_synopsis`]).
+pub fn synopsis_patch(data: &CardData, text: &str) -> Option<CardPatch> {
+    let want = (!text.trim().is_empty()).then(|| text.to_string());
+    (want != data.synopsis).then(|| CardPatch { synopsis: Some(want), ..Default::default() })
+}
+
+/// Keep `text` as the synopsis, settling a conflict between two devices' texts (a
+/// write even when it is the winner's text).
+pub fn keep_synopsis(text: &str) -> CardPatch {
+    CardPatch { synopsis: Some(Some(text.to_string())), ..Default::default() }
+}
+
+/// The *When* typed into its field (both halves, as the note field writes them); only
+/// the halves that change are in the patch, `None` when neither does.
+pub fn when_patch(data: &CardData, span: Option<TimeSpan>, relative: Option<RelativeTime>) -> Option<CardPatch> {
+    let span = (span != data.span).then_some(span);
+    let relative = (relative != data.relative).then_some(relative);
+    (span.is_some() || relative.is_some()).then(|| CardPatch { span, relative, ..Default::default() })
+}
+
+// ── The rescue after a refusal ───────────────────────────────────────────────
+
+/// This device's card work carried onto `fresh` (the server's copy) after a refused
+/// push, as `local_book::rescue_onto` carries the structure (P8b, §8): per node with a
+/// card here, per field, three-way over `base` (the state both copies last shared).
+/// A field this device did not change is never written (never even put in a patch),
+/// whatever the server holds; one only this device changed is written; one both
+/// changed differently keeps the server's, with a line. Cast is per member (adds and
+/// removals both carried). A node the refusal named keeps the server's card. Each
+/// node's fields go in one native change; if that is refused, field by field, and a
+/// field still refused is left out with a line. Returns those lines.
+pub fn carry_cards(base: &Project, ours: &Project, fresh: &mut Project, refused: &BTreeSet<String>) -> Vec<String> {
+    let (bt, ot) = (base.tree(), ours.tree());
+    let mut lines = Vec::new();
+    for placed in ot.nodes() {
+        let id = placed.record.id.as_str();
+        if !cards::has_card(&ot, id) {
+            continue;
+        }
+        let mine = CardData::of(&ot, id);
+        let was = CardData::of(&bt, id);
+        if same_card(&mine, &was) {
+            continue;
+        }
+        let ft = fresh.tree();
+        let theirs = CardData::of(&ft, id);
+        let title = untitled(&placed.record.title);
+        if refused.contains(id) {
+            lines.push(format!("a change to the scene card of \"{title}\" (the server refused it)"));
+            continue;
+        }
+        let (patches, conflicts) = three_way(&was, &mine, &theirs);
+        for field in conflicts {
+            lines.push(format!(
+                "the {field} on the scene card of \"{title}\" (changed on another device too; that change was kept)"
+            ));
+        }
+        if patches.is_empty() {
+            continue;
+        }
+        let whole = patches.iter().fold(CardPatch::default(), |acc, (_, p)| merge(acc, p.clone()));
+        if native::apply(fresh, |p| card_op::set(p, id, whole)).is_ok() {
+            continue;
+        }
+        for (field, patch) in patches {
+            if let Err(e) = native::apply(fresh, |p| card_op::set(p, id, patch)) {
+                let why = match e {
+                    NativeError::Refused(why) => why,
+                    other => other.to_string(),
+                };
+                lines.push(format!("the {field} on the scene card of \"{title}\" ({why})"));
+            }
+        }
+    }
+    lines
+}
+
+/// Card fields compared (`live` is not a field).
+fn same_card(a: &CardData, b: &CardData) -> bool {
+    CardData { live: false, ..a.clone() } == CardData { live: false, ..b.clone() }
+}
+
+/// The per-field patches carrying `mine`'s changes over `was` onto `theirs`, and the
+/// names of the fields both sides changed differently.
+fn three_way(was: &CardData, mine: &CardData, theirs: &CardData) -> (Vec<(&'static str, CardPatch)>, Vec<&'static str>) {
+    let mut patches = Vec::new();
+    let mut conflicts = Vec::new();
+    // One register: carried if only this device changed it.
+    fn register<T: PartialEq + Clone>(was: &T, mine: &T, theirs: &T) -> Result<Option<T>, ()> {
+        if mine == was || mine == theirs {
+            Ok(None)
+        } else if theirs == was {
+            Ok(Some(mine.clone()))
+        } else {
+            Err(())
+        }
+    }
+    let mut field = |name: &'static str, outcome: Result<Option<CardPatch>, ()>| match outcome {
+        Ok(Some(p)) => patches.push((name, p)),
+        Ok(None) => {}
+        Err(()) => conflicts.push(name),
+    };
+    field("POV", register(&was.pov, &mine.pov, &theirs.pov).map(|v| v.map(|v| CardPatch { pov: Some(v), ..Default::default() })));
+    field(
+        "setting",
+        register(&was.setting, &mine.setting, &theirs.setting)
+            .map(|v| v.map(|v| CardPatch { setting: Some(v), ..Default::default() })),
+    );
+    field(
+        "status",
+        register(&was.status, &mine.status, &theirs.status)
+            .map(|v| v.map(|v| CardPatch { status: Some(v), ..Default::default() })),
+    );
+    let syn = |d: &CardData| (d.synopsis.clone(), d.also.clone());
+    field(
+        "synopsis",
+        register(&syn(was), &syn(mine), &syn(theirs))
+            .map(|v| v.map(|(text, _)| CardPatch { synopsis: Some(text), ..Default::default() })),
+    );
+    field(
+        "time",
+        register(&was.span, &mine.span, &theirs.span).map(|v| v.map(|v| CardPatch { span: Some(v), ..Default::default() })),
+    );
+    field(
+        "placing in time",
+        register(&was.relative, &mine.relative, &theirs.relative)
+            .map(|v| v.map(|v| CardPatch { relative: Some(v), ..Default::default() })),
+    );
+    // The cast, per member: an add here not on theirs, a removal here still on theirs.
+    for member in mine.cast.iter().filter(|m| !was.cast.contains(m) && !theirs.cast.contains(m)) {
+        patches.push(("cast", CardPatch { cast_add: vec![member.clone()], ..Default::default() }));
+    }
+    for member in was.cast.iter().filter(|m| !mine.cast.contains(m) && theirs.cast.contains(m)) {
+        patches.push(("cast", CardPatch { cast_remove: vec![member.clone()], ..Default::default() }));
+    }
+    (patches, conflicts)
+}
+
+/// Two patches over different fields as one.
+fn merge(a: CardPatch, b: CardPatch) -> CardPatch {
+    let mut cast_remove = a.cast_remove;
+    cast_remove.extend(b.cast_remove);
+    let mut cast_add = a.cast_add;
+    cast_add.extend(b.cast_add);
+    CardPatch {
+        pov: a.pov.or(b.pov),
+        setting: a.setting.or(b.setting),
+        cast_remove,
+        cast_add,
+        status: a.status.or(b.status),
+        synopsis: a.synopsis.or(b.synopsis),
+        span: a.span.or(b.span),
+        relative: a.relative.or(b.relative),
+    }
+}
+
+#[cfg(test)]
+mod tests;
