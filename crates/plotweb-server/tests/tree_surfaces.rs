@@ -685,14 +685,14 @@ async fn what_readers_see(app: &mut TestApp, book: &str, link: &str, sections: &
     let mut out = Vec::new();
     let md = export(app, book, "format=md").await;
     out.push(("md".to_string(), String::from_utf8(md).unwrap()));
-    for format in ["docx", "epub", "html", "txt"] {
+    // Every format the server exports (`plotweb_export::ExportFormat`): the zips entry
+    // by entry, the PDF byte for byte.
+    for format in ["docx", "epub", "pdf"] {
         let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/export?format={format}")).await;
-        if status != StatusCode::OK {
-            continue;
-        }
-        let shown = match zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
-            Ok(_) => format!("{:?}", zip_entries(&bytes)),
-            Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+        assert_eq!(status, StatusCode::OK, "export {format}");
+        let shown = match format {
+            "pdf" => format!("{bytes:?}"),
+            _ => format!("{:?}", zip_entries(&bytes)),
         };
         out.push((format.to_string(), shown));
     }
