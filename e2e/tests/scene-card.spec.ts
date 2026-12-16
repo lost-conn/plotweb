@@ -1,5 +1,5 @@
 import { test, expect, Browser, Page } from "@playwright/test";
-import { createBook, createNote, importChapters, openChapter, registerNewUser, seedLongChapter } from "./helpers";
+import { createBook, createNote, importChapters, openChapter, registerNewUser, renameNote, seedLongChapter } from "./helpers";
 import { binderBook, menu, row } from "./binder-helpers";
 
 /**
@@ -319,4 +319,54 @@ test("two devices offline: both cast members land, and a synopsis conflict shows
     await expect(card(p).locator(".sc-full .sc-syn")).toHaveText(other, { timeout: 60_000 });
   }
   await b.context.close();
+});
+
+test("the POV chip follows a rename; a cut or excluded scene keeps its card; readers see none of it", async ({ page }) => {
+  test.setTimeout(240_000);
+  const bookId = await binderBook(page, "Keeping Road", [
+    ...BOOK,
+    { title: "Dusk", paragraphs: ["Night came down on the salt."] },
+  ]);
+  await createNote(page, "Ines Varga");
+  for (const title of ["Dawn", "Noon", "Dusk"]) {
+    await openChapter(page, title);
+    await pick(page, "pov", "Ines Varga");
+    await card(page).locator(".sc-full .sc-syn").click();
+    await expect(card(page).locator(".sc-full .sc-syn-input")).toBeFocused();
+    await page.keyboard.type(`Synopsis of ${title}, never for readers.`);
+    await page.keyboard.press("Enter");
+    await expect(card(page).locator(".sc-full .sc-syn")).toContainText(`Synopsis of ${title}`);
+  }
+
+  // Rename the POV note: the chip follows (it names the note by id).
+  await renameNote(page, "Ines Varga", "Ines Varga-Holt");
+  await expect(row(page, "Ines Varga-Holt")).toBeVisible();
+  await openChapter(page, "Dawn");
+  await expect(chip(page, "pov")).toContainText("Ines Varga-Holt");
+
+  // Cut a scene to the notes: it keeps its card.
+  await menu(page, "Noon", "Cut to notes");
+  await row(page, "Noon").locator(".brow").click();
+  await expect(card(page)).toBeVisible();
+  await expect(chip(page, "pov")).toContainText("Ines Varga-Holt");
+  await expect(card(page).locator(".sc-full .sc-syn")).toContainText("Synopsis of Noon");
+
+  // Exclude one: the card shows under the excluded banner.
+  await menu(page, "Dusk", "Exclude");
+  await openChapter(page, "Dusk");
+  await expect(page.getByText("Excluded: kept in place", { exact: false })).toBeVisible();
+  await expect(card(page).locator(".sc-full .sc-syn")).toContainText("Synopsis of Dusk");
+
+  // Readers never see a card: export and the author's Preview, once the server has the cards.
+  const token = await mintToken(page, bookId);
+  await expect
+    .poll(async () => JSON.stringify(await serverCard(page, token, bookId, "Dawn")), { timeout: 60_000 })
+    .toContain("Synopsis of Dawn");
+  const md = await (await page.request.get(`/api/books/${bookId}/export?format=markdown`)).text();
+  expect(md).toContain("Ines counted the marker stones twice.");
+  expect(md).not.toContain("Synopsis of");
+  expect(md).not.toContain("Ines Varga-Holt");
+  const preview = await (await page.request.get(`/api/books/${bookId}/reader`)).text();
+  expect(preview).not.toContain("Synopsis of");
+  expect(preview).not.toContain("Ines Varga-Holt");
 });
