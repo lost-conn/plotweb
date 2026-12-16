@@ -400,6 +400,7 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await expect(picker(page)).toBeVisible();
   await expect(picker(page)).toHaveAttribute("aria-modal", "true");
   await expect(picker(page).locator(".sc-search input")).toBeFocused();
+  await expect(picker(page)).toHaveAttribute("data-trap-focus");
   await page.keyboard.type("Ines");
   await page.keyboard.press("Enter");
   await expect(picker(page)).toBeHidden();
@@ -413,6 +414,8 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await page.keyboard.press("Escape");
   await expect(picker(page)).toBeHidden();
   await expect(chip(page, "status")).toHaveText("+ Status");
+  // The keyboard is back on the chip that opened the picker.
+  await expect(chip(page, "status").locator(".sc-add")).toBeFocused();
 
   // The binder's dot is named for a screen reader.
   await chip(page, "status").locator(".sc-add").click();

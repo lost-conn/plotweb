@@ -47,6 +47,9 @@ for (const width of [390, 360]) {
       const sb = await sheet(page).boundingBox();
       expect(Math.round(sb!.width)).toBe(width);
       expect(Math.round(sb!.y + sb!.height)).toBe(800);
+      // The keyboard is in the sheet (its close button), which keeps Tab inside it.
+      await expect(sheet(page).locator(".sc-sheet-head .sc-picker-x")).toBeFocused();
+      await expect(sheet(page)).toHaveAttribute("data-trap-focus");
 
       // The POV picker: a full-height sheet with its search field.
       await sheet(page).locator(".sc-chip[data-field=pov] .sc-add").click();
@@ -78,6 +81,7 @@ for (const width of [390, 360]) {
       // Close the sheet: the folded line says it.
       await sheet(page).locator(".sc-sheet-head .sc-picker-x").click();
       await expect(sheet(page)).toBeHidden();
+      await expect(fold).toBeFocused();
       await expect(fold).toContainText("Ines Varga");
       await expect(fold).toContainText("revised");
       const after = await fold.boundingBox();
