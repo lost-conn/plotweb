@@ -80,7 +80,8 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
     let when = e.when.clone();
     let where_ = match e.place {
         Place::Included => e.manuscript.clone(),
-        other => format!("{} \u{b7} {}", e.manuscript, other.word()),
+        Place::Excluded => format!("{} \u{b7} excluded", e.manuscript),
+        Place::Cut => "Cut: not in a manuscript".to_string(),
     };
     let aria = format!("Open scene: {}", e.tip);
     let tip = e.tip.clone();
