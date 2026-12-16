@@ -114,9 +114,13 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
   await page.locator(".editor-topbar-left button").first().click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Ines Varga");
 
-  // Opened from the binder, the scene's Back goes where it always did.
+  // Opened from the binder since, the same scene's Back goes where it always did.
+  await entries.nth(0).click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
   await openChapter(page, "Dawn");
   await page.locator(".editor-topbar-left button").first().click();
+  await expect(page.locator("#manuscript-view")).toBeVisible();
+  await page.waitForTimeout(500);
   await expect(page.locator(".note-editor-topbar-left")).toBeHidden();
 });
 
