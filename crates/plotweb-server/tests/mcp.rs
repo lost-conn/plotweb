@@ -1670,3 +1670,33 @@ async fn a_one_manuscript_book_answers_as_before_whatever_is_named_and_whatever_
         assert_eq!(after[2], none[2], "manuscript_stats");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_unreadable_project_does_not_sink_the_project_list() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, _, _) = tree_book(&mut app, false).await;
+    let (broken, _) = book_with_prose(&mut app, "Broken").await;
+    app.flag_projects(&format!("{book},{broken}"));
+    app.boot_projects().await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    let doc = plotweb_server::projects::doc_id(&broken);
+    plotweb_server::sync::store_put(app.crdt_dir(), &format!("{doc}/manifest"), b"{ not a manifest").unwrap();
+    assert!(
+        plotweb_server::manuscript::read_checked(app.state(), &broken).await.is_err(),
+        "its tree cannot be read"
+    );
+
+    let r = call_ok(&mut app, &token, "list_projects", json!({})).await;
+    let projects = r["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{r}");
+    let of = |id: &str| projects.iter().find(|p| p["id"] == json!(id)).unwrap().clone();
+    // Listed as its row says, nothing counted.
+    let b = of(&broken);
+    assert_eq!(b["title"], json!("Broken"), "{b}");
+    assert_eq!(b["manuscripts"], json!([{ "id": broken, "title": "Broken", "word_count": 0, "section_count": 0 }]));
+    // The other one whole, its words from the cached counts.
+    assert_eq!(
+        of(&book)["manuscripts"],
+        json!([{ "id": book, "title": "Tree", "word_count": 18, "section_count": 1 }])
+    );
+}

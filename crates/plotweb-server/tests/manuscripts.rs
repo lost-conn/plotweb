@@ -288,7 +288,7 @@ async fn a_beta_link_reads_its_own_manuscript_and_nothing_else() {
     let token = made["token"].as_str().unwrap().to_string();
     let (status, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
     assert_eq!(status, StatusCode::CREATED, "{old}");
-    assert!(old.get("manuscript_id").is_none(), "a link on the primary carries none: {old}");
+    assert_eq!(old["manuscript_id"], json!(book), "a link naming none stores the primary: {old}");
     let old_token = old["token"].as_str().unwrap().to_string();
     let (status, _) = link(&mut app, &book, json!({ "reader_name": "X", "manuscript_id": "nope" })).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "a link on no manuscript is refused");
@@ -470,4 +470,176 @@ async fn each_manuscript_on_the_card_counts_its_chapters_by_its_own_stack() {
         "{b}"
     );
     assert_eq!(b["chapter_count"], json!(2));
+}
+
+// ── P9a review: links never move, reader sockets per manuscript ─────────────
+
+/// A link as every link made before P9a is stored: no manuscript of its own.
+async fn make_old(app: &TestApp, token: &str) {
+    app.state()
+        .rhype
+        .exec(format!(
+            "BetaLink.filter(.token == {}).update({})",
+            plotweb_server::rhype::quote(token),
+            plotweb_server::rhype::Fields::new().str("manuscript_id", "").render()
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_link_reads_the_stored_primary_only_and_pauses_while_it_is_trashed() {
+    let (mut app, book, c) = salt_road().await;
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    make_old(&app, &token).await;
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json["chapters"]), c);
+
+    // The primary trashed: the author's default surfaces fall back to Tidewater, the
+    // link does not follow them. It is paused, everywhere a reader can reach.
+    trash(&app, &book, &book);
+    let r = app.get(&format!("/api/books/{book}/sections")).await;
+    assert_eq!(ids(&r.json), ["t1", "s1", "t2"], "the fallback, for the author");
+    let paused = json!({ "error": "this manuscript is not available right now" });
+    for uri in [
+        format!("/api/beta/{token}"),
+        format!("/api/beta/{token}/chapters/t1"),
+        format!("/api/beta/{token}/pages/t1"),
+        format!("/api/beta/{token}/feedback"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!((r.status, &r.json), (StatusCode::FORBIDDEN, &paused), "{uri}");
+    }
+    let post = json!({ "chapter_id": "t1", "selected_text": "x", "context_block": "x", "comment": "Hm." });
+    let r = app.post(&format!("/api/beta/{token}/feedback"), &post).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "no posting on Tidewater: {}", r.json);
+    let (status, _) = app.get_bytes(&format!("/api/beta/{token}/images/cover.png")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "nor its images");
+    assert_eq!(plotweb_server::reader_socket_channel(app.state(), &token).await, None, "nor its socket");
+
+    // A link made now, naming none, stores what the author sees: Tidewater.
+    let (status, now) = link(&mut app, &book, json!({ "reader_name": "New" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{now}");
+    assert_eq!(now["manuscript_id"], json!("ms2"));
+
+    // Restored: the old link reads The Salt Road again.
+    restore(&app, &book, &book);
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("The Salt Road"));
+    assert_eq!(ids(&r.json["chapters"]), c);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_link_cannot_be_claimed() {
+    let (mut app, book, _) = salt_road().await;
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    trash(&app, &book, "ms2");
+    let r = app.post(&format!("/api/beta/{token}/claim"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let listed = app.get(&format!("/api/books/{book}/beta-links")).await;
+    let row = listed.json.as_array().unwrap().iter().find(|l| l["token"] == json!(token)).unwrap().clone();
+    assert!(row.get("user_id").is_none_or(Value::is_null), "not claimed while paused: {row}");
+    restore(&app, &book, "ms2");
+    app.post(&format!("/api/beta/{token}/claim"), &json!({})).await;
+    let listed = app.get(&format!("/api/books/{book}/beta-links")).await;
+    let row = listed.json.as_array().unwrap().iter().find(|l| l["token"] == json!(token)).unwrap().clone();
+    assert!(row["user_id"].is_string(), "claimed once it opens: {row}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_git_version_is_never_pinned_for_another_manuscript() {
+    let (mut app, book, _) = salt_road().await;
+    let (status, r) =
+        link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2", "pinned_commit": "abc1234" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let id = made["id"].as_str().unwrap();
+    let r = app.put(&format!("/api/books/{book}/beta-links/{id}"), &json!({ "pinned_commit": "abc1234" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
+    let r = app.put(&format!("/api/books/{book}/beta-links/{id}"), &json!({ "pinned_commit": "HEAD" })).await;
+    assert_eq!(r.status, StatusCode::OK, "HEAD freezes Tidewater: {}", r.json);
+}
+
+/// What arrived on a channel so far, as message types and feedback ids.
+fn heard(rx: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        out.push(serde_json::from_str(&text).unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_socket_hears_only_its_own_manuscript() {
+    use plotweb_server::ws::reader_channel;
+    let (mut app, book, c) = salt_road().await;
+    let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
+    make_old(&app, &old).await;
+
+    // Each socket hears its link's manuscript's channel; the old link the primary's.
+    let state = app.state().clone();
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &old).await, Some(reader_channel(&book, &book)));
+    assert_eq!(plotweb_server::reader_socket_channel(&state, "nope").await, None);
+
+    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
+    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let mut author = state.broadcaster.subscribe(&book);
+
+    // Every reader-visible event on a Tidewater section: its readers and the author.
+    let post = |chapter: &str| json!({ "chapter_id": chapter, "selected_text": "Tide out", "context_block": "x", "comment": "Lovely." });
+    let r = app.post(&format!("/api/beta/{mara}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let fb = r.json["id"].as_str().unwrap().to_string();
+    let r = app.post(&format!("/api/beta/{mara}/feedback/{fb}/replies"), &json!({ "content": "And more." })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let r = app.post(&format!("/api/books/{book}/feedback/{fb}/replies"), &json!({ "content": "Thanks." })).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let r = app.put(&format!("/api/books/{book}/feedback/{fb}/resolve"), &json!({})).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let r = app.delete(&format!("/api/books/{book}/feedback/{fb}")).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let kinds = |v: &[Value]| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let all = ["NewFeedback", "NewReply", "NewReply", "FeedbackResolved", "FeedbackDeleted"];
+    assert_eq!(kinds(&heard(&mut tide)), all, "Tidewater's readers");
+    assert_eq!(kinds(&heard(&mut author)), all, "the author");
+    assert_eq!(heard(&mut salt), Vec::<Value>::new(), "never The Salt Road's readers");
+
+    // And the other way round.
+    let r = app.post(&format!("/api/beta/{old}/feedback"), &post(&c[0])).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(kinds(&heard(&mut salt)), ["NewFeedback"]);
+    assert_eq!(heard(&mut tide), Vec::<Value>::new());
+
+    // A socket whose manuscript is trashed is refused (and closed at its next keepalive).
+    trash(&app, &book, "ms2");
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, None);
+    restore(&app, &book, "ms2");
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_into_a_manuscript_trashed_under_it_is_refused_in_the_lock_and_leaves_no_body() {
+    let (app, book, _) = salt_road().await;
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    // The route's check passed (Tidewater was live); it is trashed before the structure
+    // edit, which refuses inside the project lock.
+    trash(&app, &book, "ms2");
+    let before = bodies(&app);
+    let chapters = vec![
+        plotweb_common::ImportChapter { title: "Late".into(), content: paragraph_doc("No.") },
+        plotweb_common::ImportChapter { title: "Later".into(), content: paragraph_doc("Nor this.") },
+    ];
+    let (status, reply) =
+        plotweb_server::routes::import::import_canonical(app.state(), &book, chapters, Some("ms2".into())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(bodies(&app), before, "the bodies it wrote were discarded");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().live_nodes().all(|n| !["Late", "Later"].contains(&n.record.title.as_str())));
 }

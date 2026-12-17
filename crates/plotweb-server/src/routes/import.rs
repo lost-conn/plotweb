@@ -259,7 +259,12 @@ async fn discard_bodies(state: &AppState, book_id: &str, chapter_ids: &[String])
 /// and only then are the chapters appended to the book's structure in one edit — the
 /// same order as a note created with a body: a syncing client learns a chapter id from
 /// the structure, so its body must already exist when it does.
-async fn import_canonical(
+///
+/// Public for the tests alone: a manuscript trashed between the route's check and the
+/// structure edit is refused inside the lock, and that path cannot be raced from a
+/// request (`tests/manuscripts.rs`).
+#[doc(hidden)]
+pub async fn import_canonical(
     state: &AppState,
     book_id: &str,
     chapters: Vec<ImportChapter>,
