@@ -67,27 +67,54 @@ fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
     }
 }
 
+/// How often, and how many times, [`focus_once_drawn`] looks for its target: about 2 s
+/// in all, long enough for a page whose content waits on a slow fetch (a note reopened
+/// from the server) to draw it.
+const FOCUS_EVERY_MS: u32 = 100;
+const FOCUS_TRIES: u32 = 20;
+
 /// Give the keyboard to something once laid out: `f` focuses it and says whether it was
-/// there. Tried a moment later only if it was not (a reopened page still drawing), never
-/// again once it was: a late second try would take the keyboard back from whatever the
-/// author has pressed since.
+/// there. Tried again every [`FOCUS_EVERY_MS`] while it is not (a page still loading or
+/// drawing), for about 2 s, and never again once it was. It stops early if the page is no
+/// longer live, or if the author has put the keyboard somewhere since (anything but the
+/// element that had it when this was asked, or the page itself): a late try must never
+/// take the keyboard back from what they pressed.
 pub(super) fn focus_once_drawn(state: BookState, f: impl Fn() -> bool + 'static) {
-    let f = std::rc::Rc::new(f);
+    let held = focused();
+    try_focus(state, std::rc::Rc::new(f), held, 0, 0);
+}
+
+fn try_focus(state: BookState, f: std::rc::Rc<dyn Fn() -> bool>, held: Option<web_sys::Element>, tried: u32, delay: u32) {
     rinch_core::reactive::unowned(|| {
-        rinch_core::set_timeout(0, move || {
-            if !state.live() || f() {
+        rinch_core::set_timeout(delay, move || {
+            if !state.live() || author_moved(held.as_ref()) || f() || tried + 1 >= FOCUS_TRIES {
                 return;
             }
-            let f = f.clone();
-            rinch_core::reactive::unowned(|| {
-                rinch_core::set_timeout(250, move || {
-                    if state.live() {
-                        f();
-                    }
-                })
-            });
+            try_focus(state, f.clone(), held.clone(), tried + 1, FOCUS_EVERY_MS);
         })
     });
+}
+
+/// The element holding the keyboard, if a browser says (never on the desktop, where the
+/// tries are bounded by [`FOCUS_TRIES`] alone).
+fn focused() -> Option<web_sys::Element> {
+    crate::platform::document().and_then(|d| d.active_element())
+}
+
+/// Whether the keyboard has gone somewhere other than `held` (what had it when the focus
+/// was asked for) or the page's body (where a browser puts it when that is hidden).
+fn author_moved(held: Option<&web_sys::Element>) -> bool {
+    let Some(doc) = crate::platform::document() else { return false };
+    let Some(now) = doc.active_element() else { return false };
+    let on_body = doc.body().is_some_and(|b| {
+        let b: &web_sys::Node = b.as_ref();
+        b.is_same_node(Some(now.as_ref()))
+    });
+    let still_held = held.is_some_and(|h| {
+        let h: &web_sys::Node = h.as_ref();
+        h.is_same_node(Some(now.as_ref()))
+    });
+    !(on_body || still_held)
 }
 
 /// Open scene `id` from the timeline (a tick, or an entry on the phone spine).
@@ -132,8 +159,14 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
             focus_once_drawn(state, move || focus_tick(&scene));
         }
         BookPane::NoteEditor(note) => {
+            let shown = BookPane::NoteEditor(note.clone());
             super::panes::note_editor::open_note_by_id(state, store, note);
             focus_once_drawn(state, move || {
+                // The note's pane shows only once its fetch lands; until then the rail
+                // found is the one last drawn, hidden, where focusing does nothing.
+                if state.active_pane.get() != shown {
+                    return false;
+                }
                 let entry = format!(".note-scene[data-id=\"{scene}\"]");
                 let el = NOTE_RAIL.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(&entry)));
                 el.map(|el| el.focus()).is_some()
