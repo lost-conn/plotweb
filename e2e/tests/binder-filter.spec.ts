@@ -274,14 +274,29 @@ test("a nested book counts its scenes, never the chapters holding them; a match 
   }
   await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Dawn", "Gulls", "Tide", "Noon", "Ember"]);
   // Two scenes in draft, and the chapter Dawn itself too: a container never counts.
+  // Gulls and Dawn have a date, so the timeline has a chapter's tick to not count.
   for (const title of ["Gulls", "Ember", "Dawn"]) {
     await openChapter(page, title);
     await pick(page, "status", "draft");
+    if (title !== "Ember") await date(page, "1206");
   }
+  // A POV set on a chapter alone offers no chip: it could match nothing.
+  await createNote(page, "Mara Quill");
+  await openChapter(page, "Noon");
+  await pick(page, "pov", "Mara Quill");
 
+  await openTimeline(page);
+  // Gulls drawn, Tide and Ember with no date; the chapters' own ticks are not scenes.
+  await expect(page.locator("#timeline-pane .tl-status")).toContainText("1 scene · 2 scenes have no date");
   await page.locator("#ms-filter-toggle").click();
+  await expect(chip(page, "status:draft")).toBeVisible();
+  await expect(povChip(page, "Mara Quill")).toHaveCount(0);
   await chip(page, "status:draft").click();
-  await expect(page.locator("#ms-filter-counts")).toHaveText(/^2 of 3 scenes · [\d,]+ of [\d,]+ words$/);
+  // The book's text is in its chapters (the scenes are empty): the total is the
+  // manuscript's words, never "0 of 0".
+  await expect(page.locator("#ms-filter-counts")).toHaveText(/^2 of 3 scenes · 0 of [1-9][\d,]* words$/);
+  // On the timeline only Tide, a scene, is filtered out; Dawn's tick is not counted.
+  await expect(page.locator("#timeline-pane .tl-status")).toContainText("1 scene · 1 scene has no date · 1 filtered out");
   const titles = () => titlesIn(page, 0).then((t) => t.slice(1));
   await expect.poll(titles).toEqual(["Dawn", "Gulls", "Noon", "Ember"]);
   // The chapters are there only as the way to their scenes: drawn faint.
