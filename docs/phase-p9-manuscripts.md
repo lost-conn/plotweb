@@ -227,6 +227,18 @@ history moves the node back there; undo from the restored manuscript's history l
 manuscript as it was and moves the node to the trash (as for any node a version does not
 hold), its text kept.
 
+*Review round 1 (P9b).* A snapshot's title is the project's only for the **stored**
+primary, so trashing or restoring the primary records nothing in another manuscript. A
+manuscript deleted inside the debounce records one last checkpoint while in the trash
+(`Snapshot::in_trash`), then nothing until restored. A row listed under one manuscript
+whose snapshot names another root (what an `allow_schema_shrink` rollback leaves) is a 409
+on read, diff and restore. A taken-back node comes alone: its children the version does
+not hold go to the notes root, named in `taken_back[].moved_to_notes` and in the other
+manuscript's label ("… took back “Inland” (“Gulls” moved to the notes)"). A partial
+restore's reply carries `taken_back` too. An unreadable project is a 500 on every history
+route. The boot line counts manuscripts (`baselines`, `recorded`, `unchanged`) apart from
+books with no structure yet.
+
 ### 2.8 The author's agent (MCP)
 
 Q8 decides naming. The recommended shape:

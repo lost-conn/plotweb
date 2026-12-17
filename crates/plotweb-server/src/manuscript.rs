@@ -104,6 +104,37 @@ impl Read {
         Some(Read { structure, view, settings: all, stored_primary })
     }
 
+    /// This read turned to manuscript `root` **in the trash** (version history only:
+    /// the last checkpoint of a manuscript deleted inside the debounce, P9b). `None`
+    /// unless `root` is a manuscript the trash holds. No reading surface uses this: a
+    /// trashed manuscript is never read as text.
+    pub fn select_trashed(self, root: &str) -> Option<Read> {
+        let tree = &self.view.tree;
+        let trashed = tree.trash().iter().any(|t| t.as_str() == root)
+            && tree.record(root).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript);
+        if !trashed {
+            return None;
+        }
+        let settings = self.settings.get(&NodeId::from(root)).cloned().unwrap_or_default();
+        let Read { structure, mut view, settings: all, stored_primary } = self;
+        view.manuscript = Some(NodeId::from(root));
+        view.page_level = settings.page_level();
+        view.show_titles = settings.show_titles;
+        view.font_settings_json = settings.font_settings_json;
+        view.levels = settings.levels;
+        Some(Read { structure, view, settings: all, stored_primary })
+    }
+
+    /// The roots of the book's manuscripts in the trash, in the trash's order.
+    pub fn trashed_manuscripts(&self) -> Vec<String> {
+        let tree = &self.view.tree;
+        tree.trash()
+            .iter()
+            .filter(|t| tree.record(t.as_str()).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript))
+            .map(|t| t.0.clone())
+            .collect()
+    }
+
     /// This read turned to the manuscript holding node `id`, if one does.
     fn holding(self, id: &str) -> Option<Read> {
         let root = plotweb_crdt::project::binder::manuscript_of(&self.view.tree, id)?;

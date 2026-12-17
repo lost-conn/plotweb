@@ -219,6 +219,11 @@ pub struct Snapshot {
     /// chapter list; read through `GET …/history/{cp}/aside`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aside: Vec<SnapChapter>,
+    /// Recorded while its manuscript was in the trash (phase P, P9b): the one last
+    /// checkpoint of a manuscript deleted with edits not yet recorded. Once its latest
+    /// checkpoint is one, nothing more is recorded until it is restored. Not compared.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_trash: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -676,7 +681,9 @@ pub struct Recorded {
 /// own last checkpoint (phase P, P9b: history is per manuscript), the primary first.
 /// An edit in one manuscript records that one only. The structure is read once, under
 /// one decision; `Err` when it cannot be (nothing recorded). A manuscript in the trash
-/// records nothing (its history stays, read-only).
+/// records at most one more checkpoint, of what it held when it was deleted if that was
+/// not yet recorded ([`Snapshot::in_trash`]), and then nothing while it stays there (its
+/// history stays, read-only).
 pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Result<Vec<Recorded>, String> {
     let lock = history_lock(state, book_id);
     let _guard = lock.lock().await;
@@ -694,6 +701,7 @@ pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Re
         return Ok(Vec::new());
     };
     let all = list(state, book_id).await;
+    let trashed = base.trashed();
     let mut out = Vec::new();
     for current in base.manuscripts() {
         let Some(root) = current.root() else {
@@ -702,6 +710,23 @@ pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Re
         let rows = of_manuscript(&all, &root, current.stored_primary(book_id));
         let result = record_one(state, book_id, &current, &rows, &trigger, Locks::Take, &[]).await;
         out.push(Recorded { manuscript: root, had_any: !rows.is_empty(), result });
+    }
+    // Manuscripts in the trash: one with a history whose latest checkpoint was taken
+    // while it was live may hold edits made inside the debounce before it was deleted.
+    for current in trashed {
+        let Some(root) = current.root() else {
+            continue;
+        };
+        let rows = of_manuscript(&all, &root, current.stored_primary(book_id));
+        let Some(latest) = rows.first() else {
+            continue;
+        };
+        match load_snapshot(state, book_id, latest).await {
+            Some(prev) if !prev.in_trash => {}
+            _ => continue,
+        }
+        let result = record_one(state, book_id, &current, &rows, &trigger, Locks::Take, &[]).await;
+        out.push(Recorded { manuscript: root, had_any: true, result });
     }
     Ok(out)
 }
@@ -831,6 +856,35 @@ impl Current {
     fn select(self, which: Which<'_>) -> Option<Current> {
         let Current { read, heads } = self;
         Some(Current { read: read.select(which)?, heads })
+    }
+
+    /// Every manuscript in the trash, each as a read of it.
+    fn trashed(&self) -> Vec<Current> {
+        self.read
+            .trashed_manuscripts()
+            .iter()
+            .filter_map(|root| {
+                let Current { read, heads } = self.clone();
+                Some(Current { read: read.select_trashed(root)?, heads })
+            })
+            .collect()
+    }
+
+    /// Whether the manuscript it reads is live (not in the trash).
+    fn is_live(&self) -> bool {
+        let view = self.view();
+        view.manuscript.as_ref().is_some_and(|m| view.tree.manuscripts().contains(m))
+    }
+
+    /// The title a snapshot records: the project's for the **stored** primary (as
+    /// before P9b), the manuscript's own for any other. Never the effective primary's
+    /// (`manuscript::Read::title`), which moves to another manuscript while the stored
+    /// primary is in the trash and would record a rename in it, and back, each time.
+    fn snapshot_title(&self, book_id: &str) -> String {
+        if self.root().as_deref() == Some(self.stored_primary(book_id)) {
+            return self.read.structure.title.clone();
+        }
+        crate::manuscript::title_of(self.view(), &self.read.structure)
     }
 
     /// Every live manuscript, the primary first, then the others in the project's order.
@@ -992,12 +1046,11 @@ async fn capture(
     Ok(Snapshot {
         version: SNAPSHOT_VERSION,
         book_heads: current.heads.clone(),
-        // The project's title for the primary (as before P9b), the manuscript's own
-        // for any other (P9a's rule, `manuscript::Read::title`).
-        title: current.read.title(),
+        title: current.snapshot_title(book_id),
         root: current.root(),
         chapters,
         aside: kept,
+        in_trash: !current.is_live(),
     })
 }
 
@@ -1090,6 +1143,7 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
         root: None,
         chapters: Vec::new(),
         aside: Vec::new(),
+        in_trash: false,
     };
     let prev = prev.unwrap_or(&empty);
 
@@ -1319,8 +1373,9 @@ pub enum RestoreError {
     /// 409 with this message.
     Unexpressible(String),
     /// The chapter list was written but these chapters' text was not. The state
-    /// reached is recorded as an ordinary checkpoint, not as the restore.
-    Partial(Vec<String>),
+    /// reached is recorded as an ordinary checkpoint, not as the restore. The nodes it
+    /// took back from other manuscripts (P9b) were taken back all the same.
+    Partial(Vec<String>, Vec<TakenBack>),
     /// The manuscript the version is of is not a live manuscript of the book (phase P,
     /// P9b: in the trash, or gone). Nothing was written; the route answers 409 with
     /// [`MANUSCRIPT_NOT_LIVE`].
@@ -1344,6 +1399,17 @@ pub struct TakenBack {
     pub from_manuscript: String,
     /// That manuscript's title.
     pub from_manuscript_title: String,
+    /// Its children there the version does not hold: they stay in the project, moved
+    /// to the notes root (each with its subtree). Absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moved_to_notes: Vec<NodeRef>,
+}
+
+/// A node, by id and title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeRef {
+    pub node: String,
+    pub title: String,
 }
 
 /// What a restore did beyond bringing the version back.
@@ -1363,7 +1429,7 @@ impl std::fmt::Display for RestoreError {
             RestoreError::Conflict(e) => write!(f, "{e}"),
             RestoreError::Unexpressible(e) => write!(f, "{e}"),
             RestoreError::ManuscriptGone => write!(f, "{MANUSCRIPT_NOT_LIVE}"),
-            RestoreError::Partial(titles) => {
+            RestoreError::Partial(titles, _) => {
                 write!(f, "could not restore the text of: {}", titles.join(", "))
             }
         }
@@ -1456,6 +1522,7 @@ async fn restore_decided(
     // Version nodes now in another manuscript (P9b): taken back. That manuscript's
     // checkpoints around the restore let its own history undo it.
     let tree = &current.view().tree;
+    let version_ids: BTreeSet<&str> = chapters.iter().map(|c| c.id.as_str()).collect();
     let taken_back: Vec<TakenBack> = chapters
         .iter()
         .filter(|c| !c.root)
@@ -1466,7 +1533,17 @@ async fn restore_decided(
             }
             // Its title as readers see it (the project's for the primary, §2.3).
             let other = current.clone().select(Which::Named(from.as_str()));
+            // Its live children the version does not hold: a node brought back from
+            // outside the manuscript comes alone (`restore_manuscript`), they go to the
+            // notes root.
+            let moved_to_notes = tree
+                .children(&c.id)
+                .iter()
+                .filter(|k| tree.is_live(k.as_str()) && !version_ids.contains(k.as_str()))
+                .map(|k| NodeRef { node: k.0.clone(), title: tree.record(k.as_str()).map(|r| r.title.clone()).unwrap_or_default() })
+                .collect();
             Some(TakenBack {
+                moved_to_notes,
                 node: c.id.clone(),
                 title: current.view().title(&c.id).to_string(),
                 from_manuscript_title: other.map(|o| o.read.title()).unwrap_or_default(),
@@ -1860,13 +1937,14 @@ async fn finish_restore(
     }
     // Each manuscript it took nodes back from: what it is now, saying why.
     for other in after.others {
-        let titles: Vec<String> = after
-            .taken_back
-            .iter()
-            .filter(|t| t.from_manuscript == *other)
-            .map(|t| format!("“{}”", t.title))
-            .collect();
-        let what = format!("Restoring “{}” took back {}", after.title, titles.join(", "));
+        let mine: Vec<&TakenBack> = after.taken_back.iter().filter(|t| t.from_manuscript == *other).collect();
+        let titles: Vec<String> = mine.iter().map(|t| format!("“{}”", t.title)).collect();
+        let moved: Vec<String> =
+            mine.iter().flat_map(|t| &t.moved_to_notes).map(|n| format!("“{}”", n.title)).collect();
+        let mut what = format!("Restoring “{}” took back {}", after.title, titles.join(", "));
+        if !moved.is_empty() {
+            what.push_str(&format!(" ({} moved to the notes)", moved.join(", ")));
+        }
         if let Err(e) = record_held(state, book_id, live, Which::Named(other), Trigger::TakenBack(what), &[]).await {
             eprintln!("[history] book:{book_id}: could not record manuscript {other} after a restore: {e}");
             state.checkpoints.mark(book_id);
@@ -1875,7 +1953,7 @@ async fn finish_restore(
     if failed.is_empty() {
         Ok(Restored { taken_back: after.taken_back })
     } else {
-        Err(RestoreError::Partial(failed))
+        Err(RestoreError::Partial(failed, after.taken_back))
     }
 }
 
@@ -1935,8 +2013,11 @@ pub async fn run(state: AppState) {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BootSummary {
     pub books: usize,
-    /// Live manuscripts looked at (a book whose structure cannot be read counts none).
+    /// Manuscripts looked at (live ones, and trashed ones owed a last checkpoint).
+    /// `baselines`, `recorded`, `unchanged` and manuscript `errors` count these.
     pub manuscripts: usize,
+    /// Books with no structure to record (no canonical copy yet, or gone).
+    pub without_structure: usize,
     pub baselines: usize,
     pub recorded: usize,
     pub unchanged: usize,
@@ -1967,9 +2048,9 @@ pub async fn boot_pass(state: &AppState) -> BootSummary {
                 continue;
             }
         };
-        // No structure (or the book is gone): nothing to record, as before P9b.
+        // No structure (or the book is gone): nothing to record.
         if results.is_empty() {
-            s.unchanged += 1;
+            s.without_structure += 1;
         }
         for r in results {
             s.manuscripts += 1;
@@ -1991,8 +2072,8 @@ pub async fn boot_pass(state: &AppState) -> BootSummary {
 pub async fn run_boot(state: AppState) {
     let s = boot_pass(&state).await;
     println!(
-        "[history] {} cut-over book(s), {} manuscript(s): {} baseline(s), {} catch-up checkpoint(s), {} unchanged, {} error(s)",
-        s.books, s.manuscripts, s.baselines, s.recorded, s.unchanged, s.errors
+        "[history] {} cut-over book(s) ({} without a structure yet), {} manuscript(s): {} baseline(s), {} catch-up checkpoint(s), {} unchanged, {} error(s)",
+        s.books, s.without_structure, s.manuscripts, s.baselines, s.recorded, s.unchanged, s.errors
     );
 }
 

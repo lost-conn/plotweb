@@ -82,6 +82,9 @@ fn server_error(msg: &str) -> Reply {
 
 const UNAVAILABLE: &str = "this version is no longer available";
 
+/// A checkpoint listed under one manuscript that records another (P9b).
+pub const OTHER_MANUSCRIPT: &str = "this version is of another manuscript";
+
 /// The manuscript a history request is about (P9b).
 struct Target {
     /// Its root.
@@ -102,12 +105,20 @@ impl Target {
 
 /// Which manuscript `param` names: absent or empty, the primary (the stored one while
 /// it is live, else the first live one); otherwise a manuscript of the book, live or in
-/// the trash. Anything else is a 404. A book with no project (served from `book:`, not
-/// cut over, or a project that cannot be read: logged) has one manuscript, its own id.
+/// the trash. Anything else is a 404. A book with no project (served from `book:`, or
+/// not cut over) has one manuscript, its own id. A project that cannot be read is a 500
+/// (logged), never read as "no such manuscript".
 async fn target(state: &AppState, book_id: &str, param: Option<&str>) -> Result<Target, Reply> {
     let named = param.map(str::trim).filter(|m| !m.is_empty());
     let unknown = || not_found("manuscript not found");
-    let Some(known) = crate::beta_frozen::book_manuscripts(state, book_id).await else {
+    let known = match crate::beta_frozen::book_manuscripts_checked(state, book_id).await {
+        Ok(known) => known,
+        Err(e) => {
+            eprintln!("[history] book:{book_id}: which manuscripts it has: {e}");
+            return Err(server_error("could not read this project's manuscripts"));
+        }
+    };
+    let Some(known) = known else {
         return match named {
             Some(m) if m != book_id => Err(unknown()),
             _ => Ok(Target { root: book_id.to_string(), stored_primary: book_id.to_string(), live: true }),
@@ -141,6 +152,16 @@ async fn checkpoint_snapshot(
         return Err(not_found("version not found"));
     };
     match checkpoint::load_snapshot(state, book_id, &all[pos]).await {
+        // A version that records another manuscript's root, listed here (a row whose
+        // manuscript was lost, e.g. by a schema-shrink rollback, reads as the primary's):
+        // never shown or restored as this one's.
+        Some(snapshot) if snapshot.root.as_ref().is_some_and(|r| *r != target.root) => {
+            eprintln!(
+                "[history] book:{book_id}: {id} records manuscript {:?}, listed under {}",
+                snapshot.root, target.root
+            );
+            Err((StatusCode::CONFLICT, Json(json!({ "error": OTHER_MANUSCRIPT }))))
+        }
         Some(snapshot) => Ok((all, pos, snapshot)),
         None => Err(not_found(UNAVAILABLE)),
     }
@@ -586,10 +607,20 @@ pub async fn restore(
         Err(RestoreError::ManuscriptGone) => {
             (StatusCode::CONFLICT, Json(json!({ "error": checkpoint::MANUSCRIPT_NOT_LIVE })))
         }
+        // Stopped partway: what it took back from other manuscripts was taken all the
+        // same, so the reply says so as a whole restore would.
+        Err(RestoreError::Partial(failed, taken_back)) if !taken_back.is_empty() => {
+            let e = RestoreError::Partial(failed, Vec::new());
+            eprintln!("[history] book:{book_id}: restore of {commit} failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string(), "taken_back": taken_back })),
+            )
+        }
         Err(e) => {
             eprintln!("[history] book:{book_id}: restore of {commit} failed: {e}");
             let msg = match &e {
-                RestoreError::Partial(_) => e.to_string(),
+                RestoreError::Partial(..) => e.to_string(),
                 RestoreError::NoCanonical => "this book has no copy to restore into".into(),
                 RestoreError::Failed(_)
                 | RestoreError::Conflict(_)

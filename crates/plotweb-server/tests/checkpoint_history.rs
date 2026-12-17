@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use common::TestApp;
 use plotweb_crdt::BodyKind;
+use plotweb_common::tree::{self, NodeId};
 use plotweb_server::checkpoint;
 use serde_json::{json, Value};
 
@@ -1086,10 +1087,14 @@ async fn a_trashed_manuscripts_history_lists_and_reads_but_does_not_restore() {
     .await;
     assert!(matches!(refused, Err(checkpoint::RestoreError::ManuscriptGone)), "{refused:?}");
     assert_eq!(body_of(&app, "chapter:t1"), common::paragraph_doc("Tide out at noon."));
-    // And it records nothing while in the trash.
+    // In the trash it records at most one more checkpoint (the first change found),
+    // then nothing until it is restored.
     common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at dusk."));
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at night."));
     assert_eq!(mark_and_flush(&app, &book).await, 0);
-    assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(tide.len(), 3);
     assert_eq!(sections_of(&mut app, &book, &book).await, c);
     // Back from the trash, it can be restored again (and records first what it is now).
     common::edit_project(&app, &book, |p| {
@@ -1162,4 +1167,217 @@ async fn a_one_manuscript_book_reads_the_same_with_or_without_the_parameter() {
     assert_eq!(r.json, json!({ "ok": true }), "the reply is unchanged");
     let r = app.get(&format!("/api/books/{book}/history?manuscript=other")).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+}
+
+// ── P9b review ──────────────────────────────────────────────────────────────
+
+/// A take-back records the other manuscript's version first, edits the debounce has
+/// not recorded included, and names the children it moved to the notes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_back_keeps_the_other_manuscripts_unrecorded_edits_in_its_history() {
+    let (mut app, book, c) = common::salt_road().await;
+    let inland = c[1].clone();
+    mark_and_flush(&app, &book).await;
+    let version = oid(&history_of(&mut app, &book, None).await[0]);
+    // Inland moves to Tidewater and gets a scene there; recorded.
+    common::edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new(inland.as_str()), &NodeId::new("ms2"), 0).unwrap();
+        p.create_at(common::node("g1", "Gulls", Some("node:g1")), &NodeId::new(inland.as_str()), 0).unwrap();
+    });
+    common::write_body(&app, &book, "node:g1", &common::paragraph_doc("Gulls over the road."));
+    assert_eq!(mark_and_flush(&app, &book).await, 2);
+    let tide_before = history_of(&mut app, &book, Some("ms2")).await;
+    // Then edited in Tidewater, not yet recorded.
+    common::write_body(&app, &book, &format!("chapter:{inland}"), &common::paragraph_doc("Inland, unrecorded."));
+    common::write_body(&app, &book, "chapter:t2", &common::paragraph_doc("Flood, unrecorded."));
+
+    let r = app.post(&format!("/api/books/{book}/history/{version}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["taken_back"][0]["node"], json!(inland));
+    assert_eq!(r.json["taken_back"][0]["moved_to_notes"], json!([{ "node": "g1", "title": "Gulls" }]));
+    let (project, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().parent("g1").map(|p| p.as_str()), Some(tree::NOTES_ROOT));
+    assert_eq!(body_of(&app, "node:g1"), common::paragraph_doc("Gulls over the road."));
+
+    // Tidewater: its version before the take-back (with the unrecorded edits), then
+    // the take-back, naming the scene moved to the notes.
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(tide.len(), tide_before.len() + 2, "{tide:?}");
+    assert_eq!(messages(&tide)[0], "Restoring “The Salt Road” took back “Inland” (“Gulls” moved to the notes)");
+    let before = oid(&tide[1]);
+    for (id, text) in [(inland.as_str(), "Inland, unrecorded."), ("t2", "Flood, unrecorded.")] {
+        let r = app.get(&format!("/api/books/{book}/history/{before}/chapters/{id}?manuscript=ms2")).await;
+        assert_eq!(r.status, StatusCode::OK, "{id}: {}", r.json);
+        assert_eq!(r.json["content"], json!(common::paragraph_doc(text)), "{id}");
+    }
+    // Restoring it undoes everything in Tidewater, Gulls included.
+    let r = app.post(&format!("/api/books/{book}/history/{before}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, [inland.as_str(), "g1", "t1", "s1", "t2"]);
+    assert_eq!(body_of(&app, &format!("chapter:{inland}")), common::paragraph_doc("Inland, unrecorded."));
+}
+
+/// Insert a checkpoint row as a build from before P9b wrote it (no `manuscript_id`),
+/// pointing at `snapshot`.
+async fn insert_pre_p9b_row(app: &TestApp, book: &str, snapshot: &str, label: &str) {
+    let fields = plotweb_server::rhype::Fields::new()
+        .str("uuid", &uuid::Uuid::new_v4().to_string())
+        .str("book_id", book)
+        .str("at", "2000-01-01 00:00:00")
+        .str("label", label)
+        .str("kind", "edit")
+        .str("snapshot", snapshot);
+    app.state().rhype.create(format!("Checkpoint.create({})", fields.render())).await.expect("insert");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_from_before_p9b_is_the_stored_primarys_only() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let rows = checkpoint::list(app.state(), &book).await;
+    let primary = rows.iter().find(|r| r.manuscript == book).unwrap();
+    insert_pre_p9b_row(&app, &book, &primary.snapshot, "Before P9b").await;
+    let salt = history_of(&mut app, &book, None).await;
+    assert_eq!(messages(&salt), ["Added “Harbour”; Added “Inland”", "Before P9b"]);
+    assert!(!messages(&history_of(&mut app, &book, Some("ms2")).await).contains(&"Before P9b".to_string()));
+    let old = oid(&salt[1]);
+    let r = app.get(&format!("/api/books/{book}/history/{old}/chapters")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/history/{old}/chapters?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    let _ = c;
+}
+
+/// A row listed under one manuscript whose snapshot records another (what a
+/// schema-shrink rollback leaves of a second manuscript's history) is never shown or
+/// restored as the one it is listed under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_of_another_manuscript_listed_under_the_primary_is_refused() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let rows = checkpoint::list(app.state(), &book).await;
+    let tide = rows.iter().find(|r| r.manuscript == "ms2").unwrap();
+    insert_pre_p9b_row(&app, &book, &tide.snapshot, "Lost its manuscript").await;
+    let salt = history_of(&mut app, &book, None).await;
+    let wrong = oid(salt.iter().find(|e| e["message"] == "Lost its manuscript").expect("listed as the primary's"));
+    let before = checkpoint::list(app.state(), &book).await.len();
+    for uri in [
+        format!("/api/books/{book}/history/{wrong}/chapters"),
+        format!("/api/books/{book}/history/{wrong}/diff"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{uri}: {}", r.json);
+    }
+    let r = app.post(&format!("/api/books/{book}/history/{wrong}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert_eq!(sections_of(&mut app, &book, &book).await, c, "nothing written");
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, ["t1", "s1", "t2"]);
+    assert_eq!(checkpoint::list(app.state(), &book).await.len(), before, "nothing recorded");
+}
+
+/// The git archive is the stored primary's history; another manuscript has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_git_archive_is_the_primarys_only() {
+    let mut app = TestApp::new().await;
+    let (book, _ch) = book_with_chapter(&mut app, "from the git era").await;
+    app.flag_projects(&book);
+    app.boot_projects().await;
+    common::edit_project(&app, &book, |p| {
+        let meta = tree::ManuscriptMeta::default();
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&tree::PosKey::first()))
+            .unwrap();
+        p.create_at(common::node("t1", "Low water", Some("chapter:t1")), &NodeId::new("ms2"), 0).unwrap();
+    });
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at dawn."));
+    // No checkpoints yet: the primary's history is the git log, Tidewater's is empty.
+    let git_log = history(&mut app, &book).await;
+    assert!(!git_log.is_empty() && checkpoints(&git_log).is_empty(), "{git_log:?}");
+    let r = app.get(&format!("/api/books/{book}/history?manuscript=ms2")).await;
+    assert_eq!(r.json, json!([]));
+    let git_oid = oid(&git_log[0]);
+
+    assert_eq!(mark_and_flush(&app, &book).await, 2);
+    let primary = history(&mut app, &book).await;
+    assert!(primary.iter().any(|e| e["archived"] == true), "{primary:?}");
+    let r = app.get(&format!("/api/books/{book}/history?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let tide = r.json.as_array().unwrap();
+    assert_eq!(tide.len(), 1, "its checkpoint only: {tide:?}");
+    assert_eq!(tide[0]["archived"], false);
+    let r = app.get(&format!("/api/books/{book}/history?manuscript=ms2&archived=true")).await;
+    assert_eq!(r.json, json!([]));
+    for uri in [
+        format!("/api/books/{book}/history/{git_oid}/chapters?manuscript=ms2"),
+        format!("/api/books/{book}/history/{git_oid}/diff?manuscript=ms2"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.json);
+    }
+    let r = app.get(&format!("/api/books/{book}/history/{git_oid}/chapters")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}
+
+/// Trashing the primary makes another manuscript the one surfaces show first; its
+/// history must not see that as a rename, nor restoring the primary as another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trashing_and_restoring_the_primary_records_nothing_in_another_manuscript() {
+    let (mut app, book, _) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    common::edit_project(&app, &book, |p| {
+        p.delete_subtree(&NodeId::new(book.as_str())).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 0);
+    assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
+    // No parameter now reads Tidewater, the first live manuscript.
+    assert_eq!(history_of(&mut app, &book, None).await, tide);
+    common::edit_project(&app, &book, |p| {
+        p.restore(&NodeId::new(book.as_str())).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 0);
+    assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
+}
+
+/// A manuscript deleted inside the debounce still gets its last edits into its
+/// history: one checkpoint, then nothing while it is in the trash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manuscript_deleted_inside_the_debounce_records_its_last_edits_once() {
+    let (mut app, book, _) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at noon."));
+    common::edit_project(&app, &book, |p| {
+        p.delete_subtree(&NodeId::new("ms2")).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 1, "its last edits");
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(messages(&tide)[0], "Edited “Low water”");
+    let r = app.get(&format!("/api/books/{book}/history/{}/chapters/t1?manuscript=ms2", oid(&tide[0]))).await;
+    assert_eq!(r.json["content"], json!(common::paragraph_doc("Tide out at noon.")));
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at dusk."));
+    assert_eq!(mark_and_flush(&app, &book).await, 0, "nothing more while in the trash");
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.recorded, s.baselines), (0, 0), "{s:?}");
+    // Restored: recorded again as it changes.
+    common::edit_project(&app, &book, |p| {
+        p.restore(&NodeId::new("ms2")).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+}
+
+/// An unreadable project is a 500 on the history routes, never "no such manuscript".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_project_is_a_server_error_not_an_unknown_manuscript() {
+    let (mut app, book, _) = common::salt_road().await;
+    let doc = plotweb_server::projects::doc_id(&book);
+    let manifest = plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc}/manifest")).unwrap().unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let key = match manifest["generation"].as_str() {
+        Some(generation) => format!("{doc}/{generation}/snapshot"),
+        None => format!("{doc}/snapshot"),
+    };
+    plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not an automerge document").unwrap();
+    for uri in [format!("/api/books/{book}/history?manuscript=ms2"), format!("/api/books/{book}/history")] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {}", r.json);
+    }
 }
