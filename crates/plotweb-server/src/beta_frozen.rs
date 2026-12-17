@@ -262,22 +262,92 @@ pub enum LinkRoot {
 ///
 /// Fails closed: when the book's tree cannot be read (logged), only the book's own id
 /// is let through (a book with no tree has no other manuscript), and its reads report
-/// the error.
+/// the error. Asked on every beta request (images and socket keepalives too), so it
+/// reads only the project's stored primary and live manuscripts, once per write of the
+/// project ([`book_manuscripts`]).
 pub async fn link_root(state: &AppState, book_id: &str, field: &str, pinned: bool) -> LinkRoot {
     let field = field.trim();
-    let Some(read) = crate::manuscript::read(state, book_id).await else {
+    let Some(known) = book_manuscripts(state, book_id).await else {
         let root = if field.is_empty() { book_id } else { field };
         return if pinned || root == book_id { LinkRoot::Reads(root.to_string()) } else { LinkRoot::Paused };
     };
     let root = match field {
-        "" => read.stored_primary.as_ref().map_or(book_id, |p| p.as_str()).to_string(),
+        "" => known.stored_primary.clone().unwrap_or_else(|| book_id.to_string()),
         named => named.to_string(),
     };
-    if pinned || read.select(Which::Named(&root)).is_some() {
+    if pinned || known.live.iter().any(|m| *m == root) {
         LinkRoot::Reads(root)
     } else {
         LinkRoot::Paused
     }
+}
+
+/// What a link check needs of a project ([`link_root`]).
+#[derive(Debug, Clone)]
+struct Manuscripts {
+    /// `meta.primary` as stored, live or not.
+    stored_primary: Option<String>,
+    /// Its live manuscripts' roots.
+    live: Vec<String>,
+}
+
+/// The last [`Manuscripts`] read per project, with the project's write count then
+/// ([`crate::sync::project_writes`]): a project that has not moved is not read again.
+static MANUSCRIPTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Manuscripts)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A project-backed book's [`Manuscripts`]; `None` for a book with no project (served
+/// from `book:`, not cut over: one manuscript, its own id) and, logged, for one whose
+/// project cannot be read (fails closed in [`link_root`]).
+async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
+    if !state.cutover.is_cut_over(book_id) {
+        return None;
+    }
+    match crate::projects::ensure(state, book_id).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            eprintln!("[beta] book {book_id}: which document is live: {e}");
+            return None;
+        }
+    }
+    let doc = crate::projects::doc_id(book_id);
+    // Counted before reading: a write landing meanwhile only makes the next ask read again.
+    let writes = crate::sync::project_writes(&doc);
+    if let Some((at, known)) = MANUSCRIPTS.lock().ok().and_then(|m| m.get(&doc).cloned())
+        && at == writes
+    {
+        return Some(known);
+    }
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let read = tokio::task::spawn_blocking(move || crate::projects::load_blocking(&crdt_dir, &book)).await;
+    let project = match read {
+        Ok(Ok(Some((project, _)))) => project,
+        Ok(Ok(None)) => return None,
+        Ok(Err(e)) => {
+            eprintln!("[beta] book {book_id}: {e}");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("[beta] book {book_id}: read worker failed: {e}");
+            return None;
+        }
+    };
+    let tree = project.tree();
+    let known = Manuscripts {
+        stored_primary: project.meta().primary.map(|p| p.0),
+        live: tree
+            .manuscripts()
+            .iter()
+            .filter(|m| tree.is_live(m.as_str()))
+            .map(|m| m.0.clone())
+            .collect(),
+    };
+    if let Ok(mut m) = MANUSCRIPTS.lock() {
+        m.insert(doc, (writes, known.clone()));
+    }
+    Some(known)
 }
 
 /// The manuscript a link made now with none named reads: the one the author's own

@@ -64,9 +64,6 @@ async fn export(app: &mut TestApp, book: &str, query: &str) -> Vec<u8> {
     bytes
 }
 
-/// The entries of a zip, by name, leaving out those that hold a generation date or a
-/// random identifier (DOCX `docProps/core.xml`, EPUB `content.opf`); the EPUB contents
-/// (`toc.ncx`) is kept from its `<navMap>` on.
 /// `text` with every `w14:paraId="…"` value emptied.
 fn without_para_ids(text: &str) -> String {
     const ATTR: &str = "w14:paraId=\"";
@@ -81,6 +78,9 @@ fn without_para_ids(text: &str) -> String {
     out
 }
 
+/// The entries of a zip, by name, leaving out those that hold a generation date or a
+/// random identifier (DOCX `docProps/core.xml`, EPUB `content.opf`); the EPUB contents
+/// (`toc.ncx`) is kept from its `<navMap>` on, and DOCX paragraph ids are emptied.
 fn zip_entries(bytes: &[u8]) -> Vec<(String, String)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
     let mut out = Vec::new();

@@ -643,3 +643,66 @@ async fn an_import_into_a_manuscript_trashed_under_it_is_refused_in_the_lock_and
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
     assert!(project.tree().live_nodes().all(|n| !["Late", "Later"].contains(&n.record.title.as_str())));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_threads_events_follow_its_link_not_where_its_scene_went() {
+    use plotweb_server::ws::reader_channel;
+    let (mut app, book, c) = salt_road().await;
+    let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
+    make_old(&app, &old).await;
+    let state = app.state().clone();
+    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
+    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let kinds = |v: Vec<Value>| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let post = |chapter: &str| json!({ "chapter_id": chapter, "selected_text": "x", "context_block": "x", "comment": "Hm." });
+
+    // Mara's thread on Low water (Tidewater); the old link's on Harbour (The Salt Road).
+    let r = app.post(&format!("/api/beta/{mara}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let tide_fb = r.json["id"].as_str().unwrap().to_string();
+    let r = app.post(&format!("/api/beta/{old}/feedback"), &post(&c[0])).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let salt_fb = r.json["id"].as_str().unwrap().to_string();
+    assert_eq!(kinds(heard(&mut tide)), ["NewFeedback"]);
+    assert_eq!(kinds(heard(&mut salt)), ["NewFeedback"]);
+
+    // Each scene moved into the other manuscript: every event stays with its thread.
+    edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new("t1"), &NodeId::new(book.as_str()), 0).unwrap();
+        p.move_to(&NodeId::new(c[0].as_str()), &NodeId::new("ms2"), 0).unwrap();
+    });
+    thread_events(&mut app, &book, &tide_fb, Some(&mara)).await;
+    assert_eq!(kinds(heard(&mut tide)), ["NewReply", "NewReply", "FeedbackResolved"], "Mara's thread, after its move");
+    assert_eq!(heard(&mut salt), Vec::<Value>::new(), "never The Salt Road's readers");
+    thread_events(&mut app, &book, &salt_fb, None).await;
+    assert_eq!(kinds(heard(&mut salt)), ["NewReply", "FeedbackResolved"], "the old link's thread, after its move");
+    assert_eq!(heard(&mut tide), Vec::<Value>::new(), "never Tidewater's readers");
+
+    // Moved to the notes: still its readers', to the end.
+    edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new("t1"), &NodeId::notes_root(), 0).unwrap();
+    });
+    thread_events(&mut app, &book, &tide_fb, Some(&mara)).await;
+    let r = app.delete(&format!("/api/books/{book}/feedback/{tide_fb}")).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    assert_eq!(
+        kinds(heard(&mut tide)),
+        ["NewReply", "NewReply", "FeedbackResolved", "FeedbackDeleted"],
+        "Mara's thread, in the notes"
+    );
+    assert_eq!(heard(&mut salt), Vec::<Value>::new());
+}
+
+/// The author's reply, the reader's (through `token`) and a resolve, on thread `fb`.
+async fn thread_events(app: &mut TestApp, book: &str, fb: &str, token: Option<&str>) {
+    let r = app.post(&format!("/api/books/{book}/feedback/{fb}/replies"), &json!({ "content": "Author." })).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    if let Some(token) = token {
+        let r = app.post(&format!("/api/beta/{token}/feedback/{fb}/replies"), &json!({ "content": "Me." })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    let r = app.put(&format!("/api/books/{book}/feedback/{fb}/resolve"), &json!({})).await;
+    assert!(r.status.is_success(), "{}", r.json);
+}

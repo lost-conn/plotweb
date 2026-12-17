@@ -530,12 +530,17 @@ async fn a_review_comment_needs_a_real_quote_and_reaches_the_author() {
     let (book, ch) = book_with_prose(&mut app, "Reviewed").await;
     let token = mint(&mut app, "Claude Code", Value::Null).await;
 
-    // Author's rail listens on the author channel; readers on the book's.
+    // Author's rail listens on the author channel and the book's; readers on their
+    // manuscript's (P9a), here the book's one.
     let mut author_rx = app
         .state()
         .broadcaster
         .subscribe(&plotweb_server::ws::author_channel(&book));
     let mut shared_rx = app.state().broadcaster.subscribe(&book);
+    let mut readers_rx = app
+        .state()
+        .broadcaster
+        .subscribe(&plotweb_server::ws::reader_channel(&book, &book));
 
     // Made up: refused, nothing stored.
     let msg = call_err(
@@ -583,7 +588,8 @@ async fn a_review_comment_needs_a_real_quote_and_reaches_the_author() {
     let msg: Value = serde_json::from_str(&author_rx.try_recv().expect("author told")).unwrap();
     assert_eq!(msg["type"], "NewFeedback");
     assert_eq!(msg["source"], "agent");
-    assert!(shared_rx.try_recv().is_err(), "readers' channel must not hear it");
+    assert!(shared_rx.try_recv().is_err(), "the book's shared channel must not hear it");
+    assert!(readers_rx.try_recv().is_err(), "readers' channel must not hear it");
 
     // A quote spanning two paragraphs anchors to where it starts, as the rail does.
     let r = call_ok(
