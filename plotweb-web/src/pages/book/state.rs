@@ -369,6 +369,10 @@ pub(super) struct BookState {
     pub status_new_text: Signal<String>,
     /// Why the status list editor's last write was not made.
     pub status_error: Signal<Option<String>>,
+    /// A status name being typed and not yet saved (key, text): every edit of the list
+    /// saves it first, so a click on ↑ ↓ ✕ (rinch fires it on press, before the field's
+    /// blur) never loses it.
+    pub status_pending: Signal<Option<(String, String)>>,
     /// The timeline's open "+N" list (P8d): the key of the target it belongs to.
     pub timeline_more: Signal<Option<String>>,
 
@@ -552,6 +556,7 @@ impl BookState {
             ms_filter_open: Signal::new(false),
             status_new_text: Signal::new(String::new()),
             status_error: Signal::new(None),
+            status_pending: Signal::new(None),
             timeline_more: Signal::new(None),
 
             show_book_settings_modal: Signal::new(false),

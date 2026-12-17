@@ -233,19 +233,39 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 
 /// Write the list after `edit`, if it changes anything. A refusal (none is expected:
 /// the edits keep the list's rule) is said under the list.
-fn edit_statuses(state: BookState, store: AppStore, edit: model::ListEdit) {
-    let list = store.binder.with(|b| b.as_ref().map(|v| v.statuses.clone())).unwrap_or_default();
-    let Some(next) = model::edit_list(&list, edit) else { return };
-    write_statuses(state, next);
+/// Make `edit` on the list as the device's copy holds it now, a name still being typed
+/// (`status_pending`) saved first, in the same write. A refusal (none is expected: the
+/// edits keep the list's rule) is said under the list.
+fn edit_statuses(state: BookState, _store: AppStore, edit: model::ListEdit) {
+    let pending = state.status_pending.get();
+    state.status_pending.set(None);
+    change_list(state, move |list| {
+        let mut next = list.to_vec();
+        if let Some((key, label)) = pending
+            && let Some(renamed) = model::edit_list(&next, model::ListEdit::Rename { key, label })
+        {
+            next = renamed;
+        }
+        model::edit_list(&next, edit).unwrap_or(next)
+    });
 }
 
-fn write_statuses(state: BookState, next: Vec<plotweb_common::tree::cards::Status>) {
-    if let Err(why) = plotweb_common::tree::cards::check_status_list(&next) {
-        state.status_error.set(Some(why.to_string()));
-        return;
-    }
-    let ok = crate::local_project::set_statuses(&state.bid_signal.get(), &next);
-    state.status_error.set((!ok).then(|| "The list was not saved.".to_string()));
+fn change_list(
+    state: BookState,
+    change: impl FnOnce(&[plotweb_common::tree::cards::Status]) -> Vec<plotweb_common::tree::cards::Status>,
+) {
+    let mut why = None;
+    let ok = crate::local_project::change_statuses(&state.bid_signal.get(), |list| {
+        let next = change(list);
+        match plotweb_common::tree::cards::check_status_list(&next) {
+            Ok(()) => next,
+            Err(e) => {
+                why = Some(e.to_string());
+                list.to_vec()
+            }
+        }
+    });
+    state.status_error.set(why.or_else(|| (!ok).then(|| "The list was not saved.".to_string())));
 }
 
 fn add_status(state: BookState, store: AppStore) {
@@ -306,10 +326,8 @@ fn render_stray(__scope: &mut RenderScope, state: BookState, store: AppStore, ke
     let aria = format!("Add {key} back to the list");
     let shown = key.clone();
     let add = move || {
-        let list = store.binder.with(|b| b.as_ref().map(|v| v.statuses.clone())).unwrap_or_default();
-        if let Some(next) = model::add_back(&list, &key) {
-            write_statuses(state, next);
-        }
+        let key = key.clone();
+        change_list(state, move |list| model::add_back(list, &key).unwrap_or_else(|| list.to_vec()));
     };
     rsx! {
         span { class: "mv-stray-in",
@@ -336,7 +354,8 @@ fn scenes_phrase(n: usize) -> String {
 /// status's colour is its place: first dim, last teal), each renamed in place, moved up
 /// or down, or removed; a field to add one; and the keys scenes still hold that the list
 /// no longer has, each with **Add back**. Written whole to `meta.statuses` on this
-/// device's copy (`local_project::set_statuses`). A rename shows on every scene at once
+/// device's copy (`local_project::change_statuses`, each edit made on the list as the
+/// copy holds it at that moment, a name still being typed saved first). A rename shows on every scene at once
 /// (scenes hold the key); a removed status shows its key on the scenes that keep it.
 fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let BookState { status_new_text, status_error, .. } = state;
@@ -422,6 +441,7 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                 maxlength: "80",
                 value: {move || if editing.get() { draft.get() } else { saved(store, &k.get()) }},
                 oninput: move |v: String| {
+                    state.status_pending.set(Some((k.get(), v.clone())));
                     draft.set(v);
                     editing.set(true);
                 },
@@ -432,6 +452,7 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                     }
                     if e.key == "Escape" && editing.get() {
                         editing.set(false);
+                        state.status_pending.set(None);
                         return true;
                     }
                     false

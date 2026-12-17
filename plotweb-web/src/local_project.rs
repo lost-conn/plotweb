@@ -835,12 +835,22 @@ pub(crate) fn set_card(book_id: &str, id: &str, patch: plotweb_crdt::project::ca
     edit(book_id, |p| plotweb_crdt::project::card::set(p, id, patch)).is_some()
 }
 
-/// Store `list` as the project's status list (P8d): one
-/// `plotweb_crdt::project::card::set_statuses` in one native change on this device's
-/// copy, synced as `project:` (no REST write). The list editor's only write. A list the
-/// op refuses (a key empty, too long or there twice) writes nothing.
-pub(crate) fn set_statuses(book_id: &str, list: &[plotweb_common::tree::cards::Status]) -> bool {
-    edit(book_id, |p| plotweb_crdt::project::card::set_statuses(p, list)).is_some()
+/// The project's status list (P8d) as `change` leaves the list this device's copy holds
+/// **now** (read in the same change, never from a rendered snapshot that may be a write
+/// behind): one `plotweb_crdt::project::card::set_statuses` in one native change, synced
+/// as `project:` (no REST write), made only if it changes anything. The list editor's
+/// only write. `false` only when a write was refused (a key empty, too long or there
+/// twice writes nothing).
+pub(crate) fn change_statuses(
+    book_id: &str,
+    change: impl FnOnce(&[plotweb_common::tree::cards::Status]) -> Vec<plotweb_common::tree::cards::Status>,
+) -> bool {
+    edit(book_id, |p| {
+        let list = p.statuses();
+        let next = change(&list);
+        if next == list { Ok(()) } else { plotweb_crdt::project::card::set_statuses(p, &next) }
+    })
+    .is_some()
 }
 
 /// A new entity note titled `title` at the end of the notes (as `$` makes one), named
