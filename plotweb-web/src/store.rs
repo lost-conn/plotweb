@@ -159,8 +159,10 @@ pub enum Route {
     Project(String),
     Reader(String),
     /// Author "preview as reader" for a book (by book_id), using the improved
-    /// paginated reader without feedback/progress persistence.
-    ReaderPreview(String),
+    /// paginated reader without feedback/progress persistence. The second field names the
+    /// manuscript (phase P, P9c; `/preview/{book}/{manuscript}`), only for a project with
+    /// several: `None` is the primary, the path as it always was.
+    ReaderPreview(String, Option<String>),
     ThemePreview,
     /// Phase-0 dev spike: the rinch-editor-view rich-text editor (`/editor-spike`).
     EditorSpike,
@@ -173,7 +175,7 @@ impl Route {
     /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
     /// not ([`crate::router::guard`]).
     pub fn needs_account(&self) -> bool {
-        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(_))
+        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(..))
     }
 
     pub fn to_path(&self) -> String {
@@ -186,7 +188,8 @@ impl Route {
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
             Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
-            Route::ReaderPreview(book_id) => format!("/preview/{}", book_id),
+            Route::ReaderPreview(book_id, None) => format!("/preview/{}", book_id),
+            Route::ReaderPreview(book_id, Some(ms)) => format!("/preview/{book_id}/{ms}"),
             Route::ThemePreview => "/theme".into(),
             Route::EditorSpike => "/editor-spike".into(),
             Route::OpfsSpike => "/opfs-spike".into(),
@@ -232,11 +235,14 @@ impl Route {
                 }
             }
             _ if path.starts_with("/preview/") => {
-                let id = &path[9..];
+                let (id, ms) = match path[9..].split_once('/') {
+                    Some((id, ms)) => (id, Some(ms.to_string()).filter(|m| !m.is_empty() && !m.contains('/'))),
+                    None => (&path[9..], None),
+                };
                 if id.is_empty() {
                     Route::Dashboard
                 } else {
-                    Route::ReaderPreview(id.to_string())
+                    Route::ReaderPreview(id.to_string(), ms)
                 }
             }
             _ => Route::Dashboard,
@@ -258,5 +264,15 @@ mod route_paths {
         assert_eq!(Route::from_path(&format!("/book/{id}")), Route::Project(id.into()));
         assert_eq!(Route::from_path("/project/"), Route::Dashboard);
         assert_eq!(Route::from_path("/book/"), Route::Dashboard);
+    }
+
+    #[test]
+    fn a_preview_names_its_manuscript_only_when_given_one() {
+        let id = "0b5c47aa-1f3a-4b33-9c00-000000000001";
+        assert_eq!(Route::ReaderPreview(id.into(), None).to_path(), format!("/preview/{id}"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}")), Route::ReaderPreview(id.into(), None));
+        assert_eq!(Route::ReaderPreview(id.into(), Some("ms2".into())).to_path(), format!("/preview/{id}/ms2"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2")), Route::ReaderPreview(id.into(), Some("ms2".into())));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/")), Route::ReaderPreview(id.into(), None));
     }
 }

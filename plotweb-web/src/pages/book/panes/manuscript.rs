@@ -16,9 +16,10 @@ use crate::store::AppStore;
 use super::super::BookPane;
 use super::super::state::BookState;
 
-/// The open manuscript: the first (every project has one until P9).
-fn manuscript(store: AppStore) -> Option<(String, plotweb_common::tree::ManuscriptMeta)> {
-    store.binder.get().and_then(|v| v.manuscripts.first().cloned())
+/// The open manuscript (P9c, §5.1: `open_ms`) with its settings.
+fn manuscript(state: BookState, store: AppStore) -> Option<(String, plotweb_common::tree::ManuscriptMeta)> {
+    let root = super::super::open_ms::current(state, store)?;
+    store.binder.with(|v| v.as_ref().and_then(|v| v.meta_of(&root).cloned()).map(|meta| (root, meta)))
 }
 
 fn stack_text(levels: &[String]) -> String {
@@ -36,48 +37,49 @@ pub(in crate::pages::book) fn parse_stack(text: &str) -> Vec<String> {
 pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let BookState { active_pane, binder_levels_text, .. } = state;
     let title = move || {
-        manuscript(store)
+        manuscript(state, store)
             .and_then(|(id, _)| store.binder.get().and_then(|v| v.row(&id).map(|r| r.title.clone())))
             .unwrap_or_default()
     };
+    // Its own words (P9c): never every manuscript's summed.
     let words = move || {
+        let root = manuscript(state, store).map(|(root, _)| root).unwrap_or_default();
         store
             .binder
             .get()
-            .map(|v| binder_model::words_of(&v.included_bodies, &store.word_counts.get()))
+            .map(|v| binder_model::words_of(v.included_bodies(&root), &store.word_counts.get()))
             .unwrap_or(0)
     };
     let counts = move || {
-        let Some(view) = store.binder.get() else { return String::new() };
-        let Some((root, meta)) = view.manuscripts.first().cloned() else { return String::new() };
+        let Some((root, meta)) = manuscript(state, store) else { return String::new() };
         crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
             binder_model_counts(&p.tree(), &root, &meta)
         })
         .unwrap_or_default()
     };
-    let levels = move || manuscript(store).map(|(_, m)| m.levels).unwrap_or_default();
-    let numbering = move || manuscript(store).map(|(_, m)| m.numbering).unwrap_or_default();
+    let levels = move || manuscript(state, store).map(|(_, m)| m.levels).unwrap_or_default();
+    let numbering = move || manuscript(state, store).map(|(_, m)| m.numbering).unwrap_or_default();
     let set_numbering = move |n: Numbering| {
-        if let Some((root, _)) = manuscript(store) {
+        if let Some((root, _)) = manuscript(state, store) {
             crate::local_project::binder_set_numbering(&state.bid_signal.get(), &root, n);
         }
     };
-    let page_level = move || manuscript(store).map_or(1, |(_, m)| m.page_level());
+    let page_level = move || manuscript(state, store).map_or(1, |(_, m)| m.page_level());
     let set_page_level = move |level: &str| {
-        if let Some((root, _)) = manuscript(store) {
+        if let Some((root, _)) = manuscript(state, store) {
             crate::local_project::binder_set_page_level(&state.bid_signal.get(), &root, level);
         }
     };
-    let show_titles = move || manuscript(store).is_some_and(|(_, m)| m.show_titles);
+    let show_titles = move || manuscript(state, store).is_some_and(|(_, m)| m.show_titles);
     let toggle_titles = move || {
-        if let Some((root, meta)) = manuscript(store) {
+        if let Some((root, meta)) = manuscript(state, store) {
             crate::local_project::binder_set_show_titles(&state.bid_signal.get(), &root, !meta.show_titles);
         }
     };
     let below = move || titles_below(&levels(), page_level());
     let save_levels = move || {
         let wanted = parse_stack(&binder_levels_text.get());
-        if let Some((root, _)) = manuscript(store)
+        if let Some((root, _)) = manuscript(state, store)
             && !wanted.is_empty()
             && crate::local_project::binder_set_levels(&state.bid_signal.get(), &root, &wanted)
         {
@@ -87,8 +89,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
     // The outline (P8b, §1.2): headings for what holds others, cards for the rest.
     // Under the manuscript filter (P8d, §5): matches, and the headings on their way.
     let outline = Memo::new(move || {
-        let Some(root) = store.binder.with(|v| v.as_ref().and_then(|v| v.manuscripts.first().map(|(m, _)| m.clone())))
-        else {
+        let Some(root) = super::super::open_ms::current(state, store) else {
             return Vec::new();
         };
         let rows = super::super::ms_filter::current(state, store);
@@ -97,7 +98,13 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             .unwrap_or_default()
     });
     let filtering = move || super::super::ms_filter::active(state, store);
-    let beyond = move || store.binder.get().is_some_and(|v| v.rows.iter().any(|r| r.beyond_stack));
+    // Only the open manuscript's rows (P9c): another's stack is its own business.
+    let beyond = move || {
+        let root = super::super::open_ms::current(state, store).unwrap_or_default();
+        store.binder.get().is_some_and(|v| {
+            v.rows.iter().any(|r| r.beyond_stack && r.area == binder_model::Area::Manuscript(root.clone()))
+        })
+    };
     rsx! {
         div {
             class: "book-main-scroll",

@@ -117,7 +117,8 @@ pub(super) fn open_import(state: BookState) {
 
 /// Open the export sheet with the whole manuscript chosen.
 pub(super) fn open_export(state: BookState, store: AppStore) {
-    let all = crate::local_book::export_choices(&state.bid_signal.get(), &store.chapters.get())
+    let root = super::open_ms::current(state, store);
+    let all = crate::local_book::export_choices(&state.bid_signal.get(), &store.chapters.get(), root.as_deref())
         .into_iter()
         .map(|c| c.id)
         .collect();
@@ -232,8 +233,10 @@ where
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
                         let bid_hist = bid.clone();
+                        // Onto the manuscript whose versions these are (P9c).
+                        let ms = history.ms.get();
                         api::post::<_, serde_json::Value>(
-                            &format!("/api/books/{}/history/{}/restore", bid, oid),
+                            &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
                             move |result| {
                                 if !state.live() {
@@ -245,6 +248,13 @@ where
                                     return;
                                 }
                                 show_restore_confirm.set(None);
+                                // A version that took back a node from another manuscript
+                                // says so (P9b's `taken_back`).
+                                if let Ok(reply) = &result
+                                    && let Some(text) = taken_back_text(reply)
+                                {
+                                    super::binder::toast(state, text, None);
+                                }
                                 crate::local_book::pull_soon(&bid_book);
                                 // Refresh book data
                                 api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
@@ -257,7 +267,14 @@ where
                                     // A project's list is its included sections, nested
                                     // ones too (`/chapters` is only the top level, and
                                     // taking it would leave Find blind to nested text).
-                                    let list = if project { "sections" } else { "chapters" };
+                                    // Every manuscript's, when there are several (P9c: a
+                                    // version can take a node back from another).
+                                    let several = store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+                                    let list = match (project, several) {
+                                        (true, true) => "sections?manuscript=all",
+                                        (true, false) => "sections",
+                                        _ => "chapters",
+                                    };
                                     if project {
                                         crate::local_book::refresh_word_counts(&bid_ch, store);
                                     }
@@ -281,7 +298,7 @@ where
                                             crate::local_book::pull_soon(&bid_rest);
                                         }
                                         // Refresh history
-                                        history.reload(&bid_hist);
+                                        history.reload(&bid_hist, ms.clone());
                                         history_preview_commit.set(None);
                                         history_preview_chapters.set(Vec::new());
                                         history_preview_content.set(None);
@@ -505,10 +522,11 @@ where
                                         import_error.set(None);
                                         import_file.set(Some(file.clone()));
                                         let bid = bid_signal.get();
+                                        let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '?');
                                         let input_remove = input_clone.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match api::upload_file::<ImportPreviewResponse>(
-                                                &format!("/api/books/{}/import/preview", bid),
+                                                &format!("/api/books/{}/import/preview{ms}", bid),
                                                 &file,
                                             ).await {
                                                 Ok(resp) => {
@@ -599,9 +617,11 @@ where
                                     None => return,
                                 };
                                 import_loading.set(true);
+                                // Into the open manuscript (P9c), named only when there are several.
+                                let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '?');
                                 wasm_bindgen_futures::spawn_local(async move {
                                     match api::upload_file::<Vec<Chapter>>(
-                                        &format!("/api/books/{}/import/confirm", bid),
+                                        &format!("/api/books/{}/import/confirm{ms}", bid),
                                         &file,
                                     ).await {
                                         Ok(new_chapters) => {
@@ -686,8 +706,9 @@ where
                             size: "xs",
                             variant: "subtle",
                             onclick: move || {
+                                let root = super::open_ms::current(state, store);
                                 let all: std::collections::HashSet<String> =
-                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get())
+                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get(), root.as_deref())
                                         .iter()
                                         .map(|c| c.id.clone())
                                         .collect();
@@ -708,7 +729,8 @@ where
                     style: "max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;",
                     // Its top-level sections: a nested scene goes
                     // with its chapter (the server's export selects by part).
-                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get()) {
+                    // Only the open manuscript's (P9c): the server exports one manuscript.
+                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get(), super::open_ms::current(state, store).as_deref()) {
                         Checkbox {
                             key: ch.id.clone(),
                             label: ch.title.clone(),
@@ -756,19 +778,26 @@ where
                             }
                             let bid = bid_signal.get();
                             let fmt = export_format.get();
-                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get());
+                            let root = super::open_ms::current(state, store);
+                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get(), root.as_deref());
                             let total = offered.len();
+                            // Named only when the project has several (P9c, §5.3).
+                            let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '&');
                             // Whole book → omit the chapters param entirely.
-                            let url = if sel.len() >= total {
-                                format!("/api/books/{}/export?format={}", bid, fmt)
+                            let url = if sel.len() >= total && offered.iter().all(|c| sel.contains(&c.id)) {
+                                format!("/api/books/{}/export?format={}{ms}", bid, fmt)
                             } else {
                                 let ids: Vec<String> = offered
                                     .iter()
                                     .filter(|c| sel.contains(&c.id))
                                     .map(|c| c.id.clone())
                                     .collect();
+                                if ids.is_empty() {
+                                    export_error.set(Some("Select at least one chapter.".to_string()));
+                                    return;
+                                }
                                 format!(
-                                    "/api/books/{}/export?format={}&chapters={}",
+                                    "/api/books/{}/export?format={}&chapters={}{ms}",
                                     bid,
                                     fmt,
                                     ids.join(",")
@@ -798,6 +827,27 @@ where
                 }
             }
         }
+    }
+}
+
+/// What a restore that took nodes back from another manuscript says (phase P, P9b's
+/// `taken_back`), `None` when it took none.
+fn taken_back_text(reply: &serde_json::Value) -> Option<String> {
+    let taken = reply.get("taken_back")?.as_array()?;
+    let parts: Vec<String> = taken
+        .iter()
+        .map(|t| {
+            let title = t["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled");
+            match t["from_manuscript_title"].as_str().filter(|s| !s.is_empty()) {
+                Some(from) => format!("\u{201c}{title}\u{201d} from \u{201c}{from}\u{201d}"),
+                None => format!("\u{201c}{title}\u{201d}"),
+            }
+        })
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => Some(format!("Also took back {}.", parts[0])),
+        n => Some(format!("Also took back {} and {}.", parts[..n - 1].join(", "), parts[n - 1])),
     }
 }
 

@@ -2485,6 +2485,8 @@ pub(super) const BINDER_CSS: &str = r#"
     color: var(--rinch-color-placeholder); user-select: none; border-radius: 6px;
 }
 .bsec.trash { cursor: pointer; margin-top: 8px; }
+/* A later manuscript's own header, among the rows (P9c). */
+.bsec.bsec-ms { margin-top: 8px; }
 .bsec.di { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); color: var(--rinch-color-text); }
 .bsec-label { flex: 1; }
 .bsec-count { font-variant-numeric: tabular-nums; }

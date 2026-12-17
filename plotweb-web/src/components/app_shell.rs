@@ -897,10 +897,10 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::reader::reader_page(__scope, _token)}
                     },
-                    Route::ReaderPreview(_book_id) => div {
+                    Route::ReaderPreview(_book_id, _manuscript) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
-                        {crate::pages::reader::reader_preview_page(__scope, _book_id)}
+                        {crate::pages::reader::reader_preview_page(__scope, _book_id, _manuscript)}
                     },
                 }
             }

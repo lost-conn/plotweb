@@ -2635,6 +2635,11 @@ fn project_tree(store: AppStore) -> bool {
         if store.chapters.with(|c| *c != out) {
             store.chapters.set(out);
         }
+        if on && view.several() && ALL_SECTIONS.with(|a| a.borrow().as_deref() != Some(state.book_id.as_str())) {
+            // Spawned: never fetch from inside this borrow.
+            let bid = state.book_id.clone();
+            crate::local_store::spawn(async move { all_sections_once(&bid, store) });
+        }
         let view = on.then_some(view);
         if store.binder.with(|b| *b != view) {
             store.binder.set(view);
@@ -2720,10 +2725,11 @@ pub(crate) fn add_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 
 /// The chapters the export dialog offers (by id, in reading order): a project's
 /// top-level sections ([`crate::binder_model::export_choices`]: a nested scene goes with
-/// its chapter, as the server's export does), every chapter of a `book:` book.
-pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter]) -> Vec<Chapter> {
+/// its chapter, as the server's export does), every chapter of a `book:` book. Only
+/// manuscript `root`'s when one is named (P9c, §2.6).
+pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter], root: Option<&str>) -> Vec<Chapter> {
     let keep = with_open_project(book_id, |p| {
-        crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()))
+        crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()), root)
     });
     let Some(keep) = keep else { return chapters.to_vec() };
     chapters.iter().filter(|c| keep.contains(&c.id)).cloned().collect()
@@ -2750,11 +2756,21 @@ pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 /// What a book's page reads besides its document: its included sections (nested ones too,
 /// with their text) and every body's word count. (An older server has neither: the page
 /// then shows the chapters alone.)
+///
+/// Every manuscript's (`?manuscript=all`, P9c) when the book lists several, so Find's
+/// "All manuscripts" reads their text; with one, the request is as it always was (§5.3).
+/// A second manuscript that turns up later is fetched then ([`all_sections_once`]).
 pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
     store.word_counts.set(Default::default());
     store.sections.set(Vec::new());
     let bid = book_id.to_string();
-    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/sections"), move |r| {
+    let several = store
+        .current_book
+        .get()
+        .is_some_and(|b| b.id == bid && b.manuscripts.as_ref().is_some_and(|m| m.len() > 1));
+    ALL_SECTIONS.with(|a| *a.borrow_mut() = several.then(|| bid.clone()));
+    let path = if several { "sections?manuscript=all" } else { "sections" };
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/{path}"), move |r| {
         if let Ok(sections) = r {
             if store.current_book.get().is_some_and(|b| b.id == bid) {
                 store.sections.set(
@@ -2774,6 +2790,30 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
                     w.entry(doc).or_insert(n);
                 }
             });
+        }
+    });
+}
+
+thread_local! {
+    /// The book whose every manuscript's sections were asked for (P9c), so a project
+    /// that comes to have several asks once.
+    static ALL_SECTIONS: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Every manuscript's sections with their text (`/sections?manuscript=all`), once per
+/// opening of `book_id`: for a project whose second manuscript arrived after the page
+/// opened (from another device), so Find reads its text too.
+fn all_sections_once(book_id: &str, store: AppStore) {
+    if ALL_SECTIONS.with(|a| a.borrow().as_deref() == Some(book_id)) {
+        return;
+    }
+    ALL_SECTIONS.with(|a| *a.borrow_mut() = Some(book_id.to_string()));
+    let bid = book_id.to_string();
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/sections?manuscript=all"), move |r| {
+        if let Ok(sections) = r
+            && store.current_book.get().is_some_and(|b| b.id == bid)
+        {
+            add_rest_sections(&bid, sections);
         }
     });
 }

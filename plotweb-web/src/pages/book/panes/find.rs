@@ -145,11 +145,13 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
     }
 
     let open_id = open_chapter_id(state);
-    let book_scope = state.find_book_scope.get();
+    let scope = scope(state, store);
+    let open_ms = super::super::open_ms::current(state, store);
+    let manuscript_of = store.binder.with(|b| b.as_ref().map(|v| v.manuscript_of.clone()).unwrap_or_default());
     let mut groups: Vec<ChapterHits> = Vec::new();
     for chapter in store.chapters.get() {
         let is_open = open_id.as_deref() == Some(chapter.id.as_str());
-        if !book_scope && !is_open {
+        if !in_scope(scope, &chapter.id, is_open, &manuscript_of, open_ms.as_deref()) {
             continue;
         }
         let (hits, readable) = if is_open {
@@ -186,6 +188,49 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         state.find_current.set(None);
     }
     sync_current_highlight(state);
+}
+
+/// What Find searches (P9c, Q10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::pages::book) enum Scope {
+    /// The chapter in the editor.
+    Chapter,
+    /// The open manuscript's sections; with one manuscript, the whole book (as before).
+    Manuscript,
+    /// Every manuscript's sections (offered only once there are several).
+    All,
+}
+
+/// The scope the panel is set to.
+pub(in crate::pages::book) fn scope(state: BookState, store: AppStore) -> Scope {
+    let several = store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+    match (state.find_book_scope.get(), several && state.find_all_manuscripts.get()) {
+        (false, _) => Scope::Chapter,
+        (true, false) if several => Scope::Manuscript,
+        // One manuscript: "Whole book" is every section there is.
+        _ => Scope::All,
+    }
+}
+
+/// Whether section `id` is searched under `scope`: the open chapter always; "This
+/// manuscript" only the open manuscript's (a section the binder does not place counts
+/// as in it, so nothing searched before P9 goes missing); "All manuscripts" every one.
+/// Replace all walks only what this let through (`find_results`), never more.
+pub(in crate::pages::book) fn in_scope(
+    scope: Scope,
+    id: &str,
+    is_open: bool,
+    manuscript_of: &std::collections::BTreeMap<String, String>,
+    open_ms: Option<&str>,
+) -> bool {
+    match scope {
+        Scope::Chapter => is_open,
+        Scope::All => true,
+        Scope::Manuscript => match (manuscript_of.get(id), open_ms) {
+            (Some(root), Some(open)) => root == open,
+            _ => true,
+        },
+    }
 }
 
 /// Search after a short pause, so typing a word does not search the book once
@@ -829,11 +874,19 @@ pub(in crate::pages::book) fn render(
         find_match_case,
         find_whole_word,
         find_book_scope,
+        find_all_manuscripts,
         find_results,
         find_busy,
         find_confirm,
         ..
     } = state;
+    let several = move || store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+    let wide_label = move || if several() { "This manuscript" } else { "Whole book" };
+    let replace_label = move || match scope(state, store) {
+        Scope::Manuscript => "Replace all in manuscript",
+        Scope::All if several() => "Replace all in every manuscript",
+        _ => "Replace all in book",
+    };
 
     // Every re-search the *author* asks for is refused mid-walk, for the reason
     // on `busy`. The walk's own final re-search calls `run_search` directly.
@@ -932,15 +985,31 @@ pub(in crate::pages::book) fn render(
                                 "This chapter"
                             }
                             button {
-                                class: {move || if find_book_scope.get() { "find-scope-option is-on" } else { "find-scope-option" }},
+                                class: {move || if scope(state, store) == Scope::Manuscript || (!several() && find_book_scope.get()) { "find-scope-option is-on" } else { "find-scope-option" }},
                                 onclick: move || {
                                     if busy(state) {
                                         return;
                                     }
                                     find_book_scope.set(true);
+                                    find_all_manuscripts.set(false);
                                     rerun_now();
                                 },
-                                "Whole book"
+                                {move || wide_label().to_string()}
+                            }
+                            // Every manuscript, once there are several (P9c, Q10).
+                            if several() {
+                                button {
+                                    class: {move || if scope(state, store) == Scope::All { "find-scope-option is-on" } else { "find-scope-option" }},
+                                    onclick: move || {
+                                        if busy(state) {
+                                            return;
+                                        }
+                                        find_book_scope.set(true);
+                                        find_all_manuscripts.set(true);
+                                        rerun_now();
+                                    },
+                                    "All manuscripts"
+                                }
                             }
                         }
                     }
@@ -964,7 +1033,7 @@ pub(in crate::pages::book) fn render(
                                         find_confirm.set(true);
                                     }
                                 },
-                                "Replace all in book"
+                                {move || replace_label().to_string()}
                             }
                         }
                     }
@@ -977,7 +1046,9 @@ pub(in crate::pages::book) fn render(
             Dialog {
                 opened_fn: move || find_confirm.get(),
                 onclose: move || find_confirm.set(false),
-                title: "Replace all in book?",
+                // Rendered as the panel opens; with several manuscripts the body says
+                // which (the scope can change while the panel is open).
+                title: if several() { "Replace all?" } else { "Replace all in book?" },
                 danger: true,
                 confirm_label: "Replace all",
                 onconfirm: move || {
@@ -995,8 +1066,18 @@ pub(in crate::pages::book) fn render(
                         } else {
                             format!("replace them with \"{replacement}\"")
                         };
+                        // Where, once there are several manuscripts (P9c).
+                        let where_ = match scope(state, store) {
+                            Scope::Manuscript => {
+                                let root = super::super::open_ms::current(state, store).unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                format!(" of {title}")
+                            }
+                            Scope::All if several() => " across every manuscript".to_string(),
+                            _ => String::new(),
+                        };
                         format!(
-                            "{hits} {} in {chapters} {} — {with}.",
+                            "{hits} {} in {chapters} {}{where_} — {with}.",
                             if hits == 1 { "match" } else { "matches" },
                             if chapters == 1 { "chapter" } else { "chapters" },
                         )
@@ -1009,3 +1090,28 @@ pub(in crate::pages::book) fn render(
         }
     }
 }
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn each_scope_searches_what_it_says() {
+        let of: BTreeMap<String, String> =
+            [("c1", "salt"), ("c2", "salt"), ("t1", "tide")].map(|(a, b)| (a.to_string(), b.to_string())).into();
+        let searched = |scope, open_ms: Option<&str>| -> Vec<&str> {
+            ["c1", "c2", "t1", "loose"]
+                .into_iter()
+                .filter(|id| in_scope(scope, id, *id == "c2", &of, open_ms))
+                .collect()
+        };
+        assert_eq!(searched(Scope::Chapter, Some("salt")), ["c2"]);
+        assert_eq!(searched(Scope::Manuscript, Some("salt")), ["c1", "c2", "loose"]);
+        assert_eq!(searched(Scope::Manuscript, Some("tide")), ["t1", "loose"]);
+        assert_eq!(searched(Scope::All, Some("tide")), ["c1", "c2", "t1", "loose"]);
+        // No binder to say: nothing is left out.
+        assert_eq!(searched(Scope::Manuscript, None), ["c1", "c2", "t1", "loose"]);
+    }
+}
+

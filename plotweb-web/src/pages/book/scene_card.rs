@@ -349,6 +349,7 @@ pub(super) fn go_back(state: BookState, store: AppStore) {
 /// (P8c).
 pub(super) fn return_to_scene(state: BookState, store: AppStore, scene: &str, top: f64) {
     if state.loaded_chapter_id.get().as_deref() == Some(scene) {
+        super::open_ms::follow(state, store, scene);
         state.active_pane.set(BookPane::Editor(scene.to_string()));
     } else {
         super::panes::chapters::do_switch_chapter(state, store, scene);
