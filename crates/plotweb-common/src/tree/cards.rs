@@ -237,22 +237,38 @@ pub fn status_key(label: &str, taken: &[Status]) -> String {
         .unwrap_or_default()
 }
 
+/// What a rescue could not carry of the status list (`carry_status_list`): each is
+/// named in the rescue's notice, and the other copy's side is what is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListConflict {
+    /// Both copies renamed this status: the other copy's name is kept (ours is given).
+    Renamed { ours: String },
+    /// Removed here, renamed there: it stays, under their name (given).
+    RemovedHereRenamedThere { theirs: String },
+    /// Renamed here (to the name given), removed there: it stays removed.
+    RenamedHereRemovedThere { ours: String },
+    /// Both copies reordered the list differently: theirs is kept.
+    Order,
+}
+
 /// A status list edited on this device (`ours`) carried onto another copy's
 /// (`theirs`), both from the list they last shared (`base`), for the rescue after a
-/// refused push: what this device added is added (after the nearest entry before it
-/// that `theirs` holds), what it removed and `theirs` left as it was is removed, and a
-/// label it changed is changed unless `theirs` changed that label too (theirs kept,
-/// named in the second value). Everything else is `theirs`', in its order; a reorder
-/// made here is not carried (the other copy's order is kept, nothing is lost).
-pub fn carry_status_list(base: &[Status], ours: &[Status], theirs: &[Status]) -> (Vec<Status>, Vec<String>) {
+/// refused push, three-way: what this device added is added (after the nearest entry
+/// before it that `theirs` holds), what it removed and `theirs` left as it was is
+/// removed, a label it changed is changed, and its reorder is made, unless `theirs`
+/// changed the same thing. Then `theirs` is kept and the clash named in the second
+/// value ([`ListConflict`]): nothing is dropped without being said.
+pub fn carry_status_list(base: &[Status], ours: &[Status], theirs: &[Status]) -> (Vec<Status>, Vec<ListConflict>) {
     let find = |list: &[Status], key: &str| list.iter().position(|s| s.key == key);
     let mut out = theirs.to_vec();
     let mut conflicts = Vec::new();
     for gone in base.iter().filter(|b| find(ours, &b.key).is_none()) {
-        if let Some(at) = find(&out, &gone.key)
-            && out[at] == *gone
-        {
-            out.remove(at);
+        match find(&out, &gone.key) {
+            Some(at) if out[at] == *gone => {
+                out.remove(at);
+            }
+            Some(at) => conflicts.push(ListConflict::RemovedHereRenamedThere { theirs: out[at].label.clone() }),
+            None => {}
         }
     }
     for (i, s) in ours.iter().enumerate() {
@@ -261,14 +277,41 @@ pub fn carry_status_list(base: &[Status], ours: &[Status], theirs: &[Status]) ->
                 if out[t].label == base[b].label {
                     out[t].label = s.label.clone();
                 } else if out[t].label != s.label {
-                    conflicts.push(s.label.clone());
+                    conflicts.push(ListConflict::Renamed { ours: s.label.clone() });
                 }
+            }
+            (Some(b), None) if base[b].label != s.label => {
+                conflicts.push(ListConflict::RenamedHereRemovedThere { ours: s.label.clone() });
             }
             (None, None) => {
                 let after = ours[..i].iter().rev().find_map(|prev| find(&out, &prev.key));
                 out.insert(after.map_or(0, |at| at + 1), s.clone());
             }
             _ => {}
+        }
+    }
+    // The order, over the statuses all three hold: a reorder made only here is made;
+    // one made on both sides differently keeps theirs, and is said.
+    let order = |list: &[Status]| -> Vec<String> {
+        list.iter()
+            .filter(|s| find(base, &s.key).is_some() && find(ours, &s.key).is_some() && find(theirs, &s.key).is_some())
+            .map(|s| s.key.clone())
+            .collect()
+    };
+    let (b, o, t) = (order(base), order(ours), order(theirs));
+    if o != b && o != t {
+        if t == b {
+            // Ours' entries in ours' order; each other one after the entry before it.
+            let mut sorted: Vec<Status> = ours.iter().filter_map(|s| find(&out, &s.key).map(|at| out[at].clone())).collect();
+            for (i, s) in out.iter().enumerate() {
+                if find(&sorted, &s.key).is_none() {
+                    let after = out[..i].iter().rev().find_map(|prev| find(&sorted, &prev.key));
+                    sorted.insert(after.map_or(0, |at| at + 1), s.clone());
+                }
+            }
+            out = sorted;
+        } else {
+            conflicts.push(ListConflict::Order);
         }
     }
     (out, conflicts)

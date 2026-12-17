@@ -319,9 +319,41 @@ fn a_rescue_carries_this_devices_list_edits_onto_the_servers() {
     let theirs = vec![st("idea", "idea"), st("draft", "Rough"), st("revised", "revised")];
     let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
     assert_eq!(out[1], st("draft", "Rough"));
-    assert_eq!(conflicts, ["First draft"]);
-    // A status removed here that they renamed meanwhile stays.
+    assert_eq!(conflicts, [ListConflict::Renamed { ours: "First draft".into() }]);
+    // A status removed here that they renamed meanwhile stays, and is said.
     let theirs = vec![st("idea", "idea"), st("draft", "draft"), st("revised", "Polished")];
-    let (out, _) = carry_status_list(&base, &ours, &theirs);
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
     assert!(out.iter().any(|s| s.key == "revised"));
+    assert_eq!(conflicts, [ListConflict::RemovedHereRenamedThere { theirs: "Polished".into() }]);
+    // A status renamed here that they removed stays removed, and is said.
+    let theirs = vec![st("idea", "idea"), st("revised", "revised")];
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
+    assert!(!out.iter().any(|s| s.key == "draft"));
+    assert_eq!(conflicts, [ListConflict::RenamedHereRemovedThere { ours: "First draft".into() }]);
+}
+
+#[test]
+fn a_rescue_carries_a_reorder_made_here_and_names_one_it_cannot() {
+    let base = vec![st("a", "A"), st("b", "B"), st("c", "C")];
+    // Reordered here; untouched there: our order.
+    let ours = vec![st("c", "C"), st("a", "A"), st("b", "B")];
+    let (out, conflicts) = carry_status_list(&base, &ours, &base);
+    assert_eq!(out, ours);
+    assert!(conflicts.is_empty());
+    // With an entry added there: it keeps its place after its neighbour.
+    let theirs = vec![st("a", "A"), st("x", "X"), st("b", "B"), st("c", "C")];
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
+    assert_eq!(out, vec![st("c", "C"), st("a", "A"), st("x", "X"), st("b", "B")]);
+    assert!(conflicts.is_empty());
+    // Reordered there only: theirs, as it is.
+    let theirs = vec![st("b", "B"), st("a", "A"), st("c", "C")];
+    let (out, conflicts) = carry_status_list(&base, &base, &theirs);
+    assert_eq!((out, conflicts), (theirs.clone(), vec![]));
+    // Both reordered, differently: theirs is kept, and said.
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
+    assert_eq!(out, theirs);
+    assert_eq!(conflicts, [ListConflict::Order]);
+    // Both made the same reorder: nothing to say.
+    let (out, conflicts) = carry_status_list(&base, &ours, &ours);
+    assert_eq!((out, conflicts), (ours.clone(), vec![]));
 }

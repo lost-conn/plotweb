@@ -612,3 +612,28 @@ fn a_push_of_a_bad_status_list_is_refused_and_a_good_one_is_not() {
     set(&mut device, "s1", CardPatch { status: Some(Some("draft".into())), ..CardPatch::default() }).unwrap();
     check_push(&before, device.doc(), |_| false).unwrap();
 }
+
+/// Two devices rename the same status at once: every replica shows the label of the
+/// value Automerge picks as the register's winner (never the one it beat), whichever
+/// device wrote it.
+#[test]
+fn a_concurrent_rename_shows_the_winners_label() {
+    let mut p = book();
+    let mut a = Project::load(&p.save()).unwrap();
+    let mut b = Project::load(&p.save()).unwrap();
+    set_list(&mut a, &[st("idea", "idea"), st("draft", "Rough"), st("revised", "revised")]).unwrap();
+    set_list(&mut b, &[st("idea", "idea"), st("draft", "First pass"), st("revised", "revised")]).unwrap();
+    a.merge(&mut b).unwrap();
+    b.merge(&mut a).unwrap();
+    let meta = get_obj(a.doc(), &ROOT, "meta").unwrap();
+    let all = a.doc().get_all(&meta, "statuses").unwrap();
+    assert_eq!(all.len(), 2, "both values are kept until the next write");
+    let (winner, _) = a.doc().get(&meta, "statuses").unwrap().unwrap();
+    let winner = winner.to_str().unwrap().to_string();
+    // The case that matters: the stored order does not put the winner first.
+    assert_ne!(all[0].0.to_str().unwrap(), winner, "the winner is not get_all's first value here");
+    let want = plotweb_common::tree::cards::statuses_from_values(&[winner.as_str()]);
+    let label = |p: &Project| p.statuses().into_iter().find(|s| s.key == "draft").unwrap().label;
+    assert_eq!(label(&a), want.iter().find(|s| s.key == "draft").unwrap().label);
+    assert_eq!(label(&a), label(&b), "every replica reads the same label");
+}
