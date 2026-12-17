@@ -85,10 +85,11 @@ fn no_filter_shows_everything_undimmed_and_counts_the_whole_manuscript() {
     for id in ["p1", "c1", "s1", "s2", "c2", "s3", "c3", "s4"] {
         assert!(r.is_shown(id) && !r.is_muted(id), "{id}");
     }
-    // Included sections with a card: p1, c1, s1, s2, c2, s3, c3 (s4 is excluded).
-    assert_eq!((r.matched, r.total), (7, 7));
-    assert_eq!(r.noun, "sections", "parts, chapters and scenes: no one name for them");
-    assert_eq!(r.count_text(), "7 sections");
+    // The units: the included leaves s1, s2, s3, and c3 (its only scene is excluded).
+    // The part and the chapters holding scenes are containers, never counted.
+    assert_eq!((r.matched, r.total), (4, 4));
+    assert_eq!(r.noun, "sections", "three scenes and a chapter: no one name for them");
+    assert_eq!(r.count_text(), "4 sections");
     assert_eq!(r.scenes.len(), 9, "every live scene, the cut one too: {:?}", r.scenes);
 }
 
@@ -104,7 +105,7 @@ fn must_by_status_shows_the_matches_and_their_ancestors_dimmed() {
     assert!(!r.is_shown("s2"), "a revised scene is hidden");
     assert!(!r.is_shown("c3") && !r.is_shown("s4"), "a subtree with no match is dropped");
     assert!(r.is_shown(&m) && !r.is_muted(&m), "the manuscript's own row stays");
-    assert_eq!((r.matched, r.total), (2, 7));
+    assert_eq!((r.matched, r.total), (2, 4));
     assert_eq!(r.matched_bodies, ["node:s1", "node:s3"], "the matches' own words only");
     assert!(r.scenes.contains("c4") && r.scenes.contains("s1") && !r.scenes.contains("s2"), "the cut scene ticks too");
 }
@@ -121,9 +122,15 @@ fn by_pov_and_without() {
     assert_eq!(hits(&r), ["s2", "s3"]);
     let r = rows(&p, &filter(&[(status("draft"), ChipState::Without)]));
     assert_eq!(hits(&r), ["s2", "s4"]);
-    assert!(r.is_shown("c1") && !r.is_muted("c1"), "a chapter without the status matches \"without draft\" itself");
+    assert!(r.is_muted("c1") && r.is_muted("p1"), "a container is only the way to a match, never one itself");
+    assert_eq!(r.matched_bodies, ["node:s2", "chapter:c3"], "no container's own words");
     let r = rows(&p, &filter(&[(SceneTerm::NoStatus, ChipState::Must)]));
-    assert!(hits(&r) == ["s4"] && !r.is_muted("c1"), "chapters with no status match \"no status\"");
+    assert_eq!(hits(&r), ["s4"]);
+    assert!(!r.is_shown("p1") && !r.is_shown("c1") && !r.is_shown("c2"), "containers with no status are not matches");
+    assert!(r.is_shown("c3") && !r.is_muted("c3"), "a chapter whose only scene is excluded is a leaf of the reading");
+    assert_eq!((r.matched, r.total), (1, 4));
+    let r = rows(&p, &filter(&[(SceneTerm::NoPov, ChipState::Without)]));
+    assert_eq!((r.matched, r.total), (2, 4), "only s1 and s2 have a POV: no container counts");
 }
 
 #[test]
@@ -219,4 +226,58 @@ fn a_drop_among_the_manuscripts_rows_is_refused_while_filtering_but_not_elsewher
     assert!(plan_drop_filtered(&tree, "s1", &Target::NotesHeader, true).is_ok());
     assert!(plan_drop_filtered(&tree, "s1", &Target::TrashHeader, true).is_ok());
     assert!(plan_drop_filtered(&tree, "s1", &Target::Row("ines".into(), Zone::After), true).is_ok());
+}
+
+/// A nested book whose scenes sit at different depths: in a part's chapter, in a chapter
+/// at the top, directly in a part. The filter matches and counts the scenes ("N of M
+/// scenes"); parts and chapters are never matches, only muted ancestors.
+#[test]
+fn a_nested_book_counts_its_scenes_at_any_depth() {
+    let mut b = BookStructure { title: "Deep".into(), ..Default::default() };
+    b.chapters = vec![("c1".into(), "One".into()), ("c2".into(), "Two".into())];
+    let mut p = project_from_book("b", &b).unwrap().project;
+    let m = p.tree().manuscripts()[0].0.clone();
+    let levels: Vec<String> = ["Part", "Chapter", "Scene"].iter().map(|s| s.to_string()).collect();
+    apply(&mut p, |p| binder::set_levels(p, &m, &levels)).unwrap();
+    apply(&mut p, |p| binder::create(p, "p1", "Part", &m, 0, NewNode::Section)).unwrap();
+    apply(&mut p, |p| binder::move_node(p, "c1", "p1", 0)).unwrap();
+    for (id, parent, at) in [("s1", "c1", 0), ("s2", "c1", 1), ("s3", "c2", 0), ("s5", "p1", 1)] {
+        apply(&mut p, |p| binder::create(p, id, &id.to_uppercase(), parent, at, NewNode::Section)).unwrap();
+    }
+    // A node takes the role of its depth: say what these are (a scene in a top-level
+    // chapter, one directly in a part).
+    for id in ["s3", "s5"] {
+        apply(&mut p, |p| binder::set_role(p, id, Some("Scene"))).unwrap();
+    }
+    for (id, st) in [("s1", Some("draft")), ("s3", Some("draft")), ("s5", Some("draft")), ("s2", None)] {
+        let patch = CardPatch { status: Some(st.map(str::to_string)), ..CardPatch::default() };
+        apply(&mut p, |p| card::set(p, id, patch)).unwrap();
+    }
+    // The containers carry a status too: they still never count.
+    for id in ["p1", "c1", "c2"] {
+        let patch = CardPatch { status: Some(Some("draft".into())), ..CardPatch::default() };
+        apply(&mut p, |p| card::set(p, id, patch)).unwrap();
+    }
+    let r = rows(&p, &SceneFilter::default());
+    assert_eq!(r.count_text(), "4 scenes");
+    let r = rows(&p, &filter(&[(status("draft"), ChipState::Must)]));
+    assert_eq!(r.count_text(), "3 of 4 scenes");
+    assert_eq!(r.matched_bodies.len(), 3);
+    for c in ["p1", "c1", "c2"] {
+        assert!(r.is_shown(c) && r.is_muted(c), "{c} is shown only as the way to a match");
+    }
+    assert!(!r.is_shown("s2"));
+    let r = rows(&p, &filter(&[(SceneTerm::NoStatus, ChipState::Must)]));
+    assert_eq!(r.count_text(), "1 of 4 scenes");
+    assert!(r.is_muted("c1") && r.is_muted("p1") && !r.is_shown("c2"));
+    let r = rows(&p, &filter(&[(status("draft"), ChipState::Without)]));
+    assert_eq!(r.count_text(), "1 of 4 scenes", "\"without\" does not make containers matches");
+    assert!(!r.scenes.contains("c1") && !r.scenes.contains("p1"), "nor do they tick on the timeline");
+}
+
+#[test]
+fn plurals_read_as_english() {
+    for (one, many) in [("Chapter", "chapters"), ("story", "stories"), ("entry", "entries"), ("Day", "days"), ("Box", "boxes"), ("Beat", "beats"), ("Sketch", "sketches")] {
+        assert_eq!(plural(one), many);
+    }
 }

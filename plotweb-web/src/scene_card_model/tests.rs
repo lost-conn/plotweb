@@ -475,12 +475,12 @@ fn the_list_editors_edits_change_only_what_they_name() {
     assert_eq!(edit_list(&list, ListEdit::Rename { key: "draft".into(), label: "draft".into() }), None);
     assert_eq!(edit_list(&list, ListEdit::Rename { key: "nope".into(), label: "x".into() }), None);
     // Add: at the end, a key from the label, never one the list has.
-    let added = edit_list(&list, ListEdit::Add { label: "With beta readers".into() }).unwrap();
+    let added = edit_list(&list, ListEdit::Add { label: "With beta readers".into(), held: vec![] }).unwrap();
     assert_eq!(added.last().unwrap(), &st("with-beta-readers", "With beta readers"));
-    let again = edit_list(&added, ListEdit::Add { label: "Draft".into() }).unwrap();
+    let again = edit_list(&added, ListEdit::Add { label: "Draft".into(), held: vec![] }).unwrap();
     assert_eq!(again.last().unwrap().key, "draft-2");
     assert!(cards::check_status_list(&again).is_ok());
-    assert_eq!(edit_list(&list, ListEdit::Add { label: " ".into() }), None);
+    assert_eq!(edit_list(&list, ListEdit::Add { label: " ".into(), held: vec![] }), None);
     // Remove.
     let removed = edit_list(&list, ListEdit::Remove { key: "idea".into() }).unwrap();
     assert_eq!(keys(&removed), ["draft", "revised"]);
@@ -512,6 +512,14 @@ fn a_removed_status_is_offered_back_and_a_renamed_one_shows_on_every_scene() {
     let shown = v.row("c1").unwrap().status.clone().unwrap();
     assert_eq!((shown.label.as_str(), shown.tone), ("draft", Tone::Unknown));
     assert_eq!(stray_statuses(&v), [("draft".to_string(), 2)]);
+    // A new status named like the removed one never takes its scenes: a key of its own.
+    let fresh = edit_list(&p.statuses(), ListEdit::Add { label: "Draft".into(), held: held_keys(&v) }).unwrap();
+    assert_eq!(fresh.last().unwrap(), &st("draft-2", "Draft"));
+    let mut q = Project::load(&p.save()).unwrap();
+    apply(&mut q, |p| card_op::set_statuses(p, &fresh)).unwrap();
+    let w = binder_model::build("b", &q);
+    assert_eq!(w.row("c1").unwrap().status.as_ref().unwrap().tone, Tone::Unknown, "c1 still reads as the old key");
+    assert_eq!(stray_statuses(&w), [("draft".to_string(), 2)], "and the old key is still offered back");
     let back = add_back(&p.statuses(), "draft").unwrap();
     apply(&mut p, |p| card_op::set_statuses(p, &back)).unwrap();
     let v = binder_model::build("b", &p);
@@ -524,14 +532,14 @@ fn a_removed_status_is_offered_back_and_a_renamed_one_shows_on_every_scene() {
 fn a_rescue_carries_the_status_list_before_the_cards_that_use_it() {
     let (mut server, mut device) = server_and_device(book());
     // Here: a new status, a scene given it, and "idea" renamed.
-    let mut list = edit_list(&device.statuses(), ListEdit::Add { label: "Beta".into() }).unwrap();
+    let mut list = edit_list(&device.statuses(), ListEdit::Add { label: "Beta".into(), held: vec![] }).unwrap();
     list = edit_list(&list, ListEdit::Rename { key: "idea".into(), label: "Seed".into() }).unwrap();
     apply(&mut device, |p| card_op::set_statuses(p, &list)).unwrap();
     set(&mut device, "c1", status("beta"));
     // There: "draft" renamed, "idea" renamed too, "final" added.
     let mut theirs = edit_list(&server.statuses(), ListEdit::Rename { key: "draft".into(), label: "Rough".into() }).unwrap();
     theirs = edit_list(&theirs, ListEdit::Rename { key: "idea".into(), label: "Notion".into() }).unwrap();
-    theirs = edit_list(&theirs, ListEdit::Add { label: "Final".into() }).unwrap();
+    theirs = edit_list(&theirs, ListEdit::Add { label: "Final".into(), held: vec![] }).unwrap();
     apply(&mut server, |p| card_op::set_statuses(p, &theirs)).unwrap();
     let fresh = Project::load(&server.save()).unwrap();
     let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
@@ -544,4 +552,28 @@ fn a_rescue_carries_the_status_list_before_the_cards_that_use_it() {
     assert_eq!(data(&carried, "c1").status.as_deref(), Some("beta"), "the card that uses the new status is carried");
     let stored = Project::load(&server.save()).unwrap();
     plotweb_crdt::project::check_push(stored.doc(), carried.doc(), |_| false).unwrap();
+}
+
+#[test]
+fn a_rescue_carries_a_reorder_and_names_the_list_edits_it_cannot_carry() {
+    // Reordered here only: the order is carried.
+    let (mut server, mut device) = server_and_device(book());
+    let list = edit_list(&device.statuses(), ListEdit::Move { key: "revised".into(), by: -1 }).unwrap();
+    apply(&mut device, |p| card_op::set_statuses(p, &list)).unwrap();
+    set(&mut server, "c2", status("draft"));
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(carried.statuses(), list);
+    assert!(dropped.is_empty(), "{dropped:?}");
+    // Removed here, renamed there: it stays, and the notice says so.
+    let (mut server, mut device) = server_and_device(book());
+    let list = edit_list(&device.statuses(), ListEdit::Remove { key: "revised".into() }).unwrap();
+    apply(&mut device, |p| card_op::set_statuses(p, &list)).unwrap();
+    let theirs = edit_list(&server.statuses(), ListEdit::Rename { key: "revised".into(), label: "Polished".into() }).unwrap();
+    apply(&mut server, |p| card_op::set_statuses(p, &theirs)).unwrap();
+    let fresh = Project::load(&server.save()).unwrap();
+    let (carried, dropped) = crate::local_book::rescue_onto(&device, fresh, &Default::default()).unwrap();
+    assert_eq!(carried.statuses(), theirs);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].contains("Polished"), "{dropped:?}");
 }

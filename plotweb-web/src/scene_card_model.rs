@@ -167,8 +167,11 @@ pub fn status_view(statuses: &[Status], key: &str) -> StatusView {
 pub enum ListEdit {
     /// Show status `key` as `label` (every scene that has it reads the new label).
     Rename { key: String, label: String },
-    /// A new status at the end, its key made from its label (`cards::status_key`).
-    Add { label: String },
+    /// A new status at the end, its key made from its label (`cards::status_key`) and
+    /// free of the list's keys **and** of `held`, the keys scenes carry
+    /// ([`held_keys`]): a new status never takes over a removed one's scenes (only
+    /// **Add back** re-adopts a key, [`add_back`]).
+    Add { label: String, held: Vec<String> },
     /// Take `key` out of the list (its scenes keep it, and show it as it is).
     Remove { key: String },
     /// One place up (`-1`) or down (`1`): a status's colour is its place.
@@ -191,12 +194,14 @@ pub fn edit_list(list: &[Status], edit: ListEdit) -> Option<Vec<Status>> {
             }
             out[i].label = label.to_string();
         }
-        ListEdit::Add { label } => {
+        ListEdit::Add { label, held } => {
             let label = label.trim();
             if label.is_empty() {
                 return None;
             }
-            out.push(Status { key: cards::status_key(label, list), label: label.to_string() });
+            let mut taken = list.to_vec();
+            taken.extend(held.iter().map(|k| Status { key: k.clone(), label: k.clone() }));
+            out.push(Status { key: cards::status_key(label, &taken), label: label.to_string() });
         }
         ListEdit::Remove { key } => {
             out.remove(at(&key)?);
@@ -220,6 +225,13 @@ pub fn status_uses(binder: &crate::binder_model::BinderView) -> BTreeMap<String,
         }
     }
     out
+}
+
+/// Every status key a card holds, a trashed scene's too (it may come back): what a new
+/// status's key must not be ([`ListEdit::Add`]).
+pub fn held_keys(binder: &crate::binder_model::BinderView) -> Vec<String> {
+    let keys: std::collections::BTreeSet<&str> = binder.cards.values().filter_map(|c| c.status.as_deref()).collect();
+    keys.into_iter().map(str::to_string).collect()
 }
 
 /// The keys live scenes hold that the list no longer has, with how many hold each: what
@@ -246,9 +258,10 @@ pub fn add_back(list: &[Status], key: &str) -> Option<Vec<Status>> {
 
 /// The status list (P8d) carried onto the server's copy in the rescue after a refusal
 /// (`local_book::rescue`): this device's additions, removals and renames over the list
-/// both copies last shared (`cards::carry_status_list`), written only if it changes
-/// `fresh`'s list. A label both sides changed keeps the server's, one line each; a list
-/// the op would refuse (none is expected) is left as the server's, one line.
+/// both copies last shared (`cards::carry_status_list`, reorders too), written only if
+/// it changes `fresh`'s list. What both sides changed keeps the server's, one line each
+/// (a name, a removal against a rename, the order); a list the op would refuse (none is
+/// expected) is left as the server's, one line.
 pub fn carry_statuses(base: &Project, ours: &Project, fresh: &mut Project) -> Vec<String> {
     let (base, ours_list) = (base.statuses(), ours.statuses());
     if base == ours_list {
@@ -258,7 +271,20 @@ pub fn carry_statuses(base: &Project, ours: &Project, fresh: &mut Project) -> Ve
     let (list, conflicts) = cards::carry_status_list(&base, &ours_list, &theirs);
     let mut lines: Vec<String> = conflicts
         .into_iter()
-        .map(|label| format!("the status name \"{label}\" (it was changed on the server too; the server's is kept)"))
+        .map(|c| match c {
+            cards::ListConflict::Renamed { ours } => {
+                format!("the status name \"{ours}\" (it was changed on the server too; the server's is kept)")
+            }
+            cards::ListConflict::RemovedHereRenamedThere { theirs } => {
+                format!("removing the status \"{theirs}\" (it was renamed on the server, so it stays)")
+            }
+            cards::ListConflict::RenamedHereRemovedThere { ours } => {
+                format!("the status name \"{ours}\" (that status was removed on the server)")
+            }
+            cards::ListConflict::Order => {
+                "the order of the statuses (it was changed on the server too; the server's is kept)".to_string()
+            }
+        })
         .collect();
     if list != theirs && card_op::set_statuses(fresh, &list).is_err() {
         lines.push("the changes made here to the status list".to_string());
