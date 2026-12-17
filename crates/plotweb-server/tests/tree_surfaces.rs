@@ -67,6 +67,20 @@ async fn export(app: &mut TestApp, book: &str, query: &str) -> Vec<u8> {
 /// The entries of a zip, by name, leaving out those that hold a generation date or a
 /// random identifier (DOCX `docProps/core.xml`, EPUB `content.opf`); the EPUB contents
 /// (`toc.ncx`) is kept from its `<navMap>` on.
+/// `text` with every `w14:paraId="…"` value emptied.
+fn without_para_ids(text: &str) -> String {
+    const ATTR: &str = "w14:paraId=\"";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(ATTR) {
+        out.push_str(&rest[..at + ATTR.len()]);
+        rest = &rest[at + ATTR.len()..];
+        rest = &rest[rest.find('"').unwrap_or(rest.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn zip_entries(bytes: &[u8]) -> Vec<(String, String)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
     let mut out = Vec::new();
@@ -82,7 +96,9 @@ fn zip_entries(bytes: &[u8]) -> Vec<(String, String)> {
         if name.ends_with("toc.ncx") {
             text = text[text.find("<navMap>").expect("a navMap")..].to_string();
         }
-        out.push((name, text));
+        // docx's paragraph ids come from a counter the whole test process shares, so
+        // exports made in parallel by other tests number them differently.
+        out.push((name, without_para_ids(&text)));
     }
     out
 }
