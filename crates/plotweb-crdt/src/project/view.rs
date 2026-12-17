@@ -16,8 +16,9 @@ use super::{
 };
 use crate::book::BookStructure;
 
-/// A book's tree and the settings of the manuscript the surfaces read (its primary
-/// manuscript; P9 lets a caller choose).
+/// A book's tree and the settings of the manuscript the surfaces read: its primary
+/// manuscript ([`Self::of_project`]), or one the caller names (P9,
+/// [`Self::of_project_manuscript`], [`Self::for_manuscript`]).
 #[derive(Clone, Debug)]
 pub struct ManuscriptView {
     pub meta: ProjectMeta,
@@ -40,6 +41,11 @@ pub struct ManuscriptView {
     /// The project's scene status list (P8; the starting list for a `book:` book, which
     /// has no cards).
     pub statuses: Vec<Status>,
+    /// The project's primary manuscript ([`primary_manuscript`]), whatever this view
+    /// reads: what [`Self::legacy_view`] serves.
+    pub primary: Option<NodeId>,
+    /// The primary manuscript's typography, for [`Self::legacy_view`].
+    pub primary_font_settings_json: String,
 }
 
 impl ManuscriptView {
@@ -56,13 +62,54 @@ impl ManuscriptView {
             meta,
             page_level: settings.page_level(),
             show_titles: settings.show_titles,
+            primary_font_settings_json: settings.font_settings_json.clone(),
             font_settings_json: settings.font_settings_json,
+            primary: manuscript.clone(),
             manuscript,
             levels: settings.levels,
             tree,
             notes_left_out: false,
             statuses: project.statuses(),
         }
+    }
+
+    /// A stored project's manuscript `root` (P9): `None` unless `root` is a live
+    /// manuscript of it (an unknown, trashed or non-manuscript id is never read as the
+    /// primary).
+    pub fn of_project_manuscript(project: &Project, root: &str) -> Option<ManuscriptView> {
+        let settings = project.manuscripts().remove(&NodeId::from(root)).unwrap_or_default();
+        ManuscriptView::of_project(project).for_manuscript(root, settings)
+    }
+
+    /// This view turned to manuscript `root` of the same tree, read by `settings` (its
+    /// stored [`super::ManuscriptMeta`]). `None` unless `root` is a live manuscript.
+    /// The view's own manuscript comes back unchanged, whatever `settings` say.
+    pub fn for_manuscript(
+        mut self,
+        root: &str,
+        settings: super::ManuscriptMeta,
+    ) -> Option<ManuscriptView> {
+        if self.manuscript.as_ref().is_some_and(|m| m.as_str() == root) {
+            return Some(self);
+        }
+        let live = self.tree.is_live(root)
+            && self.tree.record(root).is_some_and(|r| r.kind == Kind::Manuscript)
+            && self.tree.manuscripts().iter().any(|m| m.as_str() == root);
+        if !live {
+            return None;
+        }
+        self.manuscript = Some(NodeId::from(root));
+        self.page_level = settings.page_level();
+        self.show_titles = settings.show_titles;
+        self.font_settings_json = settings.font_settings_json;
+        self.levels = settings.levels;
+        Some(self)
+    }
+
+    /// Whether this view reads the project's primary manuscript (what a caller that
+    /// names none gets).
+    pub fn is_primary(&self) -> bool {
+        self.manuscript == self.primary
     }
 
     /// A book served from `book:`, as the tree its project would be (built in memory,
@@ -106,6 +153,8 @@ impl ManuscriptView {
                 primary: Some(manuscript.clone()),
             },
             font_settings_json: normalized.font_settings_json.clone(),
+            primary_font_settings_json: normalized.font_settings_json.clone(),
+            primary: Some(manuscript.clone()),
             manuscript: Some(manuscript),
             page_level: tree::page_level(&levels, None),
             show_titles: false,
@@ -119,11 +168,12 @@ impl ManuscriptView {
     /// The book as today's code sees it, from this tree: [`super::legacy_view`] without
     /// materialising the project a second time (for a project-backed book; for a
     /// `book:` book, the normalized book).
+    /// Always the primary manuscript's, whichever manuscript this view reads.
     pub fn legacy_view(&self) -> BookStructure {
         super::legacy_view_of(
             self.meta.clone(),
-            self.font_settings_json.clone(),
-            self.manuscript.as_ref(),
+            self.primary_font_settings_json.clone(),
+            self.primary.as_ref(),
             &self.tree,
         )
     }
