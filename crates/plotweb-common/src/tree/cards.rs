@@ -141,6 +141,139 @@ pub fn statuses_from_json(json: Option<&str>) -> Vec<Status> {
         .unwrap_or_else(starting_statuses)
 }
 
+/// The project's status list from **every** stored value of `meta.statuses` (P8d):
+/// `values` holds Automerge's winner first, then the values it beat (two devices that
+/// edited the list at once leave one each). The winner's list, plus every entry a
+/// losing value has and the winner does not, each placed after the nearest entry before
+/// it (in its own list) that the result already holds, else first. So an entry one
+/// device added is never lost to another device's concurrent edit of the list; a label
+/// both changed reads as the winner's, and a status one device removed while another
+/// edited the list comes back (as a cast member's re-add beats a remove, §2.5). Values
+/// that do not read are skipped; none that reads (or none at all) is the starting list.
+/// Every replica holds the same values in the same order, so every replica reads the
+/// same list. Writing the list ([`check_status_list`]) replaces them all.
+pub fn statuses_from_values<S: AsRef<str>>(values: &[S]) -> Vec<Status> {
+    let mut lists = values
+        .iter()
+        .filter_map(|v| serde_json::from_str::<Vec<Status>>(v.as_ref()).ok());
+    let Some(mut out) = lists.next() else {
+        return starting_statuses();
+    };
+    for other in lists {
+        for (i, status) in other.iter().enumerate() {
+            if out.iter().any(|s| s.key == status.key) {
+                continue;
+            }
+            let after = other[..i]
+                .iter()
+                .rev()
+                .find_map(|prev| out.iter().position(|s| s.key == prev.key));
+            out.insert(after.map_or(0, |at| at + 1), status.clone());
+        }
+    }
+    out
+}
+
+/// What may be stored as the status list: every key non-empty, at most
+/// [`MAX_STATUS_LEN`] bytes, and none twice. Labels are free. The one rule both the op
+/// (`plotweb_crdt::project::card::set_statuses`) and the push check hold a list to.
+pub fn check_status_list(list: &[Status]) -> Result<(), &'static str> {
+    let mut keys = BTreeSet::new();
+    for s in list {
+        if s.key.is_empty() {
+            return Err("a status needs a key");
+        }
+        if s.key.len() > MAX_STATUS_LEN {
+            return Err("a status key is at most 32 bytes");
+        }
+        if !keys.insert(s.key.as_str()) {
+            return Err("two statuses have the same key");
+        }
+    }
+    Ok(())
+}
+
+/// The key a new status labelled `label` is stored under: the label lowercased, its
+/// letters and digits kept and every run of anything else made one `-`, cut to
+/// [`MAX_STATUS_LEN`] bytes on a character boundary (`"status"` if nothing is left),
+/// then `-2`, `-3`, … until no key of `taken` has it. A key a removed status left on
+/// scenes is free again: a status added back under the same name takes its scenes back.
+pub fn status_key(label: &str, taken: &[Status]) -> String {
+    let mut base = String::new();
+    for c in label.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    while base.ends_with('-') {
+        base.pop();
+    }
+    if base.is_empty() {
+        base = "status".to_string();
+    }
+    let fit = |s: &str, room: usize| -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if out.len() + c.len_utf8() > room {
+                break;
+            }
+            out.push(c);
+        }
+        out.trim_end_matches('-').to_string()
+    };
+    let free = |k: &str| !taken.iter().any(|s| s.key == k);
+    let first = fit(&base, MAX_STATUS_LEN);
+    if free(&first) {
+        return first;
+    }
+    (2u32..)
+        .map(|n| {
+            let tail = format!("-{n}");
+            format!("{}{tail}", fit(&base, MAX_STATUS_LEN - tail.len()))
+        })
+        .find(|k| free(k))
+        .unwrap_or_default()
+}
+
+/// A status list edited on this device (`ours`) carried onto another copy's
+/// (`theirs`), both from the list they last shared (`base`), for the rescue after a
+/// refused push: what this device added is added (after the nearest entry before it
+/// that `theirs` holds), what it removed and `theirs` left as it was is removed, and a
+/// label it changed is changed unless `theirs` changed that label too (theirs kept,
+/// named in the second value). Everything else is `theirs`', in its order; a reorder
+/// made here is not carried (the other copy's order is kept, nothing is lost).
+pub fn carry_status_list(base: &[Status], ours: &[Status], theirs: &[Status]) -> (Vec<Status>, Vec<String>) {
+    let find = |list: &[Status], key: &str| list.iter().position(|s| s.key == key);
+    let mut out = theirs.to_vec();
+    let mut conflicts = Vec::new();
+    for gone in base.iter().filter(|b| find(ours, &b.key).is_none()) {
+        if let Some(at) = find(&out, &gone.key)
+            && out[at] == *gone
+        {
+            out.remove(at);
+        }
+    }
+    for (i, s) in ours.iter().enumerate() {
+        match (find(base, &s.key), find(&out, &s.key)) {
+            (Some(b), Some(t)) if base[b].label != s.label => {
+                if out[t].label == base[b].label {
+                    out[t].label = s.label.clone();
+                } else if out[t].label != s.label {
+                    conflicts.push(s.label.clone());
+                }
+            }
+            (None, None) => {
+                let after = ours[..i].iter().rev().find_map(|prev| find(&out, &prev.key));
+                out.insert(after.map_or(0, |at| at + 1), s.clone());
+            }
+            _ => {}
+        }
+    }
+    (out, conflicts)
+}
+
 /// Whether `id` is a node with a card: a node (not a manuscript root) with a role
 /// (Q1 (b)), live or not (a trashed one's card is shown read-only).
 pub fn has_card(tree: &Tree, id: &str) -> bool {

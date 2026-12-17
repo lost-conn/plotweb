@@ -59,6 +59,11 @@
 //!   on a node without a role is not refused (a role can change concurrently; such a
 //!   card is simply not shown), nor a status the project's list does not have (the
 //!   list can change concurrently too).
+//! - **The status list is a list of statuses** (P8d): a freshly written `meta.statuses`
+//!   value is a JSON array of `{key, label}` whose keys are non-empty, at most 32 bytes
+//!   and distinct ([`plotweb_common::tree::cards::check_status_list`], the rule the list
+//!   editor's op holds itself to; labels are free) ([`PushRefusal::StatusList`]). A value
+//!   already stored is never held against a later push.
 //!
 //! # What is deliberately not checked
 //!
@@ -116,6 +121,9 @@ pub enum PushRefusal {
     CardTarget { node: String, field: String, target: String },
     /// A freshly written scene card value is not of its field's shape (P8a).
     CardValue { node: String, field: String },
+    /// A freshly written status list (`meta.statuses`) does not read, or holds a key
+    /// that is empty, too long or there twice (P8d).
+    StatusList(String),
 }
 
 impl fmt::Display for PushRefusal {
@@ -157,6 +165,7 @@ impl fmt::Display for PushRefusal {
             PushRefusal::CardValue { node, field } => {
                 write!(f, "node {node}: its card's {field} holds a value of the wrong shape")
             }
+            PushRefusal::StatusList(why) => write!(f, "the scene status list: {why}"),
         }
     }
 }
@@ -238,6 +247,8 @@ pub fn check_push(
             refusals.push(PushRefusal::Skeleton(section.into()));
         }
     }
+
+    refusals.extend(status_list_refusals(before, after));
 
     let old = nodes_of(before);
     let new = nodes_of(after);
@@ -362,6 +373,38 @@ pub fn check_push(
     refusals.extend(names_a_card_it_saw(after, suspects));
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// The status list rule (see the module docs): every `meta.statuses` value this push
+/// wrote (an op the stored document did not hold) reads as a list the op would store.
+fn status_list_refusals(before: &AutoCommit, after: &AutoCommit) -> Vec<PushRefusal> {
+    let values = |doc: &AutoCommit| -> Vec<(Option<String>, ObjId)> {
+        get_obj(doc, &ROOT, "meta")
+            .map(|meta| {
+                doc.get_all(&meta, "statuses")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(v, op)| (v.to_str().map(str::to_string), op))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let old: Vec<ObjId> = values(before).into_iter().map(|(_, op)| op).collect();
+    let mut out = Vec::new();
+    for (value, op) in values(after) {
+        if old.contains(&op) {
+            continue;
+        }
+        let list = value.and_then(|v| serde_json::from_str::<Vec<plotweb_common::tree::cards::Status>>(&v).ok());
+        let why = match &list {
+            None => Some("it is not a list of statuses"),
+            Some(list) => plotweb_common::tree::cards::check_status_list(list).err(),
+        };
+        if let Some(why) = why {
+            out.push(PushRefusal::StatusList(why.to_string()));
+        }
+    }
+    out
 }
 
 /// A freshly written card target that has a card of its own now (a scene: P8a's

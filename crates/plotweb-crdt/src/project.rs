@@ -13,7 +13,9 @@
 //!   meta:        Map { title, description, cover_ref?, created_at, calendar? (JSON str),
 //!                      span_rule? (word), primary? (the manuscript a legacy reader sees),
 //!                      statuses? (JSON array of {key, label}: the scene status list, P8;
-//!                      absent = the starting list idea / draft / revised) }
+//!                      absent = the starting list idea / draft / revised; written whole
+//!                      by `card::set_statuses`, read as the union of its conflicting
+//!                      values, P8d) }
 //!   manuscripts: Map<root node id, Map { levels (JSON array str), numbering (word),
 //!                                        font_settings (JSON str) }>
 //!   nodes:       Map<node id, Map {
@@ -322,9 +324,32 @@ impl Project {
 
     /// The project's scene status list (`meta.statuses`, P8): the stored list, or the
     /// starting one ([`tree::cards::starting_statuses`]) when none is stored.
+    ///
+    /// Read from **every** stored value (P8d): two devices that edited the list at once
+    /// leave one value each, and the list is their union
+    /// ([`tree::cards::statuses_from_values`]), so an entry one of them added is never
+    /// lost. Writing it ([`card::set_statuses`]) replaces them all.
     pub fn statuses(&self) -> Vec<Status> {
-        let stored = get_obj(&self.doc, &ROOT, "meta").and_then(|m| get_str(&self.doc, &m, "statuses"));
-        tree::cards::statuses_from_json(stored.as_deref())
+        tree::cards::statuses_from_values(&self.status_values())
+    }
+
+    /// Every stored value of `meta.statuses` as text, Automerge's winner first, then the
+    /// values it beat in their stored order (the same on every replica).
+    pub(crate) fn status_values(&self) -> Vec<String> {
+        let Some(meta) = get_obj(&self.doc, &ROOT, "meta") else {
+            return Vec::new();
+        };
+        let winner = self.doc.get(&meta, "statuses").ok().flatten().map(|(_, op)| op);
+        let mut values: Vec<(bool, String)> = self
+            .doc
+            .get_all(&meta, "statuses")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(v, op)| (Some(&op) == winner.as_ref(), v.to_str().map(str::to_string).unwrap_or_default()))
+            .collect();
+        // The winner first; the rest keep their order (a stable sort).
+        values.sort_by_key(|(won, _)| !*won);
+        values.into_iter().map(|(_, v)| v).collect()
     }
 
     /// Every manuscript's settings, by root id (a deleted manuscript's are kept).
@@ -444,6 +469,14 @@ impl Project {
             Some(have.primary.as_ref().map(NodeId::as_str)),
             want.primary.as_ref().map(NodeId::as_str),
         )?;
+        Ok(())
+    }
+
+    /// Store `json` as the whole status list (`meta.statuses`), replacing every value
+    /// it holds, conflicting ones included. Only [`card::set_statuses`] calls it.
+    pub(crate) fn put_statuses(&mut self, json: &str) -> Result<(), ProjectError> {
+        let meta = ensure_obj(&mut self.doc, &ROOT, "meta", ObjType::Map)?;
+        self.doc.put(&meta, "statuses", json)?;
         Ok(())
     }
 

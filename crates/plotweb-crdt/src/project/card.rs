@@ -142,5 +142,33 @@ pub fn set(p: &mut Project, id: &str, patch: CardPatch) -> Result<(), NativeErro
     Ok(())
 }
 
+/// Store `list` as the project's status list (P8d; `docs/phase-p8-scene-card.md` §2.4,
+/// decision Q2 (c)), whole: the list editor's one write, and the rescue's. Refuses,
+/// writing nothing, a list [`cards::check_status_list`] refuses (a key empty, longer
+/// than [`MAX_STATUS_LEN`] or there twice; labels are free), the rule the push check
+/// holds a pushed list to. Writes nothing when the list stored already says exactly
+/// this (one value, or none and `list` is the starting list), so opening the editor and
+/// leaving it changes nothing; otherwise the write replaces every stored value, which is
+/// what settles two devices' concurrent edits once the author has seen their union
+/// ([`Project::statuses`]). A scene keeps its key whatever happens to the list: a
+/// renamed status shows its new label on every scene at once, and a removed one shows
+/// its key until the scene is given another.
+pub fn set_statuses(p: &mut Project, list: &[cards::Status]) -> Result<(), NativeError> {
+    cards::check_status_list(list).map_err(|why| NativeError::Refused(why.to_string()))?;
+    let stored = p.status_values();
+    let reads_as = |v: &String| serde_json::from_str::<Vec<cards::Status>>(v).ok();
+    let unchanged = match stored.as_slice() {
+        [] => list == cards::starting_statuses().as_slice(),
+        [one] => reads_as(one).as_deref() == Some(list),
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    let json = serde_json::to_string(list).map_err(|e| NativeError::Refused(e.to_string()))?;
+    p.put_statuses(&json)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

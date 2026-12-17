@@ -227,3 +227,101 @@ fn the_status_list_is_the_stored_one_or_the_starting_one() {
     let stored = r#"[{"key":"outline","label":"Outline"},{"key":"final","label":"Final"}]"#;
     assert_eq!(keys(statuses_from_json(Some(stored))), ["outline", "final"]);
 }
+
+// ── The status list (P8d) ────────────────────────────────────────────────────
+
+fn st(key: &str, label: &str) -> Status {
+    Status { key: key.into(), label: label.into() }
+}
+
+fn json(list: &[Status]) -> String {
+    serde_json::to_string(list).unwrap()
+}
+
+fn keys_of(l: &[Status]) -> Vec<&str> {
+    l.iter().map(|s| s.key.as_str()).collect()
+}
+
+#[test]
+fn one_stored_value_reads_as_itself_and_none_as_the_starting_list() {
+    let list = vec![st("outline", "Outline"), st("final", "Final")];
+    assert_eq!(statuses_from_values(&[json(&list)]), list);
+    assert_eq!(keys_of(&statuses_from_values::<&str>(&[])), ["idea", "draft", "revised"]);
+    assert_eq!(keys_of(&statuses_from_values(&["not json"])), ["idea", "draft", "revised"]);
+    // A value that does not read is skipped, the next one read.
+    assert_eq!(statuses_from_values(&["not json".to_string(), json(&list)]), list);
+}
+
+/// Two devices each add a status to the list offline: the register keeps one value,
+/// but the list read from both values has both entries, each where its device put it.
+#[test]
+fn concurrent_additions_both_land_in_place() {
+    let winner = vec![st("idea", "idea"), st("draft", "draft"), st("beta", "With betas"), st("revised", "revised")];
+    let loser = vec![st("idea", "idea"), st("draft", "draft"), st("revised", "revised"), st("final", "Final")];
+    let read = statuses_from_values(&[json(&winner), json(&loser)]);
+    assert_eq!(keys_of(&read), ["idea", "draft", "beta", "revised", "final"]);
+    // Read in the other order (the other device winning) both are there too.
+    let other = statuses_from_values(&[json(&loser), json(&winner)]);
+    assert_eq!(keys_of(&other), ["idea", "draft", "beta", "revised", "final"]);
+}
+
+#[test]
+fn a_concurrent_label_change_reads_as_the_winners_and_a_removal_comes_back() {
+    let winner = vec![st("idea", "Sketch"), st("draft", "draft")];
+    let loser = vec![st("idea", "Idea!"), st("draft", "draft"), st("revised", "revised")];
+    let read = statuses_from_values(&[json(&winner), json(&loser)]);
+    assert_eq!(read, vec![st("idea", "Sketch"), st("draft", "draft"), st("revised", "revised")]);
+    // An entry before every shared one goes first.
+    let read = statuses_from_values(&[json(&[st("b", "b")]), json(&[st("a", "a"), st("b", "b")])]);
+    assert_eq!(keys_of(&read), ["a", "b"]);
+}
+
+#[test]
+fn a_status_list_is_checked_for_key_length_emptiness_and_duplicates() {
+    assert!(check_status_list(&[st("idea", ""), st("draft", "draft")]).is_ok(), "labels are free");
+    assert!(check_status_list(&[]).is_ok());
+    assert!(check_status_list(&[st("", "x")]).is_err());
+    assert!(check_status_list(&[st(&"k".repeat(32), "x")]).is_ok());
+    assert!(check_status_list(&[st(&"k".repeat(33), "x")]).is_err());
+    assert!(check_status_list(&[st("a", "x"), st("a", "y")]).is_err());
+}
+
+#[test]
+fn a_new_status_key_is_the_label_made_a_short_word_and_never_one_the_list_has() {
+    assert_eq!(status_key("With beta readers", &[]), "with-beta-readers");
+    assert_eq!(status_key("  Draft #2!  ", &[]), "draft-2");
+    assert_eq!(status_key("Révisé", &[]), "révisé");
+    assert_eq!(status_key("!!!", &[]), "status");
+    let long = status_key(&"word ".repeat(20), &[]);
+    assert!(long.len() <= MAX_STATUS_LEN && !long.ends_with('-'), "{long}");
+    // Multi-byte letters are never cut in half.
+    let wide = status_key(&"é".repeat(40), &[]);
+    assert!(wide.len() <= MAX_STATUS_LEN && wide.chars().all(|c| c == 'é'));
+    let taken = vec![st("draft", "Draft"), st("draft-2", "Draft again")];
+    assert_eq!(status_key("Draft", &taken), "draft-3");
+    let full = vec![st(&"x".repeat(32), "x")];
+    let next = status_key(&"x".repeat(40), &full);
+    assert!(next.len() <= MAX_STATUS_LEN && next.ends_with("-2"), "{next}");
+    assert!(check_status_list(&[full[0].clone(), st(&next, "y")]).is_ok());
+}
+
+#[test]
+fn a_rescue_carries_this_devices_list_edits_onto_the_servers() {
+    let base = vec![st("idea", "idea"), st("draft", "draft"), st("revised", "revised")];
+    // Here: renamed draft, removed revised, added final after draft.
+    let ours = vec![st("idea", "idea"), st("draft", "First draft"), st("final", "Final")];
+    // There: added beta at the end, renamed idea.
+    let theirs = vec![st("idea", "Sketch"), st("draft", "draft"), st("revised", "revised"), st("beta", "Beta")];
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
+    assert_eq!(out, vec![st("idea", "Sketch"), st("draft", "First draft"), st("final", "Final"), st("beta", "Beta")]);
+    assert!(conflicts.is_empty());
+    // Both renamed one status: theirs is kept, and said.
+    let theirs = vec![st("idea", "idea"), st("draft", "Rough"), st("revised", "revised")];
+    let (out, conflicts) = carry_status_list(&base, &ours, &theirs);
+    assert_eq!(out[1], st("draft", "Rough"));
+    assert_eq!(conflicts, ["First draft"]);
+    // A status removed here that they renamed meanwhile stays.
+    let theirs = vec![st("idea", "idea"), st("draft", "draft"), st("revised", "Polished")];
+    let (out, _) = carry_status_list(&base, &ours, &theirs);
+    assert!(out.iter().any(|s| s.key == "revised"));
+}

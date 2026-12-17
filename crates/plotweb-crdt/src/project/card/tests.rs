@@ -485,3 +485,130 @@ fn trees_read_cards_on_every_replica_alike() {
     let t: Tree = Project::load(&p.save()).unwrap().tree();
     assert_eq!(t.record("s1").unwrap().card, card(&p, "s1"));
 }
+
+// ── The status list (P8d) ────────────────────────────────────────────────────
+
+fn st(key: &str, label: &str) -> cards::Status {
+    cards::Status { key: key.into(), label: label.into() }
+}
+
+fn status_keys(p: &Project) -> Vec<String> {
+    p.statuses().into_iter().map(|s| s.key).collect()
+}
+
+fn set_list(p: &mut Project, list: &[cards::Status]) -> Result<(), NativeError> {
+    on_device(p, |p| set_statuses(p, list))
+}
+
+#[test]
+fn the_status_list_is_written_whole_and_a_renamed_status_shows_on_every_scene() {
+    let mut p = book();
+    let status = |k: &str| CardPatch { status: Some(Some(k.into())), ..CardPatch::default() };
+    set_card(&mut p, "s1", status("draft")).unwrap();
+    set_card(&mut p, "c1", status("draft")).unwrap();
+    let list = vec![st("idea", "Idea"), st("draft", "First draft"), st("revised", "revised"), st("final", "Final")];
+    set_list(&mut p, &list).unwrap();
+    assert_eq!(p.statuses(), list);
+    // The scenes hold the key; the label is the list's, so both read the new one.
+    let view = crate::project::ManuscriptView::of_project(&p);
+    for id in ["s1", "c1"] {
+        let key = card(&p, id).status.unwrap();
+        assert_eq!(view.statuses.iter().find(|s| s.key == key).unwrap().label, "First draft");
+    }
+    // A removed status leaves its key on the scenes, which the list no longer labels.
+    set_list(&mut p, &[st("idea", "Idea"), st("final", "Final")]).unwrap();
+    assert_eq!(card(&p, "s1").status.as_deref(), Some("draft"));
+    assert!(p.statuses().iter().all(|s| s.key != "draft"));
+    // And it can be set only to what the list has now.
+    assert_eq!(set_card(&mut p, "s1", status("draft")), refused(UNKNOWN_STATUS));
+    set_card(&mut p, "s1", status("final")).unwrap();
+}
+
+#[test]
+fn a_bad_status_list_is_refused_and_nothing_is_written() {
+    let mut p = book();
+    let heads = p.doc_mut().get_heads();
+    for bad in [
+        vec![st("", "Empty")],
+        vec![st(&"k".repeat(33), "Too long")],
+        vec![st("draft", "a"), st("draft", "b")],
+    ] {
+        assert!(matches!(set_list(&mut p, &bad), Err(NativeError::Refused(_))), "{bad:?}");
+    }
+    assert_eq!(p.doc_mut().get_heads(), heads, "a refused list writes nothing");
+    // Labels are free; a 32-byte key is in.
+    set_list(&mut p, &[st(&"k".repeat(32), ""), st("x", "\u{1f4dd} anything at all")]).unwrap();
+}
+
+#[test]
+fn writing_the_list_it_already_reads_as_writes_nothing() {
+    let mut p = book();
+    let heads = p.doc_mut().get_heads();
+    set_list(&mut p, &cards::starting_statuses()).unwrap();
+    assert_eq!(p.doc_mut().get_heads(), heads, "no list stored and the starting one asked: nothing");
+    let list = vec![st("a", "A")];
+    set_list(&mut p, &list).unwrap();
+    let heads = p.doc_mut().get_heads();
+    set_list(&mut p, &list).unwrap();
+    assert_eq!(p.doc_mut().get_heads(), heads);
+}
+
+/// Two devices edit the list offline: one adds a status, the other renames one and adds
+/// another. Every replica reads all three edits' entries, and the next write settles it.
+#[test]
+fn concurrent_edits_of_the_list_lose_no_entry() {
+    let mut p = book();
+    let mut a = Project::load(&p.save()).unwrap();
+    let mut b = Project::load(&p.save()).unwrap();
+    set_list(&mut a, &[st("idea", "idea"), st("draft", "draft"), st("beta", "With betas"), st("revised", "revised")]).unwrap();
+    set_list(&mut b, &[st("idea", "Sketch"), st("draft", "draft"), st("revised", "revised"), st("final", "Final")]).unwrap();
+    let mut server = Project::load(&p.save()).unwrap();
+    for device in [&mut a, &mut b] {
+        let stored = server.doc().clone();
+        server.merge(device).unwrap();
+        check_push(&stored, server.doc(), |_| false).expect("a good list is accepted");
+    }
+    a.merge(&mut server).unwrap();
+    b.merge(&mut server).unwrap();
+    p.merge(&mut server).unwrap();
+    for replica in [&a, &b, &server, &p] {
+        let keys = status_keys(replica);
+        for want in ["idea", "draft", "beta", "revised", "final"] {
+            assert!(keys.iter().any(|k| k == want), "{want} lost: {keys:?}");
+        }
+    }
+    assert_eq!(a.statuses(), b.statuses());
+    assert_eq!(a.statuses(), server.statuses());
+    // Writing what the author now sees settles it to one value.
+    let seen = a.statuses();
+    set_list(&mut a, &seen).unwrap();
+    let meta = get_obj(a.doc(), &ROOT, "meta").unwrap();
+    assert_eq!(a.doc().get_all(&meta, "statuses").unwrap().len(), 1);
+    assert_eq!(a.statuses(), seen);
+}
+
+#[test]
+fn a_push_of_a_bad_status_list_is_refused_and_a_good_one_is_not() {
+    let push = |json: &str| {
+        let mut stored = book();
+        let before = stored.doc().clone();
+        let mut device = Project::load(&stored.save()).unwrap();
+        let meta = get_obj(device.doc(), &ROOT, "meta").unwrap();
+        device.doc_mut().put(&meta, "statuses", json).unwrap();
+        check_push(&before, device.doc(), |_| false)
+    };
+    let refused_list = |r: Result<(), Vec<PushRefusal>>| matches!(r, Err(v) if matches!(v.as_slice(), [PushRefusal::StatusList(_)]));
+    assert!(push(r#"[{"key":"outline","label":"Outline"},{"key":"final","label":""}]"#).is_ok());
+    assert!(refused_list(push("not json")));
+    assert!(refused_list(push(r#"[{"key":"","label":"x"}]"#)));
+    assert!(refused_list(push(&format!(r#"[{{"key":"{}","label":"x"}}]"#, "k".repeat(33)))));
+    assert!(refused_list(push(r#"[{"key":"a","label":"x"},{"key":"a","label":"y"}]"#)));
+    // A bad list already stored is not held against a later push that leaves it alone.
+    let mut stored = book();
+    let meta = get_obj(stored.doc(), &ROOT, "meta").unwrap();
+    stored.doc_mut().put(&meta, "statuses", "not json").unwrap();
+    let before = stored.doc().clone();
+    let mut device = Project::load(&stored.save()).unwrap();
+    set(&mut device, "s1", CardPatch { status: Some(Some("draft".into())), ..CardPatch::default() }).unwrap();
+    check_push(&before, device.doc(), |_| false).unwrap();
+}
