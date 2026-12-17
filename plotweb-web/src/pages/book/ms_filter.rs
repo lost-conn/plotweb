@@ -58,7 +58,10 @@ pub(super) fn active(state: BookState, store: AppStore) -> bool {
     current(state, store).active
 }
 
+/// Clear the filter. The bar stays open (it may have been showing only because a filter
+/// was on), so the keyboard is not left on a control that vanished.
 fn clear(state: BookState) {
+    state.ms_filter_open.set(true);
     state.ms_filter.set(Default::default());
 }
 

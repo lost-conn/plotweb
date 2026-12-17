@@ -221,14 +221,17 @@ pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, e
 /// `true` if either was there.
 fn focus_tick(id: &str) -> bool {
     let mut found = false;
+    let mut on_drawing = false;
     for selector in [format!(".spine-scene[data-id=\"{id}\"]"), format!(".tl-hit-scene[data-id=\"{id}\"]")] {
         if let Some(el) = timeline_node(&selector) {
             el.focus();
             found = true;
+            on_drawing = selector.starts_with(".tl-hit");
         }
     }
-    // A scene behind a "+N" (P8d): the "+N" that lists it.
-    if !found && let Some(el) = timeline_node(&format!(".tl-hit-more[data-ids~=\"{id}\"]")) {
+    // A scene behind a "+N" on the drawing (P8d): the "+N" that lists it (the spine,
+    // which has no cap, still has its entry: the one the screen hides takes no focus).
+    if !on_drawing && let Some(el) = timeline_node(&format!(".tl-hit-more[data-ids~=\"{id}\"]")) {
         el.focus();
         found = true;
     }
