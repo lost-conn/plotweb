@@ -222,10 +222,12 @@ impl BinderView {
                 let what = format!("New {}", level.to_lowercase());
                 MsHeader {
                     root: root.clone(),
+                    // The tooltip has always said "New chapter", whatever the stack's top
+                    // level is called (the section made is named by it).
                     add_title: if self.several() {
-                        format!("{what} in {}", self.manuscript_title(root).unwrap_or_default())
+                        format!("New chapter in {}", self.manuscript_title(root).unwrap_or_default())
                     } else {
-                        what.clone()
+                        "New chapter".to_string()
                     },
                     new_title: what,
                 }
@@ -252,7 +254,8 @@ impl BinderView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MsHeader {
     pub root: String,
-    /// The **+**'s tooltip: "New chapter" (one manuscript), "New chapter in Tidewater".
+    /// The **+**'s tooltip: "New chapter" (one manuscript, whatever its stack, as before),
+    /// "New chapter in Tidewater".
     pub add_title: String,
     /// The title a section made with it starts with ("New chapter").
     pub new_title: String,
@@ -1375,6 +1378,12 @@ mod tests {
         let headers = one.headers();
         assert_eq!(headers.len(), 1);
         assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New chapter"));
+        // A stack topped by parts makes a part, under the tooltip it always had.
+        let mut p = book();
+        let m = root(&p);
+        apply(&mut p, |p| binder::set_levels(p, &m, &["Part".into(), "Chapter".into()])).unwrap();
+        let headers = build("b", &p).headers();
+        assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New part"));
     }
 
     #[test]
