@@ -255,7 +255,7 @@ pub(super) const NOTES_CSS: &str = r#"
 .notes-filter-clear:hover {
     color: var(--rinch-color-text);
 }
-.notes-filter-status {
+.notes-filter-status, .ms-filter-said {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-dimmed);
@@ -1513,6 +1513,82 @@ pub(super) const NOTES_CSS: &str = r#"
     stroke: var(--rinch-color-text);
     stroke-width: 2;
 }
+/* "+N" (P8d): the scenes a manuscript row has no line left for. */
+.tl-more-pill {
+    fill: var(--rinch-color-surface);
+    stroke: var(--rinch-color-border);
+    stroke-width: 1;
+}
+.tl-svg .tl-more-label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    fill: var(--rinch-color-text);
+}
+.tl-word-more {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9091em;
+}
+.tl-hit-more.is-on {
+    outline: 2px solid var(--rinch-color-teal-6);
+    border-radius: 8px;
+}
+.tl-more-backdrop { position: fixed; inset: 0; z-index: 19; }
+.tl-more-list {
+    position: absolute;
+    z-index: 20;
+    min-width: 200px;
+    max-width: 320px;
+    overflow-y: auto;
+    background: var(--rinch-color-body);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 8px;
+    box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0,0,0,.25));
+    padding: 4px;
+    font-size: var(--pw-text-sm);
+}
+.tl-more-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-dimmed);
+}
+.tl-more-x {
+    background: none;
+    border: 0;
+    color: inherit;
+    cursor: pointer;
+    padding: 2px 4px;
+}
+.tl-more-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.tl-more-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: 5px;
+    padding: 6px 8px;
+    color: var(--rinch-color-text);
+    font: inherit;
+    cursor: pointer;
+}
+.tl-more-item:hover,
+.tl-more-item:focus-visible {
+    background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
+}
+.tl-more-item:focus-visible,
+.tl-more-x:focus-visible,
+.tl-hit-more:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: 1px;
+}
+.tl-hit-more:hover,
 .tl-hit-scene:hover,
 .tl-hit-ms:hover {
     background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
@@ -2471,6 +2547,16 @@ pub(super) const BINDER_CSS: &str = r#"
 .bempty { padding: 6px 12px; font-size: 12px; color: var(--rinch-color-placeholder); }
 .binder .crow-edit-input { flex: 1; min-width: 0; height: 26px; font-size: 13px; }
 .binder .notes-filter { padding: 0 6px 4px; }
+/* The manuscript filter (P8d): its toggle in the header, a dot while a filter is on. */
+.bsec-filter { position: relative; }
+.bsec-filter svg { width: 14px; height: 14px; }
+.bsec-filter.open, .bsec-filter.on { opacity: 1; color: var(--rinch-color-teal-6); }
+.bsec-filter-dot {
+    position: absolute; top: -1px; right: -3px; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--rinch-color-teal-6); border: 1px solid var(--rinch-color-body);
+}
+.bsec-sub { padding: 0 8px 4px; font-size: 11px; color: var(--rinch-color-placeholder); font-variant-numeric: tabular-nums; }
+.ms-filter-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); margin-right: 2px; }
 
 .binder-toast {
     position: sticky; bottom: 0; margin: 6px; padding: 8px 10px; border-radius: 8px;
@@ -2663,6 +2749,29 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view .mv-card-syn { flex: 1; color: var(--rinch-color-placeholder); font-style: italic; }
 .manuscript-view .mv-card-meta { display: flex; justify-content: space-between; gap: 6px; align-items: center; font-size: 12px; color: var(--rinch-color-placeholder); }
 .manuscript-view .mv-card-pov { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.manuscript-view .is-muted { opacity: .5; }
+.manuscript-view .mv-filtered { font-size: 13px; color: var(--rinch-color-placeholder); margin-bottom: 8px; }
+.manuscript-view .mv-link {
+    background: none; border: 0; padding: 0; font: inherit; color: var(--rinch-color-teal-7, #087f5b);
+    text-decoration: underline; cursor: pointer;
+}
+/* The status list editor (P8d). */
+.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }
+.manuscript-view .mv-status-row .bdot { width: 9px; height: 9px; margin-left: 0; }
+.manuscript-view .mv-status-label { max-width: 220px; }
+.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; width: 150px; flex-shrink: 0; overflow: hidden; }
+.manuscript-view .mv-status-key { font-size: 11px; color: var(--rinch-color-placeholder); }
+.manuscript-view .mv-status-uses { margin: 0; white-space: nowrap; }
+.manuscript-view .mv-stray .mv-link { font-size: 12px; }
+.manuscript-view .mv-icon-btn {
+    width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--rinch-color-border);
+    background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1;
+}
+.manuscript-view .mv-icon-btn:disabled { opacity: .35; cursor: default; }
+.manuscript-view .mv-icon-btn.danger { color: var(--rinch-color-red-6); }
+.manuscript-view .mv-strays { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.manuscript-view .mv-stray { display: inline-flex; align-items: center; gap: 4px; }
 
 @media (max-width: 768px) {
     /* The card folds to one line under the title; a tap opens it as a bottom sheet. */

@@ -205,6 +205,10 @@ pub(super) fn scene_mark(t: &tl::SceneTick, on: bool) -> Paint {
     p
 }
 
+/// `.tl-more-pill`: a **+N** target's pill (P8d), outlined like an event bar so it reads
+/// as something to press, not as a scene.
+pub(super) const MORE_PILL: Paint = Paint { fill: SURFACE, stroke: BORDER, width: "1", dash: "" };
+
 /// Where a word hangs from its point, as SVG's `text-anchor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Anchor {
@@ -272,6 +276,9 @@ pub(super) fn texts(l: &Layout) -> Vec<Text> {
     }
     for r in &l.ms_rows {
         out.push(word("tl-word-ms", &r.label, tl::plot_x0() - 10.0, r.y + 4.0, Anchor::End));
+    }
+    for m in &l.scene_more {
+        out.push(word("tl-word-more", &m.label, m.label_x(), m.y + 4.0, Anchor::Start));
     }
     for c in &l.captions {
         let who = l
@@ -538,6 +545,28 @@ mod mirrors_css {
         eq(".tl-scene.is-on .tl-scene-mark", "stroke-width", on.width);
         // The cut row's marks: the cut rule's fill beats the dimmed tone's (both set it).
         assert_eq!(cut.fill, "none");
+        // The "+N" target's pill (P8d).
+        eq(".tl-more-pill", "fill", MORE_PILL.fill);
+        eq(".tl-more-pill", "stroke", MORE_PILL.stroke);
+        eq(".tl-more-pill", "stroke-width", MORE_PILL.width);
+    }
+
+    #[test]
+    fn a_more_target_has_its_word_for_the_desktop() {
+        let l = Layout {
+            scene_more: vec![tl::SceneMore {
+                row: None,
+                tone: None,
+                x0: 300.0,
+                x1: 330.0,
+                y: 200.0,
+                label: "+3".into(),
+                scenes: Vec::new(),
+            }],
+            ..Layout::default()
+        };
+        let words = texts(&l);
+        assert!(words.iter().any(|w| w.class == "tl-word-more" && w.text == "+3" && w.y == 204.0), "{words:?}");
     }
 
     fn tests_tick(tone: Option<usize>, place: tl::Place) -> tl::SceneTick {

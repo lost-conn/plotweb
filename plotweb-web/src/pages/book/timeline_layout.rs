@@ -102,6 +102,12 @@ pub const MS_SUB_H: f32 = 24.0;
 /// A scene's click target: this wide at least, this tall, centred on its line.
 pub const SCENE_HIT_W: f32 = 12.0;
 pub const SCENE_HIT_H: f32 = 24.0;
+/// At most this many lines of scene ticks in one manuscript row (P8d): the scenes that
+/// would stack deeper are behind a **+N** target on one more line, which lists them.
+pub const MS_MAX_LINES: usize = 5;
+/// A **+N** target's width at least, and per character of its label.
+const MORE_MIN_W: f32 = 22.0;
+const MORE_CH: f32 = 6.0;
 
 /// Rough advance width of one character at the caption size, in drawing units.
 /// Captions are fitted, not measured: there is no layout engine to ask on the host, and
@@ -368,11 +374,19 @@ pub struct Layout {
     /// Where the rule above the lanes goes (under the ribbon, or under the Manuscripts
     /// zone), when both it and the lanes are drawn.
     pub lanes_rule_y: Option<f32>,
+    /// The scenes drawn (ticks and **+N** lists), counted aloud. Every count here counts
+    /// units only ([`SceneLine::unit`]): a chapter holding scenes keeps its own tick but
+    /// is never counted as a scene (P8d).
+    pub scenes_drawn: usize,
     /// Scenes that would be drawn but have no *When* (or one placed against nothing
     /// drawn): counted aloud, as undated notes are.
     pub scenes_undated: usize,
     /// Dated excluded and cut scenes the toggle hides.
     pub scenes_hidden: usize,
+    /// Scenes the manuscript filter leaves out (P8d), dated or not.
+    pub scenes_filtered: usize,
+    /// The **+N** targets: scenes a row has no line left for (P8d).
+    pub scene_more: Vec<SceneMore>,
 }
 
 impl Layout {
@@ -425,6 +439,16 @@ pub struct SceneInput<'a> {
     pub manuscripts: &'a [(String, String)],
     /// "Show excluded and cut": off by default.
     pub unread: bool,
+    /// The manuscript filter's scenes (P8d): when set, only these are drawn, and the
+    /// rest are counted.
+    pub only: Option<&'a std::collections::BTreeSet<String>>,
+}
+
+impl SceneInput<'_> {
+    /// Whether the manuscript filter leaves `id` out.
+    pub fn filtered_out(&self, id: &str) -> bool {
+        self.only.is_some_and(|only| !only.contains(id))
+    }
 }
 
 /// One row of the Manuscripts zone: a manuscript, or the Cut row.
@@ -468,6 +492,91 @@ pub struct SceneTick {
     pub place: Place,
     /// The tooltip and the spoken name: title, place, *When*, POV, status.
     pub tip: String,
+}
+
+/// A **+N** target (P8d): the scenes of one row that found no line among its first
+/// [`MS_MAX_LINES`], gathered where they sit on the axis; it opens a list of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneMore {
+    /// The row it is on (`None`: the Cut row), and that row's colour.
+    pub row: Option<String>,
+    pub tone: Option<usize>,
+    /// Its box across, and the middle of its line.
+    pub x0: f32,
+    pub x1: f32,
+    pub y: f32,
+    /// "+3".
+    pub label: String,
+    /// The scenes behind it, left to right: id, title, and the tick's own tooltip.
+    pub scenes: Vec<(String, String, String)>,
+}
+
+impl SceneMore {
+    /// Its click target: `(x, y, width, height)` in drawing units.
+    pub fn hit(&self) -> (f32, f32, f32, f32) {
+        (self.x0, self.y - SCENE_HIT_H / 2.0, self.x1 - self.x0, SCENE_HIT_H)
+    }
+
+    /// What a screen reader hears: "3 more scenes in Salt: Dawn, Noon, Dusk".
+    pub fn spoken(&self, row_title: &str) -> String {
+        let n = self.scenes.len();
+        let titles: Vec<&str> = self.scenes.iter().map(|(_, t, _)| t.as_str()).collect();
+        format!(
+            "{n} more {} in {row_title}: {}",
+            if n == 1 { "scene" } else { "scenes" },
+            titles.join(", ")
+        )
+    }
+
+    /// Where its label starts (it is centred in its box; native and SVG both start it
+    /// here, so the two renderers agree).
+    pub fn label_x(&self) -> f32 {
+        (self.x0 + self.x1) / 2.0 - self.label.chars().count() as f32 * MORE_CH / 2.0
+    }
+
+    /// A key for the open list: the row and its first scene.
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.row.as_deref().unwrap_or("~cut"), self.scenes.first().map_or("", |s| s.0.as_str()))
+    }
+}
+
+/// The **+N** targets for the scenes at `(centre x, index)` a row had no line for:
+/// each scene wants a box [`MORE_MIN_W`] wide centred on it; boxes that overlap are one
+/// target, as wide as they cover and never narrower than its label. Left to right.
+fn more_boxes(over: &[(f32, usize)]) -> Vec<(f32, f32, Vec<usize>)> {
+    let mut out: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    for &(x, i) in over {
+        let (a, b) = (x - MORE_MIN_W / 2.0, x + MORE_MIN_W / 2.0);
+        match out.last_mut() {
+            Some(last) if a <= last.1 => {
+                last.1 = last.1.max(b);
+                last.2.push(i);
+            }
+            _ => out.push((a, b, vec![i])),
+        }
+    }
+    for (a, b, ids) in &mut out {
+        let want = (format!("+{}", ids.len()).chars().count() as f32 * MORE_CH + 10.0).max(MORE_MIN_W);
+        if *b - *a < want {
+            let mid = (*a + *b) / 2.0;
+            (*a, *b) = (mid - want / 2.0, mid + want / 2.0);
+        }
+        // Inside the plot.
+        let shift = (plot_x0() - *a).max(0.0) - (*b - plot_x1()).max(0.0);
+        (*a, *b) = (*a + shift, *b + shift);
+    }
+    // Widening can make neighbours touch: merge again.
+    let mut merged: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    for (a, b, ids) in out {
+        match merged.last_mut() {
+            Some(last) if a < last.1 => {
+                last.1 = last.1.max(b);
+                last.2.extend(ids);
+            }
+            _ => merged.push((a, b, ids)),
+        }
+    }
+    merged
 }
 
 impl SceneTick {
@@ -971,8 +1080,9 @@ pub fn layout(input: &Input) -> Layout {
         rule,
         ribbon: ribbon_on,
         lanes: lanes_on,
-        scenes: SceneInput { scenes, manuscripts, unread },
+        scenes: scene_input,
     } = *input;
+    let SceneInput { scenes, manuscripts, unread, .. } = scene_input;
     // A node with a role is a scene, drawn in the Manuscripts zone only (§3.3).
     let notes_owned = notes_only(notes, scenes);
     let notes: &[Note] = &notes_owned;
@@ -1038,14 +1148,28 @@ pub fn layout(input: &Input) -> Layout {
 
     // Scenes on the axis: those the zone shows, placed; the others counted.
     let mut placed_scenes: Vec<(&SceneLine, ScenePlacing)> = Vec::new();
+    let mut scenes_drawn = 0;
     let mut scenes_undated = 0;
     let mut scenes_hidden = 0;
+    let mut scenes_filtered = 0;
     for sc in scenes {
         let placing = place_scene(sc, scenes, calendar, &rib);
+        // Only a unit is counted; a container is drawn (or not) all the same.
+        let unit = usize::from(sc.unit);
+        if scene_input.filtered_out(&sc.id) {
+            // Counted as filtered only if the zone would show it otherwise (dated or
+            // not): one the zone hides anyway (excluded or cut, with those off) is not
+            // counted at all, as before the filter.
+            scenes_filtered += unit * usize::from(scene_shown(sc, unread));
+            continue;
+        }
         match (scene_shown(sc, unread), placing) {
-            (true, Some(p)) => placed_scenes.push((sc, p)),
-            (true, None) => scenes_undated += 1,
-            (false, Some(_)) => scenes_hidden += 1,
+            (true, Some(p)) => {
+                scenes_drawn += unit;
+                placed_scenes.push((sc, p));
+            }
+            (true, None) => scenes_undated += unit,
+            (false, Some(_)) => scenes_hidden += unit,
             (false, None) => {}
         }
     }
@@ -1286,6 +1410,7 @@ pub fn layout(input: &Input) -> Layout {
     let ms_top = ribbon_y.map_or(AXIS_Y + 8.0, |(_, bottom)| bottom + 10.0);
     let mut ms_rows: Vec<MsRow> = Vec::new();
     let mut scene_ticks: Vec<SceneTick> = Vec::new();
+    let mut scene_more: Vec<SceneMore> = Vec::new();
     let row_ids: Vec<Option<&str>> = manuscripts
         .iter()
         .map(|(id, _)| Some(id.as_str()))
@@ -1321,7 +1446,14 @@ pub fn layout(input: &Input) -> Layout {
         on_row.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
         let hits: Vec<(f32, f32)> = on_row.iter().map(|(_, p, x0, x1)| scene_hit_x(*x0, *x1, p.bar)).collect();
         let lines = stack(&hits);
-        let depth = lines.iter().max().map_or(1, |l| l + 1);
+        // Past MS_MAX_LINES a row grows no further: the rest are behind "+N" (P8d).
+        let over: Vec<(f32, usize)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l >= MS_MAX_LINES)
+            .map(|(i, _)| ((hits[i].0 + hits[i].1) / 2.0, i))
+            .collect();
+        let depth = lines.iter().max().map_or(1, |l| (l + 1).min(MS_MAX_LINES)) + usize::from(!over.is_empty());
         let y = row_top + MS_ROW_H / 2.0;
         let y_last = y + (depth - 1) as f32 * MS_SUB_H;
         // The band runs over what a reader meets: the included scenes.
@@ -1335,6 +1467,7 @@ pub fn layout(input: &Input) -> Layout {
             None
         };
         let tone = at.map(|i| i % crate::scenes_model::TONES);
+        let mut tips: Vec<String> = Vec::with_capacity(on_row.len());
         for ((sc, p, x0, x1), line) in on_row.iter().zip(&lines) {
             let when = super::time_entry::format_entry_in(
                 sc.span.as_ref(),
@@ -1343,6 +1476,10 @@ pub fn layout(input: &Input) -> Layout {
                 notes,
                 &scene_notes,
             );
+            tips.push(scene_tip(sc, &when));
+            if *line >= MS_MAX_LINES {
+                continue;
+            }
             scene_ticks.push(SceneTick {
                 id: sc.id.clone(),
                 title: sc.shown_title(),
@@ -1355,7 +1492,18 @@ pub fn layout(input: &Input) -> Layout {
                 fuzzy: p.fuzzy,
                 open: p.open,
                 place: sc.place,
-                tip: scene_tip(sc, &when),
+                tip: tips.last().cloned().unwrap_or_default(),
+            });
+        }
+        for (x0, x1, members) in more_boxes(&over) {
+            scene_more.push(SceneMore {
+                row: row.map(str::to_string),
+                tone,
+                x0,
+                x1,
+                y: y + MS_MAX_LINES as f32 * MS_SUB_H,
+                label: format!("+{}", members.len()),
+                scenes: members.iter().map(|&i| (on_row[i].0.id.clone(), on_row[i].0.shown_title(), tips[i].clone())).collect(),
             });
         }
         ms_rows.push(MsRow {
@@ -1574,8 +1722,11 @@ pub fn layout(input: &Input) -> Layout {
         scene_ticks,
         ms_zone,
         lanes_rule_y,
+        scenes_drawn,
         scenes_undated,
         scenes_hidden,
+        scenes_filtered,
+        scene_more,
     }
 }
 
@@ -2313,6 +2464,7 @@ mod tests {
             relative: None,
             pov: None,
             status: None,
+            unit: true,
         }
     }
 
@@ -2336,7 +2488,7 @@ mod tests {
             rule: SpanRule::Fit,
             ribbon: true,
             lanes: true,
-            scenes: SceneInput { scenes, manuscripts: &ms, unread },
+            scenes: SceneInput { scenes, manuscripts: &ms, unread, only: None },
         })
     }
 
@@ -2565,5 +2717,134 @@ mod tests {
         let scenes = vec![scene("Dawn", Some("m1"), Place::Included, None)];
         let l = with_scenes(&[held], &scenes, false);
         assert_eq!(l.held[0].why, "after Dawn");
+    }
+
+    // ── "+N" (P8d) ──
+
+    #[test]
+    fn a_row_stops_at_its_line_cap_and_the_rest_are_behind_one_more_target() {
+        // Twelve scenes on one date, two elsewhere.
+        let mut scenes: Vec<SceneLine> =
+            (0..12).map(|i| scene(&format!("s{i:02}"), Some("m1"), Place::Included, Some(year(1206)))).collect();
+        scenes.push(scene("later", Some("m1"), Place::Included, Some(year(1230))));
+        scenes.push(scene("low", Some("m2"), Place::Included, Some(year(1206))));
+        let l = with_scenes(&[], &scenes, false);
+        let on_m1 = ticks_on(&l, Some("m1"));
+        assert_eq!(on_m1.len(), MS_MAX_LINES + 1, "five of the twelve, and the one clear of them: {on_m1:?}");
+        assert!(on_m1.contains(&"later".to_string()));
+        assert_eq!(l.scene_more.len(), 1);
+        let more = &l.scene_more[0];
+        assert_eq!(more.label, "+7");
+        assert_eq!(more.row.as_deref(), Some("m1"));
+        let behind: Vec<&str> = more.scenes.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(behind, ["s05", "s06", "s07", "s08", "s09", "s10", "s11"], "the ones with no line, in order");
+        assert!(more.scenes.iter().all(|s| !s.2.is_empty()), "each keeps its tooltip");
+        // Every scene is drawn or listed, once.
+        let drawn: usize = l.scene_ticks.len() + l.scene_more.iter().map(|m| m.scenes.len()).sum::<usize>();
+        assert_eq!(drawn, scenes.len());
+        // The row is the cap's lines deep plus the "+N" line, no deeper.
+        let m1 = l.ms_rows.iter().find(|r| r.id.as_deref() == Some("m1")).unwrap();
+        assert_eq!(m1.y_last, m1.y + MS_MAX_LINES as f32 * MS_SUB_H);
+        assert_eq!(more.y, m1.y_last, "the +N is on the row's last line");
+        let ticks_x = l.scene_ticks.iter().find(|t| t.id == "s00").unwrap().x0;
+        assert!(more.x0 <= ticks_x && ticks_x <= more.x1, "under the date it stands for");
+        // Its target is clear of every tick's, and the next row starts below it.
+        let (mx, my, mw, mh) = more.hit();
+        for t in &l.scene_ticks {
+            let (x, y, w, h) = t.hit();
+            assert!(!(x < mx + mw && mx < x + w && y < my + mh && my < y + h), "{} under the +N", t.id);
+        }
+        let m2 = l.ms_rows.iter().find(|r| r.id.as_deref() == Some("m2")).unwrap();
+        assert!(m2.y - SCENE_HIT_H / 2.0 >= more.y + SCENE_HIT_H / 2.0);
+        assert_eq!(ticks_on(&l, Some("m2")), ["low"]);
+        let spoken = more.spoken("The Salt Road");
+        assert!(spoken.starts_with("7 more scenes in The Salt Road: s05, s06"), "{spoken}");
+    }
+
+    #[test]
+    fn a_row_within_its_cap_has_no_more_target_and_crowds_far_apart_get_one_each() {
+        let five: Vec<SceneLine> =
+            (0..MS_MAX_LINES).map(|i| scene(&format!("a{i}"), Some("m1"), Place::Included, Some(year(1206)))).collect();
+        let l = with_scenes(&[], &five, false);
+        assert!(l.scene_more.is_empty());
+        assert_eq!(ticks_on(&l, Some("m1")).len(), MS_MAX_LINES);
+        let mut two_crowds = five.clone();
+        two_crowds.extend((0..7).map(|i| scene(&format!("b{i}"), Some("m1"), Place::Included, Some(year(1206)))));
+        two_crowds.extend((0..8).map(|i| scene(&format!("c{i}"), Some("m1"), Place::Included, Some(year(1300)))));
+        let l = with_scenes(&[], &two_crowds, false);
+        let labels: Vec<&str> = l.scene_more.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels, ["+7", "+3"], "one per crowd, left to right");
+        assert!(l.scene_more[0].x1 <= l.scene_more[1].x0);
+        for m in &l.scene_more {
+            assert!(m.x0 >= plot_x0() && m.x1 <= plot_x1(), "inside the plot: {m:?}");
+            assert!(m.x1 - m.x0 >= MORE_MIN_W);
+        }
+    }
+
+    #[test]
+    fn the_manuscript_filter_draws_only_its_scenes_and_counts_the_rest() {
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1206))),
+            scene("noon", Some("m1"), Place::Included, Some(year(1210))),
+            scene("dusk", Some("m1"), Place::Included, None),
+            scene("cut", None, Place::Cut, Some(year(1220))),
+        ];
+        let only: std::collections::BTreeSet<String> = ["noon".to_string()].into();
+        let cal = Calendar::default();
+        let ms = mss();
+        let run = |unread: bool| {
+            layout(&Input {
+                notes: &[],
+                filter: &Filter::default(),
+                calendar: &cal,
+                order: LaneOrder::FirstAppearance,
+                selected: None,
+                rule: SpanRule::Fit,
+                ribbon: true,
+                lanes: true,
+                scenes: SceneInput { scenes: &scenes, manuscripts: &ms, unread, only: Some(&only) },
+            })
+        };
+        let l = run(false);
+        assert_eq!(ticks_on(&l, Some("m1")), ["noon"]);
+        assert_eq!(l.scenes_filtered, 2, "dawn and dusk; the cut one is hidden by the toggle anyway");
+        assert_eq!((l.scenes_undated, l.scenes_hidden), (0, 0));
+        let l = run(true);
+        assert_eq!(l.scenes_filtered, 3);
+        assert!(ticks_on(&l, None).is_empty());
+    }
+
+    /// A chapter holding scenes has a card (a role), so it is a scene line; it keeps its
+    /// own tick, but the status line counts scenes: it is never "a scene", "a scene with
+    /// no date" or "filtered out" (P8d).
+    #[test]
+    fn a_container_is_drawn_but_never_counted() {
+        let container = |id: &str, span| SceneLine { unit: false, ..scene(id, Some("m1"), Place::Included, span) };
+        let scenes = vec![
+            container("dawn-ch", Some(year(1206))),
+            container("noon-ch", None),
+            scene("gulls", Some("m1"), Place::Included, Some(year(1206))),
+            scene("tide", Some("m1"), Place::Included, None),
+            scene("ember", Some("m1"), Place::Included, Some(year(1210))),
+        ];
+        let l = with_scenes(&[], &scenes, false);
+        assert_eq!(ticks_on(&l, Some("m1")), ["dawn-ch", "gulls", "ember"], "the chapter's own tick stays");
+        assert_eq!((l.scenes_drawn, l.scenes_undated), (2, 1), "gulls and ember drawn; tide has no date");
+        let only: std::collections::BTreeSet<String> = ["gulls".to_string()].into();
+        let cal = Calendar::default();
+        let ms = mss();
+        let l = layout(&Input {
+            notes: &[],
+            filter: &Filter::default(),
+            calendar: &cal,
+            order: LaneOrder::FirstAppearance,
+            selected: None,
+            rule: SpanRule::Fit,
+            ribbon: true,
+            lanes: true,
+            scenes: SceneInput { scenes: &scenes, manuscripts: &ms, unread: false, only: Some(&only) },
+        });
+        assert_eq!(ticks_on(&l, Some("m1")), ["gulls"], "a container never matches, so a filter hides it");
+        assert_eq!((l.scenes_drawn, l.scenes_undated, l.scenes_filtered), (1, 0, 2), "tide and ember, not the chapters");
     }
 }

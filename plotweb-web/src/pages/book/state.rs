@@ -359,6 +359,22 @@ pub(super) struct BookState {
     pub binder_rename_text: Signal<String>,
     /// The manuscript view's level-stack field.
     pub binder_levels_text: Signal<String>,
+    /// The manuscript filter (P8d, §5): chips by status and POV, on this device only,
+    /// like the notes filter. What it does is worked out once per change
+    /// (`super::ms_filter`).
+    pub ms_filter: Signal<crate::binder_model::SceneFilter>,
+    /// Its chip bar is open under the binder's Manuscript header.
+    pub ms_filter_open: Signal<bool>,
+    /// The manuscript view's "Add a status" field (P8d).
+    pub status_new_text: Signal<String>,
+    /// Why the status list editor's last write was not made.
+    pub status_error: Signal<Option<String>>,
+    /// A status name being typed and not yet saved (key, text): every edit of the list
+    /// saves it first, so a click on ↑ ↓ ✕ (rinch fires it on press, before the field's
+    /// blur) never loses it.
+    pub status_pending: Signal<Option<(String, String)>>,
+    /// The timeline's open "+N" list (P8d): the key of the target it belongs to.
+    pub timeline_more: Signal<Option<String>>,
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
@@ -536,6 +552,12 @@ impl BookState {
             binder_renaming: Signal::new(None),
             binder_rename_text: Signal::new(String::new()),
             binder_levels_text: Signal::new(String::new()),
+            ms_filter: Signal::new(Default::default()),
+            ms_filter_open: Signal::new(false),
+            status_new_text: Signal::new(String::new()),
+            status_error: Signal::new(None),
+            status_pending: Signal::new(None),
+            timeline_more: Signal::new(None),
 
             show_book_settings_modal: Signal::new(false),
             edit_book_title: Signal::new(String::new()),

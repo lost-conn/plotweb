@@ -187,8 +187,25 @@ Q3's option (b) would add an explicit "part of" instead.
 `status` holds a short key such as `idea`, `draft` or `revised`, never a display label, so
 an editable list (Q2, option c) can rename a status without touching a single scene. If the
 author's list is editable, it is stored once per project, in `meta.statuses`: a JSON array
-of `{key, label}` in order, last-writer-wins as a whole (two devices editing the list at
-once is rare, and the loser's edit is one rename). Colour comes from the place in the list,
+of `{key, label}` in order, written whole (`card::set_statuses`). As built in P8d it is
+**read as the union** of the register's conflicting values (`cards::statuses_from_values`),
+not last-writer-wins, so two devices editing the list at once lose no entry:
+
+- every status either value holds is in the list: the winner's (Automerge's pick of the
+  register) in its order, then each status only a losing value holds, after the nearest
+  status before it that the list has;
+- a status both renamed reads as the **winner's** label (the same on every replica);
+- a status one device removed while the other edited the list comes back (it is still in
+  the other value): safer than a lost entry, and the author can remove it again;
+- a reorder on one side keeps the winner's order for the statuses both hold;
+- the next write of the list (any edit) settles the register to the one value shown.
+
+The 409 rescue carries this device's list edits three-way onto the server's list
+(`cards::carry_status_list`): additions, removals, renames and a reorder made only here;
+what both sides changed (a name, a removal against a rename, the order) keeps the
+server's side and is named in the rescue's one notice. A new status's key is made from its
+label and is never one a scene holds (a removed status's key stays with its scenes); only
+**Add back** re-adopts such a key. Colour comes from the place in the list,
 from dim to amber to teal, so there is no colour picker. A scene whose key is no longer in
 the list shows the key itself, dim, and the filter still offers it, so nothing vanishes. No
 key in the list is the default; a new scene has no status. A key is at most
