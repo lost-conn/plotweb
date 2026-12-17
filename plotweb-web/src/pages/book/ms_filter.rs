@@ -263,7 +263,7 @@ pub(super) fn render_bar(__scope: &mut RenderScope, state: BookState, store: App
                 }
             }
             // What the filter says in words (the counts are in the header above).
-            div { class: "notes-filter-status", id: "ms-filter-status-line", role: "status",
+            div { class: "ms-filter-said", id: "ms-filter-status-line", role: "status",
                 {move || {
                     let said = summary(state, store);
                     if said.is_empty() { "Nothing filtered".to_string() } else { said }

@@ -255,7 +255,7 @@ pub(super) const NOTES_CSS: &str = r#"
 .notes-filter-clear:hover {
     color: var(--rinch-color-text);
 }
-.notes-filter-status {
+.notes-filter-status, .ms-filter-said {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-dimmed);
