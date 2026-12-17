@@ -9,7 +9,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::AuthSession;
-use crate::rhype::quote;
 use crate::routes::verify_book_ownership;
 use crate::AppState;
 
@@ -162,25 +161,11 @@ pub async fn serve_beta(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    // Look up book_id from token
-    let link = state
-        .rhype
-        .find_one(format!("BetaLink.filter(.token == {}).limit(1)", quote(&token)))
-        .await
-        .ok()
-        .flatten();
-
-    let (book_id, active) = match link {
-        Some(o) => (
-            o.string("book_id").unwrap_or_default(),
-            o.bool("active").unwrap_or(false),
-        ),
-        None => return StatusCode::NOT_FOUND.into_response(),
+    // The link must open: it exists, is active, and its manuscript is not paused (P9a).
+    let book_id = match crate::routes::beta::open_link(&state, &token).await {
+        Ok(link) => link.string("book_id").unwrap_or_default(),
+        Err((status, _)) => return status.into_response(),
     };
-
-    if !active {
-        return StatusCode::FORBIDDEN.into_response();
-    }
 
     serve_image_file(&state, &book_id, &filename).await
 }

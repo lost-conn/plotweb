@@ -237,21 +237,67 @@ pub enum ReaderPageRead {
     NoManuscript,
 }
 
-/// The manuscript a beta link reads (P9a, §2.5): the one it was made for, or (an empty
-/// field: every link made before P9) the primary.
+/// The manuscript a beta link reads (P9a, §2.5), as [`link_root`] resolved it.
 pub fn link_manuscript(manuscript_id: &str) -> Which<'_> {
     Which::param(Some(manuscript_id))
 }
 
-/// Whether a live link's manuscript is gone from the book (in the trash, say): such a
-/// link answers like a deactivated one until the manuscript is restored (Q9). A link on
-/// the primary (empty field) or pinned to a frozen copy is never paused. Fails open on
-/// a read error (the read that follows reports it).
-pub async fn link_paused(state: &AppState, book_id: &str, manuscript_id: &str, pinned: Option<&str>) -> bool {
-    if manuscript_id.trim().is_empty() || pinned.is_some_and(|p| !p.is_empty()) {
-        return false;
+/// What a beta link reads (P9a, §2.5, Q9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkRoot {
+    /// The root of the manuscript it reads.
+    Reads(String),
+    /// A live link whose manuscript is not a live manuscript of the book (in the trash,
+    /// say): it answers like a deactivated link until the manuscript is restored.
+    Paused,
+}
+
+/// The manuscript a beta link reads: the one it was made for, or, for a link with
+/// none (every link made before P9a), the project's **stored** primary
+/// (`meta.primary`; a book with no project: its own id), **never** the first live
+/// manuscript the author's surfaces fall back to once the primary is trashed. So a link
+/// never moves to another manuscript by itself: a live link whose manuscript is not
+/// live is [`LinkRoot::Paused`]. A pinned link reads its frozen copy and is never
+/// paused (its root still names the manuscript it was made for).
+///
+/// Fails closed: when the book's tree cannot be read (logged), only the book's own id
+/// is let through (a book with no tree has no other manuscript), and its reads report
+/// the error.
+pub async fn link_root(state: &AppState, book_id: &str, field: &str, pinned: bool) -> LinkRoot {
+    let field = field.trim();
+    let Some(read) = crate::manuscript::read(state, book_id).await else {
+        let root = if field.is_empty() { book_id } else { field };
+        return if pinned || root == book_id { LinkRoot::Reads(root.to_string()) } else { LinkRoot::Paused };
+    };
+    let root = match field {
+        "" => read.stored_primary.as_ref().map_or(book_id, |p| p.as_str()).to_string(),
+        named => named.to_string(),
+    };
+    if pinned || read.select(Which::Named(&root)).is_some() {
+        LinkRoot::Reads(root)
+    } else {
+        LinkRoot::Paused
     }
-    manuscript_gone(state, book_id, manuscript_id.trim()).await
+}
+
+/// The manuscript a link made now with none named reads: the one the author's own
+/// surfaces show (the primary, or the fallback once it is trashed; a book with no tree:
+/// its own id). Stored on the link, so it never moves (§2.5). `None` when the book has
+/// no live manuscript.
+pub async fn default_root(state: &AppState, book_id: &str) -> Option<String> {
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => read.view.primary.map(|p| p.0),
+        None => Some(book_id.to_string()),
+    }
+}
+
+/// Whether `root` is the book's stored primary manuscript, the only one a git version
+/// (F4's pre-checkpoint pins) can hold.
+pub async fn is_stored_primary(state: &AppState, book_id: &str, root: &str) -> bool {
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => read.stored_primary.as_ref().map_or(book_id, |p| p.as_str()) == root,
+        None => root == book_id,
+    }
 }
 
 /// Whether `manuscript_id` is not a live manuscript of the book.

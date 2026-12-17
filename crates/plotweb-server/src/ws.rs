@@ -24,12 +24,20 @@ pub enum WsMessage {
 
 /// The channel only the book's **author** listens on, beside the book's shared one.
 ///
-/// The shared channel (keyed by the bare book id) reaches the author *and* every beta
-/// reader of the book. Anything involving the author's AI agent — its review comments,
+/// The shared channel (keyed by the bare book id) reaches the author; a reader-visible
+/// event also goes to the readers of the manuscript holding its section
+/// ([`reader_channel`]). Anything involving the author's AI agent — its review comments,
 /// its replies, and replies to or changes on its comments — goes here instead, because
 /// readers must never see agent feedback, not even an id of it.
 pub fn author_channel(book_id: &str) -> String {
     format!("author:{book_id}")
+}
+
+/// The channel a beta reader's socket hears (P9a): its link's manuscript's, so a
+/// reader of one manuscript never hears of feedback (or quotes) on another. The book's
+/// shared channel (the bare book id) is the author's alone since then.
+pub fn reader_channel(book_id: &str, manuscript_root: &str) -> String {
+    format!("reader:{book_id}:{manuscript_root}")
 }
 
 pub struct FeedbackBroadcaster {

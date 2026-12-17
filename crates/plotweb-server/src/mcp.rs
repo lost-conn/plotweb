@@ -1005,26 +1005,42 @@ impl PlotwebMcp {
             if !auth.in_scope(&id) {
                 continue;
             }
-            let manuscripts = match self.every_manuscript(&id).await {
-                Ok(m) => m,
-                Err(e) => return Ok(e),
-            };
-            let manuscripts: Vec<Value> = manuscripts
-                .iter()
-                .map(|m| {
-                    json!({
-                        "id": m.id,
-                        "title": m.title,
-                        "word_count": m.sections.iter().map(|c| c.word_count).sum::<u64>(),
-                        "section_count": m.sections.len(),
-                    })
-                })
-                .collect();
-            let (title, note_count) = match crate::manuscript::read(&self.state, &id).await {
-                Some(read) => (read.structure.title.clone(), crate::routes::books::note_count(&read)),
-                None => {
+            // Counts only (P9a review): the cached word count of each included body and
+            // the tree's sections, never the prose. A project whose tree cannot be read
+            // is listed as its row says, the way list_books degrades, never failing the
+            // whole list.
+            let (title, note_count, manuscripts) = match crate::manuscript::read_checked(&self.state, &id).await {
+                Ok(Some(read)) => {
+                    let manuscripts: Vec<Value> = read
+                        .manuscripts()
+                        .iter()
+                        .map(|m| {
+                            let words: u64 = crate::manuscript::body_docs(m)
+                                .iter()
+                                .map(|(_, doc)| crate::routes::canonical_word_count(&self.state, &id, doc).unwrap_or(0))
+                                .sum();
+                            json!({
+                                "id": m.manuscript.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
+                                "title": crate::manuscript::title_of(m, &read.structure),
+                                "word_count": words,
+                                "section_count": m.sections().len(),
+                            })
+                        })
+                        .collect();
+                    (read.structure.title.clone(), crate::routes::books::note_count(&read), manuscripts)
+                }
+                other => {
+                    if let Err(e) = other {
+                        eprintln!("[mcp] list_projects: book {id}: {e}");
+                    }
+                    let title = row.string("title").unwrap_or_default();
+                    let chapters = match self.state.live_git() {
+                        Some(git) => git.get_book(&id).await.map(|b| b.chapter_order.len()).unwrap_or(0),
+                        None => 0,
+                    };
                     let notes = notes::list_notes_checked(&self.state, &id).await.map(|n| n.notes.len()).unwrap_or(0);
-                    (row.string("title").unwrap_or_default(), notes as u64)
+                    let one = json!({ "id": id, "title": title, "word_count": 0, "section_count": chapters });
+                    (title, notes as u64, vec![one])
                 }
             };
             projects.push(json!({ "id": id, "title": title, "note_count": note_count, "manuscripts": manuscripts }));

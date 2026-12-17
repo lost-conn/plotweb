@@ -767,8 +767,20 @@ pub async fn ws_author_feedback(
     }
     // The author hears the book's shared channel and their own: agent comments are
     // broadcast only on the latter (see `ws::author_channel`).
-    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, book_id, true))
+    let channels = vec![book_id.clone(), crate::ws::author_channel(&book_id)];
+    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, channels, None))
         .into_response()
+}
+
+/// The channel a reader's socket on link `token` hears: its manuscript's
+/// (`ws::reader_channel`, P9a), so a reader never hears of another manuscript's
+/// feedback. `None` for a link that cannot be opened (unknown, deactivated, or its
+/// manuscript paused): the socket is closed at once.
+pub async fn reader_socket_channel(state: &AppState, token: &str) -> Option<String> {
+    let link = crate::routes::beta::open_link(state, token).await.ok()?;
+    let book_id = link.string("book_id")?;
+    let root = link.string("manuscript_id")?;
+    Some(crate::ws::reader_channel(&book_id, &root))
 }
 
 /// WebSocket endpoint for reader feedback (public, token-based).
@@ -777,36 +789,24 @@ pub async fn ws_reader_feedback(
     AxumPath(token): AxumPath<String>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    // Look up book_id from token (active links only)
-    let book_id = state
-        .rhype
-        .find_one(format!(
-            "BetaLink.filter(.token == {} && .active == true).limit(1)",
-            rhype::quote(&token)
-        ))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|o| o.string("book_id"))
-        .unwrap_or_default();
-
-    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, book_id, false))
+    let channels: Vec<String> = reader_socket_channel(&state, &token).await.into_iter().collect();
+    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, channels, Some(token)))
 }
 
-async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: String, author: bool) {
-    if book_id.is_empty() {
+/// Relay every message on `channels` to the socket until it closes. A reader's socket
+/// (`reader` = its link's token) is closed at the first keepalive after its link stops
+/// opening on the same channel (deactivated, deleted, its manuscript trashed or moved).
+async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, channels: Vec<String>, reader: Option<String>) {
+    let Some(first) = channels.first().cloned() else {
         return;
-    }
-
-    let mut rx = state.broadcaster.subscribe(&book_id);
-    // Readers get a receiver that never yields: holding the sender half keeps it open
-    // without registering any channel for them.
-    let author_key = ws::author_channel(&book_id);
+    };
+    let mut rx = state.broadcaster.subscribe(&first);
+    // A second channel (the author's own) or a receiver that never yields: holding the
+    // sender half keeps it open without registering any channel.
     let (_never_tx, never_rx) = tokio::sync::broadcast::channel::<String>(1);
-    let mut author_rx = if author {
-        state.broadcaster.subscribe(&author_key)
-    } else {
-        never_rx
+    let mut second_rx = match channels.get(1) {
+        Some(channel) => state.broadcaster.subscribe(channel),
+        None => never_rx,
     };
 
     // Keepalive ping so dead half-open connections are detected.
@@ -826,7 +826,7 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
                     Err(_) => break,
                 }
             }
-            msg = author_rx.recv() => {
+            msg = second_rx.recv() => {
                 match msg {
                     Ok(text) => {
                         if socket.send(Message::Text(text.into())).await.is_err() {
@@ -844,6 +844,11 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
                 }
             }
             _ = ping.tick() => {
+                if let Some(token) = &reader
+                    && reader_socket_channel(&state, token).await.as_ref() != Some(&first)
+                {
+                    break;
+                }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
@@ -851,11 +856,10 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
         }
     }
 
-    // Drop our subscription and prune the channel if no readers remain.
+    // Drop our subscriptions and prune the channels if no listeners remain.
     drop(rx);
-    drop(author_rx);
-    state.broadcaster.cleanup(&book_id);
-    if author {
-        state.broadcaster.cleanup(&author_key);
+    drop(second_rx);
+    for channel in &channels {
+        state.broadcaster.cleanup(channel);
     }
 }

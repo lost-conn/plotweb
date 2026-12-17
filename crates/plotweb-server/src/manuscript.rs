@@ -80,6 +80,10 @@ pub struct Read {
     pub view: ManuscriptView,
     /// Every manuscript's stored settings, to turn the view to another one.
     settings: BTreeMap<NodeId, ManuscriptMeta>,
+    /// The primary manuscript as stored (`meta.primary`; a `book:`-served book's own
+    /// id), live or not: never the first-live fallback `view.primary` may be. What a
+    /// beta link made before P9 (no manuscript of its own) reads.
+    pub stored_primary: Option<NodeId>,
 }
 
 impl Read {
@@ -94,9 +98,9 @@ impl Read {
             };
         };
         let settings = self.settings.get(&NodeId::from(root)).cloned().unwrap_or_default();
-        let Read { structure, view, settings: all } = self;
+        let Read { structure, view, settings: all, stored_primary } = self;
         let view = view.for_manuscript(root, settings)?;
-        Some(Read { structure, view, settings: all })
+        Some(Read { structure, view, settings: all, stored_primary })
     }
 
     /// This read turned to the manuscript holding node `id`, if one does.
@@ -189,7 +193,12 @@ pub fn read_blocking(
             Some((project, _)) => {
                 // One materialisation: the legacy shape is derived from the same tree.
                 let view = ManuscriptView::of_project(&project);
-                Ok(Some(Read { structure: view.legacy_view(), view, settings: project.manuscripts() }))
+                Ok(Some(Read {
+                    structure: view.legacy_view(),
+                    view,
+                    settings: project.manuscripts(),
+                    stored_primary: project.meta().primary,
+                }))
             }
             None => Err(format!("{}: no project document", crate::projects::doc_id(book_id))),
         };
@@ -202,7 +211,7 @@ pub fn read_blocking(
     let structure =
         plotweb_crdt::materialize_book_structure(&bytes).map_err(|e| format!("{doc}: unreadable: {e}"))?;
     let view = book_view(book_id, &structure)?;
-    Ok(Some(Read { structure, view, settings: BTreeMap::new() }))
+    Ok(Some(Read { structure, view, settings: BTreeMap::new(), stored_primary: Some(NodeId::from(book_id)) }))
 }
 
 /// The tree a `book:`-served book's project would have (written nowhere).
@@ -328,10 +337,15 @@ pub async fn every_manuscript(state: &AppState, book_id: &str) -> Result<Vec<Wal
         return Ok(vec![Walk { parts, rules: PageRules::LEGACY, view: None, own: None }]);
     };
     let roots: Vec<NodeId> = read.view.tree.manuscripts().to_vec();
-    let Read { structure, view, settings } = read;
+    let Read { structure, view, settings, stored_primary } = read;
     let mut out = Vec::new();
     for root in roots {
-        let one = Read { structure: structure.clone(), view: view.clone(), settings: settings.clone() };
+        let one = Read {
+            structure: structure.clone(),
+            view: view.clone(),
+            settings: settings.clone(),
+            stored_primary: stored_primary.clone(),
+        };
         if let Some(one) = one.select(Which::Named(root.as_str())) {
             out.push(walk(state, book_id, one).await?);
         }
@@ -354,9 +368,10 @@ async fn walk(state: &AppState, book_id: &str, read: Read) -> Result<Walk, Strin
         _ => Vec::new(),
     };
     let mut out = Vec::new();
+    let top = read.top_level();
     for (index, section) in read.view.sections().into_iter().enumerate() {
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
-        out.push(build_part(state, book_id, &read, index, &section, git)?);
+        out.push(build_part(state, book_id, &read, &top, index, &section, git)?);
     }
     let own = (!read.view.is_primary()).then(|| (read.title(), read.view.font_settings_json.clone()));
     Ok(Walk { parts: out, rules, view: Some(read.view), own })
@@ -451,7 +466,7 @@ pub async fn page(
             }
             _ => None,
         };
-        parts.push(build_part(state, book_id, &read, *index, section, git)?);
+        parts.push(build_part(state, book_id, &read, &top, *index, section, git)?);
     }
     Ok(PageRead::Page(PageParts { kind: page.kind, parts, rules }))
 }
@@ -493,7 +508,7 @@ pub async fn part_and_view(
         }
         _ => None,
     };
-    let part = build_part(state, book_id, &read, index, &section, git)?;
+    let part = build_part(state, book_id, &read, &read.top_level(), index, &section, git)?;
     Ok(Some((Some(part), Some(read.view))))
 }
 
@@ -522,6 +537,7 @@ fn build_part(
     state: &AppState,
     book_id: &str,
     read: &Read,
+    top: &[String],
     index: usize,
     section: &Section,
     git: Option<plotweb_git::ChapterData>,
@@ -567,7 +583,7 @@ fn build_part(
         },
     };
     let flow = view.flow_section(section);
-    let limit = limit_in(&read.top_level(), &flow);
+    let limit = limit_in(top, &flow);
     let ancestors: Vec<String> = flow.ancestors.into_iter().map(|a| a.0).collect();
     Ok(Part {
         chapter,

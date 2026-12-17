@@ -119,7 +119,12 @@ REST `/chapters` and `/notes` (scripts, tests), `Book.word_count` / `chapter_cou
 `font_settings` (older clients' cards and editors), `legacy_view` and fold-back, MCP tools
 called without `manuscript_id`, import without a target, beta links and checkpoints made
 before P9. If it is trashed, `primary_manuscript` falls back to the first live one, as now,
-and restoring it makes it primary again. No surface built in P9 relies on it.
+and restoring it makes it primary again. No surface built in P9 relies on it. So once the
+primary is trashed, every default surface (no manuscript named: cards, REST `/chapters`,
+Preview, export, MCP without `manuscript_id`) shows the fallback manuscript **under the
+project's title** (§2.3), until the primary is restored. Beta links do not follow it: a
+link with no manuscript of its own reads the stored primary only and pauses while it is
+in the trash (§2.5, P9a review).
 
 ### 2.2 Server reading
 
@@ -402,6 +407,13 @@ So, unlike P8's "nothing requires it":
 No manuscript can be made by a user before P9d, so the gate first matters there; it is
 built in P9c so it is in place first.
 
+**Rollback is one-way from P9a.** P9a adds `BetaLink.manuscript_id` to rhypedb, and a
+build from before it refuses to open a store that has the field (`allow_schema_shrink`),
+so it does not boot; P9b's `Checkpoint.manuscript_id` repeats this. Rolling back means
+restoring the rhypedb backup taken before the release, or shipping a build that opens
+with shrink allowed (which drops the fields and what they held). DEPLOY.md, "Rolling back
+past a schema change".
+
 ---
 
 ## 7. Slicing
@@ -499,7 +511,11 @@ manuscript (c) before a user can make one (d).
 - **A second manuscript without history.** P9b lands before anyone can make one; its test
   proves an edit in only the second records a checkpoint.
 - **Readers seeing the wrong book.** A link carries its manuscript from creation; every
-  existing link is the primary's (empty field), which is what it reads today.
+  existing link is the primary's (empty field), which is what it reads today: the
+  **stored** primary only, never the first-live fallback, so trashing the primary pauses
+  those links rather than moving them. Reader sockets hear only their manuscript's
+  channel.
+- **Rollback.** One-way from P9a (rhypedb schema, §6); DEPLOY.md says what it takes.
 - **Duplicate leaving orphans or mixing lineages.** Bodies first, structure in one change,
   bodies removed on refusal (import's tested rule); new documents only; the property that
   the source is untouched is tested byte for byte.

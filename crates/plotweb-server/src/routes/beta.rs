@@ -140,15 +140,27 @@ pub async fn create_link(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "reader_name is required" })));
     }
 
-    // The manuscript it reads (P9a): absent is the primary; one that is not a live
-    // manuscript of the book is refused, never read as the primary.
-    let manuscript_id = req.manuscript_id.as_deref().map(str::trim).filter(|m| !m.is_empty());
-    if let Some(m) = manuscript_id
+    // The manuscript it reads (P9a), stored on the link so it never moves by itself:
+    // the one named (one that is not a live manuscript of the book is refused, never
+    // read as the primary), else the one the author's surfaces show now (an older
+    // client names none).
+    let named = req.manuscript_id.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if let Some(m) = named
         && crate::beta_frozen::manuscript_gone(&state, &book_id, m).await
     {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" })));
     }
+    let manuscript_id = match named {
+        Some(m) => Some(m.to_string()),
+        None => crate::beta_frozen::default_root(&state, &book_id).await,
+    };
+    let manuscript_id = manuscript_id.as_deref();
     let which = crate::manuscript::Which::param(manuscript_id);
+    if let Some(pc) = req.pinned_commit.as_deref()
+        && let Some(refusal) = git_pin_refused(&state, &book_id, pc, manuscript_id.unwrap_or_default()).await
+    {
+        return refusal;
+    }
 
     let id = Uuid::new_v4().to_string();
     let token = Uuid::new_v4().to_string();
@@ -273,8 +285,18 @@ pub async fn update_link(
         let Some(row) = row else {
             return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" })));
         };
-        // A pin freezes the link's own manuscript (P9a).
-        let manuscript_id = manuscript_of(&row);
+        // A pin freezes the link's own manuscript (P9a; a link with none: the stored
+        // primary, never a fallback).
+        let manuscript_id =
+            match crate::beta_frozen::link_root(&state, &book_id, &manuscript_of(&row), true).await {
+                crate::beta_frozen::LinkRoot::Reads(root) => root,
+                crate::beta_frozen::LinkRoot::Paused => unreachable!("a pinned read is never paused"),
+            };
+        if let Some(pc) = pinned.as_deref()
+            && let Some(refusal) = git_pin_refused(&state, &book_id, pc, &manuscript_id).await
+        {
+            return refusal;
+        }
         let which = crate::beta_frozen::link_manuscript(&manuscript_id);
         let resolved = match pinned.as_deref() {
             Some(pc) => {
@@ -375,25 +397,47 @@ async fn link_by_token(state: &AppState, token: &str) -> Option<crate::rhype::Rh
 /// A link a reader may use now: found, active, and (a live link on a manuscript other
 /// than the primary) its manuscript not in the trash. A paused link answers like a
 /// deactivated one, with its own words, until the manuscript is restored (P9a, Q9).
-async fn open_link(
+pub(crate) async fn open_link(
     state: &AppState,
     token: &str,
 ) -> Result<crate::rhype::RhypeObject, (StatusCode, Json<serde_json::Value>)> {
-    let Some(link) = link_by_token(state, token).await else {
+    let Some(mut link) = link_by_token(state, token).await else {
         return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))));
     };
     if !link.bool("active").unwrap_or(false) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" }))));
     }
     let book_id = link.string("book_id").unwrap_or_default();
-    let pinned = link.string("pinned_commit");
-    if crate::beta_frozen::link_paused(state, &book_id, &manuscript_of(&link), pinned.as_deref()).await {
-        return Err((
+    let pinned = link.string("pinned_commit").is_some_and(|p| !p.is_empty());
+    match crate::beta_frozen::link_root(state, &book_id, &manuscript_of(&link), pinned).await {
+        // The opened row carries the manuscript it reads, resolved (an empty field is
+        // the stored primary), for every route after this to read by name.
+        crate::beta_frozen::LinkRoot::Reads(root) => {
+            link.fields.insert("manuscript_id".to_string(), serde_json::Value::String(root));
+            Ok(link)
+        }
+        crate::beta_frozen::LinkRoot::Paused => Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "this manuscript is not available right now" })),
-        ));
+        )),
     }
-    Ok(link)
+}
+
+/// A git version (F4's pre-checkpoint pin, anything but `HEAD`) holds the primary
+/// manuscript only: refused for a link on any other (P9a).
+async fn git_pin_refused(
+    state: &AppState,
+    book_id: &str,
+    pinned: &str,
+    root: &str,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    if pinned.eq_ignore_ascii_case("HEAD") || crate::beta_frozen::is_stored_primary(state, book_id, root).await {
+        return None;
+    }
+    Some((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": "a version from before checkpoints holds only the primary manuscript; pin HEAD instead" })),
+    ))
 }
 
 /// A link row's manuscript (empty: the primary).
@@ -913,7 +957,8 @@ pub async fn reader_create_feedback(
 
     let comment = req.comment.trim().to_string();
 
-    state.broadcaster.broadcast(&book_id, &WsMessage::NewFeedback(BetaFeedback {
+    let section = req.chapter_id.clone();
+    broadcast_for(&state, &book_id, Some(&section), false, &WsMessage::NewFeedback(BetaFeedback {
         id: id.clone(),
         link_id: link_id.clone(),
         chapter_id: req.chapter_id.clone(),
@@ -925,7 +970,8 @@ pub async fn reader_create_feedback(
         created_at: now,
         replies: Vec::new(),
         source: FEEDBACK_SOURCE_READER.to_string(),
-    }));
+    }))
+    .await;
 
     // Email notification to the book author
     if let Some(ref email_service) = state.email {
@@ -981,18 +1027,20 @@ pub async fn reader_reply_to_feedback(
     let reader_name = link.string("reader_name").unwrap_or_default();
 
     // Verify the feedback belongs to this link
-    let owns = state
+    let owned = state
         .rhype
-        .exists(format!(
+        .find_one(format!(
             "BetaFeedback.filter(.uuid == {} && .link_id == {}).limit(1)",
             quote(&feedback_id),
             quote(&link_id)
         ))
         .await
-        .unwrap_or(false);
-    if !owns {
+        .ok()
+        .flatten();
+    let Some(owned) = owned else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "feedback not found" })));
-    }
+    };
+    let section = owned.string("chapter_id").unwrap_or_default();
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1009,7 +1057,7 @@ pub async fn reader_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    state.broadcaster.broadcast(&book_id, &WsMessage::NewReply {
+    broadcast_for(&state, &book_id, Some(&section), false, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1019,7 +1067,8 @@ pub async fn reader_reply_to_feedback(
             content: reply_content.clone(),
             created_at: now,
         },
-    });
+    })
+    .await;
 
     // Email notification to the book author
     if let Some(ref email_service) = state.email {
@@ -1080,10 +1129,12 @@ pub async fn resolve_feedback(
         ))
         .await;
 
-    broadcast_for(&state, &book_id, row_is_agent(&fb), &WsMessage::FeedbackResolved {
+    let section = fb.string("chapter_id");
+    broadcast_for(&state, &book_id, section.as_deref(), row_is_agent(&fb), &WsMessage::FeedbackResolved {
         feedback_id: feedback_id.clone(),
         resolved,
-    });
+    })
+    .await;
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -1115,11 +1166,13 @@ pub async fn delete_feedback(
             .await;
     }
 
-    // An id that was never an agent's goes out as before; an agent comment's id is
-    // news only to the author.
-    broadcast_for(&state, &book_id, agent, &WsMessage::FeedbackDeleted {
+    // An id that was never an agent's goes out as before (to its section's readers
+    // when it was a row); an agent comment's id is news only to the author.
+    let section = fb.as_ref().and_then(|fb| fb.string("chapter_id"));
+    broadcast_for(&state, &book_id, section.as_deref(), agent, &WsMessage::FeedbackDeleted {
         feedback_id: feedback_id.clone(),
-    });
+    })
+    .await;
 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -1166,7 +1219,8 @@ pub async fn author_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    broadcast_for(&state, &book_id, agent, &WsMessage::NewReply {
+    let section = fb.string("chapter_id");
+    broadcast_for(&state, &book_id, section.as_deref(), agent, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1176,7 +1230,8 @@ pub async fn author_reply_to_feedback(
             content: reply_content.clone(),
             created_at: now,
         },
-    });
+    })
+    .await;
 
     // Email notification to the beta reader (if they have an account). An agent's
     // comment has no reader to tell.
@@ -1331,11 +1386,11 @@ pub async fn claim_link(
     let user_id: Option<String> = session.get("user_id").await.ok().flatten();
 
     if let Some(user_id) = user_id {
-        // Only claim if the link exists, is active, and has no user attached.
-        if let Some(link) = link_by_token(&state, &token).await {
-            let active = link.bool("active").unwrap_or(false);
+        // Only claim if the link opens (exists, is active, its manuscript not paused)
+        // and has no user attached.
+        if let Ok(link) = open_link(&state, &token).await {
             let unattached = link.string("user_id").is_none();
-            if active && unattached {
+            if unattached {
                 let _ = state
                     .rhype
                     .exec(format!(
@@ -1458,17 +1513,33 @@ pub(crate) fn row_is_agent(row: &crate::rhype::RhypeObject) -> bool {
     row.str("source") == Some(FEEDBACK_SOURCE_AGENT)
 }
 
-/// Send a feedback event to the right audience: the book's shared channel (the
-/// author and every reader of the book) for reader feedback, or the author's
-/// channel alone for anything touching an agent's comment — readers must never
-/// learn about those, not even by id.
-pub(crate) fn broadcast_for(state: &AppState, book_id: &str, author_only: bool, msg: &WsMessage) {
+/// Send a feedback event to the right audience: for reader feedback, the book's
+/// shared channel (the author) and the readers of the manuscript holding `section`
+/// (P9a: never another manuscript's; nobody's when the section is in none, or unknown);
+/// for anything touching an agent's comment, the author's channel alone — readers must
+/// never learn about those, not even by id.
+pub(crate) async fn broadcast_for(
+    state: &AppState,
+    book_id: &str,
+    section: Option<&str>,
+    author_only: bool,
+    msg: &WsMessage,
+) {
     if author_only {
         state
             .broadcaster
             .broadcast(&crate::ws::author_channel(book_id), msg);
-    } else {
-        state.broadcaster.broadcast(book_id, msg);
+        return;
+    }
+    state.broadcaster.broadcast(book_id, msg);
+    let Some(section) = section else { return };
+    let root = match crate::manuscript::read(state, book_id).await {
+        Some(read) => plotweb_crdt::project::binder::manuscript_of(&read.view.tree, section).map(|r| r.0),
+        // No tree: the book is its one manuscript.
+        None => Some(book_id.to_string()),
+    };
+    if let Some(root) = root {
+        state.broadcaster.broadcast(&crate::ws::reader_channel(book_id, &root), msg);
     }
 }
 
@@ -1586,7 +1657,7 @@ pub(crate) async fn create_agent_feedback(
         replies: Vec::new(),
         source: FEEDBACK_SOURCE_AGENT.to_string(),
     };
-    broadcast_for(state, book_id, true, &WsMessage::NewFeedback(feedback.clone()));
+    broadcast_for(state, book_id, None, true, &WsMessage::NewFeedback(feedback.clone())).await;
     Ok(feedback)
 }
 
@@ -1625,9 +1696,10 @@ pub(crate) async fn create_agent_reply(
         content: content.to_string(),
         created_at: now,
     };
-    broadcast_for(state, book_id, true, &WsMessage::NewReply {
+    broadcast_for(state, book_id, None, true, &WsMessage::NewReply {
         feedback_id: feedback_id.to_string(),
         reply: reply.clone(),
-    });
+    })
+    .await;
     Some(Ok(reply))
 }

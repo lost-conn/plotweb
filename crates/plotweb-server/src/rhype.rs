@@ -318,6 +318,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+/// Rollback is one-way (DEPLOY.md, "Rolling back past a schema change"): a build
+    /// from before P9a (no `BetaLink.manuscript_id`) refuses a store this build has
+    /// opened, rather than drop the field. Pinned so the release note stays true.
+    #[tokio::test]
+    async fn a_build_from_before_beta_links_had_a_manuscript_refuses_a_store_this_one_opened() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9a_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(RhypeStore::open(&dir).expect("open with this schema"));
+        let old_sdl = SCHEMA_SDL.replace("    manuscript_id: String\n", "");
+        let refused = RhypeStore::open_with(&dir, &old_sdl).err().expect("the older schema is refused");
+        assert!(refused.to_string().contains("allow_schema_shrink"), "{refused}");
+        // Refused before anything was written: this build still opens it.
+        drop(RhypeStore::open(&dir).expect("still opens with this schema"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn user_create(uuid: &str, username: &str, email: &str) -> String {
         format!(
             "User.create({})",
