@@ -282,13 +282,27 @@ pub async fn link_root(state: &AppState, book_id: &str, field: &str, pinned: boo
     }
 }
 
-/// What a link check needs of a project ([`link_root`]).
+/// What a link check needs of a project ([`link_root`]), and which manuscripts have a
+/// history (P9b, `routes::history`).
 #[derive(Debug, Clone)]
-struct Manuscripts {
+pub(crate) struct Manuscripts {
     /// `meta.primary` as stored, live or not.
-    stored_primary: Option<String>,
-    /// Its live manuscripts' roots.
-    live: Vec<String>,
+    pub stored_primary: Option<String>,
+    /// Its live manuscripts' roots, in the project's order.
+    pub live: Vec<String>,
+    /// The roots of its manuscripts in the trash.
+    pub trashed: Vec<String>,
+}
+
+impl Manuscripts {
+    /// The manuscript a caller naming none reads ([`plotweb_crdt::project::primary_manuscript`]):
+    /// the stored primary while it is live, else the first live one.
+    pub fn primary(&self) -> Option<&str> {
+        match &self.stored_primary {
+            Some(p) if self.live.contains(p) => Some(p),
+            _ => self.live.first().map(String::as_str),
+        }
+    }
 }
 
 /// The last [`Manuscripts`] read per project, with the project's write count then
@@ -299,17 +313,27 @@ static MANUSCRIPTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashM
 /// A project-backed book's [`Manuscripts`]; `None` for a book with no project (served
 /// from `book:`, not cut over: one manuscript, its own id) and, logged, for one whose
 /// project cannot be read (fails closed in [`link_root`]).
-async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
+pub(crate) async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
+    match book_manuscripts_checked(state, book_id).await {
+        Ok(known) => known,
+        Err(e) => {
+            eprintln!("[beta] book {book_id}: {e}");
+            None
+        }
+    }
+}
+
+/// [`book_manuscripts`], telling a book with no project (`Ok(None)`) from one whose
+/// project cannot be read (`Err`): for a caller that must not read "unreadable" as
+/// "absent" (the history routes answer 500).
+pub(crate) async fn book_manuscripts_checked(state: &AppState, book_id: &str) -> Result<Option<Manuscripts>, String> {
     if !state.cutover.is_cut_over(book_id) {
-        return None;
+        return Ok(None);
     }
     match crate::projects::ensure(state, book_id).await {
         Ok(true) => {}
-        Ok(false) => return None,
-        Err(e) => {
-            eprintln!("[beta] book {book_id}: which document is live: {e}");
-            return None;
-        }
+        Ok(false) => return Ok(None),
+        Err(e) => return Err(format!("which document is live: {e}")),
     }
     let doc = crate::projects::doc_id(book_id);
     // Counted before reading: a write landing meanwhile only makes the next ask read again.
@@ -317,22 +341,16 @@ async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts
     if let Some((at, known)) = MANUSCRIPTS.lock().ok().and_then(|m| m.get(&doc).cloned())
         && at == writes
     {
-        return Some(known);
+        return Ok(Some(known));
     }
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let read = tokio::task::spawn_blocking(move || crate::projects::load_blocking(&crdt_dir, &book)).await;
     let project = match read {
         Ok(Ok(Some((project, _)))) => project,
-        Ok(Ok(None)) => return None,
-        Ok(Err(e)) => {
-            eprintln!("[beta] book {book_id}: {e}");
-            return None;
-        }
-        Err(e) => {
-            eprintln!("[beta] book {book_id}: read worker failed: {e}");
-            return None;
-        }
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(e)) => return Err(e),
+        Err(e) => return Err(format!("read worker failed: {e}")),
     };
     let tree = project.tree();
     let known = Manuscripts {
@@ -343,11 +361,17 @@ async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts
             .filter(|m| tree.is_live(m.as_str()))
             .map(|m| m.0.clone())
             .collect(),
+        trashed: tree
+            .trash()
+            .iter()
+            .filter(|m| tree.record(m.as_str()).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript))
+            .map(|m| m.0.clone())
+            .collect(),
     };
     if let Ok(mut m) = MANUSCRIPTS.lock() {
         m.insert(doc, (writes, known.clone()));
     }
-    Some(known)
+    Ok(Some(known))
 }
 
 /// The manuscript a link made now with none named reads: the one the author's own

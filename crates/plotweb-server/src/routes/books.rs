@@ -702,7 +702,12 @@ async fn archive_book(
         let rows: Vec<serde_json::Value> = crate::checkpoint::list(state, id)
             .await
             .into_iter()
-            .map(|c| json!({ "id": c.id, "at": c.at, "label": c.label, "kind": c.kind, "snapshot": c.snapshot }))
+            .map(|c| {
+                json!({
+                    "id": c.id, "at": c.at, "label": c.label, "kind": c.kind, "snapshot": c.snapshot,
+                    "manuscript_id": c.manuscript,
+                })
+            })
             .collect();
         let rows = json!({ "book_id": id, "checkpoints": rows });
         let a = archive.clone();

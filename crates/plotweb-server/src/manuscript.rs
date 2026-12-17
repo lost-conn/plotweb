@@ -72,6 +72,7 @@ pub enum Scope<'a> {
 }
 
 /// A cut-over book's structure as today's routes see it, with the tree it came from.
+#[derive(Clone)]
 pub struct Read {
     /// The legacy shape (the project's legacy view, or `book:` itself): always the
     /// primary manuscript's, whichever manuscript `view` reads.
@@ -101,6 +102,37 @@ impl Read {
         let Read { structure, view, settings: all, stored_primary } = self;
         let view = view.for_manuscript(root, settings)?;
         Some(Read { structure, view, settings: all, stored_primary })
+    }
+
+    /// This read turned to manuscript `root` **in the trash** (version history only:
+    /// the last checkpoint of a manuscript deleted inside the debounce, P9b). `None`
+    /// unless `root` is a manuscript the trash holds. No reading surface uses this: a
+    /// trashed manuscript is never read as text.
+    pub fn select_trashed(self, root: &str) -> Option<Read> {
+        let tree = &self.view.tree;
+        let trashed = tree.trash().iter().any(|t| t.as_str() == root)
+            && tree.record(root).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript);
+        if !trashed {
+            return None;
+        }
+        let settings = self.settings.get(&NodeId::from(root)).cloned().unwrap_or_default();
+        let Read { structure, mut view, settings: all, stored_primary } = self;
+        view.manuscript = Some(NodeId::from(root));
+        view.page_level = settings.page_level();
+        view.show_titles = settings.show_titles;
+        view.font_settings_json = settings.font_settings_json;
+        view.levels = settings.levels;
+        Some(Read { structure, view, settings: all, stored_primary })
+    }
+
+    /// The roots of the book's manuscripts in the trash, in the trash's order.
+    pub fn trashed_manuscripts(&self) -> Vec<String> {
+        let tree = &self.view.tree;
+        tree.trash()
+            .iter()
+            .filter(|t| tree.record(t.as_str()).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript))
+            .map(|t| t.0.clone())
+            .collect()
     }
 
     /// This read turned to the manuscript holding node `id`, if one does.
@@ -188,30 +220,43 @@ pub fn read_blocking(
     book_id: &str,
     project: bool,
 ) -> Result<Option<Read>, String> {
+    Ok(read_blocking_with_heads(crdt_dir, book_id, project)?.map(|(read, _)| read))
+}
+
+/// [`read_blocking`], with the heads of the structure document read (the project's,
+/// or `book:`'s): what version history records beside a snapshot. Blocking.
+pub fn read_blocking_with_heads(
+    crdt_dir: &std::path::Path,
+    book_id: &str,
+    project: bool,
+) -> Result<Option<(Read, Vec<String>)>, String> {
     if project {
         return match crate::projects::load_blocking(crdt_dir, book_id)? {
-            Some((project, _)) => {
+            Some((project, heads)) => {
                 // One materialisation: the legacy shape is derived from the same tree.
                 let view = ManuscriptView::of_project(&project);
-                Ok(Some(Read {
+                let read = Read {
                     structure: view.legacy_view(),
                     view,
                     settings: project.manuscripts(),
                     stored_primary: project.meta().primary,
-                }))
+                };
+                Ok(Some((read, heads)))
             }
             None => Err(format!("{}: no project document", crate::projects::doc_id(book_id))),
         };
     }
     let doc = format!("book:{book_id}");
-    let Some(bytes) = crate::sync::canonical_snapshot(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))?
+    let Some((bytes, heads)) =
+        crate::sync::snapshot_with_heads(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))?
     else {
         return Ok(None);
     };
     let structure =
         plotweb_crdt::materialize_book_structure(&bytes).map_err(|e| format!("{doc}: unreadable: {e}"))?;
     let view = book_view(book_id, &structure)?;
-    Ok(Some(Read { structure, view, settings: BTreeMap::new(), stored_primary: Some(NodeId::from(book_id)) }))
+    let read = Read { structure, view, settings: BTreeMap::new(), stored_primary: Some(NodeId::from(book_id)) };
+    Ok(Some((read, heads)))
 }
 
 /// The tree a `book:`-served book's project would have (written nowhere).

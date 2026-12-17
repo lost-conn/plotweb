@@ -9,67 +9,10 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{SCHEMA_2_CLIENT, TestApp, edit_project, paragraph_doc, write_body};
-use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey};
+use common::{TestApp, edit_project, paragraph_doc, salt_road, write_body};
+use plotweb_common::tree::{self, ManuscriptMeta, NodeId, PosKey};
 use plotweb_server::projects;
 use serde_json::{Value, json};
-
-fn node(id: &str, title: &str, body: Option<&str>) -> NodeRecord {
-    let mut r = NodeRecord::new(NodeId::new(id), Kind::Node);
-    r.title = title.into();
-    r.body = body.map(str::to_string);
-    r
-}
-
-/// The project: *The Salt Road* (chapters "Harbour" and "Inland", with prose) served from
-/// its project, plus *Tidewater* (`ms2`, Chapter › Scene, typography Lora):
-///
-/// ```text
-/// Low water   chapter:t1  "Tide out at dawn."
-///   Mudflats  node:s1     "Birds on the mud."
-/// Flood       chapter:t2  "The water comes back."
-/// (Cut)       chapter:t3  excluded
-/// ```
-///
-/// Returns the app, the book id and the primary's chapter ids.
-async fn salt_road() -> (TestApp, String, Vec<String>) {
-    let mut app = TestApp::new_frozen().await;
-    app.flag_projects("");
-    app.set_client(Some(SCHEMA_2_CLIENT));
-    app.register("author", "password123").await;
-    let book = app.create_book("The Salt Road").await;
-    let mut chapters = Vec::new();
-    for (title, text) in [("Harbour", "Salt on the wind."), ("Inland", "The road climbs.")] {
-        let ch = app.create_chapter(&book, title).await;
-        let r = app
-            .put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "content": paragraph_doc(text) }))
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-        chapters.push(ch);
-    }
-    app.flag_projects(&book);
-    app.boot_projects().await;
-    assert!(projects::load_blocking(app.crdt_dir(), &book).unwrap().is_some(), "the project exists");
-    edit_project(&app, &book, |p| {
-        let meta = ManuscriptMeta {
-            levels: vec!["Chapter".into(), "Scene".into()],
-            font_settings_json: r#"{"body":"Lora"}"#.into(),
-            ..Default::default()
-        };
-        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&PosKey::first())).unwrap();
-        let ms2 = NodeId::new("ms2");
-        p.create_at(node("t1", "Low water", Some("chapter:t1")), &ms2, 0).unwrap();
-        p.create_at(node("s1", "Mudflats", Some("node:s1")), &NodeId::new("t1"), 0).unwrap();
-        p.create_at(node("t2", "Flood", Some("chapter:t2")), &ms2, 1).unwrap();
-        p.create_at(node("t3", "Cut", Some("chapter:t3")), &ms2, 2).unwrap();
-        p.set_fields(&NodeId::new("t3"), |r| r.excluded = true).unwrap();
-    });
-    write_body(&app, &book, "chapter:t1", &paragraph_doc("Tide out at dawn."));
-    write_body(&app, &book, "node:s1", &paragraph_doc("Birds on the mud."));
-    write_body(&app, &book, "chapter:t2", &paragraph_doc("The water comes back."));
-    write_body(&app, &book, "chapter:t3", &paragraph_doc("Never shown."));
-    (app, book, chapters)
-}
 
 fn ids(list: &Value) -> Vec<String> {
     list.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()

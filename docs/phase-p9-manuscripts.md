@@ -208,6 +208,44 @@ History becomes **per manuscript**, as the mockup's §5 places snapshots:
   (**History…**), read-only until restored.
 - A duplicate starts its own history with a baseline checkpoint (§4).
 
+*As built (P9b).* A new row names its manuscript's root; an empty `manuscript_id` (every
+row from before P9b) is the **stored** primary's, as for beta links. The queue stays keyed
+by book (a write does not say which manuscript it touched): once the book is due, its
+structure is read once and each live manuscript that changed since its own last
+checkpoint is recorded, so the debounce's timing is the book's and the "unchanged" test
+the manuscript's. The boot pass does the same per book (`BootSummary.manuscripts`). Every
+history route takes `?manuscript=` (list, `history-start`, chapters, chapter, aside, diff,
+restore): absent is the primary (stored while live, else the first live one), unchanged
+output; an id that is not a manuscript of the book, live or trashed, is a 404; a
+checkpoint of another manuscript is "version not found"; the git archive belongs to the
+stored primary only. Restoring onto a trashed manuscript is a 409 with
+`checkpoint::MANUSCRIPT_NOT_LIVE`. The restore reply adds `taken_back: [{node, title,
+from_manuscript, from_manuscript_title}]` when it took nodes back (absent otherwise, so
+`{"ok": true}` is unchanged); the other manuscript's checkpoint after it is labelled
+"Restoring “The Salt Road” took back “Low water”". Undo from the other manuscript's
+history moves the node back there; undo from the restored manuscript's history leaves the
+manuscript as it was and moves the node to the trash (as for any node a version does not
+hold), its text kept.
+
+*Review round 1 (P9b).* A snapshot's title is the project's only for the **stored**
+primary, so trashing or restoring the primary records nothing in another manuscript. A
+manuscript deleted inside the debounce records one last checkpoint while in the trash
+(`Snapshot::in_trash`), then nothing until restored. A row listed under one manuscript
+whose snapshot names another root (what an `allow_schema_shrink` rollback leaves) is a 409
+on read, diff and restore. A taken-back node comes alone: its children the version does
+not hold go to the notes root, named in `taken_back[].moved_to_notes` and in the other
+manuscript's label ("… took back “Inland” (“Gulls” moved to the notes)"). A partial
+restore's reply carries `taken_back` too. An unreadable project is a 500 on every history
+route that names a manuscript. The boot line counts manuscripts (`baselines`, `recorded`,
+`unchanged`) apart from books with no structure yet.
+
+*Review round 2 (P9b).* The trash marker follows the manuscript both ways: once deleted it
+records one checkpoint (its last edits, else "Moved to the trash"; row kind `trash`), and
+once restored one more ("Restored from the trash"), so a second trashing is caught like
+the first. A marked trashed manuscript is skipped by its row alone (no snapshot load, not
+counted at boot). With no manuscript named, an unreadable project reads the book's own
+id's history (as before P9b), logged.
+
 ### 2.8 The author's agent (MCP)
 
 Q8 decides naming. The recommended shape:
