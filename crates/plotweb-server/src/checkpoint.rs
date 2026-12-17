@@ -219,9 +219,13 @@ pub struct Snapshot {
     /// chapter list; read through `GET …/history/{cp}/aside`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aside: Vec<SnapChapter>,
-    /// Recorded while its manuscript was in the trash (phase P, P9b): the one last
-    /// checkpoint of a manuscript deleted with edits not yet recorded. Once its latest
-    /// checkpoint is one, nothing more is recorded until it is restored. Not compared.
+    /// Recorded while its manuscript was in the trash (phase P, P9b): the one checkpoint
+    /// a manuscript records once deleted (its edits not yet recorded, or "Moved to the
+    /// trash"; its row's kind is [`TRASH_KIND`]). Once its latest checkpoint is one,
+    /// nothing more is recorded, or even read, until it is restored, which records one
+    /// again ("Restored from the trash"). Not compared by [`Self::same_manuscript`]: a
+    /// change of it alone counts only in [`record_one`], so a manuscript never trashed
+    /// records exactly what it did before.
     #[serde(default, skip_serializing_if = "is_false")]
     pub in_trash: bool,
 }
@@ -597,6 +601,11 @@ async fn book_exists(state: &AppState, book_id: &str) -> Result<bool, String> {
 
 // ── Recording ───────────────────────────────────────────────────────────────
 
+/// The kind of a checkpoint recorded while its manuscript was in the trash
+/// ([`Snapshot::in_trash`]); read from the row, so a trashed manuscript already marked
+/// costs no snapshot load.
+pub const TRASH_KIND: &str = "trash";
+
 /// Why a checkpoint is being recorded; decides its label and kind.
 #[derive(Debug, Clone)]
 pub enum Trigger {
@@ -712,17 +721,16 @@ pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Re
         out.push(Recorded { manuscript: root, had_any: !rows.is_empty(), result });
     }
     // Manuscripts in the trash: one with a history whose latest checkpoint was taken
-    // while it was live may hold edits made inside the debounce before it was deleted.
+    // while it was live records one more, in the trash (it may hold edits made inside
+    // the debounce before it was deleted; else it is marked "Moved to the trash"). Once
+    // marked, it is skipped by its row alone until it is restored.
     for current in trashed {
         let Some(root) = current.root() else {
             continue;
         };
         let rows = of_manuscript(&all, &root, current.stored_primary(book_id));
-        let Some(latest) = rows.first() else {
-            continue;
-        };
-        match load_snapshot(state, book_id, latest).await {
-            Some(prev) if !prev.in_trash => {}
+        match rows.first() {
+            Some(latest) if latest.kind != TRASH_KIND => {}
             _ => continue,
         }
         let result = record_one(state, book_id, &current, &rows, &trigger, Locks::Take, &[]).await;
@@ -785,8 +793,12 @@ async fn record_one(
 
     let snapshot = capture(state, book_id, current, prev.as_ref(), locks, aside).await?;
     // Unchanged, unless it keeps text aside the previous checkpoint did not (a
-    // BeforeRestore record must hold it even when the manuscript itself is the same).
-    if prev.as_ref().is_some_and(|p| p.same_manuscript(&snapshot) && snapshot.aside_kept_by(p)) {
+    // BeforeRestore record must hold it even when the manuscript itself is the same),
+    // or it went into or came out of the trash since (P9b: the marker must follow it,
+    // or a second trashing would be skipped with its last edits).
+    let moved_trash = prev.as_ref().is_some_and(|p| p.in_trash != snapshot.in_trash);
+    let same = prev.as_ref().is_some_and(|p| p.same_manuscript(&snapshot));
+    if same && !moved_trash && prev.as_ref().is_some_and(|p| snapshot.aside_kept_by(p)) {
         return Ok(None);
     }
     // A first checkpoint of an empty manuscript records nothing worth listing.
@@ -798,8 +810,11 @@ async fn record_one(
         Trigger::Boot if latest.is_none() => (BASELINE_LABEL.to_string(), "baseline"),
         Trigger::Restored(what) => (format!("Restored to: {what}"), "restore"),
         Trigger::TakenBack(what) => (what.clone(), "edit"),
+        _ if same && snapshot.in_trash => ("Moved to the trash".to_string(), "edit"),
+        _ if same && moved_trash => ("Restored from the trash".to_string(), "edit"),
         _ => (describe(prev.as_ref(), &snapshot), "edit"),
     };
+    let kind = if snapshot.in_trash { TRASH_KIND } else { kind };
 
     let encoded = serde_json::to_vec(&snapshot).map_err(|e| format!("encode snapshot: {e}"))?;
     let crdt_dir = state.crdt_dir.clone();

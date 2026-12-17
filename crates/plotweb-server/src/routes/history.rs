@@ -113,9 +113,15 @@ async fn target(state: &AppState, book_id: &str, param: Option<&str>) -> Result<
     let unknown = || not_found("manuscript not found");
     let known = match crate::beta_frozen::book_manuscripts_checked(state, book_id).await {
         Ok(known) => known,
-        Err(e) => {
+        // Named: never guessed. Not named: the book's own id, as before P9b (its
+        // checkpoints list and read; a restore fails on the same unreadable project).
+        Err(e) if named.is_some() => {
             eprintln!("[history] book:{book_id}: which manuscripts it has: {e}");
             return Err(server_error("could not read this project's manuscripts"));
+        }
+        Err(e) => {
+            eprintln!("[history] book:{book_id}: which manuscripts it has: {e}; reading the book's own history");
+            None
         }
     };
     let Some(known) = known else {

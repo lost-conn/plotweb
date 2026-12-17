@@ -1327,14 +1327,17 @@ async fn trashing_and_restoring_the_primary_records_nothing_in_another_manuscrip
     common::edit_project(&app, &book, |p| {
         p.delete_subtree(&NodeId::new(book.as_str())).unwrap();
     });
-    assert_eq!(mark_and_flush(&app, &book).await, 0);
+    // The Salt Road's own trash marker only.
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    assert_eq!(messages(&history_of(&mut app, &book, Some(&book)).await)[0], "Moved to the trash");
     assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
     // No parameter now reads Tidewater, the first live manuscript.
     assert_eq!(history_of(&mut app, &book, None).await, tide);
     common::edit_project(&app, &book, |p| {
         p.restore(&NodeId::new(book.as_str())).unwrap();
     });
-    assert_eq!(mark_and_flush(&app, &book).await, 0);
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    assert_eq!(messages(&history_of(&mut app, &book, None).await)[0], "Restored from the trash");
     assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
 }
 
@@ -1357,6 +1360,7 @@ async fn a_manuscript_deleted_inside_the_debounce_records_its_last_edits_once() 
     assert_eq!(mark_and_flush(&app, &book).await, 0, "nothing more while in the trash");
     let s = checkpoint::boot_pass(app.state()).await;
     assert_eq!((s.recorded, s.baselines), (0, 0), "{s:?}");
+    assert_eq!(s.manuscripts, 1, "a marked trashed manuscript is not even looked at: {s:?}");
     // Restored: recorded again as it changes.
     common::edit_project(&app, &book, |p| {
         p.restore(&NodeId::new("ms2")).unwrap();
@@ -1368,7 +1372,75 @@ async fn a_manuscript_deleted_inside_the_debounce_records_its_last_edits_once() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_project_is_a_server_error_not_an_unknown_manuscript() {
     let (mut app, book, _) = common::salt_road().await;
-    let doc = plotweb_server::projects::doc_id(&book);
+    corrupt_project(&app, &book);
+    for uri in [format!("/api/books/{book}/history?manuscript=ms2"), format!("/api/books/{book}/history-start?manuscript=ms2")] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {}", r.json);
+    }
+}
+
+// ── P9b review 2 ────────────────────────────────────────────────────────────
+
+/// A manuscript restored from the trash unchanged and trashed again with new edits
+/// keeps those edits: the trash marker follows it out and back in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_trashing_keeps_its_last_edits_too() {
+    let (mut app, book, _) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let trash = |app: &TestApp| {
+        common::edit_project(app, &book, |p| {
+            p.delete_subtree(&NodeId::new("ms2")).unwrap();
+        })
+    };
+    // (1) Edited and trashed inside the debounce: one checkpoint, in the trash.
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("FIRST TRASH EDIT"));
+    trash(&app);
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    // (2) Restored unchanged: recorded as such, so the marker is cleared.
+    common::edit_project(&app, &book, |p| {
+        p.restore(&NodeId::new("ms2")).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    assert_eq!(messages(&history_of(&mut app, &book, Some("ms2")).await)[0], "Restored from the trash");
+    // (3) Edited and trashed again inside the debounce.
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("SECOND TRASH EDIT"));
+    trash(&app);
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    // (4) The newest version holds the second edit.
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    let r = app.get(&format!("/api/books/{book}/history/{}/chapters/t1?manuscript=ms2", oid(&tide[0]))).await;
+    assert_eq!(r.json["content"], json!(common::paragraph_doc("SECOND TRASH EDIT")), "{tide:?}");
+    // A manuscript never trashed records nothing for any of this.
+    assert_eq!(history_of(&mut app, &book, None).await.len(), 1);
+}
+
+/// With the project unreadable, history with no manuscript named still lists and reads
+/// the book's own checkpoints (as before P9b); a named manuscript is a 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_project_still_lists_the_books_own_history() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    // Read from the store, not a history route: those would cache the manuscripts.
+    let primary: Vec<String> =
+        checkpoint::list(app.state(), &book).await.into_iter().filter(|c| c.manuscript == book).map(|c| c.id).collect();
+    assert_eq!(primary.len(), 1);
+    corrupt_project(&app, &book);
+    let r = app.get(&format!("/api/books/{book}/history")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let listed: Vec<String> = checkpoints(r.json.as_array().unwrap()).iter().map(|e| oid(e)).collect();
+    assert_eq!(listed, primary);
+    let cp = primary[0].clone();
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/chapters/{}", c[0])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for m in ["ms2", book.as_str()] {
+        let r = app.get(&format!("/api/books/{book}/history?manuscript={m}")).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{m}: {}", r.json);
+    }
+}
+
+/// Garbage over `book`'s live project snapshot, behind the server's back.
+fn corrupt_project(app: &TestApp, book: &str) {
+    let doc = plotweb_server::projects::doc_id(book);
     let manifest = plotweb_server::sync::store_get(app.crdt_dir(), &format!("{doc}/manifest")).unwrap().unwrap();
     let manifest: Value = serde_json::from_slice(&manifest).unwrap();
     let key = match manifest["generation"].as_str() {
@@ -1376,8 +1448,5 @@ async fn an_unreadable_project_is_a_server_error_not_an_unknown_manuscript() {
         None => format!("{doc}/snapshot"),
     };
     plotweb_server::sync::store_put(app.crdt_dir(), &key, b"not an automerge document").unwrap();
-    for uri in [format!("/api/books/{book}/history?manuscript=ms2"), format!("/api/books/{book}/history")] {
-        let r = app.get(&uri).await;
-        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {}", r.json);
-    }
+    assert!(plotweb_server::projects::load_blocking(app.crdt_dir(), book).is_err(), "unreadable now");
 }

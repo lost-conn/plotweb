@@ -236,8 +236,15 @@ on read, diff and restore. A taken-back node comes alone: its children the versi
 not hold go to the notes root, named in `taken_back[].moved_to_notes` and in the other
 manuscript's label ("… took back “Inland” (“Gulls” moved to the notes)"). A partial
 restore's reply carries `taken_back` too. An unreadable project is a 500 on every history
-route. The boot line counts manuscripts (`baselines`, `recorded`, `unchanged`) apart from
-books with no structure yet.
+route that names a manuscript. The boot line counts manuscripts (`baselines`, `recorded`,
+`unchanged`) apart from books with no structure yet.
+
+*Review round 2 (P9b).* The trash marker follows the manuscript both ways: once deleted it
+records one checkpoint (its last edits, else "Moved to the trash"; row kind `trash`), and
+once restored one more ("Restored from the trash"), so a second trashing is caught like
+the first. A marked trashed manuscript is skipped by its row alone (no snapshot load, not
+counted at boot). With no manuscript named, an unreadable project reads the book's own
+id's history (as before P9b), logged.
 
 ### 2.8 The author's agent (MCP)
 
