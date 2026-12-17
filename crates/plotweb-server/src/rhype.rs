@@ -102,7 +102,13 @@ pub struct RhypeStore {
 impl RhypeStore {
     /// Open (or create) the embedded DB at `data_dir` with the baked-in schema.
     pub fn open(data_dir: impl AsRef<Path>) -> RhypeResult<Self> {
-        let schema = parse_schema(SCHEMA_SDL)
+        Self::open_with(data_dir, SCHEMA_SDL)
+    }
+
+    /// [`Self::open`] with another schema: what an older build opened the store with
+    /// (the schema-evolution tests).
+    fn open_with(data_dir: impl AsRef<Path>, sdl: &str) -> RhypeResult<Self> {
+        let schema = parse_schema(sdl)
             .map_err(|e| RhypeError::Open(format!("schema parse: {e}")))?;
         let db = Database::open(schema, data_dir).map_err(|e| RhypeError::Open(e.to_string()))?;
         Ok(Self { db })
@@ -271,6 +277,45 @@ mod tests {
             .opt_str("pinned_commit", None)
             .opt_int("max_chapter_index", None);
         assert_eq!(f.render(), "{ uuid: \"u-1\" }");
+    }
+
+    /// P9a's `BetaLink.manuscript_id` is additive: a store a pre-P9 build wrote opens
+    /// under the new schema, its links read with no manuscript (the primary), and the
+    /// field can be written and read afterwards.
+    #[tokio::test]
+    async fn a_store_written_before_beta_links_had_a_manuscript_opens_and_reads_as_the_primary() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_sdl = SCHEMA_SDL.replace("    manuscript_id: String\n", "");
+        assert_ne!(old_sdl, SCHEMA_SDL, "the field is in the schema");
+        {
+            let old = RhypeStore::open_with(&dir, &old_sdl).expect("open with the old schema");
+            let fields = Fields::new()
+                .str("uuid", "l-1")
+                .str("book_id", "b-1")
+                .str("token", "t-1")
+                .str("reader_name", "Reader")
+                .bool("active", true)
+                .str("created_at", "2026-01-01 00:00:00")
+                .render();
+            old.create(format!("BetaLink.create({fields})")).await.expect("create");
+        }
+        let store = RhypeStore::open(&dir).expect("open with the new schema");
+        let row = store.find_one("BetaLink.filter(.token == \"t-1\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), None);
+        assert_eq!(row.str("reader_name"), Some("Reader"));
+        store
+            .exec(format!(
+                "BetaLink.filter(.uuid == \"l-1\").update({})",
+                Fields::new().str("manuscript_id", "ms-2").render()
+            ))
+            .await
+            .unwrap();
+        let row = store.find_one("BetaLink.filter(.uuid == \"l-1\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), Some("ms-2"));
+        assert_eq!(row.str("token"), Some("t-1"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn user_create(uuid: &str, username: &str, email: &str) -> String {

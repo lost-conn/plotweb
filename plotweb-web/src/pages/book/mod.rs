@@ -754,6 +754,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             cover_image: Some(cover.clone()),
             calendar: None,
             span_rule: None,
+            manuscript: None,
         };
         api::put::<_, serde_json::Value>(
             &format!("/api/books/{}", bid),
@@ -856,7 +857,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let pinned = if new_beta_pin_version.get() { Some("HEAD".to_string()) } else { None };
         let username_val = new_beta_username.get();
         let username = if username_val.trim().is_empty() { None } else { Some(username_val) };
-        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username };
+        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username, manuscript_id: None };
         api::post::<_, BetaReaderLink>(
             &format!("/api/books/{}/beta-links", bid), &req,
             move |result| {

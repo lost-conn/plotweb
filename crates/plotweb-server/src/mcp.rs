@@ -85,6 +85,8 @@ use crate::AppState;
 
 /// The one answer for a book a token cannot reach, whatever the reason.
 const BOOK_NOT_FOUND: &str = "book not found";
+/// A `manuscript_id` that is not a live manuscript of the book (P9a).
+const MANUSCRIPT_NOT_FOUND: &str = "manuscript not found";
 
 /// Default and ceiling for `search_manuscript`'s `max_results`.
 pub const SEARCH_MAX_RESULTS: usize = 50;
@@ -107,9 +109,13 @@ worldbuilding notes. You are connected as the author's reviewer and research \
 assistant, not as a co-writer.
 
 What you can do:
-- Read: list_books, book_outline, read_chapter, search_manuscript, manuscript_stats, \
-list_notes, read_note. Chapters and scenes may carry the author's scene card (POV, \
-setting, cast, when, status, synopsis), and a note lists the scenes it appears in.
+- Read: list_projects, manuscript_outline, read_chapter, search_manuscript, \
+manuscript_stats, list_notes, read_note (list_books and book_outline are the older \
+names, reading each project's first manuscript). A project (a book) can hold several \
+manuscripts (a novel and its prequel, say), sharing one set of notes; the reading \
+tools take an optional manuscript_id, and search covers every manuscript unless you \
+name one. Chapters and scenes may carry the author's scene card (POV, setting, cast, \
+when, status, synopsis), and a note lists the scenes it appears in.
 - Review: add_review_comment leaves a comment on an exact passage of a chapter; it \
 appears in the author's feedback rail, marked as coming from you. Reply to existing \
 reader or agent feedback with reply_to_feedback, and see it with list_feedback.
@@ -188,11 +194,23 @@ pub struct BookParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ManuscriptParams {
+    /// The project's (book's) id (from list_projects).
+    pub book_id: String,
+    /// The manuscript's id (from list_projects). Leave out for the project's first
+    /// manuscript.
+    pub manuscript_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChapterParams {
     /// The book's id.
     pub book_id: String,
-    /// The chapter's id (from book_outline).
+    /// The chapter's id (from manuscript_outline or book_outline).
     pub chapter_id: String,
+    /// The manuscript it is in. Leave out to find it in whichever manuscript holds it.
+    pub manuscript_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -204,6 +222,9 @@ pub struct SearchParams {
     pub query: String,
     /// Most hits to return (default and maximum 50).
     pub max_results: Option<u32>,
+    /// Search this manuscript only. Leave out to search every manuscript of the
+    /// project (with several, each hit names the manuscript it is in).
+    pub manuscript_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -295,6 +316,8 @@ pub struct ReviewCommentParams {
     pub book_id: String,
     /// The chapter the passage is in.
     pub chapter_id: String,
+    /// The manuscript it is in. Leave out to find it in whichever manuscript holds it.
+    pub manuscript_id: Option<String>,
     /// The exact passage you are commenting on, copied from read_chapter's text
     /// (whitespace differences are forgiven, nothing else is). Keep it short: a
     /// phrase or a sentence.
@@ -393,6 +416,51 @@ struct ChapterText {
     word_count: u64,
     /// Edges below the manuscript root (1 for a chapter).
     depth: usize,
+}
+
+/// The outline's chapters: every section in reading order. A nested section also says
+/// how deep it sits (a flat book has none), and a section with a filled-in scene card
+/// carries it (P8a).
+fn outline_chapters(manuscript: &[ChapterText], view: Option<&ManuscriptView>) -> Vec<Value> {
+    let calendar = view.map(calendar_of);
+    manuscript
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut entry = json!({ "id": c.id, "title": c.title, "position": i, "word_count": c.word_count });
+            if c.depth != 1 {
+                entry["depth"] = json!(c.depth);
+            }
+            if let (Some(view), Some(calendar)) = (view, &calendar)
+                && let Some(card) = card_json(view, calendar, &c.id)
+            {
+                entry["card"] = card;
+            }
+            entry
+        })
+        .collect()
+}
+
+/// One manuscript's sections as text, for the tools that read every manuscript.
+struct ManuscriptText {
+    id: String,
+    title: String,
+    sections: Vec<ChapterText>,
+}
+
+/// The manuscript walk already serves a cut-over book's bodies from the canonical store
+/// (F3); this only splits them into text blocks.
+fn texts_of(parts: Vec<crate::manuscript::Part>) -> Vec<ChapterText> {
+    parts
+        .into_iter()
+        .map(|part| ChapterText {
+            word_count: part.chapter.word_count,
+            blocks: text::text_blocks(&part.chapter.content, legacy_format(&part)),
+            depth: part.depth,
+            id: part.chapter.id,
+            title: part.chapter.title,
+        })
+        .collect()
 }
 
 /// How a section's stored text reads when it is not editor JSON. A chapter's own body
@@ -627,59 +695,69 @@ impl PlotwebMcp {
         }
     }
 
-    /// Every included section of a book's manuscript, in reading order, with its
-    /// served body as plain text (a flat book: its chapters).
-    async fn manuscript(&self, book_id: &str) -> Result<Vec<ChapterText>, CallToolResult> {
-        Ok(self.manuscript_and_view(book_id).await?.0)
-    }
-
-    /// [`Self::manuscript`], with the tree the sections were read from (`None` for a
-    /// book with none), for the scene cards.
+    /// The included sections of manuscript `manuscript_id` (the primary when `None`),
+    /// in reading order, each with its served body as plain text (a flat book: its
+    /// chapters), with the tree they were read from (`None` for a book with none) for
+    /// the scene cards.
     async fn manuscript_and_view(
         &self,
         book_id: &str,
+        manuscript_id: Option<&str>,
     ) -> Result<(Vec<ChapterText>, Option<ManuscriptView>), CallToolResult> {
-        let (listed, _, view) = crate::manuscript::manuscript_and_view(&self.state, book_id)
+        let which = crate::manuscript::Which::param(manuscript_id);
+        let walk = crate::manuscript::manuscript(&self.state, book_id, which)
             .await
             .map_err(|e| {
                 eprintln!("[mcp] read the manuscript of {book_id}: {e}");
                 tool_error("could not read the book's chapters")
-            })?;
-        // The manuscript walk already serves a cut-over book's bodies from the
-        // canonical store (F3); this only splits them into text blocks.
-        let texts: Vec<ChapterText> = listed
+            })?
+            .ok_or_else(|| tool_error(MANUSCRIPT_NOT_FOUND))?;
+        Ok((texts_of(walk.parts), walk.view))
+    }
+
+    /// Every manuscript of the book, in the project's order, as [`Self::manuscript_and_view`]
+    /// reads each, with its id and title.
+    async fn every_manuscript(&self, book_id: &str) -> Result<Vec<ManuscriptText>, CallToolResult> {
+        let walks = crate::manuscript::every_manuscript(&self.state, book_id).await.map_err(|e| {
+            eprintln!("[mcp] read the manuscripts of {book_id}: {e}");
+            tool_error("could not read the book's chapters")
+        })?;
+        let project_title = match crate::routes::cutover_structure(&self.state, book_id).await {
+            Some(s) => s.title,
+            None => String::new(),
+        };
+        Ok(walks
             .into_iter()
-            .map(|part| ChapterText {
-                word_count: part.chapter.word_count,
-                blocks: text::text_blocks(&part.chapter.content, legacy_format(&part)),
-                depth: part.depth,
-                id: part.chapter.id,
-                title: part.chapter.title,
+            .map(|w| {
+                let id = w
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.manuscript.as_ref().map(|m| m.0.clone()))
+                    .unwrap_or_else(|| book_id.to_string());
+                let title = w.own.as_ref().map(|(t, _)| t.clone()).unwrap_or_else(|| project_title.clone());
+                ManuscriptText { id, title, sections: texts_of(w.parts) }
             })
-            .collect();
-        Ok((texts, view))
+            .collect())
     }
 
-    /// One included section (a chapter of a flat book), or the tool's answer.
-    async fn section(
-        &self,
-        book_id: &str,
-        id: &str,
-        what: &str,
-    ) -> Result<crate::manuscript::Part, CallToolResult> {
-        Ok(self.section_and_view(book_id, id, what).await?.0)
-    }
-
-    /// [`Self::section`], with the tree it was read from (`None` for a book with none).
+    /// One included section (a chapter of a flat book) of manuscript `manuscript_id`,
+    /// or of whichever manuscript holds it when `None`, with the tree it was read from
+    /// (`None` for a book with none); or the tool's answer.
     async fn section_and_view(
         &self,
         book_id: &str,
+        manuscript_id: Option<&str>,
         id: &str,
         what: &str,
     ) -> Result<(crate::manuscript::Part, Option<ManuscriptView>), CallToolResult> {
-        match crate::manuscript::part_and_view(&self.state, book_id, id).await {
-            Ok((Some(part), view)) => Ok((part, view)),
-            Ok((None, _)) => Err(tool_error("chapter not found")),
+        let scope = match crate::manuscript::Which::param(manuscript_id) {
+            crate::manuscript::Which::Primary => crate::manuscript::Scope::Holding,
+            which => crate::manuscript::Scope::In(which),
+        };
+        match crate::manuscript::part_and_view(&self.state, book_id, scope, id).await {
+            Ok(Some((Some(part), view))) => Ok((part, view)),
+            Ok(Some((None, _))) => Err(tool_error("chapter not found")),
+            Ok(None) => Err(tool_error(MANUSCRIPT_NOT_FOUND)),
             Err(e) => {
                 eprintln!("[mcp] {what}: {e}");
                 Err(tool_error("this chapter's stored text could not be read"))
@@ -801,7 +879,7 @@ impl PlotwebMcp {
 #[tool_router]
 impl PlotwebMcp {
     #[tool(
-        description = "List the author's books this token can reach: id, title and chapter count.",
+        description = "List the author's books this token can reach: id, title and chapter count (of each book's first manuscript). The older name: list_projects also lists every manuscript.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_books(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
@@ -841,7 +919,7 @@ impl PlotwebMcp {
     }
 
     #[tool(
-        description = "A book's structure: its chapters in reading order (id, title, word count, and the author's scene card when one is filled in: status, POV, setting, cast, when, synopsis) and its notes tree (id, title, facets such as event/entity/pinned, children).",
+        description = "A book's structure (its first manuscript; manuscript_outline reads any): its chapters in reading order (id, title, word count, and the author's scene card when one is filled in: status, POV, setting, cast, when, synopsis) and its notes tree (id, title, facets such as event/entity/pinned, children).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn book_outline(
@@ -853,29 +931,11 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let (manuscript, view) = match self.manuscript_and_view(&p.book_id).await {
+        let (manuscript, view) = match self.manuscript_and_view(&p.book_id, None).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
-        let calendar = view.as_ref().map(calendar_of);
-        // A nested section also says how deep it sits (a flat book has none), and a
-        // section with a filled-in scene card carries it (P8a).
-        let chapters: Vec<Value> = manuscript
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let mut entry = json!({ "id": c.id, "title": c.title, "position": i, "word_count": c.word_count });
-                if c.depth != 1 {
-                    entry["depth"] = json!(c.depth);
-                }
-                if let (Some(view), Some(calendar)) = (&view, &calendar)
-                    && let Some(card) = card_json(view, calendar, &c.id)
-                {
-                    entry["card"] = card;
-                }
-                entry
-            })
-            .collect();
+        let chapters = outline_chapters(&manuscript, view.as_ref());
 
         let notes = match notes::list_notes_checked(&self.state, &p.book_id).await {
             Ok(n) => n,
@@ -926,7 +986,86 @@ impl PlotwebMcp {
     }
 
     #[tool(
-        description = "Read one chapter: its title (and scene card, when the author filled one in) and full text as plain text (paragraphs separated by blank lines, headings as '#' lines). Quote from this text when commenting.",
+        description = "List the author's projects this token can reach. A project (a book) holds one or more manuscripts (a novel, its prequel, each story of a collection) and one set of notes shared by all of them. For each project: id, title, note_count, and its manuscripts in order (id, title, word_count, section_count). Pass a manuscript's id as manuscript_id to the reading tools.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_projects(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
+        let auth = token(&parts)?;
+        let mut rows = self
+            .state
+            .rhype
+            .find(format!("Book.filter(.user_id == {})", quote(&auth.user_id)))
+            .await
+            .unwrap_or_default();
+        rows.sort_by(|a, b| b.string("created_at").cmp(&a.string("created_at")));
+
+        let mut projects = Vec::new();
+        for row in rows {
+            let id = row.string("uuid").unwrap_or_default();
+            if !auth.in_scope(&id) {
+                continue;
+            }
+            let manuscripts = match self.every_manuscript(&id).await {
+                Ok(m) => m,
+                Err(e) => return Ok(e),
+            };
+            let manuscripts: Vec<Value> = manuscripts
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "title": m.title,
+                        "word_count": m.sections.iter().map(|c| c.word_count).sum::<u64>(),
+                        "section_count": m.sections.len(),
+                    })
+                })
+                .collect();
+            let (title, note_count) = match crate::manuscript::read(&self.state, &id).await {
+                Some(read) => (read.structure.title.clone(), crate::routes::books::note_count(&read)),
+                None => {
+                    let notes = notes::list_notes_checked(&self.state, &id).await.map(|n| n.notes.len()).unwrap_or(0);
+                    (row.string("title").unwrap_or_default(), notes as u64)
+                }
+            };
+            projects.push(json!({ "id": id, "title": title, "note_count": note_count, "manuscripts": manuscripts }));
+        }
+        Ok(json_result(json!({ "projects": projects })))
+    }
+
+    #[tool(
+        description = "One manuscript's structure (the project's first unless manuscript_id names another): its chapters and scenes in reading order (id, title, position, word count, depth when nested, and the author's scene card when one is filled in: status, POV, setting, cast, when, synopsis). The notes are project-wide: see list_notes.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn manuscript_outline(
+        &self,
+        Parameters(p): Parameters<ManuscriptParams>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let auth = token(&parts)?;
+        if let Err(e) = self.check_book(&auth, &p.book_id).await {
+            return Ok(e);
+        }
+        let (manuscript, view) = match self.manuscript_and_view(&p.book_id, p.manuscript_id.as_deref()).await {
+            Ok(m) => m,
+            Err(e) => return Ok(e),
+        };
+        let id = view
+            .as_ref()
+            .and_then(|v| v.manuscript.as_ref().map(|m| m.0.clone()))
+            .unwrap_or_else(|| p.book_id.clone());
+        let title = match crate::manuscript::read(&self.state, &p.book_id).await {
+            Some(read) => match read.select(crate::manuscript::Which::Named(&id)) {
+                Some(read) => read.title(),
+                None => return Ok(tool_error(MANUSCRIPT_NOT_FOUND)),
+            },
+            None => crate::routes::cutover_structure(&self.state, &p.book_id).await.map(|s| s.title).unwrap_or_default(),
+        };
+        let chapters = outline_chapters(&manuscript, view.as_ref());
+        Ok(json_result(json!({ "manuscript": { "id": id, "title": title }, "chapters": chapters })))
+    }
+
+    #[tool(
+        description = "Read one chapter or scene, in any manuscript: its title (and scene card, when the author filled one in) and full text as plain text (paragraphs separated by blank lines, headings as '#' lines). Quote from this text when commenting.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_chapter(
@@ -938,7 +1077,10 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let (part, view) = match self.section_and_view(&p.book_id, &p.chapter_id, "read_chapter").await {
+        let (part, view) = match self
+            .section_and_view(&p.book_id, p.manuscript_id.as_deref(), &p.chapter_id, "read_chapter")
+            .await
+        {
             Ok(found) => found,
             Err(e) => return Ok(e),
         };
@@ -961,7 +1103,7 @@ impl PlotwebMcp {
     }
 
     #[tool(
-        description = "Search the whole manuscript for text (case-insensitive, within a paragraph). Returns each hit's chapter id and title with about 80 characters of context either side. max_results defaults to 50, which is also the maximum.",
+        description = "Search the manuscripts for text (case-insensitive, within a paragraph): every manuscript of the project, or the one manuscript_id names. Returns each hit's chapter id and title (and, when the project has several manuscripts, the manuscript's id and title) with about 80 characters of context either side. max_results defaults to 50, which is also the maximum.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_manuscript(
@@ -984,23 +1126,39 @@ impl PlotwebMcp {
             .max_results
             .map(|n| (n as usize).clamp(1, SEARCH_MAX_RESULTS))
             .unwrap_or(SEARCH_MAX_RESULTS);
-        let manuscript = match self.manuscript(&p.book_id).await {
+        // Every manuscript unless one is named (P9a). With several, a hit names its
+        // manuscript; a one-manuscript project answers exactly as before.
+        let mut manuscripts = match self.every_manuscript(&p.book_id).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
+        let several = manuscripts.len() > 1;
+        if let Some(named) = p.manuscript_id.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            manuscripts.retain(|m| m.id == named);
+            if manuscripts.is_empty() {
+                return Ok(tool_error(MANUSCRIPT_NOT_FOUND));
+            }
+        }
 
         let mut results = Vec::new();
         let mut total = 0usize;
-        for ch in &manuscript {
-            for block in &ch.blocks {
-                for (start, end) in find_ci(&block.text, query) {
-                    total += 1;
-                    if results.len() < limit {
-                        results.push(json!({
-                            "chapter_id": ch.id,
-                            "chapter_title": ch.title,
-                            "snippet": snippet(&block.text, start, end),
-                        }));
+        for m in &manuscripts {
+            for ch in &m.sections {
+                for block in &ch.blocks {
+                    for (start, end) in find_ci(&block.text, query) {
+                        total += 1;
+                        if results.len() < limit {
+                            let mut hit = json!({
+                                "chapter_id": ch.id,
+                                "chapter_title": ch.title,
+                                "snippet": snippet(&block.text, start, end),
+                            });
+                            if several {
+                                hit["manuscript_id"] = json!(m.id);
+                                hit["manuscript_title"] = json!(m.title);
+                            }
+                            results.push(hit);
+                        }
                     }
                 }
             }
@@ -1015,19 +1173,19 @@ impl PlotwebMcp {
     }
 
     #[tool(
-        description = "Word counts: per chapter (in reading order) and for the whole manuscript, and how many chapters or scenes have each status of the author's scene cards.",
+        description = "Word counts of one manuscript (the project's first unless manuscript_id names another): per chapter (in reading order) and for the whole manuscript, and how many chapters or scenes have each status of the author's scene cards.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn manuscript_stats(
         &self,
-        Parameters(p): Parameters<BookParams>,
+        Parameters(p): Parameters<ManuscriptParams>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
         let auth = token(&parts)?;
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let (manuscript, view) = match self.manuscript_and_view(&p.book_id).await {
+        let (manuscript, view) = match self.manuscript_and_view(&p.book_id, p.manuscript_id.as_deref()).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
@@ -1479,8 +1637,11 @@ impl PlotwebMcp {
         if let Err(e) = check_len("quote", &quote_text, MAX_QUOTE_CHARS) {
             return Ok(e);
         }
-        let part = match self.section(&p.book_id, &p.chapter_id, "add_review_comment").await {
-            Ok(part) => part,
+        let part = match self
+            .section_and_view(&p.book_id, p.manuscript_id.as_deref(), &p.chapter_id, "add_review_comment")
+            .await
+        {
+            Ok((part, _)) => part,
             Err(e) => return Ok(e),
         };
         let blocks = text::text_blocks(&part.chapter.content, legacy_format(&part));
@@ -1549,7 +1710,8 @@ impl PlotwebMcp {
         if let Err(e) = self.check_book(&auth, &p.book_id).await {
             return Ok(e);
         }
-        let titles: HashMap<String, String> = crate::manuscript::chapters(&self.state, &p.book_id)
+        // Every manuscript's sections (P9a): feedback follows a scene anywhere.
+        let titles: HashMap<String, String> = crate::manuscript::every_chapter(&self.state, &p.book_id)
             .await
             .unwrap_or_default()
             .into_iter()

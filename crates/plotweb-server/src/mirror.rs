@@ -370,6 +370,7 @@ pub(crate) async fn mirror_structure_value(
             // being refused — see SpanRule::parse.
             span_rule: (have.span_rule != want.span_rule)
                 .then(|| SpanRule::parse(want.span_rule.as_deref().unwrap_or(""))),
+            manuscript: None,
         };
         match books.update_book(book_id, &update).await {
             Ok(()) => wrote = true,

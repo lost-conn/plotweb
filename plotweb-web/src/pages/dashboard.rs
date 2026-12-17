@@ -787,7 +787,7 @@ mod project_card_tests {
 
     #[test]
     fn manuscript_rows_show_words_and_a_bar_against_the_longest() {
-        let m = |words| ManuscriptSummary { id: "m".into(), title: "Tidewater".into(), word_count: words };
+        let m = |words| ManuscriptSummary { id: "m".into(), title: "Tidewater".into(), word_count: words, chapter_count: None };
         assert_eq!(manuscript_row(&m(6910), 18840), ("Tidewater".into(), "6.9k words".into(), 37));
         assert_eq!(manuscript_row(&m(18840), 18840).2, 100);
         // A short story beside a novel still shows a sliver; an empty one shows none.
