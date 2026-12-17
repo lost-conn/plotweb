@@ -262,15 +262,11 @@ pub(super) fn render_bar(__scope: &mut RenderScope, state: BookState, store: App
                     }
                 }
             }
+            // What the filter says in words (the counts are in the header above).
             div { class: "notes-filter-status", id: "ms-filter-status-line", role: "status",
                 {move || {
-                    let counts = header_counts(state, store);
                     let said = summary(state, store);
-                    match (counts.is_empty(), said.is_empty()) {
-                        (true, _) => "Nothing filtered".to_string(),
-                        (false, true) => counts,
-                        (false, false) => format!("{counts} \u{b7} {said}"),
-                    }
+                    if said.is_empty() { "Nothing filtered".to_string() } else { said }
                 }}
             }
         }

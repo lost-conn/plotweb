@@ -2760,8 +2760,10 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }
 .manuscript-view .mv-status-row .bdot { width: 9px; height: 9px; margin-left: 0; }
 .manuscript-view .mv-status-label { max-width: 220px; }
+.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; width: 150px; flex-shrink: 0; overflow: hidden; }
 .manuscript-view .mv-status-key { font-size: 11px; color: var(--rinch-color-placeholder); }
-.manuscript-view .mv-status-uses { margin: 0; min-width: 70px; }
+.manuscript-view .mv-status-uses { margin: 0; white-space: nowrap; }
+.manuscript-view .mv-stray .mv-link { font-size: 12px; }
 .manuscript-view .mv-icon-btn {
     width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--rinch-color-border);
     background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1;

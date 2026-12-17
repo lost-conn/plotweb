@@ -418,10 +418,12 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                 },
                 onblur: move || rename(),
             }
-            if let Some(k) = shown_key.clone() {
-                code { class: "mv-status-key", title: "The key scenes store", {k} }
+            span { class: "mv-status-meta",
+                if let Some(k) = shown_key.clone() {
+                    code { class: "mv-status-key", title: "The key scenes store", {k} }
+                }
+                span { class: "mv-help mv-status-uses", {scenes_phrase(row.uses)} }
             }
-            span { class: "mv-help mv-status-uses", {scenes_phrase(row.uses)} }
             button {
                 class: "mv-icon-btn",
                 aria-label: {aria_up.clone()},
