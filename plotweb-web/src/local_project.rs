@@ -835,6 +835,14 @@ pub(crate) fn set_card(book_id: &str, id: &str, patch: plotweb_crdt::project::ca
     edit(book_id, |p| plotweb_crdt::project::card::set(p, id, patch)).is_some()
 }
 
+/// Store `list` as the project's status list (P8d): one
+/// `plotweb_crdt::project::card::set_statuses` in one native change on this device's
+/// copy, synced as `project:` (no REST write). The list editor's only write. A list the
+/// op refuses (a key empty, too long or there twice) writes nothing.
+pub(crate) fn set_statuses(book_id: &str, list: &[plotweb_common::tree::cards::Status]) -> bool {
+    edit(book_id, |p| plotweb_crdt::project::card::set_statuses(p, list)).is_some()
+}
+
 /// A new entity note titled `title` at the end of the notes (as `$` makes one), named
 /// in scene `id`'s card `field` in the same change. Its id, if made.
 pub(crate) fn set_card_to_new_note(

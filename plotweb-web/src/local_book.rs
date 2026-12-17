@@ -1312,7 +1312,8 @@ pub(crate) const STRUCTURE_SET_ASIDE: &str =
 /// This device's work carried onto the server's copy after a refusal: its structure, as a
 /// three-way [`plotweb_crdt::project::replay_plan`] of the two copies' legacy views over
 /// the state they last shared (what the server acknowledged), delivered as one legacy
-/// edit on `fresh`; then its scene cards (`scene_card_model::carry_cards`, P8b), per node
+/// edit on `fresh`; then its status list (`scene_card_model::carry_statuses`, P8d) and
+/// its scene cards (`scene_card_model::carry_cards`, P8b), per node
 /// and field, never a key this device did not change. Left out, each with one plain
 /// line: what changed on both sides (theirs kept), what the server's refusal named
 /// (`refused`: theirs kept), and a re-add of a node `fresh` already has, live or in its
@@ -1392,6 +1393,9 @@ pub(crate) fn rescue(
     };
     // Scene cards (P8b), which the legacy view does not carry: per node and field, and
     // never a key this device did not change.
+    // The status list first (P8d), which the legacy view does not carry either: a card
+    // may name a status this device added.
+    dropped.extend(crate::scene_card_model::carry_statuses(&base_project, ours, &mut fresh));
     dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
     Ok(Rescue { project: fresh, dropped, structure })
 }
