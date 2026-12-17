@@ -63,7 +63,7 @@ pub async fn list(
                     calendar: data.calendar,
                     span_rule: data.span_rule,
                     model: StructureModel::Book,
-                    manuscripts: one_manuscript(&id, &data.title, word_count),
+                    manuscripts: one_manuscript(&id, &data.title, word_count, data.chapter_order.len()),
                     note_count: git_note_count(&state, &id).await,
                     binder: None,
                     id,
@@ -200,7 +200,7 @@ pub async fn create(
     let cut_over = state.cutover.is_cut_over(&id);
     let model = crate::projects::model_of(&state, &id);
     // A new project is one manuscript (the book's id is its root's), empty, no notes.
-    let manuscripts = one_manuscript(&id, &req.title, 0);
+    let manuscripts = one_manuscript(&id, &req.title, 0, 0);
     let binder = state.is_binder_book(&id).then_some(true);
     let book = Book {
         id,
@@ -260,7 +260,7 @@ pub async fn get(
             // No canonical structure (not cut over, or none written yet): git's.
             let book = Book {
                 id: id.clone(),
-                manuscripts: one_manuscript(&id, &data.title, word_count),
+                manuscripts: one_manuscript(&id, &data.title, word_count, data.chapter_order.len()),
                 note_count: git_note_count(&state, &id).await,
                 title: data.title,
                 description: data.description,
@@ -316,6 +316,24 @@ pub async fn update(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason })));
     }
 
+    // Typography for a named manuscript (P9a, §2.4): one that is not a live manuscript
+    // of the book is refused (404), and one other than the primary never reaches the
+    // book-level copies (the legacy `book:` fields, git), which are the primary's.
+    let mut req = req;
+    let other_manuscript = match req.manuscript.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        None => None,
+        Some(m) => match crate::manuscript::read(&state, &id).await {
+            Some(read) => match read.select(crate::manuscript::Which::Named(m)) {
+                None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))),
+                Some(read) if read.view.is_primary() => None,
+                Some(_) => Some(m.to_string()),
+            },
+            None if m == id => None,
+            None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))),
+        },
+    };
+    req.manuscript = other_manuscript.clone();
+
     // Title, description, typography, cover, calendar and span rule all live in the
     // book structure. Canonical first (phase F, F2): only the fields this request
     // carries are written, in their stored form, so a field it leaves out keeps
@@ -333,7 +351,9 @@ pub async fn update(
             cover_ref: req.cover_image.clone(),
             calendar_json: req.calendar.clone().map(|c| plotweb_crdt::calendar_json(&c)),
             span_rule: req.span_rule.clone().map(plotweb_crdt::span_rule_str),
+            manuscript: req.manuscript.clone().map(plotweb_common::tree::NodeId::from),
         };
+        // A `book:`-served book has one manuscript, the primary (checked above).
         super::edit_cutover_structure(&state, &id, move |s| {
             if let Some(title) = req.title {
                 s.title = title;
@@ -365,7 +385,13 @@ pub async fn update(
     // failure is a 500 and the metadata row below is left alone rather than drifting
     // ahead of it.
     let mirrored = match state.live_git() {
-        Some(git) => git.update_book(&id, &req).await,
+        Some(git) => {
+            let mut req = req.clone();
+            if other_manuscript.is_some() {
+                req.font_settings = None;
+            }
+            git.update_book(&id, &req).await
+        }
         None => Ok(()),
     };
     if let Err(e) = mirrored {
@@ -452,16 +478,27 @@ pub async fn word_counts(
 /// included, excluded and cut ones not) — what export and beta read. The binder's client
 /// searches and previews this rather than the top-level `/chapters` list, so a nested
 /// scene is never hidden. A flat book answers exactly its chapter list. Read-only.
+///
+/// `?manuscript={id}` (P9a) reads that manuscript (404 when it is not a live one), and
+/// `?manuscript=all` every manuscript's sections, manuscript by manuscript in the
+/// project's order (each `sort_order` its place in its own manuscript). Absent: the
+/// primary, as before.
 pub async fn sections(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<super::beta::ManuscriptQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &id, &user_id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
-    match crate::manuscript::chapters(&state, &id).await {
-        Ok(chapters) => (StatusCode::OK, Json(json!(chapters))),
+    let read = match q.manuscript.as_deref().map(str::trim) {
+        Some("all") => crate::manuscript::every_chapter(&state, &id).await.map(Some),
+        m => crate::manuscript::chapters(&state, &id, crate::manuscript::Which::param(m)).await,
+    };
+    match read {
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))),
+        Ok(Some(chapters)) => (StatusCode::OK, Json(json!(chapters))),
         Err(e) => {
             eprintln!("[books] book:{id}: sections: {e}");
             (
@@ -839,11 +876,16 @@ pub(crate) async fn canonical_book(
 /// count its parts. A level stack with no such level counts its top-level list, as a
 /// flat book's always was.
 fn chapter_count(read: &crate::manuscript::Read) -> i64 {
-    let view = &read.view;
+    chapters_in(&read.view, read.structure.chapters.len())
+}
+
+/// [`chapter_count`] of the manuscript `view` reads, by its own level stack; `top` is
+/// what a stack with no "Chapter" level counts (its top-level list).
+fn chapters_in(view: &plotweb_crdt::project::ManuscriptView, top: usize) -> i64 {
     let level = view.levels.iter().position(|l| l.trim().eq_ignore_ascii_case("chapter"));
     match level {
         Some(i) => view.sections().iter().filter(|s| s.depth > 0 && s.heading == i + 1).count() as i64,
-        None => read.structure.chapters.len() as i64,
+        None => top as i64,
     }
 }
 
@@ -855,11 +897,12 @@ async fn git_note_count(state: &crate::AppState, id: &str) -> Option<u64> {
 }
 
 /// A book with no tree (git's, before cutover) as the one manuscript it is.
-fn one_manuscript(id: &str, title: &str, word_count: u64) -> Option<Vec<ManuscriptSummary>> {
+fn one_manuscript(id: &str, title: &str, word_count: u64, chapters: usize) -> Option<Vec<ManuscriptSummary>> {
     Some(vec![ManuscriptSummary {
         id: id.to_string(),
         title: title.to_string(),
         word_count,
+        chapter_count: Some(chapters as u64),
     }])
 }
 
@@ -887,27 +930,37 @@ fn project_card(
 ) -> (Vec<ManuscriptSummary>, u64) {
     let view = &read.view;
     let tree = &view.tree;
-    let manuscripts = tree
+    // Each manuscript read with its own settings (P9a: its own level stack counts its
+    // chapters; words do not depend on it).
+    let manuscripts = read
         .manuscripts()
         .iter()
-        .map(|root| {
-            let word_count = if view.manuscript.as_ref() == Some(root) {
-                primary_words
+        .map(|m| {
+            let root = m.manuscript.clone().unwrap_or_default();
+            let (word_count, chapter_count) = if view.manuscript.as_ref() == Some(&root) {
+                (primary_words, chapter_count(read))
             } else {
-                tree.sections(root.as_str(), &view.levels)
+                let words = crate::manuscript::body_docs(m)
                     .iter()
-                    .filter_map(|s| tree.record(s.id.as_str()).and_then(|r| r.body.as_deref()))
-                    .map(|doc| super::canonical_word_count(state, id, doc).unwrap_or(0))
-                    .sum()
+                    .map(|(_, doc)| super::canonical_word_count(state, id, doc).unwrap_or(0))
+                    .sum();
+                (words, chapters_in(m, tree.children(root.as_str()).len()))
             };
-            let title = tree.record(root.as_str()).map(|r| r.title.as_str()).unwrap_or_default();
             ManuscriptSummary {
                 id: root.0.clone(),
-                title: if title.is_empty() { read.structure.title.clone() } else { title.to_string() },
+                title: crate::manuscript::title_of(m, &read.structure),
                 word_count,
+                chapter_count: Some(chapter_count.max(0) as u64),
             }
         })
         .collect();
+    (manuscripts, note_count(read))
+}
+
+/// How many notes the project holds: live nodes under the notes root, recovered
+/// orphans included (they are shown there).
+pub(crate) fn note_count(read: &crate::manuscript::Read) -> u64 {
+    let tree = &read.view.tree;
     let notes = tree
         .live_nodes()
         .filter(|placed| {
@@ -917,6 +970,6 @@ fn project_card(
         .count();
     // A tree read chapters-only (a refused migration) holds no notes at all: the book's
     // own note list is the count, never a guess from an empty tree.
-    let notes = if view.notes_left_out { read.structure.note_titles.len() } else { notes };
-    (manuscripts, notes as u64)
+    let notes = if read.view.notes_left_out { read.structure.note_titles.len() } else { notes };
+    notes as u64
 }

@@ -476,12 +476,32 @@ pub fn chapter_ids(p: &Project) -> Vec<String> {
 /// and body `chapter:{id}` (`POST …/chapters`, import, the client's "Add chapter"). One
 /// the top level already has is left alone.
 pub fn add_chapter(p: &mut Project, id: &str, title: &str) -> Result<(), NativeError> {
-    let (m, levels) = primary(p)?;
+    let (m, _) = primary(p)?;
+    add_chapter_to(p, m.as_str(), id, title)
+}
+
+/// [`add_chapter`] at the end of manuscript `root` (P9: import into a manuscript the
+/// author chose), with the top level's default role from **that** manuscript's level
+/// stack. A `root` that is not a live manuscript is a conflict (it was trashed since
+/// the caller looked, say): nothing written.
+pub fn add_chapter_to(p: &mut Project, root: &str, id: &str, title: &str) -> Result<(), NativeError> {
+    let m = live_manuscript(p, root)?;
+    let levels = p.manuscripts().get(&m).map(|m| m.levels.clone()).unwrap_or_default();
     if p.tree().children(m.as_str()).iter().any(|c| c.as_str() == id) {
         return Ok(());
     }
     p.create_at(chapter_record(id, title, &levels), &m, usize::MAX)?;
     Ok(())
+}
+
+/// `root` if it is a live manuscript of the project, else a conflict.
+fn live_manuscript(p: &Project, root: &str) -> Result<NodeId, NativeError> {
+    let tree = p.tree();
+    if tree.manuscripts().iter().any(|m| m.as_str() == root) && tree.is_live(root) {
+        Ok(NodeId::from(root))
+    } else {
+        Err(NativeError::Conflict(format!("{root} is not a manuscript of the project")))
+    }
 }
 
 /// A top-level chapter's title.
@@ -564,13 +584,26 @@ pub struct MetaEdit {
     pub cover_ref: Option<Option<String>>,
     pub calendar_json: Option<Option<String>>,
     pub span_rule: Option<Option<String>>,
+    /// The manuscript whose typography `font_settings_json` is (P9, §2.4); `None` is the
+    /// primary (an older client's REST `PUT`). A manuscript that is not live refuses the
+    /// whole edit as a conflict.
+    pub manuscript: Option<NodeId>,
 }
 
-/// The project's metadata, the primary manuscript's title (a book *is* its manuscript,
-/// as the adapter wrote it) and typography (stored per manuscript).
+/// The project's metadata, the primary manuscript's title and typography (stored per
+/// manuscript; [`MetaEdit::manuscript`] names another's).
+///
+/// Renaming the project renames the primary manuscript with it **only while their
+/// titles were equal** (P9, §2.3): a one-manuscript project (migrated with its title on
+/// its root) reads as before, and a manuscript the author named apart keeps its name.
 pub fn set_book_meta(p: &mut Project, edit: MetaEdit) -> Result<(), NativeError> {
     let mut meta = p.meta();
+    let was = meta.title.clone();
     let retitled = edit.title.as_ref().filter(|t| **t != meta.title).cloned();
+    let fonts_for = match &edit.manuscript {
+        Some(m) if edit.font_settings_json.is_some() => Some(live_manuscript(p, m.as_str())?),
+        _ => None,
+    };
     if let Some(title) = edit.title {
         meta.title = title;
     }
@@ -588,11 +621,14 @@ pub fn set_book_meta(p: &mut Project, edit: MetaEdit) -> Result<(), NativeError>
     }
     p.set_meta(&meta)?;
     let manuscript = primary_manuscript(&meta, &p.tree());
-    if let (Some(title), Some(m)) = (retitled, &manuscript) {
+    if let (Some(title), Some(m)) = (retitled, &manuscript)
+        && p.tree().record(m.as_str()).is_some_and(|r| r.title == was)
+    {
         p.set_fields(m, |r| r.title = title)?;
     }
     if let Some(fonts) = edit.font_settings_json {
-        let m = manuscript
+        let m = fonts_for
+            .or(manuscript)
             .ok_or_else(|| NativeError::Conflict("the project has no manuscript".to_string()))?;
         let mut settings = p.manuscripts().remove(&m).unwrap_or_default();
         if settings.font_settings_json != fonts {

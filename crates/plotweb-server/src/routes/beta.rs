@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -69,6 +69,13 @@ async fn author_email_and_title(state: &AppState, book_id: &str) -> Option<(Stri
     Some((email, title))
 }
 
+/// `?manuscript=` on the author's reading routes (P9a): absent or empty is the primary.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ManuscriptQuery {
+    #[serde(default)]
+    pub manuscript: Option<String>,
+}
+
 // ── Beta Link CRUD (authenticated, book owner) ──────────────────────────────
 
 pub async fn list_links(
@@ -112,6 +119,7 @@ pub async fn list_links(
             pinned_commit: row.string("pinned_commit"),
             user_id: link_user_id,
             username,
+            manuscript_id: Some(manuscript_of(&row)).filter(|m| !m.is_empty()),
         });
     }
 
@@ -132,6 +140,28 @@ pub async fn create_link(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "reader_name is required" })));
     }
 
+    // The manuscript it reads (P9a), stored on the link so it never moves by itself:
+    // the one named (one that is not a live manuscript of the book is refused, never
+    // read as the primary), else the one the author's surfaces show now (an older
+    // client names none).
+    let named = req.manuscript_id.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if let Some(m) = named
+        && crate::beta_frozen::manuscript_gone(&state, &book_id, m).await
+    {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" })));
+    }
+    let manuscript_id = match named {
+        Some(m) => Some(m.to_string()),
+        None => crate::beta_frozen::default_root(&state, &book_id).await,
+    };
+    let manuscript_id = manuscript_id.as_deref();
+    let which = crate::manuscript::Which::param(manuscript_id);
+    if let Some(pc) = req.pinned_commit.as_deref()
+        && let Some(refusal) = git_pin_refused(&state, &book_id, pc, manuscript_id.unwrap_or_default()).await
+    {
+        return refusal;
+    }
+
     let id = Uuid::new_v4().to_string();
     let token = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -142,7 +172,7 @@ pub async fn create_link(
         None => None,
         Some(pc) => {
             let pinned = if pc.eq_ignore_ascii_case("HEAD") {
-                crate::beta_frozen::pin_now(&state, &book_id, &id).await
+                crate::beta_frozen::pin_now(&state, &book_id, &id, which).await
             } else {
                 crate::beta_frozen::pin_commit(&state, &book_id, &id, pc).await
             };
@@ -179,6 +209,7 @@ pub async fn create_link(
         .bool("active", true)
         .opt_str("pinned_commit", pinned_commit.as_deref())
         .opt_str("user_id", resolved_user_id.as_deref())
+        .opt_str("manuscript_id", manuscript_id)
         .str("created_at", &now)
         .render();
 
@@ -204,6 +235,7 @@ pub async fn create_link(
         pinned_commit,
         user_id: resolved_user_id,
         username: resolved_username,
+        manuscript_id: manuscript_id.map(str::to_string),
     };
 
     (StatusCode::CREATED, Json(serde_json::to_value(link).unwrap()))
@@ -240,22 +272,42 @@ pub async fn update_link(
     if let Some(ref pinned) = req.pinned_commit {
         // A frozen copy is keyed by the link alone, so make sure this link is this
         // book's before writing one for it.
-        let belongs = state
+        let row = state
             .rhype
-            .exists(format!(
+            .find_one(format!(
                 "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
                 quote(&link_id),
                 quote(&book_id)
             ))
             .await
-            .unwrap_or(false);
-        if !belongs {
+            .ok()
+            .flatten();
+        let Some(row) = row else {
             return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" })));
+        };
+        // A pin freezes the link's own manuscript (P9a; a link with none: the stored
+        // primary, never a fallback).
+        let manuscript_id =
+            match crate::beta_frozen::link_root(&state, &book_id, &manuscript_of(&row), true).await {
+                crate::beta_frozen::LinkRoot::Reads(root) => root,
+                // Not expected for a pin (never paused), but never a panic.
+                crate::beta_frozen::LinkRoot::Paused => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "this link's manuscript is not available right now" })),
+                    );
+                }
+            };
+        if let Some(pc) = pinned.as_deref()
+            && let Some(refusal) = git_pin_refused(&state, &book_id, pc, &manuscript_id).await
+        {
+            return refusal;
         }
+        let which = crate::beta_frozen::link_manuscript(&manuscript_id);
         let resolved = match pinned.as_deref() {
             Some(pc) => {
                 let frozen = if pc.eq_ignore_ascii_case("HEAD") {
-                    crate::beta_frozen::pin_now(&state, &book_id, &link_id).await
+                    crate::beta_frozen::pin_now(&state, &book_id, &link_id, which).await
                 } else {
                     crate::beta_frozen::pin_commit(&state, &book_id, &link_id, pc).await
                 };
@@ -348,28 +400,78 @@ async fn link_by_token(state: &AppState, token: &str) -> Option<crate::rhype::Rh
         .flatten()
 }
 
+/// A link a reader may use now: found, active, and (a live link on a manuscript other
+/// than the primary) its manuscript not in the trash. A paused link answers like a
+/// deactivated one, with its own words, until the manuscript is restored (P9a, Q9).
+pub(crate) async fn open_link(
+    state: &AppState,
+    token: &str,
+) -> Result<crate::rhype::RhypeObject, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mut link) = link_by_token(state, token).await else {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))));
+    };
+    if !link.bool("active").unwrap_or(false) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" }))));
+    }
+    let book_id = link.string("book_id").unwrap_or_default();
+    let pinned = link.string("pinned_commit").is_some_and(|p| !p.is_empty());
+    match crate::beta_frozen::link_root(state, &book_id, &manuscript_of(&link), pinned).await {
+        // The opened row carries the manuscript it reads, resolved (an empty field is
+        // the stored primary), for every route after this to read by name.
+        crate::beta_frozen::LinkRoot::Reads(root) => {
+            link.fields.insert("manuscript_id".to_string(), serde_json::Value::String(root));
+            Ok(link)
+        }
+        crate::beta_frozen::LinkRoot::Paused => Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this manuscript is not available right now" })),
+        )),
+    }
+}
+
+/// A git version (F4's pre-checkpoint pin, anything but `HEAD`) holds the primary
+/// manuscript only: refused for a link on any other (P9a).
+async fn git_pin_refused(
+    state: &AppState,
+    book_id: &str,
+    pinned: &str,
+    root: &str,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    if pinned.eq_ignore_ascii_case("HEAD") || crate::beta_frozen::is_stored_primary(state, book_id, root).await {
+        return None;
+    }
+    Some((
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": "a version from before checkpoints holds only the primary manuscript; pin HEAD instead" })),
+    ))
+}
+
+/// A link row's manuscript (empty: the primary).
+fn manuscript_of(link: &crate::rhype::RhypeObject) -> String {
+    link.string("manuscript_id").unwrap_or_default()
+}
+
 /// Get book info + chapter list for a beta reader.
 pub async fn reader_view(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let reader_name = link.string("reader_name").unwrap_or_default();
     let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
+    let manuscript_id = manuscript_of(&link);
+    let which = crate::beta_frozen::link_manuscript(&manuscript_id);
 
-    // The frozen copy for a pinned link, the canonical book for a live one (F4).
-    let book = match crate::beta_frozen::reader_book(&state, &book_id, &link_id, pinned_commit.as_deref()).await {
+    // The frozen copy for a pinned link, the canonical book for a live one (F4): the
+    // link's own manuscript (P9a).
+    let book = match crate::beta_frozen::reader_book(&state, &book_id, &link_id, pinned_commit.as_deref(), which).await {
         Ok(Some(book)) => book,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
         Err(e) => {
@@ -437,11 +539,18 @@ pub async fn preview_view(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(book_id): Path<String>,
+    Query(q): Query<ManuscriptQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
-    let book = match crate::beta_frozen::live_book(&state, &book_id).await {
+    let which = crate::manuscript::Which::param(q.manuscript.as_deref());
+    if let crate::manuscript::Which::Named(m) = which
+        && crate::beta_frozen::manuscript_gone(&state, &book_id, m).await
+    {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" })));
+    }
+    let book = match crate::beta_frozen::live_book(&state, &book_id, which).await {
         Ok(Some(book)) => book,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" }))),
         Err(e) => {
@@ -469,16 +578,22 @@ pub async fn preview_view(
 }
 
 /// `GET /api/books/{id}/reader/pages/{section}`: one page of the preview, the one
-/// `section` is on.
+/// `section` is on: in `?manuscript=` when given (404 when that is not a live
+/// manuscript, or the section is not in it), else in whichever manuscript holds it.
 pub async fn preview_page(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path((book_id, section_id)): Path<(String, String)>,
+    Query(q): Query<ManuscriptQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
-    let read = crate::beta_frozen::live_page(&state, &book_id, None, &section_id).await;
+    let scope = match crate::manuscript::Which::param(q.manuscript.as_deref()) {
+        crate::manuscript::Which::Primary => crate::manuscript::Scope::Holding,
+        which => crate::manuscript::Scope::In(which),
+    };
+    let read = crate::beta_frozen::live_page(&state, &book_id, scope, None, &section_id).await;
     page_answer(read, |content| content)
 }
 
@@ -488,19 +603,18 @@ pub async fn reader_page(
     State(state): State<AppState>,
     Path((token, section_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
     let book_id = link.string("book_id").unwrap_or_default();
+    let manuscript_id = manuscript_of(&link);
     let read = crate::beta_frozen::reader_page(
         &state,
         &book_id,
         &link.string("uuid").unwrap_or_default(),
         link.string("pinned_commit").as_deref(),
+        crate::beta_frozen::link_manuscript(&manuscript_id),
         link.i64("max_chapter_index"),
         &section_id,
     )
@@ -527,6 +641,9 @@ fn page_answer(
         Ok(ReaderPageRead::Closed) => {
             (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })))
         }
+        Ok(ReaderPageRead::NoManuscript) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" })))
+        }
         Err(e) => {
             eprintln!("[reader] {e}");
             (
@@ -551,14 +668,10 @@ pub async fn reader_chapter(
     State(state): State<AppState>,
     Path((token, chapter_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
@@ -570,6 +683,7 @@ pub async fn reader_chapter(
         &book_id,
         &link_id,
         pinned_commit.as_deref(),
+        crate::beta_frozen::link_manuscript(&manuscript_of(&link)),
         &chapter_id,
     )
     .await;
@@ -626,6 +740,7 @@ async fn reader_can_access_chapter(
         &book_id,
         &link_id,
         pinned_commit.as_deref(),
+        crate::beta_frozen::link_manuscript(&manuscript_of(link)),
         chapter_id,
     )
     .await;
@@ -650,7 +765,14 @@ async fn read_progress_for_link(
     let link_id = link.string("uuid").unwrap_or_default();
 
     let Ok(Some(book)) =
-        crate::beta_frozen::reader_book(state, book_id, &link_id, pinned_commit.as_deref()).await
+        crate::beta_frozen::reader_book(
+            state,
+            book_id,
+            &link_id,
+            pinned_commit.as_deref(),
+            crate::beta_frozen::link_manuscript(&manuscript_of(link)),
+        )
+        .await
     else {
         return (None, None);
     };
@@ -665,14 +787,10 @@ pub async fn reader_update_progress(
     Path(token): Path<String>,
     Json(req): Json<UpdateReadingProgressRequest>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     // Only persist a position within the reader's allowed range.
     if !reader_can_access_chapter(&state, &link, &req.chapter_id).await {
@@ -700,14 +818,10 @@ pub async fn reader_list_bookmarks(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let bookmarks = fetch_bookmarks_for_link(&state, &link_id).await;
@@ -720,14 +834,10 @@ pub async fn reader_create_bookmark(
     Path(token): Path<String>,
     Json(req): Json<CreateBookmarkRequest>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     if !reader_can_access_chapter(&state, &link, &req.chapter_id).await {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
@@ -769,14 +879,10 @@ pub async fn reader_delete_bookmark(
     State(state): State<AppState>,
     Path((token, bookmark_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let _ = state
@@ -797,14 +903,10 @@ pub async fn reader_create_feedback(
     Path(token): Path<String>,
     Json(req): Json<CreateBetaFeedbackRequest>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
@@ -823,6 +925,7 @@ pub async fn reader_create_feedback(
         &book_id,
         &link_id,
         pinned_commit.as_deref(),
+        crate::beta_frozen::link_manuscript(&manuscript_of(&link)),
         &req.chapter_id,
     )
     .await;
@@ -860,7 +963,9 @@ pub async fn reader_create_feedback(
 
     let comment = req.comment.trim().to_string();
 
-    state.broadcaster.broadcast(&book_id, &WsMessage::NewFeedback(BetaFeedback {
+    // The link's readers (its manuscript, which the section was just checked against).
+    let readers = manuscript_of(&link);
+    broadcast_for(&state, &book_id, Some(&readers), false, &WsMessage::NewFeedback(BetaFeedback {
         id: id.clone(),
         link_id: link_id.clone(),
         chapter_id: req.chapter_id.clone(),
@@ -897,14 +1002,10 @@ pub async fn reader_list_feedback(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let reader_name = link.string("reader_name").unwrap_or_default();
@@ -922,32 +1023,31 @@ pub async fn reader_reply_to_feedback(
     Path((token, feedback_id)): Path<(String, String)>,
     Json(req): Json<CreateBetaReplyRequest>,
 ) -> impl IntoResponse {
-    let link = match link_by_token(&state, &token).await {
-        Some(l) => l,
-        None => return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))),
+    let link = match open_link(&state, &token).await {
+        Ok(l) => l,
+        Err(answer) => return answer,
     };
-
-    if !link.bool("active").unwrap_or(false) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "this link has been deactivated" })));
-    }
 
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let reader_name = link.string("reader_name").unwrap_or_default();
 
     // Verify the feedback belongs to this link
-    let owns = state
+    let owned = state
         .rhype
-        .exists(format!(
+        .find_one(format!(
             "BetaFeedback.filter(.uuid == {} && .link_id == {}).limit(1)",
             quote(&feedback_id),
             quote(&link_id)
         ))
         .await
-        .unwrap_or(false);
-    if !owns {
+        .ok()
+        .flatten();
+    if owned.is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "feedback not found" })));
     }
+    // The thread is this link's: its readers hear the reply.
+    let readers = manuscript_of(&link);
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -964,7 +1064,7 @@ pub async fn reader_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    state.broadcaster.broadcast(&book_id, &WsMessage::NewReply {
+    broadcast_for(&state, &book_id, Some(&readers), false, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1035,7 +1135,8 @@ pub async fn resolve_feedback(
         ))
         .await;
 
-    broadcast_for(&state, &book_id, row_is_agent(&fb), &WsMessage::FeedbackResolved {
+    let readers = thread_readers(&state, &book_id, &fb).await;
+    broadcast_for(&state, &book_id, readers.as_deref(), row_is_agent(&fb), &WsMessage::FeedbackResolved {
         feedback_id: feedback_id.clone(),
         resolved,
     });
@@ -1070,9 +1171,13 @@ pub async fn delete_feedback(
             .await;
     }
 
-    // An id that was never an agent's goes out as before; an agent comment's id is
-    // news only to the author.
-    broadcast_for(&state, &book_id, agent, &WsMessage::FeedbackDeleted {
+    // An id that was never an agent's goes out as before (to its section's readers
+    // when it was a row); an agent comment's id is news only to the author.
+    let readers = match &fb {
+        Some(fb) => thread_readers(&state, &book_id, fb).await,
+        None => None,
+    };
+    broadcast_for(&state, &book_id, readers.as_deref(), agent, &WsMessage::FeedbackDeleted {
         feedback_id: feedback_id.clone(),
     });
 
@@ -1121,7 +1226,8 @@ pub async fn author_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    broadcast_for(&state, &book_id, agent, &WsMessage::NewReply {
+    let readers = thread_readers(&state, &book_id, &fb).await;
+    broadcast_for(&state, &book_id, readers.as_deref(), agent, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1286,11 +1392,11 @@ pub async fn claim_link(
     let user_id: Option<String> = session.get("user_id").await.ok().flatten();
 
     if let Some(user_id) = user_id {
-        // Only claim if the link exists, is active, and has no user attached.
-        if let Some(link) = link_by_token(&state, &token).await {
-            let active = link.bool("active").unwrap_or(false);
+        // Only claim if the link opens (exists, is active, its manuscript not paused)
+        // and has no user attached.
+        if let Ok(link) = open_link(&state, &token).await {
             let unattached = link.string("user_id").is_none();
-            if active && unattached {
+            if unattached {
                 let _ = state
                     .rhype
                     .exec(format!(
@@ -1413,17 +1519,49 @@ pub(crate) fn row_is_agent(row: &crate::rhype::RhypeObject) -> bool {
     row.str("source") == Some(FEEDBACK_SOURCE_AGENT)
 }
 
-/// Send a feedback event to the right audience: the book's shared channel (the
-/// author and every reader of the book) for reader feedback, or the author's
-/// channel alone for anything touching an agent's comment — readers must never
-/// learn about those, not even by id.
-pub(crate) fn broadcast_for(state: &AppState, book_id: &str, author_only: bool, msg: &WsMessage) {
+/// Send a feedback event to the right audience: for reader feedback, the book's
+/// shared channel (the author) and the channel of the readers of the thread's link
+/// (`readers`: its manuscript's root, [`thread_readers`]); for anything touching an
+/// agent's comment, the author's channel alone — readers must never learn about those,
+/// not even by id.
+///
+/// A thread's events follow its link (P9a review), never the manuscript that holds its
+/// section now: a scene moved to another manuscript, the notes or the trash keeps its
+/// thread with the readers it began with, and is never shown to another manuscript's.
+pub(crate) fn broadcast_for(state: &AppState, book_id: &str, readers: Option<&str>, author_only: bool, msg: &WsMessage) {
     if author_only {
         state
             .broadcaster
             .broadcast(&crate::ws::author_channel(book_id), msg);
-    } else {
-        state.broadcaster.broadcast(book_id, msg);
+        return;
+    }
+    state.broadcaster.broadcast(book_id, msg);
+    if let Some(root) = readers {
+        state.broadcaster.broadcast(&crate::ws::reader_channel(book_id, root), msg);
+    }
+}
+
+/// The readers a feedback row's thread belongs to: the manuscript root its link reads
+/// (an empty field: the stored primary; never paused here, a paused link's sockets are
+/// closed anyway). `None` for an agent's row, a row with no link, or a link gone.
+pub(crate) async fn thread_readers(state: &AppState, book_id: &str, row: &crate::rhype::RhypeObject) -> Option<String> {
+    if row_is_agent(row) {
+        return None;
+    }
+    let link_id = row.string("link_id").filter(|l| !l.is_empty())?;
+    let link = state
+        .rhype
+        .find_one(format!(
+            "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
+            quote(&link_id),
+            quote(book_id)
+        ))
+        .await
+        .ok()
+        .flatten()?;
+    match crate::beta_frozen::link_root(state, book_id, &manuscript_of(&link), true).await {
+        crate::beta_frozen::LinkRoot::Reads(root) => Some(root),
+        crate::beta_frozen::LinkRoot::Paused => None,
     }
 }
 
@@ -1541,7 +1679,7 @@ pub(crate) async fn create_agent_feedback(
         replies: Vec::new(),
         source: FEEDBACK_SOURCE_AGENT.to_string(),
     };
-    broadcast_for(state, book_id, true, &WsMessage::NewFeedback(feedback.clone()));
+    broadcast_for(state, book_id, None, true, &WsMessage::NewFeedback(feedback.clone()));
     Ok(feedback)
 }
 
@@ -1580,7 +1718,7 @@ pub(crate) async fn create_agent_reply(
         content: content.to_string(),
         created_at: now,
     };
-    broadcast_for(state, book_id, true, &WsMessage::NewReply {
+    broadcast_for(state, book_id, None, true, &WsMessage::NewReply {
         feedback_id: feedback_id.to_string(),
         reply: reply.clone(),
     });

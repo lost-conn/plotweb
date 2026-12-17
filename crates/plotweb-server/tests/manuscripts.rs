@@ -1,0 +1,708 @@
+//! Phase P, slice P9a: the server reads per manuscript (`docs/phase-p9-manuscripts.md`).
+//!
+//! The running example is *The Salt Road* project: the novel **The Salt Road** (the
+//! primary manuscript, the book's own root, made by migration) and the prequel novella
+//! **Tidewater** (a second manuscript, Chapter › Scene), sharing one set of notes. Every
+//! reading surface that names a manuscript reads only that one; one that names none
+//! reads the primary, as before; an unknown or trashed one is a 404, never the primary.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{SCHEMA_2_CLIENT, TestApp, edit_project, paragraph_doc, write_body};
+use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey};
+use plotweb_server::projects;
+use serde_json::{Value, json};
+
+fn node(id: &str, title: &str, body: Option<&str>) -> NodeRecord {
+    let mut r = NodeRecord::new(NodeId::new(id), Kind::Node);
+    r.title = title.into();
+    r.body = body.map(str::to_string);
+    r
+}
+
+/// The project: *The Salt Road* (chapters "Harbour" and "Inland", with prose) served from
+/// its project, plus *Tidewater* (`ms2`, Chapter › Scene, typography Lora):
+///
+/// ```text
+/// Low water   chapter:t1  "Tide out at dawn."
+///   Mudflats  node:s1     "Birds on the mud."
+/// Flood       chapter:t2  "The water comes back."
+/// (Cut)       chapter:t3  excluded
+/// ```
+///
+/// Returns the app, the book id and the primary's chapter ids.
+async fn salt_road() -> (TestApp, String, Vec<String>) {
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("The Salt Road").await;
+    let mut chapters = Vec::new();
+    for (title, text) in [("Harbour", "Salt on the wind."), ("Inland", "The road climbs.")] {
+        let ch = app.create_chapter(&book, title).await;
+        let r = app
+            .put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "content": paragraph_doc(text) }))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        chapters.push(ch);
+    }
+    app.flag_projects(&book);
+    app.boot_projects().await;
+    assert!(projects::load_blocking(app.crdt_dir(), &book).unwrap().is_some(), "the project exists");
+    edit_project(&app, &book, |p| {
+        let meta = ManuscriptMeta {
+            levels: vec!["Chapter".into(), "Scene".into()],
+            font_settings_json: r#"{"body":"Lora"}"#.into(),
+            ..Default::default()
+        };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&PosKey::first())).unwrap();
+        let ms2 = NodeId::new("ms2");
+        p.create_at(node("t1", "Low water", Some("chapter:t1")), &ms2, 0).unwrap();
+        p.create_at(node("s1", "Mudflats", Some("node:s1")), &NodeId::new("t1"), 0).unwrap();
+        p.create_at(node("t2", "Flood", Some("chapter:t2")), &ms2, 1).unwrap();
+        p.create_at(node("t3", "Cut", Some("chapter:t3")), &ms2, 2).unwrap();
+        p.set_fields(&NodeId::new("t3"), |r| r.excluded = true).unwrap();
+    });
+    write_body(&app, &book, "chapter:t1", &paragraph_doc("Tide out at dawn."));
+    write_body(&app, &book, "node:s1", &paragraph_doc("Birds on the mud."));
+    write_body(&app, &book, "chapter:t2", &paragraph_doc("The water comes back."));
+    write_body(&app, &book, "chapter:t3", &paragraph_doc("Never shown."));
+    (app, book, chapters)
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    list.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+}
+
+async fn md(app: &mut TestApp, uri: &str) -> String {
+    let (status, bytes) = app.get_bytes(uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&bytes));
+    String::from_utf8(bytes).unwrap()
+}
+
+fn trash(app: &TestApp, book: &str, id: &str) {
+    edit_project(app, book, |p| {
+        p.delete_subtree(&NodeId::new(id)).unwrap();
+    });
+}
+
+fn restore(app: &TestApp, book: &str, id: &str) {
+    edit_project(app, book, |p| {
+        p.restore(&NodeId::new(id)).unwrap();
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sections_read_only_the_manuscript_named() {
+    let (mut app, book, c) = salt_road().await;
+    let r = app.get(&format!("/api/books/{book}/sections")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json), c);
+    let named = app.get(&format!("/api/books/{book}/sections?manuscript={book}")).await;
+    assert_eq!(named.json, r.json, "naming the primary is naming none");
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json), ["t1", "s1", "t2"]);
+    let places: Vec<i64> = r.json.as_array().unwrap().iter().map(|c| c["sort_order"].as_i64().unwrap()).collect();
+    assert_eq!(places, [0, 1, 2], "places within Tidewater");
+    assert_eq!(r.json[1]["content"], json!(paragraph_doc("Birds on the mud.")));
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=all")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let mut want = c.clone();
+    want.extend(["t1", "s1", "t2"].map(String::from));
+    assert_eq!(ids(&r.json), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_reads_the_manuscript_named_under_its_own_title() {
+    let (mut app, book, _) = salt_road().await;
+    let primary = md(&mut app, &format!("/api/books/{book}/export?format=md")).await;
+    assert!(primary.contains("Salt on the wind.") && !primary.contains("Tide out"), "{primary}");
+    let tide = md(&mut app, &format!("/api/books/{book}/export?format=md&manuscript=ms2")).await;
+    assert_eq!(
+        tide,
+        "# Low water\n\nTide out at dawn.\n\n---\n\nBirds on the mud.\n\n# Flood\n\nThe water comes back.\n"
+    );
+    // A subset is chosen within it.
+    let only = md(&mut app, &format!("/api/books/{book}/export?format=md&manuscript=ms2&chapters=t2")).await;
+    assert_eq!(only, "# Flood\n\nThe water comes back.\n");
+    // The file is named after the manuscript; the primary's after the project.
+    let (status, headers) =
+        app.get_bytes_with_headers(&format!("/api/books/{book}/export?format=md&manuscript=ms2")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-disposition"], "attachment; filename=\"tidewater.md\"");
+    let (_, headers) = app.get_bytes_with_headers(&format!("/api/books/{book}/export?format=md")).await;
+    assert_eq!(headers["content-disposition"], "attachment; filename=\"the-salt-road.md\"");
+    // The title page of a format that prints one carries Tidewater's title.
+    let (status, bytes) = app.get_bytes(&format!("/api/books/{book}/export?format=epub&manuscript=ms2")).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    assert!(text.contains("Tidewater") || zip_mentions(&bytes, "Tidewater"), "the EPUB is titled Tidewater");
+}
+
+fn zip_mentions(bytes: &[u8], needle: &str) -> bool {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
+    (0..zip.len()).any(|i| {
+        let mut s = String::new();
+        let _ = zip.by_index(i).unwrap().read_to_string(&mut s);
+        s.contains(needle)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_preview_reads_the_manuscript_named_in_pages() {
+    let (mut app, book, c) = salt_road().await;
+    let r = app.get(&format!("/api/books/{book}/reader")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("The Salt Road"));
+    assert_eq!(ids(&r.json["chapters"]), c);
+    let r = app.get(&format!("/api/books/{book}/reader?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("Tidewater"));
+    assert_eq!(r.json["font_settings"]["body"], json!("Lora"), "its own typography");
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1", "t2"]);
+    // A chapter with its scene is one page.
+    let pages: Vec<Value> = r.json["pages"].as_array().expect("pages").clone();
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert_eq!(pages[0]["sections"], json!(["t1", "s1"]));
+
+    // A page: in the manuscript named, or in whichever holds the section.
+    for uri in [
+        format!("/api/books/{book}/reader/pages/s1"),
+        format!("/api/books/{book}/reader/pages/s1?manuscript=ms2"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.json);
+        assert_eq!(r.json["id"], json!("t1"), "{uri}");
+        assert_eq!(r.json["sections"][1]["content"], json!(paragraph_doc("Birds on the mud.")));
+    }
+    let r = app.get(&format!("/api/books/{book}/reader/pages/s1?manuscript={book}")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "not in The Salt Road: {}", r.json);
+    let r = app.get(&format!("/api/books/{book}/reader/pages/{}?manuscript=ms2", c[0])).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "not in Tidewater: {}", r.json);
+    let r = app.get(&format!("/api/books/{book}/reader/pages/{}", c[0])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_or_trashed_manuscript_is_not_found_never_the_primary() {
+    let (mut app, book, c) = salt_road().await;
+    let urls = |m: &str| {
+        vec![
+            format!("/api/books/{book}/sections?manuscript={m}"),
+            format!("/api/books/{book}/reader?manuscript={m}"),
+            format!("/api/books/{book}/reader/pages/{}?manuscript={m}", c[0]),
+            format!("/api/books/{book}/reader/pages/t1?manuscript={m}"),
+            format!("/api/books/{book}/export?format=md&manuscript={m}"),
+        ]
+    };
+    // An unknown id, a chapter (not a manuscript), the notes root.
+    for m in ["nope", c[0].as_str(), "t1", "~notes"] {
+        for uri in urls(m) {
+            let (status, body) = app.get_bytes(&uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {}", String::from_utf8_lossy(&body));
+        }
+        let r = app.post_multipart(&format!("/api/books/{book}/import/preview?manuscript={m}"), "a.md", b"# A\n\nB.\n").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "import preview into {m}: {}", r.json);
+        let r = app.post_multipart(&format!("/api/books/{book}/import/confirm?manuscript={m}"), "a.md", b"# A\n\nB.\n").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "import into {m}: {}", r.json);
+    }
+    // Tidewater in the trash reads as gone; restored, it reads again.
+    trash(&app, &book, "ms2");
+    for uri in urls("ms2") {
+        let (status, _) = app.get_bytes(&uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=all")).await;
+    assert_eq!(ids(&r.json), c, "a trashed manuscript is not among them");
+    restore(&app, &book, "ms2");
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json), ["t1", "s1", "t2"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_goes_to_the_end_of_the_manuscript_named_with_its_roles() {
+    let (mut app, book, c) = salt_road().await;
+    // A third manuscript of short stories, so its stack's role tells it apart.
+    edit_project(&app, &book, |p| {
+        let meta = ManuscriptMeta { levels: vec!["Story".into()], ..Default::default() };
+        p.create_manuscript(&NodeId::new("ms3"), "Lantern Moths", &meta, tree::after(&tree::after(&PosKey::first())))
+            .unwrap();
+    });
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?manuscript=ms3"), "moths.md", b"# Moth one\n\nWings.\n\n# Moth two\n\nDust.\n")
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let made = ids(&r.json);
+    assert_eq!(made.len(), 2);
+    let places: Vec<i64> = r.json.as_array().unwrap().iter().map(|c| c["sort_order"].as_i64().unwrap()).collect();
+    assert_eq!(places, [0, 1], "places in Lantern Moths");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let t = project.tree();
+    assert_eq!(t.children("ms3").iter().map(|n| n.0.clone()).collect::<Vec<_>>(), made);
+    for id in &made {
+        let r = t.record(id).unwrap();
+        assert_eq!(r.role.as_ref().map(|r| r.0.as_str()), Some("Story"), "the role of Lantern Moths' stack");
+        assert_eq!(r.body.as_deref(), Some(format!("chapter:{id}").as_str()));
+    }
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms3")).await;
+    assert_eq!(r.json[1]["title"], json!("Moth two"));
+    // Nothing reached the primary or Tidewater.
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    assert_eq!(ids(&r.json), c);
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms2")).await;
+    assert_eq!(ids(&r.json), ["t1", "s1", "t2"]);
+
+    // No parameter, or the primary named: the end of the primary, as before.
+    for q in ["".to_string(), format!("?manuscript={book}")] {
+        let r = app
+            .post_multipart(&format!("/api/books/{book}/import/confirm{q}"), "more.md", b"# More\n\nText.\n")
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        let id = ids(&r.json)[0].clone();
+        let r = app.get(&format!("/api/books/{book}/chapters")).await;
+        assert_eq!(ids(&r.json).last(), Some(&id), "{q}");
+    }
+    // Into a manuscript trashed since: refused, and its bodies are not left behind.
+    trash(&app, &book, "ms3");
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?manuscript=ms3"), "late.md", b"# Late\n\nNo.\n")
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+}
+
+async fn link(app: &mut TestApp, book: &str, body: Value) -> (StatusCode, Value) {
+    let r = app.post(&format!("/api/books/{book}/beta-links"), &body).await;
+    (r.status, r.json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_beta_link_reads_its_own_manuscript_and_nothing_else() {
+    let (mut app, book, c) = salt_road().await;
+    let (status, made) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["manuscript_id"], json!("ms2"));
+    let token = made["token"].as_str().unwrap().to_string();
+    let (status, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{old}");
+    assert_eq!(old["manuscript_id"], json!(book), "a link naming none stores the primary: {old}");
+    let old_token = old["token"].as_str().unwrap().to_string();
+    let (status, _) = link(&mut app, &book, json!({ "reader_name": "X", "manuscript_id": "nope" })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a link on no manuscript is refused");
+
+    let listed = app.get(&format!("/api/books/{book}/beta-links")).await;
+    let mara = listed.json.as_array().unwrap().iter().find(|l| l["token"] == json!(token)).unwrap().clone();
+    assert_eq!(mara["manuscript_id"], json!("ms2"));
+
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("Tidewater"));
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1", "t2"]);
+    assert_eq!(r.json["font_settings"]["body"], json!("Lora"));
+    let r = app.get(&format!("/api/beta/{token}/chapters/s1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["content"], json!(paragraph_doc("Birds on the mud.")));
+    let r = app.get(&format!("/api/beta/{token}/pages/s1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    // The Salt Road is not reachable through it, to read or to post on.
+    for uri in [format!("/api/beta/{token}/chapters/{}", c[0]), format!("/api/beta/{token}/pages/{}", c[0])] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.json);
+    }
+    let post = |chapter: &str| {
+        json!({ "chapter_id": chapter, "selected_text": "x", "context_block": "x", "comment": "Lovely." })
+    };
+    let r = app.post(&format!("/api/beta/{token}/feedback"), &post(&c[0])).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "no posting on The Salt Road: {}", r.json);
+    let r = app.post(&format!("/api/beta/{token}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let r = app.put(&format!("/api/beta/{token}/progress"), &json!({ "chapter_id": c[0], "page": 0 })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+
+    // The old link still reads the primary, and nothing of Tidewater.
+    let r = app.get(&format!("/api/beta/{old_token}")).await;
+    assert_eq!(r.json["book_title"], json!("The Salt Road"));
+    assert_eq!(ids(&r.json["chapters"]), c);
+    let r = app.get(&format!("/api/beta/{old_token}/chapters/t1")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    let r = app.post(&format!("/api/beta/{old_token}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readers_limit_counts_that_manuscripts_chapters() {
+    let (mut app, book, _) = salt_road().await;
+    let (status, made) =
+        link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2", "max_chapter_index": 0 })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let token = made["token"].as_str().unwrap();
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1"], "Low water and its scene, not Flood");
+    for (id, want) in [("t1", StatusCode::OK), ("s1", StatusCode::OK), ("t2", StatusCode::FORBIDDEN)] {
+        let r = app.get(&format!("/api/beta/{token}/chapters/{id}")).await;
+        assert_eq!(r.status, want, "{id}: {}", r.json);
+        let r = app.get(&format!("/api/beta/{token}/pages/{id}")).await;
+        assert_eq!(r.status, want, "page of {id}: {}", r.json);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_link_freezes_its_manuscript_under_its_own_title() {
+    let (mut app, book, _) = salt_road().await;
+    let (status, made) =
+        link(&mut app, &book, json!({ "reader_name": "Pin", "manuscript_id": "ms2", "pinned_commit": "HEAD" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let pinned = made["token"].as_str().unwrap().to_string();
+    let (_, live) = link(&mut app, &book, json!({ "reader_name": "Live", "manuscript_id": "ms2" })).await;
+    let live = live["token"].as_str().unwrap().to_string();
+
+    // Tidewater changes after the pin.
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new("ms2"), |r| r.title = "Tidewater (revised)".into()).unwrap();
+    });
+    write_body(&app, &book, "chapter:t2", &paragraph_doc("The water never came."));
+
+    let r = app.get(&format!("/api/beta/{pinned}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("Tidewater"));
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1", "t2"]);
+    let r = app.get(&format!("/api/beta/{pinned}/chapters/t2")).await;
+    assert_eq!(r.json["content"], json!(paragraph_doc("The water comes back.")));
+    let r = app.get(&format!("/api/beta/{live}")).await;
+    assert_eq!(r.json["book_title"], json!("Tidewater (revised)"));
+
+    // A manuscript in the trash pauses its live links; its pinned ones keep reading.
+    trash(&app, &book, "ms2");
+    for uri in [format!("/api/beta/{live}"), format!("/api/beta/{live}/chapters/t1"), format!("/api/beta/{live}/pages/t1")] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.json);
+        assert_eq!(r.json["error"], json!("this manuscript is not available right now"));
+    }
+    let r = app.get(&format!("/api/beta/{pinned}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/beta/{pinned}/chapters/t1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    restore(&app, &book, "ms2");
+    let r = app.get(&format!("/api/beta/{live}")).await;
+    assert_eq!(r.status, StatusCode::OK, "restored, the link reads again: {}", r.json);
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1", "t2"]);
+}
+
+/// The book's card in the dashboard list.
+async fn card(app: &mut TestApp, book: &str) -> Value {
+    let r = app.get("/api/books").await;
+    r.json.as_array().unwrap().iter().find(|b| b["id"] == json!(book)).expect("listed").clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_the_project_renames_the_primary_only_while_they_were_named_alike() {
+    let (mut app, book, _) = salt_road().await;
+    let r = app.put(&format!("/api/books/{book}"), &json!({ "title": "Salt" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let b = card(&mut app, &book).await;
+    assert_eq!(b["title"], json!("Salt"));
+    assert_eq!(b["manuscripts"][0]["title"], json!("Salt"), "named alike: renamed with it");
+    assert_eq!(b["manuscripts"][1]["title"], json!("Tidewater"));
+
+    // The author names the novel apart; the project's next rename leaves it.
+    edit_project(&app, &book, |p| {
+        p.set_fields(&NodeId::new(book.as_str()), |r| r.title = "The Salt Road".into()).unwrap();
+    });
+    let r = app.put(&format!("/api/books/{book}"), &json!({ "title": "Salt Road Cycle" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let b = card(&mut app, &book).await;
+    assert_eq!(b["title"], json!("Salt Road Cycle"));
+    assert_eq!(b["manuscripts"][0]["title"], json!("The Salt Road"));
+    assert_eq!(b["manuscripts"][1]["title"], json!("Tidewater"));
+    // Readers of the primary still see the project's title (§2.3); Tidewater its own.
+    let r = app.get(&format!("/api/books/{book}/reader")).await;
+    assert_eq!(r.json["book_title"], json!("Salt Road Cycle"));
+    let r = app.get(&format!("/api/books/{book}/reader?manuscript=ms2")).await;
+    assert_eq!(r.json["book_title"], json!("Tidewater"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typography_is_per_manuscript() {
+    let (mut app, book, _) = salt_road().await;
+    let before = app.get(&format!("/api/books/{book}")).await.json["font_settings"].clone();
+    let r = app
+        .put(&format!("/api/books/{book}"), &json!({ "font_settings": { "body": "Garamond" }, "manuscript": "ms2" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/reader?manuscript=ms2")).await;
+    assert_eq!(r.json["font_settings"]["body"], json!("Garamond"));
+    let b = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(b.json["font_settings"], before, "the book's (the primary's) is untouched");
+    let r = app.get(&format!("/api/books/{book}/reader")).await;
+    assert_eq!(r.json["font_settings"], before);
+
+    // None named: the primary, as an older client's PUT means it.
+    let r = app.put(&format!("/api/books/{book}"), &json!({ "font_settings": { "body": "Inter" } })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let b = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(b.json["font_settings"]["body"], json!("Inter"));
+    let r = app.get(&format!("/api/books/{book}/reader?manuscript=ms2")).await;
+    assert_eq!(r.json["font_settings"]["body"], json!("Garamond"));
+
+    // Not a live manuscript: refused, nothing written.
+    let r = app
+        .put(&format!("/api/books/{book}"), &json!({ "title": "Never", "font_settings": { "body": "X" }, "manuscript": "nope" }))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    let b = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(b.json["title"], json!("The Salt Road"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_manuscript_on_the_card_counts_its_chapters_by_its_own_stack() {
+    let (mut app, book, _) = salt_road().await;
+    let b = card(&mut app, &book).await;
+    assert_eq!(
+        b["manuscripts"],
+        json!([
+            { "id": book, "title": "The Salt Road", "word_count": 7, "chapter_count": 2 },
+            // Low water and Flood; the scene is not a chapter, the cut one not included.
+            { "id": "ms2", "title": "Tidewater", "word_count": 12, "chapter_count": 2 },
+        ]),
+        "{b}"
+    );
+    assert_eq!(b["chapter_count"], json!(2));
+}
+
+// ── P9a review: links never move, reader sockets per manuscript ─────────────
+
+/// A link as every link made before P9a is stored: no manuscript of its own.
+async fn make_old(app: &TestApp, token: &str) {
+    app.state()
+        .rhype
+        .exec(format!(
+            "BetaLink.filter(.token == {}).update({})",
+            plotweb_server::rhype::quote(token),
+            plotweb_server::rhype::Fields::new().str("manuscript_id", "").render()
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_link_reads_the_stored_primary_only_and_pauses_while_it_is_trashed() {
+    let (mut app, book, c) = salt_road().await;
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    make_old(&app, &token).await;
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json["chapters"]), c);
+
+    // The primary trashed: the author's default surfaces fall back to Tidewater, the
+    // link does not follow them. It is paused, everywhere a reader can reach.
+    trash(&app, &book, &book);
+    let r = app.get(&format!("/api/books/{book}/sections")).await;
+    assert_eq!(ids(&r.json), ["t1", "s1", "t2"], "the fallback, for the author");
+    let paused = json!({ "error": "this manuscript is not available right now" });
+    for uri in [
+        format!("/api/beta/{token}"),
+        format!("/api/beta/{token}/chapters/t1"),
+        format!("/api/beta/{token}/pages/t1"),
+        format!("/api/beta/{token}/feedback"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!((r.status, &r.json), (StatusCode::FORBIDDEN, &paused), "{uri}");
+    }
+    let post = json!({ "chapter_id": "t1", "selected_text": "x", "context_block": "x", "comment": "Hm." });
+    let r = app.post(&format!("/api/beta/{token}/feedback"), &post).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "no posting on Tidewater: {}", r.json);
+    let (status, _) = app.get_bytes(&format!("/api/beta/{token}/images/cover.png")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "nor its images");
+    assert_eq!(plotweb_server::reader_socket_channel(app.state(), &token).await, None, "nor its socket");
+
+    // A link made now, naming none, stores what the author sees: Tidewater.
+    let (status, now) = link(&mut app, &book, json!({ "reader_name": "New" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{now}");
+    assert_eq!(now["manuscript_id"], json!("ms2"));
+
+    // Restored: the old link reads The Salt Road again.
+    restore(&app, &book, &book);
+    let r = app.get(&format!("/api/beta/{token}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["book_title"], json!("The Salt Road"));
+    assert_eq!(ids(&r.json["chapters"]), c);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_link_cannot_be_claimed() {
+    let (mut app, book, _) = salt_road().await;
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    trash(&app, &book, "ms2");
+    let r = app.post(&format!("/api/beta/{token}/claim"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let listed = app.get(&format!("/api/books/{book}/beta-links")).await;
+    let row = listed.json.as_array().unwrap().iter().find(|l| l["token"] == json!(token)).unwrap().clone();
+    assert!(row.get("user_id").is_none_or(Value::is_null), "not claimed while paused: {row}");
+    restore(&app, &book, "ms2");
+    app.post(&format!("/api/beta/{token}/claim"), &json!({})).await;
+    let listed = app.get(&format!("/api/books/{book}/beta-links")).await;
+    let row = listed.json.as_array().unwrap().iter().find(|l| l["token"] == json!(token)).unwrap().clone();
+    assert!(row["user_id"].is_string(), "claimed once it opens: {row}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_git_version_is_never_pinned_for_another_manuscript() {
+    let (mut app, book, _) = salt_road().await;
+    let (status, r) =
+        link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2", "pinned_commit": "abc1234" })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    let (_, made) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let id = made["id"].as_str().unwrap();
+    let r = app.put(&format!("/api/books/{book}/beta-links/{id}"), &json!({ "pinned_commit": "abc1234" })).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.json);
+    let r = app.put(&format!("/api/books/{book}/beta-links/{id}"), &json!({ "pinned_commit": "HEAD" })).await;
+    assert_eq!(r.status, StatusCode::OK, "HEAD freezes Tidewater: {}", r.json);
+}
+
+/// What arrived on a channel so far, as message types and feedback ids.
+fn heard(rx: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        out.push(serde_json::from_str(&text).unwrap());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_socket_hears_only_its_own_manuscript() {
+    use plotweb_server::ws::reader_channel;
+    let (mut app, book, c) = salt_road().await;
+    let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
+    make_old(&app, &old).await;
+
+    // Each socket hears its link's manuscript's channel; the old link the primary's.
+    let state = app.state().clone();
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &old).await, Some(reader_channel(&book, &book)));
+    assert_eq!(plotweb_server::reader_socket_channel(&state, "nope").await, None);
+
+    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
+    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let mut author = state.broadcaster.subscribe(&book);
+
+    // Every reader-visible event on a Tidewater section: its readers and the author.
+    let post = |chapter: &str| json!({ "chapter_id": chapter, "selected_text": "Tide out", "context_block": "x", "comment": "Lovely." });
+    let r = app.post(&format!("/api/beta/{mara}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let fb = r.json["id"].as_str().unwrap().to_string();
+    let r = app.post(&format!("/api/beta/{mara}/feedback/{fb}/replies"), &json!({ "content": "And more." })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let r = app.post(&format!("/api/books/{book}/feedback/{fb}/replies"), &json!({ "content": "Thanks." })).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let r = app.put(&format!("/api/books/{book}/feedback/{fb}/resolve"), &json!({})).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let r = app.delete(&format!("/api/books/{book}/feedback/{fb}")).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let kinds = |v: &[Value]| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let all = ["NewFeedback", "NewReply", "NewReply", "FeedbackResolved", "FeedbackDeleted"];
+    assert_eq!(kinds(&heard(&mut tide)), all, "Tidewater's readers");
+    assert_eq!(kinds(&heard(&mut author)), all, "the author");
+    assert_eq!(heard(&mut salt), Vec::<Value>::new(), "never The Salt Road's readers");
+
+    // And the other way round.
+    let r = app.post(&format!("/api/beta/{old}/feedback"), &post(&c[0])).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(kinds(&heard(&mut salt)), ["NewFeedback"]);
+    assert_eq!(heard(&mut tide), Vec::<Value>::new());
+
+    // A socket whose manuscript is trashed is refused (and closed at its next keepalive).
+    trash(&app, &book, "ms2");
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, None);
+    restore(&app, &book, "ms2");
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_into_a_manuscript_trashed_under_it_is_refused_in_the_lock_and_leaves_no_body() {
+    let (app, book, _) = salt_road().await;
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    // The route's check passed (Tidewater was live); it is trashed before the structure
+    // edit, which refuses inside the project lock.
+    trash(&app, &book, "ms2");
+    let before = bodies(&app);
+    let chapters = vec![
+        plotweb_common::ImportChapter { title: "Late".into(), content: paragraph_doc("No.") },
+        plotweb_common::ImportChapter { title: "Later".into(), content: paragraph_doc("Nor this.") },
+    ];
+    let (status, reply) =
+        plotweb_server::routes::import::import_canonical(app.state(), &book, chapters, Some("ms2".into())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(bodies(&app), before, "the bodies it wrote were discarded");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().live_nodes().all(|n| !["Late", "Later"].contains(&n.record.title.as_str())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_threads_events_follow_its_link_not_where_its_scene_went() {
+    use plotweb_server::ws::reader_channel;
+    let (mut app, book, c) = salt_road().await;
+    let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
+    let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
+    let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
+    make_old(&app, &old).await;
+    let state = app.state().clone();
+    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
+    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let kinds = |v: Vec<Value>| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let post = |chapter: &str| json!({ "chapter_id": chapter, "selected_text": "x", "context_block": "x", "comment": "Hm." });
+
+    // Mara's thread on Low water (Tidewater); the old link's on Harbour (The Salt Road).
+    let r = app.post(&format!("/api/beta/{mara}/feedback"), &post("t1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let tide_fb = r.json["id"].as_str().unwrap().to_string();
+    let r = app.post(&format!("/api/beta/{old}/feedback"), &post(&c[0])).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let salt_fb = r.json["id"].as_str().unwrap().to_string();
+    assert_eq!(kinds(heard(&mut tide)), ["NewFeedback"]);
+    assert_eq!(kinds(heard(&mut salt)), ["NewFeedback"]);
+
+    // Each scene moved into the other manuscript: every event stays with its thread.
+    edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new("t1"), &NodeId::new(book.as_str()), 0).unwrap();
+        p.move_to(&NodeId::new(c[0].as_str()), &NodeId::new("ms2"), 0).unwrap();
+    });
+    thread_events(&mut app, &book, &tide_fb, Some(&mara)).await;
+    assert_eq!(kinds(heard(&mut tide)), ["NewReply", "NewReply", "FeedbackResolved"], "Mara's thread, after its move");
+    assert_eq!(heard(&mut salt), Vec::<Value>::new(), "never The Salt Road's readers");
+    thread_events(&mut app, &book, &salt_fb, None).await;
+    assert_eq!(kinds(heard(&mut salt)), ["NewReply", "FeedbackResolved"], "the old link's thread, after its move");
+    assert_eq!(heard(&mut tide), Vec::<Value>::new(), "never Tidewater's readers");
+
+    // Moved to the notes: still its readers', to the end.
+    edit_project(&app, &book, |p| {
+        p.move_to(&NodeId::new("t1"), &NodeId::notes_root(), 0).unwrap();
+    });
+    thread_events(&mut app, &book, &tide_fb, Some(&mara)).await;
+    let r = app.delete(&format!("/api/books/{book}/feedback/{tide_fb}")).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    assert_eq!(
+        kinds(heard(&mut tide)),
+        ["NewReply", "NewReply", "FeedbackResolved", "FeedbackDeleted"],
+        "Mara's thread, in the notes"
+    );
+    assert_eq!(heard(&mut salt), Vec::<Value>::new());
+}
+
+/// The author's reply, the reader's (through `token`) and a resolve, on thread `fb`.
+async fn thread_events(app: &mut TestApp, book: &str, fb: &str, token: Option<&str>) {
+    let r = app.post(&format!("/api/books/{book}/feedback/{fb}/replies"), &json!({ "content": "Author." })).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    if let Some(token) = token {
+        let r = app.post(&format!("/api/beta/{token}/feedback/{fb}/replies"), &json!({ "content": "Me." })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    let r = app.put(&format!("/api/books/{book}/feedback/{fb}/resolve"), &json!({})).await;
+    assert!(r.status.is_success(), "{}", r.json);
+}

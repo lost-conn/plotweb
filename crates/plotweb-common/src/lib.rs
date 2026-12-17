@@ -139,6 +139,11 @@ pub struct ManuscriptSummary {
     /// Words in the manuscript's **included** sections (the count P5's dashboard
     /// shows: nothing excluded, trashed or outside the manuscript).
     pub word_count: u64,
+    /// Its chapters, counted as [`Book::chapter_count`] counts the primary's (its
+    /// included sections at the level named "Chapter", else its top level), with this
+    /// manuscript's own level stack (phase P, P9a). `None` from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_count: Option<u64>,
 }
 
 impl Book {
@@ -151,6 +156,7 @@ impl Book {
                 id: self.id.clone(),
                 title: self.title.clone(),
                 word_count: self.word_count.unwrap_or(0),
+                chapter_count: self.chapter_count.map(|n| n.max(0) as u64),
             }],
         }
     }
@@ -251,6 +257,10 @@ pub struct UpdateBookRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub span_rule: Option<Option<SpanRule>>,
+    /// The manuscript whose typography `font_settings` is (phase P, P9a); absent is the
+    /// primary, as every older client means it. Not a live manuscript: 404.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript: Option<String>,
 }
 
 // ── Chapter ──
@@ -342,6 +352,10 @@ pub struct BetaReaderLink {
     pub user_id: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
+    /// The manuscript the link reads (phase P, P9a); absent for a link on the primary,
+    /// which is every link made before P9.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +366,10 @@ pub struct CreateBetaLinkRequest {
     pub pinned_commit: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
+    /// The manuscript the link reads (phase P, P9a); absent is the primary. Not a live
+    /// manuscript of the book: 404.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

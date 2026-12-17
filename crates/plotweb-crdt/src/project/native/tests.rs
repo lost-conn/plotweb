@@ -254,6 +254,7 @@ fn chapters_and_metadata_read_the_same() {
                     cover_ref: Some(Some("cover.png".into())),
                     calendar_json: None,
                     span_rule: Some(Some("clip".into())),
+                    manuscript: None,
                 },
             )
         },
@@ -621,4 +622,82 @@ fn reindex_body_writes_only_its_notes_and_never_unresolves_what_a_device_resolve
     let n2 = p.tree().record("n2").unwrap().facets.links.clone().expect("an index");
     assert_eq!(n2.mentions.len(), 1);
     assert_eq!(n2.mentions[0].text, "Castle");
+}
+
+// ── Several manuscripts (P9a) ───────────────────────────────────────────────
+
+/// [`flat_project`] with a second manuscript, "Tidewater" (`ms2`), stack Chapter ›
+/// Scene, one chapter `t1`.
+fn two_manuscripts() -> Project {
+    use plotweb_common::tree::{ManuscriptMeta, PosKey, after};
+    let mut p = flat_project();
+    let meta = ManuscriptMeta {
+        levels: vec!["Chapter".into(), "Scene".into()],
+        font_settings_json: "{\"body\":\"Lora\"}".into(),
+        ..Default::default()
+    };
+    p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, after(&PosKey::first())).unwrap();
+    add_chapter_to(&mut p, "ms2", "t1", "Low water").unwrap();
+    p
+}
+
+#[test]
+fn add_chapter_to_takes_the_role_of_that_manuscripts_stack() {
+    let mut p = two_manuscripts();
+    let tree = p.tree();
+    assert_eq!(tree.children("ms2").iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["t1"]);
+    let t1 = tree.record("t1").unwrap();
+    assert_eq!(t1.body.as_deref(), Some("chapter:t1"));
+    assert_eq!(t1.role.as_ref().map(|r| r.0.as_str()), Some("Chapter"));
+    // The primary's chapters are untouched.
+    assert_eq!(chapter_ids(&p), ["c1", "c2", "c3"]);
+    // A manuscript that is not live is a conflict, nothing written.
+    p.delete_subtree(&NodeId::new("ms2")).unwrap();
+    assert!(matches!(add_chapter_to(&mut p, "ms2", "t2", "No"), Err(NativeError::Conflict(_))));
+    assert!(matches!(add_chapter_to(&mut p, "nope", "t2", "No"), Err(NativeError::Conflict(_))));
+    assert!(matches!(add_chapter_to(&mut p, "c1", "t2", "No"), Err(NativeError::Conflict(_))));
+    assert!(p.tree().record("t2").is_none());
+}
+
+#[test]
+fn renaming_the_project_renames_the_primary_only_while_their_titles_were_equal() {
+    // Equal (a migrated project): renamed with it, as before.
+    let mut p = two_manuscripts();
+    set_book_meta(&mut p, MetaEdit { title: Some("Salt".into()), ..Default::default() }).unwrap();
+    assert_eq!(p.tree().record("book-1").unwrap().title, "Salt");
+    assert_eq!(p.tree().record("ms2").unwrap().title, "Tidewater");
+    // Named apart: the project's rename leaves it alone.
+    p.set_fields(&NodeId::new("book-1"), |r| r.title = "The Salt Road".into()).unwrap();
+    set_book_meta(&mut p, MetaEdit { title: Some("Series".into()), ..Default::default() }).unwrap();
+    assert_eq!(p.meta().title, "Series");
+    assert_eq!(p.tree().record("book-1").unwrap().title, "The Salt Road");
+    assert_eq!(p.tree().record("ms2").unwrap().title, "Tidewater");
+}
+
+#[test]
+fn typography_is_written_to_the_manuscript_named() {
+    let mut p = two_manuscripts();
+    let fonts = "{\"body\":\"Garamond\"}".to_string();
+    let edit = MetaEdit {
+        font_settings_json: Some(fonts.clone()),
+        manuscript: Some(NodeId::new("ms2")),
+        ..Default::default()
+    };
+    set_book_meta(&mut p, edit).unwrap();
+    let all = p.manuscripts();
+    assert_eq!(all[&NodeId::new("ms2")].font_settings_json, fonts);
+    assert_ne!(all[&NodeId::new("book-1")].font_settings_json, fonts, "the primary is untouched");
+    // None: the primary, as an older client's PUT.
+    set_book_meta(&mut p, MetaEdit { font_settings_json: Some("{}".into()), ..Default::default() }).unwrap();
+    assert_eq!(p.manuscripts()[&NodeId::new("book-1")].font_settings_json, "{}");
+    assert_eq!(p.manuscripts()[&NodeId::new("ms2")].font_settings_json, fonts);
+    // A manuscript that is not live refuses the whole edit.
+    let edit = MetaEdit {
+        title: Some("Never".into()),
+        font_settings_json: Some("{}".into()),
+        manuscript: Some(NodeId::new("c1")),
+        ..Default::default()
+    };
+    assert!(matches!(set_book_meta(&mut p, edit), Err(NativeError::Conflict(_))));
+    assert_eq!(p.meta().title, "Book");
 }

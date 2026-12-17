@@ -82,6 +82,28 @@ newer one on `release`, or `jkbase deploy` from a clean checkout of `release`, o
 are minutes again. Do not run `jkbase quota --set-build-minutes` without the platform
 operator's admin token: it does not fail, it lowers the cap to the platform default.
 
+### Rolling back past a schema change (one-way)
+
+Redeploying an older build is a rollback only while the metadata store's schema
+(`rhypedb/schema.rhype`) is the one that build knows. **From P9a on it is not:** P9a adds
+`BetaLink.manuscript_id`, and an older build (v101 and everything before P9a) refuses to
+open a store that has it, with `schema would drop catalog entries … allow_schema_shrink`,
+so the server does not boot. (`rhype::tests::a_build_from_before_beta_links_had_a_manuscript_refuses_a_store_this_one_opened`
+pins this.) P9b's `Checkpoint.manuscript_id` repeats it. Rolling back past such a release
+then means one of:
+
+- **restore the rhypedb backup** taken before the release (a copy of `RHYPEDB_DATA_DIR`,
+  or a snapshot of the `/data` volume) and accept losing every metadata write since
+  (beta links, feedback, tokens and books' rows made after it); or
+- **ship a build that opens with shrink allowed**: the older code with
+  `Database::open_with_options(…, OpenOptions { allow_schema_shrink: true, .. })`
+  (`rhypedb-engine`) in `rhype::RhypeStore::open`. That
+  retires the new fields for good (one-way too) and loses what they held (which
+  manuscript each beta link reads: every link then reads the primary).
+
+Rolling forward again needs neither. Take a copy of the rhypedb directory before merging
+such a release into `release`.
+
 ## Environment variables and secrets
 
 jkbase has **no env field in `jkbase.toml`** — every runtime env var (both

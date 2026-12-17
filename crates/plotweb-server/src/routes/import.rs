@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -7,8 +7,33 @@ use plotweb_common::*;
 use serde_json::json;
 
 use crate::auth::AuthSession;
+use crate::manuscript::Which;
+use crate::routes::beta::ManuscriptQuery;
 use crate::routes::verify_book_ownership;
 use crate::AppState;
+
+/// Where an import goes (P9a, `?manuscript=`): `Ok(None)` for the primary (the legacy
+/// path, exactly as before), `Ok(Some(root))` for another live manuscript, `Err` (404)
+/// for one that is not a live manuscript of the book.
+async fn target(
+    state: &AppState,
+    book_id: &str,
+    q: &ManuscriptQuery,
+) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
+    let Which::Named(m) = Which::param(q.manuscript.as_deref()) else {
+        return Ok(None);
+    };
+    let missing = || (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" })));
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => match read.select(Which::Named(m)) {
+            None => Err(missing()),
+            Some(read) if read.view.is_primary() => Ok(None),
+            Some(_) => Ok(Some(m.to_string())),
+        },
+        None if m == book_id => Ok(None),
+        None => Err(missing()),
+    }
+}
 
 /// Read a single file field from the multipart upload.
 async fn read_file_field(multipart: &mut Multipart) -> Result<(String, Vec<u8>), String> {
@@ -51,11 +76,13 @@ fn parse_upload(
 /// POST /api/books/{book_id}/import/preview
 ///
 /// Accepts a multipart file upload, parses the manuscript, and returns
-/// a preview of the detected chapters without creating anything.
+/// a preview of the detected chapters without creating anything. `?manuscript=` names
+/// where a confirm would put them (404 when that is not a live manuscript).
 pub async fn preview(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(book_id): Path<String>,
+    Query(q): Query<ManuscriptQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
@@ -63,6 +90,9 @@ pub async fn preview(
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "book not found" })),
         );
+    }
+    if let Err(answer) = target(&state, &book_id, &q).await {
+        return answer;
     }
 
     let (filename, data) = match read_file_field(&mut multipart).await {
@@ -103,11 +133,14 @@ pub async fn preview(
 /// POST /api/books/{book_id}/import/confirm
 ///
 /// Accepts a multipart file upload, re-parses the manuscript, and creates
-/// all detected chapters in the book.
+/// all detected chapters in the book: at the end of the primary manuscript, or (P9a,
+/// `?manuscript=`) of the manuscript named, each taking the top level's role from that
+/// manuscript's level stack.
 pub async fn confirm(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(book_id): Path<String>,
+    Query(q): Query<ManuscriptQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
@@ -116,6 +149,10 @@ pub async fn confirm(
             Json(json!({ "error": "book not found" })),
         );
     }
+    let into = match target(&state, &book_id, &q).await {
+        Ok(into) => into,
+        Err(answer) => return answer,
+    };
 
     let (filename, data) = match read_file_field(&mut multipart).await {
         Ok(v) => v,
@@ -142,9 +179,11 @@ pub async fn confirm(
         })
         .collect();
 
-    // Once git is frozen (F6) the chapters go straight into the canonical store.
-    let Some(git) = state.live_git() else {
-        return import_canonical(&state, &book_id, import_chapters).await;
+    // Once git is frozen (F6) the chapters go straight into the canonical store; so do
+    // chapters for a manuscript other than the primary, which git (the primary's legacy
+    // mirror) never holds.
+    let Some(git) = state.live_git().filter(|_| into.is_none()) else {
+        return import_canonical(&state, &book_id, import_chapters, into).await;
     };
     match git.import_chapters(&book_id, &import_chapters).await {
         Ok(chapters) => {
@@ -220,10 +259,16 @@ async fn discard_bodies(state: &AppState, book_id: &str, chapter_ids: &[String])
 /// and only then are the chapters appended to the book's structure in one edit — the
 /// same order as a note created with a body: a syncing client learns a chapter id from
 /// the structure, so its body must already exist when it does.
-async fn import_canonical(
+///
+/// Public for the tests alone: a manuscript trashed between the route's check and the
+/// structure edit is refused inside the lock, and that path cannot be raced from a
+/// request (`tests/manuscripts.rs`).
+#[doc(hidden)]
+pub async fn import_canonical(
     state: &AppState,
     book_id: &str,
     chapters: Vec<ImportChapter>,
+    into: Option<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut added: Vec<(String, String, String)> = Vec::with_capacity(chapters.len());
@@ -252,6 +297,9 @@ async fn import_canonical(
 
     let entries: Vec<(String, String)> = added.iter().map(|(id, t, _)| (id.clone(), t.clone())).collect();
     let tentries = entries.clone();
+    let tinto = into.clone();
+    // Only a project has a manuscript but the primary (checked by `target`): a `book:`
+    // book's legacy edit is the primary's chapter list.
     let canonical = super::edit_cutover_structure(
         state,
         book_id,
@@ -265,7 +313,10 @@ async fn import_canonical(
         },
         move |p| {
             for (id, title) in &tentries {
-                crate::native::add_chapter(p, id, title)?;
+                match &tinto {
+                    None => crate::native::add_chapter(p, id, title)?,
+                    Some(root) => crate::native::add_chapter_to(p, root, id, title)?,
+                }
             }
             Ok(())
         },
@@ -285,10 +336,17 @@ async fn import_canonical(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
     }
 
-    let order: Vec<String> = super::cutover_structure(state, book_id)
-        .await
-        .map(|s| s.chapters.into_iter().map(|(id, _)| id).collect())
-        .unwrap_or_default();
+    // Each chapter's place in the top level of the manuscript it went into.
+    let order: Vec<String> = match &into {
+        None => super::cutover_structure(state, book_id)
+            .await
+            .map(|s| s.chapters.into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default(),
+        Some(root) => match crate::manuscript::read(state, book_id).await {
+            Some(read) => read.view.tree.children(root).iter().map(|c| c.0.clone()).collect(),
+            None => Vec::new(),
+        },
+    };
     let chapters: Vec<Chapter> = added
         .into_iter()
         .map(|(id, title, content)| Chapter {

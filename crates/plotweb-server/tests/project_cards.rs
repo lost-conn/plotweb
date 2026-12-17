@@ -75,7 +75,7 @@ async fn a_flat_book_is_one_manuscript_counted_as_the_dashboard_counts_it() {
             assert_eq!(b["word_count"].as_u64(), Some(total), "flagged={flagged}");
             assert_eq!(
                 b["manuscripts"],
-                json!([{ "id": book, "title": "Card Book", "word_count": total }]),
+                json!([{ "id": book, "title": "Card Book", "word_count": total, "chapter_count": 3 }]),
                 "flagged={flagged}"
             );
             assert_eq!(b["note_count"].as_u64(), Some(note_total), "flagged={flagged}");
@@ -96,10 +96,10 @@ async fn a_new_project_is_one_empty_manuscript() {
     let r = app.post("/api/books", &json!({ "title": "Fresh", "description": "" })).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
     let id = r.id();
-    assert_eq!(r.json["manuscripts"], json!([{ "id": id, "title": "Fresh", "word_count": 0 }]));
+    assert_eq!(r.json["manuscripts"], json!([{ "id": id, "title": "Fresh", "word_count": 0, "chapter_count": 0 }]));
     assert_eq!(r.json["note_count"], json!(0));
     let b = card(&mut app, &id).await;
-    assert_eq!(b["manuscripts"], json!([{ "id": id, "title": "Fresh", "word_count": 0 }]));
+    assert_eq!(b["manuscripts"], json!([{ "id": id, "title": "Fresh", "word_count": 0, "chapter_count": 0 }]));
     assert_eq!(b["note_count"], json!(0));
 }
 
@@ -148,7 +148,7 @@ async fn a_tree_counts_included_words_only_and_notes_outside_the_manuscript() {
     // "First words here." (3) + "Scene words." (2); "Last words." is excluded.
     let b = card(&mut app, &book).await;
     assert_eq!(b["word_count"].as_u64(), Some(5), "{b}");
-    assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Card Book", "word_count": 5 }]));
+    assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Card Book", "word_count": 5, "chapter_count": 2 }]));
     // Cast, Ines and Idea; nothing in the trash, nothing in the manuscript.
     assert_eq!(b["note_count"].as_u64(), Some(3), "{b}");
 }
@@ -171,8 +171,10 @@ async fn every_manuscript_is_listed_and_a_project_with_none_still_reads() {
     assert_eq!(
         b["manuscripts"],
         json!([
-            { "id": book, "title": "Card Book", "word_count": 5 },
-            { "id": "ms2", "title": "Tidewater", "word_count": 4 },
+            { "id": book, "title": "Card Book", "word_count": 5, "chapter_count": 3 },
+            // Its stack has no "Chapter": its top level, the excluded one included, as
+            // a flat book's count always was (P9a: by its own stack, not the primary's).
+            { "id": "ms2", "title": "Tidewater", "word_count": 4, "chapter_count": 2 },
         ]),
         "{b}"
     );
@@ -233,7 +235,11 @@ async fn a_book_its_tree_reads_chapters_only_counts_its_own_notes() {
 
     let b = card(&mut app, &book).await;
     assert_eq!(b["note_count"].as_u64(), Some(3), "{b}");
-    assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Card Book", "word_count": 5 }]), "{b}");
+    assert_eq!(
+        b["manuscripts"],
+        json!([{ "id": book, "title": "Card Book", "word_count": 5, "chapter_count": 3 }]),
+        "{b}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -246,7 +252,7 @@ async fn a_book_before_cutover_is_one_manuscript_with_its_notes_counted() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
     let got = app.get(&format!("/api/books/{book}")).await;
     for b in [card(&mut app, &book).await, got.json] {
-        assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Git Era", "word_count": 0 }]), "{b}");
+        assert_eq!(b["manuscripts"], json!([{ "id": book, "title": "Git Era", "word_count": 0, "chapter_count": 0 }]), "{b}");
         assert_eq!(b["note_count"].as_u64(), Some(1), "{b}");
     }
 }

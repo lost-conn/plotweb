@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
-use crate::manuscript::{PageRead, PageRules, Part};
+use crate::manuscript::{PageRead, PageRules, Part, Scope, Which};
 
 /// The format version written into every frozen copy.
 const FROZEN_VERSION: u32 = 1;
@@ -229,10 +229,153 @@ impl ReaderBook {
 /// What [`reader_page`] found.
 pub enum ReaderPageRead {
     Page(ReaderPageContent),
-    /// Not a section of the book.
+    /// Not a section of the book (of the manuscript read).
     Unknown,
     /// A section beyond the reader's limit.
     Closed,
+    /// The manuscript asked for is not a live manuscript of the book.
+    NoManuscript,
+}
+
+/// The manuscript a beta link reads (P9a, §2.5), as [`link_root`] resolved it.
+pub fn link_manuscript(manuscript_id: &str) -> Which<'_> {
+    Which::param(Some(manuscript_id))
+}
+
+/// What a beta link reads (P9a, §2.5, Q9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkRoot {
+    /// The root of the manuscript it reads.
+    Reads(String),
+    /// A live link whose manuscript is not a live manuscript of the book (in the trash,
+    /// say): it answers like a deactivated link until the manuscript is restored.
+    Paused,
+}
+
+/// The manuscript a beta link reads: the one it was made for, or, for a link with
+/// none (every link made before P9a), the project's **stored** primary
+/// (`meta.primary`; a book with no project: its own id), **never** the first live
+/// manuscript the author's surfaces fall back to once the primary is trashed. So a link
+/// never moves to another manuscript by itself: a live link whose manuscript is not
+/// live is [`LinkRoot::Paused`]. A pinned link reads its frozen copy and is never
+/// paused (its root still names the manuscript it was made for).
+///
+/// Fails closed: when the book's tree cannot be read (logged), only the book's own id
+/// is let through (a book with no tree has no other manuscript), and its reads report
+/// the error. Asked on every beta request (images and socket keepalives too), so it
+/// reads only the project's stored primary and live manuscripts, once per write of the
+/// project ([`book_manuscripts`]).
+pub async fn link_root(state: &AppState, book_id: &str, field: &str, pinned: bool) -> LinkRoot {
+    let field = field.trim();
+    let Some(known) = book_manuscripts(state, book_id).await else {
+        let root = if field.is_empty() { book_id } else { field };
+        return if pinned || root == book_id { LinkRoot::Reads(root.to_string()) } else { LinkRoot::Paused };
+    };
+    let root = match field {
+        "" => known.stored_primary.clone().unwrap_or_else(|| book_id.to_string()),
+        named => named.to_string(),
+    };
+    if pinned || known.live.iter().any(|m| *m == root) {
+        LinkRoot::Reads(root)
+    } else {
+        LinkRoot::Paused
+    }
+}
+
+/// What a link check needs of a project ([`link_root`]).
+#[derive(Debug, Clone)]
+struct Manuscripts {
+    /// `meta.primary` as stored, live or not.
+    stored_primary: Option<String>,
+    /// Its live manuscripts' roots.
+    live: Vec<String>,
+}
+
+/// The last [`Manuscripts`] read per project, with the project's write count then
+/// ([`crate::sync::project_writes`]): a project that has not moved is not read again.
+static MANUSCRIPTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Manuscripts)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A project-backed book's [`Manuscripts`]; `None` for a book with no project (served
+/// from `book:`, not cut over: one manuscript, its own id) and, logged, for one whose
+/// project cannot be read (fails closed in [`link_root`]).
+async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
+    if !state.cutover.is_cut_over(book_id) {
+        return None;
+    }
+    match crate::projects::ensure(state, book_id).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            eprintln!("[beta] book {book_id}: which document is live: {e}");
+            return None;
+        }
+    }
+    let doc = crate::projects::doc_id(book_id);
+    // Counted before reading: a write landing meanwhile only makes the next ask read again.
+    let writes = crate::sync::project_writes(&doc);
+    if let Some((at, known)) = MANUSCRIPTS.lock().ok().and_then(|m| m.get(&doc).cloned())
+        && at == writes
+    {
+        return Some(known);
+    }
+    let crdt_dir = state.crdt_dir.clone();
+    let book = book_id.to_string();
+    let read = tokio::task::spawn_blocking(move || crate::projects::load_blocking(&crdt_dir, &book)).await;
+    let project = match read {
+        Ok(Ok(Some((project, _)))) => project,
+        Ok(Ok(None)) => return None,
+        Ok(Err(e)) => {
+            eprintln!("[beta] book {book_id}: {e}");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("[beta] book {book_id}: read worker failed: {e}");
+            return None;
+        }
+    };
+    let tree = project.tree();
+    let known = Manuscripts {
+        stored_primary: project.meta().primary.map(|p| p.0),
+        live: tree
+            .manuscripts()
+            .iter()
+            .filter(|m| tree.is_live(m.as_str()))
+            .map(|m| m.0.clone())
+            .collect(),
+    };
+    if let Ok(mut m) = MANUSCRIPTS.lock() {
+        m.insert(doc, (writes, known.clone()));
+    }
+    Some(known)
+}
+
+/// The manuscript a link made now with none named reads: the one the author's own
+/// surfaces show (the primary, or the fallback once it is trashed; a book with no tree:
+/// its own id). Stored on the link, so it never moves (§2.5). `None` when the book has
+/// no live manuscript.
+pub async fn default_root(state: &AppState, book_id: &str) -> Option<String> {
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => read.view.primary.map(|p| p.0),
+        None => Some(book_id.to_string()),
+    }
+}
+
+/// Whether `root` is the book's stored primary manuscript, the only one a git version
+/// (F4's pre-checkpoint pins) can hold.
+pub async fn is_stored_primary(state: &AppState, book_id: &str, root: &str) -> bool {
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => read.stored_primary.as_ref().map_or(book_id, |p| p.as_str()) == root,
+        None => root == book_id,
+    }
+}
+
+/// Whether `manuscript_id` is not a live manuscript of the book.
+pub async fn manuscript_gone(state: &AppState, book_id: &str, manuscript_id: &str) -> bool {
+    match crate::manuscript::read(state, book_id).await {
+        Some(read) => read.select(Which::Named(manuscript_id)).is_none(),
+        None => manuscript_id != book_id,
+    }
 }
 
 /// Whether a section a reader's limit counts as `limit` is within `max_chapter_index`.
@@ -244,12 +387,17 @@ fn frozen_key(link_id: &str) -> String {
     format!("_frozen/beta/{link_id}")
 }
 
-/// The book as it is now, for a live link or a new pin: `Ok(None)` when there is no
-/// such book, `Err` when a chapter cannot be read.
-pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderBook>, String> {
+/// Manuscript `which` of the book as it is now, for a live link or a new pin:
+/// `Ok(None)` when there is no such book or manuscript, `Err` when a chapter cannot be
+/// read. Any manuscript but the primary is shown under its own title and typography,
+/// with the project's description and cover (§2.3).
+pub async fn live_book(state: &AppState, book_id: &str, which: Which<'_>) -> Result<Option<ReaderBook>, String> {
     // A chapter that cannot be read fails the view (and refuses a pin) rather than
     // showing the reader, or freezing, a blank chapter (phase F, F6).
-    let (parts, rules) = crate::manuscript::manuscript(state, book_id).await?;
+    let Some(walk) = crate::manuscript::manuscript(state, book_id, which).await? else {
+        return Ok(None);
+    };
+    let (parts, rules, own) = (walk.parts, walk.rules, walk.own);
     let structure = ReaderStructure::of(&parts, rules);
     let limits = parts
         .iter()
@@ -257,7 +405,12 @@ pub async fn live_book(state: &AppState, book_id: &str) -> Result<Option<ReaderB
         .map(|p| (p.chapter.id.clone(), p.limit))
         .collect();
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
-    Ok(live_book_with(state, book_id, chapters, limits, structure).await)
+    let mut book = live_book_with(state, book_id, chapters, limits, structure).await;
+    if let (Some(book), Some((title, fonts))) = (book.as_mut(), own) {
+        book.title = title;
+        book.font_settings = serde_json::from_str(&fonts).ok();
+    }
+    Ok(book)
 }
 
 async fn live_book_with(
@@ -384,9 +537,9 @@ pub async fn delete_frozen(state: &AppState, link_id: &str) {
     }
 }
 
-/// Pin a link to the book as it is now. Returns the `pinned_commit` value.
-pub async fn pin_now(state: &AppState, book_id: &str, link_id: &str) -> Result<String, String> {
-    let book = live_book(state, book_id)
+/// Pin a link to its manuscript as it is now. Returns the `pinned_commit` value.
+pub async fn pin_now(state: &AppState, book_id: &str, link_id: &str, which: Which<'_>) -> Result<String, String> {
+    let book = live_book(state, book_id, which)
         .await?
         .ok_or_else(|| "the book could not be read".to_string())?;
     write_frozen(state, link_id, book, None).await
@@ -413,9 +566,10 @@ pub async fn reader_book(
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
+    which: Which<'_>,
 ) -> Result<Option<ReaderBook>, String> {
     match pinned.filter(|p| !p.is_empty()) {
-        None => live_book(state, book_id).await,
+        None => live_book(state, book_id, which).await,
         Some(commit) => Ok(match read_frozen(state, link_id).await {
             Some(book) => Some(book),
             None => book_at_commit(state, book_id, commit).await,
@@ -430,16 +584,18 @@ pub async fn reader_chapter(
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
+    which: Which<'_>,
     chapter_id: &str,
 ) -> Result<Option<(Chapter, i64)>, String> {
     if pinned.is_none_or(|p| p.is_empty()) {
         // Its place (`sort_order`) is its place in the manuscript's reading order, as
         // in the live book; its limit, its top-level node's place in the chapter list.
-        return Ok(crate::manuscript::part(state, book_id, chapter_id)
+        // Only a section of the link's own manuscript is found (§2.5).
+        return Ok(crate::manuscript::part(state, book_id, Scope::In(which), chapter_id)
             .await?
             .map(|p| (p.chapter, p.limit)));
     }
-    Ok(reader_book(state, book_id, link_id, pinned).await?.and_then(|b| {
+    Ok(reader_book(state, book_id, link_id, pinned, which).await?.and_then(|b| {
         let limit = b.chapters.iter().find(|c| c.id == chapter_id).map(|c| b.limit_of(c))?;
         b.chapters.into_iter().find(|c| c.id == chapter_id).map(|c| (c, limit))
     }))
@@ -452,29 +608,33 @@ pub async fn reader_page(
     book_id: &str,
     link_id: &str,
     pinned: Option<&str>,
+    which: Which<'_>,
     max_chapter_index: Option<i64>,
     section_id: &str,
 ) -> Result<ReaderPageRead, String> {
     if pinned.is_some_and(|p| !p.is_empty()) {
-        return Ok(match reader_book(state, book_id, link_id, pinned).await? {
+        return Ok(match reader_book(state, book_id, link_id, pinned, which).await? {
             Some(book) => book.page(section_id, max_chapter_index),
             None => ReaderPageRead::Unknown,
         });
     }
-    live_page(state, book_id, max_chapter_index, section_id).await
+    live_page(state, book_id, Scope::In(which), max_chapter_index, section_id).await
 }
 
-/// [`reader_page`] of the book as it is now: a live link's, and the author's preview.
+/// [`reader_page`] of the book as it is now: a live link's (its manuscript), and the
+/// author's preview (the one asked for, or whichever holds the section).
 pub async fn live_page(
     state: &AppState,
     book_id: &str,
+    scope: Scope<'_>,
     max_chapter_index: Option<i64>,
     section_id: &str,
 ) -> Result<ReaderPageRead, String> {
     let readable = |limit| within(limit, max_chapter_index);
-    Ok(match crate::manuscript::page(state, book_id, section_id, readable).await? {
+    Ok(match crate::manuscript::page(state, book_id, scope, section_id, readable).await? {
         PageRead::Unknown => ReaderPageRead::Unknown,
         PageRead::Closed => ReaderPageRead::Closed,
+        PageRead::NoManuscript => ReaderPageRead::NoManuscript,
         PageRead::Page(found) => ReaderPageRead::Page(page_content(
             found.kind,
             found.parts.into_iter().map(|p| (p.heading, p.chapter)).collect(),

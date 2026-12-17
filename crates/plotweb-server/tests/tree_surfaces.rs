@@ -64,9 +64,23 @@ async fn export(app: &mut TestApp, book: &str, query: &str) -> Vec<u8> {
     bytes
 }
 
+/// `text` with every `w14:paraId="…"` value emptied.
+fn without_para_ids(text: &str) -> String {
+    const ATTR: &str = "w14:paraId=\"";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(ATTR) {
+        out.push_str(&rest[..at + ATTR.len()]);
+        rest = &rest[at + ATTR.len()..];
+        rest = &rest[rest.find('"').unwrap_or(rest.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The entries of a zip, by name, leaving out those that hold a generation date or a
 /// random identifier (DOCX `docProps/core.xml`, EPUB `content.opf`); the EPUB contents
-/// (`toc.ncx`) is kept from its `<navMap>` on.
+/// (`toc.ncx`) is kept from its `<navMap>` on, and DOCX paragraph ids are emptied.
 fn zip_entries(bytes: &[u8]) -> Vec<(String, String)> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip");
     let mut out = Vec::new();
@@ -82,7 +96,9 @@ fn zip_entries(bytes: &[u8]) -> Vec<(String, String)> {
         if name.ends_with("toc.ncx") {
             text = text[text.find("<navMap>").expect("a navMap")..].to_string();
         }
-        out.push((name, text));
+        // docx's paragraph ids come from a counter the whole test process shares, so
+        // exports made in parallel by other tests number them differently.
+        out.push((name, without_para_ids(&text)));
     }
     out
 }
@@ -805,4 +821,115 @@ async fn a_restore_leaves_every_card_as_it_is() {
     assert!(now.tree.is_live(&chapters[2]), "the restore brought the chapter back");
     let cards_after: Vec<_> = chapters.iter().map(|c| now.record(c).unwrap().card.clone()).collect();
     assert_eq!(cards_after, cards_before, "a restore leaves every card as it is");
+}
+
+// ── P9a: naming no manuscript is naming the primary ─────────────────────────
+
+/// Every author's reading surface of `book` as raw bytes, `query` added to each
+/// (`""` or `manuscript=…`): the sections, the preview and each of its pages, and the
+/// three exports (the zips compared by entry, without their generation dates).
+async fn author_surfaces(app: &mut TestApp, book: &str, query: &str) -> Vec<(String, String)> {
+    let sep = |uri: &str| if uri.contains('?') { "&" } else { "?" };
+    let with = |uri: String| if query.is_empty() { uri } else { format!("{uri}{}{query}", sep(&uri)) };
+    let mut uris = vec![
+        with(format!("/api/books/{book}/sections")),
+        with(format!("/api/books/{book}/reader")),
+        with(format!("/api/books/{book}/export?format=md")),
+    ];
+    let sections = app.get(&format!("/api/books/{book}/sections")).await;
+    for id in ids(sections.json.as_array().unwrap()) {
+        uris.push(with(format!("/api/books/{book}/reader/pages/{id}")));
+    }
+    let bare = |uri: &str| {
+        if query.is_empty() {
+            return uri.to_string();
+        }
+        uri.replace(&format!("?{query}"), "").replace(&format!("&{query}"), "")
+    };
+    let mut out = Vec::new();
+    for uri in uris {
+        let (status, bytes) = app.get_bytes(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&bytes));
+        out.push((bare(&uri), String::from_utf8(bytes).unwrap()));
+    }
+    for format in ["docx", "epub"] {
+        let uri = with(format!("/api/books/{book}/export?format={format}"));
+        let (status, bytes) = app.get_bytes(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        out.push((bare(&uri), format!("{:?}", zip_entries(&bytes))));
+    }
+    out
+}
+
+/// What a live beta reader of `link` is shown: the view, every chapter and every page.
+async fn reader_surfaces(app: &mut TestApp, link: &str) -> Vec<(String, Value)> {
+    let view = app.get(&format!("/api/beta/{link}")).await;
+    assert_eq!(view.status, StatusCode::OK, "{}", view.json);
+    let mut out = vec![("view".to_string(), view.json.clone())];
+    for id in ids(view.json["chapters"].as_array().unwrap()) {
+        for uri in [format!("/api/beta/{link}/chapters/{id}"), format!("/api/beta/{link}/pages/{id}")] {
+            let r = app.get(&uri).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.json);
+            out.push((uri, r.json));
+        }
+    }
+    out
+}
+
+/// A second manuscript, "Tidewater", with prose in a chapter and a nested scene.
+fn add_tidewater(app: &TestApp, book: &str) {
+    use plotweb_common::tree::{ManuscriptMeta, PosKey, after};
+    edit_project(app, book, |p| {
+        let meta = ManuscriptMeta {
+            levels: vec!["Chapter".into(), "Scene".into()],
+            font_settings_json: r#"{"body":"Lora"}"#.into(),
+            ..Default::default()
+        };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, after(&PosKey::first())).unwrap();
+        p.create_at(node("t1", "Low water", Some("chapter:t1")), &NodeId::new("ms2"), 0).unwrap();
+        p.create_at(node("ts", "Mudflats", Some("node:ts")), &NodeId::new("t1"), 0).unwrap();
+    });
+    write_body(app, book, "chapter:t1", &paragraph_doc("Tide out at dawn."));
+    write_body(app, book, "node:ts", &paragraph_doc("Birds on the mud."));
+}
+
+/// The book's own fields as the dashboard reads them, but for the manuscript list and
+/// the edit time (a second manuscript is an edit of the project).
+async fn book_fields(app: &mut TestApp, book: &str) -> Value {
+    let mut b = app.get(&format!("/api/books/{book}")).await.json;
+    let o = b.as_object_mut().unwrap();
+    o.remove("manuscripts");
+    o.remove("updated_at");
+    b
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naming_the_primary_reads_as_naming_none_and_a_second_manuscript_changes_neither() {
+    // Flat from `book:`, flat from its project, nested.
+    for shape in ["book", "project", "nested"] {
+        let (mut app, book, _) = match shape {
+            "book" => flat_book(false).await,
+            "project" => flat_book(true).await,
+            _ => nested_book().await,
+        };
+        let none = author_surfaces(&mut app, &book, "").await;
+        let named = author_surfaces(&mut app, &book, &format!("manuscript={book}")).await;
+        assert_eq!(none, named, "{shape}: the primary named reads as none named");
+        let link = beta_link(&mut app, &book).await;
+        let readers = reader_surfaces(&mut app, &link).await;
+        let fields = book_fields(&mut app, &book).await;
+
+        if shape == "book" {
+            // A `book:`-served book has one manuscript, its own id.
+            let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms2")).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+            continue;
+        }
+        add_tidewater(&app, &book);
+        assert_eq!(author_surfaces(&mut app, &book, "").await, none, "{shape}: a second manuscript changes nothing");
+        assert_eq!(reader_surfaces(&mut app, &link).await, readers, "{shape}: nor what its readers see");
+        assert_eq!(book_fields(&mut app, &book).await, fields, "{shape}: nor the book's fields");
+        let r = app.get(&format!("/api/books/{book}/sections?manuscript=ms2")).await;
+        assert_eq!(ids(r.json.as_array().unwrap()), ["t1", "ts"], "{shape}");
+    }
 }

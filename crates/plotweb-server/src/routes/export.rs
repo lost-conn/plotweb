@@ -21,9 +21,13 @@ pub struct ExportParams {
     /// Comma-separated chapter ids to include. Absent/empty = whole book.
     #[serde(default)]
     chapters: Option<String>,
+    /// The manuscript to export (phase P, P9a). Absent/empty = the primary; one that is
+    /// not a live manuscript of the book is 404, never the primary.
+    #[serde(default)]
+    manuscript: Option<String>,
 }
 
-/// GET /api/books/{book_id}/export?format=md&chapters=id1,id2
+/// GET /api/books/{book_id}/export?format=md&chapters=id1,id2&manuscript=id
 ///
 /// Builds the manuscript in the requested format and returns it as a file
 /// download: the manuscript's included sections in reading order (`crate::manuscript`),
@@ -92,8 +96,12 @@ pub async fn export_book(
 
     // The manuscript tree, walked title -> body -> children over included nodes only
     // (phase P, P5); a flat book's sections are exactly its chapter list.
-    let (all, rules) = match crate::manuscript::manuscript(&state, &book_id).await {
-        Ok(c) => c,
+    let which = crate::manuscript::Which::param(params.manuscript.as_deref());
+    let (all, rules, own) = match crate::manuscript::manuscript(&state, &book_id, which).await {
+        Ok(Some(walk)) => (walk.parts, walk.rules, walk.own),
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))).into_response();
+        }
         Err(e) => {
             eprintln!("export: failed to read the manuscript: {}", e);
             return (
@@ -136,6 +144,9 @@ pub async fn export_book(
             .into_response();
     }
 
+    // Any manuscript but the primary goes out under its own title (§2.3), and so does
+    // its file.
+    let title = own.map_or(title, |(own, _)| own);
     let filename = format!("{}.{}", slugify(&title), format.extension());
     let input = ExportInput {
         title,
