@@ -823,3 +823,343 @@ async fn measure_checkpoint_size_for_a_typical_chapter() {
     );
     assert!(total < content.len() as u64 / 2, "compressed: {total} vs {}", content.len());
 }
+
+// ── Per manuscript (phase P, P9b) ───────────────────────────────────────────
+//
+// History is per manuscript (`docs/phase-p9-manuscripts.md` §2.7). The project is P9a's
+// *Salt Road* (`common::salt_road`): the primary *The Salt Road* (the book's own root,
+// chapters Harbour and Inland) and *Tidewater* (`ms2`: Low water › Mudflats, Flood, and
+// Cut, excluded).
+
+/// One manuscript's checkpoints (`None`: no parameter, the primary), newest first.
+async fn history_of(app: &mut TestApp, book: &str, manuscript: Option<&str>) -> Vec<Value> {
+    let query = manuscript.map(|m| format!("?manuscript={m}")).unwrap_or_default();
+    let r = app.get(&format!("/api/books/{book}/history{query}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{query}: {}", r.json);
+    checkpoints(r.json.as_array().unwrap())
+}
+
+fn messages(cps: &[Value]) -> Vec<String> {
+    cps.iter().map(|c| c["message"].as_str().unwrap().to_string()).collect()
+}
+
+/// What the store holds for a body document now.
+fn body_of(app: &TestApp, doc: &str) -> String {
+    let bytes = plotweb_server::sync::canonical_snapshot(app.crdt_dir(), doc).unwrap().expect("a body");
+    plotweb_crdt::materialize_body(&bytes).unwrap()
+}
+
+/// A manuscript's included sections now.
+async fn sections_of(app: &mut TestApp, book: &str, manuscript: &str) -> Vec<String> {
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript={manuscript}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// Every write lands in the queue; a test that wrote behind its back marks it.
+async fn mark_and_flush(app: &TestApp, book: &str) -> usize {
+    app.state().checkpoints.mark(book);
+    flush(app).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_in_one_manuscript_records_only_its_checkpoint() {
+    let (mut app, book, c) = common::salt_road().await;
+    assert_eq!(mark_and_flush(&app, &book).await, 2, "each manuscript's first checkpoint");
+    let salt = history_of(&mut app, &book, None).await;
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(messages(&salt), ["Added “Harbour”; Added “Inland”"]);
+    assert_eq!(messages(&tide), ["Added “Low water”; Added “Mudflats”; and 2 more changes"]);
+    assert_eq!(history_of(&mut app, &book, Some(&book)).await, salt, "naming the primary is naming none");
+    // Each row names its manuscript.
+    let rows = checkpoint::list(app.state(), &book).await;
+    let mut named: Vec<&str> = rows.iter().map(|r| r.manuscript.as_str()).collect();
+    named.sort();
+    let mut want = vec![book.as_str(), "ms2"];
+    want.sort();
+    assert_eq!(named, want);
+
+    // An edit in Tidewater: its checkpoint only.
+    common::write_body(&app, &book, "chapter:t2", &common::paragraph_doc("The water comes back, colder."));
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(messages(&tide)[0], "Edited “Flood”");
+    assert_eq!(history_of(&mut app, &book, None).await, salt, "The Salt Road records nothing");
+
+    // An edit in The Salt Road: its checkpoint only.
+    common::write_body(&app, &book, &format!("chapter:{}", c[0]), &common::paragraph_doc("Salt on the wind, and tar."));
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    assert_eq!(messages(&history_of(&mut app, &book, None).await)[0], "Edited “Harbour”");
+    assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
+    assert_eq!(mark_and_flush(&app, &book).await, 0, "nothing changed");
+
+    // A Tidewater version reads as Tidewater, and only under its own manuscript.
+    let cp = oid(&tide[0]);
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/chapters?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let ids: Vec<&str> = r.json.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["t1", "s1", "t2"]);
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/chapters/t2?manuscript=ms2")).await;
+    assert!(r.json["content"].as_str().unwrap().contains("colder"), "{}", r.json);
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/chapters")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "not one of the primary's: {}", r.json);
+    // Its diff is against Tidewater's previous checkpoint.
+    let r = app.get(&format!("/api/books/{book}/history/{cp}/diff?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let changed: Vec<&str> =
+        r.json["changed_chapters"].as_array().unwrap().iter().map(|c| c["chapter_id"].as_str().unwrap()).collect();
+    assert_eq!(changed, ["t2"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_boot_pass_catches_up_each_manuscript() {
+    let (mut app, book, _) = common::salt_road().await;
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.books, s.manuscripts, s.baselines, s.recorded, s.errors), (1, 2, 2, 0, 0), "{s:?}");
+    assert_eq!(messages(&history_of(&mut app, &book, Some("ms2")).await), [checkpoint::BASELINE_LABEL]);
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.baselines, s.recorded, s.unchanged), (0, 0, 2), "idempotent: {s:?}");
+    // A change the queue lost, in Tidewater only.
+    common::write_body(&app, &book, "node:s1", &common::paragraph_doc("Gulls on the mud."));
+    let s = checkpoint::boot_pass(app.state()).await;
+    assert_eq!((s.baselines, s.recorded, s.unchanged), (0, 1, 1), "{s:?}");
+    assert_eq!(messages(&history_of(&mut app, &book, Some("ms2")).await)[0], "Edited “Mudflats”");
+    assert_eq!(history_of(&mut app, &book, None).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_tidewater_version_leaves_the_salt_road_alone() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let first = oid(&history_of(&mut app, &book, Some("ms2")).await[0]);
+    common::write_body(&app, &book, "chapter:t2", &common::paragraph_doc("Flood, revised."));
+    common::write_body(&app, &book, &format!("chapter:{}", c[0]), &common::paragraph_doc("Harbour, revised."));
+    assert_eq!(mark_and_flush(&app, &book).await, 2);
+    let salt = history_of(&mut app, &book, None).await;
+
+    // Not one of the primary's versions: no parameter does not find it.
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json, json!({ "ok": true }), "nothing taken back");
+    assert_eq!(body_of(&app, "chapter:t2"), common::paragraph_doc("The water comes back."));
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, ["t1", "s1", "t2"]);
+    // The Salt Road: untouched, and no checkpoint of it.
+    assert_eq!(body_of(&app, &format!("chapter:{}", c[0])), common::paragraph_doc("Harbour, revised."));
+    assert_eq!(sections_of(&mut app, &book, &book).await, c);
+    assert_eq!(history_of(&mut app, &book, None).await, salt);
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert!(messages(&tide)[0].starts_with("Restored to: "), "{tide:?}");
+    assert_eq!(mark_and_flush(&app, &book).await, 0);
+}
+
+/// A flat second manuscript is restored as a tree too: the chapter-list path writes
+/// the primary's list, never another manuscript's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_flat_tidewater_version_never_touches_the_primarys_chapter_list() {
+    let (mut app, book, c) = common::salt_road().await;
+    // Tidewater flat: Low water and Flood, each with its own chapter body.
+    common::edit_project(&app, &book, |p| {
+        p.delete_subtree(&"s1".into()).unwrap();
+        p.delete_subtree(&"t3".into()).unwrap();
+    });
+    mark_and_flush(&app, &book).await;
+    let first = oid(&history_of(&mut app, &book, Some("ms2")).await[0]);
+    common::write_body(&app, &book, "chapter:t2", &common::paragraph_doc("Flood, revised."));
+    common::edit_project(&app, &book, |p| {
+        p.move_to(&"t2".into(), &"ms2".into(), 0).unwrap();
+    });
+    assert_eq!(mark_and_flush(&app, &book).await, 1);
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, ["t1", "t2"]);
+    assert_eq!(body_of(&app, "chapter:t2"), common::paragraph_doc("The water comes back."));
+    assert_eq!(sections_of(&mut app, &book, &book).await, c, "the primary's list is its own");
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    let listed: Vec<&str> = r.json.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(listed, c);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_takes_back_a_scene_now_in_another_manuscript_and_either_history_undoes_it() {
+    let (mut app, book, c) = common::salt_road().await;
+    let inland = c[1].clone();
+    let inland_doc = format!("chapter:{inland}");
+    mark_and_flush(&app, &book).await;
+    let version = oid(&history_of(&mut app, &book, None).await[0]);
+
+    // Inland moves to Tidewater and is rewritten there.
+    common::edit_project(&app, &book, |p| {
+        p.move_to(&inland.as_str().into(), &"ms2".into(), 0).unwrap();
+    });
+    common::write_body(&app, &book, &inland_doc, &common::paragraph_doc("The road climbs to the sea."));
+    assert_eq!(mark_and_flush(&app, &book).await, 2, "both manuscripts changed");
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, [inland.as_str(), "t1", "s1", "t2"]);
+    let tide_before = history_of(&mut app, &book, Some("ms2")).await;
+
+    // Restoring The Salt Road's version takes Inland back, and says so.
+    let r = app.post(&format!("/api/books/{book}/history/{version}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        r.json["taken_back"],
+        json!([{ "node": inland, "title": "Inland", "from_manuscript": "ms2", "from_manuscript_title": "Tidewater" }])
+    );
+    assert_eq!(sections_of(&mut app, &book, &book).await, c);
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, ["t1", "s1", "t2"]);
+    assert_eq!(body_of(&app, &inland_doc), common::paragraph_doc("The road climbs."));
+
+    // Its Tidewater text is kept aside, in The Salt Road's checkpoint before the restore.
+    let salt = history_of(&mut app, &book, None).await;
+    assert!(messages(&salt)[0].starts_with("Restored to: "), "{salt:?}");
+    let before = oid(&salt[1]);
+    let r = app.get(&format!("/api/books/{book}/history/{before}/aside")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json[0]["id"], json!(inland));
+    assert_eq!(r.json[0]["content"], json!(common::paragraph_doc("The road climbs to the sea.")));
+
+    // Tidewater recorded the take-back (its version before it was already its latest).
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(tide.len(), tide_before.len() + 1, "{tide:?}");
+    assert_eq!(messages(&tide)[0], "Restoring “The Salt Road” took back “Inland”");
+    assert_eq!(tide[1], tide_before[0]);
+    assert_eq!(mark_and_flush(&app, &book).await, 0, "both recorded what they are now");
+
+    // Undo from Tidewater's history: Inland goes back there, with its Tidewater text.
+    let tide_version = oid(&tide[1]);
+    let r = app.post(&format!("/api/books/{book}/history/{tide_version}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        r.json["taken_back"],
+        json!([{ "node": inland, "title": "Inland", "from_manuscript": book, "from_manuscript_title": "The Salt Road" }])
+    );
+    assert_eq!(sections_of(&mut app, &book, "ms2").await, [inland.as_str(), "t1", "s1", "t2"]);
+    assert_eq!(sections_of(&mut app, &book, &book).await, [c[0].as_str()]);
+    assert_eq!(body_of(&app, &inland_doc), common::paragraph_doc("The road climbs to the sea."));
+    assert_eq!(messages(&history_of(&mut app, &book, None).await)[0], "Restoring “Tidewater” took back “Inland”");
+
+    // Restore The Salt Road's version again, then undo that from The Salt Road's own
+    // history: it is as it was before, and Inland's text is kept (in the trash, and in
+    // that history).
+    let r = app.post(&format!("/api/books/{book}/history/{version}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let salt = history_of(&mut app, &book, None).await;
+    let before = salt.iter().find(|e| e["message"] == "Restoring “Tidewater” took back “Inland”").unwrap();
+    let r = app.post(&format!("/api/books/{book}/history/{}/restore", oid(before)), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json, json!({ "ok": true }));
+    assert_eq!(sections_of(&mut app, &book, &book).await, [c[0].as_str()]);
+    let (project, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().is_deleted(&inland), "to the trash, not lost");
+    assert_eq!(body_of(&app, &inland_doc), common::paragraph_doc("The road climbs."));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trashed_manuscripts_history_lists_and_reads_but_does_not_restore() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at noon."));
+    mark_and_flush(&app, &book).await;
+    common::edit_project(&app, &book, |p| {
+        p.delete_subtree(&"ms2".into()).unwrap();
+    });
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(tide.len(), 2);
+    let first = oid(&tide[1]);
+    let r = app.get(&format!("/api/books/{book}/history/{first}/chapters/t1?manuscript=ms2")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(r.json["content"].as_str().unwrap().contains("Tide out at dawn."));
+
+    // Read-only: a restore is refused, nothing written.
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert_eq!(r.json["error"], json!(checkpoint::MANUSCRIPT_NOT_LIVE));
+    // The same refusal under the lock (the route asks first, from a cache).
+    let refused = checkpoint::restore_in(
+        app.state(),
+        &book,
+        plotweb_server::manuscript::Which::Named("ms2"),
+        vec![checkpoint::RestoreChapter::chapter("t1".into(), "Low water".into(), String::new())],
+        "first",
+    )
+    .await;
+    assert!(matches!(refused, Err(checkpoint::RestoreError::ManuscriptGone)), "{refused:?}");
+    assert_eq!(body_of(&app, "chapter:t1"), common::paragraph_doc("Tide out at noon."));
+    // And it records nothing while in the trash.
+    common::write_body(&app, &book, "chapter:t1", &common::paragraph_doc("Tide out at dusk."));
+    assert_eq!(mark_and_flush(&app, &book).await, 0);
+    assert_eq!(history_of(&mut app, &book, Some("ms2")).await, tide);
+    assert_eq!(sections_of(&mut app, &book, &book).await, c);
+    // Back from the trash, it can be restored again (and records first what it is now).
+    common::edit_project(&app, &book, |p| {
+        p.restore(&"ms2".into()).unwrap();
+    });
+    let r = app.post(&format!("/api/books/{book}/history/{first}/restore?manuscript=ms2"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(body_of(&app, "chapter:t1"), common::paragraph_doc("Tide out at dawn."));
+    let tide = history_of(&mut app, &book, Some("ms2")).await;
+    assert_eq!(messages(&tide)[1], "Edited “Low water”", "the version restored over is kept");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_manuscript_is_not_found_on_every_history_route() {
+    let (mut app, book, c) = common::salt_road().await;
+    mark_and_flush(&app, &book).await;
+    let cp = oid(&history_of(&mut app, &book, None).await[0]);
+    for uri in [
+        format!("/api/books/{book}/history?manuscript=nope"),
+        format!("/api/books/{book}/history-start?manuscript=nope"),
+        format!("/api/books/{book}/history/{cp}/chapters?manuscript=nope"),
+        format!("/api/books/{book}/history/{cp}/chapters/{}?manuscript=nope", c[0]),
+        format!("/api/books/{book}/history/{cp}/aside?manuscript=nope"),
+        format!("/api/books/{book}/history/{cp}/diff?manuscript=nope"),
+        // A node that is not a manuscript root is no manuscript either.
+        format!("/api/books/{book}/history?manuscript=t1"),
+    ] {
+        let r = app.get(&uri).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.json);
+    }
+    let r = app.post(&format!("/api/books/{book}/history/{cp}/restore?manuscript=nope"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+    assert_eq!(history_of(&mut app, &book, None).await.len(), 1, "nothing restored");
+}
+
+/// A one-manuscript book: no parameter and the primary named read the same, on every
+/// route, and every checkpoint it records names that manuscript. (The counts and labels
+/// a flat book records are pinned by the tests above this section, in both suite modes.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_manuscript_book_reads_the_same_with_or_without_the_parameter() {
+    let mut app = TestApp::new().await;
+    let (book, ch) = book_with_chapter(&mut app, "first draft").await;
+    assert_eq!(flush(&app).await, 1);
+    device_edit(&mut app, &book, &ch, "second draft").await;
+    assert_eq!(flush(&app).await, 1);
+    let rows = checkpoint::list(app.state(), &book).await;
+    assert_eq!(rows.len(), 2);
+    // The manuscript is the book's own root, whether it is served as a project or not.
+    assert!(rows.iter().all(|r| r.manuscript == book), "{rows:?}");
+    let cps = history_of(&mut app, &book, None).await;
+    let (newer, older) = (oid(&cps[0]), oid(&cps[1]));
+    for path in [
+        "history".to_string(),
+        "history?archived=false".to_string(),
+        "history-start".to_string(),
+        format!("history/{newer}/chapters"),
+        format!("history/{newer}/chapters/{ch}"),
+        format!("history/{newer}/aside"),
+        format!("history/{newer}/diff"),
+        format!("history/{newer}/diff?against={older}"),
+    ] {
+        let plain = app.get(&format!("/api/books/{book}/{path}")).await;
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let named = app.get(&format!("/api/books/{book}/{path}{sep}manuscript={book}")).await;
+        assert_eq!(plain.status, StatusCode::OK, "{path}: {}", plain.json);
+        assert_eq!((plain.status, &plain.json), (named.status, &named.json), "{path}");
+    }
+    let r = app.post(&format!("/api/books/{book}/history/{older}/restore"), &json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json, json!({ "ok": true }), "the reply is unchanged");
+    let r = app.get(&format!("/api/books/{book}/history?manuscript=other")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.json);
+}

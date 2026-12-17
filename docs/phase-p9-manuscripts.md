@@ -208,6 +208,25 @@ History becomes **per manuscript**, as the mockup's §5 places snapshots:
   (**History…**), read-only until restored.
 - A duplicate starts its own history with a baseline checkpoint (§4).
 
+*As built (P9b).* A new row names its manuscript's root; an empty `manuscript_id` (every
+row from before P9b) is the **stored** primary's, as for beta links. The queue stays keyed
+by book (a write does not say which manuscript it touched): once the book is due, its
+structure is read once and each live manuscript that changed since its own last
+checkpoint is recorded, so the debounce's timing is the book's and the "unchanged" test
+the manuscript's. The boot pass does the same per book (`BootSummary.manuscripts`). Every
+history route takes `?manuscript=` (list, `history-start`, chapters, chapter, aside, diff,
+restore): absent is the primary (stored while live, else the first live one), unchanged
+output; an id that is not a manuscript of the book, live or trashed, is a 404; a
+checkpoint of another manuscript is "version not found"; the git archive belongs to the
+stored primary only. Restoring onto a trashed manuscript is a 409 with
+`checkpoint::MANUSCRIPT_NOT_LIVE`. The restore reply adds `taken_back: [{node, title,
+from_manuscript, from_manuscript_title}]` when it took nodes back (absent otherwise, so
+`{"ok": true}` is unchanged); the other manuscript's checkpoint after it is labelled
+"Restoring “The Salt Road” took back “Low water”". Undo from the other manuscript's
+history moves the node back there; undo from the restored manuscript's history leaves the
+manuscript as it was and moves the node to the trash (as for any node a version does not
+hold), its text kept.
+
 ### 2.8 The author's agent (MCP)
 
 Q8 decides naming. The recommended shape:

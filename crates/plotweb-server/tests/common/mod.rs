@@ -973,3 +973,69 @@ pub fn paragraph_doc(text: &str) -> String {
     let text = serde_json::to_string(text).expect("a JSON string");
     format!(r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":{text}}}]}}]}}"#)
 }
+
+// ── The two-manuscript project (P9) ─────────────────────────────────────────
+
+/// A plain node record for a test project.
+pub fn node(id: &str, title: &str, body: Option<&str>) -> plotweb_common::tree::NodeRecord {
+    use plotweb_common::tree::{Kind, NodeId, NodeRecord};
+    let mut r = NodeRecord::new(NodeId::new(id), Kind::Node);
+    r.title = title.into();
+    r.body = body.map(str::to_string);
+    r
+}
+
+/// The *Salt Road* project (phase P, P9; `docs/phase-p9-manuscripts.md`): *The Salt
+/// Road* (the primary, the book's own root: chapters "Harbour" and "Inland", with prose)
+/// served from its project, plus *Tidewater* (`ms2`, Chapter › Scene, typography Lora):
+///
+/// ```text
+/// Low water   chapter:t1  "Tide out at dawn."
+///   Mudflats  node:s1     "Birds on the mud."
+/// Flood       chapter:t2  "The water comes back."
+/// (Cut)       chapter:t3  excluded
+/// ```
+///
+/// Returns the app, the book id and the primary's chapter ids.
+pub async fn salt_road() -> (TestApp, String, Vec<String>) {
+    use plotweb_common::tree::{self, ManuscriptMeta, NodeId, PosKey};
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.set_client(Some(SCHEMA_2_CLIENT));
+    app.register("author", "password123").await;
+    let book = app.create_book("The Salt Road").await;
+    let mut chapters = Vec::new();
+    for (title, text) in [("Harbour", "Salt on the wind."), ("Inland", "The road climbs.")] {
+        let ch = app.create_chapter(&book, title).await;
+        let r = app
+            .put(&format!("/api/books/{book}/chapters/{ch}"), &json!({ "content": paragraph_doc(text) }))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        chapters.push(ch);
+    }
+    app.flag_projects(&book);
+    app.boot_projects().await;
+    assert!(
+        plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().is_some(),
+        "the project exists"
+    );
+    edit_project(&app, &book, |p| {
+        let meta = ManuscriptMeta {
+            levels: vec!["Chapter".into(), "Scene".into()],
+            font_settings_json: r#"{"body":"Lora"}"#.into(),
+            ..Default::default()
+        };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&PosKey::first())).unwrap();
+        let ms2 = NodeId::new("ms2");
+        p.create_at(node("t1", "Low water", Some("chapter:t1")), &ms2, 0).unwrap();
+        p.create_at(node("s1", "Mudflats", Some("node:s1")), &NodeId::new("t1"), 0).unwrap();
+        p.create_at(node("t2", "Flood", Some("chapter:t2")), &ms2, 1).unwrap();
+        p.create_at(node("t3", "Cut", Some("chapter:t3")), &ms2, 2).unwrap();
+        p.set_fields(&NodeId::new("t3"), |r| r.excluded = true).unwrap();
+    });
+    write_body(&app, &book, "chapter:t1", &paragraph_doc("Tide out at dawn."));
+    write_body(&app, &book, "node:s1", &paragraph_doc("Birds on the mud."));
+    write_body(&app, &book, "chapter:t2", &paragraph_doc("The water comes back."));
+    write_body(&app, &book, "chapter:t3", &paragraph_doc("Never shown."));
+    (app, book, chapters)
+}

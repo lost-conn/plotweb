@@ -72,6 +72,7 @@ pub enum Scope<'a> {
 }
 
 /// A cut-over book's structure as today's routes see it, with the tree it came from.
+#[derive(Clone)]
 pub struct Read {
     /// The legacy shape (the project's legacy view, or `book:` itself): always the
     /// primary manuscript's, whichever manuscript `view` reads.
@@ -188,30 +189,43 @@ pub fn read_blocking(
     book_id: &str,
     project: bool,
 ) -> Result<Option<Read>, String> {
+    Ok(read_blocking_with_heads(crdt_dir, book_id, project)?.map(|(read, _)| read))
+}
+
+/// [`read_blocking`], with the heads of the structure document read (the project's,
+/// or `book:`'s): what version history records beside a snapshot. Blocking.
+pub fn read_blocking_with_heads(
+    crdt_dir: &std::path::Path,
+    book_id: &str,
+    project: bool,
+) -> Result<Option<(Read, Vec<String>)>, String> {
     if project {
         return match crate::projects::load_blocking(crdt_dir, book_id)? {
-            Some((project, _)) => {
+            Some((project, heads)) => {
                 // One materialisation: the legacy shape is derived from the same tree.
                 let view = ManuscriptView::of_project(&project);
-                Ok(Some(Read {
+                let read = Read {
                     structure: view.legacy_view(),
                     view,
                     settings: project.manuscripts(),
                     stored_primary: project.meta().primary,
-                }))
+                };
+                Ok(Some((read, heads)))
             }
             None => Err(format!("{}: no project document", crate::projects::doc_id(book_id))),
         };
     }
     let doc = format!("book:{book_id}");
-    let Some(bytes) = crate::sync::canonical_snapshot(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))?
+    let Some((bytes, heads)) =
+        crate::sync::snapshot_with_heads(crdt_dir, &doc).map_err(|e| format!("{doc}: {e}"))?
     else {
         return Ok(None);
     };
     let structure =
         plotweb_crdt::materialize_book_structure(&bytes).map_err(|e| format!("{doc}: unreadable: {e}"))?;
     let view = book_view(book_id, &structure)?;
-    Ok(Some(Read { structure, view, settings: BTreeMap::new(), stored_primary: Some(NodeId::from(book_id)) }))
+    let read = Read { structure, view, settings: BTreeMap::new(), stored_primary: Some(NodeId::from(book_id)) };
+    Ok(Some((read, heads)))
 }
 
 /// The tree a `book:`-served book's project would have (written nowhere).

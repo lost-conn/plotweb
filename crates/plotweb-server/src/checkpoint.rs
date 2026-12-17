@@ -6,7 +6,8 @@
 //!
 //! # What a checkpoint is
 //!
-//! A row in rhypedb (`Checkpoint {uuid, book_id, at, label, kind, snapshot}`) — the
+//! A row in rhypedb (`Checkpoint {uuid, book_id, at, label, kind, snapshot,
+//! manuscript_id}`) — the
 //! list the history panel shows — pointing at a **snapshot**: the book's title and
 //! every chapter's id, title, document heads and content hash, in reading order.
 //! Snapshots and the content they point at are content-addressed blobs (SHA-256 file
@@ -77,6 +78,28 @@
 //! a shape a `book:`-served book cannot hold is refused ([`RestoreError::Unexpressible`],
 //! 409): nothing is written and no node is dropped.
 //!
+//! # Per manuscript (phase P, P9b)
+//!
+//! History is per manuscript (`docs/phase-p9-manuscripts.md` §2.7): every row names the
+//! root of the manuscript it records (`Checkpoint.manuscript_id`; empty on a row from
+//! before P9b, which is the stored primary's, [`Checkpoint::of`]), and every snapshot
+//! is of one manuscript (its `root`, its nodes, its title: the project's for the
+//! primary, as before). The queue is keyed by book, since a write does not say which
+//! manuscript it touched; once the book is due, [`record_all`] reads its structure once
+//! and records each **live** manuscript that changed since **its own** last checkpoint,
+//! so an edit in one records that one only and a one-manuscript book records exactly
+//! what it did before. The boot pass does the same per book. A manuscript in the trash
+//! records nothing; its history stays, read-only.
+//!
+//! A restore is of one manuscript ([`restore_in`]). A node the version holds that is
+//! now in another manuscript is taken back (a version is a version): its current text
+//! is kept aside in the restored manuscript's `BeforeRestore` checkpoint like any node
+//! from outside it, the other manuscript records a checkpoint before and after (the
+//! one after labelled with what was taken back), and the result lists it
+//! ([`Restored::taken_back`]). So that manuscript's own history can undo the take-back;
+//! undoing from the restored manuscript's history moves the node to the trash instead,
+//! as for any node a version does not hold.
+//!
 //! # Storage
 //!
 //! Blobs are gzip-compressed on disk and named by the SHA-256 of their *uncompressed*
@@ -95,6 +118,7 @@ use rinch_storage::{FsStore, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::manuscript::Which;
 use crate::rhype::{quote, Fields};
 use crate::AppState;
 
@@ -411,11 +435,32 @@ pub struct Checkpoint {
     pub label: String,
     pub kind: String,
     pub snapshot: String,
+    /// The root of the manuscript it records (phase P, P9b); empty for a checkpoint
+    /// recorded before P9b, which is the stored primary's ([`Checkpoint::of`]).
+    pub manuscript: String,
     /// The engine's insertion id: breaks ties between checkpoints in one second.
     seq: u64,
 }
 
-/// A book's checkpoints, newest first.
+impl Checkpoint {
+    /// Whether it is one of manuscript `root`'s checkpoints, `stored_primary` being the
+    /// project's primary manuscript as stored (`meta.primary`; a book with no project:
+    /// its own id), whose history the checkpoints recorded before P9b are.
+    pub fn of(&self, root: &str, stored_primary: &str) -> bool {
+        if self.manuscript.is_empty() {
+            root == stored_primary
+        } else {
+            self.manuscript == root
+        }
+    }
+}
+
+/// Manuscript `root`'s checkpoints among `all` (in `all`'s order). See [`Checkpoint::of`].
+pub fn of_manuscript(all: &[Checkpoint], root: &str, stored_primary: &str) -> Vec<Checkpoint> {
+    all.iter().filter(|c| c.of(root, stored_primary)).cloned().collect()
+}
+
+/// A book's checkpoints, every manuscript's, newest first.
 pub async fn list(state: &AppState, book_id: &str) -> Vec<Checkpoint> {
     let rows = state
         .rhype
@@ -433,6 +478,7 @@ pub async fn list(state: &AppState, book_id: &str) -> Vec<Checkpoint> {
             label: r.string("label").unwrap_or_default(),
             kind: r.string("kind").unwrap_or_default(),
             snapshot: r.string("snapshot").unwrap_or_default(),
+            manuscript: r.string("manuscript_id").unwrap_or_default(),
             seq: r.id,
         })
         .collect();
@@ -504,7 +550,7 @@ pub fn stamp_secs(stamp: &str) -> Option<i64> {
 ///
 /// Call it **after** the book's row is gone. It takes the history lock, so a checkpoint
 /// being recorded finishes first and is deleted with the rest, and one waiting for the
-/// lock then finds no book and records nothing (see [`record_locked`]); and it drops
+/// lock then finds no book and records nothing (see [`record_all`]); and it drops
 /// the book's pending entry. The canonical documents outlive the book, so without all
 /// three a pending checkpoint would recreate the history of a deleted book.
 pub async fn delete_book_history(state: &AppState, book_id: &str) {
@@ -557,6 +603,9 @@ pub enum Trigger {
     BeforeRestore,
     /// A restore finished; the label names what was restored.
     Restored(String),
+    /// A restore of another manuscript took nodes of this one back (phase P, P9b); the
+    /// label says so.
+    TakenBack(String),
 }
 
 /// The lock serializing history writes for one book (a pseudo document id in the
@@ -567,32 +616,94 @@ fn history_lock(state: &AppState, book_id: &str) -> Arc<tokio::sync::Mutex<()>> 
 
 
 /// Whether the caller already holds the per-document locks of the book's structure
-/// and chapters (a restore does, for its whole run) or the capture must take each one.
+/// and chapters (a restore does, for its whole run) or the capture must take each body's.
 ///
-/// `Held` carries the decision the holder made under those locks (phase P, P4): a
-/// capture under a held decision reads the structure it names and never decides again,
-/// which would deadlock (a create or catch-up takes the `book:` lock the holder has) or
-/// fold back under a restore that then writes the project.
+/// A holder also holds its decision (phase P, P4): a capture under it reads the
+/// structure that decision named ([`record_held`]) and never decides again, which would
+/// deadlock (a create or catch-up takes the `book:` lock the holder has) or fold back
+/// under a restore that then writes the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Locks {
     Take,
-    Held(Live),
+    Held,
 }
 
-/// Which structure document a held decision named.
+/// Which structure document a decision named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Live {
     Project,
     Book,
 }
 
-/// Record a checkpoint of `book_id` now, if its manuscript changed since the last one.
-/// Returns the new checkpoint's id, `None` when there was nothing to record (no
-/// change, not cut over, no canonical copy, the book is gone).
+/// Record a checkpoint of each of `book_id`'s live manuscripts whose text or shape
+/// changed since its last one ([`record_all`]). Returns the id of one checkpoint it
+/// recorded (the primary's, if it recorded one), `None` when there was nothing to
+/// record (no change, not cut over, no canonical copy, the book is gone); `Err` when
+/// any manuscript's capture failed (the others are still recorded).
 pub async fn record(state: &AppState, book_id: &str, trigger: Trigger) -> Result<Option<String>, String> {
+    let mut first = None;
+    let mut failed = None;
+    for r in record_all(state, book_id, trigger).await? {
+        match r.result {
+            Ok(Some(id)) => {
+                first.get_or_insert(id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed.get_or_insert(format!("manuscript {}: {e}", r.manuscript));
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(first),
+    }
+}
+
+/// What [`record_all`] did for one manuscript.
+#[derive(Debug)]
+pub struct Recorded {
+    /// The manuscript's root.
+    pub manuscript: String,
+    /// It had checkpoints before this one.
+    pub had_any: bool,
+    /// The checkpoint recorded, `None` when it had not changed; `Err` when it could not
+    /// be captured.
+    pub result: Result<Option<String>, String>,
+}
+
+/// Record a checkpoint of every live manuscript of `book_id` that changed since its
+/// own last checkpoint (phase P, P9b: history is per manuscript), the primary first.
+/// An edit in one manuscript records that one only. The structure is read once, under
+/// one decision; `Err` when it cannot be (nothing recorded). A manuscript in the trash
+/// records nothing (its history stays, read-only).
+pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Result<Vec<Recorded>, String> {
     let lock = history_lock(state, book_id);
     let _guard = lock.lock().await;
-    record_locked(state, book_id, trigger, Locks::Take, &[]).await
+    if !state.cutover.is_cut_over(book_id) {
+        return Ok(Vec::new());
+    }
+    // A deleted book's canonical documents outlive it; its history must not.
+    if !book_exists(state, book_id).await? {
+        return Ok(Vec::new());
+    }
+    // One decision, held for the read only.
+    let decision = crate::projects::decide(state, book_id).await;
+    let live = live_of(&decision.mode)?;
+    let Some(base) = decision.scope(read_structure(state, book_id, live)).await? else {
+        return Ok(Vec::new());
+    };
+    let all = list(state, book_id).await;
+    let mut out = Vec::new();
+    for current in base.manuscripts() {
+        let Some(root) = current.root() else {
+            continue;
+        };
+        let rows = of_manuscript(&all, &root, current.stored_primary(book_id));
+        let result = record_one(state, book_id, &current, &rows, &trigger, Locks::Take, &[]).await;
+        out.push(Recorded { manuscript: root, had_any: !rows.is_empty(), result });
+    }
+    Ok(out)
 }
 
 /// A body outside the manuscript a checkpoint keeps ([`Snapshot::aside`]).
@@ -603,49 +714,72 @@ struct Aside {
     doc: String,
 }
 
-async fn record_locked(
+/// Record a checkpoint of manuscript `which` under a decision the caller holds (a
+/// restore), if it changed since its own last one; `None` when it did not, or when it
+/// is no longer a live manuscript. The caller holds the history lock.
+async fn record_held(
     state: &AppState,
     book_id: &str,
+    live: Live,
+    which: Which<'_>,
     trigger: Trigger,
-    locks: Locks,
     aside: &[Aside],
 ) -> Result<Option<String>, String> {
     if !state.cutover.is_cut_over(book_id) {
         return Ok(None);
     }
-    // A deleted book's canonical documents outlive it; its history must not.
     if !book_exists(state, book_id).await? {
         return Ok(None);
     }
-    let latest = list(state, book_id).await.into_iter().next();
-    let prev = match &latest {
+    let Some(current) = read_structure(state, book_id, live).await?.and_then(|c| c.select(which)) else {
+        return Ok(None);
+    };
+    let rows = match current.root() {
+        Some(root) => of_manuscript(&list(state, book_id).await, &root, current.stored_primary(book_id)),
+        None => Vec::new(),
+    };
+    record_one(state, book_id, &current, &rows, &trigger, Locks::Held, aside).await
+}
+
+/// Record a checkpoint of the manuscript `current` reads, if it changed since `rows`'
+/// newest (its own checkpoints, newest first).
+async fn record_one(
+    state: &AppState,
+    book_id: &str,
+    current: &Current,
+    rows: &[Checkpoint],
+    trigger: &Trigger,
+    locks: Locks,
+    aside: &[Aside],
+) -> Result<Option<String>, String> {
+    let latest = rows.first();
+    let prev = match latest {
         Some(cp) => load_snapshot(state, book_id, cp).await,
         None => None,
     };
 
-    let Some(current) = capture(state, book_id, prev.as_ref(), locks, aside).await? else {
-        return Ok(None);
-    };
+    let snapshot = capture(state, book_id, current, prev.as_ref(), locks, aside).await?;
     // Unchanged, unless it keeps text aside the previous checkpoint did not (a
     // BeforeRestore record must hold it even when the manuscript itself is the same).
-    if prev.as_ref().is_some_and(|p| p.same_manuscript(&current) && current.aside_kept_by(p)) {
+    if prev.as_ref().is_some_and(|p| p.same_manuscript(&snapshot) && snapshot.aside_kept_by(p)) {
         return Ok(None);
     }
-    // A first checkpoint of an empty book records nothing worth listing.
-    if latest.is_none() && current.chapters.is_empty() && current.aside.is_empty() {
+    // A first checkpoint of an empty manuscript records nothing worth listing.
+    if latest.is_none() && snapshot.chapters.is_empty() && snapshot.aside.is_empty() {
         return Ok(None);
     }
 
-    let (label, kind) = match &trigger {
+    let (label, kind) = match trigger {
         Trigger::Boot if latest.is_none() => (BASELINE_LABEL.to_string(), "baseline"),
         Trigger::Restored(what) => (format!("Restored to: {what}"), "restore"),
-        _ => (describe(prev.as_ref(), &current), "edit"),
+        Trigger::TakenBack(what) => (what.clone(), "edit"),
+        _ => (describe(prev.as_ref(), &snapshot), "edit"),
     };
 
-    let encoded = serde_json::to_vec(&current).map_err(|e| format!("encode snapshot: {e}"))?;
+    let encoded = serde_json::to_vec(&snapshot).map_err(|e| format!("encode snapshot: {e}"))?;
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
-    let snapshot = tokio::task::spawn_blocking(move || put_blob(&crdt_dir, &book, &encoded))
+    let sha = tokio::task::spawn_blocking(move || put_blob(&crdt_dir, &book, &encoded))
         .await
         .map_err(|e| format!("worker: {e}"))??;
 
@@ -656,7 +790,8 @@ async fn record_locked(
         .str("at", &crate::sync::now_stamp())
         .str("label", &label)
         .str("kind", kind)
-        .str("snapshot", &snapshot);
+        .str("snapshot", &sha)
+        .opt_str("manuscript_id", current.root().as_deref());
     state
         .rhype
         .create(format!("Checkpoint.create({})", fields.render()))
@@ -665,21 +800,53 @@ async fn record_locked(
     Ok(Some(format!("cp-{uuid}")))
 }
 
-/// A book's structure as a capture or restore reads it.
+/// A book's structure as a capture or restore reads it, turned to one manuscript.
+#[derive(Clone)]
 struct Current {
-    /// Today's chapter-list shape (the project's legacy view, or `book:` itself).
-    structure: plotweb_crdt::BookStructure,
+    /// The structure and tree ([`crate::manuscript::Read`]): `read.structure` is today's
+    /// chapter-list shape (the project's legacy view, or `book:` itself), `read.view`
+    /// the manuscript this is about (the primary, as read).
+    read: crate::manuscript::Read,
     /// The heads of the structure document read.
     heads: Vec<String>,
-    /// The manuscript tree (phase P, P5): the project's, or the one a `book:` book's
-    /// project would have.
-    view: plotweb_crdt::project::ManuscriptView,
+}
+
+impl Current {
+    fn view(&self) -> &plotweb_crdt::project::ManuscriptView {
+        &self.read.view
+    }
+
+    /// The root of the manuscript it reads.
+    fn root(&self) -> Option<String> {
+        self.read.view.manuscript.as_ref().map(|m| m.0.clone())
+    }
+
+    /// The primary manuscript as stored, whose history the checkpoints recorded before
+    /// P9b are.
+    fn stored_primary<'a>(&'a self, book_id: &'a str) -> &'a str {
+        self.read.stored_primary.as_ref().map_or(book_id, |p| p.as_str())
+    }
+
+    /// This read turned to manuscript `which`; `None` unless it is a live one.
+    fn select(self, which: Which<'_>) -> Option<Current> {
+        let Current { read, heads } = self;
+        Some(Current { read: read.select(which)?, heads })
+    }
+
+    /// Every live manuscript, the primary first, then the others in the project's order.
+    fn manuscripts(self) -> Vec<Current> {
+        let primary = self.read.view.primary.clone();
+        let mut roots: Vec<String> = self.read.view.tree.manuscripts().iter().map(|m| m.0.clone()).collect();
+        roots.sort_by_key(|r| primary.as_ref().is_none_or(|p| p.as_str() != r));
+        roots.iter().filter_map(|r| self.clone().select(Which::Named(r))).collect()
+    }
 }
 
 /// The canonical structure of a book, with the heads of the generation it was read
-/// from and its manuscript tree; `None` when the store holds no structure for it.
-/// **The caller holds a [`crate::projects::Decision`]** and passes what it named
-/// (phase P, P4): nothing here decides, and the locks it needs are already held.
+/// from and its manuscript tree (the primary manuscript's view); `None` when the store
+/// holds no structure for it. **The caller holds a [`crate::projects::Decision`]** and
+/// passes what it named (phase P, P4): nothing here decides, and the locks it needs are
+/// already held.
 ///
 /// For a project-backed book (phase P, P2) the heads are the project's (recorded as
 /// `book_heads`; comparisons ignore heads).
@@ -687,26 +854,8 @@ async fn read_structure(state: &AppState, book_id: &str, live: Live) -> Result<O
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     tokio::task::spawn_blocking(move || {
-        if live == Live::Project {
-            return match crate::projects::load_blocking(&crdt_dir, &book)? {
-                Some((project, heads)) => {
-                    let view = plotweb_crdt::project::ManuscriptView::of_project(&project);
-                    Ok(Some(Current { structure: view.legacy_view(), heads, view }))
-                }
-                None => Err(format!("{}: no project document", crate::projects::doc_id(&book))),
-            };
-        }
-        let doc = format!("book:{book}");
-        match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
-            Ok(Some((bytes, heads))) => {
-                let structure = plotweb_crdt::materialize_book_structure(&bytes)
-                    .map_err(|e| format!("{doc}: unreadable: {e}"))?;
-                let view = crate::manuscript::book_view(&book, &structure)?;
-                Ok(Some(Current { structure, heads, view }))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(format!("{doc}: {e}")),
-        }
+        Ok(crate::manuscript::read_blocking_with_heads(&crdt_dir, &book, live == Live::Project)?
+            .map(|(read, heads)| Current { read, heads }))
     })
     .await
     .map_err(|e| format!("worker: {e}"))?
@@ -756,30 +905,19 @@ fn shape(view: &plotweb_crdt::project::ManuscriptView) -> Vec<SnapChapter> {
     out
 }
 
-/// The manuscript as it is now. A body document that has not moved since `prev`
-/// reuses `prev`'s content hash without being opened. Any document that cannot be
-/// read fails the capture: a checkpoint never holds text that was not really there.
+/// The manuscript `current` reads, as it is now. A body document that has not moved
+/// since `prev` reuses `prev`'s content hash without being opened. Any document that
+/// cannot be read fails the capture: a checkpoint never holds text that was not really
+/// there.
 async fn capture(
     state: &AppState,
     book_id: &str,
+    current: &Current,
     prev: Option<&Snapshot>,
     locks: Locks,
     aside: &[Aside],
-) -> Result<Option<Snapshot>, String> {
-    let current = match locks {
-        Locks::Held(live) => read_structure(state, book_id, live).await?,
-        Locks::Take => {
-            // One decision, held for the read only.
-            let decision = crate::projects::decide(state, book_id).await;
-            let live = live_of(&decision.mode)?;
-            decision.scope(read_structure(state, book_id, live)).await?
-        }
-    };
-    let Some(current) = current else {
-        return Ok(None);
-    };
-
-    let entries = shape(&current.view);
+) -> Result<Snapshot, String> {
+    let entries = shape(current.view());
     let mut chapters = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(doc_id) = entry.body_doc() else {
@@ -851,14 +989,16 @@ async fn capture(
         });
     }
 
-    Ok(Some(Snapshot {
+    Ok(Snapshot {
         version: SNAPSHOT_VERSION,
-        book_heads: current.heads,
-        title: current.structure.title,
-        root: current.view.manuscript.map(|m| m.0),
+        book_heads: current.heads.clone(),
+        // The project's title for the primary (as before P9b), the manuscript's own
+        // for any other (P9a's rule, `manuscript::Read::title`).
+        title: current.read.title(),
+        root: current.root(),
         chapters,
         aside: kept,
-    }))
+    })
 }
 
 /// Read one body's content and store it: `(content hash, heads, words)`. The canonical
@@ -892,7 +1032,7 @@ async fn capture_chapter(
         })
     };
     let canonical = match locks {
-        Locks::Held(_) => read().await,
+        Locks::Held => read().await,
         Locks::Take => {
             let lock = state.doc_locks.for_doc(doc_id);
             let _guard = lock.lock().await;
@@ -1181,6 +1321,38 @@ pub enum RestoreError {
     /// The chapter list was written but these chapters' text was not. The state
     /// reached is recorded as an ordinary checkpoint, not as the restore.
     Partial(Vec<String>),
+    /// The manuscript the version is of is not a live manuscript of the book (phase P,
+    /// P9b: in the trash, or gone). Nothing was written; the route answers 409 with
+    /// [`MANUSCRIPT_NOT_LIVE`].
+    ManuscriptGone,
+}
+
+/// What a restore onto a manuscript in the trash answers (P9b): its history reads, but
+/// is not restored until the manuscript is.
+pub const MANUSCRIPT_NOT_LIVE: &str = "this manuscript is in the trash; restore the \
+    manuscript before restoring one of its versions. Nothing was restored";
+
+/// A node a restore took back from another manuscript (P9b): a version is a version,
+/// so a node it holds is put back where it had it, wherever the node is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TakenBack {
+    /// The node's id.
+    pub node: String,
+    /// Its title before the restore.
+    pub title: String,
+    /// The root of the manuscript it was in.
+    pub from_manuscript: String,
+    /// That manuscript's title.
+    pub from_manuscript_title: String,
+}
+
+/// What a restore did beyond bringing the version back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Nodes taken back from other manuscripts, in the version's order. Each of those
+    /// manuscripts recorded a checkpoint before (`BeforeRestore`) and after, so its own
+    /// history can undo it.
+    pub taken_back: Vec<TakenBack>,
 }
 
 impl std::fmt::Display for RestoreError {
@@ -1190,6 +1362,7 @@ impl std::fmt::Display for RestoreError {
             RestoreError::Failed(e) => write!(f, "{e}"),
             RestoreError::Conflict(e) => write!(f, "{e}"),
             RestoreError::Unexpressible(e) => write!(f, "{e}"),
+            RestoreError::ManuscriptGone => write!(f, "{MANUSCRIPT_NOT_LIVE}"),
             RestoreError::Partial(titles) => {
                 write!(f, "could not restore the text of: {}", titles.join(", "))
             }
@@ -1211,6 +1384,22 @@ pub async fn restore(
     chapters: Vec<RestoreChapter>,
     label: &str,
 ) -> Result<(), RestoreError> {
+    restore_in(state, book_id, Which::Primary, chapters, label).await.map(|_| ())
+}
+
+/// [`restore`] onto manuscript `which` (phase P, P9b): its nodes are brought back to
+/// `chapters` under that manuscript's root; a node the version holds that is now in
+/// another manuscript is taken back ([`Restored::taken_back`]), its text kept aside in
+/// this manuscript's `BeforeRestore` checkpoint as for any node from outside it, and
+/// that manuscript records a checkpoint before and after. A manuscript that is not live
+/// is refused ([`RestoreError::ManuscriptGone`]), nothing written.
+pub async fn restore_in(
+    state: &AppState,
+    book_id: &str,
+    which: Which<'_>,
+    chapters: Vec<RestoreChapter>,
+    label: &str,
+) -> Result<Restored, RestoreError> {
     let history = history_lock(state, book_id);
     let _history = history.lock().await;
 
@@ -1222,17 +1411,18 @@ pub async fn restore(
     // never decides again, so a flag change mid-restore waits for the restore to finish.
     let decision = crate::projects::decide(state, book_id).await;
     let live = live_of(&decision.mode).map_err(RestoreError::Failed)?;
-    decision.scope(restore_decided(state, book_id, chapters, label, live)).await
+    decision.scope(restore_decided(state, book_id, which, chapters, label, live)).await
 }
 
 /// [`restore`] once the structure document is decided and its locks are held.
 async fn restore_decided(
     state: &AppState,
     book_id: &str,
+    which: Which<'_>,
     chapters: Vec<RestoreChapter>,
     label: &str,
     live: Live,
-) -> Result<(), RestoreError> {
+) -> Result<Restored, RestoreError> {
     let is_project = live == Live::Project;
     let book_doc = if is_project {
         crate::projects::doc_id(book_id)
@@ -1244,6 +1434,15 @@ async fn restore_decided(
         Ok(None) => return Err(RestoreError::NoCanonical),
         Err(e) => return Err(RestoreError::Failed(e)),
     };
+    // The manuscript restored (P9b), decided under the lock: one in the trash is not.
+    let Some(current) = current.select(which) else {
+        return Err(RestoreError::ManuscriptGone);
+    };
+    let target = current.root();
+    let target_which = match &target {
+        Some(root) => Which::Named(root.as_str()),
+        None => Which::Primary,
+    };
     let flat = chapters.iter().all(RestoreChapter::is_flat_chapter);
     // `book:` holds a chapter list and nothing else: refused before anything is
     // written (or even kept), so the book is exactly as it was.
@@ -1252,7 +1451,36 @@ async fn restore_decided(
     }
 
     // The nodes of the manuscript now (what the kept checkpoint records).
-    let recorded: BTreeSet<String> = shape(&current.view).into_iter().map(|c| c.id).collect();
+    let recorded: BTreeSet<String> = shape(current.view()).into_iter().map(|c| c.id).collect();
+
+    // Version nodes now in another manuscript (P9b): taken back. That manuscript's
+    // checkpoints around the restore let its own history undo it.
+    let tree = &current.view().tree;
+    let taken_back: Vec<TakenBack> = chapters
+        .iter()
+        .filter(|c| !c.root)
+        .filter_map(|c| {
+            let from = plotweb_crdt::project::binder::manuscript_of(tree, &c.id)?;
+            if Some(from.as_str()) == target.as_deref() {
+                return None;
+            }
+            let other = current.clone().select(Which::Named(from.as_str()));
+            Some(TakenBack {
+                node: c.id.clone(),
+                title: current.view().title(&c.id).to_string(),
+                from_manuscript_title: other
+                    .map(|o| crate::manuscript::title_of(o.view(), &o.read.structure))
+                    .unwrap_or_default(),
+                from_manuscript: from.0,
+            })
+        })
+        .collect();
+    let mut others: Vec<String> = Vec::new();
+    for t in &taken_back {
+        if !others.contains(&t.from_manuscript) {
+            others.push(t.from_manuscript.clone());
+        }
+    }
     // Version nodes the restore brings back from outside the manuscript (the notes, the
     // trash, a deleted chapter's body): their current text is kept aside first, since
     // the restore writes over it and no manuscript checkpoint holds it.
@@ -1260,13 +1488,13 @@ async fn restore_decided(
         .iter()
         .filter(|c| !c.root && !recorded.contains(&c.id))
         .filter_map(|c| {
-            let doc = match current.view.record(&c.id) {
+            let doc = match current.view().record(&c.id) {
                 Some(r) => r.body.clone(),
                 None => c.body.clone(),
             }?;
             Some(Aside {
                 id: c.id.clone(),
-                title: current.view.record(&c.id).map_or_else(|| c.title.clone(), |r| r.title.clone()),
+                title: current.view().record(&c.id).map_or_else(|| c.title.clone(), |r| r.title.clone()),
                 doc,
             })
         })
@@ -1274,7 +1502,7 @@ async fn restore_decided(
 
     // Every other body document the version names and the restore may write (a node
     // that has no body now or a different one, a container, the root): kept too.
-    let mut captured: BTreeSet<String> = shape(&current.view)
+    let mut captured: BTreeSet<String> = shape(current.view())
         .iter()
         .filter_map(SnapChapter::body_doc)
         .chain(aside.iter().map(|a| a.doc.clone()))
@@ -1290,12 +1518,20 @@ async fn restore_decided(
     // Every body the current manuscript, the version or the nodes it names hold now,
     // locked in one order.
     let mut involved: BTreeSet<String> = current
+        .read
         .structure
         .chapters
         .iter()
         .map(|(id, _)| format!("chapter:{id}"))
         .collect();
-    involved.extend(shape(&current.view).iter().filter_map(SnapChapter::body_doc));
+    involved.extend(shape(current.view()).iter().filter_map(SnapChapter::body_doc));
+    // And every body of a manuscript it takes nodes back from: its checkpoints around
+    // the restore are taken under the same locks.
+    for other in &others {
+        if let Some(o) = current.clone().select(Which::Named(other)) {
+            involved.extend(shape(o.view()).iter().filter_map(SnapChapter::body_doc));
+        }
+    }
     involved.extend(chapters.iter().filter_map(|c| c.body.clone()));
     involved.extend(aside.iter().map(|a| a.doc.clone()));
     let mut _body_guards = Vec::with_capacity(involved.len());
@@ -1309,7 +1545,7 @@ async fn restore_decided(
     // current chapter is removed, since its text would be kept nowhere. Text from
     // outside the manuscript the restore writes over has no other copy: if it cannot
     // be kept, nothing is restored.
-    let kept = match record_locked(state, book_id, Trigger::BeforeRestore, Locks::Held(live), &aside).await {
+    let kept = match record_held(state, book_id, live, target_which, Trigger::BeforeRestore, &aside).await {
         Ok(_) => true,
         Err(e) if !aside.is_empty() => {
             return Err(RestoreError::Failed(format!(
@@ -1326,20 +1562,31 @@ async fn restore_decided(
         }
     };
 
+    // Each manuscript it takes nodes back from keeps its version too (nothing of it
+    // is lost if this fails: the nodes taken back are in the checkpoint just kept, and
+    // nothing else of it is written over).
+    for other in &others {
+        if let Err(e) = record_held(state, book_id, live, Which::Named(other), Trigger::BeforeRestore, &[]).await {
+            eprintln!("[history] book:{book_id}: could not keep manuscript {other} before a restore took nodes back from it: {e}");
+        }
+    }
+
     // The chapter-list path (P2/P4) only where it is exact: a flat version onto a flat
     // book, bringing nothing back from outside the manuscript but childless chapters
-    // from the trash.
+    // from the trash. Only for the primary manuscript: the chapter list is its.
     let legacy = flat
-        && current.view.is_flat()
+        && current.view().is_primary()
+        && current.view().is_flat()
         && chapters.iter().all(|c| {
-            let tree = &current.view.tree;
+            let tree = &current.view().tree;
             recorded.contains(&c.id)
                 || !tree.contains(&c.id)
                 || (tree.trash().iter().any(|t| t.as_str() == c.id) && tree.children(&c.id).is_empty())
         });
+    let after = After { which: target_which, title: current.read.title(), others: &others, taken_back };
     if is_project && !legacy {
         let chapters = restore_tree(state, book_id, &current, chapters, kept).await?;
-        return finish_restore(state, book_id, &chapters, label, live).await;
+        return finish_restore(state, book_id, &chapters, label, live, after).await;
     }
 
     let want: Vec<(String, String)> = chapters
@@ -1377,7 +1624,7 @@ async fn restore_decided(
             Outcome::Conflict(e) => return Err(RestoreError::Conflict(format!("{book_doc}: {e}"))),
             Outcome::Failed(e) => return Err(RestoreError::Failed(e)),
         }
-        return finish_restore(state, book_id, &chapters, label, live).await;
+        return finish_restore(state, book_id, &chapters, label, live, after).await;
     }
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
@@ -1398,7 +1645,18 @@ async fn restore_decided(
         Ok(Err(e)) => return Err(RestoreError::Failed(format!("{book_doc}: {e}"))),
         Err(e) => return Err(RestoreError::Failed(format!("worker: {e}"))),
     }
-    finish_restore(state, book_id, &chapters, label, live).await
+    finish_restore(state, book_id, &chapters, label, live, after).await
+}
+
+/// What [`finish_restore`] records after the restore, beside the restored manuscript.
+struct After<'a> {
+    /// The manuscript restored.
+    which: Which<'a>,
+    /// Its title, for the other manuscripts' labels.
+    title: String,
+    /// The manuscripts it took nodes back from.
+    others: &'a [String],
+    taken_back: Vec<TakenBack>,
 }
 
 /// A project-backed book's restore as tree operations (phase P, P5): the version's
@@ -1413,7 +1671,7 @@ async fn restore_tree(
 ) -> Result<Vec<RestoreChapter>, RestoreError> {
     use plotweb_common::tree::{NodeId, Role, default_role};
     let doc = crate::projects::doc_id(book_id);
-    let Some(manuscript) = current.view.manuscript.clone() else {
+    let Some(manuscript) = current.view().manuscript.clone() else {
         return Err(RestoreError::Unexpressible(
             "this book has no manuscript to restore the version into; nothing was restored".into(),
         ));
@@ -1435,9 +1693,9 @@ async fn restore_tree(
         let role = if c.role_recorded {
             c.role.clone().map(Role)
         } else {
-            match current.view.record(&c.id) {
+            match current.view().record(&c.id) {
                 Some(r) => r.role.clone(),
-                None => default_role(&current.view.levels, d),
+                None => default_role(&current.view().levels, d),
             }
         };
         nodes.push(plotweb_crdt::project::RestoreNode {
@@ -1531,7 +1789,8 @@ async fn finish_restore(
     chapters: &[RestoreChapter],
     label: &str,
     live: Live,
-) -> Result<(), RestoreError> {
+    after: After<'_>,
+) -> Result<Restored, RestoreError> {
     let mut failed = Vec::new();
     for ch in chapters {
         let Some(doc_id) = ch.body.clone() else {
@@ -1590,18 +1849,32 @@ async fn finish_restore(
 
     // A restore that stopped partway is not the version it names: record what the
     // book now is as an ordinary change, and say what failed.
-    let after = if failed.is_empty() {
+    let trigger = if failed.is_empty() {
         Trigger::Restored(label.to_string())
     } else {
         Trigger::Quiet
     };
-    if let Err(e) = record_locked(state, book_id, after, Locks::Held(live), &[]).await {
+    if let Err(e) = record_held(state, book_id, live, after.which, trigger, &[]).await {
         eprintln!("[history] book:{book_id}: could not record the restored version: {e}");
         // The background pass tries again once the book is quiet.
         state.checkpoints.mark(book_id);
     }
+    // Each manuscript it took nodes back from: what it is now, saying why.
+    for other in after.others {
+        let titles: Vec<String> = after
+            .taken_back
+            .iter()
+            .filter(|t| t.from_manuscript == *other)
+            .map(|t| format!("“{}”", t.title))
+            .collect();
+        let what = format!("Restoring “{}” took back {}", after.title, titles.join(", "));
+        if let Err(e) = record_held(state, book_id, live, Which::Named(other), Trigger::TakenBack(what), &[]).await {
+            eprintln!("[history] book:{book_id}: could not record manuscript {other} after a restore: {e}");
+            state.checkpoints.mark(book_id);
+        }
+    }
     if failed.is_empty() {
-        Ok(())
+        Ok(Restored { taken_back: after.taken_back })
     } else {
         Err(RestoreError::Partial(failed))
     }
@@ -1612,19 +1885,40 @@ async fn finish_restore(
 /// Record a checkpoint for every due book. Returns how many were recorded. `idle` /
 /// `max_wait` are parameters so a test can demand everything at once. A book whose
 /// checkpoint fails goes back in the queue, to be tried again once it is next due.
+///
+/// The queue is keyed by book (a write does not say which manuscript it touched); a
+/// due book records each of its live manuscripts that changed since its own last
+/// checkpoint (phase P, P9b), so the count is of checkpoints, not books.
 pub async fn flush(state: &AppState, idle: Duration, max_wait: Duration) -> usize {
     let mut recorded = 0;
     for book_id in state.checkpoints.take_due(idle, max_wait) {
-        match record(state, &book_id, Trigger::Quiet).await {
-            Ok(Some(id)) => {
-                recorded += 1;
-                println!("[history] book:{book_id}: checkpoint {id}");
-            }
-            Ok(None) => {}
+        let results = match record_all(state, &book_id, Trigger::Quiet).await {
+            Ok(results) => results,
             Err(e) => {
                 eprintln!("[history] book:{book_id}: checkpoint failed, will retry: {e}");
                 state.checkpoints.mark(&book_id);
+                continue;
             }
+        };
+        let mut retry = false;
+        for r in results {
+            match r.result {
+                Ok(Some(id)) => {
+                    recorded += 1;
+                    println!("[history] book:{book_id}: checkpoint {id} (manuscript {})", r.manuscript);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[history] book:{book_id}: manuscript {}: checkpoint failed, will retry: {e}",
+                        r.manuscript
+                    );
+                    retry = true;
+                }
+            }
+        }
+        if retry {
+            state.checkpoints.mark(&book_id);
         }
     }
     recorded
@@ -1638,18 +1932,20 @@ pub async fn run(state: AppState) {
     }
 }
 
-/// Counts from one boot pass.
+/// Counts from one boot pass: books, then checkpoints per manuscript (P9b).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BootSummary {
     pub books: usize,
+    /// Live manuscripts looked at (a book whose structure cannot be read counts none).
+    pub manuscripts: usize,
     pub baselines: usize,
     pub recorded: usize,
     pub unchanged: usize,
     pub errors: usize,
 }
 
-/// Checkpoint every cut-over book whose manuscript moved since its last checkpoint (a
-/// baseline for one with none). Idempotent.
+/// Checkpoint every live manuscript of every cut-over book that moved since its own
+/// last checkpoint (a baseline for one with none). Idempotent.
 pub async fn boot_pass(state: &AppState) -> BootSummary {
     let mut s = BootSummary::default();
     let mut books: Vec<String> = state
@@ -1664,14 +1960,28 @@ pub async fn boot_pass(state: &AppState) -> BootSummary {
     books.sort();
     for book_id in books {
         s.books += 1;
-        let had_any = !list(state, &book_id).await.is_empty();
-        match record(state, &book_id, Trigger::Boot).await {
-            Ok(Some(_)) if had_any => s.recorded += 1,
-            Ok(Some(_)) => s.baselines += 1,
-            Ok(None) => s.unchanged += 1,
+        let results = match record_all(state, &book_id, Trigger::Boot).await {
+            Ok(results) => results,
             Err(e) => {
                 s.errors += 1;
                 eprintln!("[history] book:{book_id}: boot checkpoint failed: {e}");
+                continue;
+            }
+        };
+        // No structure (or the book is gone): nothing to record, as before P9b.
+        if results.is_empty() {
+            s.unchanged += 1;
+        }
+        for r in results {
+            s.manuscripts += 1;
+            match r.result {
+                Ok(Some(_)) if r.had_any => s.recorded += 1,
+                Ok(Some(_)) => s.baselines += 1,
+                Ok(None) => s.unchanged += 1,
+                Err(e) => {
+                    s.errors += 1;
+                    eprintln!("[history] book:{book_id}: manuscript {}: boot checkpoint failed: {e}", r.manuscript);
+                }
             }
         }
     }
@@ -1682,8 +1992,8 @@ pub async fn boot_pass(state: &AppState) -> BootSummary {
 pub async fn run_boot(state: AppState) {
     let s = boot_pass(&state).await;
     println!(
-        "[history] {} cut-over book(s): {} baseline(s), {} catch-up checkpoint(s), {} unchanged, {} error(s)",
-        s.books, s.baselines, s.recorded, s.unchanged, s.errors
+        "[history] {} cut-over book(s), {} manuscript(s): {} baseline(s), {} catch-up checkpoint(s), {} unchanged, {} error(s)",
+        s.books, s.manuscripts, s.baselines, s.recorded, s.unchanged, s.errors
     );
 }
 

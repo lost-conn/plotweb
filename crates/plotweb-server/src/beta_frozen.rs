@@ -282,13 +282,27 @@ pub async fn link_root(state: &AppState, book_id: &str, field: &str, pinned: boo
     }
 }
 
-/// What a link check needs of a project ([`link_root`]).
+/// What a link check needs of a project ([`link_root`]), and which manuscripts have a
+/// history (P9b, `routes::history`).
 #[derive(Debug, Clone)]
-struct Manuscripts {
+pub(crate) struct Manuscripts {
     /// `meta.primary` as stored, live or not.
-    stored_primary: Option<String>,
-    /// Its live manuscripts' roots.
-    live: Vec<String>,
+    pub stored_primary: Option<String>,
+    /// Its live manuscripts' roots, in the project's order.
+    pub live: Vec<String>,
+    /// The roots of its manuscripts in the trash.
+    pub trashed: Vec<String>,
+}
+
+impl Manuscripts {
+    /// The manuscript a caller naming none reads ([`plotweb_crdt::project::primary_manuscript`]):
+    /// the stored primary while it is live, else the first live one.
+    pub fn primary(&self) -> Option<&str> {
+        match &self.stored_primary {
+            Some(p) if self.live.contains(p) => Some(p),
+            _ => self.live.first().map(String::as_str),
+        }
+    }
 }
 
 /// The last [`Manuscripts`] read per project, with the project's write count then
@@ -299,7 +313,7 @@ static MANUSCRIPTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashM
 /// A project-backed book's [`Manuscripts`]; `None` for a book with no project (served
 /// from `book:`, not cut over: one manuscript, its own id) and, logged, for one whose
 /// project cannot be read (fails closed in [`link_root`]).
-async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
+pub(crate) async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts> {
     if !state.cutover.is_cut_over(book_id) {
         return None;
     }
@@ -341,6 +355,12 @@ async fn book_manuscripts(state: &AppState, book_id: &str) -> Option<Manuscripts
             .manuscripts()
             .iter()
             .filter(|m| tree.is_live(m.as_str()))
+            .map(|m| m.0.clone())
+            .collect(),
+        trashed: tree
+            .trash()
+            .iter()
+            .filter(|m| tree.record(m.as_str()).is_some_and(|r| r.kind == plotweb_common::tree::Kind::Manuscript))
             .map(|m| m.0.clone())
             .collect(),
     };
