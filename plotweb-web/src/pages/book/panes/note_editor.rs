@@ -270,19 +270,28 @@ fn time_editor_open(state: BookState) -> bool {
 
 /// Commit the time field: the note's whole place in time, both halves at once.
 ///
+/// A note is placed against **notes** only: the ribbon draws nothing placed against a
+/// scene, so a scene's title is refused here ("No note is called …"), as before P8c.
+/// Scene titles are only *read* in a note's time (a placement made elsewhere), so the
+/// field opened on one shows it, and an unchanged Enter on it writes nothing.
+///
 /// Stored exactly as typed. There is deliberately **no** check against the note's event
 /// parent — whether a child may fall outside its parent's span is card 6's open
 /// question, so nothing here clamps, stretches or warns.
 fn commit_time(state: BookState, store: AppStore, book_id: String, text: String) {
     let Some(note_id) = open_note_id(state) else { return };
     let notes = store.notes.get();
-    let entry = match time_entry::parse_entry_in(
-        &text,
-        &super::calendar::book_calendar(store),
-        &notes,
-        &super::super::scene_nav::scene_targets(state, store, &notes),
-        &note_id,
-    ) {
+    let cal = super::calendar::book_calendar(store);
+    if open_note(state, store).is_some_and(|n| {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        !shown.is_empty() && shown == text.trim()
+    }) {
+        state.time_error.set(None);
+        state.time_editing.set(None);
+        return;
+    }
+    let entry = match time_entry::parse_entry(&text, &cal, &notes, &note_id) {
         Ok(entry) => entry,
         Err(e) => {
             state.time_error.set(Some(e));
@@ -326,8 +335,18 @@ fn time_preview(state: BookState, store: AppStore) -> (bool, String) {
     let cal = super::calendar::book_calendar(store);
     let self_id = open_note_id(state).unwrap_or_default();
     let notes = store.notes.get();
-    let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
-    match time_entry::parse_entry_in(&state.time_draft.get(), &cal, &notes, &scenes, &self_id) {
+    let draft = state.time_draft.get();
+    // Unchanged from a placement against a scene (made elsewhere): Enter keeps it.
+    if let Some(n) = open_note(state, store) {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        if !shown.is_empty() && shown == draft.trim() {
+            if let Ok(entry) = time_entry::parse_entry_in(&draft, &cal, &notes, &scenes, &self_id) {
+                return (false, time_entry::describe(&entry, &cal));
+            }
+        }
+    }
+    match time_entry::parse_entry(&draft, &cal, &notes, &self_id) {
         Ok(entry) => (false, time_entry::describe(&entry, &cal)),
         Err(e) => (true, e),
     }
