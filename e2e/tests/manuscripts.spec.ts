@@ -1,8 +1,8 @@
 import * as fs from "fs";
 import { test, expect, Page, Request } from "@playwright/test";
 import { createBetaLink, createNote, openChapter, openNote, serverNotes, typeInEditor } from "./helpers";
-import { binderBook, row } from "./binder-helpers";
-import { asReader } from "./reader-helpers";
+import { binderBook, chrome, row } from "./binder-helpers";
+import { asReader, contents, openContents, openPage } from "./reader-helpers";
 import { secondManuscript } from "./legacy-device";
 
 /**
@@ -47,10 +47,15 @@ async function twoManuscripts(page: Page): Promise<{ bookId: string; primary: st
   await expect(page.locator(".editor-title-input input")).toHaveValue("Low water");
   await typeInEditor(page, LOW_WATER);
   await expect.poll(() => sectionText(page, bookId, tide, "Low water"), { timeout: 30_000 }).toContain("sluice");
+  // The page opens again (an unopened chapter is searched as the page loaded it; this
+  // load asks for every manuscript's sections).
+  await page.reload();
+  await expect(row(page, "Low water")).toBeVisible({ timeout: 30_000 });
   return { bookId, primary, tide };
 }
 
 async function openManuscript(page: Page, title: string) {
+  await chrome(page);
   await row(page, title).locator(".brow").click();
   await expect(page.locator("#manuscript-view .chapters-pane-header")).toContainText(title);
 }
@@ -64,8 +69,8 @@ test("each manuscript opens its own view, and every surface follows the one open
 
   // One header per manuscript, each + adding to its own.
   await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(2);
-  await expect(page.locator("#binder > .bsec .bsec-add").first()).toHaveAttribute("title", "New chapter in The Salt Road");
-  await expect(page.locator("#binder-manuscript-rows .bsec-ms .bsec-add")).toHaveAttribute("title", "New chapter in Tidewater");
+  await expect(page.locator("#binder > .bsec .bsec-add[title^='New chapter']")).toHaveAttribute("title", "New chapter in The Salt Road");
+  await expect(page.locator("#binder-manuscript-rows .bsec-ms .bsec-add[title^='New']")).toHaveAttribute("title", "New chapter in Tidewater");
 
   // Each view: its title and its own words (as the server counts them), and only its row lit.
   const counts = async () => Object.fromEntries((await manuscripts(page, bookId)).map((m) => [m.id, m.word_count]));
@@ -84,7 +89,7 @@ test("each manuscript opens its own view, and every surface follows the one open
   await expect(row(page, "Tidewater")).not.toHaveClass(/\bsel\b/);
 
   // A new chapter from Tidewater's own +.
-  await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add").click();
+  await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add[title^='New']").click();
   await page.keyboard.press("Escape");
   await expect
     .poll(async () => ((await (await page.request.get(`/api/books/${bookId}/sections?manuscript=${tide}`)).json()) as Array<{ title: string }>).length, { timeout: 30_000 })
@@ -99,8 +104,12 @@ test("each manuscript opens its own view, and every surface follows the one open
   const sheet = page.locator(".pw-sheet-body:visible");
   await expect(sheet).toContainText("Low water");
   await expect(sheet).not.toContainText("Harbour");
-  const [download] = await Promise.all([page.waitForEvent("download"), sheet.getByRole("button", { name: "Export 2 chapters" }).click()]);
-  expect(download.url()).toContain(`manuscript=${tide}`);
+  const [asked, download] = await Promise.all([
+    page.waitForRequest((r) => r.url().includes("/export?")),
+    page.waitForEvent("download"),
+    sheet.getByRole("button", { name: "Export 2 chapters" }).click(),
+  ]);
+  expect(asked.url()).toContain(`manuscript=${tide}`);
   const file = fs.readFileSync(await download.path(), "utf8");
   expect(file).toContain("sluice");
   expect(file).not.toContain("gulls");
@@ -110,6 +119,9 @@ test("each manuscript opens its own view, and every surface follows the one open
   await tool(page, "Preview as reader").click();
   await expect(page).toHaveURL(new RegExp(`/preview/${bookId}/${tide}$`));
   await expect(page.locator(".reader-workspace")).toBeVisible({ timeout: 15_000 });
+  await openContents(page);
+  expect((await contents(page)).join(" | ")).not.toContain("Harbour");
+  await page.locator(".reader-chapter-item:not(.part)", { hasText: "Low water" }).click();
   await expect(page.locator("#reader-content")).toContainText("sluice", { timeout: 15_000 });
   await expect(page.locator("#reader-content")).not.toContainText("gulls");
   await page.goto(`/project/${bookId}`);
@@ -123,6 +135,9 @@ test("each manuscript opens its own view, and every surface follows the one open
   expect(links.find((l) => l.token === token)?.manuscript_id).toBe(tide);
   await expect(page.locator(".beta-link-ms")).toHaveText("Tidewater");
   const { context, reader } = await asReader(browser, token);
+  await openContents(reader);
+  expect((await contents(reader)).join(" | ")).not.toContain("Harbour");
+  await reader.locator(".reader-chapter-item:not(.part)", { hasText: "Low water" }).click();
   await expect(reader.locator("#reader-content")).toContainText("sluice", { timeout: 15_000 });
   await expect(reader.locator("#reader-content")).not.toContainText("gulls");
   await context.close();
@@ -142,16 +157,16 @@ test("each manuscript opens its own view, and every surface follows the one open
   expect(((await (await page.request.get(`/api/books/${bookId}`)).json()).font_settings ?? {}).paragraph_spacing ?? null).toBeNull();
 
   // History: Tidewater's versions, every request naming it.
-  const asked: string[] = [];
+  const historyAsked: string[] = [];
   const listen = (r: Request) => {
-    if (r.url().includes("/history")) asked.push(r.url());
+    if (r.url().includes("/history")) historyAsked.push(r.url());
   };
   page.on("request", listen);
   await openManuscript(page, "Tidewater");
   await tool(page, "History").click();
   await expect(page.locator("#history-of")).toHaveText("Versions of Tidewater.");
-  await expect.poll(() => asked.length).toBeGreaterThan(0);
-  expect(asked.every((u) => u.includes(`manuscript=${tide}`)), asked.join("\n")).toBe(true);
+  await expect.poll(() => historyAsked.length).toBeGreaterThan(0);
+  expect(historyAsked.every((u) => u.includes(`manuscript=${tide}`)), historyAsked.join("\n")).toBe(true);
   page.off("request", listen);
 });
 
@@ -161,6 +176,7 @@ test("Find searches this manuscript or all of them, and Replace all touches only
   const panel = page.locator(".find-panel");
   const groups = () => panel.locator(".find-group-title").allInnerTexts();
 
+  await chrome(page);
   await openChapter(page, "Harbour");
   await page.keyboard.press("Control+Shift+F");
   await expect(panel).toBeVisible();
@@ -203,6 +219,7 @@ test("a project reopens into the manuscript last opened on this device", async (
   await page.reload();
   await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater", { timeout: 30_000 });
   // Opening a scene of the other makes that one open.
+  await chrome(page);
   await openChapter(page, "Harbour");
   await page.goto(`/project/${bookId}`);
   await expect(view(page).locator(".chapters-pane-header")).toContainText("The Salt Road", { timeout: 30_000 });
@@ -211,7 +228,7 @@ test("a project reopens into the manuscript last opened on this device", async (
 test("a build from before P9c is held on a two-manuscript project, not on a one-manuscript one", async ({ page }) => {
   test.setTimeout(240_000);
   const { bookId } = await twoManuscripts(page);
-  const other = await page.request.post("/api/books", { data: { title: "Alone" } });
+  const other = await page.request.post("/api/books", { data: { title: "Alone", description: "" } });
   const alone = (await other.json()).id as string;
   const old = { "x-plotweb-client": "schema=5; version=old; platform=test; device=e2e-p9b" };
   const held = await page.request.get(`/api/books/${bookId}/sync/heads`, { headers: old });
@@ -239,12 +256,16 @@ test("a one-manuscript project's requests never name a manuscript", async ({ pag
   });
   const bookId = await binderBook(page, "Only One", BOOK);
   await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
-  await expect(page.locator("#binder > .bsec .bsec-add").first()).toHaveAttribute("title", "New chapter");
+  await expect(page.locator("#binder > .bsec .bsec-add[title^='New chapter']")).toHaveAttribute("title", "New chapter");
   await openManuscript(page, "Only One");
   await view(page).getByRole("button", { name: "Export" }).click();
   const sheet = page.locator(".pw-sheet-body:visible");
-  const [download] = await Promise.all([page.waitForEvent("download"), sheet.getByRole("button", { name: "Export 2 chapters" }).click()]);
-  expect(download.url()).not.toContain("manuscript=");
+  const [asked] = await Promise.all([
+    page.waitForRequest((r) => r.url().includes("/export?")),
+    page.waitForEvent("download"),
+    sheet.getByRole("button", { name: "Export 2 chapters" }).click(),
+  ]);
+  expect(asked.url()).not.toContain("manuscript=");
   await tool(page, "History").click();
   await expect(page.locator("#history-of")).toHaveCount(0);
   await tool(page, "Beta readers").click();
@@ -258,6 +279,8 @@ test("a one-manuscript project's requests never name a manuscript", async ({ pag
   await page.keyboard.press("Escape");
   await tool(page, "Preview as reader").click();
   await expect(page).toHaveURL(new RegExp(`/preview/${bookId}$`));
+  await expect(page.locator(".reader-workspace")).toBeVisible({ timeout: 15_000 });
+  await openPage(page, "Harbour");
   await expect(page.locator("#reader-content")).toContainText("gulls", { timeout: 15_000 });
   expect(named).toEqual([]);
 });
