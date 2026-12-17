@@ -106,6 +106,27 @@ its ▾ edits. A scene's *When* may name a scene (`scene_targets`, parsed by
 note's own time names notes only (the ribbon cannot draw a note placed against a scene), and
 reads a scene's title only where one is already there (`format_entry_in`). The timeline and spine layouts
 are memos, kept as they are while the timeline is not the pane shown. Reading never writes.
+**The manuscript filter and the status list (P8d)**: a filter toggle beside the binder's
+Manuscript header opens chips by status (the list, keys scenes still hold that it no longer has,
+*no status*) and POV (notes some scene names, *no POV*) with the notes filter's states (the one
+rule is `notes_filter::ChipFilter<T: ChipTerm>`; the scene filter is `binder_model::SceneFilter`,
+on this device only). `binder_model::filter_rows` (pure, over `BinderView.ms_nodes`; once per
+write or filter change, the memo in `pages/book/ms_filter.rs`) shows matches (a node without a
+card never matches) and dims their ancestors; the header counts included sections and their own
+words; the manuscript view's outline (`filter_outline`), the timeline and the spine
+(`SceneInput.only`, the rest counted) follow it. While it is on a drop among the manuscript's
+rows is refused (`plan_drop_filtered`, `FILTER_DRAG`); Move to… is not. The status list is edited
+in the manuscript view (`#status-list`: rename, ↑ ↓, remove, add, add back a stray key) and
+written **whole** by `card::set_statuses` (refuses an empty, over-32-byte or repeated key; writes
+nothing when unchanged); `meta.statuses` stays one JSON register, but `Project::statuses` reads
+the **union** of its conflicting values (`cards::statuses_from_values`: the winner's, then what
+only a losing value holds, in place), so concurrent edits lose no entry (a removal racing another
+edit comes back; a label both renamed reads as the winner's) and the next write settles it.
+`check_push` refuses a freshly written list that does not parse or pass `check_status_list`. The
+409 rescue carries list edits three-way before the cards (`scene_card_model::carry_statuses`). A
+manuscript row on the timeline stops at `MS_MAX_LINES` (5) lines of ticks; the rest sit behind
+one **+N** per crowd (`SceneMore`, a button opening `#tl-more-list`; Escape returns the
+keyboard; a scene opened from it comes back to its +N).
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 
