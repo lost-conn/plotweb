@@ -859,14 +859,21 @@ fn more_list(state: BookState, store: AppStore) -> Option<(tl::SceneMore, f32)> 
 
 fn more_list_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
     let h = height.max(1.0);
-    // Under the pill, its left edge at the pill's (or its right edge, past the middle).
-    let top = (m.y + SCENE_LIST_GAP) / h * 100.0;
+    // Beside the pill on the side with room: under it in the drawing's upper half, over
+    // it in the lower (the "+N" is a row's last line, often at the drawing's foot, and the
+    // drawing clips what overflows it on the desktop); its left edge at the pill's, or its
+    // right edge past the middle.
+    let vertical = if m.y < h / 2.0 {
+        format!("top:{:.3}%;", (m.y + SCENE_LIST_GAP) / h * 100.0)
+    } else {
+        format!("bottom:{:.3}%;", (h - (m.y - SCENE_LIST_GAP)) / h * 100.0)
+    };
     let side = if (m.x0 + m.x1) / 2.0 > tl::W / 2.0 {
         format!("right:{:.3}%;", (tl::W - m.x1) / tl::W * 100.0)
     } else {
         format!("left:{:.3}%;", m.x0 / tl::W * 100.0)
     };
-    let style = format!("{side} top:{top:.3}%;");
+    let style = format!("{side} {vertical}");
     let heading = m.spoken(&row_title(store, m.row.as_deref()));
     let n_scenes = m.scenes.len();
     rsx! {
