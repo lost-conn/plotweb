@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 /// P7b bumped it to 3 ([`NATIVE_SCHEMA`]): the client writes a project with native tree
 /// operations, so it can edit a book that is no longer flat. P7c bumped it to 4
 /// ([`BINDER_SCHEMA`]): the client has the binder. P8b bumped it to 5 ([`CARD_SCHEMA`]):
-/// the client shows and edits scene cards. A device below this shows "needs update" in
-/// Settings → Devices.
-pub const CLIENT_SCHEMA: u32 = 5;
+/// the client shows and edits scene cards. P9c bumped it to 6 ([`MANUSCRIPTS_SCHEMA`]):
+/// every surface follows the open manuscript. A device below this shows "needs update"
+/// in Settings → Devices.
+pub const CLIENT_SCHEMA: u32 = 6;
 
 /// The first schema that speaks project documents. A client below it must never see
 /// one: the server answers 426 for a project-backed book.
@@ -56,6 +57,16 @@ pub const BINDER_SCHEMA: u32 = 4;
 /// alone, so it loses nothing; it only does not show them. The bump is there so
 /// Settings → Devices names the builds that cannot see cards (P7b's precedent).
 pub const CARD_SCHEMA: u32 = 5;
+
+/// The first schema whose every surface follows the open manuscript (phase P, P9c;
+/// `docs/phase-p9-manuscripts.md` §5, §6): the manuscript view, export, Preview, beta
+/// links, typography, history and Find each name the manuscript they are about. A P8
+/// build (schema 5) loses nothing in a project with several (its writes are the same
+/// tree operations), but all of those silently mean the first one there, so the server
+/// requires this for a binder book with **two or more live manuscripts**
+/// (`plotweb-server`'s `client_gate::required_schema`); every other binder book keeps
+/// requiring [`BINDER_SCHEMA`].
+pub const MANUSCRIPTS_SCHEMA: u32 = 6;
 
 /// The request header carrying a client's identity.
 pub const CLIENT_HEADER: &str = "x-plotweb-client";

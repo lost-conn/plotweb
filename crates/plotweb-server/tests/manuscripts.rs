@@ -649,3 +649,91 @@ async fn thread_events(app: &mut TestApp, book: &str, fb: &str, token: Option<&s
     let r = app.put(&format!("/api/books/{book}/feedback/{fb}/resolve"), &json!({})).await;
     assert!(r.status.is_success(), "{}", r.json);
 }
+
+// ── P9c: the schema-6 gate ───────────────────────────────────────────────────
+
+/// A P8 build (`CARD_SCHEMA`): no surface follows the open manuscript.
+const SCHEMA_5_CLIENT: &str = "schema=5; version=test; platform=test; device=test-device";
+/// A P9c build (`MANUSCRIPTS_SCHEMA`).
+const SCHEMA_6_CLIENT: &str = "schema=6; version=test; platform=test; device=test-device";
+
+async fn heads(app: &mut TestApp, book: &str) -> (StatusCode, Value) {
+    let r = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    (r.status, r.json)
+}
+
+/// A binder book with two live manuscripts requires schema 6 on sync and REST writes
+/// (P9c, `docs/phase-p9-manuscripts.md` §6); one with one keeps requiring 4; the answer
+/// follows a write of the project that trashes or restores a manuscript.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binder_book_with_two_live_manuscripts_requires_schema_6() {
+    use plotweb_common::client::{BINDER_SCHEMA, MANUSCRIPTS_SCHEMA};
+    assert_eq!((BINDER_SCHEMA, MANUSCRIPTS_SCHEMA), (4, 6));
+    let (mut app, book, _) = salt_road().await;
+    let alone = app.create_book("Alone").await;
+    app.create_chapter(&alone, "One").await;
+    app.flag_projects("*");
+    app.boot_projects().await;
+    app.flag_binder("*");
+    assert!(app.state().is_binder_book(&book) && app.state().is_binder_book(&alone));
+
+    // A P8 build: held on the two-manuscript book, sync and REST writes alike.
+    app.set_client(Some(SCHEMA_5_CLIENT));
+    let (status, json) = heads(&mut app, &book).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{json}");
+    assert_eq!((json["required_schema"].clone(), json["client_schema"].clone()), (json!(6), json!(5)));
+    let r = app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Three" })).await;
+    assert_eq!(r.status, StatusCode::UPGRADE_REQUIRED, "{}", r.json);
+    assert_eq!(r.json["required_schema"], 6);
+    // Reads are never gated (the client needs them for its banner).
+    assert_eq!(app.get(&format!("/api/books/{book}/sections")).await.status, StatusCode::OK);
+    // ...and a one-manuscript book serves it as before: 4 is all it needs.
+    assert_eq!(heads(&mut app, &alone).await.0, StatusCode::OK);
+    let r = app.post(&format!("/api/books/{alone}/chapters"), &json!({ "title": "Two" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    // A P7 build is held on both, for 6 and for 4.
+    app.set_client(Some("schema=4; version=test; platform=test; device=test-device"));
+    assert_eq!(heads(&mut app, &book).await.1["required_schema"], 6);
+    assert_eq!(heads(&mut app, &alone).await.0, StatusCode::OK);
+    app.set_client(Some("schema=3; version=test; platform=test; device=test-device"));
+    assert_eq!(heads(&mut app, &alone).await.1["required_schema"], 4);
+
+    // A P9c build is served.
+    app.set_client(Some(SCHEMA_6_CLIENT));
+    assert_eq!(heads(&mut app, &book).await.0, StatusCode::OK);
+    let r = app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Three" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+
+    // Tidewater to the trash: one live manuscript, so 4 again, at once.
+    app.set_client(Some(SCHEMA_5_CLIENT));
+    trash(&app, &book, "ms2");
+    assert_eq!(heads(&mut app, &book).await.0, StatusCode::OK, "one live manuscript");
+    let r = app.post(&format!("/api/books/{book}/chapters"), &json!({ "title": "Four" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    // Restored: two again, held again.
+    restore(&app, &book, "ms2");
+    assert_eq!(heads(&mut app, &book).await.0, StatusCode::UPGRADE_REQUIRED);
+    // A manuscript made in the other book: it is held there now.
+    edit_project(&app, &alone, |p| {
+        p.create_manuscript(&NodeId::new("ms3"), "Second", &ManuscriptMeta::default(), tree::after(&PosKey::first()))
+            .unwrap();
+    });
+    let (status, json) = heads(&mut app, &alone).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{json}");
+    assert_eq!(json["required_schema"], 6);
+
+    // Devices lists a P8 build as needing an update.
+    let devices = app.get("/api/devices").await.json;
+    assert_eq!(devices["current_schema"], 6);
+    let mine = devices["devices"].as_array().unwrap().iter().find(|d| d["this_device"] == true).unwrap();
+    assert_eq!((mine["schema"].clone(), mine["needs_update"].clone()), (json!(5), json!(true)));
+}
+
+/// A project that is not a binder book (here: its binder switched off) is gated as a
+/// project only, however many manuscripts it has: it opens read-only in the client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_its_binder_a_two_manuscript_project_requires_only_schema_2() {
+    let (mut app, book, _) = salt_road().await;
+    assert!(!app.state().is_binder_book(&book));
+    assert_eq!(heads(&mut app, &book).await.0, StatusCode::OK, "the suite's schema-2 client");
+}
