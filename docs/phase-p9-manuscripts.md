@@ -1,6 +1,6 @@
 # Phase P, slice P9: many manuscripts (design pass)
 
-Status: **draft, questions open** (2026-12-16).
+Status: **design agreed** (2026-12-17): the author accepted every recommendation in §10 (Q1–Q10).
 This doc covers what a project with several manuscripts already does today, the rule that
 makes every surface name its manuscript, making, deleting and moving manuscripts,
 duplicate-as-draft, the client, the schema bump, the sub-PRs, the risks, what is deferred,
@@ -526,7 +526,7 @@ manuscript (c) before a user can make one (d).
 
 ---
 
-## 10. Open questions for the author
+## 10. Questions for the author (decided 2026-12-17: every recommendation accepted)
 
 **Q1. Importing a file.**
 - (a) **Into a manuscript you choose**, added at its end (the plan's wording).
