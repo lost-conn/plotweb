@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, openChapter, openTimeline } from "./helpers";
-import { binderBook, drag, moveTo, row, serverSections, titlesIn, toast } from "./binder-helpers";
+import { binderBook, drag, menu, moveTo, row, serverSections, setLevels, titlesIn, toast, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P8d: the manuscript filter and the status list (`docs/phase-p8-scene-card.md`
@@ -235,4 +235,80 @@ test("the status list: rename shows on every scene, a removed status shows its k
   await row(page, "The Salt Road").locator(".brow").click();
   await expect(page.locator("#status-list .mv-status-row")).toHaveCount(4);
   await expect(page.locator('#status-list .mv-status-row[data-key="draft"] input')).toHaveValue("Rough");
+
+  // An emptied name puts the saved one back.
+  const draftName = page.locator('#status-list .mv-status-row[data-key="draft"] input');
+  await draftName.fill("");
+  await draftName.press("Enter");
+  await expect(draftName).toHaveValue("Rough");
+  // A name typed and then, straight away, a click on ↓: both land (the row is not
+  // rebuilt under the click by the rename that leaving the field makes).
+  const ideaName = page.locator('#status-list .mv-status-row[data-key="idea"] input');
+  await ideaName.fill("Seed");
+  await page.locator('#status-list .mv-status-row[data-key="idea"] button[title="Move down"]').click();
+  await expect
+    .poll(() => page.locator("#status-list .mv-status-row").evaluateAll((rows) => rows.map((r) => r.getAttribute("data-key"))))
+    .toEqual(["with-beta-readers", "idea", "draft", "revised"]);
+  await expect(ideaName).toHaveValue("Seed");
+
+  // A new status named like a removed one gets a key of its own: it never takes over
+  // the scenes that still hold the old key.
+  await page.locator('#status-list .mv-status-row[data-key="revised"]').getByRole("button", { name: "Remove revised" }).click();
+  await page.locator("#status-new").fill("Revised");
+  await page.locator("#status-new").press("Enter");
+  await expect(page.locator('#status-list .mv-status-row[data-key="revised-2"]')).toBeVisible();
+  await expect(row(page, "Noon").locator(".bdot")).toHaveClass(/s-unknown/);
+  await expect(page.locator("#status-strays")).toContainText("revised");
+});
+
+test("a nested book counts its scenes, never the chapters holding them; a match under a collapsed chapter shows", async ({ page }) => {
+  test.setTimeout(240_000);
+  const bookId = await binderBook(page, "Deep Water", [
+    { title: "Dawn", paragraphs: ["The harbour at first light."] },
+    { title: "Noon", paragraphs: ["Heat on the stones."] },
+  ]);
+  await setLevels(page, "Deep Water", "Chapter › Scene");
+  for (const [chapter, scene] of [["Dawn", "Gulls"], ["Dawn", "Tide"], ["Noon", "Ember"]]) {
+    await menu(page, chapter, "New scene inside");
+    await typeTitle(page, scene);
+  }
+  await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["Dawn", "Gulls", "Tide", "Noon", "Ember"]);
+  // Two scenes in draft, and the chapter Dawn itself too: a container never counts.
+  for (const title of ["Gulls", "Ember", "Dawn"]) {
+    await openChapter(page, title);
+    await pick(page, "status", "draft");
+  }
+
+  await page.locator("#ms-filter-toggle").click();
+  await chip(page, "status:draft").click();
+  await expect(page.locator("#ms-filter-counts")).toHaveText(/^2 of 3 scenes · [\d,]+ of [\d,]+ words$/);
+  const titles = () => titlesIn(page, 0).then((t) => t.slice(1));
+  await expect.poll(titles).toEqual(["Dawn", "Gulls", "Noon", "Ember"]);
+  // The chapters are there only as the way to their scenes: drawn faint.
+  await expect(page.locator('#binder-manuscript-rows .is-muted .brow-wrap[data-id]')).toHaveCount(2);
+  // No status: Tide alone, under Dawn (faint); Noon holds nothing that matches.
+  await page.locator("#ms-filter-clear").click();
+  await chip(page, "status:-").click();
+  await expect(page.locator("#ms-filter-counts")).toContainText("1 of 3 scenes");
+  await expect.poll(titles).toEqual(["Dawn", "Tide"]);
+  // Without draft: the same; "without" never makes a chapter a match.
+  await chip(page, "status:-").click();
+  await chip(page, "status:-").click();
+  await chip(page, "status:-").click();
+  await chip(page, "status:draft").click();
+  await chip(page, "status:draft").click();
+  await chip(page, "status:draft").click();
+  await expect(chip(page, "status:draft")).toHaveAttribute("data-state", "without");
+  await expect(page.locator("#ms-filter-counts")).toContainText("1 of 3 scenes");
+  await expect.poll(titles).toEqual(["Dawn", "Tide"]);
+
+  // Collapse Dawn: with the filter on, its matching scene still shows (and is counted);
+  // the collapse itself is left alone.
+  await page.locator("#ms-filter-clear").click();
+  await row(page, "Dawn").locator(".btw").click();
+  await expect.poll(titles).toEqual(["Dawn", "Noon", "Ember"]);
+  await chip(page, "status:draft").click();
+  await expect.poll(titles).toEqual(["Dawn", "Gulls", "Noon", "Ember"]);
+  await page.locator("#ms-filter-clear").click();
+  await expect.poll(titles).toEqual(["Dawn", "Noon", "Ember"]);
 });

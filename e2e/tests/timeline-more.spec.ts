@@ -51,10 +51,32 @@ test("seven scenes on one date: five ticks and a +2 that lists the other two", a
   await expect(more).toHaveAttribute("aria-expanded", "true");
   await expect(list.locator(".tl-more-item")).toHaveText(behind);
   await expect(list.locator(".tl-more-item").first()).toBeFocused();
+  // Tab stays in the list (a dialog): on from its last entry to its close button, and
+  // back again.
+  await page.keyboard.press("Tab");
+  await expect(list.locator(".tl-more-item").last()).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(list.locator(".tl-more-x")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(list.locator(".tl-more-item").last()).toBeFocused();
+  // The whole list is inside the drawing, whichever way it opened.
+  const inside = async () => {
+    const l = await list.boundingBox();
+    const d = await page.locator("#timeline-pane .tl-hit-more").locator("xpath=..").boundingBox();
+    return !!l && !!d && l.y >= d.y - 1 && l.y + l.height <= d.y + d.height + 1;
+  };
+  expect(await inside()).toBe(true);
   // Escape closes it and gives the keyboard back to the +N.
   await page.keyboard.press("Escape");
   await expect(list).toHaveCount(0);
   await expect(more).toBeFocused();
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+
+  // A press outside closes it.
+  await more.click();
+  await expect(list).toBeVisible();
+  await page.locator("#timeline-pane h2, #timeline-pane .tl-status").first().click();
+  await expect(list).toHaveCount(0);
   await expect(more).toHaveAttribute("aria-expanded", "false");
 
   // A click opens it; an entry opens its scene; Back returns, to the +N that lists it.
