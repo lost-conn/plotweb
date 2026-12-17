@@ -251,6 +251,20 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     }
     view.trash_count = tree.trash().len();
     view.scenes = crate::scenes_model::scene_lines(&tree, &labels, &view.statuses);
+    // Which scenes are units: in a manuscript, by [`units`]; a cut one, by the rule for
+    // an excluded node (no live child with a card), since nothing under it is read.
+    let ms_units: BTreeSet<String> = units(&view).into_iter().map(str::to_string).collect();
+    let in_ms: BTreeSet<String> = view.ms_nodes.iter().map(|n| n.id.clone()).collect();
+    for line in &mut view.scenes {
+        line.unit = if in_ms.contains(&line.id) {
+            ms_units.contains(line.id.as_str())
+        } else {
+            !tree
+                .children(line.id.as_str())
+                .iter()
+                .any(|c| tree.is_live(c.as_str()) && plotweb_common::tree::cards::has_card(&tree, c.as_str()))
+        };
+    }
     view.appears = crate::scenes_model::appears_views(&tree, &labels);
     view.manuscript_titles = crate::scenes_model::manuscript_titles(&tree);
     view
@@ -503,10 +517,12 @@ impl SceneTerm {
 pub type SceneFilter = crate::pages::book::notes_filter::ChipFilter<SceneTerm>;
 
 /// The chips the manuscript's bar offers (§5): every status of the list in its order,
-/// then every key a live scene of a manuscript holds that the list no longer has (so
-/// nothing vanishes, §2.4), then *no status*; every note that is the POV of a live
-/// scene of a manuscript, by title, then *no POV*.
+/// then every key a unit of a manuscript ([`units`]) holds that the list no longer has
+/// (so nothing vanishes, §2.4), then *no status*; every note that is the POV of a unit,
+/// by title, then *no POV*. A status or POV set only on a container (a chapter holding
+/// scenes) offers no chip: it could match nothing.
 pub fn scene_chips(view: &BinderView) -> Vec<SceneTerm> {
+    let units = units(view);
     let mut out: Vec<SceneTerm> = view
         .statuses
         .iter()
@@ -514,7 +530,7 @@ pub fn scene_chips(view: &BinderView) -> Vec<SceneTerm> {
         .collect();
     let mut stray: BTreeSet<&str> = BTreeSet::new();
     let mut povs: BTreeMap<&str, String> = BTreeMap::new();
-    for node in view.ms_nodes.iter().filter(|n| n.card) {
+    for node in view.ms_nodes.iter().filter(|n| units.contains(n.id.as_str())) {
         let Some(card) = view.cards.get(&node.id).filter(|c| c.live) else { continue };
         if let Some(key) = card.status.as_deref()
             && !view.statuses.iter().any(|s| s.key == key)
@@ -557,9 +573,10 @@ pub struct SceneRows {
     /// Of the matches, those a reader meets (included) or not: "nothing matches" is said
     /// only when there are none of either.
     pub matched_shown: usize,
-    /// The matching units' own bodies, and every unit's (the header's words: a
-    /// container's own text, a chapter's opening before its scenes, is in neither, so
-    /// a filter that matches everything reads "N of N words").
+    /// The matching units' own bodies, and the manuscripts' included bodies (every
+    /// root row's `counted`, the words the binder shows with no filter). A container's
+    /// own text (a chapter's opening before its scenes) is in the total only: it is not
+    /// a match.
     pub matched_bodies: Vec<String>,
     pub total_bodies: Vec<String>,
     /// What the units are called: their role, when they all have the same one
@@ -601,6 +618,18 @@ fn is_unit(node: &MsNode, children: &BTreeMap<&str, Vec<&MsNode>>) -> bool {
         && if node.included { !kids.iter().any(|k| k.included) } else { !kids.iter().any(|k| k.card) }
 }
 
+/// The manuscripts' units ([`is_unit`]): what the filter matches, its chips are drawn
+/// from, and the binder's and the timeline's counts count.
+pub fn units(view: &BinderView) -> BTreeSet<&str> {
+    let mut children: BTreeMap<&str, Vec<&MsNode>> = BTreeMap::new();
+    for node in &view.ms_nodes {
+        if let Some(parent) = node.parent.as_deref() {
+            children.entry(parent).or_default().push(node);
+        }
+    }
+    view.ms_nodes.iter().filter(|n| is_unit(n, &children)).map(|n| n.id.as_str()).collect()
+}
+
 /// `filter` applied to `view`'s manuscripts (§5): a unit ([`is_unit`]) that matches is
 /// shown; its ancestors stay, dimmed, so a match has somewhere to hang; the rest is
 /// hidden. A node without a card (a chapter-local note) is never a match. Terms whose
@@ -635,8 +664,7 @@ pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
             children.entry(parent).or_default().push(node);
         }
     }
-    let units: BTreeSet<&str> =
-        view.ms_nodes.iter().filter(|n| is_unit(n, &children)).map(|n| n.id.as_str()).collect();
+    let units = units(view);
     let mut roles: BTreeSet<&str> = BTreeSet::new();
     for node in view.ms_nodes.iter().filter(|n| units.contains(n.id.as_str())) {
         let hit = !active || matches(&node.id);
@@ -647,11 +675,18 @@ pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
             continue;
         }
         out.total += 1;
-        out.total_bodies.extend(node.body.clone());
         roles.insert(node.role.as_deref().unwrap_or(""));
         if hit {
             out.matched += 1;
             out.matched_bodies.extend(node.body.clone());
+        }
+    }
+    // The words the filter is out of: the manuscripts' included words, as their rows
+    // count them with no filter (a container's own text, a chapter's opening before its
+    // scenes, too), so a book whose text sits in its chapters never reads "0 of 0".
+    for root in view.ms_nodes.iter().filter(|n| n.parent.is_none()) {
+        if let Some(row) = view.row(&root.id) {
+            out.total_bodies.extend(row.counted.iter().cloned());
         }
     }
     out.noun = match roles.len() {
@@ -689,11 +724,10 @@ pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
     }
     // The timeline's ticks: a manuscript's units that match (a container is never a
     // match there either), and every cut scene that does.
-    let in_ms: BTreeSet<&str> = view.ms_nodes.iter().map(|n| n.id.as_str()).collect();
     out.scenes = view
         .scenes
         .iter()
-        .filter(|s| !active || ((units.contains(s.id.as_str()) || !in_ms.contains(s.id.as_str())) && matches(&s.id)))
+        .filter(|s| !active || (s.unit && matches(&s.id)))
         .map(|s| s.id.clone())
         .collect();
     out

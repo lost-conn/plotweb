@@ -303,9 +303,8 @@ fn status(state: BookState, store: AppStore) -> String {
     if l.crowded > 0 {
         parts.push(format!("{} sharing a row", plural(l.crowded, "caption", "captions")));
     }
-    let drawn = l.scene_ticks.len() + l.scene_more.iter().map(|m| m.scenes.len()).sum::<usize>();
-    if drawn > 0 {
-        parts.push(plural(drawn, "scene", "scenes"));
+    if l.scenes_drawn > 0 {
+        parts.push(plural(l.scenes_drawn, "scene", "scenes"));
     }
     if l.scenes_undated > 0 {
         parts.push(format!(

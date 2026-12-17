@@ -56,6 +56,10 @@ pub struct SceneLine {
     /// The POV note's title.
     pub pov: Option<String>,
     pub status: Option<StatusView>,
+    /// It is one of the units the manuscript filter matches and the counts count
+    /// ([`crate::binder_model::units`]): a scene, not a chapter holding scenes. A
+    /// container keeps its own tick on the timeline but is never counted (P8d).
+    pub unit: bool,
 }
 
 impl SceneLine {
@@ -203,6 +207,8 @@ pub fn scene_lines(tree: &Tree, labels: &BTreeMap<String, String>, statuses: &[S
             relative: record.facets.relative.clone(),
             pov: record.card.pov.as_ref().map(|p| target_name(tree, p.as_str())),
             status: record.card.status.as_deref().map(|k| status_view(statuses, k)),
+            // Set by `binder_model::build`, which knows the units.
+            unit: true,
         });
     };
     for root in tree.manuscripts() {

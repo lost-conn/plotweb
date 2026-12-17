@@ -273,6 +273,67 @@ fn a_nested_book_counts_its_scenes_at_any_depth() {
     let r = rows(&p, &filter(&[(status("draft"), ChipState::Without)]));
     assert_eq!(r.count_text(), "1 of 4 scenes", "\"without\" does not make containers matches");
     assert!(!r.scenes.contains("c1") && !r.scenes.contains("p1"), "nor do they tick on the timeline");
+    // The timeline counts what the binder counts: the scene lines know which are units.
+    let view = build("b", &p);
+    let mut units: Vec<&str> = view.scenes.iter().filter(|s| s.unit).map(|s| s.id.as_str()).collect();
+    units.sort();
+    assert_eq!(units, ["s1", "s2", "s3", "s5"]);
+    assert!(view.scenes.iter().any(|s| s.id == "c1" && !s.unit), "a chapter is still a scene line (its tick)");
+}
+
+/// A cut chapter holding cut scenes is a container too: the timeline counts its scenes.
+#[test]
+fn a_cut_chapter_holding_scenes_is_not_a_unit() {
+    let (mut p, _) = book();
+    apply(&mut p, |p| binder::create(p, "s9", "S9", "c4", 0, NewNode::Section)).unwrap();
+    apply(&mut p, |p| binder::set_role(p, "s9", Some("Scene"))).unwrap();
+    let view = build("b", &p);
+    let unit = |id: &str| view.scenes.iter().find(|s| s.id == id).map(|s| s.unit);
+    assert_eq!((unit("c4"), unit("s9")), (Some(false), Some(true)));
+}
+
+/// Chips come from units only: a status or POV only a container holds could match
+/// nothing, so it is not offered.
+#[test]
+fn a_status_or_pov_only_a_container_holds_offers_no_chip() {
+    let (mut p, _) = book();
+    // Tamsin is s2's POV; take it off there and give it to chapter c1, with a status
+    // that is then removed from the list (so c1 alone holds the stray key).
+    let patch = CardPatch { pov: Some(None), ..CardPatch::default() };
+    apply(&mut p, |p| card::set(p, "s2", patch)).unwrap();
+    let mut list = p.statuses();
+    list.push(plotweb_common::tree::cards::Status { key: "outline".into(), label: "Outline".into() });
+    apply(&mut p, |p| card::set_statuses(p, &list)).unwrap();
+    let patch = CardPatch { status: Some(Some("outline".into())), pov: Some(Some("tamsin".into())), ..CardPatch::default() };
+    apply(&mut p, |p| card::set(p, "c1", patch)).unwrap();
+    list.pop();
+    apply(&mut p, |p| card::set_statuses(p, &list)).unwrap();
+    let chips: Vec<String> = scene_chips(&build("b", &p)).iter().map(ChipTerm::key).collect();
+    assert!(!chips.iter().any(|k| k.contains("outline")), "{chips:?}");
+    assert!(!chips.iter().any(|k| k.contains("tamsin")), "{chips:?}");
+    assert!(chips.iter().any(|k| k.contains("ines")), "a unit's POV is still offered: {chips:?}");
+    // And a filter left on such a term is not applied (it narrows by nothing offered).
+    let r = rows(&p, &filter(&[(status("outline"), ChipState::Must)]));
+    assert!(!r.active);
+}
+
+/// The words a filter is out of are the manuscript's included words, as its row counts
+/// them unfiltered: a book whose text sits in its chapters' bodies never reads "0 of 0".
+#[test]
+fn the_word_total_is_the_manuscripts_included_words() {
+    let (p, m) = book();
+    let view = build("b", &p);
+    let r = filter_rows(&view, &filter(&[(status("draft"), ChipState::Must)]));
+    let mut total = r.total_bodies.clone();
+    total.sort();
+    let mut counted = view.row(&m).unwrap().counted.clone();
+    counted.sort();
+    assert_eq!(total, counted, "the root row's included bodies");
+    assert!(total.contains(&"chapter:c1".to_string()), "a chapter's own text counts: {total:?}");
+    assert!(!total.contains(&"node:s4".to_string()), "an excluded scene's does not");
+    // Text only in the chapters: the scenes are empty.
+    let counts: HashMap<String, u64> = [("chapter:c1".to_string(), 9)].into();
+    assert_eq!((words_of(&r.matched_bodies, &counts), words_of(&r.total_bodies, &counts)), (0, 9));
 }
 
 #[test]

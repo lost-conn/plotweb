@@ -374,6 +374,10 @@ pub struct Layout {
     /// Where the rule above the lanes goes (under the ribbon, or under the Manuscripts
     /// zone), when both it and the lanes are drawn.
     pub lanes_rule_y: Option<f32>,
+    /// The scenes drawn (ticks and **+N** lists), counted aloud. Every count here counts
+    /// units only ([`SceneLine::unit`]): a chapter holding scenes keeps its own tick but
+    /// is never counted as a scene (P8d).
+    pub scenes_drawn: usize,
     /// Scenes that would be drawn but have no *When* (or one placed against nothing
     /// drawn): counted aloud, as undated notes are.
     pub scenes_undated: usize,
@@ -1144,22 +1148,28 @@ pub fn layout(input: &Input) -> Layout {
 
     // Scenes on the axis: those the zone shows, placed; the others counted.
     let mut placed_scenes: Vec<(&SceneLine, ScenePlacing)> = Vec::new();
+    let mut scenes_drawn = 0;
     let mut scenes_undated = 0;
     let mut scenes_hidden = 0;
     let mut scenes_filtered = 0;
     for sc in scenes {
         let placing = place_scene(sc, scenes, calendar, &rib);
+        // Only a unit is counted; a container is drawn (or not) all the same.
+        let unit = usize::from(sc.unit);
         if scene_input.filtered_out(&sc.id) {
             // Counted as filtered only if the zone would show it otherwise (dated or
             // not): one the zone hides anyway (excluded or cut, with those off) is not
             // counted at all, as before the filter.
-            scenes_filtered += usize::from(scene_shown(sc, unread));
+            scenes_filtered += unit * usize::from(scene_shown(sc, unread));
             continue;
         }
         match (scene_shown(sc, unread), placing) {
-            (true, Some(p)) => placed_scenes.push((sc, p)),
-            (true, None) => scenes_undated += 1,
-            (false, Some(_)) => scenes_hidden += 1,
+            (true, Some(p)) => {
+                scenes_drawn += unit;
+                placed_scenes.push((sc, p));
+            }
+            (true, None) => scenes_undated += unit,
+            (false, Some(_)) => scenes_hidden += unit,
             (false, None) => {}
         }
     }
@@ -1712,6 +1722,7 @@ pub fn layout(input: &Input) -> Layout {
         scene_ticks,
         ms_zone,
         lanes_rule_y,
+        scenes_drawn,
         scenes_undated,
         scenes_hidden,
         scenes_filtered,
@@ -2453,6 +2464,7 @@ mod tests {
             relative: None,
             pov: None,
             status: None,
+            unit: true,
         }
     }
 
@@ -2800,5 +2812,39 @@ mod tests {
         let l = run(true);
         assert_eq!(l.scenes_filtered, 3);
         assert!(ticks_on(&l, None).is_empty());
+    }
+
+    /// A chapter holding scenes has a card (a role), so it is a scene line; it keeps its
+    /// own tick, but the status line counts scenes: it is never "a scene", "a scene with
+    /// no date" or "filtered out" (P8d).
+    #[test]
+    fn a_container_is_drawn_but_never_counted() {
+        let container = |id: &str, span| SceneLine { unit: false, ..scene(id, Some("m1"), Place::Included, span) };
+        let scenes = vec![
+            container("dawn-ch", Some(year(1206))),
+            container("noon-ch", None),
+            scene("gulls", Some("m1"), Place::Included, Some(year(1206))),
+            scene("tide", Some("m1"), Place::Included, None),
+            scene("ember", Some("m1"), Place::Included, Some(year(1210))),
+        ];
+        let l = with_scenes(&[], &scenes, false);
+        assert_eq!(ticks_on(&l, Some("m1")), ["dawn-ch", "gulls", "ember"], "the chapter's own tick stays");
+        assert_eq!((l.scenes_drawn, l.scenes_undated), (2, 1), "gulls and ember drawn; tide has no date");
+        let only: std::collections::BTreeSet<String> = ["gulls".to_string()].into();
+        let cal = Calendar::default();
+        let ms = mss();
+        let l = layout(&Input {
+            notes: &[],
+            filter: &Filter::default(),
+            calendar: &cal,
+            order: LaneOrder::FirstAppearance,
+            selected: None,
+            rule: SpanRule::Fit,
+            ribbon: true,
+            lanes: true,
+            scenes: SceneInput { scenes: &scenes, manuscripts: &ms, unread: false, only: Some(&only) },
+        });
+        assert_eq!(ticks_on(&l, Some("m1")), ["gulls"], "a container never matches, so a filter hides it");
+        assert_eq!((l.scenes_drawn, l.scenes_undated, l.scenes_filtered), (1, 0, 2), "tide and ember, not the chapters");
     }
 }

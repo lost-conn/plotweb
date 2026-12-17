@@ -322,7 +322,7 @@ fn status_rows(store: AppStore) -> Vec<StatusRow> {
 
 /// A key scenes hold that the list no longer has: the key, how many hold it, and
 /// **Add back**.
-fn render_stray(__scope: &mut RenderScope, state: BookState, store: AppStore, key: String, n: usize) -> NodeHandle {
+fn render_stray(__scope: &mut RenderScope, state: BookState, _store: AppStore, key: String, n: usize) -> NodeHandle {
     let aria = format!("Add {key} back to the list");
     let shown = key.clone();
     let add = move || {

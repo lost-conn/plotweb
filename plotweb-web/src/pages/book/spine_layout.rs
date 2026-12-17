@@ -486,19 +486,21 @@ fn with_scenes(
     // tick ("before" it), +1 below.
     let mut placed: Vec<(i64, i8, usize, SceneEntry)> = Vec::new();
     for (order, sc) in scenes.scenes.iter().enumerate() {
+        // Only a unit is counted (a chapter holding scenes is drawn, never counted).
+        let unit = usize::from(sc.unit);
         if scenes.filtered_out(&sc.id) {
-            filtered += usize::from(tl::scene_shown(sc, scenes.unread));
+            filtered += unit * usize::from(tl::scene_shown(sc, scenes.unread));
             continue;
         }
         let placing = tl::place_scene(sc, scenes.scenes, calendar, rib);
         let p = match (tl::scene_shown(sc, scenes.unread), placing) {
             (true, Some(p)) => p,
             (true, None) => {
-                undated += 1;
+                undated += unit;
                 continue;
             }
             (false, Some(_)) => {
-                hidden += 1;
+                hidden += unit;
                 continue;
             }
             (false, None) => continue,
@@ -833,6 +835,7 @@ mod tests {
             relative: None,
             pov: None,
             status: None,
+            unit: true,
         }
     }
 
@@ -891,6 +894,32 @@ mod tests {
         let ids: Vec<String> = card_ids(&spine).into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec!["scene:noon"]);
         assert_eq!((spine.scenes_filtered, spine.scenes_undated), (2, 0));
+    }
+
+    #[test]
+    fn a_container_on_the_spine_is_never_counted() {
+        let container = |id: &str, span| crate::scenes_model::SceneLine { unit: false, ..scene(id, Some("m1"), Place::Included, span) };
+        let scenes = vec![
+            container("one", Some(at(1206))),
+            container("two", None),
+            scene("gulls", Some("m1"), Place::Included, Some(at(1206))),
+            scene("tide", Some("m1"), Place::Included, None),
+        ];
+        let spine = with(&[], &scenes, false);
+        let ids: Vec<String> = card_ids(&spine).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["scene:one", "scene:gulls"], "the chapter's own entry stays");
+        assert_eq!(spine.scenes_undated, 1, "tide, not the chapter with no date");
+        let only: std::collections::BTreeSet<String> = ["gulls".to_string()].into();
+        let ms = vec![("m1".to_string(), "The Salt Road".to_string())];
+        let spine = layout(&SpineInput {
+            notes: &[],
+            filter: &Filter::default(),
+            calendar: &cal(),
+            selected: None,
+            rule: SpanRule::Fit,
+            scenes: SceneInput { scenes: &scenes, manuscripts: &ms, unread: false, only: Some(&only) },
+        });
+        assert_eq!((spine.scenes_filtered, spine.scenes_undated), (1, 0), "tide only");
     }
 
     #[test]
