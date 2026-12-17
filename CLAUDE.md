@@ -113,8 +113,11 @@ rule is `notes_filter::ChipFilter<T: ChipTerm>`; the scene filter is `binder_mod
 on this device only). `binder_model::filter_rows` (pure, over `BinderView.ms_nodes`; once per
 write or filter change, the memo in `pages/book/ms_filter.rs`) matches and counts only the
 manuscript's **units** (`is_unit`: included leaves with a card, so scenes in a nested book and
-chapters in a flat one; parts and chapters holding scenes are only ever dimmed ancestors), and
-the header reads "12 of 48 scenes · X of Y words" over the units' own bodies; under a filter the
+chapters in a flat one; parts and chapters holding scenes are only ever dimmed ancestors; the
+chips come from units only), and the header reads "12 of 48 scenes · X of Y words" (X the
+matching units' own bodies, Y the manuscripts' included words, as the root rows count them);
+the timeline's and spine's counts are of units too (`SceneLine.unit`: a container keeps its
+own tick but is never counted); under a filter the
 binder shows collapsed rows' children (`BinderView.open_rows`, display only, the notes filter
 too); the manuscript view's outline (`filter_outline`), the timeline and the spine
 (`SceneInput.only`, the rest counted) follow it. While it is on a drop among the manuscript's
