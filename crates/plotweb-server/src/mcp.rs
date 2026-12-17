@@ -1126,19 +1126,20 @@ impl PlotwebMcp {
             .max_results
             .map(|n| (n as usize).clamp(1, SEARCH_MAX_RESULTS))
             .unwrap_or(SEARCH_MAX_RESULTS);
-        // Every manuscript unless one is named (P9a). With several, a hit names its
-        // manuscript; a one-manuscript project answers exactly as before.
+        // Every manuscript unless one is named (P9a). Searching several, a hit names
+        // its manuscript; one manuscript (named, or the only one) answers as before.
         let mut manuscripts = match self.every_manuscript(&p.book_id).await {
             Ok(m) => m,
             Err(e) => return Ok(e),
         };
-        let several = manuscripts.len() > 1;
         if let Some(named) = p.manuscript_id.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             manuscripts.retain(|m| m.id == named);
             if manuscripts.is_empty() {
                 return Ok(tool_error(MANUSCRIPT_NOT_FOUND));
             }
         }
+        // Hits name their manuscript only when they can come from several.
+        let several = manuscripts.len() > 1;
 
         let mut results = Vec::new();
         let mut total = 0usize;

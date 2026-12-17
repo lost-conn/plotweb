@@ -85,7 +85,7 @@ test("a new project is a one-manuscript card and opens straight into its manuscr
   await expect(c.locator(".bk-mss")).toHaveCount(0);
 
   const book = await serverBook(page.request, id);
-  expect(book.manuscripts).toEqual([{ id, title: "Ashfall", word_count: 5 }]);
+  expect(book.manuscripts).toEqual([{ id, title: "Ashfall", word_count: 5, chapter_count: 1 }]);
   expect(book.note_count).toBe(1);
 
   // The "New project" tile and dialog.
@@ -135,7 +135,7 @@ test("a project-backed project's card reads exactly as its book card did", async
     await page.goto("/");
     await expect(card(page, "Flagged").locator(".bk-meta-stats")).toBeVisible();
     expect(await lines()).toEqual(before);
-    expect((await serverBook(page.request, id)).manuscripts).toEqual([{ id, title: "Flagged", word_count: 3 }]);
+    expect((await serverBook(page.request, id)).manuscripts).toEqual([{ id, title: "Flagged", word_count: 3, chapter_count: 1 }]);
 
     await card(page, "Flagged").locator(".bk-jacket").click();
     await expectProjectOpen(page, id, "Flagged");

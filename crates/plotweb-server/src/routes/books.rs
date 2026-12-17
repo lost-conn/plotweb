@@ -63,7 +63,7 @@ pub async fn list(
                     calendar: data.calendar,
                     span_rule: data.span_rule,
                     model: StructureModel::Book,
-                    manuscripts: one_manuscript(&id, &data.title, word_count),
+                    manuscripts: one_manuscript(&id, &data.title, word_count, data.chapter_order.len()),
                     note_count: git_note_count(&state, &id).await,
                     binder: None,
                     id,
@@ -200,7 +200,7 @@ pub async fn create(
     let cut_over = state.cutover.is_cut_over(&id);
     let model = crate::projects::model_of(&state, &id);
     // A new project is one manuscript (the book's id is its root's), empty, no notes.
-    let manuscripts = one_manuscript(&id, &req.title, 0);
+    let manuscripts = one_manuscript(&id, &req.title, 0, 0);
     let binder = state.is_binder_book(&id).then_some(true);
     let book = Book {
         id,
@@ -260,7 +260,7 @@ pub async fn get(
             // No canonical structure (not cut over, or none written yet): git's.
             let book = Book {
                 id: id.clone(),
-                manuscripts: one_manuscript(&id, &data.title, word_count),
+                manuscripts: one_manuscript(&id, &data.title, word_count, data.chapter_order.len()),
                 note_count: git_note_count(&state, &id).await,
                 title: data.title,
                 description: data.description,
@@ -897,12 +897,12 @@ async fn git_note_count(state: &crate::AppState, id: &str) -> Option<u64> {
 }
 
 /// A book with no tree (git's, before cutover) as the one manuscript it is.
-fn one_manuscript(id: &str, title: &str, word_count: u64) -> Option<Vec<ManuscriptSummary>> {
+fn one_manuscript(id: &str, title: &str, word_count: u64, chapters: usize) -> Option<Vec<ManuscriptSummary>> {
     Some(vec![ManuscriptSummary {
         id: id.to_string(),
         title: title.to_string(),
         word_count,
-        chapter_count: None,
+        chapter_count: Some(chapters as u64),
     }])
 }
 
