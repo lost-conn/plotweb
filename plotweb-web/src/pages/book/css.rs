@@ -1532,12 +1532,12 @@ pub(super) const NOTES_CSS: &str = r#"
     outline: 2px solid var(--rinch-color-teal-6);
     border-radius: 8px;
 }
+.tl-more-backdrop { position: fixed; inset: 0; z-index: 19; }
 .tl-more-list {
     position: absolute;
     z-index: 20;
     min-width: 200px;
     max-width: 320px;
-    max-height: 260px;
     overflow-y: auto;
     background: var(--rinch-color-body);
     border: 1px solid var(--rinch-color-border);

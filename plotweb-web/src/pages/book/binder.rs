@@ -277,9 +277,9 @@ fn drop_now(state: BookState, store: AppStore) {
 
 /// Whether a drop on `target` would be shown (into itself shows nothing, and nor does a
 /// row of the manuscript while the filter is on: the drop is refused).
-fn highlight(state: BookState, target: &Target) -> bool {
+fn highlight(state: BookState, store: AppStore, target: &Target) -> bool {
     let Some(dragged) = state.binder_drag.get() else { return false };
-    let filtering = state.ms_filter.with(|f| !f.is_empty());
+    let filtering = super::ms_filter::active(state, store);
     crate::local_book::with_open_project(&bid(state), |p| {
         let plan = binder_model::plan_drop_filtered(&p.tree(), &dragged, target, filtering);
         !matches!(plan, Err(NoDrop(None))) && !(filtering && plan == Err(NoDrop(Some(binder_model::FILTER_DRAG))))
@@ -287,7 +287,7 @@ fn highlight(state: BookState, target: &Target) -> bool {
     .unwrap_or(false)
 }
 
-fn row_class(state: BookState, row: &BinderRow) -> String {
+fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
     let mut cls = String::from("brow-wrap");
     if row.opens == Opens::Manuscript {
         cls.push_str(" ms");
@@ -311,7 +311,7 @@ fn row_class(state: BookState, row: &BinderRow) -> String {
     }
     if let Some(Target::Row(id, zone)) = state.binder_drop.get()
         && id == row.id
-        && highlight(state, &Target::Row(id.clone(), zone))
+        && highlight(state, store, &Target::Row(id.clone(), zone))
     {
         cls.push_str(match zone {
             Zone::Before => " db",
@@ -379,7 +379,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
     let title_text = if row.title.is_empty() { "Untitled".to_string() } else { row.title.clone() };
     rsx! {
         div {
-            class: {move || row_class(state, &row_sig.get())},
+            class: {move || row_class(state, store, &row_sig.get())},
             style: {format!("--ind: {indent}px;")},
             data-id: {id.clone()},
 
@@ -670,14 +670,24 @@ fn rows_in(store: AppStore, pick: impl Fn(&Area) -> bool) -> Vec<BinderRow> {
         .unwrap_or_default()
 }
 
+/// The rows of `pick`'s area as if nothing were collapsed: what a filter narrows, so a
+/// match under a collapsed row shows (and the collapse state is left as it is).
+fn open_rows_in(store: AppStore, pick: impl Fn(&Area) -> bool) -> Vec<BinderRow> {
+    store
+        .binder
+        .get()
+        .map(|v| v.open_rows.into_iter().filter(|r| pick(&r.area)).collect())
+        .unwrap_or_default()
+}
+
 /// The notes rows the notes filter keeps (Q6: notes only), and whether a row is only the
 /// way to a match (drawn faint).
 fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
-    let rows = rows_in(store, |a| *a == Area::Notes);
     let filter = state.notes_filter.get();
     if filter.is_empty() {
-        return rows.into_iter().map(|r| (r, false)).collect();
+        return rows_in(store, |a| *a == Area::Notes).into_iter().map(|r| (r, false)).collect();
     }
+    let rows = open_rows_in(store, |a| *a == Area::Notes);
     let tree = store.note_tree.get().unwrap_or(plotweb_common::NoteTree {
         root_order: Vec::new(),
         children: Default::default(),
@@ -697,8 +707,11 @@ fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
 /// the way to a match (drawn faint). Read from the filter's memo: nothing is worked out
 /// per row.
 fn filtered_manuscript(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
-    let rows = rows_in(store, |a| matches!(a, Area::Manuscript(_)));
     let shown = super::ms_filter::current(state, store);
+    if !shown.active {
+        return rows_in(store, |a| matches!(a, Area::Manuscript(_))).into_iter().map(|r| (r, false)).collect();
+    }
+    let rows = open_rows_in(store, |a| matches!(a, Area::Manuscript(_)));
     rows.into_iter()
         .filter(|r| shown.is_shown(&r.id))
         .map(|r| {
@@ -717,14 +730,14 @@ fn row_key(row: &BinderRow) -> String {
 /// The binder: Manuscript, Notes (with the notes filter, Q6) and Trash sections.
 pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let notes_drop = move || {
-        if state.binder_drop.get() == Some(Target::NotesHeader) && highlight(state, &Target::NotesHeader) {
+        if state.binder_drop.get() == Some(Target::NotesHeader) && highlight(state, store, &Target::NotesHeader) {
             "bsec di"
         } else {
             "bsec"
         }
     };
     let trash_drop = move || {
-        if state.binder_drop.get() == Some(Target::TrashHeader) && highlight(state, &Target::TrashHeader) {
+        if state.binder_drop.get() == Some(Target::TrashHeader) && highlight(state, store, &Target::TrashHeader) {
             "bsec trash di"
         } else {
             "bsec trash"
@@ -764,7 +777,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                         {render_row(__scope, state, store, item.0.clone())}
                     }
                 }
-                if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched == 0 {
+                if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched_shown == 0 {
                     div { class: "bempty", id: "ms-filter-empty", "Nothing in the manuscript matches the filter." }
                 }
             }

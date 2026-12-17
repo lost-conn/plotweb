@@ -86,7 +86,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
     };
     // The outline (P8b, §1.2): headings for what holds others, cards for the rest.
     // Under the manuscript filter (P8d, §5): matches, and the headings on their way.
-    let outline = move || {
+    let outline = Memo::new(move || {
         let Some(root) = store.binder.with(|v| v.as_ref().and_then(|v| v.manuscripts.first().map(|(m, _)| m.clone())))
         else {
             return Vec::new();
@@ -95,7 +95,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         crate::local_book::with_open_project(&state.bid_signal.get(), |p| binder_model::outline(p, &root))
             .map(|items| binder_model::filter_outline(items, &rows))
             .unwrap_or_default()
-    };
+    });
     let filtering = move || super::super::ms_filter::active(state, store);
     let beyond = move || store.binder.get().is_some_and(|v| v.rows.iter().any(|r| r.beyond_stack));
     rsx! {
@@ -212,15 +212,15 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                             }
                         }
                     }
-                    for item in outline() {
+                    for item in outline.get() {
                         div { key: format!("{item:?}"), class: "mv-item",
                             {render_item(__scope, state, store, item.clone())}
                         }
                     }
-                    if outline().is_empty() && !filtering() {
+                    if outline.get().is_empty() && !filtering() {
                         div { class: "bempty", "Nothing here yet: add a chapter with the + beside Manuscript." }
                     }
-                    if outline().is_empty() && filtering() {
+                    if outline.get().is_empty() && filtering() {
                         div { class: "bempty", "Nothing in the manuscript matches the filter." }
                     }
                 }
@@ -253,7 +253,8 @@ fn add_status(state: BookState, store: AppStore) {
     if label.trim().is_empty() {
         return;
     }
-    edit_statuses(state, store, model::ListEdit::Add { label });
+    let held = store.binder.with(|b| b.as_ref().map(model::held_keys).unwrap_or_default());
+    edit_statuses(state, store, model::ListEdit::Add { label, held });
     state.status_new_text.set(String::new());
 }
 
@@ -266,6 +267,17 @@ struct StatusRow {
     uses: usize,
     first: bool,
     last: bool,
+}
+
+/// The list's keys, in order: what the editor's rows are keyed by, so a row (and the
+/// label being typed in it) outlives every change but its own removal.
+fn status_keys(store: AppStore) -> Vec<String> {
+    store.binder.with(|b| b.as_ref().map(|v| v.statuses.iter().map(|s| s.key.clone()).collect()).unwrap_or_default())
+}
+
+/// Status `key`'s row now (`None` once it has left the list).
+fn status_row(store: AppStore, key: &str) -> Option<StatusRow> {
+    status_rows(store).into_iter().find(|r| r.key == key)
 }
 
 fn status_rows(store: AppStore) -> Vec<StatusRow> {
@@ -328,7 +340,7 @@ fn scenes_phrase(n: usize) -> String {
 /// (scenes hold the key); a removed status shows its key on the scenes that keep it.
 fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let BookState { status_new_text, status_error, .. } = state;
-    let strays = move || stray_rows(store);
+    let strays = Memo::new(move || stray_rows(store));
     rsx! {
         div { class: "mv-section", id: "status-list",
             div { class: "mv-label", "Statuses" }
@@ -336,9 +348,9 @@ fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore)
                 "How far along a scene is. Its colour is its place in the list: the first dim, the last teal. Renaming one renames it on every scene; a scene whose status you remove keeps it, shown as its key, until you give it another."
             }
             ul { class: "mv-statuses", aria-label: "Statuses, in order",
-                for row in status_rows(store) {
-                    li { key: format!("{row:?}"), class: "mv-status",
-                        {render_status_row(__scope, state, store, row.clone())}
+                for key in status_keys(store) {
+                    li { key: key.clone(), class: "mv-status",
+                        {render_status_row(__scope, state, store, key.clone())}
                     }
                 }
             }
@@ -361,10 +373,10 @@ fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore)
                 }
                 Button { size: "xs", variant: "light", onclick: move || add_status(state, store), "Add status" }
             }
-            if !strays().is_empty() {
+            if !strays.get().is_empty() {
                 div { class: "mv-strays", id: "status-strays",
                     span { class: "mv-help", "On scenes, not in the list:" }
-                    for stray in stray_rows(store) {
+                    for stray in strays.get() {
                         span { key: format!("{}|{}", stray.0, stray.1), class: "mv-stray",
                             {render_stray(__scope, state, store, stray.0.clone(), stray.1)}
                         }
@@ -378,40 +390,48 @@ fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore)
     }
 }
 
-/// One status: its colour, its label (an input: Enter or leaving it renames), how many
-/// scenes hold it, and ↑ ↓ ✕, each a button with its own name.
-fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row: StatusRow) -> NodeHandle {
-    let draft = Signal::new(row.label.clone());
-    let key = row.key.clone();
+/// One status: its colour, its label (an input: Enter or leaving it renames, Escape or
+/// an empty name puts the saved one back), how many scenes hold it, and ↑ ↓ ✕, each a
+/// button with its own name. Keyed by the status's key, and everything it shows is read
+/// from the list as it is now, so a sync (a count, a name, a place) updates it in place:
+/// the input being typed in, and a button about to be clicked, are never rebuilt.
+fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStore, key: String) -> NodeHandle {
+    let draft = Signal::new(String::new());
+    let editing = Signal::new(false);
+    let saved = |store: AppStore, key: &str| status_row(store, key).map(|r| r.label).unwrap_or_default();
     let rename = {
         let key = key.clone();
         move || {
-            edit_statuses(state, store, model::ListEdit::Rename { key: key.clone(), label: draft.get() });
+            if editing.get() {
+                editing.set(false);
+                edit_statuses(state, store, model::ListEdit::Rename { key: key.clone(), label: draft.get() });
+            }
         }
     };
     let rename_enter = rename.clone();
     let (k_up, k_down, k_rm) = (key.clone(), key.clone(), key.clone());
-    let label = row.label.clone();
-    let (aria_name, aria_up, aria_down, aria_rm) = (
-        format!("Name of the status {label}"),
-        format!("Move {label} up"),
-        format!("Move {label} down"),
-        format!("Remove {label}"),
-    );
-    let shown_key = (row.key != row.label).then(|| row.key.clone());
-    let dot = format!("bdot {}", row.tone);
+    // The key as a (Copy) signal, for the closures that read the row as it is now.
+    let k = Signal::new(key.clone());
+    let shown_key = key.clone();
     rsx! {
         div { class: "mv-status-row", data-key: {key.clone()},
-            span { class: {dot.clone()}, aria-hidden: "true" }
+            span { class: {move || format!("bdot {}", status_row(store, &k.get()).map_or("s-unknown", |r| r.tone))}, aria-hidden: "true" }
             input {
                 class: "mv-input mv-status-label",
-                aria-label: {aria_name.clone()},
+                aria-label: {move || format!("Name of the status {}", saved(store, &k.get()))},
                 maxlength: "80",
-                value: {move || draft.get()},
-                oninput: move |v: String| draft.set(v),
+                value: {move || if editing.get() { draft.get() } else { saved(store, &k.get()) }},
+                oninput: move |v: String| {
+                    draft.set(v);
+                    editing.set(true);
+                },
                 onkeydown: move |e: &rinch::prelude::KeyEventData| {
                     if e.key == "Enter" {
                         rename_enter();
+                        return true;
+                    }
+                    if e.key == "Escape" && editing.get() {
+                        editing.set(false);
                         return true;
                     }
                     false
@@ -419,30 +439,30 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                 onblur: move || rename(),
             }
             span { class: "mv-status-meta",
-                if let Some(k) = shown_key.clone() {
-                    code { class: "mv-status-key", title: "The key scenes store", {k} }
+                if status_row(store, &k.get()).is_some_and(|r| r.label != r.key) {
+                    code { class: "mv-status-key", title: "The key scenes store", {shown_key.clone()} }
                 }
-                span { class: "mv-help mv-status-uses", {scenes_phrase(row.uses)} }
+                span { class: "mv-help mv-status-uses", {move || scenes_phrase(status_row(store, &k.get()).map_or(0, |r| r.uses))} }
             }
             button {
                 class: "mv-icon-btn",
-                aria-label: {aria_up.clone()},
+                aria-label: {move || format!("Move {} up", saved(store, &k.get()))},
                 title: "Move up",
-                disabled: row.first,
+                disabled: {move || status_row(store, &k.get()).is_none_or(|r| r.first)},
                 onclick: move || edit_statuses(state, store, model::ListEdit::Move { key: k_up.clone(), by: -1 }),
                 "\u{2191}"
             }
             button {
                 class: "mv-icon-btn",
-                aria-label: {aria_down.clone()},
+                aria-label: {move || format!("Move {} down", saved(store, &k.get()))},
                 title: "Move down",
-                disabled: row.last,
+                disabled: {move || status_row(store, &k.get()).is_none_or(|r| r.last)},
                 onclick: move || edit_statuses(state, store, model::ListEdit::Move { key: k_down.clone(), by: 1 }),
                 "\u{2193}"
             }
             button {
                 class: "mv-icon-btn danger",
-                aria-label: {aria_rm.clone()},
+                aria-label: {move || format!("Remove {}", saved(store, &k.get()))},
                 title: "Remove",
                 onclick: move || edit_statuses(state, store, model::ListEdit::Remove { key: k_rm.clone() }),
                 "\u{2715}"

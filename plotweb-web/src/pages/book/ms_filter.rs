@@ -138,10 +138,7 @@ pub(super) fn header_counts(state: BookState, store: AppStore) -> String {
         return String::new();
     }
     let counts = store.word_counts.get();
-    let total = store
-        .binder
-        .with(|b| b.as_ref().map(|v| binder_model::words_of(&v.included_bodies, &counts)))
-        .unwrap_or(0);
+    let total = binder_model::words_of(&rows.total_bodies, &counts);
     let shown = binder_model::words_of(&rows.matched_bodies, &counts);
     format!(
         "{} \u{b7} {} of {} words",

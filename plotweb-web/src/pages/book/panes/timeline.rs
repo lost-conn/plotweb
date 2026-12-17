@@ -859,24 +859,14 @@ fn more_list(state: BookState, store: AppStore) -> Option<(tl::SceneMore, f32)> 
 
 fn more_list_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
     let h = height.max(1.0);
-    // Beside the pill on the side with room: under it in the drawing's upper half, over
-    // it in the lower (the "+N" is a row's last line, often at the drawing's foot, and the
-    // drawing clips what overflows it on the desktop); its left edge at the pill's, or its
-    // right edge past the middle.
-    let vertical = if m.y < h / 2.0 {
-        format!("top:{:.3}%;", (m.y + SCENE_LIST_GAP) / h * 100.0)
-    } else {
-        format!("bottom:{:.3}%;", (h - (m.y - SCENE_LIST_GAP)) / h * 100.0)
-    };
-    let side = if (m.x0 + m.x1) / 2.0 > tl::W / 2.0 {
-        format!("right:{:.3}%;", (tl::W - m.x1) / tl::W * 100.0)
-    } else {
-        format!("left:{:.3}%;", m.x0 / tl::W * 100.0)
-    };
-    let style = format!("{side} {vertical}");
+    let style = format!("{} {}", list_side(&m), list_vertical(m.y, h));
     let heading = m.spoken(&row_title(store, m.row.as_deref()));
     let n_scenes = m.scenes.len();
-    rsx! {
+    // A press anywhere outside closes it, as the binder's menu does: an invisible
+    // backdrop over the window, under the list.
+    let backdrop = rsx! { div { class: "tl-more-backdrop", onclick: move || state.timeline_more.set(None) } };
+    backdrop.set_attribute(rinch_core::events::BACKDROP_ATTRIBUTE, "");
+    let list = rsx! {
         div {
             class: "tl-more-list",
             id: "tl-more-list",
@@ -896,39 +886,87 @@ fn more_list_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
                     class: "tl-more-x",
                     aria-label: "Close the list",
                     onclick: move || close_more(state),
+                    // The keyboard stays in the list (a dialog): back from its first
+                    // control to its last scene.
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if e.key == "Tab" && e.shift {
+                            return super::super::scene_nav::focus_in_timeline(".tl-more-item[data-last]");
+                        }
+                        false
+                    },
                     "\u{2715}"
                 }
             }
             ul { class: "tl-more-items",
-                for s in m.scenes.clone() {
+                for (i, s) in m.scenes.clone().into_iter().enumerate() {
                     li { key: {s.0.clone()},
-                        {more_item_node(__scope, state, store, s.clone())}
+                        {more_item_node(__scope, state, store, s.clone(), i + 1 == n_scenes)}
                     }
                 }
             }
         }
+    };
+    rsx! {
+        Fragment {
+            {backdrop}
+            {list}
+        }
+    }
+}
+
+/// The list's left edge at its pill's, or its right edge at the pill's past the
+/// drawing's middle.
+fn list_side(m: &tl::SceneMore) -> String {
+    if (m.x0 + m.x1) / 2.0 > tl::W / 2.0 {
+        format!("right:{:.3}%;", (tl::W - m.x1) / tl::W * 100.0)
+    } else {
+        format!("left:{:.3}%;", m.x0 / tl::W * 100.0)
+    }
+}
+
+/// Where the list opens from a pill on line `y` of a drawing `h` high: on the side with
+/// more room (under the pill, or over it), held to that room so the drawing, which clips
+/// what overflows it on the desktop, never cuts it off (it scrolls instead).
+fn list_vertical(y: f32, h: f32) -> String {
+    let below = (h - (y + SCENE_LIST_GAP)).max(0.0);
+    let above = (y - SCENE_LIST_GAP).max(0.0);
+    if below >= above {
+        format!("top:{:.3}%; max-height:{:.3}%;", (y + SCENE_LIST_GAP) / h * 100.0, below / h * 100.0)
+    } else {
+        format!("bottom:{:.3}%; max-height:{:.3}%;", (h - (y - SCENE_LIST_GAP)) / h * 100.0, above / h * 100.0)
     }
 }
 
 /// How far under a **+N**'s line its list opens, in drawing units.
 const SCENE_LIST_GAP: f32 = 12.0;
 
-fn more_item_node(__scope: &mut RenderScope, state: BookState, store: AppStore, s: (String, String, String)) -> NodeHandle {
+fn more_item_node(__scope: &mut RenderScope, state: BookState, store: AppStore, s: (String, String, String), last: bool) -> NodeHandle {
     let (id, title, tip) = s;
     let open = move || {
         state.timeline_more.set(None);
         super::super::scene_nav::open_from_timeline(state, store, &id);
     };
     let aria = format!("Open scene: {tip}");
-    rsx! {
+    let item = rsx! {
         button {
             class: "tl-more-item",
             aria-label: {aria.clone()},
             title: {tip.clone()},
             onclick: open,
+            // The keyboard stays in the list: on from its last scene to its first control.
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if last && e.key == "Tab" && !e.shift {
+                    return super::super::scene_nav::focus_in_timeline(".tl-more-list .tl-more-x");
+                }
+                false
+            },
             {title.clone()}
         }
+    };
+    if last {
+        item.set_attribute("data-last", "");
     }
+    item
 }
 
 /// A manuscript row's band: opens the manuscript view.

@@ -1150,7 +1150,9 @@ pub fn layout(input: &Input) -> Layout {
     for sc in scenes {
         let placing = place_scene(sc, scenes, calendar, &rib);
         if scene_input.filtered_out(&sc.id) {
-            // Counted once, as filtered, whether or not it would be drawn otherwise.
+            // Counted as filtered only if the zone would show it otherwise (dated or
+            // not): one the zone hides anyway (excluded or cut, with those off) is not
+            // counted at all, as before the filter.
             scenes_filtered += usize::from(scene_shown(sc, unread));
             continue;
         }
