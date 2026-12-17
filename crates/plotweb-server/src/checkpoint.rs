@@ -1464,13 +1464,12 @@ async fn restore_decided(
             if Some(from.as_str()) == target.as_deref() {
                 return None;
             }
+            // Its title as readers see it (the project's for the primary, §2.3).
             let other = current.clone().select(Which::Named(from.as_str()));
             Some(TakenBack {
                 node: c.id.clone(),
                 title: current.view().title(&c.id).to_string(),
-                from_manuscript_title: other
-                    .map(|o| crate::manuscript::title_of(o.view(), &o.read.structure))
-                    .unwrap_or_default(),
+                from_manuscript_title: other.map(|o| o.read.title()).unwrap_or_default(),
                 from_manuscript: from.0,
             })
         })
