@@ -60,6 +60,9 @@ fn current(state: BookState, store: AppStore) -> sp::Spine {
     let selected = state.notes_selected.get();
     let unread = state.timeline_unread.get();
     let bid = state.bid_signal.get();
+    // The manuscript filter narrows the scenes too (P8d, §5).
+    let shown = super::super::ms_filter::current(state, store);
+    let only = shown.active.then_some(&shown.scenes);
     store.binder.with(|b| {
         let view = b.as_ref().filter(|v| v.book_id == bid);
         sp::layout(&sp::SpineInput {
@@ -72,6 +75,7 @@ fn current(state: BookState, store: AppStore) -> sp::Spine {
                 scenes: view.map_or(&[][..], |v| &v.scenes[..]),
                 manuscripts: view.map_or(&[][..], |v| &v.manuscript_titles[..]),
                 unread,
+                only,
             },
         })
     })
@@ -250,6 +254,9 @@ fn scenes_status(spine: &sp::Spine) -> String {
     }
     if spine.scenes_hidden > 0 {
         parts.push(format!("{} excluded or cut, hidden", spine.scenes_hidden));
+    }
+    if spine.scenes_filtered > 0 {
+        parts.push(format!("{} filtered out (manuscript filter)", spine.scenes_filtered));
     }
     parts.join(" \u{b7} ")
 }

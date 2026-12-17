@@ -97,6 +97,9 @@ fn compute(state: BookState, store: AppStore) -> Layout {
     let selected = state.notes_selected.get();
     let unread = state.timeline_unread.get();
     let bid = state.bid_signal.get();
+    // The manuscript filter narrows the Manuscripts zone too (P8d, §5).
+    let shown = super::super::ms_filter::current(state, store);
+    let only = shown.active.then_some(&shown.scenes);
     store.binder.with(|b| {
         let view = b.as_ref().filter(|v| v.book_id == bid);
         tl::layout(&tl::Input {
@@ -112,6 +115,7 @@ fn compute(state: BookState, store: AppStore) -> Layout {
                 scenes: view.map_or(&[][..], |v| &v.scenes[..]),
                 manuscripts: view.map_or(&[][..], |v| &v.manuscript_titles[..]),
                 unread,
+                only,
             },
         })
     })
@@ -299,8 +303,9 @@ fn status(state: BookState, store: AppStore) -> String {
     if l.crowded > 0 {
         parts.push(format!("{} sharing a row", plural(l.crowded, "caption", "captions")));
     }
-    if !l.scene_ticks.is_empty() {
-        parts.push(plural(l.scene_ticks.len(), "scene", "scenes"));
+    let drawn = l.scene_ticks.len() + l.scene_more.iter().map(|m| m.scenes.len()).sum::<usize>();
+    if drawn > 0 {
+        parts.push(plural(drawn, "scene", "scenes"));
     }
     if l.scenes_undated > 0 {
         parts.push(format!(
@@ -310,6 +315,9 @@ fn status(state: BookState, store: AppStore) -> String {
     }
     if l.scenes_hidden > 0 {
         parts.push(format!("{} excluded or cut, hidden", l.scenes_hidden));
+    }
+    if l.scenes_filtered > 0 {
+        parts.push(format!("{} filtered out (manuscript filter)", l.scenes_filtered));
     }
     parts.join(" \u{b7} ")
 }
@@ -741,6 +749,177 @@ fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
                 }
                 false
             },
+        }
+    }
+}
+
+// ── "+N": the scenes a row has no line for (P8d) ─────────────────────────────
+
+/// A **+N** pill in the drawing: an outlined pill and its count.
+fn more_node(__scope: &mut RenderScope, m: tl::SceneMore) -> NodeHandle {
+    let p = paint::MORE_PILL;
+    let class = format!("tl-more {}", tone_class(m.tone));
+    let label = m.label.clone();
+    let (x0, x1, y, lx) = (m.x0, m.x1, m.y, m.label_x());
+    rsx! {
+        g { class: {class.clone()},
+            rect {
+                class: "tl-more-pill",
+                fill: {p.fill}, stroke: {p.stroke}, stroke-width: {p.width},
+                x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: "16", rx: "8" }
+            text { class: "tl-more-label", x: {n(lx)}, y: {n(y + 4.0)}, {label.clone()} }
+        }
+    }
+}
+
+/// The title of the row a **+N** sits on, for its spoken name.
+fn row_title(store: AppStore, row: Option<&str>) -> String {
+    match row {
+        None => "Cut".to_string(),
+        Some(id) => store.binder.with(|b| {
+            b.as_ref()
+                .and_then(|v| v.manuscript_titles.iter().find(|(m, _)| m == id).map(|(_, t)| t.clone()))
+                .unwrap_or_default()
+        }),
+    }
+}
+
+/// Open or close the list behind a **+N**.
+fn toggle_more(state: BookState, key: &str) {
+    let open = state.timeline_more.get().as_deref() == Some(key);
+    state.timeline_more.set((!open).then(|| key.to_string()));
+    if !open {
+        // The keyboard goes to the list's first scene.
+        super::super::scene_nav::focus_once_drawn(state, || {
+            super::super::scene_nav::focus_in_timeline(".tl-more-list .tl-more-item")
+        });
+    }
+}
+
+/// Close the list behind a **+N** and give the keyboard back to it.
+fn close_more(state: BookState) {
+    let Some(key) = state.timeline_more.get() else { return };
+    state.timeline_more.set(None);
+    let selector = format!(".tl-hit-more[data-key=\"{key}\"]");
+    super::super::scene_nav::focus_once_drawn(state, move || super::super::scene_nav::focus_in_timeline(&selector));
+}
+
+/// A **+N** target: a button that opens the list of the scenes behind it.
+fn more_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x, y, w, hh) = m.hit();
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x / tl::W * 100.0,
+        y / h * 100.0,
+        w / tl::W * 100.0,
+        hh / h * 100.0,
+    );
+    let key = m.key();
+    let (k_click, k_key, k_exp, k_cls) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let ids = m.scenes.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" ");
+    let aria = m.spoken(&row_title(store, m.row.as_deref()));
+    let tip = aria.clone();
+    rsx! {
+        div {
+            class: {move || if state.timeline_more.get().as_deref() == Some(k_cls.as_str()) { "tl-hit tl-hit-more is-on" } else { "tl-hit tl-hit-more" }},
+            data-key: {key.clone()},
+            data-ids: {ids.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-haspopup: "true",
+            aria-expanded: {move || (state.timeline_more.get().as_deref() == Some(k_exp.as_str())).to_string()},
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            style: {style.clone()},
+            onclick: move || toggle_more(state, &k_click),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    toggle_more(state, &k_key);
+                    return true;
+                }
+                if e.key == "Escape" && state.timeline_more.get().is_some() {
+                    close_more(state);
+                    return true;
+                }
+                false
+            },
+        }
+    }
+}
+
+/// The open **+N**'s list, under it: each scene a button that opens it; Escape (or
+/// pressing the **+N** again) closes it and gives the keyboard back.
+fn more_list(state: BookState, store: AppStore) -> Option<(tl::SceneMore, f32)> {
+    let key = state.timeline_more.get()?;
+    let l = current(state, store);
+    let m = l.scene_more.into_iter().find(|m| m.key() == key)?;
+    Some((m, l.height))
+}
+
+fn more_list_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    // Under the pill, its left edge at the pill's (or its right edge, past the middle).
+    let top = (m.y + SCENE_LIST_GAP) / h * 100.0;
+    let side = if (m.x0 + m.x1) / 2.0 > tl::W / 2.0 {
+        format!("right:{:.3}%;", (tl::W - m.x1) / tl::W * 100.0)
+    } else {
+        format!("left:{:.3}%;", m.x0 / tl::W * 100.0)
+    };
+    let style = format!("{side} top:{top:.3}%;");
+    let heading = m.spoken(&row_title(store, m.row.as_deref()));
+    let n_scenes = m.scenes.len();
+    rsx! {
+        div {
+            class: "tl-more-list",
+            id: "tl-more-list",
+            role: "dialog",
+            aria-label: {heading.clone()},
+            style: {style.clone()},
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Escape" {
+                    close_more(state);
+                    return true;
+                }
+                false
+            },
+            div { class: "tl-more-head",
+                span { {format!("{n_scenes} more {}", if n_scenes == 1 { "scene" } else { "scenes" })} }
+                button {
+                    class: "tl-more-x",
+                    aria-label: "Close the list",
+                    onclick: move || close_more(state),
+                    "\u{2715}"
+                }
+            }
+            ul { class: "tl-more-items",
+                for s in m.scenes.clone() {
+                    li { key: {s.0.clone()},
+                        {more_item_node(__scope, state, store, s.clone())}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How far under a **+N**'s line its list opens, in drawing units.
+const SCENE_LIST_GAP: f32 = 12.0;
+
+fn more_item_node(__scope: &mut RenderScope, state: BookState, store: AppStore, s: (String, String, String)) -> NodeHandle {
+    let (id, title, tip) = s;
+    let open = move || {
+        state.timeline_more.set(None);
+        super::super::scene_nav::open_from_timeline(state, store, &id);
+    };
+    let aria = format!("Open scene: {tip}");
+    rsx! {
+        button {
+            class: "tl-more-item",
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            onclick: open,
+            {title.clone()}
         }
     }
 }
@@ -1310,6 +1489,9 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                             for t in current(state, store).scene_ticks {
                                 g { key: {tick_key(&t)}, {scene_node(__scope, state, t.clone())} }
                             }
+                            for m in current(state, store).scene_more {
+                                g { key: {format!("{m:?}")}, {more_node(__scope, m.clone())} }
+                            }
                         }
                         // Event bands over the lanes, behind everything that follows.
                         g { class: "tl-bands",
@@ -1438,6 +1620,15 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                             div { key: {format!("{}|{:?}", tick_key(&t), height(state, store))}, style: "display: contents;",
                                 {scene_hit_node(__scope, state, store, t.clone(), height(state, store))}
                             }
+                        }
+                        for m in current(state, store).scene_more {
+                            div { key: {format!("{m:?}|{:?}", height(state, store))}, style: "display: contents;",
+                                {more_hit_node(__scope, state, store, m.clone(), height(state, store))}
+                            }
+                        }
+                        // The open "+N"'s list, over everything else in the drawing.
+                        if let Some((m, h)) = more_list(state, store) {
+                            {more_list_node(__scope, state, store, m, h)}
                         }
                     }
 

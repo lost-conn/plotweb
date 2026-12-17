@@ -1513,6 +1513,82 @@ pub(super) const NOTES_CSS: &str = r#"
     stroke: var(--rinch-color-text);
     stroke-width: 2;
 }
+/* "+N" (P8d): the scenes a manuscript row has no line left for. */
+.tl-more-pill {
+    fill: var(--rinch-color-surface);
+    stroke: var(--rinch-color-border);
+    stroke-width: 1;
+}
+.tl-svg .tl-more-label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    fill: var(--rinch-color-text);
+}
+.tl-word-more {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9091em;
+}
+.tl-hit-more.is-on {
+    outline: 2px solid var(--rinch-color-teal-6);
+    border-radius: 8px;
+}
+.tl-more-list {
+    position: absolute;
+    z-index: 20;
+    min-width: 200px;
+    max-width: 320px;
+    max-height: 260px;
+    overflow-y: auto;
+    background: var(--rinch-color-body);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 8px;
+    box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0,0,0,.25));
+    padding: 4px;
+    font-size: var(--pw-text-sm);
+}
+.tl-more-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-dimmed);
+}
+.tl-more-x {
+    background: none;
+    border: 0;
+    color: inherit;
+    cursor: pointer;
+    padding: 2px 4px;
+}
+.tl-more-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.tl-more-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: 5px;
+    padding: 6px 8px;
+    color: var(--rinch-color-text);
+    font: inherit;
+    cursor: pointer;
+}
+.tl-more-item:hover,
+.tl-more-item:focus-visible {
+    background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
+}
+.tl-more-item:focus-visible,
+.tl-more-x:focus-visible,
+.tl-hit-more:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: 1px;
+}
+.tl-hit-more:hover,
 .tl-hit-scene:hover,
 .tl-hit-ms:hover {
     background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);

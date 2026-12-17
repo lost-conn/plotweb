@@ -173,6 +173,8 @@ pub struct Spine {
     /// drawn), and dated excluded or cut ones the toggle hides.
     pub scenes_undated: usize,
     pub scenes_hidden: usize,
+    /// Scenes the manuscript filter leaves out (P8d).
+    pub scenes_filtered: usize,
     /// Nothing is drawn on the spine at all — a placeholder hint, the phone reading of
     /// `timeline_layout::Layout::undated`.
     pub undated: bool,
@@ -444,7 +446,8 @@ pub fn layout(input: &SpineInput) -> Spine {
         .collect();
     not_yet_dated_cards.sort_by(|a, b| fold_token(&a.title).cmp(&fold_token(&b.title)).then(a.id.cmp(&b.id)));
 
-    let (final_rows, scenes_undated, scenes_hidden) = with_scenes(final_rows, scenes, calendar, &rib, notes, &scene_notes);
+    let (final_rows, scenes_undated, scenes_hidden, scenes_filtered) =
+        with_scenes(final_rows, scenes, calendar, &rib, notes, &scene_notes);
 
     Spine {
         undated: final_rows.is_empty(),
@@ -452,6 +455,7 @@ pub fn layout(input: &SpineInput) -> Spine {
         not_yet_dated: not_yet_dated_cards,
         scenes_undated,
         scenes_hidden,
+        scenes_filtered,
     }
 }
 
@@ -474,13 +478,18 @@ fn with_scenes(
     rib: &tl::Ribbon,
     notes: &[Note],
     scene_notes: &[Note],
-) -> (Vec<Row>, usize, usize) {
+) -> (Vec<Row>, usize, usize, usize) {
     let mut undated = 0;
     let mut hidden = 0;
+    let mut filtered = 0;
     // (tick, bias, walk order, entry): bias -1 goes above an event starting at the same
     // tick ("before" it), +1 below.
     let mut placed: Vec<(i64, i8, usize, SceneEntry)> = Vec::new();
     for (order, sc) in scenes.scenes.iter().enumerate() {
+        if scenes.filtered_out(&sc.id) {
+            filtered += usize::from(tl::scene_shown(sc, scenes.unread));
+            continue;
+        }
         let placing = tl::place_scene(sc, scenes.scenes, calendar, rib);
         let p = match (tl::scene_shown(sc, scenes.unread), placing) {
             (true, Some(p)) => p,
@@ -535,7 +544,7 @@ fn with_scenes(
         out.push(row);
     }
     out.extend(pending.map(|(_, _, _, e)| Row::Scene(e)));
-    (out, undated, hidden)
+    (out, undated, hidden, filtered)
 }
 
 #[cfg(test)]
@@ -835,7 +844,7 @@ mod tests {
             calendar: &cal(),
             selected: None,
             rule: SpanRule::Fit,
-            scenes: SceneInput { scenes, manuscripts: &ms, unread },
+            scenes: SceneInput { scenes, manuscripts: &ms, unread, only: None },
         })
     }
 
@@ -860,6 +869,28 @@ mod tests {
         let low = spine.rows.iter().find_map(|r| match r { Row::Scene(s) if s.id == "low" => Some(s.clone()), _ => None }).unwrap();
         assert_eq!((low.manuscript.as_str(), low.tone), ("Tidewater", Some(1)));
         assert!(low.when.contains("1200"));
+    }
+
+    #[test]
+    fn the_manuscript_filter_keeps_only_its_scenes_on_the_spine_and_counts_the_rest() {
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(at(1206))),
+            scene("noon", Some("m1"), Place::Included, Some(at(1207))),
+            scene("undated", Some("m1"), Place::Included, None),
+        ];
+        let only: std::collections::BTreeSet<String> = ["noon".to_string()].into();
+        let ms = vec![("m1".to_string(), "The Salt Road".to_string())];
+        let spine = layout(&SpineInput {
+            notes: &[],
+            filter: &Filter::default(),
+            calendar: &cal(),
+            selected: None,
+            rule: SpanRule::Fit,
+            scenes: SceneInput { scenes: &scenes, manuscripts: &ms, unread: false, only: Some(&only) },
+        });
+        let ids: Vec<String> = card_ids(&spine).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["scene:noon"]);
+        assert_eq!((spine.scenes_filtered, spine.scenes_undated), (2, 0));
     }
 
     #[test]

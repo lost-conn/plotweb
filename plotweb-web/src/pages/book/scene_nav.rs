@@ -227,7 +227,18 @@ fn focus_tick(id: &str) -> bool {
             found = true;
         }
     }
+    // A scene behind a "+N" (P8d): the "+N" that lists it.
+    if !found && let Some(el) = timeline_node(&format!(".tl-hit-more[data-ids~=\"{id}\"]")) {
+        el.focus();
+        found = true;
+    }
     found
+}
+
+/// Put the keyboard on the timeline's first element matching `selector`; whether there
+/// was one.
+pub(super) fn focus_in_timeline(selector: &str) -> bool {
+    timeline_node(selector).map(|el| el.focus()).is_some()
 }
 
 /// The timeline's "Back to …": the scene it was opened from, at its scroll place, with
