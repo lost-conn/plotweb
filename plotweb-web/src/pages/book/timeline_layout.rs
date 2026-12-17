@@ -15,6 +15,15 @@
 //! except that an event naming no one is no longer drawn in a "no one" row: it lives in
 //! the ribbon, and the status line counts it while the ribbon is off.
 //!
+//! * The **Manuscripts** zone (phase P, P8c; `docs/phase-p8-scene-card.md` §3) between
+//!   them: one row per manuscript, in binder order, a tick per dated scene (a short bar
+//!   when its *When* has an end), over a light band from its first dated scene to its
+//!   last. Excluded scenes (hollow ticks on their row) and cut ones (a dashed row of
+//!   their own) are drawn only under the zone's toggle. Scenes are read from the
+//!   structure document ([`SceneLine`], built with the binder), and **a node with a role
+//!   is never a note here**: a cut scene sits in the notes tree, but it is drawn in this
+//!   zone only, never on the ribbon, a lane or the holding rail ([`notes_only`]).
+//!
 //! Pure functions over the note list, host-tested like [`super::notes_filter`],
 //! [`super::sigils`] and [`super::time_entry`]. `panes::timeline` turns a [`Layout`]
 //! into SVG and does nothing else, so every decision below — which ticks, which lanes
@@ -45,11 +54,14 @@
 //! already sits above the view switcher, and a `#house-vaun` chip is exactly "the lanes
 //! I care about right now".
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use std::collections::BTreeMap;
 
-use plotweb_common::{fold_token, Calendar, LinkTarget, Note, SpanRule, TimePoint, TimeSpan};
+use plotweb_common::{fold_token, Calendar, LinkTarget, Note, SpanRule, TimePoint, TimeRelation, TimeSpan};
+
+pub use crate::scenes_model::{Place, SceneLine};
 
 use super::notes_filter::Filter;
 use super::ribbon::{self, LabelSpot};
@@ -81,6 +93,15 @@ const PACK_GAP: f32 = 6.0;
 pub const MAX_TICKS: usize = 12;
 /// A band narrower than this is drawn at this width, so an instant is still a mark.
 const MIN_BAND: f32 = 5.0;
+/// One manuscript's row in the Manuscripts zone.
+pub const MS_ROW_H: f32 = 26.0;
+/// Room above the first manuscript row for the zone's name.
+const MS_HEAD: f32 = 14.0;
+/// Each further line of a manuscript row, where scenes too close to share one stack.
+pub const MS_SUB_H: f32 = 24.0;
+/// A scene's click target: this wide at least, this tall, centred on its line.
+pub const SCENE_HIT_W: f32 = 12.0;
+pub const SCENE_HIT_H: f32 = 24.0;
 
 /// Rough advance width of one character at the caption size, in drawing units.
 /// Captions are fitted, not measured: there is no layout engine to ask on the host, and
@@ -339,6 +360,19 @@ pub struct Layout {
     pub held: Vec<Held>,
     /// Nothing matched is dated: the axis is a placeholder, there to drop onto.
     pub undated: bool,
+    /// The Manuscripts zone: its rows (none: the zone folds away), its ticks, and its
+    /// top and bottom.
+    pub ms_rows: Vec<MsRow>,
+    pub scene_ticks: Vec<SceneTick>,
+    pub ms_zone: Option<(f32, f32)>,
+    /// Where the rule above the lanes goes (under the ribbon, or under the Manuscripts
+    /// zone), when both it and the lanes are drawn.
+    pub lanes_rule_y: Option<f32>,
+    /// Scenes that would be drawn but have no *When* (or one placed against nothing
+    /// drawn): counted aloud, as undated notes are.
+    pub scenes_undated: usize,
+    /// Dated excluded and cut scenes the toggle hides.
+    pub scenes_hidden: usize,
 }
 
 impl Layout {
@@ -378,6 +412,100 @@ pub struct Input<'a> {
     /// Which zones are on. At least one always is: both off reads as both on.
     pub ribbon: bool,
     pub lanes: bool,
+    /// The Manuscripts zone's input.
+    pub scenes: SceneInput<'a>,
+}
+
+/// What the Manuscripts zone reads (phase P, P8c).
+#[derive(Clone, Copy, Default)]
+pub struct SceneInput<'a> {
+    /// Every live scene ([`crate::scenes_model::scene_lines`]).
+    pub scenes: &'a [SceneLine],
+    /// The manuscripts in binder order: (root id, title).
+    pub manuscripts: &'a [(String, String)],
+    /// "Show excluded and cut": off by default.
+    pub unread: bool,
+}
+
+/// One row of the Manuscripts zone: a manuscript, or the Cut row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsRow {
+    /// The manuscript's root id; `None` for the Cut row.
+    pub id: Option<String>,
+    pub title: String,
+    /// `title`, cut to fit the name column.
+    pub label: String,
+    /// Its colour: the manuscript's place in the binder (`None`: the Cut row).
+    pub tone: Option<usize>,
+    /// The middle of its first line (its name and rule), and of its last: a row is
+    /// one line deeper for every scene that has to stack to keep its own target.
+    pub y: f32,
+    pub y_last: f32,
+    /// The light band from its first included dated scene to its last.
+    pub band: Option<(f32, f32)>,
+    /// Whether the band opens the manuscript view: until P9 that view shows the first
+    /// manuscript only, so only its band is a button.
+    pub opens: bool,
+}
+
+/// One scene on the Manuscripts zone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneTick {
+    pub id: String,
+    pub title: String,
+    /// The row it is on (`None`: the Cut row), and that row's colour.
+    pub row: Option<String>,
+    pub tone: Option<usize>,
+    /// A tick at `x0`, or a short bar from `x0` to `x1` when its *When* has an end (or
+    /// runs on, `open`).
+    pub x0: f32,
+    pub x1: f32,
+    pub bar: bool,
+    pub y: f32,
+    /// Approximate, or placed only against another note: drawn soft.
+    pub fuzzy: bool,
+    pub open: bool,
+    pub place: Place,
+    /// The tooltip and the spoken name: title, place, *When*, POV, status.
+    pub tip: String,
+}
+
+impl SceneTick {
+    /// Its click target: `(x, y, width, height)` in drawing units.
+    pub fn hit(&self) -> (f32, f32, f32, f32) {
+        let (a, b) = scene_hit_x(self.x0, self.x1, self.bar);
+        (a, self.y - SCENE_HIT_H / 2.0, b - a, SCENE_HIT_H)
+    }
+}
+
+/// A scene's click target across: a tick's centred on it, a bar's over the bar (never
+/// narrower than [`SCENE_HIT_W`]).
+fn scene_hit_x(x0: f32, x1: f32, bar: bool) -> (f32, f32) {
+    if bar {
+        (x0, x0 + (x1 - x0).max(SCENE_HIT_W))
+    } else {
+        (x0 - SCENE_HIT_W / 2.0, x0 + SCENE_HIT_W / 2.0)
+    }
+}
+
+/// Lines for spans `(start, end)` given **left to right**: each takes the first line
+/// whose last span ends at or before it starts, a new one if none does. Unbounded, as
+/// the ribbon's rows are: every span keeps room of its own.
+fn stack(spans: &[(f32, f32)]) -> Vec<usize> {
+    let mut ends: Vec<f32> = Vec::new();
+    spans
+        .iter()
+        .map(|&(start, end)| match ends.iter().position(|&e| e <= start) {
+            Some(i) => {
+                ends[i] = end;
+                i
+            }
+            None => {
+                ends.push(end);
+                ends.len() - 1
+            }
+        })
+        .collect()
 }
 
 // ── Time extents ─────────────────────────────────────────────────────────────
@@ -599,6 +727,148 @@ pub fn fit(text: &str, room: f32, ch: f32) -> String {
     out
 }
 
+// ── Scenes ───────────────────────────────────────────────────────────────────
+
+/// Only the notes: every node with a role (a cut scene sits in the notes tree) is left
+/// out, so a scene is drawn in the Manuscripts zone and nowhere else (§3.3).
+/// Borrowed (no copy) when no scene is among them, the usual case: only a cut scene sits
+/// in the notes tree.
+pub fn notes_only<'a>(notes: &'a [Note], scenes: &[SceneLine]) -> Cow<'a, [Note]> {
+    let roleful: HashSet<&str> = scenes.iter().map(|s| s.id.as_str()).collect();
+    if !notes.iter().any(|n| roleful.contains(n.id.as_str())) {
+        return Cow::Borrowed(notes);
+    }
+    Cow::Owned(notes.iter().filter(|n| !roleful.contains(n.id.as_str())).cloned().collect())
+}
+
+/// Whether the zone draws `scene`: included ones always, excluded and cut ones only
+/// under the toggle (§3.3).
+pub fn scene_shown(scene: &SceneLine, unread: bool) -> bool {
+    scene.place == Place::Included || unread
+}
+
+/// Where a scene goes on the axis, before it has a place on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenePlacing {
+    pub start: i64,
+    /// The end of a bar; `None` for a tick (an instant) or a span that runs on.
+    pub end: Option<i64>,
+    pub bar: bool,
+    pub open: bool,
+    pub fuzzy: bool,
+}
+
+/// Where `scene` is placed on the axis, or `None` (no *When*, or one placed only against
+/// a note that is not drawn).
+///
+/// A dated scene: at its span's start, and a bar to its end when the span has one (the
+/// ribbon's own extent rules, so a precision is honoured). A scene placed only relative
+/// to another ("after *Tamsin's offer*") is ticked against what it names, if that is
+/// drawn: an event on the ribbon, or a dated scene: before it at its start, during it
+/// at its start, after it at its end; always soft, since it is a placement, not a date.
+pub fn place_scene(
+    scene: &SceneLine,
+    scenes: &[SceneLine],
+    calendar: &Calendar,
+    rib: &Ribbon,
+) -> Option<ScenePlacing> {
+    if let Some(span) = &scene.span {
+        let (start, end) = extent(calendar, span);
+        let bar = span.end.is_some() || span.open_ended;
+        return Some(ScenePlacing {
+            start,
+            end: if bar { end } else { None },
+            bar,
+            open: bar && end.is_none(),
+            fuzzy: span.approximate,
+        });
+    }
+    let rel = scene.relative.as_ref()?;
+    let anchor = match rib.drawn.get(&rel.note_id) {
+        Some(d) => Some((d.start, d.end)),
+        None => scenes
+            .iter()
+            .find(|s| s.id == rel.note_id && s.id != scene.id)
+            .and_then(|s| s.span.as_ref())
+            .map(|span| extent(calendar, span)),
+    }?;
+    let at = match rel.relation {
+        TimeRelation::Before | TimeRelation::During => anchor.0,
+        TimeRelation::After => anchor.1.unwrap_or(anchor.0),
+    };
+    Some(ScenePlacing { start: at, end: None, bar: false, open: false, fuzzy: true })
+}
+
+/// Whether scene `id` gets a tick (with "excluded & cut" on), and where it is: what a
+/// *When* chip asks before it offers the timeline, and whether the timeline must show
+/// excluded and cut scenes for it. `None` for a scene that is not live (trashed) or that
+/// [`place_scene`] cannot place.
+pub fn tick_place(
+    id: &str,
+    notes: &[Note],
+    scenes: &[SceneLine],
+    calendar: &Calendar,
+    rule: SpanRule,
+) -> Option<Place> {
+    let scene = scenes.iter().find(|s| s.id == id)?;
+    if scene.span.is_some() {
+        return Some(scene.place);
+    }
+    scene.relative.as_ref()?;
+    let rib = ribbon_of(&notes_only(notes, scenes), calendar, rule);
+    place_scene(scene, scenes, calendar, &rib).map(|_| scene.place)
+}
+
+/// A scene's tooltip and spoken name: its title, where it is, its *When* as typed, its
+/// POV and status. Excluded and cut are said, never left to the drawing alone.
+pub fn scene_tip(scene: &SceneLine, when: &str) -> String {
+    let mut parts: Vec<String> = vec![scene.shown_title()];
+    if !scene.label.is_empty() && scene.place != Place::Cut {
+        parts.push(scene.label.clone());
+    }
+    if scene.place != Place::Included {
+        parts.push(scene.place.word().to_string());
+    }
+    if !when.is_empty() {
+        parts.push(when.to_string());
+    }
+    if let Some(pov) = &scene.pov {
+        parts.push(format!("POV {pov}"));
+    }
+    if let Some(status) = &scene.status {
+        parts.push(status.label.clone());
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The scenes a relative *When* may name besides the notes, as notes for
+/// [`super::time_entry`]'s `_in` readers (a scene's own field can say "after *Dawn*",
+/// §2.3, and a note's time can be placed against a scene): every scene not already among
+/// `notes` (a cut one is), by its title. The notes are not copied; the readers look in
+/// them first, so a name both could mean is the note's.
+pub fn scene_targets(notes: &[Note], scenes: &[SceneLine]) -> Vec<Note> {
+    let known: HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+    let mut out = Vec::new();
+    for s in scenes.iter().filter(|s| !known.contains(s.id.as_str())) {
+        out.push(Note {
+            id: s.id.clone(),
+            book_id: String::new(),
+            title: s.title.clone(),
+            content: String::new(),
+            color: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            span: s.span.clone(),
+            relative: s.relative.clone(),
+            is_entity: false,
+            event_parent: None,
+            pinned: false,
+            links: Default::default(),
+        });
+    }
+    out
+}
+
 // ── The layout ───────────────────────────────────────────────────────────────
 
 /// A dated event, before it has a place on screen.
@@ -701,7 +971,11 @@ pub fn layout(input: &Input) -> Layout {
         rule,
         ribbon: ribbon_on,
         lanes: lanes_on,
+        scenes: SceneInput { scenes, manuscripts, unread },
     } = *input;
+    // A node with a role is a scene, drawn in the Manuscripts zone only (§3.3).
+    let notes_owned = notes_only(notes, scenes);
+    let notes: &[Note] = &notes_owned;
     // Both zones off is not a state the drawing has: it reads as both on.
     let (ribbon_on, lanes_on) = if ribbon_on || lanes_on { (ribbon_on, lanes_on) } else { (true, true) };
     let matches = |n: &Note| filter.matches(n);
@@ -762,6 +1036,20 @@ pub fn layout(input: &Input) -> Layout {
         }
     }
 
+    // Scenes on the axis: those the zone shows, placed; the others counted.
+    let mut placed_scenes: Vec<(&SceneLine, ScenePlacing)> = Vec::new();
+    let mut scenes_undated = 0;
+    let mut scenes_hidden = 0;
+    for sc in scenes {
+        let placing = place_scene(sc, scenes, calendar, &rib);
+        match (scene_shown(sc, unread), placing) {
+            (true, Some(p)) => placed_scenes.push((sc, p)),
+            (true, None) => scenes_undated += 1,
+            (false, Some(_)) => scenes_hidden += 1,
+            (false, None) => {}
+        }
+    }
+
     // Lifespans of the entities that have lanes.
     let lives_src: Vec<(&Note, i64, Option<i64>)> = if lanes_on {
         lane_ids
@@ -786,6 +1074,7 @@ pub fn layout(input: &Input) -> Layout {
         .map(|e| (e.start, e.end))
         .chain(lives_src.iter().map(|(_, a, b)| (*a, *b)))
         .chain(shown.keys().filter_map(|id| rib.drawn.get(id)).map(|d| (d.start, d.end)))
+        .chain(placed_scenes.iter().map(|(_, p)| (p.start, p.end.or(Some(p.start + 1)))))
     {
         lo = lo.min(start);
         hi = hi.max(end.unwrap_or(start + 1));
@@ -993,11 +1282,102 @@ pub fn layout(input: &Input) -> Layout {
         )
     });
 
+    // ── The Manuscripts zone, between the ribbon and the lanes ──
+    let ms_top = ribbon_y.map_or(AXIS_Y + 8.0, |(_, bottom)| bottom + 10.0);
+    let mut ms_rows: Vec<MsRow> = Vec::new();
+    let mut scene_ticks: Vec<SceneTick> = Vec::new();
+    let row_ids: Vec<Option<&str>> = manuscripts
+        .iter()
+        .map(|(id, _)| Some(id.as_str()))
+        .chain(std::iter::once(None))
+        .collect();
+    let scene_notes = if scenes.is_empty() { Vec::new() } else { scene_targets(notes, scenes) };
+    let mut row_top = ms_top + MS_HEAD;
+    for row in row_ids {
+        let mut on_row: Vec<(&SceneLine, &ScenePlacing, f32, f32)> = placed_scenes
+            .iter()
+            .filter(|(sc, _)| match row {
+                Some(m) => sc.place != Place::Cut && sc.manuscript.as_deref() == Some(m),
+                None => sc.place == Place::Cut,
+            })
+            .map(|(sc, p)| {
+                let x0 = x(p.start);
+                let x1 = if p.bar { p.end.map(x).unwrap_or(plot_x1()).max(x0 + MIN_BAND) } else { x0 };
+                (*sc, p, x0, x1)
+            })
+            .collect();
+        if on_row.is_empty() {
+            continue;
+        }
+        let at = row.and_then(|m| manuscripts.iter().position(|(id, _)| id == m));
+        let title = match (row, at) {
+            (None, _) => "Cut".to_string(),
+            (Some(_), Some(i)) => manuscripts[i].1.clone(),
+            (Some(_), None) => String::new(),
+        };
+        // Left to right, so keyboard order follows the axis; then each scene into the
+        // first line of the row where its target is clear of the last one there, so two
+        // scenes on one date are two ticks, one above the other, each with its own hit.
+        on_row.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
+        let hits: Vec<(f32, f32)> = on_row.iter().map(|(_, p, x0, x1)| scene_hit_x(*x0, *x1, p.bar)).collect();
+        let lines = stack(&hits);
+        let depth = lines.iter().max().map_or(1, |l| l + 1);
+        let y = row_top + MS_ROW_H / 2.0;
+        let y_last = y + (depth - 1) as f32 * MS_SUB_H;
+        // The band runs over what a reader meets: the included scenes.
+        let included: Vec<&(&SceneLine, &ScenePlacing, f32, f32)> =
+            on_row.iter().filter(|(sc, ..)| sc.place == Place::Included).collect();
+        let band_of = if row.is_some() && !included.is_empty() {
+            let x0 = included.iter().map(|(_, _, x0, _)| *x0).fold(f32::MAX, f32::min);
+            let x1 = included.iter().map(|(_, _, _, x1)| *x1).fold(f32::MIN, f32::max);
+            Some(((x0 - 4.0).max(plot_x0()), (x1 + 4.0).min(plot_x1()).max(x0 + MIN_BAND)))
+        } else {
+            None
+        };
+        let tone = at.map(|i| i % crate::scenes_model::TONES);
+        for ((sc, p, x0, x1), line) in on_row.iter().zip(&lines) {
+            let when = super::time_entry::format_entry_in(
+                sc.span.as_ref(),
+                sc.relative.as_ref(),
+                calendar,
+                notes,
+                &scene_notes,
+            );
+            scene_ticks.push(SceneTick {
+                id: sc.id.clone(),
+                title: sc.shown_title(),
+                row: row.map(str::to_string),
+                tone,
+                x0: *x0,
+                x1: *x1,
+                bar: p.bar,
+                y: y + *line as f32 * MS_SUB_H,
+                fuzzy: p.fuzzy,
+                open: p.open,
+                place: sc.place,
+                tip: scene_tip(sc, &when),
+            });
+        }
+        ms_rows.push(MsRow {
+            id: row.map(str::to_string),
+            label: fit(&title, PAD_L - 14.0, LANE_CH),
+            title,
+            tone,
+            y,
+            y_last,
+            band: band_of,
+            // Until P9 the manuscript view shows the first manuscript only.
+            opens: at == Some(0) && band_of.is_some(),
+        });
+        row_top += MS_ROW_H + (depth - 1) as f32 * MS_SUB_H;
+    }
+    let ms_zone = (!ms_rows.is_empty()).then_some((ms_top, row_top));
+
     // ── Zone 2: the lanes ──
 
     // A book with no entities has no lanes to draw: under the ribbon that is an empty
     // zone, so it folds away. (Alone, the lanes zone still shows its empty axis.)
-    let lanes_on = lanes_on && (!lane_ids.is_empty() || !ribbon_on);
+    let lanes_on = lanes_on && (!lane_ids.is_empty() || (!ribbon_on && ms_zone.is_none()));
 
     // Captions only without the ribbon: with it, every event's name is on its bar.
     let mut order_x: Vec<usize> = (0..events.len()).collect();
@@ -1029,11 +1409,16 @@ pub fn layout(input: &Input) -> Layout {
     let (tiers, crowded) = assign_tiers(&spans);
     let n_tiers = tiers.iter().max().map(|t| t + 1).unwrap_or(0);
 
-    let cap_top = AXIS_Y + 8.0;
-    let rows_top = match ribbon_y {
-        Some((_, bottom)) => bottom + ZONE_GAP - 8.0,
-        None => cap_top + n_tiers as f32 * TIER_H + 8.0,
+    // Captions (ribbon off) stack under the Manuscripts zone when there is one.
+    let cap_top = ms_zone.map_or(AXIS_Y + 8.0, |(_, bottom)| bottom + 4.0);
+    let rows_top = match (ribbon_y, ms_zone) {
+        (Some(_), Some((_, bottom))) => bottom + ZONE_GAP - 8.0,
+        (Some((_, bottom)), None) => bottom + ZONE_GAP - 8.0,
+        (None, _) => cap_top + n_tiers as f32 * TIER_H + 8.0,
     };
+    // The rule over the lanes: under whatever zone sits above them.
+    let lanes_rule_y = (lanes_on && (ribbon_y.is_some() || ms_zone.is_some()))
+        .then(|| ms_zone.map(|(_, b)| b).or(ribbon_y.map(|(_, b)| b)).unwrap_or(0.0) + 4.0);
 
     let lane_y: HashMap<String, f32> = lane_ids
         .iter()
@@ -1054,7 +1439,11 @@ pub fn layout(input: &Input) -> Layout {
     let height = if lanes_on {
         rows_top + 14.0 + (lanes.len().max(1) as f32 - 1.0) * LANE_H + 20.0
     } else {
-        ribbon_y.map_or(RIBBON_TOP, |(_, b)| b) + 12.0
+        ms_zone
+            .map(|(_, b)| b)
+            .or(ribbon_y.map(|(_, b)| b))
+            .unwrap_or(RIBBON_TOP)
+            + 12.0
     };
 
     let lives: Vec<Life> = lives_src
@@ -1150,7 +1539,7 @@ pub fn layout(input: &Input) -> Layout {
         .filter(|n| !rib.drawn.contains_key(&n.id))
         .filter(|n| n.relative.is_some() || !participants(n, &entities).is_empty())
         .map(|n| {
-            let why = super::time_entry::format_entry(None, n.relative.as_ref(), calendar, notes);
+            let why = super::time_entry::format_entry_in(None, n.relative.as_ref(), calendar, notes, &scene_notes);
             Held {
                 id: n.id.clone(),
                 title: n.title.clone(),
@@ -1181,6 +1570,12 @@ pub fn layout(input: &Input) -> Layout {
         no_one,
         held,
         undated,
+        ms_rows,
+        scene_ticks,
+        ms_zone,
+        lanes_rule_y,
+        scenes_undated,
+        scenes_hidden,
     }
 }
 
@@ -1257,6 +1652,7 @@ mod tests {
             rule: SpanRule::Fit,
             ribbon: false,
             lanes: true,
+            scenes: SceneInput::default(),
         })
     }
 
@@ -1283,6 +1679,7 @@ mod tests {
             rule,
             ribbon,
             lanes,
+            scenes: SceneInput::default(),
         })
     }
 
@@ -1900,5 +2297,273 @@ mod tests {
         assert!(l.dropped_labels > 0);
         // Every bar still has its name as a tooltip-ready title.
         assert!(l.bars.iter().all(|b| !b.title.is_empty()));
+    }
+
+    // ── The Manuscripts zone (P8c) ───────────────────────────────────────────
+
+    fn scene(id: &str, ms: Option<&str>, place: Place, span: Option<TimeSpan>) -> SceneLine {
+        SceneLine {
+            id: id.to_string(),
+            title: id.to_string(),
+            manuscript: ms.map(str::to_string),
+            place,
+            label: "Chapter".to_string(),
+            place_label: "Chapter".to_string(),
+            span,
+            relative: None,
+            pov: None,
+            status: None,
+        }
+    }
+
+    fn year(y: i64) -> TimeSpan {
+        TimeSpan::at(TimePoint::base_unit(y))
+    }
+
+    fn mss() -> Vec<(String, String)> {
+        vec![("m1".into(), "The Salt Road".into()), ("m2".into(), "Tidewater".into())]
+    }
+
+    fn with_scenes(notes: &[Note], scenes: &[SceneLine], unread: bool) -> Layout {
+        let cal = Calendar::default();
+        let ms = mss();
+        layout(&Input {
+            notes,
+            filter: &Filter::default(),
+            calendar: &cal,
+            order: LaneOrder::FirstAppearance,
+            selected: None,
+            rule: SpanRule::Fit,
+            ribbon: true,
+            lanes: true,
+            scenes: SceneInput { scenes, manuscripts: &ms, unread },
+        })
+    }
+
+    fn ticks_on(l: &Layout, row: Option<&str>) -> Vec<String> {
+        l.scene_ticks.iter().filter(|t| t.row.as_deref() == row).map(|t| t.id.clone()).collect()
+    }
+
+    #[test]
+    fn dated_scenes_tick_their_manuscripts_rows_in_binder_order_between_ribbon_and_lanes() {
+        let notes = vec![entity("Ines"), event("flood", 1204, &["Ines"])];
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1214))),
+            scene("noon", Some("m1"), Place::Included, Some(year(1215))),
+            scene("undated", Some("m1"), Place::Included, None),
+            scene("low", Some("m2"), Place::Included, Some(year(1203))),
+        ];
+        let l = with_scenes(&notes, &scenes, false);
+        let rows: Vec<&str> = l.ms_rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(rows, vec!["The Salt Road", "Tidewater"]);
+        assert_eq!(l.ms_rows[0].tone, Some(0));
+        assert_eq!(l.ms_rows[1].tone, Some(1));
+        assert_eq!(ticks_on(&l, Some("m1")), vec!["dawn", "noon"], "left to right");
+        assert_eq!(ticks_on(&l, Some("m2")), vec!["low"]);
+        assert_eq!(l.scenes_undated, 1, "a scene with no When is counted, not drawn");
+        // The zone sits between the ribbon and the lanes, and the axis covers the scenes.
+        let (top, bottom) = l.ms_zone.unwrap();
+        assert!(top >= l.ribbon_y.unwrap().1);
+        assert!(l.lanes.iter().all(|lane| lane.y > bottom));
+        assert!(l.lanes_rule_y.is_some_and(|y| y >= bottom));
+        let dawn = l.scene_ticks.iter().find(|t| t.id == "dawn").unwrap();
+        assert!((dawn.x0 - l.x_of(year(1214).start.tick)).abs() < 0.01);
+        assert!(!dawn.bar, "an instant is a tick");
+        // The band runs from the first dated scene to the last, under the ticks.
+        let (b0, b1) = l.ms_rows[0].band.unwrap();
+        let noon = l.scene_ticks.iter().find(|t| t.id == "noon").unwrap();
+        assert!(b0 <= dawn.x0 && b1 >= noon.x0);
+        assert!(dawn.tip.contains("dawn") && dawn.tip.contains("1214"));
+    }
+
+    #[test]
+    fn a_span_with_an_end_is_a_short_bar_and_an_approximate_one_is_soft() {
+        let cal = Calendar::default();
+        let mut long = year(1214);
+        long.end = Some(TimePoint::base_unit(1216));
+        let mut about = year(1220);
+        about.approximate = true;
+        let scenes = vec![
+            scene("trek", Some("m1"), Place::Included, Some(long)),
+            scene("rumour", Some("m1"), Place::Included, Some(about)),
+        ];
+        let l = with_scenes(&[], &scenes, false);
+        let trek = l.scene_ticks.iter().find(|t| t.id == "trek").unwrap();
+        assert!(trek.bar);
+        let end = l.x_of(cal.start_tick(0, 1217));
+        assert!((trek.x1 - end).abs() < 0.5, "to the end of the unit it is known to");
+        let rumour = l.scene_ticks.iter().find(|t| t.id == "rumour").unwrap();
+        assert!(rumour.fuzzy && !rumour.bar);
+        assert!(!l.undated, "scenes alone are something on the line");
+    }
+
+    #[test]
+    fn excluded_and_cut_scenes_show_only_under_the_toggle() {
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1214))),
+            scene("alt", Some("m1"), Place::Excluded, Some(year(1210))),
+            scene("gone", None, Place::Cut, Some(year(1215))),
+        ];
+        let off = with_scenes(&[], &scenes, false);
+        assert_eq!(off.scene_ticks.len(), 1);
+        assert_eq!(off.scenes_hidden, 2);
+        assert!(off.ms_rows.iter().all(|r| r.id.is_some()), "no Cut row while hidden");
+        let on = with_scenes(&[], &scenes, true);
+        assert_eq!(ticks_on(&on, Some("m1")), vec!["alt", "dawn"]);
+        assert_eq!(on.scene_ticks.iter().find(|t| t.id == "alt").unwrap().place, Place::Excluded);
+        let cut_row = on.ms_rows.last().unwrap();
+        assert_eq!((cut_row.id.as_deref(), cut_row.title.as_str(), cut_row.tone), (None, "Cut", None));
+        assert_eq!(ticks_on(&on, None), vec!["gone"]);
+        assert!(on.scene_ticks.iter().find(|t| t.id == "alt").unwrap().tip.contains("excluded"));
+        // The band is what a reader meets: the excluded scene does not stretch it.
+        let dawn = on.scene_ticks.iter().find(|t| t.id == "dawn").unwrap();
+        let alt = on.scene_ticks.iter().find(|t| t.id == "alt").unwrap();
+        let (b0, b1) = on.ms_rows[0].band.unwrap();
+        assert!(b0 <= dawn.x0 && dawn.x0 <= b1);
+        assert!(alt.x0 < b0, "the excluded scene sits outside the band");
+    }
+
+    #[test]
+    fn a_cut_scene_is_not_a_note_on_the_ribbon_the_lanes_or_the_rail() {
+        // The notes list holds the cut scene (it sits in the notes tree), dated, naming
+        // Ines with `$`, and another placed only relatively.
+        let mut gone = event("gone", 1215, &["Ines"]);
+        gone.title = "Gone".into();
+        let mut later = note("later");
+        later.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "flood".into() });
+        let notes = vec![entity("Ines"), event("flood", 1204, &[]), gone, later.clone()];
+        let mut later_line = scene("later", None, Place::Cut, None);
+        later_line.relative = later.relative.clone();
+        let scenes = vec![scene("gone", None, Place::Cut, Some(year(1215))), later_line];
+        let l = with_scenes(&notes, &scenes, true);
+        assert!(l.bars.iter().all(|b| b.id != "gone"), "not an event on the ribbon");
+        assert!(l.marks.iter().all(|m| m.id != "gone"), "no tie through the lanes");
+        assert!(l.held.iter().all(|h| h.id != "later"), "not in the holding rail");
+        assert_eq!(ticks_on(&l, None), vec!["later", "gone"], "drawn in the Cut row only, left to right");
+        assert!(l.lanes.iter().any(|lane| lane.id == "Ines"), "the entity keeps its lane");
+        // Without the rule (no scenes given) the same notes put it on the ribbon.
+        let before = with_scenes(&notes, &[], true);
+        assert!(before.bars.iter().any(|b| b.id == "gone"));
+    }
+
+    #[test]
+    fn a_scene_placed_only_against_an_event_is_ticked_softly_beside_it() {
+        let mut long = year(1204);
+        long.end = Some(TimePoint::base_unit(1206));
+        let flood = Note { span: Some(long), ..note("flood") };
+        let rel = |r| RelativeTime { relation: r, note_id: "flood".into() };
+        let mut after = scene("after", Some("m1"), Place::Included, None);
+        after.relative = Some(rel(TimeRelation::After));
+        let mut before = scene("before", Some("m1"), Place::Included, None);
+        before.relative = Some(rel(TimeRelation::Before));
+        let mut nowhere = scene("nowhere", Some("m1"), Place::Included, None);
+        nowhere.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "lore".into() });
+        let l = with_scenes(&[flood, note("lore")], &[after, before, nowhere], false);
+        let bar = l.bars.iter().find(|b| b.id == "flood").unwrap();
+        let a = l.scene_ticks.iter().find(|t| t.id == "after").unwrap();
+        let b = l.scene_ticks.iter().find(|t| t.id == "before").unwrap();
+        assert!((a.x0 - bar.x1).abs() < 0.5 && a.fuzzy);
+        assert!((b.x0 - bar.x0).abs() < 0.5 && b.fuzzy);
+        assert!(a.tip.contains("after flood"));
+        assert_eq!(l.scenes_undated, 1, "placed against an undrawn note: counted");
+    }
+
+    #[test]
+    fn a_scene_time_may_name_a_scene() {
+        let notes = vec![note("flood")];
+        let scenes = vec![scene("Dawn at the stones", Some("m1"), Place::Included, Some(year(1214)))];
+        let targets = scene_targets(&notes, &scenes);
+        let cal = Calendar::default();
+        let entry =
+            super::super::time_entry::parse_entry_in("after dawn at the", &cal, &notes, &targets, "x").unwrap();
+        assert_eq!(entry.relative.unwrap().note_id, "Dawn at the stones");
+        assert_eq!(targets.len(), 1, "the scenes only: the notes are not copied");
+        // A cut scene already in the notes list is not offered twice.
+        let both = scene_targets(&[note("Dawn at the stones")], &scenes);
+        assert!(both.is_empty());
+    }
+
+    #[test]
+    fn scenes_on_one_date_stack_so_each_keeps_its_own_target() {
+        // P8c review: Dawn and Noon both "1206" were one tick, and a click on Dawn opened
+        // Noon. They take a line each now, and the row (and the zone) grows for it.
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1206))),
+            scene("noon", Some("m1"), Place::Included, Some(year(1206))),
+            scene("later", Some("m1"), Place::Included, Some(year(1230))),
+            scene("low", Some("m2"), Place::Included, Some(year(1206))),
+        ];
+        let l = with_scenes(&[], &scenes, false);
+        let t = |id: &str| l.scene_ticks.iter().find(|t| t.id == id).unwrap().clone();
+        let (dawn, noon, later, low) = (t("dawn"), t("noon"), t("later"), t("low"));
+        assert_eq!(dawn.x0, noon.x0, "same date, same x");
+        assert_ne!(dawn.y, noon.y, "but each on a line of its own");
+        let overlap = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+        };
+        for (i, a) in l.scene_ticks.iter().enumerate() {
+            for b in &l.scene_ticks[i + 1..] {
+                assert!(!overlap(a.hit(), b.hit()), "{} and {} share a target", a.id, b.id);
+            }
+        }
+        // A scene clear of the others stays on the row's first line.
+        let m1 = l.ms_rows.iter().find(|r| r.id.as_deref() == Some("m1")).unwrap();
+        assert_eq!(later.y, m1.y);
+        assert_eq!(m1.y_last, m1.y + MS_SUB_H, "two lines deep");
+        // The next row starts below both lines, and its own scene is on its first.
+        let m2 = l.ms_rows.iter().find(|r| r.id.as_deref() == Some("m2")).unwrap();
+        assert!(m2.y - SCENE_HIT_H / 2.0 >= noon.y.max(dawn.y) + SCENE_HIT_H / 2.0);
+        assert_eq!(low.y, m2.y);
+        let (top, bottom) = l.ms_zone.unwrap();
+        assert_eq!(bottom - top, MS_HEAD + 2.0 * MS_ROW_H + MS_SUB_H);
+        // Keyboard order still follows the axis, row by row.
+        let order: Vec<&str> = l.scene_ticks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, ["dawn", "noon", "later", "low"]);
+    }
+
+    #[test]
+    fn only_the_first_manuscripts_band_opens_until_p9() {
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1206))),
+            scene("low", Some("m2"), Place::Included, Some(year(1207))),
+        ];
+        let l = with_scenes(&[], &scenes, false);
+        let opens: Vec<(Option<&str>, bool)> = l.ms_rows.iter().map(|r| (r.id.as_deref(), r.opens)).collect();
+        assert_eq!(opens, [(Some("m1"), true), (Some("m2"), false)]);
+        assert!(l.ms_rows.iter().all(|r| r.band.is_some()), "both are drawn");
+    }
+
+    #[test]
+    fn tick_place_says_whether_a_when_chip_has_a_tick_to_show() {
+        let cal = Calendar::default();
+        let rule = SpanRule::default();
+        let mut after = scene("after", Some("m1"), Place::Included, None);
+        after.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "flood".into() });
+        let mut against_lore = scene("lore-ish", Some("m1"), Place::Included, None);
+        against_lore.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "lore".into() });
+        let scenes = vec![
+            scene("dawn", Some("m1"), Place::Included, Some(year(1206))),
+            scene("alt", Some("m1"), Place::Excluded, Some(year(1207))),
+            scene("bare", Some("m1"), Place::Included, None),
+            after,
+            against_lore,
+        ];
+        let notes = vec![Note { span: Some(year(1210)), ..note("flood") }, note("lore")];
+        let at = |id: &str| tick_place(id, &notes, &scenes, &cal, rule);
+        assert_eq!(at("dawn"), Some(Place::Included));
+        assert_eq!(at("alt"), Some(Place::Excluded), "drawn only with excluded & cut on");
+        assert_eq!(at("bare"), None);
+        assert_eq!(at("after"), Some(Place::Included), "placed against a drawn event");
+        assert_eq!(at("lore-ish"), None, "placed against a note the timeline does not draw");
+        assert_eq!(at("trashed"), None, "not a live scene");
+    }
+
+    #[test]
+    fn a_held_note_placed_against_a_scene_names_it() {
+        let mut held = note("rumour");
+        held.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "Dawn".into() });
+        let scenes = vec![scene("Dawn", Some("m1"), Place::Included, None)];
+        let l = with_scenes(&[held], &scenes, false);
+        assert_eq!(l.held[0].why, "after Dawn");
     }
 }

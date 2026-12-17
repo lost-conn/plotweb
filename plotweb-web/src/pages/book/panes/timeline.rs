@@ -12,6 +12,10 @@
 //!   `event_parent`; dragging it onto empty ribbon takes it out. Written through
 //!   [`super::note_editor::write_event_parent`], which touches nothing else — never the
 //!   tree parent, never a span. A drop that would make a loop is refused.
+//! * **open** a scene (a tick in the Manuscripts zone, P8c): the chapter editor, whose
+//!   back arrow returns here at the same place ([`super::super::scene_nav`]). A tick is a
+//!   keyboard stop with a spoken name; the band behind a manuscript's ticks opens the
+//!   manuscript view.
 //! * **date** a held note by dragging it from the holding rail onto the line, which
 //!   writes a span through [`super::note_editor::write_note_time`] — the time field's own
 //!   write path, not a second one.
@@ -24,7 +28,9 @@
 //! `overflow-x: auto` box, so at 390px the drawing scrolls sideways inside itself and
 //! the page body never does. Card 7 replaces this with the phone spine.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rinch::prelude::*;
 use plotweb_common::{SpanRule, TimeSpan};
@@ -41,24 +47,96 @@ pub(in crate::pages::book) fn book_span_rule(store: AppStore) -> SpanRule {
     SpanRule::effective(store.current_book.get().and_then(|b| b.span_rule))
 }
 
-/// The layout for what is on screen now. Recomputed per read — the same reasoning as
-/// `notes::tree_filter`: a walk over a few hundred notes, and a cache would be one more
-/// thing that could disagree with them.
+thread_local! {
+    /// The drawing's layout, worked out once per change of what it reads
+    /// ([`layout_memo`]), and its height alone, which each target's key reads.
+    static LAYOUT: Cell<Option<(Memo<Layout>, Memo<f32>)>> = const { Cell::new(None) };
+}
+
+/// The layout for what is on screen now: the drawing's memo, read (cloned) as many
+/// times as the drawing likes, computed once per change. Outside the drawing (no memo
+/// alive) it is computed afresh.
 fn current(state: BookState, store: AppStore) -> Layout {
+    match LAYOUT.with(Cell::get) {
+        Some((memo, _)) if memo.is_alive() => memo.get(),
+        _ => compute(state, store),
+    }
+}
+
+/// The drawing's height, without copying the layout: what every target's key and box
+/// read.
+fn height(state: BookState, store: AppStore) -> f32 {
+    match LAYOUT.with(Cell::get) {
+        Some((_, h)) if h.is_alive() => h.get(),
+        _ => compute(state, store).height,
+    }
+}
+
+/// The memo the drawing reads. While the timeline is not the pane on screen (every pane
+/// stays mounted) it keeps the last layout and reads nothing else, so typing elsewhere
+/// recomputes nothing here; showing the timeline brings it up to date.
+fn layout_memo(state: BookState, store: AppStore) -> (Memo<Layout>, Memo<f32>) {
+    let last: Rc<RefCell<Layout>> = Rc::default();
+    let layout = Memo::new(move || {
+        if !matches!(state.active_pane.get(), super::super::BookPane::Timeline) {
+            return last.borrow().clone();
+        }
+        let l = compute(state, store);
+        *last.borrow_mut() = l.clone();
+        l
+    });
+    let height = Memo::new(move || layout.get().height);
+    (layout, height)
+}
+
+/// The layout, worked out from scratch.
+fn compute(state: BookState, store: AppStore) -> Layout {
     let notes = store.notes.get();
     let filter = state.notes_filter.get();
     let calendar = super::calendar::book_calendar(store);
     let selected = state.notes_selected.get();
-    tl::layout(&tl::Input {
-        notes: &notes,
-        filter: &filter,
-        calendar: &calendar,
-        order: state.timeline_order.get(),
-        selected: selected.as_deref(),
-        rule: book_span_rule(store),
-        ribbon: state.timeline_ribbon.get(),
-        lanes: state.timeline_lanes.get(),
+    let unread = state.timeline_unread.get();
+    let bid = state.bid_signal.get();
+    store.binder.with(|b| {
+        let view = b.as_ref().filter(|v| v.book_id == bid);
+        tl::layout(&tl::Input {
+            notes: &notes,
+            filter: &filter,
+            calendar: &calendar,
+            order: state.timeline_order.get(),
+            selected: selected.as_deref(),
+            rule: book_span_rule(store),
+            ribbon: state.timeline_ribbon.get(),
+            lanes: state.timeline_lanes.get(),
+            scenes: tl::SceneInput {
+                scenes: view.map_or(&[][..], |v| &v.scenes[..]),
+                manuscripts: view.map_or(&[][..], |v| &v.manuscript_titles[..]),
+                unread,
+            },
+        })
     })
+}
+
+/// Whether the book has any scene (the Manuscripts zone's toggle shows only then).
+pub(in crate::pages::book) fn has_scenes(state: BookState, store: AppStore) -> bool {
+    let bid = state.bid_signal.get();
+    store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == bid && !v.scenes.is_empty()))
+}
+
+/// The scene the chapter editor holds: its tick is drawn highlighted.
+fn is_open_scene(state: BookState, id: &str) -> bool {
+    state.loaded_chapter_id.get().as_deref() == Some(id)
+}
+
+/// [`is_open_scene`], for the paint attributes only the desktop reads, as [`lit_paint`]:
+/// on the web the stylesheet decides, so they stay unlit and subscribe to nothing.
+fn open_paint(state: BookState, id: &str) -> bool {
+    paint::NATIVE && is_open_scene(state, id)
+}
+
+/// "Show excluded and cut" (§3.3).
+fn toggle_unread(state: BookState) {
+    state.timeline_unread.set(!state.timeline_unread.get());
 }
 
 fn n(v: f32) -> String {
@@ -220,6 +298,18 @@ fn status(state: BookState, store: AppStore) -> String {
     }
     if l.crowded > 0 {
         parts.push(format!("{} sharing a row", plural(l.crowded, "caption", "captions")));
+    }
+    if !l.scene_ticks.is_empty() {
+        parts.push(plural(l.scene_ticks.len(), "scene", "scenes"));
+    }
+    if l.scenes_undated > 0 {
+        parts.push(format!(
+            "{} no date",
+            plural(l.scenes_undated, "scene has", "scenes have")
+        ));
+    }
+    if l.scenes_hidden > 0 {
+        parts.push(format!("{} excluded or cut, hidden", l.scenes_hidden));
     }
     parts.join(" \u{b7} ")
 }
@@ -531,6 +621,161 @@ fn mark_node(__scope: &mut RenderScope, state: BookState, m: tl::Mark) -> NodeHa
             for d in dots.clone() {
                 g { key: {format!("{:?}", tl::Dot { on: false, ..d.clone() })}, {dot_node(__scope, state, cx, d.clone())} }
             }
+        }
+    }
+}
+
+// ── The Manuscripts zone (P8c) ───────────────────────────────────────────────
+
+fn tone_class(tone: Option<usize>) -> String {
+    match tone {
+        Some(t) => format!("tone-{t}"),
+        None => "is-cut".to_string(),
+    }
+}
+
+/// One manuscript's row: its line, its name, and the band under its ticks.
+fn ms_row_node(__scope: &mut RenderScope, r: tl::MsRow) -> NodeHandle {
+    let class = format!("tl-ms-row {}", tone_class(r.tone));
+    let id = r.id.clone().unwrap_or_else(|| "cut".to_string());
+    let label = r.label.clone();
+    let (y, y_last) = (r.y, r.y_last);
+    let band = r.band;
+    let (lp, bp) = (paint::ms_line(r.id.is_none()), paint::ms_band(r.tone));
+    rsx! {
+        g {
+            class: {class.clone()},
+            data-id: {id.clone()},
+            line {
+                class: "tl-ms-line",
+                stroke: {lp.stroke}, stroke-width: {lp.width}, stroke-dasharray: {lp.dash},
+                x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
+            if let Some((x0, x1)) = band {
+                rect {
+                    class: "tl-ms-band",
+                    fill: {bp.fill},
+                    x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: {n(y_last - y + 16.0)}, rx: "4" }
+            }
+            text { class: "tl-ms-name", x: {n(tl::plot_x0() - 10.0)}, y: {n(y + 4.0)}, text-anchor: "end", {label.clone()} }
+        }
+    }
+}
+
+fn tick_key(t: &tl::SceneTick) -> String {
+    format!("{:?}", t)
+}
+
+/// One scene: a tick, or a short bar when its *When* has an end. Excluded ones are
+/// hollow, cut ones dashed: a shape, not only a colour.
+fn scene_node(__scope: &mut RenderScope, state: BookState, t: tl::SceneTick) -> NodeHandle {
+    let class = format!(
+        "tl-scene {}{}{}{}{}",
+        tone_class(t.tone),
+        if t.bar { " is-bar" } else { "" },
+        if t.fuzzy { " is-fuzzy" } else { "" },
+        if t.place == tl::Place::Excluded { " is-excluded" } else { "" },
+        if t.place == tl::Place::Cut { " is-cut" } else { "" },
+    );
+    let id = t.id.clone();
+    let lit_id = t.id.clone();
+    let (x0, x1, y, bar) = (t.x0, t.x1, t.y, t.bar);
+    // The mark's paint unlit and lit (the open scene's: stroke and width change), and
+    // what tells which, once per attribute that asks.
+    let (off, on) = (paint::scene_mark(&t, false), paint::scene_mark(&t, true));
+    let [k1, k2, k3, k4]: [String; 4] = std::array::from_fn(|_| t.id.clone());
+    rsx! {
+        g {
+            class: {format!("{}{}", class, if is_open_scene(state, &lit_id) { " is-on" } else { "" })},
+            data-id: {id.clone()},
+            if bar {
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k1) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k2) { on.width } else { off.width }},
+                    x: {n(x0)}, y: {n(y - 5.0)}, width: {n((x1 - x0).max(3.0))}, height: "10", rx: "2" }
+            } else {
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k3) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k4) { on.width } else { off.width }},
+                    x: {n(x0 - 1.5)}, y: {n(y - 10.0)}, width: "3", height: "20", rx: "1.5" }
+            }
+        }
+    }
+}
+
+/// A scene's click target: a keyboard stop with the scene's spoken name.
+fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, t: tl::SceneTick, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x, y, w, hh) = t.hit();
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x / tl::W * 100.0,
+        y / h * 100.0,
+        w / tl::W * 100.0,
+        hh / h * 100.0,
+    );
+    let id = t.id.clone();
+    let lit_id = t.id.clone();
+    let (open_a, open_b) = (t.id.clone(), t.id.clone());
+    let tip = t.tip.clone();
+    let aria = format!("Open scene: {}", t.tip);
+    let title = t.title.clone();
+    rsx! {
+        div {
+            class: {if is_open_scene(state, &lit_id) { "tl-hit tl-hit-scene is-on" } else { "tl-hit tl-hit-scene" }},
+            data-id: {id.clone()},
+            data-title: {title.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            style: {style.clone()},
+            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b);
+                    return true;
+                }
+                false
+            },
+        }
+    }
+}
+
+/// A manuscript row's band: opens the manuscript view.
+fn ms_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, r: tl::MsRow, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x0, x1) = r.band.unwrap_or((tl::plot_x0(), tl::plot_x0()));
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x0 / tl::W * 100.0,
+        (r.y - 8.0) / h * 100.0,
+        (x1 - x0) / tl::W * 100.0,
+        (r.y_last - r.y + 16.0) / h * 100.0,
+    );
+    let root = r.id.clone().unwrap_or_default();
+    let (a, b) = (root.clone(), root.clone());
+    let aria = format!("Open the manuscript {}", r.title);
+    rsx! {
+        div {
+            class: "tl-hit tl-hit-ms",
+            data-id: {root.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-label: {aria.clone()},
+            title: {r.title.clone()},
+            style: {style.clone()},
+            onclick: move || super::super::binder::open_row(state, store, &a, crate::binder_model::Opens::Manuscript),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript);
+                    return true;
+                }
+                false
+            },
         }
     }
 }
@@ -909,11 +1154,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         timeline_drop,
         timeline_ribbon,
         timeline_lanes,
+        timeline_unread,
         ribbon_dragging,
         ribbon_over,
         ribbon_refusal,
         ..
     } = state;
+    let memos = layout_memo(state, store);
+    LAYOUT.with(|l| l.set(Some(memos)));
 
     // The drop overlay covers exactly the plot, in the drawing's own proportions.
     let overlay_style = format!(
@@ -947,6 +1195,25 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         aria-pressed: {move || timeline_lanes.get().to_string()},
                         onclick: move || toggle_zone(timeline_lanes, timeline_ribbon),
                         "lanes"
+                    }
+                }
+                if has_scenes(state, store) {
+                    div {
+                        class: {move || if timeline_unread.get() { "tl-zone is-on" } else { "tl-zone" }},
+                        id: "tl-unread",
+                        role: "button",
+                        tabindex: "0",
+                        aria-pressed: {move || timeline_unread.get().to_string()},
+                        title: "Show excluded and cut scenes in the Manuscripts zone",
+                        onclick: move || toggle_unread(state),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if e.key == "Enter" || e.is_space() {
+                                toggle_unread(state);
+                                return true;
+                            }
+                            false
+                        },
+                        "excluded & cut"
                     }
                 }
                 div {
@@ -997,22 +1264,51 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         }
 
                         // ── Zone 2: the lanes ──
-                        if current(state, store).ribbon_y.is_some() && current(state, store).lanes_on {
+                        if current(state, store).lanes_rule_y.is_some() {
                             g { class: "tl-zone-rule",
                                 line {
                                     stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
                                     x1: {n(tl::plot_x0() - 6.0)},
-                                    y1: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 4.0)},
+                                    y1: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0))},
                                     x2: {n(tl::plot_x1())},
-                                    y2: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 4.0)},
+                                    y2: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0))},
                                 }
                                 text {
                                     class: "tl-zone-name",
                                     x: {n(tl::plot_x0() - 10.0)},
-                                    y: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 1.0)},
+                                    y: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0) - 3.0)},
                                     text-anchor: "end",
                                     "who"
                                 }
+                            }
+                        }
+                        // ── The Manuscripts zone (P8c), between the ribbon and the lanes ──
+                        if current(state, store).ms_zone.is_some() {
+                            g { class: "tl-zone-rule tl-ms-zone",
+                                line {
+                                    stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
+                                    x1: {n(tl::plot_x0() - 6.0)},
+                                    y1: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0))},
+                                    x2: {n(tl::plot_x1())},
+                                    y2: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0))},
+                                }
+                                text {
+                                    class: "tl-zone-name",
+                                    x: {n(tl::plot_x0() - 10.0)},
+                                    y: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0) + 11.0)},
+                                    text-anchor: "end",
+                                    "manuscripts"
+                                }
+                            }
+                        }
+                        g { class: "tl-ms-rows",
+                            for r in current(state, store).ms_rows {
+                                g { key: {format!("{:?}", r)}, {ms_row_node(__scope, r.clone())} }
+                            }
+                        }
+                        g { class: "tl-scenes",
+                            for t in current(state, store).scene_ticks {
+                                g { key: {tick_key(&t)}, {scene_node(__scope, state, t.clone())} }
                             }
                         }
                         // Event bands over the lanes, behind everything that follows.
@@ -1129,6 +1425,18 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         for bh in bars_with_height(state, store) {
                             div { key: {format!("{}|{:?}|{}", bar_key(&bh.0), bh.1, "h")}, style: "display: contents;",
                                 {handle_node(__scope, state, bh.0.clone(), bh.1)}
+                            }
+                        }
+                        // A band under its ticks, so a tick is always the one pressed.
+                        // Only the first manuscript's opens, until P9 (`MsRow::opens`).
+                        for r in current(state, store).ms_rows.into_iter().filter(|r| r.opens) {
+                            div { key: {format!("{:?}|{:?}", r, height(state, store))}, style: "display: contents;",
+                                {ms_hit_node(__scope, state, store, r.clone(), height(state, store))}
+                            }
+                        }
+                        for t in current(state, store).scene_ticks {
+                            div { key: {format!("{}|{:?}", tick_key(&t), height(state, store))}, style: "display: contents;",
+                                {scene_hit_node(__scope, state, store, t.clone(), height(state, store))}
                             }
                         }
                     }

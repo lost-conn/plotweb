@@ -236,11 +236,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
     let Some(note) = open_note(state, store) else {
         return String::new();
     };
-    let text = time_entry::format_entry(
+    let notes = store.notes.get();
+    let text = time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     );
     if text.is_empty() { "Undated".to_string() } else { text }
 }
@@ -249,11 +251,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
 /// typed — so an unchanged Enter writes back exactly what was there.
 fn open_time_editor(state: BookState, store: AppStore) {
     let Some(note) = open_note(state, store) else { return };
-    state.time_draft.set(time_entry::format_entry(
+    let notes = store.notes.get();
+    state.time_draft.set(time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     ));
     state.time_error.set(None);
     state.time_editing.set(Some(note.id));
@@ -266,17 +270,28 @@ fn time_editor_open(state: BookState) -> bool {
 
 /// Commit the time field: the note's whole place in time, both halves at once.
 ///
+/// A note is placed against **notes** only: the ribbon draws nothing placed against a
+/// scene, so a scene's title is refused here ("No note is called …"), as before P8c.
+/// Scene titles are only *read* in a note's time (a placement made elsewhere), so the
+/// field opened on one shows it, and an unchanged Enter on it writes nothing.
+///
 /// Stored exactly as typed. There is deliberately **no** check against the note's event
 /// parent — whether a child may fall outside its parent's span is card 6's open
 /// question, so nothing here clamps, stretches or warns.
 fn commit_time(state: BookState, store: AppStore, book_id: String, text: String) {
     let Some(note_id) = open_note_id(state) else { return };
-    let entry = match time_entry::parse_entry(
-        &text,
-        &super::calendar::book_calendar(store),
-        &store.notes.get(),
-        &note_id,
-    ) {
+    let notes = store.notes.get();
+    let cal = super::calendar::book_calendar(store);
+    if open_note(state, store).is_some_and(|n| {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        !shown.is_empty() && shown == text.trim()
+    }) {
+        state.time_error.set(None);
+        state.time_editing.set(None);
+        return;
+    }
+    let entry = match time_entry::parse_entry(&text, &cal, &notes, &note_id) {
         Ok(entry) => entry,
         Err(e) => {
             state.time_error.set(Some(e));
@@ -319,7 +334,19 @@ fn time_preview(state: BookState, store: AppStore) -> (bool, String) {
     }
     let cal = super::calendar::book_calendar(store);
     let self_id = open_note_id(state).unwrap_or_default();
-    match time_entry::parse_entry(&state.time_draft.get(), &cal, &store.notes.get(), &self_id) {
+    let notes = store.notes.get();
+    let draft = state.time_draft.get();
+    // Unchanged from a placement against a scene (made elsewhere): Enter keeps it.
+    if let Some(n) = open_note(state, store) {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        if !shown.is_empty() && shown == draft.trim() {
+            if let Ok(entry) = time_entry::parse_entry_in(&draft, &cal, &notes, &scenes, &self_id) {
+                return (false, time_entry::describe(&entry, &cal));
+            }
+        }
+    }
+    match time_entry::parse_entry(&draft, &cal, &notes, &self_id) {
         Ok(entry) => (false, time_entry::describe(&entry, &cal)),
         Err(e) => (true, e),
     }
@@ -572,13 +599,173 @@ pub(in crate::pages::book) fn open_note_by_id(state: BookState, store: AppStore,
     super::notes::open_note_row(state, store, note_id);
 }
 
-fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+// ── Appears in, and Scenes during this event (P8c) ──────────────────────────
+
+/// One row of a scene group, flattened so the loop body is one element: a manuscript's
+/// heading, or a scene that opens.
+#[derive(Clone, Debug, PartialEq)]
+struct SceneRow {
+    key: String,
+    /// `None`: a heading.
+    scene: Option<String>,
+    title: String,
+    detail: String,
+    aria: String,
+    class: String,
+}
+
+fn scene_rows(groups: &[crate::scenes_model::RailGroup]) -> Vec<SceneRow> {
+    use crate::scenes_model::{Place, RailRow};
+    crate::scenes_model::rail_rows(groups)
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| match row {
+            RailRow::Group { title, tone } => SceneRow {
+                key: format!("{i}:g:{title}"),
+                scene: None,
+                class: format!(
+                    "note-scenes-ms {}",
+                    tone.map_or("is-cut".to_string(), |t| format!("tone-{t}"))
+                ),
+                title,
+                detail: String::new(),
+                aria: String::new(),
+            },
+            RailRow::Scene(s) => SceneRow {
+                key: format!("{i}:s:{}:{}", s.scene, s.detail()),
+                class: format!(
+                    "note-rail-row is-openable note-scene{}",
+                    if s.place == Place::Included { "" } else { " is-unread" }
+                ),
+                aria: s.aria(),
+                detail: s.detail(),
+                title: s.title,
+                scene: Some(s.scene),
+            },
+        })
+        .collect()
+}
+
+/// The open note's "Appears in" (§4): looked up in what the binder view worked out for
+/// every note at once, never computed per note.
+fn appears_now(state: BookState, store: AppStore) -> Option<crate::scenes_model::AppearsView> {
+    let id = open_note_id(state)?;
+    let bid = state.bid_signal.get();
+    store
+        .binder
+        .with(|b| b.as_ref().filter(|v| v.book_id == bid).and_then(|v| v.appears.get(&id).cloned()))
+}
+
+/// The open note's "Scenes during this event" (§4.3): the included scenes dated inside
+/// the event as the ribbon draws it, or placed during it (`cards::during_event`). Only
+/// for a note that is not an entity (a character's lifespan shows "Appears in").
+fn during_now(state: BookState, store: AppStore) -> Vec<crate::scenes_model::RailGroup> {
+    use super::super::timeline_layout as tl;
+    let Some(id) = open_note_id(state) else { return Vec::new() };
+    let notes = store.notes.get();
+    if notes.iter().find(|n| n.id == id).is_none_or(|n| n.is_entity) {
+        return Vec::new();
+    }
+    let bid = state.bid_signal.get();
+    let Some((scenes, manuscripts)) = store.binder.with(|b| {
+        b.as_ref()
+            .filter(|v| v.book_id == bid && !v.scenes.is_empty())
+            .map(|v| (v.scenes.clone(), v.manuscript_titles.clone()))
+    }) else {
+        return Vec::new();
+    };
+    let calendar = super::calendar::book_calendar(store);
+    let rib = tl::ribbon_of(&tl::notes_only(&notes, &scenes), &calendar, super::timeline::book_span_rule(store));
+    let drawn = rib.drawn.get(&id).map(|d| crate::scenes_model::during_extent(d.start, d.end));
+    let ids = crate::local_book::with_open_project(&bid, |p| {
+        plotweb_common::tree::cards::during_event(&p.tree(), &id, drawn)
+    })
+    .unwrap_or_default();
+    crate::scenes_model::during_groups(&ids, &scenes, &manuscripts)
+}
+
+fn scene_group(
+    __scope: &mut RenderScope,
+    state: BookState,
+    store: AppStore,
+    id: &'static str,
+    heading: impl Fn() -> String + 'static,
+    rows: impl Fn() -> Vec<SceneRow> + 'static + Copy,
+) -> NodeHandle {
     rsx! {
+        div { class: "note-rail-group note-scenes", id: id,
+            div { class: "note-rail-heading", {heading()} }
+            for row in rows() {
+                div { key: {row.key.clone()}, style: "display: contents;",
+                    {scene_row(__scope, state, store, row.clone())}
+                }
+            }
+        }
+    }
+}
+
+fn scene_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row: SceneRow) -> NodeHandle {
+    let class = row.class.clone();
+    let title = row.title.clone();
+    let detail = row.detail.clone();
+    let has_detail = !detail.is_empty();
+    match row.scene.clone() {
+        None => rsx! {
+            div { class: {class.clone()}, span { class: "note-scenes-dot" } {title.clone()} }
+        },
+        Some(scene) => {
+            let (a, b) = (scene.clone(), scene.clone());
+            let aria = row.aria.clone();
+            let data_id = scene.clone();
+            let open = move |s: &str| {
+                if let Some(note) = open_note_id(state) {
+                    super::super::scene_nav::open_from_note(state, store, s, &note);
+                }
+            };
+            rsx! {
+                div {
+                    class: {class.clone()},
+                    data-id: {data_id.clone()},
+                    role: "button",
+                    tabindex: "0",
+                    aria-label: {aria.clone()},
+                    onclick: move || open(&a),
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if e.key == "Enter" || e.is_space() {
+                            open(&b);
+                            return true;
+                        }
+                        false
+                    },
+                    span { class: "note-rail-label", {title.clone()} }
+                    if has_detail {
+                        span { class: "note-scene-detail", {detail.clone()} }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let appears_rows = move || appears_now(state, store).map(|v| scene_rows(&v.groups)).unwrap_or_default();
+    let appears_heading = move || appears_now(state, store).map(|v| v.heading()).unwrap_or_default();
+    // Worked out once per change of what it reads, not once per read.
+    let during = Memo::new(move || during_now(state, store));
+    let during_rows = move || scene_rows(&during.get());
+    let rail = rsx! {
         aside { class: "note-rail",
             {rail_group(__scope, state, store, "References", "is-out", sigils::outbound)}
             {rail_group(__scope, state, store, "Mentioned by", "is-in", |n, notes, _| {
                 sigils::inbound(n, notes)
             })}
+            // Shown only on a note some card names (§4.1).
+            if appears_now(state, store).is_some() {
+                {scene_group(__scope, state, store, "note-appears", appears_heading, appears_rows)}
+            }
+            if !during.get().is_empty() {
+                {scene_group(__scope, state, store, "note-during", || "Scenes during this event, by date".to_string(), during_rows)}
+            }
             div { class: "note-rail-group",
                 div { class: "note-rail-heading", "Tags" }
                 if open_note(state, store).map(|n| n.links.tags.is_empty()).unwrap_or(true) {
@@ -597,7 +784,10 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
                 }
             }
         }
-    }
+    };
+    // Its scene entries, for Back from a scene opened from them (P8c).
+    super::super::scene_nav::remember_note_rail(&rail);
+    rail
 }
 
 /// Wire Up/Down/Enter/Tab/Escape to the menu.

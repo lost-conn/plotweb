@@ -17,7 +17,15 @@ import { Page } from "@playwright/test";
  * Leaves the page on `/health`, which is this origin without the app; go on from there.
  */
 
-const TOOL = path.join(__dirname, "..", "..", "target", "debug", "examples", "legacy_edit");
+// Where cargo put it: `CARGO_TARGET_DIR` when set (a relative one is the repo root's,
+// as cargo reads it from there), else the repo's own `target/`.
+const REPO_ROOT = path.join(__dirname, "..", "..");
+const TOOL = path.join(
+  path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR || "target"),
+  "debug",
+  "examples",
+  "legacy_edit",
+);
 
 /** The stored pieces of `doc`: its live generation's snapshot, then its deltas. */
 async function stored(page: Page, doc: string): Promise<{ generation: string; pieces: Array<[string, string]> }> {
@@ -107,4 +115,20 @@ export async function legacyReorder(page: Page, bookId: string, chapterIds: stri
 /** An unsent paragraph at the end of a chapter this device has opened. */
 export async function legacyParagraph(page: Page, bookId: string, chapterId: string, text: string) {
   await edit(page, bookId, `chapter:${chapterId}`, ["append", text]);
+}
+
+/**
+ * A second manuscript in the book's project, holding one scene whose POV is the note
+ * `povNoteId` (P8c). Nothing in the UI makes a second manuscript yet (P9 will), so this
+ * makes it with the project operations the client runs and leaves it unsent, for the
+ * client to push when the book next opens. Not legacy work: it only borrows the tool.
+ */
+export async function secondManuscript(
+  page: Page,
+  bookId: string,
+  ms: { id: string; title: string },
+  scene: { id: string; title: string },
+  povNoteId: string,
+) {
+  await edit(page, bookId, `project:${bookId}`, ["manuscript", ms.id, ms.title, scene.id, scene.title, povNoteId]);
 }

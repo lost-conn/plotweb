@@ -48,7 +48,10 @@ export PLOTWEB_CRDT_DIR="${E2E_STATE}/crdt"
 # three variables is set, whatever this shell happens to export.
 unset PLOTWEB_CUTOVER_BOOKS PLOTWEB_PROJECTS_BOOKS PLOTWEB_BINDER_BOOKS PLOTWEB_F6
 case "${PLOTWEB_E2E_MODE:-}" in
-  "") ;;
+  "")
+    # Makes a second manuscript, which nothing in the UI can yet (tests/legacy-device.ts).
+    cargo build -p plotweb-crdt --example legacy_edit
+    ;;
   flips)
     # `npm run test:flips`: books are moved between their old document and their project,
     # and the binder switched off, through two files in the state dir, re-read when they

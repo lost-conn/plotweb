@@ -1033,6 +1033,9 @@ pub(super) const NOTES_CSS: &str = r#"
     letter-spacing: 0.08em;
     color: var(--rinch-color-placeholder);
 }
+.tl-word-ms {
+    color: var(--rinch-color-dimmed);
+}
 .tl-word-lane.is-muted {
     opacity: 0.5;
 }
@@ -1448,6 +1451,164 @@ pub(super) const NOTES_CSS: &str = r#"
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* ── The Manuscripts zone (P8c): a row per manuscript, a tick per dated scene ──
+   Each manuscript draws in its own tone (its place in the binder); excluded
+   scenes are hollow and cut ones dashed, so neither is told by colour alone.
+   Spelled out per tone rather than through a custom property set on the
+   element, which the native renderer does not resolve. */
+.tl-ms-row.tone-0 .tl-ms-band { fill: var(--rinch-color-violet-6); }
+.tl-scene.tone-0 .tl-scene-mark { fill: var(--rinch-color-violet-6); stroke: var(--rinch-color-violet-6); }
+.spine-scene.tone-0, .spine-scene.tone-0.is-on { border-left-color: var(--rinch-color-violet-6); }
+.note-scenes-ms.tone-0 .note-scenes-dot { background: var(--rinch-color-violet-6); }
+.tl-ms-row.tone-1 .tl-ms-band { fill: var(--rinch-color-orange-6); }
+.tl-scene.tone-1 .tl-scene-mark { fill: var(--rinch-color-orange-6); stroke: var(--rinch-color-orange-6); }
+.spine-scene.tone-1, .spine-scene.tone-1.is-on { border-left-color: var(--rinch-color-orange-6); }
+.note-scenes-ms.tone-1 .note-scenes-dot { background: var(--rinch-color-orange-6); }
+.tl-ms-row.tone-2 .tl-ms-band { fill: var(--rinch-color-blue-6); }
+.tl-scene.tone-2 .tl-scene-mark { fill: var(--rinch-color-blue-6); stroke: var(--rinch-color-blue-6); }
+.spine-scene.tone-2, .spine-scene.tone-2.is-on { border-left-color: var(--rinch-color-blue-6); }
+.note-scenes-ms.tone-2 .note-scenes-dot { background: var(--rinch-color-blue-6); }
+.tl-ms-row.tone-3 .tl-ms-band { fill: var(--rinch-color-pink-6); }
+.tl-scene.tone-3 .tl-scene-mark { fill: var(--rinch-color-pink-6); stroke: var(--rinch-color-pink-6); }
+.spine-scene.tone-3, .spine-scene.tone-3.is-on { border-left-color: var(--rinch-color-pink-6); }
+.note-scenes-ms.tone-3 .note-scenes-dot { background: var(--rinch-color-pink-6); }
+.tl-ms-row.is-cut .tl-ms-band { fill: var(--rinch-color-dimmed); }
+.tl-scene.is-cut .tl-scene-mark { fill: var(--rinch-color-dimmed); stroke: var(--rinch-color-dimmed); }
+.spine-scene.is-cut, .spine-scene.is-cut.is-on { border-left-color: var(--rinch-color-dimmed); }
+.note-scenes-ms.is-cut .note-scenes-dot { background: var(--rinch-color-dimmed); }
+.tl-ms-line {
+    stroke: var(--pw-hairline);
+    stroke-width: 1;
+}
+.tl-ms-row.is-cut .tl-ms-line {
+    stroke: var(--rinch-color-border);
+    stroke-dasharray: 4 3;
+}
+.tl-ms-band {
+    opacity: 0.18;
+}
+.tl-svg .tl-ms-name {
+    font-size: 11px;
+    fill: var(--rinch-color-dimmed);
+}
+.tl-scene-mark {
+    stroke-width: 1;
+}
+.tl-scene.is-fuzzy .tl-scene-mark {
+    opacity: 0.55;
+    stroke-dasharray: 2 2;
+}
+.tl-scene.is-excluded .tl-scene-mark {
+    fill: var(--rinch-color-surface);
+    stroke-width: 1.5;
+}
+.tl-scene.is-cut .tl-scene-mark {
+    fill: none;
+    stroke-dasharray: 3 2;
+    stroke-width: 1.5;
+}
+.tl-scene.is-on .tl-scene-mark {
+    stroke: var(--rinch-color-text);
+    stroke-width: 2;
+}
+.tl-hit-scene:hover,
+.tl-hit-ms:hover {
+    background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
+}
+.tl-hit-scene:focus-visible,
+.tl-hit-ms:focus-visible,
+.tl-zone:focus-visible,
+.tl-back:focus-visible,
+.spine-scene:focus-visible,
+.note-scene:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: 1px;
+}
+.tl-back {
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-teal-7, var(--rinch-color-teal-6));
+    cursor: pointer;
+    padding: 2px 0;
+    user-select: none;
+}
+.notes-pane-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.spine-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--pw-space-xs);
+}
+.spine-status {
+    font-size: var(--pw-text-2xs);
+    color: var(--rinch-color-dimmed);
+}
+.spine-scene {
+    border: 1px solid var(--rinch-color-border);
+    border-left: 4px solid var(--rinch-color-dimmed);
+    border-radius: var(--pw-radius-sm);
+    background: var(--rinch-color-surface);
+    padding: var(--pw-space-xs) var(--pw-space-sm);
+    cursor: pointer;
+    min-width: 0;
+}
+.spine-scene.is-excluded {
+    border-left-style: double;
+    opacity: 0.75;
+}
+.spine-scene.is-cut {
+    border-style: dashed;
+    opacity: 0.75;
+}
+.spine-scene.is-fuzzy {
+    border-top-style: dashed;
+    border-bottom-style: dashed;
+    border-right-style: dashed;
+}
+.spine-scene.is-on {
+    border-top-color: var(--rinch-color-teal-6);
+    border-right-color: var(--rinch-color-teal-6);
+    border-bottom-color: var(--rinch-color-teal-6);
+}
+.spine-scene-where {
+    font-size: var(--pw-text-2xs);
+    color: var(--rinch-color-dimmed);
+}
+/* A note's "Appears in" and "Scenes during this event" (P8c, §4). */
+.note-scenes-ms {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 12px;
+    margin: 8px 0 2px;
+}
+.note-scenes-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+.note-scenes-ms.is-cut .note-scenes-dot {
+    background: none;
+    border: 1px dashed var(--rinch-color-dimmed);
+}
+.note-scene {
+    flex-wrap: wrap;
+}
+.note-scene-detail {
+    margin-left: auto;
+    color: var(--rinch-color-dimmed);
+    font-size: 11.5px;
+}
+.note-scene.is-unread .note-rail-label {
+    color: var(--rinch-color-dimmed);
 }
 
 @media (max-width: 768px) {

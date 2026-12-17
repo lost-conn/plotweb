@@ -129,6 +129,12 @@ pub struct BinderView {
     pub named: BTreeMap<String, crate::scene_card_model::Named>,
     /// The project's status list (`meta.statuses`, or the starting one).
     pub statuses: Vec<plotweb_common::tree::cards::Status>,
+    /// Every live scene, for the timeline's Manuscripts zone and the note rail (P8c).
+    pub scenes: Vec<crate::scenes_model::SceneLine>,
+    /// Each note's "Appears in", for every note some card names (one walk, P8c).
+    pub appears: BTreeMap<String, crate::scenes_model::AppearsView>,
+    /// The manuscripts in binder order: (root id, title).
+    pub manuscript_titles: Vec<(String, String)>,
 }
 
 impl BinderView {
@@ -171,9 +177,11 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     let mut view = BinderView { book_id: book_id.to_string(), ..Default::default() };
     (view.cards, view.named) = crate::scene_card_model::collect(&tree);
     view.statuses = project.statuses();
+    let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
         let numerals = binder::numerals(&tree, root.as_str(), &meta);
+        crate::scenes_model::labels_of(&tree, root.as_str(), &meta, &numerals, &mut labels);
         let deepest_hidden = meta.levels.len() > 1;
         let deepest = meta.levels.last().cloned();
         let ctx = Ctx {
@@ -207,6 +215,9 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         }
     }
     view.trash_count = tree.trash().len();
+    view.scenes = crate::scenes_model::scene_lines(&tree, &labels, &view.statuses);
+    view.appears = crate::scenes_model::appears_views(&tree, &labels);
+    view.manuscript_titles = crate::scenes_model::manuscript_titles(&tree);
     view
 }
 

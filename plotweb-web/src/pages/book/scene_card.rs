@@ -117,18 +117,28 @@ fn data_of(state: BookState, store: AppStore, id: &str) -> Option<model::CardDat
     })
 }
 
+/// What a scene's *When* may be placed against: the notes, then the scenes by title
+/// (§2.3: "after *Dawn at the marker stones*"; P8c), which a name both share does not
+/// reach ([`super::time_entry::parse_entry_in`]).
+fn when_targets(state: BookState, store: AppStore) -> (Vec<plotweb_common::Note>, Vec<plotweb_common::Note>) {
+    let notes = store.notes.get();
+    let scenes = super::scene_nav::scene_targets(state, store, &notes);
+    (notes, scenes)
+}
+
 /// The *When* as the time field writes it ("" when there is none), naming a scene it is
 /// placed against by its title too.
-fn when_text(store: AppStore, data: &model::CardData) -> String {
-    let notes = store.notes.get();
-    let text = super::time_entry::format_entry(
+fn when_text(state: BookState, store: AppStore, data: &model::CardData) -> String {
+    let (notes, scenes) = when_targets(state, store);
+    let text = super::time_entry::format_entry_in(
         data.span.as_ref(),
         data.relative.as_ref(),
         &super::panes::calendar::book_calendar(store),
         &notes,
+        &scenes,
     );
     match &data.relative {
-        Some(rel) if !notes.iter().any(|n| n.id == rel.note_id) => {
+        Some(rel) if !notes.iter().chain(&scenes).any(|n| n.id == rel.note_id) => {
             let named = store.binder.with(|b| b.as_ref().and_then(|v| v.named.get(&rel.note_id).cloned()));
             match named {
                 Some(Named::Live(t)) | Some(Named::Trashed(t)) => text.replace("another note", &t),
@@ -325,29 +335,64 @@ pub(super) fn go_back(state: BookState, store: AppStore) {
     match (to, back) {
         (BookPane::Editor(scene), Some((left, top))) if left == scene => {
             state.note_return.set(BookPane::Chapters);
-            if state.loaded_chapter_id.get().as_deref() == Some(scene.as_str()) {
-                state.active_pane.set(BookPane::Editor(scene));
-            } else {
-                super::panes::chapters::do_switch_chapter(state, store, &scene);
-            }
-            // Twice: once laid out, and again once a reopened chapter has its text.
-            for delay in [0, 250] {
-                rinch_core::reactive::unowned(|| {
-                    rinch_core::set_timeout(delay, move || {
-                        if state.live()
-                            && let Some(s) = editor_scroller()
-                        {
-                            s.set_scroll_top(top);
-                        }
-                    })
-                });
-            }
+            return_to_scene(state, store, &scene, top);
         }
         (BookPane::Editor(scene), None) if state.loaded_chapter_id.get().as_deref() != Some(scene.as_str()) => {
             super::panes::chapters::do_switch_chapter(state, store, &scene);
         }
         (to, _) => state.active_pane.set(to),
     }
+}
+
+/// Show scene `scene` again at scroll place `top` (reopened first if the editor has
+/// since loaded something else): Back from a chip's note, and the timeline's "Back to …"
+/// (P8c).
+pub(super) fn return_to_scene(state: BookState, store: AppStore, scene: &str, top: f64) {
+    if state.loaded_chapter_id.get().as_deref() == Some(scene) {
+        state.active_pane.set(BookPane::Editor(scene.to_string()));
+    } else {
+        super::panes::chapters::do_switch_chapter(state, store, scene);
+    }
+    // Twice: once laid out, and again once a reopened chapter has its text.
+    for delay in [0, 250] {
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(delay, move || {
+                if state.live()
+                    && let Some(s) = editor_scroller()
+                {
+                    s.set_scroll_top(top);
+                }
+            })
+        });
+    }
+}
+
+/// Give the keyboard back to the *When* chip once the scene shows again (the timeline's
+/// "Back to …", P8c): its value on the desktop card, or the phone's fold line, which
+/// holds it. Both are tried, the fold line first: the one the screen hides takes no
+/// focus in a browser.
+pub(super) fn focus_when(state: BookState) {
+    super::scene_nav::focus_once_drawn(state, move || {
+        let Some(root) = EDITOR_ROOT.with(|r| r.borrow().clone()) else { return false };
+        let mut found = false;
+        for selector in ["#scene-card-fold", "#scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
+            if let Some(el) = root.query_selector(selector) {
+                el.focus();
+                found = true;
+            }
+        }
+        found
+    });
+}
+
+/// A dated *When* chip's value: the timeline, at this scene's tick (§1.1, §3.1).
+fn open_when(state: BookState, store: AppStore) {
+    let Some(scene) = open_id(state) else { return };
+    flush_synopsis(state, store);
+    state.card.sheet.set(false);
+    state.card.picker.set(None);
+    let top = editor_scroller().map_or(0.0, |s| s.scroll_top());
+    super::scene_nav::open_timeline_at(state, store, &scene, top);
 }
 
 // ── Pickers ──────────────────────────────────────────────────────────────────
@@ -357,7 +402,7 @@ fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
     state.card.query.set(String::new());
     state.card.when_error.set(None);
     if field == Field::When {
-        let text = data_of(state, store, id).map(|d| when_text(store, &d)).unwrap_or_default();
+        let text = data_of(state, store, id).map(|d| when_text(state, store, &d)).unwrap_or_default();
         state.card.when_initial.set(text.clone());
         state.card.when_draft.set(text);
     }
@@ -480,7 +525,8 @@ fn commit_when(state: BookState, store: AppStore) {
         return;
     }
     let cal = super::panes::calendar::book_calendar(store);
-    match super::time_entry::parse_entry(&state.card.when_draft.get(), &cal, &store.notes.get(), &id) {
+    let (notes, scenes) = when_targets(state, store);
+    match super::time_entry::parse_entry_in(&state.card.when_draft.get(), &cal, &notes, &scenes, &id) {
         Ok(entry) => {
             close_picker(state);
             write(state, &id, model::when_patch(&data, entry.span, entry.relative));
@@ -495,7 +541,8 @@ fn when_preview(state: BookState, store: AppStore) -> (bool, String) {
     }
     let cal = super::panes::calendar::book_calendar(store);
     let self_id = state.card.picker.get().map(|(id, _)| id).unwrap_or_default();
-    match super::time_entry::parse_entry(&state.card.when_draft.get(), &cal, &store.notes.get(), &self_id) {
+    let (notes, scenes) = when_targets(state, store);
+    match super::time_entry::parse_entry_in(&state.card.when_draft.get(), &cal, &notes, &scenes, &self_id) {
         Ok(entry) => (false, super::time_entry::describe(&entry, &cal)),
         Err(e) => (true, e),
     }
@@ -781,6 +828,9 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
 
 // ── The card ─────────────────────────────────────────────────────────────────
 
+/// What a *When* chip's value opens: not a note, the timeline (P8c).
+const OPENS_TIMELINE: &str = "\u{0}timeline";
+
 /// One chip, flattened so the loop body is a single element.
 #[derive(Clone, Debug, PartialEq)]
 struct ChipRow {
@@ -831,7 +881,7 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
     };
     named("pov", "POV", &card.pov, Field::Pov, &mut rows);
     named("setting", "Where", &card.setting, Field::Setting, &mut rows);
-    let when = when_text(store, &card.data);
+    let when = when_text(state, store, &card.data);
     if !when.is_empty() || editable {
         rows.push(ChipRow {
             key: format!("when:{when}"),
@@ -841,7 +891,10 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
             class: if when.is_empty() { "sc-chip add".into() } else { "sc-chip".into() },
             add: when.is_empty(),
             pill: None,
-            opens: None,
+            // A scene the timeline ticks: its value opens the timeline at the tick (P8c);
+            // its ▾ edits. One placed against nothing drawn has no tick: its value edits.
+            opens: (!when.is_empty() && super::scene_nav::tick_place(state, store, &card.id).is_some())
+                .then(|| OPENS_TIMELINE.to_string()),
             field: editable.then_some(Field::When),
         });
     }
@@ -910,6 +963,7 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
 fn press_value(state: BookState, store: AppStore, opens: Option<String>, field: Option<Field>) {
     let open = open_id(state).unwrap_or_default();
     match (opens, field) {
+        (Some(t), _) if t == OPENS_TIMELINE => open_when(state, store),
         (Some(note), _) => open_note(state, store, &open, &note),
         (None, Some(f)) => open_picker(state, store, &open, f),
         (None, None) => {}
@@ -941,6 +995,7 @@ fn render_chip(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     };
     let value_acts = row.opens.is_some() || row.field.is_some();
     let value_aria = match &row.opens {
+        Some(t) if t == OPENS_TIMELINE => format!("Show on the timeline: {}", row.value),
         Some(_) => format!("Open {}: {}", row.label, row.value),
         None => format!("Change {}: {}", row.label, row.value),
     };
@@ -1142,7 +1197,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
     let folded = move || {
         card()
             .map(|c| {
-                let when = when_text(store, &c.data);
+                let when = when_text(state, store, &c.data);
                 model::folded(&c, &when)
             })
             .unwrap_or_default()
