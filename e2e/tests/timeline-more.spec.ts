@@ -62,7 +62,7 @@ test("seven scenes on one date: five ticks and a +2 that lists the other two", a
   // The whole list is inside the drawing, whichever way it opened.
   const inside = async () => {
     const l = await list.boundingBox();
-    const d = await page.locator("#timeline-pane .tl-hit-more").locator("xpath=..").boundingBox();
+    const d = await page.locator("#timeline-pane .tl-hits").boundingBox();
     return !!l && !!d && l.y >= d.y - 1 && l.y + l.height <= d.y + d.height + 1;
   };
   expect(await inside()).toBe(true);
@@ -75,7 +75,9 @@ test("seven scenes on one date: five ticks and a +2 that lists the other two", a
   // A press outside closes it.
   await more.click();
   await expect(list).toBeVisible();
-  await page.locator("#timeline-pane h2, #timeline-pane .tl-status").first().click();
+  // (The backdrop takes the press: a mouse press where the status line is.)
+  const at = await page.locator("#timeline-pane .tl-status").boundingBox();
+  await page.mouse.click(at!.x + 5, at!.y + at!.height / 2);
   await expect(list).toHaveCount(0);
   await expect(more).toHaveAttribute("aria-expanded", "false");
 
