@@ -262,7 +262,11 @@ fn drop_now(state: BookState, store: AppStore) {
     state.binder_drop.set(None);
     let (Some(dragged), Some(target)) = (dragged, target) else { return };
     let b = bid(state);
-    let plan = crate::local_book::with_open_project(&b, |p| binder_model::plan_drop(&p.tree(), &dragged, &target));
+    // While the manuscript filter is on, a drop among its rows is refused (§5).
+    let filtering = super::ms_filter::active(state, store);
+    let plan = crate::local_book::with_open_project(&b, |p| {
+        binder_model::plan_drop_filtered(&p.tree(), &dragged, &target, filtering)
+    });
     match plan {
         Some(Ok(Drop::Move { parent, index })) => move_and_tell(state, store, &dragged, &parent, index),
         Some(Ok(Drop::Delete)) => delete_and_tell(state, store, &dragged),
@@ -271,11 +275,14 @@ fn drop_now(state: BookState, store: AppStore) {
     }
 }
 
-/// Whether a drop on `target` would be shown (into itself shows nothing).
+/// Whether a drop on `target` would be shown (into itself shows nothing, and nor does a
+/// row of the manuscript while the filter is on: the drop is refused).
 fn highlight(state: BookState, target: &Target) -> bool {
     let Some(dragged) = state.binder_drag.get() else { return false };
+    let filtering = state.ms_filter.with(|f| !f.is_empty());
     crate::local_book::with_open_project(&bid(state), |p| {
-        !matches!(binder_model::plan_drop(&p.tree(), &dragged, target), Err(NoDrop(None)))
+        let plan = binder_model::plan_drop_filtered(&p.tree(), &dragged, target, filtering);
+        !matches!(plan, Err(NoDrop(None))) && !(filtering && plan == Err(NoDrop(Some(binder_model::FILTER_DRAG))))
     })
     .unwrap_or(false)
 }
@@ -686,6 +693,21 @@ fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
         .collect()
 }
 
+/// The manuscript rows the manuscript filter keeps (P8d, §5), and whether a row is only
+/// the way to a match (drawn faint). Read from the filter's memo: nothing is worked out
+/// per row.
+fn filtered_manuscript(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
+    let rows = rows_in(store, |a| matches!(a, Area::Manuscript(_)));
+    let shown = super::ms_filter::current(state, store);
+    rows.into_iter()
+        .filter(|r| shown.is_shown(&r.id))
+        .map(|r| {
+            let muted = shown.is_muted(&r.id);
+            (r, muted)
+        })
+        .collect()
+}
+
 fn row_key(row: &BinderRow) -> String {
     format!("{row:?}")
 }
@@ -712,6 +734,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         div { class: "binder", id: "binder",
             div { class: "bsec",
                 span { class: "bsec-label", "Manuscript" }
+                {super::ms_filter::render_toggle(__scope, state, store)}
                 span {
                     class: "bsec-add",
                     title: "New chapter",
@@ -725,11 +748,24 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                     {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
                 }
             }
-            div { class: "brows",
-                for row in rows_in(store, |a| matches!(a, Area::Manuscript(_))) {
-                    div { key: row_key(&row), style: "display: contents;",
-                        {render_row(__scope, state, store, row.clone())}
+            // While a filter is on the header says how much of the manuscript shows (§5).
+            if super::ms_filter::active(state, store) {
+                div { class: "bsec-sub", id: "ms-filter-counts", aria-live: "polite",
+                    {move || super::ms_filter::header_counts(state, store)}
+                }
+            }
+            {super::ms_filter::render_bar(__scope, state, store)}
+            div { class: "brows", id: "binder-manuscript-rows",
+                for item in filtered_manuscript(state, store) {
+                    div {
+                        key: format!("{}|{}", row_key(&item.0), item.1),
+                        class: if item.1 { "is-muted" } else { "" },
+                        style: "display: contents;",
+                        {render_row(__scope, state, store, item.0.clone())}
                     }
+                }
+                if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched == 0 {
+                    div { class: "bempty", id: "ms-filter-empty", "Nothing in the manuscript matches the filter." }
                 }
             }
 

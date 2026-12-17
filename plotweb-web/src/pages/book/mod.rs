@@ -23,6 +23,7 @@ mod css;
 mod feedback;
 mod flush;
 mod modals;
+mod ms_filter;
 pub(crate) mod notes_filter;
 mod panes;
 mod plain_list;
@@ -203,6 +204,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // parameter list. Destructured back into plain locals immediately below so every
     // closure and rsx block downstream is unchanged from before the split.
     let state = BookState::new(&book_id, page);
+    // The manuscript filter's result, once per write or filter change (P8d).
+    ms_filter::install(state, store);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
     // are destructured here; the rest ride along on `state`, passed whole to the
     // `panes::*::render` / `modals::render` calls at the bottom of this function.
