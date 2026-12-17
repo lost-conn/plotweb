@@ -98,10 +98,13 @@ notes list and must not be an event too). The note rail shows "Appears in" and, 
 non-entity note, "Scenes during this event" (`cards::during_event` with the ribbon's drawn extent).
 A tick, spine entry or rail entry opens the scene (`scene_nav`); the editor's Back returns there
 (`scene_return`, only while that scene is shown; a binder open clears it), focus on what was
-pressed. A *When* chip opens the timeline at its tick ("Back to …", turning "excluded & cut" on
-if needed) only when `timeline_layout::tick_place` says it has one; its ▾ edits. A *When* or a
-note's time may name a scene (`scene_targets`, read by `time_entry::{parse,format}_entry_in`
-after the notes: a name a note and a scene share is the note's). The timeline and spine layouts
+pressed (`scene_nav::focus_once_drawn`: tried until drawn, about 2 s, stopping once the author
+has put the keyboard elsewhere). A *When* chip opens the timeline at its tick ("Back to …",
+turning "excluded & cut" on if needed) only when `timeline_layout::tick_place` says it has one;
+its ▾ edits. A scene's *When* may name a scene (`scene_targets`, parsed by
+`time_entry::parse_entry_in` after the notes: a name a note and a scene share is the note's); a
+note's own time names notes only (the ribbon cannot draw a note placed against a scene), and
+reads a scene's title only where one is already there (`format_entry_in`). The timeline and spine layouts
 are memos, kept as they are while the timeline is not the pane shown. Reading never writes.
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.

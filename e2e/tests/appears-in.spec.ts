@@ -166,7 +166,7 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
   await expect(page.locator(".note-editor-topbar-left")).toBeHidden();
 });
 
-test("an event lists the scenes during it, by date, and a note can be placed against a scene", async ({ page }) => {
+test("an event lists the scenes during it, by date; a note is placed against notes only", async ({ page }) => {
   test.setTimeout(240_000);
   await binderBook(page, "Survey Year", BOOK.slice(0, 3));
   await createNote(page, "Royal Survey");
@@ -189,13 +189,31 @@ test("an event lists the scenes during it, by date, and a note can be placed aga
   await expect(during.locator(".note-scene-detail")).toHaveText(["Chapter 2", "Chapter 1"]);
   await during.locator(".note-scene", { hasText: "Dawn" }).click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
+  // Back to a note that is slow to come back: its entry still gets the keyboard once
+  // the note is drawn, not the page.
+  const slow = "**/api/books/*/notes/*";
+  await page.route(slow, async (route) => {
+    if (route.request().method() === "GET") await new Promise((r) => setTimeout(r, 600));
+    await route.continue();
+  });
   await page.locator(".editor-topbar-left button").first().click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Royal Survey");
   await expect(during.locator(".note-scene", { hasText: "Dawn" })).toBeFocused();
+  await page.unroute(slow);
 
-  // A note's own time can name a scene, and says it by its title.
+  // A note's own time names notes only: the ribbon could not draw one placed against a
+  // scene, so a scene's title is refused (the scene card's *When* is where it is offered).
   await openNote(page, "Rumour");
-  await setTime(page, "after Noon", "after Noon");
+  await page.locator("#note-facet-when").click();
+  const input = page.locator("#note-time-editor input");
+  await input.fill("after Noon");
+  await input.press("Enter");
+  await expect(page.locator("#note-time-editor .note-time-preview")).toHaveText("No note is called “Noon”.");
+  await expect(page.locator("#note-time-editor")).toBeVisible();
+  await page.locator("#note-time-cancel button").click();
+  await expect(page.locator("#note-time-editor")).toBeHidden();
+  // A note's name still works there.
+  await setTime(page, "after Royal Survey", "after Royal Survey");
 });
 
 test.describe("on a phone", () => {
