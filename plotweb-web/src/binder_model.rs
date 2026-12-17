@@ -135,6 +135,24 @@ pub struct BinderView {
     pub appears: BTreeMap<String, crate::scenes_model::AppearsView>,
     /// The manuscripts in binder order: (root id, title).
     pub manuscript_titles: Vec<(String, String)>,
+    /// Every node of every manuscript, collapsed ones' children too, depth first (the
+    /// manuscript filter's walk, P8d: [`filter_rows`]).
+    pub ms_nodes: Vec<MsNode>,
+}
+
+/// One node of a manuscript, as the manuscript filter reads it (P8d).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MsNode {
+    pub id: String,
+    /// `None` for the manuscript root.
+    pub parent: Option<String>,
+    /// It has a scene card (a node with a role, Q1 (b)): what the filter narrows.
+    pub card: bool,
+    /// Counted as manuscript text.
+    pub included: bool,
+    /// Its own body (its words, when it matches).
+    pub body: Option<String>,
+    pub role: Option<String>,
 }
 
 impl BinderView {
@@ -197,6 +215,17 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
             if let Some(body) = tree.record(section.id.as_str()).and_then(|r| r.body.clone()) {
                 view.included_bodies.push(body);
             }
+        }
+        for id in tree.subtree(root.as_str()) {
+            let Some(record) = tree.record(id.as_str()) else { continue };
+            view.ms_nodes.push(MsNode {
+                parent: (id != *root).then(|| tree.parent(id.as_str()).map(|p| p.0.clone())).flatten(),
+                card: plotweb_common::tree::cards::has_card(&tree, id.as_str()),
+                included: tree.included(id.as_str()),
+                body: record.body.clone(),
+                role: record.role.as_ref().map(|r| r.0.clone()),
+                id: id.0,
+            });
         }
         view.manuscripts.push((root.0.clone(), meta));
     }
@@ -340,6 +369,8 @@ pub struct Tile {
     pub counted: Vec<String>,
     /// Inside the manuscript but not counted (excluded, or under an excluded node).
     pub dimmed: bool,
+    /// Shown only because something under it matches the manuscript filter (P8d).
+    pub muted: bool,
     pub opens: Opens,
 }
 
@@ -393,6 +424,7 @@ fn outline_walk(
                 Vec::new()
             },
             dimmed: !included,
+            muted: false,
             opens: opens_of(tree, child.as_str()).unwrap_or(Opens::Chapter),
         };
         if kids == 0 {
@@ -405,6 +437,278 @@ fn outline_walk(
             outline_walk(tree, child.as_str(), depth + 1, numerals, hide, statuses, out);
         }
     }
+}
+
+// ── The manuscript filter (P8d) ──────────────────────────────────────────────
+
+/// One thing the manuscript filter's chips filter on (§5): a status of the list (or a
+/// key a scene still holds that the list no longer has), no status, a note that is some
+/// scene's POV, or no POV. The label is what the chip read when it was switched on;
+/// the bar reads the current one ([`scene_chips`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneTerm {
+    Status { key: String, label: String },
+    NoStatus,
+    Pov { id: String, title: String },
+    NoPov,
+}
+
+impl crate::pages::book::notes_filter::ChipTerm for SceneTerm {
+    fn key(&self) -> String {
+        match self {
+            SceneTerm::Status { key, .. } => format!("status:{key}"),
+            SceneTerm::NoStatus => "status:-".to_string(),
+            SceneTerm::Pov { id, .. } => format!("pov:{id}"),
+            SceneTerm::NoPov => "pov:-".to_string(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            SceneTerm::Status { label, .. } => label.clone(),
+            SceneTerm::NoStatus => "no status".to_string(),
+            SceneTerm::Pov { title, .. } => title.clone(),
+            SceneTerm::NoPov => "no POV".to_string(),
+        }
+    }
+}
+
+impl SceneTerm {
+    /// Whether a scene whose card is `card` holds this term.
+    pub fn held_by(&self, card: &crate::scene_card_model::CardData) -> bool {
+        match self {
+            SceneTerm::Status { key, .. } => card.status.as_deref() == Some(key.as_str()),
+            SceneTerm::NoStatus => card.status.is_none(),
+            SceneTerm::Pov { id, .. } => card.pov.as_deref() == Some(id.as_str()),
+            SceneTerm::NoPov => card.pov.is_none(),
+        }
+    }
+
+    /// Which group of the bar the chip sits in.
+    pub fn is_status(&self) -> bool {
+        matches!(self, SceneTerm::Status { .. } | SceneTerm::NoStatus)
+    }
+}
+
+/// The manuscript filter: the notes filter's chips and rule
+/// ([`crate::pages::book::notes_filter::ChipFilter`]), over scene terms.
+pub type SceneFilter = crate::pages::book::notes_filter::ChipFilter<SceneTerm>;
+
+/// The chips the manuscript's bar offers (§5): every status of the list in its order,
+/// then every key a live scene of a manuscript holds that the list no longer has (so
+/// nothing vanishes, §2.4), then *no status*; every note that is the POV of a live
+/// scene of a manuscript, by title, then *no POV*.
+pub fn scene_chips(view: &BinderView) -> Vec<SceneTerm> {
+    let mut out: Vec<SceneTerm> = view
+        .statuses
+        .iter()
+        .map(|s| SceneTerm::Status { key: s.key.clone(), label: s.label.clone() })
+        .collect();
+    let mut stray: BTreeSet<&str> = BTreeSet::new();
+    let mut povs: BTreeMap<&str, String> = BTreeMap::new();
+    for node in view.ms_nodes.iter().filter(|n| n.card) {
+        let Some(card) = view.cards.get(&node.id).filter(|c| c.live) else { continue };
+        if let Some(key) = card.status.as_deref()
+            && !view.statuses.iter().any(|s| s.key == key)
+        {
+            stray.insert(key);
+        }
+        if let Some(pov) = card.pov.as_deref() {
+            povs.entry(pov).or_insert_with(|| {
+                let chip = crate::scene_card_model::Chip {
+                    id: pov.to_string(),
+                    named: view.named.get(pov).cloned().unwrap_or(crate::scene_card_model::Named::Missing),
+                };
+                chip.shown()
+            });
+        }
+    }
+    out.extend(stray.into_iter().map(|k| SceneTerm::Status { key: k.to_string(), label: k.to_string() }));
+    out.push(SceneTerm::NoStatus);
+    let mut povs: Vec<(String, &str)> = povs.into_iter().map(|(id, title)| (title, id)).collect();
+    povs.sort();
+    out.extend(povs.into_iter().map(|(title, id)| SceneTerm::Pov { id: id.to_string(), title }));
+    out.push(SceneTerm::NoPov);
+    out
+}
+
+/// What the manuscript filter does to the manuscripts (§5), worked out once per write of
+/// the project or change of the filter ([`filter_rows`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneRows {
+    /// A filter is on (one of its chips is still offered).
+    pub active: bool,
+    /// Manuscript nodes shown: a match, an ancestor of one, or a manuscript root.
+    pub shown: BTreeSet<String>,
+    /// Of those, the ones shown only on the way to a match (dimmed), roots excepted.
+    pub muted: BTreeSet<String>,
+    /// Included sections with a card that match, and all of them (the header's count).
+    pub matched: usize,
+    pub total: usize,
+    /// The matching included sections' own bodies (the header's words).
+    pub matched_bodies: Vec<String>,
+    /// What the counted sections are called: their role, when they all have one
+    /// ("chapters"), else "sections".
+    pub noun: String,
+    /// Every live scene, cut ones too, whose card matches: the timeline's ticks.
+    pub scenes: BTreeSet<String>,
+}
+
+impl SceneRows {
+    pub fn is_shown(&self, id: &str) -> bool {
+        !self.active || self.shown.contains(id)
+    }
+
+    pub fn is_muted(&self, id: &str) -> bool {
+        self.active && self.muted.contains(id)
+    }
+
+    /// "12 of 48 chapters"; with no filter, "48 chapters".
+    pub fn count_text(&self) -> String {
+        if self.active {
+            format!("{} of {} {}", self.matched, self.total, self.noun)
+        } else {
+            format!("{} {}", self.total, self.noun)
+        }
+    }
+}
+
+/// `filter` applied to `view`'s manuscripts (§5): a section with a card that matches is
+/// shown; an ancestor of one stays, dimmed, so a match has somewhere to hang; the rest
+/// is hidden. A node without a card (a chapter-local note) is never a match. Terms whose
+/// chip is no longer offered ([`scene_chips`]) are left out, so a filter never narrows
+/// by something the bar does not show. Numerals are not touched (they are the
+/// manuscript's). Pure, and run once per write or filter change, never per row.
+pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
+    use crate::pages::book::notes_filter::ChipTerm;
+    let offered: BTreeSet<String> = scene_chips(view).iter().map(ChipTerm::key).collect();
+    let mut live = SceneFilter::default();
+    for state in [
+        crate::pages::book::notes_filter::ChipState::Must,
+        crate::pages::book::notes_filter::ChipState::AnyOf,
+        crate::pages::book::notes_filter::ChipState::Without,
+    ] {
+        for term in filter.terms_in(state) {
+            if offered.contains(&term.key()) {
+                while live.state_of(term) != state {
+                    live = live.cycled(term);
+                }
+            }
+        }
+    }
+    let active = !live.is_empty();
+    let matches = |id: &str| -> bool {
+        view.cards.get(id).is_some_and(|card| live.matches_by(|t| t.held_by(card)))
+    };
+    let mut out = SceneRows { active, ..SceneRows::default() };
+    let mut children: BTreeMap<&str, Vec<&MsNode>> = BTreeMap::new();
+    for node in &view.ms_nodes {
+        if let Some(parent) = node.parent.as_deref() {
+            children.entry(parent).or_default().push(node);
+        }
+    }
+    let mut roles: BTreeSet<&str> = BTreeSet::new();
+    for node in view.ms_nodes.iter().filter(|n| n.card && n.included) {
+        out.total += 1;
+        roles.insert(node.role.as_deref().unwrap_or(""));
+        if !active || matches(&node.id) {
+            out.matched += 1;
+            out.matched_bodies.extend(node.body.clone());
+        }
+    }
+    out.noun = match roles.len() {
+        1 => roles.into_iter().next().filter(|r| !r.is_empty()).map(plural).unwrap_or_else(|| "sections".into()),
+        _ => "sections".to_string(),
+    };
+    fn walk<'a>(
+        node: &'a MsNode,
+        children: &BTreeMap<&str, Vec<&'a MsNode>>,
+        matches: &dyn Fn(&str) -> bool,
+        out: &mut SceneRows,
+        depth: usize,
+    ) -> bool {
+        let mut below = false;
+        if depth < 512 {
+            for child in children.get(node.id.as_str()).into_iter().flatten() {
+                below |= walk(child, children, matches, out, depth + 1);
+            }
+        }
+        let hit = node.card && matches(&node.id);
+        let root = node.parent.is_none();
+        if hit || below || root {
+            out.shown.insert(node.id.clone());
+            if !hit && !root {
+                out.muted.insert(node.id.clone());
+            }
+        }
+        hit || below
+    }
+    if active {
+        for root in view.ms_nodes.iter().filter(|n| n.parent.is_none()) {
+            walk(root, &children, &matches, &mut out, 0);
+        }
+    }
+    out.scenes = view
+        .scenes
+        .iter()
+        .filter(|s| !active || matches(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    out
+}
+
+/// "chapter" → "chapters", "Part" → "parts".
+fn plural(role: &str) -> String {
+    let word = role.to_lowercase();
+    if word.ends_with('s') { format!("{word}es") } else { format!("{word}s") }
+}
+
+/// The outline (`outline`) as the manuscript filter leaves it: a heading shown only
+/// while something under it matches (or it does), dimmed when it is only the way to a
+/// match; a card shown only when it matches; a row of cards left with none is dropped.
+pub fn filter_outline(items: Vec<OutlineItem>, rows: &SceneRows) -> Vec<OutlineItem> {
+    if !rows.active {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            OutlineItem::Heading(mut tile) if rows.is_shown(&tile.id) => {
+                tile.muted = rows.is_muted(&tile.id);
+                Some(OutlineItem::Heading(tile))
+            }
+            OutlineItem::Heading(_) => None,
+            OutlineItem::Cards(tiles) => {
+                let kept: Vec<Tile> = tiles
+                    .into_iter()
+                    .filter(|t| rows.is_shown(&t.id))
+                    .map(|mut t| {
+                        t.muted = rows.is_muted(&t.id);
+                        t
+                    })
+                    .collect();
+                (!kept.is_empty()).then_some(OutlineItem::Cards(kept))
+            }
+        })
+        .collect()
+}
+
+/// What a drag among the manuscript's rows is told while the filter is on (§5): "drop
+/// after X" is ambiguous when X's hidden siblings sit between.
+pub const FILTER_DRAG: &str = "Clear the filter to rearrange the manuscript. Move to\u{2026} still works.";
+
+/// [`plan_drop`], with the manuscript filter on or off: while it is on, a drop on a row
+/// of a manuscript is refused with [`FILTER_DRAG`] (the notes, the Notes and Trash
+/// headers still take drops: none of them is filtered). **Move to…** does not come
+/// through here: it places against the whole tree.
+pub fn plan_drop_filtered(tree: &Tree, dragged: &str, target: &Target, filtering: bool) -> Result<Drop, NoDrop> {
+    if filtering
+        && let Target::Row(id, _) = target
+        && (binder::manuscript_of(tree, id).is_some() || tree.manuscripts().iter().any(|m| m.as_str() == id))
+    {
+        return Err(NoDrop(Some(FILTER_DRAG)));
+    }
+    plan_drop(tree, dragged, target)
 }
 
 // ── Drops ────────────────────────────────────────────────────────────────────
@@ -659,6 +963,9 @@ pub fn roman(mut n: u32) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod filter_tests;
 
 #[cfg(test)]
 mod tests {

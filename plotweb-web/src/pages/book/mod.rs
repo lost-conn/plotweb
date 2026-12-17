@@ -23,7 +23,7 @@ mod css;
 mod feedback;
 mod flush;
 mod modals;
-mod notes_filter;
+pub(crate) mod notes_filter;
 mod panes;
 mod plain_list;
 mod scene_card;
