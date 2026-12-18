@@ -1804,8 +1804,58 @@ pub(crate) fn unsent_among(book_id: &str, wanted: impl Fn(&str) -> bool) -> Vec<
     labels
 }
 
+/// [`unsent_among`] as the device's store records it (`_unsent/…` markers): another tab's
+/// unsent work, and markers this tab has not loaded yet ([`hydrate_unsent`] may not have
+/// run). A marker this tab did not know of is taken into its unsent set as
+/// [`hydrate_unsent`] takes one at load, so [`send_now`] carries it. `Err` when the store
+/// cannot be read (the caller cannot tell what is unsent).
+pub(crate) async fn stored_unsent_among(book_id: &str, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    #[cfg(test)]
+    if !crate::local_store::has_test_backend() {
+        return Ok(Vec::new());
+    }
+    let docs = crate::local_store::unsent_docs().await.map_err(|e| e.to_string())?;
+    let labels: Vec<String> = docs
+        .into_iter()
+        .filter(|(label, book)| book == book_id && wanted(label))
+        .map(|(label, _)| label)
+        .collect();
+    PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        for label in &labels {
+            map.entry(label.clone())
+                .or_insert_with(|| Pending { book_id: book_id.to_string(), seq: next_edit() });
+        }
+    });
+    Ok(labels)
+}
+
+/// Why a document's unsent work will not reach the server this session unless the
+/// author does something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// Its delivery was given up for the session ([`MAX_DELIVERY_STRIKES`]): kept on
+    /// this device, tried again in the next session (a reload).
+    GaveUp,
+    /// The server asked for a sign-in.
+    SignIn,
+}
+
+/// Whether `label`'s unsent work is [`Stuck`]: waiting for it is pointless.
+pub(crate) fn stuck(label: &str) -> Option<Stuck> {
+    let phase = ENGINE.with(|e| e.borrow().get(label).map(|entry| entry.phase == Phase::Unauthed));
+    match phase {
+        Some(true) => Some(Stuck::SignIn),
+        // Registered: its editor's exchange carries it, with its own backoff.
+        Some(false) => None,
+        None if is_body_label(label) && delivery_strikes(label) >= MAX_DELIVERY_STRIKES => Some(Stuck::GaveUp),
+        None => None,
+    }
+}
+
 /// Send `labels` of `book_id` now rather than at their debounce: an open document's
-/// exchange at once, a closed body by delivery. A held book sends nothing.
+/// exchange at once, a closed body by delivery. A held book sends nothing. Asked again
+/// while a document waits out a backoff, it cuts the backoff short.
 pub(crate) fn send_now(book_id: &str, labels: &[String]) {
     for label in labels {
         if ENGINE.with(|e| e.borrow().contains_key(label.as_str())) {

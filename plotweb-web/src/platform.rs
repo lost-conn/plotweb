@@ -188,6 +188,37 @@ pub fn is_offline() -> bool {
     }
 }
 
+/// The calendar date `(year, month, day)` at `epoch_secs` (UTC seconds) where this
+/// device is: the browser's time zone, or natively the system's (Unix: `localtime_r`).
+/// `None` where it cannot be told (the caller shows the UTC date).
+pub fn local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(epoch_secs as f64 * 1000.0));
+        let year = d.get_full_year();
+        if d.get_time().is_nan() {
+            return None;
+        }
+        Some((year as i32, d.get_month() + 1, d.get_date()))
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        let t: libc::time_t = epoch_secs.try_into().ok()?;
+        // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let got = unsafe { libc::localtime_r(&t, &mut tm) };
+        if got.is_null() {
+            return None;
+        }
+        Some((tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32))
+    }
+    #[cfg(not(any(unix, target_arch = "wasm32")))]
+    {
+        let _ = epoch_secs;
+        None
+    }
+}
+
 /// The browser's `navigator.userAgent`; `None` natively or if unreadable.
 pub fn user_agent() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
@@ -285,4 +316,16 @@ pub fn copy_text(text: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn copy_text(_text: &str) -> bool {
     false
+}
+
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+mod tests {
+    /// The local date is the UTC date give or take a day, whatever the machine's zone.
+    #[test]
+    fn the_local_date_is_within_a_day_of_utc() {
+        // 2026-12-16T12:00:00Z: noon UTC is the 16th from UTC-11 to UTC+11.
+        let (y, m, d) = super::local_date(1_797_422_400).expect("a local date");
+        assert_eq!((y, m), (2026, 12));
+        assert!((15..=17).contains(&d), "{d}");
+    }
 }

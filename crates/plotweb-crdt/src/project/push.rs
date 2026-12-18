@@ -76,9 +76,11 @@
 //! - **A copy's `source` is written only with its node** (P9e;
 //!   `docs/phase-p9-manuscripts.md` §4.3): a push that writes, changes or removes the
 //!   `source` of a node the stored document already had is refused
-//!   ([`PushRefusal::SourceWritten`]). Only the server makes copies (it writes `source`
-//!   with the node, in the same change); a node this push created may carry one (a
-//!   device carrying a copy it merged onto another history, say).
+//!   ([`PushRefusal::SourceWritten`]). The server makes copies (it writes `source` with
+//!   the node, in the same change); a node this push created may carry one (a device
+//!   carrying a copy it merged onto another history, say). A device can also forge one on
+//!   a node it creates: harmless, since `source` only numbers the next draft and gives
+//!   the "Copied from" line.
 //!
 //! # What is deliberately not checked
 //!

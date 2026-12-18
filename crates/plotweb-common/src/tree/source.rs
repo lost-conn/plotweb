@@ -11,7 +11,9 @@
 //! The manuscript view says "Copied from …", and the next copy's suggested name counts the
 //! copies already made ([`draft_number`]). Readers ignore what they cannot read, writers
 //! never remove it, and a device may not write it on a node it did not create in the same
-//! push (`plotweb_crdt::project::check_push`).
+//! push (`plotweb_crdt::project::check_push`). A device *can* push a new node carrying a
+//! made-up `source`; that is harmless, since all it changes is the next draft's number and
+//! the "Copied from" line.
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,24 @@ impl ManuscriptSource {
         let month = parts.next()?.parse().ok().filter(|m| (1..=12).contains(m))?;
         let day = parts.next()?.parse().ok().filter(|d| (1..=31).contains(d))?;
         Some((year, month, day))
+    }
+
+    /// [`ManuscriptSource::at`] as seconds since the epoch (it is UTC), if it reads; for
+    /// showing the date where the reader is.
+    pub fn epoch_secs(&self) -> Option<i64> {
+        let (year, month, day) = self.date()?;
+        let time = self.at.get(11..19)?;
+        let mut hms = time.split(':').map(|p| p.parse::<i64>().ok());
+        let (h, m, sec) = (hms.next()??, hms.next()??, hms.next()??);
+        // Days from 1970-01-01 to the civil date (Howard Hinnant's days_from_civil).
+        let y = i64::from(year) - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (i64::from(month) + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        Some(days * 86_400 + h * 3600 + m * 60 + sec)
     }
 }
 
@@ -145,6 +165,9 @@ mod tests {
         let s = ManuscriptSource { manuscript: NodeId::from("salt"), at: "2026-12-16T09:30:00Z".into() };
         assert_eq!(ManuscriptSource::from_json(&s.to_json()), Some(s.clone()));
         assert_eq!(s.date(), Some((2026, 12, 16)));
+        assert_eq!(s.epoch_secs(), Some(1_797_413_400));
+        let epoch = ManuscriptSource { manuscript: NodeId::from("salt"), at: "1970-01-01T00:00:00Z".into() };
+        assert_eq!(epoch.epoch_secs(), Some(0));
         assert_eq!(ManuscriptSource::from_json(r#"{"manuscript":"~trash","at":"x"}"#), None);
         assert_eq!(ManuscriptSource::from_json("salt"), None);
         let mut r = NodeRecord::new("copy", Kind::Manuscript);

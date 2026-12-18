@@ -742,14 +742,30 @@ pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Re
     Ok(out)
 }
 
+/// A book's history lock, held across a write whose first checkpoint must be its own
+/// ([`record_baseline`]): no debounced checkpoint can be recorded while it is held. Take
+/// it **before** the project's decision (the order a restore takes them in).
+pub struct HistoryHeld(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+
+/// See [`HistoryHeld`].
+pub async fn hold_history(state: &AppState, book_id: &str) -> HistoryHeld {
+    HistoryHeld(history_lock(state, book_id).lock_owned().await)
+}
+
 /// Record manuscript `root`'s first checkpoint, a baseline labelled `label` (phase P,
 /// P9e: a manuscript made by *Duplicate as draft* starts its own history at once, rather
 /// than at the next debounce). Nothing when it has a checkpoint already and is unchanged,
-/// when it is not a live manuscript of the book, or when it holds no text at all. Takes
-/// the history lock and its own decision: **the caller holds neither**.
-pub async fn record_baseline(state: &AppState, book_id: &str, root: &str, label: String) -> Result<Option<String>, String> {
-    let lock = history_lock(state, book_id);
-    let _guard = lock.lock().await;
+/// when it is not a live manuscript of the book, or when it holds no text at all. The
+/// caller holds the history lock (taken before the write that made the manuscript, so the
+/// debounce, which the write marked, cannot record the copy first as an edit) and no
+/// decision: this takes its own.
+pub async fn record_baseline(
+    state: &AppState,
+    _held: &HistoryHeld,
+    book_id: &str,
+    root: &str,
+    label: String,
+) -> Result<Option<String>, String> {
     if !state.cutover.is_cut_over(book_id) || !book_exists(state, book_id).await? {
         return Ok(None);
     }

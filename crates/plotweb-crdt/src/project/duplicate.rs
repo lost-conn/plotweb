@@ -132,6 +132,16 @@ fn mapped(ids: &BTreeMap<NodeId, NodeId>, id: &NodeId) -> NodeId {
     ids.get(id).cloned().unwrap_or_else(|| id.clone())
 }
 
+/// A copy's facets: no `links` (derived again from its text), and its `event_parent`
+/// and `relative` note pointing at the copy of a node inside the copied manuscript.
+fn repoint_facets(facets: &mut tree::Facets, ids: &BTreeMap<NodeId, NodeId>) {
+    facets.links = None;
+    facets.event_parent = facets.event_parent.as_ref().map(|p| mapped(ids, &NodeId::from(p.as_str())).0);
+    if let Some(rel) = facets.relative.as_mut() {
+        rel.note_id = mapped(ids, &NodeId::from(rel.note_id.as_str())).0;
+    }
+}
+
 /// The copy of `record` as [`CopyPlan`] makes it: a new id, its own body name, `source`,
 /// no location, no `took`, no `links`, and every reference into the copied manuscript
 /// pointing at the copy.
@@ -144,15 +154,7 @@ fn copy_record(record: &NodeRecord, plan: &CopyPlan, body: Option<String>) -> No
     copy.loc_unreadable = false;
     copy.took = None;
     copy.source = Some(record.id.0.clone());
-    copy.facets.links = None;
-    copy.facets.event_parent = record
-        .facets
-        .event_parent
-        .as_ref()
-        .map(|p| mapped(ids, &NodeId::from(p.as_str())).0);
-    if let Some(rel) = copy.facets.relative.as_mut() {
-        rel.note_id = mapped(ids, &NodeId::from(rel.note_id.as_str())).0;
-    }
+    repoint_facets(&mut copy.facets, ids);
     copy.card.pov = record.card.pov.as_ref().map(|n| mapped(ids, n));
     copy.card.setting = record.card.setting.as_ref().map(|n| mapped(ids, n));
     copy.card.cast = record.card.cast.iter().map(|(n, order)| (mapped(ids, n), *order)).collect();
@@ -208,7 +210,7 @@ pub fn duplicate(
     let mut root = NodeRecord::new(plan.root.clone(), Kind::Manuscript);
     root.title = title.to_string();
     root.facets = source.facets.clone();
-    root.facets.links = None;
+    repoint_facets(&mut root.facets, &plan.ids);
     root.body = body_of(&source)?;
     root.source = Some(ManuscriptSource { manuscript: plan.source.clone(), at: at.to_string() }.to_json());
     let meta = settings_of(p, &plan.source);

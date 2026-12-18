@@ -7,7 +7,8 @@ import { binderBook, chrome, menu, row } from "./binder-helpers";
  * by the server from what it holds, as new documents: editing it leaves the original as
  * it was; a scene card's note is the same note, so *Ines Varga*'s "Appears in" and the
  * timeline show both drafts; offline it is refused; this device's unsent text is sent
- * before the copy is asked for, so the copy has it.
+ * before the copy is asked for, so the copy has it; an answer lost on the way is asked
+ * again without making a second copy.
  */
 
 const BOOK = [
@@ -146,4 +147,31 @@ test("text not yet sent is sent before the copy is made, and the copy has it", a
   await expect.poll(async () => (await manuscripts(page, bookId)).length).toBe(2);
   const draft = (await manuscripts(page, bookId)).find((m) => m.title === DRAFT)!.id;
   expect(await text(page, bookId, draft)).toContain("Typed just before the copy.");
+});
+
+test("an answer lost on the way: the copy may have been made, and asking again makes no second one", async ({ page }) => {
+  test.setTimeout(180_000);
+  const bookId = await binderBook(page, "The Salt Road", BOOK);
+  await askForDraft(page);
+  // The first request reaches the server; its answer never reaches the page.
+  let lost = 0;
+  await page.route(/\/manuscripts\/[^/]+\/duplicate$/, async (route) => {
+    if (lost++ === 0) {
+      await route.fetch();
+      await route.abort("failed");
+    } else {
+      await route.continue();
+    }
+  });
+  await sheet(page).getByRole("button", { name: "Make the copy" }).click();
+  await expect(sheet(page).locator("#duplicate-error")).toContainText("may have been made: check the binder", { timeout: 30_000 });
+  await expect.poll(async () => (await manuscripts(page, bookId)).length).toBe(2);
+
+  // Asked again (the same id): the copy already made, opened; not a third manuscript.
+  await sheet(page).getByRole("button", { name: "Make the copy" }).click();
+  await expect(sheet(page)).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator("#manuscript-view .chapters-pane-header").first()).toContainText(DRAFT, { timeout: 30_000 });
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  expect(lost).toBe(2);
+  expect((await manuscripts(page, bookId)).map((m) => m.title)).toEqual(["The Salt Road", DRAFT]);
 });

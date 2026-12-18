@@ -9,9 +9,9 @@
 //!    the source's whole live subtree (Q2 (b)), each copied node a fresh id, each body a
 //!    new name (`chapter:` under the root, `node:` deeper);
 //! 2. reads every source body as the server holds it (this book's only: `owners`) and
-//!    writes each as a **new** body document ([`super::apply_cutover_body`]: created from
-//!    the text, a fresh yrs document with a fresh lineage, no shared history with the
-//!    source, claimed for this book);
+//!    writes each as a **new** body document (`write_copy_body`: created from the text, a
+//!    fresh yrs document with a fresh lineage, no shared history with the source, claimed
+//!    for this book);
 //! 3. makes the root and every node in **one** native change
 //!    ([`plotweb_crdt::project::duplicate::duplicate`], through
 //!    [`crate::projects::edit_native`]), the root recording `source: {manuscript, at}` and
@@ -23,12 +23,27 @@
 //! with the source (Q3 (a)). Single-flight per book: a second request while one runs is
 //! a 409 ([`DUPLICATE_RUNNING`]).
 //!
-//! Answers: 201 `{"manuscript": {"id", "title"}, "source": {"manuscript", "at"}}`; 404
-//! for a book the user does not own or a `root` that is not a manuscript of it; 409 for a
-//! manuscript in the trash ([`IN_THE_TRASH`]), a book without its binder
-//! ([`super::import::NO_NEW_MANUSCRIPT`]), a copy already running, or a structure write
-//! the project refuses; 500 when a body cannot be read or written (nothing copied). The
-//! upgrade gate applies (`client_gate::rest_gate`: a session-authenticated REST write).
+//! **Idempotent by id.** The client mints the new root's id and sends it (`id`); asked
+//! again with the same id (its first answer was lost), the server answers **200** with
+//! the copy it already made, if that id is a manuscript whose `source` names this one,
+//! and makes nothing. An id already used for anything else is a 409 ([`ID_IN_USE`]), as
+//! is a new body name some document already has (nothing is overwritten). Without an
+//! id the server mints one (each request a new copy).
+//!
+//! Answers: 201 `{"manuscript": {"id", "title"}, "source": {"manuscript", "at"}}` (200
+//! for the copy already made); 400 for an id that is not one; 404 for a book the user
+//! does not own or a `root` that is not a manuscript of it; 409 for a manuscript in the
+//! trash ([`IN_THE_TRASH`]), a book without its binder
+//! ([`super::import::NO_NEW_MANUSCRIPT`]), a copy already running ([`DUPLICATE_RUNNING`]),
+//! an id in use, or a structure write the project refuses; 500 when a body cannot be read
+//! or written (nothing copied). The upgrade gate applies (`client_gate::rest_gate`: a
+//! session-authenticated REST write).
+//!
+//! The copy's own body writes do not mark the checkpoint debounce (they are not edits),
+//! so the draft's first checkpoint is the baseline recorded here. A crash between the
+//! body writes and the structure change leaves claimed bodies no structure names:
+//! harmless (nothing names or reads them, no surface counts them), and a retry with
+//! the same id answers 409 rather than write over them.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -50,12 +65,18 @@ pub use plotweb_crdt::project::duplicate::IN_THE_TRASH;
 pub const DUPLICATE_RUNNING: &str = "a copy is already being made in this project; try again in a moment";
 /// What it answers when a body of the source cannot be read or a copy cannot be written.
 pub const NOT_COPIED: &str = "the manuscript could not be copied; nothing was changed";
+/// What it answers when the id asked for is already used, other than for this copy.
+pub const ID_IN_USE: &str = "that id is already in use; nothing was copied";
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct DuplicateRequest {
     /// The new manuscript's title; absent or blank, the suggestion ("… — draft 2").
     #[serde(default)]
     pub title: Option<String>,
+    /// The new root's id, minted by the client so that asking again is safe; absent,
+    /// the server mints one.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 /// The books with a duplicate running.
@@ -96,10 +117,21 @@ pub async fn duplicate(
     if !state.is_binder_book(&book_id) {
         return reply(StatusCode::CONFLICT, super::import::NO_NEW_MANUSCRIPT);
     }
+    let new_root = match req.id {
+        Some(id) if plotweb_common::tree::NodeId::from(id.as_str()).is_node_id() => id,
+        Some(_) => return reply(StatusCode::BAD_REQUEST, "id must be a node id"),
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     let Some(_running) = Running::start(&book_id) else {
         return reply(StatusCode::CONFLICT, DUPLICATE_RUNNING);
     };
-    duplicate_manuscript(&state, &book_id, &root, req.title.as_deref(), uuid::Uuid::new_v4().to_string()).await
+    duplicate_manuscript(&state, &book_id, &root, req.title.as_deref(), new_root).await
+}
+
+/// Hold `book_id`'s single-flight place as a running copy would (tests: the 409).
+#[doc(hidden)]
+pub fn hold_running(book_id: &str) -> Option<impl Drop> {
+    Running::start(book_id)
 }
 
 /// The copy itself (see the module docs), as root `new_root`. Public for the tests,
@@ -112,6 +144,10 @@ pub async fn duplicate_manuscript(
     title: Option<&str>,
     new_root: String,
 ) -> Reply {
+    // The history lock first (before the decision, as a restore takes them), held until
+    // the baseline is recorded: the debounce the structure write marks cannot record
+    // the copy as an edit before its baseline.
+    let history = crate::checkpoint::hold_history(state, book_id).await;
     let decision = crate::projects::decide(state, book_id).await;
     match &decision.mode {
         crate::projects::Mode::Project => {}
@@ -124,26 +160,36 @@ pub async fn duplicate_manuscript(
     let made = decision.scope(copy_held(state, book_id, source, title, new_root)).await;
     drop(decision);
     let (made, label) = match made {
-        Ok(made) => made,
+        Ok(Copy::Made(made, label)) => (made, label),
+        // Asked again: the copy it already made, nothing new.
+        Ok(Copy::Already(made)) => return (StatusCode::OK, Json(made)),
         Err(reply) => return reply,
     };
     // Its own history starts here (P9b's per manuscript): a baseline, after the lock.
     let root = made["manuscript"]["id"].as_str().unwrap_or_default().to_string();
-    if let Err(e) = crate::checkpoint::record_baseline(state, book_id, &root, label).await {
+    if let Err(e) = crate::checkpoint::record_baseline(state, &history, book_id, &root, label).await {
         eprintln!("[duplicate] book {book_id}: manuscript {root}: no baseline checkpoint: {e}");
     }
     (StatusCode::CREATED, Json(made))
 }
 
-/// Steps 1–3 under the held decision: the reply's body and the baseline's label, or the
-/// answer when nothing was made (every body written removed again).
+/// What [`copy_held`] did.
+enum Copy {
+    /// Made it: the reply's body and the baseline's label.
+    Made(Value, String),
+    /// The id names the copy of this manuscript a request before made: its reply.
+    Already(Value),
+}
+
+/// Steps 1–3 under the held decision, or the answer when nothing was made (every body
+/// written removed again).
 async fn copy_held(
     state: &AppState,
     book_id: &str,
     source: &str,
     title: Option<&str>,
     new_root: String,
-) -> Result<(Value, String), Reply> {
+) -> Result<Copy, Reply> {
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let loaded = tokio::task::spawn_blocking(move || crate::projects::load_blocking(&crdt_dir, &book)).await;
@@ -160,6 +206,17 @@ async fn copy_held(
         }
     };
     let tree = project.tree();
+    // The id already used: the copy of this manuscript an earlier request made (its
+    // answer lost), or anything else (refused; nothing is written over it).
+    if let Some(record) = tree.record(&new_root) {
+        return match record.manuscript_source() {
+            Some(made) if made.manuscript.as_str() == source => Ok(Copy::Already(json!({
+                "manuscript": { "id": new_root, "title": record.title },
+                "source": { "manuscript": source, "at": made.at },
+            }))),
+            _ => Err(reply(StatusCode::CONFLICT, ID_IN_USE)),
+        };
+    }
     let plan = match duplicate::plan(&tree, source, &new_root, || uuid::Uuid::new_v4().to_string()) {
         Ok(plan) => plan,
         Err(PlanRefusal::NotAManuscript) => return Err(reply(StatusCode::NOT_FOUND, "manuscript not found")),
@@ -184,25 +241,20 @@ async fn copy_held(
         texts.insert(body.to.clone(), text);
     }
 
-    // Then the new documents: each its own, from the text alone (a new lineage).
+    // Then the new documents: each its own, from the text alone (a new lineage). A name
+    // some document (or owner record) already has is refused before anything of it is
+    // touched; past that check the name is recorded *before* its write, so a write that
+    // fails after claiming it is removed with the rest.
     let mut written: Vec<String> = Vec::with_capacity(plan.bodies.len());
     for body in &plan.bodies {
-        let doc_type = if body.to.starts_with("chapter:") { "chapter" } else { "node" };
-        let stored = super::apply_cutover_body(
-            state,
-            book_id,
-            &body.to,
-            doc_type,
-            texts.get(&body.to).map(String::as_str).unwrap_or_default(),
-            plotweb_crdt::BodyKind::Chapter,
-        )
-        .await;
-        if !stored {
-            eprintln!("[duplicate] book {book_id}: {} could not be written; nothing copied", body.to);
-            discard(state, book_id, &written).await;
-            return Err(reply(StatusCode::INTERNAL_SERVER_ERROR, NOT_COPIED));
+        let text = texts.get(&body.to).map(String::as_str).unwrap_or_default();
+        match write_copy_body(state, book_id, &body.to, text, &mut written).await {
+            Ok(()) => {}
+            Err(why) => {
+                discard(state, book_id, &written).await;
+                return Err(why);
+            }
         }
-        written.push(body.to.clone());
     }
 
     // The structure, in one change.
@@ -230,13 +282,76 @@ async fn copy_held(
     }
     super::claim_book_bodies(state, book_id).await;
     let label = format!("Copied from \u{201c}{source_title}\u{201d}");
-    Ok((
+    Ok(Copy::Made(
         json!({
             "manuscript": { "id": plan.root.0, "title": title },
             "source": { "manuscript": source, "at": at },
         }),
         label,
     ))
+}
+
+/// Write `doc` (a name no document has yet) for `book_id` from `text`: claimed for the
+/// book, created from the text alone. Refused with 409 [`ID_IN_USE`] if anything is
+/// stored under the name or its owner record, before `doc` is added to `written`;
+/// otherwise added first, so the caller removes it whatever happens next. Unlike
+/// [`super::apply_cutover_body`] it does not mark the checkpoint debounce: a copy is
+/// not an edit, and its first checkpoint is the baseline.
+async fn write_copy_body(
+    state: &AppState,
+    book_id: &str,
+    doc: &str,
+    text: &str,
+    written: &mut Vec<String>,
+) -> Result<(), Reply> {
+    let lock = state.doc_locks.for_doc(doc);
+    let _guard = lock.lock().await;
+    let crdt_dir = state.crdt_dir.clone();
+    let name = doc.to_string();
+    let used = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let stored = crate::sync::store_list(&crdt_dir, &format!("{name}/")).map_err(|e| e.to_string())?;
+        Ok(!stored.is_empty() || crate::owners::owner(&crdt_dir, &name)?.is_some())
+    })
+    .await;
+    match used {
+        Ok(Ok(false)) => {}
+        Ok(Ok(true)) => {
+            eprintln!("[duplicate] book {book_id}: {doc} already exists; nothing copied");
+            return Err(reply(StatusCode::CONFLICT, ID_IN_USE));
+        }
+        Ok(Err(e)) => {
+            eprintln!("[duplicate] book {book_id}: {doc}: {e}; nothing copied");
+            return Err(reply(StatusCode::INTERNAL_SERVER_ERROR, NOT_COPIED));
+        }
+        Err(e) => {
+            eprintln!("[duplicate] book {book_id}: {doc}: worker failed: {e}");
+            return Err(reply(StatusCode::INTERNAL_SERVER_ERROR, NOT_COPIED));
+        }
+    }
+    written.push(doc.to_string());
+    let crdt_dir = state.crdt_dir.clone();
+    let (name, book, text) = (doc.to_string(), book_id.to_string(), text.to_string());
+    let stored = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if !crate::owners::claim(&crdt_dir, &name, &book, "write")? {
+            return Err("owned by another book".into());
+        }
+        // Every body's manifest says "chapter", whatever its prefix (as every writer).
+        crate::sync::apply_body_content(&crdt_dir, &name, "chapter", &text, plotweb_crdt::BodyKind::Chapter)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    match stored {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            eprintln!("[duplicate] book {book_id}: {doc} could not be written: {e}; nothing copied");
+            Err(reply(StatusCode::INTERNAL_SERVER_ERROR, NOT_COPIED))
+        }
+        Err(e) => {
+            eprintln!("[duplicate] book {book_id}: {doc}: write worker failed: {e}");
+            Err(reply(StatusCode::INTERNAL_SERVER_ERROR, NOT_COPIED))
+        }
+    }
 }
 
 /// Remove the bodies a refused copy wrote (fresh documents no structure names).

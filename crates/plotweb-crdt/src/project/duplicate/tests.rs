@@ -133,6 +133,42 @@ fn a_copy_holds_every_field_in_scope_and_leaves_the_source_alone() {
 }
 
 #[test]
+fn references_inside_the_copy_point_at_the_copies_and_the_root_keeps_its_front_matter() {
+    let mut p = salt();
+    apply(&mut p, |p| {
+        // Front matter on the root, and a time relative to a node inside.
+        p.set_fields(&NodeId::from("b"), |r| {
+            r.body = Some("node:b".into());
+            r.facets.relative = Some(RelativeTime { relation: TimeRelation::Before, note_id: "l1".into() });
+        })?;
+        // A time inside, an event parent inside, and one outside (the project's note).
+        p.set_fields(&NodeId::from("c2"), |r| {
+            r.facets.relative = Some(RelativeTime { relation: TimeRelation::After, note_id: "l1".into() });
+            r.facets.event_parent = Some("c1".into());
+        })?;
+        p.set_fields(&NodeId::from("c3"), |r| r.facets.event_parent = Some("n1".into()))?;
+        Ok(())
+    })
+    .unwrap();
+    let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+    assert_eq!(cp.bodies[0].from, "node:b");
+    assert_eq!(cp.bodies[0].to, "node:d", "the root's front matter, under the new root's name");
+    apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-16T09:30:00Z", &BTreeMap::new())).unwrap();
+    let t = p.tree();
+    let id = |src: &str| cp.ids[&NodeId::from(src)].as_str().to_string();
+    let root = t.record("d").unwrap();
+    assert_eq!(root.body.as_deref(), Some("node:d"));
+    assert_eq!(root.facets.relative.as_ref().map(|r| r.note_id.clone()), Some(id("l1")), "the root's time too");
+    let c2 = t.record(&id("c2")).unwrap();
+    assert_eq!(c2.facets.relative.as_ref().map(|r| r.note_id.clone()), Some(id("l1")));
+    assert_eq!(c2.facets.event_parent.as_deref(), Some(id("c1").as_str()));
+    assert_eq!(t.record(&id("c3")).unwrap().facets.event_parent.as_deref(), Some("n1"), "outside: the same note");
+    // The source's own references are untouched.
+    assert_eq!(t.record("c2").unwrap().facets.event_parent.as_deref(), Some("c1"));
+    assert_eq!(t.record("b").unwrap().facets.relative.as_ref().map(|r| r.note_id.as_str()), Some("l1"));
+}
+
+#[test]
 fn a_source_changed_since_the_plan_refuses_and_writes_nothing() {
     let mut p = salt();
     let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();

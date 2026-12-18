@@ -117,6 +117,10 @@ rinch = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", features 
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# The local calendar date natively (`platform::local_date`). Already in the tree.
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = "0.2"
+
 # Native durability proof (local_store::tests): drive the chapter-body Automerge
 # round-trip against a tempdir FsStore, no GUI needed. `rinch-editor-collab` is a
 # regular dependency now (see above), so only the tempdir helper is test-only.

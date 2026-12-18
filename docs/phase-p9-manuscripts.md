@@ -435,7 +435,9 @@ Provenance only (decision 3): the copied root carries `source: {"manuscript": <r
 the server and never read by any behaviour. The manuscript view says "Copied from *The Salt
 Road* on 16 December 2026". Readers ignore unknown keys and writers never remove them (P8
 §2.1), so older builds keep them; `check_push` refuses a client writing `source` on a node
-it did not create in the same push (only the server makes copies).
+it did not create in the same push. A device can still push a *new* node carrying a
+made-up `source`; that is harmless (it changes only the next draft's number and the
+"Copied from" line).
 
 ### 4.4 Name
 
@@ -446,8 +448,14 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
 ### 4.5 As built (P9e)
 
 - **The route** is `routes/manuscripts.rs` (`POST /api/books/{id}/manuscripts/{root}/duplicate
-  {title?}`; an absent or blank title takes the suggestion). It answers 201
-  `{"manuscript": {"id", "title"}, "source": {"manuscript", "at"}}`. An unknown `root`,
+  {title?, id?}`; an absent or blank title takes the suggestion). It answers 201
+  `{"manuscript": {"id", "title"}, "source": {"manuscript", "at"}}`. **Idempotent by
+  id**: the client mints the new root's id (`id`) when the sheet opens and sends it with
+  every attempt; asked again with an id that is already a manuscript whose `source`
+  names this one (the first answer was lost), it answers **200** with that copy and
+  makes nothing. An id used for anything else is **409** (`ID_IN_USE`), as is a new body
+  name some document already has (nothing written over); an id that is not a node id is
+  400; no id, and the server mints one. An unknown `root`,
   or a node that is not a manuscript root, is **404**; a manuscript in the trash is
   **409** (`IN_THE_TRASH`, "restore it first": it exists, so it is not a 404); a book
   without its binder is 409 (`import::NO_NEW_MANUSCRIPT`, as an import as a new
@@ -458,19 +466,29 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
 - **Under the project lock** (`projects::decide`, then `Decision::scope`): plan on the
   stored project (`plotweb_crdt::project::duplicate::plan`), read every source body
   (`read_canonical_body`: another book's or a never-written body copies as empty text,
-  an unreadable one refuses the whole copy), write every new body with
-  `apply_cutover_body` (no document exists under the new name, so it is created from the
-  text alone: a fresh yrs document and a fresh lineage, claimed for this book), then
+  an unreadable one refuses the whole copy), write every new body
+  (`write_copy_body`: a name some document or owner record already has is refused
+  first; then the name is recorded for removal *before* it is claimed and written, so a
+  write that fails half way is removed too; created from the text alone, a fresh yrs
+  document and a fresh lineage, manifest type `chapter` as every body's, claimed for
+  this book; it does not mark the checkpoint debounce), then
   `duplicate::duplicate` in one `projects::edit_native` change. The change checks the
   source again against the plan (`SOURCE_MOVED`), so it never copies half of something
   that moved. A refusal, an error, or a change that wrote nothing removes every body
   written (`discard_body`, owner records released). Then `claim_book_bodies`, the lock is
   let go, and `checkpoint::record_baseline` records the draft's first checkpoint
-  ("Copied from “*title*”", kind `baseline`, `Trigger::Copied`).
+  ("Copied from “*title*”", kind `baseline`, `Trigger::Copied`). The book's history lock
+  is taken first (`checkpoint::hold_history`, before the decision, as a restore takes
+  them) and held until then, so the debounce the structure write marks cannot record
+  the draft as an "edit" before its baseline.
+- **A crash** between the body writes and the structure change leaves claimed bodies
+  that no structure names. Harmless: nothing names or reads them and no surface counts
+  them; a retry with the same id answers 409 rather than write over them.
 - **Body names**: `chapter:{id}` at depth 1, `node:{id}` deeper and for the root's own
   front matter (`node:{root}`); a node with no body gets none.
 - **What is remapped**: a card's POV, setting or cast, a `relative` time's note and an
-  `event_parent` that name a node *inside* the copied manuscript name its copy; anything
+  `event_parent` that name a node *inside* the copied manuscript name its copy (the
+  root's own facets too); anything
   else (a project note such as *Ines Varga*) is the same node. `synopsis_also` (a
   conflict's losing synopses) is not copied. `links` is not copied; for the nodes the
   note editor writes (`native::edits_as_note`) it is derived again from the copied text,
@@ -478,11 +496,12 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
 - **`source` on the wire**: `NodeRecord.source: Option<String>`, the JSON
   `{"manuscript","at"}` on a root (`ManuscriptSource`, read only on `Kind::Manuscript`)
   and the plain node id on a copied node (`NodeRecord::copied_from`). `write_fields`
-  writes it only on a node that has none; `set_fields` refuses a change
+  writes it only when writing a new node; `set_fields` refuses a change
   (`ProjectError::FixedField("source")`); `check_push` refuses a push that changes,
   adds or removes it on a node the server already had (`PushRefusal::SourceWritten`),
-  and lets a node new in the push carry one (it can only have come from the server's
-  copy, merged).
+  and lets a node new in the push carry one (a copy the server made, merged onto
+  another history). A device can forge one on a node it creates; that is harmless, as
+  it changes only the next draft's number and the "Copied from" line.
 - **Numbering** (`tree::draft_number`): two more than the number of manuscripts,
   trashed ones included, whose `source` names this one (the original is draft 1); a number whose title "*base* —
   draft *n*" a manuscript already has is skipped, and a source already called
@@ -490,17 +509,26 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
 - **The client** (`pages/book/duplicate.rs`): **Draft *n* from this manuscript…** in
   every manuscript root row's ⋯ menu (only there). Its sheet has the suggested title and
   **Make the copy**. Then: flush what is open; refuse at once when the browser says it
-  is offline (`platform::is_offline`; natively a request with no answer says the same)
-  or the book is held; otherwise send this device's unsent work **in that manuscript**
-  (`project:{id}` and every body the manuscript names, `binder_model::manuscript_docs`,
-  through `sync::unsent_among` / `sync::send_now`) and look again every 250 ms, asking
-  the server only once none is left, and giving up after 30 s with a plain message
-  (`binder_model::dup_wait`). The work of other manuscripts and notes does not hold it
+  is offline (`platform::is_offline`; natively there is no such signal, and the request
+  itself fails with no answer, below) or the book is held; otherwise send this device's
+  unsent work **in that manuscript** (`project:{id}` and every body the manuscript
+  names, `binder_model::manuscript_docs`): what this tab holds unsent
+  (`sync::unsent_among`) and what the device's store marks unsent
+  (`sync::stored_unsent_among`: another tab's work, markers not yet loaded; taken into
+  this tab's set as a load takes them, so they are sent), through `sync::send_now`
+  every 2 s (so a backoff does not outlast the wait). It looks again every 250 ms and
+  asks the server only once none is left. It refuses at once, naming the chapters, when
+  some of that work will not be sent this session (`sync::stuck`: delivery given up,
+  "reload PlotWeb", or a sign-in wanted), and gives up after 30 s naming what is still
+  unsent (`binder_model::dup_wait`, `unsent_names`). A request with no answer (status 0)
+  says the copy *may* have been made ("check the binder"); pressing **Make the copy**
+  again sends the same id, so it answers with that copy rather than make another. The work of other manuscripts and notes does not hold it
   up: the server copies only this manuscript. On success it fetches the project
   (`pull_soon`) and the word counts, and opens the draft by `open_when_live`.
 - **The manuscript view** says "Copied from *title* on 16 December 2026"
   (`binder_model::copied_from_text`; the source's title as it is now, "another
-  manuscript" once it is gone).
+  manuscript" once it is gone; the date where the reader is, `platform::local_date`:
+  the browser's time zone, natively `localtime_r` on Unix, else the UTC date).
 
 ---
 

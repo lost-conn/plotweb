@@ -391,6 +391,11 @@ pub(super) struct BookState {
     pub dup_title: Signal<String>,
     pub dup_phase: Signal<super::duplicate::DupPhase>,
     pub dup_error: Signal<Option<String>>,
+    /// The new manuscript's id, minted when the sheet opens: asking again (its answer
+    /// lost) gets the copy already made, never a second one.
+    pub dup_id: Signal<String>,
+    /// The source's title when the sheet opened (kept while it closes).
+    pub dup_source: Signal<String>,
     /// The manuscript filter (P8d, §5): chips by status and POV, on this device only,
     /// like the notes filter. What it does is worked out once per change
     /// (`super::ms_filter`).
@@ -599,6 +604,8 @@ impl BookState {
             dup_title: Signal::new(String::new()),
             dup_phase: Signal::new(super::duplicate::DupPhase::Asking),
             dup_error: Signal::new(None),
+            dup_id: Signal::new(String::new()),
+            dup_source: Signal::new(String::new()),
             ms_filter: Signal::new(Default::default()),
             ms_filter_open: Signal::new(false),
             status_new_text: Signal::new(String::new()),

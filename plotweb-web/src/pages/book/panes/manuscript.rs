@@ -61,7 +61,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
     let copied_from = move || {
         let (root, _) = manuscript(state, store)?;
         store.binder.with(|_| ());
-        crate::local_book::with_open_project(&state.bid_signal.get(), |p| binder_model::copied_from_text(&p.tree(), &root))
+        crate::local_book::with_open_project(&state.bid_signal.get(), |p| binder_model::copied_from_text(&p.tree(), &root, crate::platform::local_date))
             .flatten()
     };
     let levels = move || manuscript(state, store).map(|(_, m)| m.levels).unwrap_or_default();

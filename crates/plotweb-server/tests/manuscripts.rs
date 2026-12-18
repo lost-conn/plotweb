@@ -1205,13 +1205,113 @@ async fn a_refused_structure_write_leaves_no_bodies() {
         all
     };
     let before = bodies(&app);
+    // A reserved id (the route refuses it with 400; asked directly, the bodies are
+    // written and then the tree refuses the root).
     let (status, reply) =
-        plotweb_server::routes::manuscripts::duplicate_manuscript(app.state(), &book, "ms2", None, "t2".into()).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
-    assert_eq!(bodies(&app), before, "every body it wrote was removed");
+        plotweb_server::routes::manuscripts::duplicate_manuscript(app.state(), &book, "ms2", None, "~x".into()).await;
+    assert!(!status.is_success(), "{status}: {}", reply.0);
+    assert_eq!(bodies(&app), before, "every body it wrote was removed, owner records too");
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
     assert_eq!(project.tree().manuscripts().len(), 2, "no new root");
-    assert_eq!(project.tree().record("t2").unwrap().title, "Flood", "t2 untouched");
+}
+
+/// Idempotent by id: asked again with the id of the copy it made (the first answer
+/// lost), the server answers 200 with that copy and makes nothing; an id used for
+/// anything else is a 409 with nothing written; an id that is not one is a 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_again_with_the_same_id_answers_the_copy_already_made() {
+    let (mut app, book) = salt_road_drafts().await;
+    let (status, made) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-a", "title": "Tide" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["manuscript"]["id"], json!("draft-a"));
+    let docs = |app: &TestApp| {
+        let mut all = plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+        all.extend(plotweb_server::sync::store_list(app.crdt_dir(), "node:").unwrap());
+        all
+    };
+    let after_first = docs(&app);
+    let history = ms_history(&mut app, &book, "draft-a").await;
+
+    let (status, again) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-a", "title": "Other" })).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["manuscript"], made["manuscript"], "the copy already made, as it is named");
+    assert_eq!(again["source"], made["source"]);
+    assert_eq!(docs(&app), after_first, "no new body");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 3, "one copy");
+    assert_eq!(ms_history(&mut app, &book, "draft-a").await, history, "no second baseline");
+
+    // The same id for another manuscript's copy, an existing node, the source itself.
+    for (root, id) in [(book.as_str(), "draft-a"), ("ms2", "t2"), ("ms2", "ms2")] {
+        let (status, json) = duplicate(&mut app, &book, root, json!({ "id": id })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{root} as {id}: {json}");
+        assert_eq!(json["error"], json!(plotweb_server::routes::manuscripts::ID_IN_USE));
+    }
+    assert_eq!(docs(&app), after_first, "nothing written");
+    let (status, _) = duplicate(&mut app, &book, "ms2", json!({ "id": "~trash" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 3);
+}
+
+/// Single-flight per book: a second request while a copy runs is a 409, nothing made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_copy_while_one_runs_is_refused() {
+    let (mut app, book) = salt_road_drafts().await;
+    let running = plotweb_server::routes::manuscripts::hold_running(&book).expect("nothing running yet");
+    let (status, json) = duplicate(&mut app, &book, "ms2", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["error"], json!(plotweb_server::routes::manuscripts::DUPLICATE_RUNNING));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2, "nothing copied");
+    drop(running);
+    assert_eq!(duplicate(&mut app, &book, "ms2", json!({})).await.0, StatusCode::CREATED);
+}
+
+/// The root's own front matter (`node:{root}`) is copied into the new root's, and an
+/// event parent or a relative time pointing inside the manuscript points at the copy;
+/// one pointing outside keeps its note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn front_matter_and_references_inside_the_manuscript_follow_the_copy() {
+    let (mut app, book) = salt_road_drafts().await;
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::native::apply(p, |p| {
+            p.set_fields(&NodeId::new("ms2"), |r| r.body = Some("node:ms2".into()))?;
+            p.set_fields(&NodeId::new("t2"), |r| {
+                r.facets.event_parent = Some("t1".into());
+                r.facets.relative = Some(plotweb_common::RelativeTime {
+                    relation: plotweb_common::TimeRelation::Before,
+                    note_id: "l1".into(),
+                });
+            })?;
+            p.set_fields(&NodeId::new("t3"), |r| r.facets.event_parent = Some("ines".into()))?;
+            Ok(())
+        })
+        .unwrap();
+    });
+    write_body(&app, &book, "node:ms2", &paragraph_doc("Epigraph: the tide keeps time."));
+
+    let (status, made) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-f" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let t = project.tree();
+    let copy_of = |src: &str| -> String {
+        t.subtree("draft-f")
+            .into_iter()
+            .find(|n| t.record(n.as_str()).and_then(|r| r.copied_from()).as_ref().map(NodeId::as_str) == Some(src))
+            .unwrap_or_else(|| panic!("no copy of {src}"))
+            .as_str()
+            .to_string()
+    };
+    let root = t.record("draft-f").unwrap();
+    assert_eq!(root.body.as_deref(), Some("node:draft-f"), "the front matter, under the new root's name");
+    assert_eq!(body_text(&app, &book, "node:draft-f"), body_text(&app, &book, "node:ms2"));
+    assert_ne!(lineage(&app, "node:draft-f"), lineage(&app, "node:ms2"), "a new document");
+    let t2 = t.record(&copy_of("t2")).unwrap();
+    assert_eq!(t2.facets.event_parent.as_deref(), Some(copy_of("t1").as_str()));
+    assert_eq!(t2.facets.relative.as_ref().map(|r| r.note_id.clone()), Some(copy_of("l1")));
+    assert_eq!(t.record(&copy_of("t3")).unwrap().facets.event_parent.as_deref(), Some("ines"), "outside: the same note");
+    assert_eq!(t.record("t2").unwrap().facets.event_parent.as_deref(), Some("t1"), "the source untouched");
 }
 
 /// The upgrade gate: a P8 build is held (426) on a two-manuscript project, before
