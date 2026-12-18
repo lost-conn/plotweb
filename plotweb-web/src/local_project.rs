@@ -807,6 +807,19 @@ pub(crate) fn binder_restore(book_id: &str, id: &str) -> Option<GivenRoles> {
     edit(book_id, |p| plotweb_crdt::project::binder::restore(p, id)).map(|r| given_roles(&r.roles_given))
 }
 
+/// A new manuscript titled `title` with settings `meta`, at the end of the manuscripts
+/// (P9d, §3.1): one change, no body (front matter is named later, as for any root). Its
+/// root id, minted here, if it was made.
+pub(crate) fn binder_create_manuscript(
+    book_id: &str,
+    title: &str,
+    meta: &plotweb_common::tree::ManuscriptMeta,
+) -> Option<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    edit(book_id, |p| plotweb_crdt::project::binder::create_manuscript(p, &id, title, meta))?;
+    Some(id)
+}
+
 pub(crate) fn binder_set_levels(book_id: &str, root: &str, levels: &[String]) -> bool {
     edit(book_id, |p| plotweb_crdt::project::binder::set_levels(p, root, levels)).is_some()
 }

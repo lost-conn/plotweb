@@ -92,6 +92,11 @@ fn has_more(page_len: usize) -> bool {
 }
 
 /// The divider above the archive: the day version history began.
+/// What History says over the versions of a manuscript in the trash (P9d).
+fn in_trash_text(title: &str) -> String {
+    format!("{title} is in the trash. Its versions can be read here; restore it from the trash to restore one.")
+}
+
 fn divider_label(started_at: &str) -> String {
     format!("Before {}", started_at.get(..10).unwrap_or(started_at))
 }
@@ -157,12 +162,8 @@ impl HistoryLists {
         api::get::<Vec<CommitInfo>>(
             &format!("/api/books/{bid}/history?archived=false&limit={PAGE}{q}"),
             move |result| {
-                if !self.still_for(&asked) {
-                    return;
-                }
                 if let Ok(list) = result {
-                    self.recent_more.set(has_more(list.len()));
-                    self.recent.set(list);
+                    self.land_recent(&asked, list);
                 }
             },
         );
@@ -175,6 +176,18 @@ impl HistoryLists {
                 self.started.set(start.started_at);
             }
         });
+    }
+
+    /// The first page of versions asked for manuscript `asked` has come: shown only if
+    /// the pane is still that manuscript's (an answer for one it no longer shows is
+    /// dropped, never shown under another's title). Whether it was shown.
+    fn land_recent(self, asked: &Option<String>, list: Vec<CommitInfo>) -> bool {
+        if !self.still_for(asked) {
+            return false;
+        }
+        self.recent_more.set(has_more(list.len()));
+        self.recent.set(list);
+        true
     }
 
     fn load_more_recent(self, bid: &str) {
@@ -227,6 +240,7 @@ fn render_history_commit(
     bid_signal: Signal<String>,
     history_diff: Signal<Option<CommitDiff>>,
     history_aside: Signal<Option<(String, Vec<AsidePassage>)>>,
+    restorable: Memo<bool>,
 ) -> NodeHandle {
     let oid_signal = Signal::new(commit.oid.clone());
     // A checkpoint's id (`cp-…`) means nothing to an author; a git hash is how the
@@ -305,14 +319,16 @@ fn render_history_commit(
                         },
                         {move || if is_expanded() { "Hide" } else { "Preview" }}
                     }
-                    Button {
-                        variant: "light",
-                        size: "xs",
-                        color: "blue",
-                        onclick: move || {
-                            show_restore_confirm.set(Some(oid_signal.get()));
-                        },
-                        "Restore"
+                    if restorable.get() {
+                        Button {
+                            variant: "light",
+                            size: "xs",
+                            color: "blue",
+                            onclick: move || {
+                                show_restore_confirm.set(Some(oid_signal.get()));
+                            },
+                            "Restore"
+                        }
                     }
                 }
             }
@@ -518,6 +534,10 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         archive_shown,
         ms,
     } = history;
+    // Its versions can be restored unless they are of a manuscript now in the trash.
+    let restorable = Memo::new(move || {
+        ms.get().is_none_or(|root| store.binder.with(|b| b.as_ref().is_none_or(|v| v.is_manuscript(&root))))
+    });
     rsx! {
         div {
             class: "book-main-scroll",
@@ -531,6 +551,20 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 Space { h: "sm" }
                 Text { size: "sm", color: "dimmed",
                     "Browse previous versions of your book. You can preview any version and restore it if needed."
+                }
+                // A manuscript in the trash keeps its versions, read-only (P9d, §3.2): the
+                // server refuses a restore onto it.
+                if !restorable.get() {
+                    Space { h: "xs" }
+                    div { class: "history-of", id: "history-trashed",
+                        Text { size: "sm",
+                            {move || {
+                                let root = ms.get().unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                in_trash_text(&title)
+                            }}
+                        }
+                    }
                 }
                 // Whose versions, once there are several manuscripts (P9c, §2.7).
                 if ms.get().is_some() {
@@ -563,6 +597,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         bid_signal,
                         history_diff,
                         history_aside,
+                        restorable,
                     )}
                 }
 
@@ -615,6 +650,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                             bid_signal,
                             history_diff,
                             history_aside,
+                            restorable,
                         )}
                     }
 
@@ -656,5 +692,36 @@ mod tests {
         assert!(!has_more(0));
         assert!(!has_more(PAGE - 1));
         assert!(has_more(PAGE));
+    }
+
+    fn commit(oid: &str) -> CommitInfo {
+        CommitInfo { oid: oid.into(), message: String::new(), created_at: String::new(), archived: false }
+    }
+
+    /// P9c review gap: an answer for a manuscript the pane no longer shows is dropped.
+    /// The pane was opened for Tidewater, then for The Salt Road before Tidewater's list
+    /// came: Tidewater's never lands under The Salt Road's title.
+    #[test]
+    fn a_late_answer_for_a_manuscript_no_longer_shown_is_dropped() {
+        let lists = HistoryLists::new();
+        let tide = Some("ms2".to_string());
+        let salt = Some("b".to_string());
+        lists.ms.set(tide.clone());
+        lists.ms.set(salt.clone());
+        assert!(!lists.land_recent(&tide, vec![commit("cp-tide")]));
+        assert!(lists.recent.get().is_empty());
+        assert!(lists.land_recent(&salt, vec![commit("cp-salt")]));
+        assert_eq!(lists.recent.get()[0].oid, "cp-salt");
+        // The only manuscript (no name) is a manuscript of its own here too.
+        assert!(!lists.land_recent(&None, vec![commit("cp-none")]));
+        assert_eq!(lists.recent.get()[0].oid, "cp-salt");
+    }
+
+    #[test]
+    fn a_trashed_manuscripts_history_says_how_to_restore_a_version() {
+        assert_eq!(
+            in_trash_text("Tidewater"),
+            "Tidewater is in the trash. Its versions can be read here; restore it from the trash to restore one."
+        );
     }
 }

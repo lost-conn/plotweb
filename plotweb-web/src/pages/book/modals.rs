@@ -106,8 +106,13 @@ fn beta_link_sheet_fields(
     }
 }
 
-/// Open the import sheet, empty.
-pub(super) fn open_import(state: BookState) {
+/// Open the import sheet, empty, importing into the open manuscript (as a new one when
+/// there is none, P9d).
+pub(super) fn open_import(state: BookState, store: AppStore) {
+    state.import_into.set(match super::open_ms::current(state, store) {
+        Some(root) => crate::binder_model::ImportInto::Manuscript(root),
+        None => crate::binder_model::ImportInto::New,
+    });
     state.import_preview.set(Vec::new());
     state.import_full_chapters.set(Vec::new());
     state.import_error.set(None);
@@ -127,6 +132,41 @@ pub(super) fn open_export(state: BookState, store: AppStore) {
     state.export_error.set(None);
     state.export_loading.set(false);
     state.show_export_modal.set(true);
+}
+
+/// The query an import's requests carry (P9d, Q1 (c)): where the author chose, the
+/// settings of a new one copied from the open manuscript.
+fn import_query(state: BookState, store: AppStore) -> String {
+    let several = store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+    let open = super::open_ms::current(state, store);
+    crate::binder_model::import_query(&state.import_into.get(), several, open.as_deref())
+}
+
+/// The import sheet's "Into …" / "As a new manuscript" choice, for a book with its binder
+/// (a book without one imports as it always did).
+fn render_import_into(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let choices = move || {
+        store.binder.with(|b| b.as_ref().map(crate::binder_model::import_choices).unwrap_or_default())
+    };
+    rsx! {
+        div { class: "mv-radio import-into", id: "import-into",
+            for (i, label) in choices().into_iter().map(|(_, label)| label).enumerate() {
+                div {
+                    key: format!("{i}-{label}"),
+                    class: {move || {
+                        let on = choices().get(i).is_some_and(|(into, _)| *into == state.import_into.get());
+                        if on { "mv-opt on" } else { "mv-opt" }
+                    }},
+                    onclick: move || {
+                        if let Some((into, _)) = choices().into_iter().nth(i) {
+                            state.import_into.set(into);
+                        }
+                    },
+                    {label.clone()}
+                }
+            }
+        }
+    }
 }
 
 /// Render the book page's overlays: one `Dialog` (restore) and four `Sheet`s (import,
@@ -495,6 +535,12 @@ where
                 },
                 title: "Import Manuscript",
 
+                // Where it goes (P9d, Q1 (c)): into a manuscript, or as a new one.
+                if store.binder.with(|b| b.is_some()) && !import_loading.get() {
+                    {render_import_into(__scope, state, store)}
+                    Space { h: "sm" }
+                }
+
                 if import_preview.get().is_empty() && !import_loading.get() {
                     // File picker step
                     Text { size: "sm", color: "dimmed",
@@ -528,7 +574,7 @@ where
                                         import_error.set(None);
                                         import_file.set(Some(file.clone()));
                                         let bid = bid_signal.get();
-                                        let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '?');
+                                        let ms = import_query(state, store);
                                         let input_remove = input_clone.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match api::upload_file::<ImportPreviewResponse>(
@@ -623,14 +669,20 @@ where
                                     None => return,
                                 };
                                 import_loading.set(true);
-                                // Into the open manuscript (P9c), named only when there are several.
-                                let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '?');
+                                // Where the author chose (P9d, Q1 (c)): a manuscript, named
+                                // only when there are several, or a new one.
+                                let ms = import_query(state, store);
                                 wasm_bindgen_futures::spawn_local(async move {
-                                    match api::upload_file::<Vec<Chapter>>(
+                                    match api::upload_file::<serde_json::Value>(
                                         &format!("/api/books/{}/import/confirm{ms}", bid),
                                         &file,
                                     ).await {
-                                        Ok(new_chapters) => {
+                                        Ok(reply) => {
+                                            // As a new manuscript the reply names it beside its
+                                            // chapters; into one it is the chapters.
+                                            let made = reply["manuscript"]["id"].as_str().map(str::to_string);
+                                            let chapters = if made.is_some() { reply["chapters"].clone() } else { reply };
+                                            let new_chapters: Vec<Chapter> = serde_json::from_value(chapters).unwrap_or_default();
                                             crate::local_book::rest_chapters(&bid, |ch| {
                                                 ch.extend(new_chapters.clone())
                                             });
@@ -643,6 +695,9 @@ where
                                                 return;
                                             }
                                             store.chapters.update(|ch| ch.extend(new_chapters));
+                                            if let Some(root) = made {
+                                                super::manuscripts::open_when_live(state, store, root);
+                                            }
                                             show_import_modal.set(false);
                                             import_preview.set(Vec::new());
                                             import_full_chapters.set(Vec::new());

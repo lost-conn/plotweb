@@ -83,12 +83,13 @@ pub(super) fn save_font_settings(fs: FontSettings, state: BookState, store: AppS
     // The manuscript the pane was opened for, never whichever is open by now; one that is
     // no longer live (trashed elsewhere meanwhile) takes nothing, and nothing goes to
     // another in its place.
-    let root = state.typography_of.get();
-    if super::super::open_ms::gone(store, root.as_deref()) {
-        font_status.set(Some(MANUSCRIPT_GONE.to_string()));
-        return;
-    }
-    let target = super::super::open_ms::fonts_target(store, root.as_deref());
+    let target = match font_write_target(store, state.typography_of.get().as_deref()) {
+        Ok(target) => target,
+        Err(why) => {
+            font_status.set(Some(why.to_string()));
+            return;
+        }
+    };
     // This choice with every manuscript's (P9c): never unloading another's.
     let mut all = super::super::open_ms::all_fonts(store);
     all.push(fs.clone());
@@ -103,6 +104,17 @@ pub(super) fn save_font_settings(fs: FontSettings, state: BookState, store: AppS
         });
     }
     font_status.set(super::calendar::native_status(made));
+}
+
+/// Where a typography change made in the pane opened for manuscript `root` is written:
+/// `Ok(None)` the book's (the primary's, or no binder), `Ok(Some(root))` that manuscript's
+/// own; refused once `root` is no longer a live manuscript, and never written to another
+/// in its place (P9c review).
+fn font_write_target(store: AppStore, root: Option<&str>) -> Result<Option<String>, &'static str> {
+    if super::super::open_ms::gone(store, root) {
+        return Err(MANUSCRIPT_GONE);
+    }
+    Ok(super::super::open_ms::fonts_target(store, root))
 }
 
 /// What a change says when the manuscript the pane was opened for has left the project.
@@ -414,5 +426,39 @@ pub(in crate::pages::book) fn render(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plotweb_common::tree::{ManuscriptMeta, NodeId, PosKey, after};
+    use plotweb_crdt::BookStructure;
+    use plotweb_crdt::project::{binder, native::apply, project_from_book};
+
+    /// P9c review gap: a change in a Typography pane opened for a manuscript that has
+    /// since gone to the trash is refused with its notice, and written nowhere else; the
+    /// primary's goes to the book, another live one's to its own settings.
+    #[test]
+    fn a_typography_change_for_a_manuscript_no_longer_live_is_refused() {
+        let mut b = BookStructure { title: "Salt".into(), ..Default::default() };
+        b.chapters = vec![("c1".into(), "One".into())];
+        let mut p = project_from_book("b", &b).unwrap().project;
+        let primary = p.tree().manuscripts()[0].0.clone();
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into()], ..Default::default() };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, after(&PosKey::first())).unwrap();
+        let store = AppStore::new();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some(primary.as_str())), Ok(None), "the primary's is the book's");
+        assert_eq!(font_write_target(store, Some("ms2")), Ok(Some("ms2".to_string())));
+        assert_eq!(font_write_target(store, None), Ok(None));
+
+        apply(&mut p, |p| binder::delete(p, "ms2")).unwrap();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some("ms2")), Err(MANUSCRIPT_GONE), "never the primary in its place");
+        assert_eq!(font_write_target(store, Some(primary.as_str())), Ok(None));
+        apply(&mut p, |p| binder::restore(p, "ms2").map(|_| ())).unwrap();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some("ms2")), Ok(Some("ms2".to_string())), "back once restored");
     }
 }

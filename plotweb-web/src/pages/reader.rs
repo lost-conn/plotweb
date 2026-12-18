@@ -1267,6 +1267,21 @@ fn here(
     }
 }
 
+/// What a beta reader is told for a failed load. A link whose manuscript the author has
+/// put in the trash (P9d, Q9) is paused, not gone: said plainly, with what is kept;
+/// anything else is the server's own words.
+pub(crate) fn beta_error_text(e: &api::ApiError) -> String {
+    if e.status == 403 && e.message == plotweb_common::MANUSCRIPT_PAUSED {
+        PAUSED_TEXT.to_string()
+    } else {
+        e.message.clone()
+    }
+}
+
+/// What a paused link says (P9d).
+pub(crate) const PAUSED_TEXT: &str = "The author has taken this manuscript down for now. \
+     Your link will work again if they bring it back, and your feedback is kept.";
+
 /// The preview from a server older than `/reader`: the book and its sections, each a
 /// page of its own.
 fn load_preview_from_lists(
@@ -1613,16 +1628,17 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         };
         if view_data.get().is_some_and(|v| v.pages.is_some()) {
             let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
-            api::get::<ReaderPageContent>(&url, move |result| {
-                if let Ok(open) = result {
-                    show(open);
-                }
+            api::get::<ReaderPageContent>(&url, move |result| match result {
+                Ok(open) => show(open),
+                // Taken down while being read (P9d): said, as at opening.
+                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
+                Err(_) => {}
             });
         } else {
-            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| {
-                if let Ok(chapter) = result {
-                    show(reader_place::single(chapter));
-                }
+            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
+                Ok(chapter) => show(reader_place::single(chapter)),
+                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
+                Err(_) => {}
             });
         }
     };
@@ -1737,7 +1753,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         }
                     }
                     Err(e) => {
-                        error_msg.set(Some(e.message));
+                        error_msg.set(Some(beta_error_text(&e)));
                     }
                 }
             });
@@ -2526,5 +2542,22 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod paused_tests {
+    use super::*;
+
+    /// A link whose manuscript is in the trash says so plainly (P9d, Q9); every other
+    /// failure keeps the server's words, a 403 of another kind too.
+    #[test]
+    fn a_paused_link_says_it_plainly() {
+        let paused = api::ApiError { status: 403, message: plotweb_common::MANUSCRIPT_PAUSED.to_string() };
+        assert_eq!(beta_error_text(&paused), PAUSED_TEXT);
+        let other = api::ApiError { status: 403, message: "This link has been deactivated".to_string() };
+        assert_eq!(beta_error_text(&other), "This link has been deactivated");
+        let gone = api::ApiError { status: 404, message: plotweb_common::MANUSCRIPT_PAUSED.to_string() };
+        assert_eq!(beta_error_text(&gone), plotweb_common::MANUSCRIPT_PAUSED);
     }
 }

@@ -411,6 +411,11 @@ pub struct BetaFeedback {
 }
 
 /// [`BetaFeedback::source`] for a beta reader's comment.
+/// What a live beta link answers (403) while its manuscript is in the trash (phase P,
+/// P9a/P9d, Q9): it reads again once the manuscript is restored. The reader shows its own
+/// words for it (`plotweb-web`, `pages::reader::beta_error_text`).
+pub const MANUSCRIPT_PAUSED: &str = "this manuscript is not available right now";
+
 pub const FEEDBACK_SOURCE_READER: &str = "reader";
 /// [`BetaFeedback::source`] for a review comment left by the author's AI agent.
 pub const FEEDBACK_SOURCE_AGENT: &str = "agent";

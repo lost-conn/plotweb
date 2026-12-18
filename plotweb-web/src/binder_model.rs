@@ -1184,6 +1184,119 @@ pub fn roman(mut n: u32) -> String {
     out
 }
 
+// ── Making and deleting manuscripts (P9d) ────────────────────────────────────
+
+/// The level stack the New manuscript dialog starts with (§3.1): the stack of the
+/// manuscript the author is in, else one level, "Chapter".
+pub fn new_manuscript_levels(from: Option<&ManuscriptMeta>) -> Vec<String> {
+    from.map(|m| m.levels.clone())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| vec!["Chapter".to_string()])
+}
+
+/// The settings a new manuscript is made with (§3.1): everything of `from` (the
+/// manuscript the author is in: numbering, reader pages, scene titles, typography) but
+/// its level stack, which is `levels` as the dialog has it. A page level the new stack
+/// does not name falls back to the default. No front matter and no cover: those are not
+/// settings.
+pub fn new_manuscript_meta(from: Option<&ManuscriptMeta>, levels: Vec<String>) -> ManuscriptMeta {
+    let mut meta = from.cloned().unwrap_or_default();
+    meta.levels = levels;
+    if meta.page_level.as_ref().is_some_and(|l| !meta.levels.contains(l)) {
+        meta.page_level = None;
+    }
+    meta
+}
+
+/// A manuscript's beta links, as the delete confirm counts them (Q9): how many are live
+/// (active and not pinned: they pause while it is in the trash) and how many are pinned
+/// to a version (active, and they keep serving their copy). A link with no manuscript
+/// of its own reads the **stored** primary (`stored_primary`), never a stand-in.
+pub fn links_of_manuscript(
+    links: &[plotweb_common::BetaReaderLink],
+    root: &str,
+    stored_primary: Option<&str>,
+) -> (usize, usize) {
+    let reads = |l: &plotweb_common::BetaReaderLink| match l.manuscript_id.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) => m == root,
+        None => stored_primary == Some(root),
+    };
+    let mine: Vec<_> = links.iter().filter(|l| l.active && reads(l)).collect();
+    let pinned = mine.iter().filter(|l| l.pinned_commit.as_deref().is_some_and(|p| !p.is_empty())).count();
+    (mine.len() - pinned, pinned)
+}
+
+/// What the confirm for deleting a manuscript says (§3.2, Q9): its words and parts (the
+/// role counts, in its stack's order), that it all goes to the trash, what happens to
+/// its beta links (live ones stop until it is restored, pinned ones keep their copy),
+/// and that feedback is kept.
+pub fn delete_manuscript_text(
+    title: &str,
+    words: u64,
+    counts: &[(String, usize)],
+    live_links: usize,
+    pinned_links: usize,
+) -> String {
+    let title = if title.trim().is_empty() { "Untitled" } else { title };
+    let mut what = vec![words_phrase(words)];
+    what.extend(counts.iter().map(|(role, n)| {
+        let role = role.to_lowercase();
+        if *n == 1 { format!("1 {role}") } else { format!("{n} {role}s") }
+    }));
+    let mut text = format!("{title} ({}) moves to the trash with everything in it.", what.join(", "));
+    match live_links {
+        0 => {}
+        1 => text.push_str(" Its beta link stops working until you restore it."),
+        n => text.push_str(&format!(" Its {n} beta links stop working until you restore it.")),
+    }
+    match pinned_links {
+        0 => {}
+        1 => text.push_str(" A link pinned to a version keeps showing that version."),
+        n => text.push_str(&format!(" {n} links pinned to a version keep showing that version.")),
+    }
+    text.push_str(" Feedback is kept.");
+    text
+}
+
+/// Where an import goes (Q1 (c)): into a manuscript the author picks, or as a new one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportInto {
+    Manuscript(String),
+    New,
+}
+
+/// The import dialog's choices (Q1 (c)): "Into *title*" for each live manuscript, in
+/// order, then "As a new manuscript". A project with none offers only the last.
+pub fn import_choices(view: &BinderView) -> Vec<(ImportInto, String)> {
+    let mut out: Vec<(ImportInto, String)> = view
+        .manuscripts
+        .iter()
+        .map(|(root, _)| {
+            let title = view.manuscript_title(root).unwrap_or_else(|| "Untitled".to_string());
+            (ImportInto::Manuscript(root.clone()), format!("Into {title}"))
+        })
+        .collect();
+    out.push((ImportInto::New, "As a new manuscript".to_string()));
+    out
+}
+
+/// The query an import's preview and confirm carry. Into a manuscript: named only while
+/// the project has several (§5.3: a one-manuscript project's requests are unchanged).
+/// As a new one: `new_manuscript=true`, and `like=` the manuscript whose settings it
+/// copies (the open one, named only while there are several; the server's default, the
+/// primary, is the only one otherwise).
+pub fn import_query(into: &ImportInto, several: bool, open: Option<&str>) -> String {
+    let named = |id: &str| crate::pages::book::manuscript_query(Some(id), '&');
+    match into {
+        ImportInto::Manuscript(m) if several => crate::pages::book::manuscript_query(Some(m), '?'),
+        ImportInto::Manuscript(_) => String::new(),
+        ImportInto::New => {
+            let like = open.filter(|_| several).map(|m| named(m).replacen("manuscript=", "like=", 1));
+            format!("?new_manuscript=true{}", like.unwrap_or_default())
+        }
+    }
+}
+
 #[cfg(test)]
 mod filter_tests;
 
@@ -1573,5 +1686,117 @@ mod tests {
         assert_eq!(op_refusal_text(&why), Some(NEEDS_ROLE_NOTICE));
         assert_ne!(NEEDS_ROLE_NOTICE, crate::local_book::CONFLICT_NOTICE);
         assert_eq!(op_refusal_text("no such node"), None);
+    }
+
+    // ── P9d: making and deleting manuscripts ─────────────────────────────────
+
+    #[test]
+    fn a_new_manuscript_starts_with_the_open_ones_settings_and_its_own_stack() {
+        let open = ManuscriptMeta {
+            levels: vec!["Part".into(), "Chapter".into(), "Scene".into()],
+            numbering: Numbering::PerParent,
+            font_settings_json: r#"{"body":"Lora"}"#.into(),
+            page_level: Some("Part".into()),
+            show_titles: true,
+        };
+        assert_eq!(new_manuscript_levels(Some(&open)), ["Part", "Chapter", "Scene"]);
+        assert_eq!(new_manuscript_levels(None), ["Chapter"]);
+        let meta = new_manuscript_meta(Some(&open), vec!["Chapter".into(), "Scene".into()]);
+        assert_eq!(meta.levels, ["Chapter", "Scene"]);
+        assert_eq!(meta.numbering, Numbering::PerParent);
+        assert_eq!(meta.font_settings_json, open.font_settings_json, "its typography");
+        assert!(meta.show_titles);
+        assert_eq!(meta.page_level, None, "Part is not in the new stack: the default");
+        let same = new_manuscript_meta(Some(&open), open.levels.clone());
+        assert_eq!(same, open, "nothing changed in the dialog: a copy");
+        assert_eq!(new_manuscript_meta(None, vec!["Story".into()]).levels, ["Story"]);
+    }
+
+    fn link(ms: Option<&str>, active: bool, pinned: Option<&str>) -> plotweb_common::BetaReaderLink {
+        plotweb_common::BetaReaderLink {
+            id: "l".into(),
+            book_id: "b".into(),
+            token: "t".into(),
+            reader_name: "Wren".into(),
+            max_chapter_index: None,
+            active,
+            created_at: String::new(),
+            pinned_commit: pinned.map(str::to_string),
+            user_id: None,
+            username: None,
+            manuscript_id: ms.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_delete_confirm_counts_the_manuscripts_own_links() {
+        let links = [
+            link(Some("ms2"), true, None),
+            link(Some("ms2"), true, None),
+            link(Some("ms2"), true, Some("cp-1")),
+            link(Some("ms2"), false, None),
+            link(None, true, None),
+            link(Some(""), true, None),
+            link(Some("ms3"), true, None),
+        ];
+        assert_eq!(links_of_manuscript(&links, "ms2", Some("b")), (2, 1));
+        // A link naming none reads the stored primary, never a stand-in.
+        assert_eq!(links_of_manuscript(&links, "b", Some("b")), (2, 0));
+        assert_eq!(links_of_manuscript(&links, "ms3", Some("b")), (1, 0));
+        assert_eq!(links_of_manuscript(&links, "b", None), (0, 0));
+    }
+
+    #[test]
+    fn the_delete_confirm_says_what_goes_and_what_is_kept() {
+        let counts = vec![("Chapter".to_string(), 3), ("Scene".to_string(), 14)];
+        assert_eq!(
+            delete_manuscript_text("Tidewater", 6910, &counts, 2, 0),
+            "Tidewater (6,910 words, 3 chapters, 14 scenes) moves to the trash with everything in it. \
+             Its 2 beta links stop working until you restore it. Feedback is kept."
+        );
+        assert_eq!(
+            delete_manuscript_text("Tidewater", 1, &[("Chapter".to_string(), 1)], 1, 1),
+            "Tidewater (1 word, 1 chapter) moves to the trash with everything in it. \
+             Its beta link stops working until you restore it. \
+             A link pinned to a version keeps showing that version. Feedback is kept."
+        );
+        assert_eq!(
+            delete_manuscript_text("", 0, &[], 0, 3),
+            "Untitled (0 words) moves to the trash with everything in it. \
+             3 links pinned to a version keep showing that version. Feedback is kept."
+        );
+    }
+
+    #[test]
+    fn deleting_a_manuscript_leaves_the_binder_on_the_next_and_its_trash_row_opens_it() {
+        let (mut p, m) = two_manuscripts();
+        apply(&mut p, |p| binder::delete(p, "ms2")).unwrap();
+        let v = build("b", &p);
+        assert!(!v.several() && !v.is_manuscript("ms2"));
+        assert_eq!(v.open_manuscript(Some("ms2")).as_deref(), Some(m.as_str()), "the open one falls back");
+        let row = v.row("ms2").expect("its trash row");
+        assert_eq!((row.area.clone(), row.opens), (Area::Trash, Opens::Manuscript));
+        assert_eq!(v.manuscript_title("ms2").as_deref(), Some("Tidewater"), "named while in the trash");
+        assert!(v.row("t1").is_none(), "its parts are not rows of their own");
+        // The last one too: no manuscript, no header; the open one is none.
+        apply(&mut p, |p| binder::delete(p, &m)).unwrap();
+        let v = build("b", &p);
+        assert!(v.manuscripts.is_empty() && v.headers().is_empty());
+        assert_eq!(v.open_manuscript(Some(&m)), None);
+        assert_eq!(import_choices(&v), vec![(ImportInto::New, "As a new manuscript".to_string())]);
+    }
+
+    #[test]
+    fn an_import_names_its_manuscript_only_when_there_are_several() {
+        let (p, m) = two_manuscripts();
+        let v = build("b", &p);
+        let choices: Vec<String> = import_choices(&v).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(choices, ["Into Salt", "Into Tidewater", "As a new manuscript"]);
+        let tide = ImportInto::Manuscript("ms2".into());
+        assert_eq!(import_query(&tide, true, Some(&m)), "?manuscript=ms2");
+        assert_eq!(import_query(&ImportInto::Manuscript(m.clone()), false, Some(&m)), "");
+        assert_eq!(import_query(&ImportInto::New, true, Some("ms2")), "?new_manuscript=true&like=ms2");
+        assert_eq!(import_query(&ImportInto::New, false, Some(&m)), "?new_manuscript=true");
+        assert_eq!(import_query(&ImportInto::New, true, None), "?new_manuscript=true");
     }
 }
