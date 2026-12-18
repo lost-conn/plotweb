@@ -178,3 +178,64 @@ test("body sync: a copy kept aside when the server's is taken is announced at on
   await expect(page.getByRole("button", { name: 'View chapter "Chapter One"' })).toBeVisible();
   await page.context().close();
 });
+
+/**
+ * A device opening a chapter it has never held seeds its editor from the server's text
+ * (REST) as a document of its own, shares no history with the server's, and takes the
+ * server's in its place (the 409). It wrote nothing, so there is nothing to keep: no
+ * rescued copy, no "never reached the server" banner. Seen on a fresh desktop first: every
+ * chapter opened before the first sweep had pulled it was kept as "unsent work".
+ */
+test("body sync: a device that only opened a chapter keeps no copy of it", async ({ browser, baseURL }) => {
+  test.setTimeout(120_000);
+  const deviceA = await openDevice(browser, baseURL!);
+  const { username, password } = await registerNewUser(deviceA);
+  const bookId = await createBook(deviceA, "Fresh Device Novel");
+  await addChapter(deviceA, "Chapter One");
+  const chapter = await serverChapterId(deviceA, bookId, "Chapter One");
+  await openChapter(deviceA, "Chapter One");
+  await typeInEditor(deviceA, "Written on device A.");
+  const onServer = async () =>
+    JSON.stringify(await (await deviceA.request.get(`/api/books/${bookId}/chapters/${chapter}`)).json());
+  await expect.poll(onServer, { timeout: 30_000 }).toContain("Written on device A.");
+
+  // B is a fresh device: it opens the chapter before any sweep has fetched it.
+  const deviceB = await openDevice(browser, baseURL!);
+  await login(deviceB, username, password);
+  await deviceB.getByText("Fresh Device Novel", { exact: true }).first().click();
+  await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
+  const exchanged = deviceB.waitForResponse(
+    (r) => r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST",
+    { timeout: 30_000 },
+  );
+  await openChapter(deviceB, "Chapter One");
+  await expect(deviceB.locator("#editor-main")).toContainText("Written on device A.");
+  await exchanged;
+
+  // Settled: the server's copy is B's now, and B's own syncs (an edit from B reaches A).
+  await typeInEditor(deviceB, " And from B.");
+  await expect.poll(onServer, { timeout: 30_000 }).toContain("And from B.");
+  const shown = await deviceB.locator("#editor-main").innerText();
+  expect(shown.match(/Written on device A\./g)?.length, shown).toBe(1);
+
+  const keys: string[] = await deviceB.evaluate(
+    () =>
+      new Promise<string[]>((resolve, reject) => {
+        const open = indexedDB.open("plotweb");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const all = open.result.transaction("docs").objectStore("docs").getAllKeys();
+          all.onsuccess = () => {
+            open.result.close();
+            resolve((all.result as IDBValidKey[]).map(String));
+          };
+          all.onerror = () => reject(all.error);
+        };
+      }),
+  );
+  expect(keys.filter((k) => k.startsWith("_rescue/"))).toEqual([]);
+  await expect(deviceB.getByText("never reached the server")).toHaveCount(0);
+
+  await deviceA.context().close();
+  await deviceB.context().close();
+});

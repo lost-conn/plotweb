@@ -1143,7 +1143,9 @@ fn establish_body_provenance(label: String, doc: Doc) {
 ///
 /// - **Forked.** Same lineage — the same chapter, rebuilt from git by a reconcile, so
 ///   our history was abandoned deliberately. Taking the canonical copy is right, and
-///   what we hold is kept first (`preserve_local_copy`) so nothing we wrote is lost.
+///   what we hold is kept first (`preserve_local_copy`) so nothing we wrote is lost,
+///   unless it holds nothing the canonical copy lacks (`local_store::body_adds_nothing`:
+///   a body this device only opened, seeded from the server's own text, or empty).
 /// - **Unrelated.** A different lineage — not this chapter's document at all. Replacing
 ///   ours would destroy one document to install another, so we keep ours and stop. A
 ///   person has to look.
