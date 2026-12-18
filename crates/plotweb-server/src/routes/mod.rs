@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod history;
 pub mod images;
 pub mod import;
+pub mod manuscripts;
 pub mod notes;
 pub mod sync;
 pub mod tokens;
@@ -746,7 +747,7 @@ pub async fn claim_book_bodies(state: &AppState, book_id: &str) {
 /// A project edit's outcome as a [`CanonicalWrite`], with the bookkeeping a changed
 /// structure owes: a checkpoint, and (F5) the mirror, which writes the project's legacy
 /// view into git.
-fn project_write(
+pub(crate) fn project_write(
     state: &AppState,
     book_id: &str,
     outcome: crate::projects::Outcome<String>,

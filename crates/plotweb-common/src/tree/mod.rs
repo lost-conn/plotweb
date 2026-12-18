@@ -109,12 +109,14 @@ pub mod cards;
 mod pages;
 pub mod pos;
 mod reading;
+pub mod source;
 
 pub use pages::{
     FlowSection, Opening, Page, PageKind, TextEdges, compose, default_page_level, is_plain,
     openings, page_level,
 };
 pub use cards::Card;
+pub use source::{ManuscriptSource, draft_number, draft_title};
 pub use reading::{AgentEdit, AgentRefusal, Section, agent_may, heading_level};
 
 pub use pos::{
@@ -493,6 +495,12 @@ pub struct NodeRecord {
     /// is rescued (see the module docs, *Deleting*). Written only by a delete; kept
     /// through every other write. `None`: never deleted, or not readable.
     pub took: Option<BTreeSet<NodeId>>,
+    /// Where a copy came from (phase P, P9e; `docs/phase-p9-manuscripts.md` §4.3), as
+    /// stored: on a manuscript root made by *Duplicate as draft*, a JSON
+    /// [`ManuscriptSource`]; on a node copied with it, the id of the node it was copied
+    /// from. Provenance only: no behaviour reads it. Written once, when the server makes
+    /// the copy, and never changed or removed ([`source`]).
+    pub source: Option<String>,
 }
 
 impl NodeRecord {
@@ -511,6 +519,7 @@ impl NodeRecord {
             loc: None,
             loc_unreadable: false,
             took: None,
+            source: None,
         }
     }
 

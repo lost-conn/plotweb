@@ -63,29 +63,41 @@ async fn fetch(app: &mut TestApp, book: &str) -> Project {
 }
 
 /// Sync `device` with the server until done or refused: the last status and reply.
+///
+/// As the real client does (`plotweb-web/src/sync.rs`, `round`): an exchange of at most
+/// [`MAX_ROUNDS`] rounds with one sync state, and one that does not settle is started
+/// again with a fresh state. The server is stateless, so a change its Bloom filter
+/// wrongly claims to have (a false positive: about 1 exchange in 100, by the random change
+/// hashes) is held back by the client's state as already sent, while the server, which
+/// cannot apply its descendants without it, never keeps them: that exchange never
+/// settles, and the next one, starting fresh, sends them.
 async fn push(app: &mut TestApp, book: &str, device: &mut Project) -> (StatusCode, Vec<u8>) {
+    const MAX_ROUNDS: usize = 12;
+    const EXCHANGES: usize = 5;
     let uri = format!("/api/books/{book}/sync/{}", projects::doc_id(book));
-    let mut state = SyncState::new();
-    let mut last = (StatusCode::OK, Vec::new());
-    for _ in 0..20 {
-        let Some(msg) = device.doc_mut().sync().generate_sync_message(&mut state) else {
-            return last;
-        };
-        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
-        if status != StatusCode::OK {
-            return (status, reply);
+    for exchange in 0..EXCHANGES {
+        if exchange > 0 {
+            eprintln!("push: exchange {exchange} did not settle; starting again with a fresh sync state");
         }
-        if reply.is_empty() {
-            return (status, reply);
+        let mut state = SyncState::new();
+        let mut last = (StatusCode::OK, Vec::new());
+        for _ in 0..MAX_ROUNDS {
+            let Some(msg) = device.doc_mut().sync().generate_sync_message(&mut state) else {
+                return last;
+            };
+            let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+            if status != StatusCode::OK || reply.is_empty() {
+                return (status, reply);
+            }
+            device
+                .doc_mut()
+                .sync()
+                .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
+                .unwrap();
+            last = (status, reply);
         }
-        device
-            .doc_mut()
-            .sync()
-            .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
-            .unwrap();
-        last = (status, reply);
     }
-    panic!("sync did not converge");
+    panic!("sync did not converge in {EXCHANGES} exchanges");
 }
 
 /// Push `edit` made on a fresh copy and assert it is refused whole.

@@ -1305,6 +1305,144 @@ pub fn import_query(into: &ImportInto, several: bool, open: Option<&str>) -> Str
     }
 }
 
+// ── Duplicate as draft (P9e, `docs/phase-p9-manuscripts.md` §4) ────────────────
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+
+/// What the manuscript view says of a manuscript made by *Duplicate as draft* (§4.3):
+/// "Copied from *The Salt Road* on 16 December 2026" (the source's title as it is now,
+/// in the trash or not; "another manuscript" once there is no such node), the date
+/// where the reader is (`local_date` of the copy's UTC seconds: `platform::local_date`;
+/// the UTC date when it says nothing). `None` for any other manuscript.
+pub fn copied_from_text(
+    tree: &Tree,
+    root: &str,
+    local_date: impl Fn(i64) -> Option<(i32, u32, u32)>,
+) -> Option<String> {
+    let source = tree.record(root)?.manuscript_source()?;
+    let title = tree
+        .record(source.manuscript.as_str())
+        .map(|r| r.title.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "another manuscript".to_string());
+    let date = source.epoch_secs().and_then(local_date).or_else(|| source.date());
+    Some(match date {
+        Some((year, month, day)) => format!("Copied from {title} on {day} {} {year}", MONTHS[month as usize - 1]),
+        None => format!("Copied from {title}"),
+    })
+}
+
+/// The manuscript menu's entry for copying `root` (§4.4): "Draft 2 from this
+/// manuscript", numbered as the suggested title is.
+pub fn draft_label(tree: &Tree, root: &str) -> String {
+    format!("Draft {} from this manuscript", plotweb_common::tree::draft_number(tree, root))
+}
+
+/// Every body document manuscript `root` names (its root's own text too, live nodes
+/// only): what a duplicate copies, so what this device must have sent first.
+pub fn manuscript_docs(tree: &Tree, root: &str) -> BTreeSet<String> {
+    tree.subtree(root)
+        .iter()
+        .filter_map(|id| tree.record(id.as_str()).and_then(|r| r.body.clone()))
+        .collect()
+}
+
+/// How long a duplicate waits for this device's unsent work before it gives up.
+pub const DUP_WAIT_LIMIT_MS: u32 = 30_000;
+
+/// Where a duplicate stands before it asks the server (§4.2): the server copies what it
+/// holds, so this device's unsent work in the manuscript goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DupWait {
+    /// No connection: refused at once.
+    Offline,
+    /// The book is held for an update: nothing of it is sent.
+    Held,
+    /// Some of it will not be sent this session without the author (given up, or a
+    /// sign-in wanted): refused at once, naming it.
+    Stuck,
+    /// This many documents still to send.
+    Waiting(usize),
+    /// Nothing unsent: ask the server.
+    Ready,
+    /// Waited [`DUP_WAIT_LIMIT_MS`] and something is still unsent.
+    TooLong,
+}
+
+pub fn dup_wait(offline: bool, held: bool, unsent: usize, stuck: usize, waited_ms: u32) -> DupWait {
+    if offline {
+        DupWait::Offline
+    } else if held {
+        DupWait::Held
+    } else if stuck > 0 {
+        DupWait::Stuck
+    } else if unsent == 0 {
+        DupWait::Ready
+    } else if waited_ms >= DUP_WAIT_LIMIT_MS {
+        DupWait::TooLong
+    } else {
+        DupWait::Waiting(unsent)
+    }
+}
+
+/// The documents a duplicate waits on, as the author knows them: each body by its node's
+/// title, `project:{id}` as the binder (its structure), in tree order, each once.
+pub fn unsent_names(tree: &Tree, root: &str, labels: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if labels.iter().any(|l| l.starts_with("project:")) {
+        names.push("the binder".to_string());
+    }
+    for id in tree.subtree(root) {
+        let Some(record) = tree.record(id.as_str()) else { continue };
+        if record.body.as_ref().is_some_and(|b| labels.contains(b)) {
+            let title = record.title.trim();
+            names.push(format!("\u{201c}{}\u{201d}", if title.is_empty() { "Untitled" } else { title }));
+        }
+    }
+    let known = names.len();
+    let bodies = labels.iter().filter(|l| !l.starts_with("project:")).count();
+    let named_bodies = known - usize::from(labels.iter().any(|l| l.starts_with("project:")));
+    if bodies > named_bodies {
+        names.push("a passage no longer in it".to_string());
+    }
+    names
+}
+
+/// `names` as one phrase: "A", "A and B", "A, B and C", "A, B, C and 2 more".
+pub fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if first.len() < 3 => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
+    }
+}
+
+/// What the sheet says when the duplicate is refused because `names` will not be sent
+/// this session (`sign_in`: the server wants a sign-in; else delivery was given up).
+pub fn dup_stuck_message(names: &[String], sign_in: bool) -> String {
+    let fix = if sign_in {
+        "Sign in again to send them, then make the copy."
+    } else {
+        "They are kept on this device; reload PlotWeb to try sending them again, then make the copy."
+    };
+    format!(
+        "The copy was not made: this device's changes to {} could not be sent to the server. {fix}",
+        name_list(names)
+    )
+}
+
+/// What the sheet says when the wait ran out with `names` still unsent.
+pub fn dup_too_long_message(names: &[String]) -> String {
+    format!(
+        "This device's last changes to {} have not reached the server yet, so the copy was not made. Try again in a moment.",
+        name_list(names)
+    )
+}
+
 #[cfg(test)]
 mod filter_tests;
 
@@ -1325,6 +1463,67 @@ mod tests {
 
     fn root(p: &Project) -> String {
         p.tree().manuscripts()[0].0.clone()
+    }
+
+    #[test]
+    fn a_draft_says_where_it_came_from_and_a_duplicate_waits_for_unsent_work() {
+        use plotweb_crdt::project::duplicate;
+        let mut p = book();
+        let src = root(&p);
+        let tree = p.tree();
+        assert_eq!(copied_from_text(&tree, &src, |_| None), None, "an original says nothing");
+        assert_eq!(draft_label(&tree, &src), "Draft 2 from this manuscript");
+        let docs = manuscript_docs(&tree, &src);
+        assert!(["chapter:c1", "chapter:c2", "chapter:c3"].iter().all(|d| docs.contains(*d)), "{docs:?}");
+        assert!(!docs.contains("note:n1"), "the project's notes are not the manuscript's");
+
+        let mut n = 0;
+        let cp = duplicate::plan(&tree, &src, "d2", || {
+            n += 1;
+            format!("k{n}")
+        })
+        .unwrap();
+        apply(&mut p, |p| duplicate::duplicate(p, &cp, "Salt, again", "2026-12-16T09:30:00Z", &Default::default()))
+            .unwrap();
+        let tree = p.tree();
+        assert_eq!(copied_from_text(&tree, "d2", |_| None).as_deref(), Some("Copied from Salt on 16 December 2026"));
+        // Where the reader is: 09:30 UTC is already the 17th ten hours east and more.
+        let east = |secs: i64| {
+            assert_eq!(secs, 1_797_413_400);
+            Some((2026, 12, 17))
+        };
+        assert_eq!(copied_from_text(&tree, "d2", east).as_deref(), Some("Copied from Salt on 17 December 2026"));
+        assert_eq!(copied_from_text(&tree, "k1", |_| None), None, "only a manuscript says it");
+        assert_eq!(draft_label(&tree, &src), "Draft 3 from this manuscript");
+        apply(&mut p, |p| Ok(p.set_fields(&NodeId::new(src.as_str()), |r| r.title = "Brine".into())?)).unwrap();
+        assert_eq!(
+            copied_from_text(&p.tree(), "d2", |_| None).as_deref(),
+            Some("Copied from Brine on 16 December 2026"),
+            "the source's title as it is now"
+        );
+
+        assert_eq!(dup_wait(true, false, 0, 0, 0), DupWait::Offline);
+        assert_eq!(dup_wait(false, true, 3, 0, 0), DupWait::Held);
+        assert_eq!(dup_wait(false, false, 2, 1, 0), DupWait::Stuck, "refused at once, not waited out");
+        assert_eq!(dup_wait(false, false, 0, 0, 0), DupWait::Ready);
+        assert_eq!(dup_wait(false, false, 2, 0, 250), DupWait::Waiting(2));
+        assert_eq!(dup_wait(false, false, 2, 0, DUP_WAIT_LIMIT_MS), DupWait::TooLong);
+
+        // Named as the author knows them.
+        let tree = p.tree();
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let names = unsent_names(&tree, &src, &labels(&["chapter:c2", "project:b", "chapter:c1"]));
+        assert_eq!(names, ["the binder", "\u{201c}One\u{201d}", "\u{201c}Two\u{201d}"]);
+        assert_eq!(name_list(&names), "the binder, \u{201c}One\u{201d} and \u{201c}Two\u{201d}");
+        assert_eq!(
+            unsent_names(&tree, &src, &labels(&["chapter:gone"])),
+            ["a passage no longer in it"]
+        );
+        let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(name_list(&five), "A, B, C and 2 more");
+        assert!(dup_stuck_message(&names[1..2], false).contains("\u{201c}One\u{201d} could not be sent"));
+        assert!(dup_stuck_message(&names[1..2], true).contains("Sign in again"));
+        assert!(dup_too_long_message(&names[2..]).contains("changes to \u{201c}Two\u{201d} have not reached"));
     }
 
     #[test]

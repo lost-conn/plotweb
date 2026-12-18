@@ -1454,6 +1454,7 @@ fn required_schema_of(body: &str) -> u32 {
 /// Act on a failed request for `label` (409 included, as a plain retry — the two
 /// callers that replace on 409 match it before calling this).
 fn fail(label: &str, e: &BinError) {
+    note_answer(label, Some(e.status));
     match react(e) {
         Reaction::Hold(required) => hold_for_upgrade(label, required),
         Reaction::Park => park_unauthed(label),
@@ -1785,6 +1786,121 @@ pub(crate) fn mark_unsent(doc_id: &str, book_id: &str) {
         persist_unsent(doc_id, Some(book_id));
         if book_is_held(book_id) {
             publish_holds();
+        }
+    }
+}
+
+/// Which of `book_id`'s documents `wanted` names still hold edits the server has not
+/// confirmed (their labels: `project:{id}`, `chapter:…`, `node:…`). What a duplicate
+/// waits on (P9e: the server copies what it holds, so this device's work goes first).
+pub(crate) fn unsent_among(book_id: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut labels: Vec<String> = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|(label, pending)| pending.book_id == book_id && wanted(label))
+            .map(|(label, _)| label.clone())
+            .collect()
+    });
+    labels.sort();
+    labels
+}
+
+/// [`unsent_among`] as the device's store records it (`_unsent/…` markers): another tab's
+/// unsent work, and markers this tab has not loaded yet ([`hydrate_unsent`] may not have
+/// run). A marker this tab did not know of is taken into its unsent set as
+/// [`hydrate_unsent`] takes one at load, so [`send_now`] carries it. `Err` when the store
+/// cannot be read (the caller cannot tell what is unsent).
+pub(crate) async fn stored_unsent_among(book_id: &str, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    #[cfg(test)]
+    if !crate::local_store::has_test_backend() {
+        return Ok(Vec::new());
+    }
+    let docs = crate::local_store::unsent_docs().await.map_err(|e| e.to_string())?;
+    let labels: Vec<String> = docs
+        .into_iter()
+        .filter(|(label, book)| book == book_id && wanted(label))
+        .map(|(label, _)| label)
+        .collect();
+    let added = PENDING.with(|p| {
+        let mut map = p.borrow_mut();
+        let mut added = false;
+        for label in &labels {
+            if !map.contains_key(label) {
+                map.insert(label.clone(), Pending { book_id: book_id.to_string(), seq: next_edit() });
+                added = true;
+            }
+        }
+        added
+    });
+    if added {
+        // As a load does: the hold banner and "Saved on this device" count them too.
+        publish_holds();
+        publish_structure_unsent();
+    }
+    Ok(labels)
+}
+
+thread_local! {
+    /// Documents whose last request the server answered with "wait" (429, 503): their
+    /// backoff is the server's and [`send_now`] leaves it alone. Cleared by any other
+    /// answer.
+    static TOLD_TO_WAIT: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Record how the server last answered `label` (`None`: it did not, or it succeeded).
+fn note_answer(label: &str, status: Option<u16>) {
+    TOLD_TO_WAIT.with(|t| {
+        let mut set = t.borrow_mut();
+        if matches!(status, Some(429 | 503)) {
+            set.insert(label.to_string());
+        } else {
+            set.remove(label);
+        }
+    });
+}
+
+/// Whether the server asked `label` to wait ([`TOLD_TO_WAIT`]).
+fn told_to_wait(label: &str) -> bool {
+    TOLD_TO_WAIT.with(|t| t.borrow().contains(label))
+}
+
+/// Why a document's unsent work will not reach the server this session unless the
+/// author does something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stuck {
+    /// Its delivery was given up for the session ([`MAX_DELIVERY_STRIKES`]): kept on
+    /// this device, tried again in the next session (a reload).
+    GaveUp,
+    /// The server asked for a sign-in.
+    SignIn,
+}
+
+/// Whether `label`'s unsent work is [`Stuck`]: waiting for it is pointless.
+pub(crate) fn stuck(label: &str) -> Option<Stuck> {
+    let phase = ENGINE.with(|e| e.borrow().get(label).map(|entry| entry.phase == Phase::Unauthed));
+    match phase {
+        Some(true) => Some(Stuck::SignIn),
+        // Registered: its editor's exchange carries it, with its own backoff.
+        Some(false) => None,
+        None if is_body_label(label) && delivery_strikes(label) >= MAX_DELIVERY_STRIKES => Some(Stuck::GaveUp),
+        None => None,
+    }
+}
+
+/// Send `labels` of `book_id` now rather than at their debounce: an open document's
+/// exchange at once, a closed body by delivery. A held book sends nothing. Asked again
+/// while a document waits out its own backoff, it cuts the backoff short; never one the
+/// server asked for ([`told_to_wait`]: a 429 or 503), which runs its course.
+pub(crate) fn send_now(book_id: &str, labels: &[String]) {
+    for label in labels {
+        if told_to_wait(label) {
+            continue;
+        }
+        if ENGINE.with(|e| e.borrow().contains_key(label.as_str())) {
+            arm_timer(label, 0);
+        } else if is_body_label(label) {
+            deliver_closed(label, book_id);
         }
     }
 }
@@ -2242,6 +2358,7 @@ fn delivery_strikes(doc_id: &str) -> u32 {
 
 #[cfg_attr(test, allow(dead_code))]
 fn delivery_succeeded(doc_id: &str, book_id: &str) {
+    note_answer(doc_id, None);
     BODY_RETRIES.with(|r| {
         r.borrow_mut().remove(book_id);
     });
@@ -2270,6 +2387,7 @@ fn delivery_waits(doc_id: &str, book_id: &str) {
 /// A closed project-backed book has no sweep: its courier is the one that retries
 /// passing trouble ([`retry_closed_bodies`]). Never drops the marker or the local copy.
 fn delivery_failed(doc_id: &str, book_id: &str, err: Option<&BinError>) {
+    note_answer(doc_id, err.map(|e| e.status));
     let strike = match err {
         None => true,
         Some(e) => match react(e) {
@@ -3369,6 +3487,9 @@ fn take_server_structure(label: String, reason: String) {
 
 /// End an exchange: reset or advance the backoff, then arm the next attempt.
 fn finish(label: &str, success: bool) {
+    if success {
+        note_answer(label, None);
+    }
     if success
         && let Some(book_id) = label
             .strip_prefix("book:")
@@ -3680,6 +3801,50 @@ mod upgrade_tests {
             status: code,
             message: String::new(),
         }
+    }
+
+    /// P9e: a duplicate does not wait on work that will not be sent this session.
+    #[test]
+    fn work_that_will_not_be_sent_this_session_is_stuck() {
+        let unauthed = add(body("chapter:st1", "sb"), Phase::Unauthed);
+        assert_eq!(stuck(&unauthed), Some(Stuck::SignIn));
+        for (n, phase) in [Phase::Idle, Phase::Running, Phase::Upgrade].into_iter().enumerate() {
+            let label = add(body(&format!("chapter:sr{n}"), "sb"), phase);
+            // Registered: its editor's exchange carries it, strikes or not.
+            DELIVERY_STRIKES.with(|s| s.borrow_mut().insert(label.clone(), MAX_DELIVERY_STRIKES));
+            assert_eq!(stuck(&label), None, "{phase:?}");
+        }
+        DELIVERY_STRIKES.with(|s| {
+            let mut s = s.borrow_mut();
+            s.insert("chapter:st2".into(), MAX_DELIVERY_STRIKES);
+            s.insert("chapter:st3".into(), MAX_DELIVERY_STRIKES - 1);
+            s.insert("project:st4".into(), MAX_DELIVERY_STRIKES);
+        });
+        assert_eq!(stuck("chapter:st2"), Some(Stuck::GaveUp), "a closed body given up");
+        assert_eq!(stuck("chapter:st3"), None, "not yet");
+        assert_eq!(stuck("project:st4"), None, "only bodies are delivered closed");
+        assert_eq!(stuck("chapter:never"), None);
+    }
+
+    /// P9e: `send_now` cuts a document's own backoff short, never one the server asked for.
+    #[test]
+    fn sending_now_leaves_a_backoff_the_server_asked_for() {
+        let label = add(Doc::Project("tw".into()), Phase::Idle);
+        let armed = |l: &str| ENGINE.with(|e| e.borrow().get(l).map(|en| (en.armed, en.armed_delay_ms)).unwrap());
+        fail(&label, &status(429));
+        assert!(told_to_wait(&label));
+        let waiting = armed(&label);
+        assert!(waiting.0 && waiting.1 > 0, "{waiting:?}");
+        send_now("tw", &[label.clone()]);
+        assert_eq!(armed(&label), waiting, "the server's wait runs its course");
+        fail(&label, &status(500));
+        assert!(!told_to_wait(&label));
+        send_now("tw", &[label.clone()]);
+        assert_eq!(armed(&label), (true, 0), "its own backoff is cut short");
+        fail(&label, &status(503));
+        assert!(told_to_wait(&label));
+        finish(&label, true);
+        assert!(!told_to_wait(&label), "an answer clears it");
     }
 
     fn add(doc: Doc, phase: Phase) -> String {
@@ -4914,6 +5079,25 @@ mod courier_tests {
             Ok(())
         };
         now(done);
+    }
+
+    /// P9e: what the device's store marks unsent for a book (another tab's work, markers
+    /// not loaded yet) is taken into this tab's unsent set, so a duplicate waits for it
+    /// and `send_now` sends it.
+    #[test]
+    fn stored_markers_join_the_unsent_set() {
+        let device = Device::new();
+        now(device.store.put("_unsent/chapter:o1", b"ob"));
+        now(device.store.put("_unsent/chapter:o2", b"other"));
+        now(device.store.put("_unsent/note:o3", b"ob"));
+        PENDING.with(|p| p.borrow_mut().insert("project:ob".into(), Pending { book_id: "ob".into(), seq: 1 }));
+        let got = now(async { Ok(stored_unsent_among("ob", |l| l != "note:o3").await.unwrap()) });
+        assert_eq!(got, ["chapter:o1"]);
+        assert!(has_unsent("chapter:o1"), "taken in");
+        assert!(!has_unsent("chapter:o2"), "another book's");
+        assert!(!has_unsent("note:o3"), "not asked for");
+        assert_eq!(unsent_among("ob", |_| true), ["chapter:o1", "project:ob"]);
+        assert_eq!(PENDING.with(|p| p.borrow()["project:ob"].seq), 1, "what it held is kept");
     }
 
     #[test]

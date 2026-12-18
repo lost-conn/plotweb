@@ -523,6 +523,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{id}", delete(routes::books::delete))
         .route("/api/books/{id}/word-counts", get(routes::books::word_counts))
         .route("/api/books/{id}/sections", get(routes::books::sections))
+        .route(
+            "/api/books/{book_id}/manuscripts/{root}/duplicate",
+            post(routes::manuscripts::duplicate),
+        )
         .route("/api/books/{id}/reader", get(routes::beta::preview_view))
         .route(
             "/api/books/{book_id}/reader/pages/{id}",

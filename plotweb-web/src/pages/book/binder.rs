@@ -652,6 +652,15 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
             // asked first (its beta links stop until it is restored, Q9).
             if is_root {
                 div { class: "bmi", onclick: move || { close(); super::manuscripts::open_new(state, store); }, "New manuscript\u{2026}" }
+                // A copy of it as a new draft (P9e, §4), its text as the server holds it.
+                div {
+                    class: "bmi",
+                    onclick: move || {
+                        close();
+                        super::duplicate::open(state, store, &rid.get());
+                    },
+                    {move || format!("{}\u{2026}", super::duplicate::label(state, &rid.get()))}
+                }
                 div {
                     class: "bmi danger",
                     onclick: move || {

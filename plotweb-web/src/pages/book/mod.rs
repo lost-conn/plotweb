@@ -22,6 +22,7 @@ mod chrome_zone;
 mod css;
 mod feedback;
 mod flush;
+mod duplicate;
 mod manuscripts;
 mod modals;
 mod ms_filter;
@@ -1520,6 +1521,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
             // New manuscript and Delete manuscript (P9d).
             {manuscripts::render(__scope, state, store)}
+            {duplicate::render(__scope, state, store)}
 
             // Find and replace — a floating overlay, not a pane: it stays open
             // over whichever pane is showing, which is the whole point of a

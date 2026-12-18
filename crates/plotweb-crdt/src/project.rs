@@ -25,7 +25,9 @@
 //!     color?, collapsed?, span? (JSON), relative? (JSON), entity?, pinned?,
 //!     event_parent?, links? (JSON),
 //!     pov? (node id), setting? (node id), status? (key), synopsis? (text),
-//!     cast:{node id}? (integer: the order it was added), one key per cast member
+//!     cast:{node id}? (integer: the order it was added), one key per cast member,
+//!     source? (P9e: on a copied manuscript's root, JSON {manuscript, at}; on a copied
+//!              node, the id it was copied from; written once, at creation)
 //!   }>
 //! ```
 //!
@@ -592,12 +594,27 @@ impl Project {
         meta: &ManuscriptMeta,
         pos: PosKey,
     ) -> Result<(), ProjectError> {
+        let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
+        record.title = title.to_string();
+        self.create_manuscript_record(record, meta, pos)
+    }
+
+    /// [`Project::create_manuscript`] from a whole record (a copy's, P9e: its body and
+    /// `source` written with it). `record.kind` must be [`Kind::Manuscript`].
+    pub fn create_manuscript_record(
+        &mut self,
+        record: NodeRecord,
+        meta: &ManuscriptMeta,
+        pos: PosKey,
+    ) -> Result<(), ProjectError> {
+        if record.kind != Kind::Manuscript {
+            return Err(ProjectError::Move(MoveRefusal::NotAManuscript));
+        }
         self.atomically(|p| {
-            let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
-            record.title = title.to_string();
+            let id = record.id.clone();
             p.settle(&[])?;
             p.create_node(record, &NodeId::manuscripts_root(), pos)?;
-            p.set_manuscript_meta(id, meta)
+            p.set_manuscript_meta(&id, meta)
         })
     }
 
@@ -759,6 +776,10 @@ impl Project {
         }
         if want.took != have.took {
             return Err(ProjectError::FixedField("took"));
+        }
+        // Provenance (P9e): written once, when the server makes a copy, never after.
+        if want.source != have.source {
+            return Err(ProjectError::FixedField("source"));
         }
         write_fields(&mut self.doc, &obj, Some(&have), &want)
     }
@@ -1114,6 +1135,7 @@ fn read_record(doc: &AutoCommit, id: &str, obj: &ObjId) -> NodeRecord {
         loc: None,
         loc_unreadable: false,
         took: None,
+        source: s("source"),
     };
     let raw = raw_locs(doc, obj);
     record.set_loc(Loc::read(raw.iter().map(String::as_str)));
@@ -1339,6 +1361,13 @@ fn write_fields(
     }
     if hf.map(|f| &f.links) != Some(&wf.links) {
         put_json(doc, obj, "links", have.is_some(), wf.links.as_ref())?;
+    }
+    // A copy's provenance (P9e): only ever written with a new node ([`Project::set_fields`]
+    // refuses a change), so an existing value is never touched.
+    if have.is_none()
+        && let Some(source) = &want.source
+    {
+        doc.put(obj, "source", source.as_str())?;
     }
     write_card(doc, obj, have.map(|h| &h.card), &want.card)
 }
@@ -2665,6 +2694,7 @@ pub use restore::{RestoreNode, RestoreReport, restore_manuscript};
 pub mod native;
 pub mod binder;
 pub mod card;
+pub mod duplicate;
 
 #[cfg(test)]
 mod tests;
