@@ -382,7 +382,7 @@ pub(super) struct BookState {
     pub new_ms_from: Signal<Option<String>>,
     pub new_ms_error: Signal<Option<String>>,
     /// A manuscript just made (here, or by an import) to open once the binder shows it.
-    pub new_ms_pending: Signal<Option<String>>,
+    pub new_ms_pending: Signal<Option<super::manuscripts::PendingOpen>>,
     /// The manuscript whose Delete confirm is open (P9d, §3.2, Q9).
     pub delete_ms: Signal<Option<String>>,
     /// The manuscript filter (P8d, §5): chips by status and POV, on this device only,

@@ -26,6 +26,9 @@ use super::state::BookState;
 pub(super) const NEEDS_TITLE: &str = "Give the manuscript a title.";
 /// ...and when the stack names no level.
 pub(super) const NEEDS_LEVEL: &str = "Give it at least one level, such as Chapter.";
+/// What deleting a manuscript says when it is no longer there to delete (another device
+/// trashed it while the confirm was open).
+pub(super) const ALREADY_GONE: &str = "That manuscript is already in the trash.";
 /// ...and when the write was not made (the reason, if any, is in the notice banner).
 pub(super) const NOT_MADE: &str = "The manuscript was not made.";
 
@@ -77,28 +80,72 @@ fn create(state: BookState, store: AppStore) {
     }
 }
 
+/// A manuscript waiting to be opened ([`open_when_live`]), with where the author was
+/// when it was asked for: the page, and what its main pane showed.
+#[derive(Clone, PartialEq)]
+pub(super) struct PendingOpen {
+    root: String,
+    page: u64,
+    pane: BookPane,
+}
+
+/// What to do with a pending open now.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The binder does not show it yet.
+    Wait,
+    /// The author has gone elsewhere since (another page, or another pane on this one):
+    /// it is never opened late, over what they are doing.
+    Drop,
+    Open,
+}
+
+fn step(pending: &PendingOpen, page_now: Option<u64>, pane_now: &BookPane, shown: bool) -> Step {
+    if page_now != Some(pending.page) || *pane_now != pending.pane {
+        Step::Drop
+    } else if shown {
+        Step::Open
+    } else {
+        Step::Wait
+    }
+}
+
 /// Make `root` the open manuscript, its view in front, as soon as the binder shows it
 /// (the device's copy is rebuilt into the binder a moment after a write, and an import
-/// as a new manuscript learns it from the server).
+/// as a new manuscript learns it from the server, which offline can take until the next
+/// sync), unless the author has moved on meanwhile.
 pub(super) fn open_when_live(state: BookState, store: AppStore, root: String) {
-    state.new_ms_pending.set(Some(root));
+    if !state.live() {
+        return;
+    }
+    state.new_ms_pending.set(Some(PendingOpen { root, page: state.page, pane: state.active_pane.get() }));
     open_pending(state, store);
 }
 
 fn open_pending(state: BookState, store: AppStore) {
-    let Some(root) = state.new_ms_pending.get() else { return };
-    if store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&root))) {
-        state.new_ms_pending.set(None);
-        super::open_ms::open(state, store, &root);
-        state.active_pane.set(BookPane::Chapters);
+    let Some(pending) = state.new_ms_pending.get() else { return };
+    let page_now = state.live().then_some(state.page);
+    let shown = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&pending.root)));
+    match step(&pending, page_now, &state.active_pane.get(), shown) {
+        Step::Wait => {}
+        Step::Drop => state.new_ms_pending.set(None),
+        Step::Open => {
+            state.new_ms_pending.set(None);
+            // Leaving whatever is open: its pending text and title are written first.
+            super::flush::flush_pending_edits(state, store);
+            super::open_ms::open(state, store, &pending.root);
+            state.active_pane.set(BookPane::Chapters);
+        }
     }
 }
 
-/// The page's effect for [`open_when_live`].
+/// The page's effect for [`open_when_live`]: it runs when the binder changes, and when
+/// the author moves to another pane (which drops the pending open).
 pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
     __scope.create_effect(move || {
         store.binder.with(|_| ());
-        if state.new_ms_pending.get().is_some() {
+        state.active_pane.with(|_| ());
+        if state.new_ms_pending.with(|p| p.is_some()) {
             rinch_core::untracked(|| open_pending(state, store));
         }
     });
@@ -131,8 +178,11 @@ fn delete_text(state: BookState, store: AppStore, root: &str) -> String {
             })
         })
         .unwrap_or_default();
-    let (live, pinned) =
-        binder_model::links_of_manuscript(&state.beta_links.get(), root, stored_primary.as_deref());
+    // A link naming no manuscript reads the stored primary, else (none recorded) the
+    // book's own root, as the server resolves it.
+    let book = state.bid_signal.get();
+    let default_root = stored_primary.unwrap_or(book);
+    let (live, pinned) = binder_model::links_of_manuscript(&state.beta_links.get(), root, &default_root);
     binder_model::delete_manuscript_text(&title, words, &counts, live, pinned)
 }
 
@@ -209,7 +259,12 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 onconfirm: move || {
                     if let Some(root) = delete_ms.get() {
                         delete_ms.set(None);
-                        super::binder::delete_and_tell(state, store, &root);
+                        // Trashed on another device while the confirm was open.
+                        if store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&root))) {
+                            super::binder::delete_and_tell(state, store, &root);
+                        } else {
+                            crate::local_book::notice(ALREADY_GONE);
+                        }
                     }
                 },
                 div { id: "delete-manuscript",
@@ -219,5 +274,34 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(pane: BookPane) -> PendingOpen {
+        PendingOpen { root: "ms2".into(), page: 7, pane }
+    }
+
+    /// Review round 1: a manuscript made (or imported) waits for the binder, and is never
+    /// opened late over what the author has turned to meanwhile.
+    #[test]
+    fn a_pending_open_waits_for_the_binder_and_never_jumps_late() {
+        let p = pending(BookPane::Chapters);
+        assert_eq!(step(&p, Some(7), &BookPane::Chapters, false), Step::Wait);
+        assert_eq!(step(&p, Some(7), &BookPane::Chapters, true), Step::Open);
+        // A note opened meanwhile (its title being typed): dropped, not opened over it.
+        assert_eq!(step(&p, Some(7), &BookPane::NoteEditor("n1".into()), false), Step::Drop);
+        assert_eq!(step(&p, Some(7), &BookPane::NoteEditor("n1".into()), true), Step::Drop);
+        // Another scene, or another page (the book left, or opened again).
+        assert_eq!(step(&p, Some(7), &BookPane::Editor("c1".into()), true), Step::Drop);
+        assert_eq!(step(&p, Some(8), &BookPane::Chapters, true), Step::Drop);
+        assert_eq!(step(&p, None, &BookPane::Chapters, true), Step::Drop);
+        // Asked for from a scene: opened while that scene is still what is shown.
+        let from_scene = pending(BookPane::Editor("c1".into()));
+        assert_eq!(step(&from_scene, Some(7), &BookPane::Editor("c1".into()), true), Step::Open);
+        assert_eq!(step(&from_scene, Some(7), &BookPane::Editor("c2".into()), true), Step::Drop);
     }
 }

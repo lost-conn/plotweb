@@ -91,12 +91,13 @@ fn has_more(page_len: usize) -> bool {
     page_len >= PAGE
 }
 
-/// The divider above the archive: the day version history began.
 /// What History says over the versions of a manuscript in the trash (P9d).
 fn in_trash_text(title: &str) -> String {
-    format!("{title} is in the trash. Its versions can be read here; restore it from the trash to restore one.")
+    let what = if title.trim().is_empty() { "This manuscript" } else { title };
+    format!("{what} is in the trash. Its versions can be read here; restore it from the trash to restore one.")
 }
 
+/// The divider above the archive: the day version history began.
 fn divider_label(started_at: &str) -> String {
     format!("Before {}", started_at.get(..10).unwrap_or(started_at))
 }
@@ -722,6 +723,10 @@ mod tests {
         assert_eq!(
             in_trash_text("Tidewater"),
             "Tidewater is in the trash. Its versions can be read here; restore it from the trash to restore one."
+        );
+        assert_eq!(
+            in_trash_text("  "),
+            "This manuscript is in the trash. Its versions can be read here; restore it from the trash to restore one."
         );
     }
 }

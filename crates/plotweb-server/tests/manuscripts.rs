@@ -787,7 +787,13 @@ async fn a_file_imported_as_a_new_manuscript_makes_it_with_the_settings_it_was_a
         card.json["manuscripts"].as_array().unwrap().iter().map(|m| m["title"].as_str().unwrap().to_string()).collect();
     assert_eq!(listed, ["The Salt Road", "Tidewater", "Lantern Moths"]);
 
-    // Without `like`: the primary's settings.
+    // Without `like`: the primary's settings (made distinctive first, so the hard
+    // fallback, one "Chapter" level, cannot pass for them).
+    edit_project(&app, &book, |p| {
+        use plotweb_crdt::project::binder;
+        binder::set_levels(p, &book, &["Book".to_string(), "Chapter".to_string()]).unwrap();
+        binder::set_numbering(p, &book, tree::Numbering::PerParent).unwrap();
+    });
     let r = app
         .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true"), "notes.txt", b"# One\n\nA.\n")
         .await;
@@ -795,11 +801,28 @@ async fn a_file_imported_as_a_new_manuscript_makes_it_with_the_settings_it_was_a
     assert_eq!(r.json["manuscript"]["title"], json!("notes"));
     let plain = r.json["manuscript"]["id"].as_str().unwrap().to_string();
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
-    assert_eq!(project.manuscripts()[&NodeId::new(plain.as_str())].levels, vec!["Chapter"]);
+    let meta = &project.manuscripts()[&NodeId::new(plain.as_str())];
+    assert_eq!(meta.levels, vec!["Book", "Chapter"], "the primary's stack");
+    assert_eq!(meta.numbering, tree::Numbering::PerParent, "and its numbering");
 
-    // Both asked: refused, nothing written.
+    // A `like` that names no live manuscript of the book: 404, nothing written.
     let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
     let before = bodies(&app);
+    for like in ["nobody", "t1"] {
+        let r = app
+            .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true&like={like}"), "x.md", b"# X\n\nY.\n")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{like}: {}", r.json);
+        let r = app
+            .post_multipart(&format!("/api/books/{book}/import/preview?new_manuscript=true&like={like}"), "x.md", b"# X\n\nY.\n")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{like}: {}", r.json);
+    }
+    assert_eq!(bodies(&app), before);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 4);
+
+    // Both asked: refused, nothing written.
     let r = app
         .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true&manuscript=ms2"), "x.md", b"# X\n\nY.\n")
         .await;
@@ -863,5 +886,30 @@ async fn deleting_a_manuscript_pauses_its_live_links_and_restoring_it_brings_the
     assert_eq!(card.status, StatusCode::OK, "{}", card.json);
     assert_eq!(card.json["manuscripts"], json!([]));
     let r = app.get(&format!("/api/books/{book}/sections")).await;
-    assert!(r.status == StatusCode::OK && r.json == json!([]) || r.status == StatusCode::NOT_FOUND, "{} {}", r.status, r.json);
+    assert_eq!((r.status, r.json.clone()), (StatusCode::OK, json!([])), "{}", r.json);
+}
+
+/// Review round 1: the structure refusing a new manuscript inside the lock (here its id
+/// is already a node of the book) answers 409, as the check before the lock does, and
+/// leaves nothing: no new root, no bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_manuscript_the_structure_refuses_is_a_conflict_and_leaves_nothing() {
+    use plotweb_server::routes::import::{Destination, import_to};
+    let (mut app, book, _) = salt_road().await;
+    app.flag_binder("*");
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    let chapters = vec![plotweb_common::ImportChapter { title: "Moth".into(), content: "Wings.".into() }];
+    let (status, reply) = import_to(
+        app.state(),
+        &book,
+        chapters,
+        Destination::New { id: "t1".into(), title: "Lantern Moths".into(), like: None },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(bodies(&app), before, "no bodies left");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2, "no new root");
+    assert_eq!(project.tree().record("t1").unwrap().title, "Low water", "t1 untouched");
 }

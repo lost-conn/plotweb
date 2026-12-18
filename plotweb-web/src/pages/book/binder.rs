@@ -762,6 +762,12 @@ fn ms_item_key(item: &MsItem) -> String {
 }
 
 /// The first manuscript's header (the one above the section).
+/// The binder is built and lists no manuscript (every one deleted, P9d); a binder not
+/// built yet is not that.
+fn no_manuscript(store: AppStore) -> bool {
+    store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()))
+}
+
 fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
     store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
 }
@@ -822,11 +828,18 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 // With no manuscript at all (every one deleted, P9d), it makes one.
                 span {
                     class: "bsec-add",
-                    title: {move || first_header(store).map(|h| h.add_title).unwrap_or_else(|| "New manuscript".to_string())},
+                    // (A binder not built yet is not "none": its + stays "New chapter" and
+                    // does nothing, as before P9d.)
+                    title: {move || match first_header(store) {
+                        Some(h) => h.add_title,
+                        None if no_manuscript(store) => "New manuscript".to_string(),
+                        None => "New chapter".to_string(),
+                    }},
                     onclick: move || {
                         match first_header(store) {
                             Some(h) => create_and_rename(state, store, &h.root, NewNode::Section, &h.new_title),
-                            None => super::manuscripts::open_new(state, store),
+                            None if no_manuscript(store) => super::manuscripts::open_new(state, store),
+                            None => {}
                         }
                     },
                     {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
@@ -848,7 +861,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                         {render_ms_item(__scope, state, store, item.2.clone())}
                     }
                 }
-                if store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty())) {
+                if no_manuscript(store) {
                     div { class: "bempty", id: "binder-no-manuscript", "No manuscript yet." }
                 }
                 if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched_shown == 0 {

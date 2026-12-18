@@ -346,10 +346,14 @@ it (Q4):
   (`binder_model::new_manuscript_meta`; a page level the new stack does not name falls
   back to the default). `binder::create_manuscript` trims the stack, drops blanks and
   duplicates and refuses an empty one (`NO_LEVELS`, shared with `set_levels`); the new
-  manuscript is opened once the binder shows it (`manuscripts::open_when_live`).
+  manuscript is opened once the binder shows it (`manuscripts::open_when_live`; what
+  is open is flushed first, and the open is dropped if the author has left the pane or
+  the page meanwhile: never a late jump).
 - `check_push` refuses a fresh manuscript root whose `manuscripts.{id}.levels` does not
   read as at least one non-blank name (`PushRefusal::ManuscriptSettings`). A device that
-  deletes and restores a manuscript writes only locs and `took`: accepted as any delete.
+  deletes a manuscript writes only locs and `took`; restoring one writes its loc and, as
+  any restore does, the roles `give_roles` gives the role-less nodes it brings back into
+  the manuscript: both accepted as any delete and restore.
 - **Delete manuscript…** (root row menu, `binder::delete`, which now accepts a live
   manuscript root) asks first (`binder_model::delete_manuscript_text`: words, role
   counts in stack order, live links "stop working until you restore it", pinned links
@@ -364,14 +368,17 @@ it (Q4):
   if a page fetch meets it mid-read (`pages::reader::beta_error_text`). Restoring the
   manuscript brings the link back as it was.
 - **Import** (Q1 (c)): the sheet offers "Into *title*" for each live manuscript and "As a
-  new manuscript", starting on the open one. A new manuscript is made **by the server**
+  new manuscript", starting on the open one (on "As a new manuscript" only when the
+  binder is built and lists none: `binder_model::import_default`). A new manuscript is made **by the server**
   (`?new_manuscript=true&like={root}`, `routes::import::Destination::New`): the root and
   its chapters in one project change, titled from the file name
   (`title_from_filename`), settings copied from `like` (else the primary's), bodies
   removed if the change is refused. Server-side because the server must hold the
   manuscript before it can import into it: a root made on the device would need a
   project push round trip (and a connection) before the upload could name it. Refused
-  with 409 for a book without its binder and 400 when `manuscript=` is named too; the
+  with 409 for a book without its binder (and when the change itself refuses the new
+  root, bodies removed), 404 for a `like` that names no live manuscript of the book
+  (nothing written), and 400 when `manuscript=` is named too; the
   reply is `{"manuscript": {id, title}, "chapters": [...]}` (into a manuscript it is
   still the chapter list).
 

@@ -109,10 +109,8 @@ fn beta_link_sheet_fields(
 /// Open the import sheet, empty, importing into the open manuscript (as a new one when
 /// there is none, P9d).
 pub(super) fn open_import(state: BookState, store: AppStore) {
-    state.import_into.set(match super::open_ms::current(state, store) {
-        Some(root) => crate::binder_model::ImportInto::Manuscript(root),
-        None => crate::binder_model::ImportInto::New,
-    });
+    let none = store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()));
+    state.import_into.set(crate::binder_model::import_default(none, super::open_ms::current(state, store)));
     state.import_preview.set(Vec::new());
     state.import_full_chapters.set(Vec::new());
     state.import_error.set(None);

@@ -1211,15 +1211,16 @@ pub fn new_manuscript_meta(from: Option<&ManuscriptMeta>, levels: Vec<String>) -
 /// A manuscript's beta links, as the delete confirm counts them (Q9): how many are live
 /// (active and not pinned: they pause while it is in the trash) and how many are pinned
 /// to a version (active, and they keep serving their copy). A link with no manuscript
-/// of its own reads the **stored** primary (`stored_primary`), never a stand-in.
+/// of its own reads `default_root`: the **stored** primary, or the book's id when none
+/// is recorded (as the server's `beta_frozen::link_root`), never the first live one.
 pub fn links_of_manuscript(
     links: &[plotweb_common::BetaReaderLink],
     root: &str,
-    stored_primary: Option<&str>,
+    default_root: &str,
 ) -> (usize, usize) {
     let reads = |l: &plotweb_common::BetaReaderLink| match l.manuscript_id.as_deref().filter(|m| !m.is_empty()) {
         Some(m) => m == root,
-        None => stored_primary == Some(root),
+        None => default_root == root,
     };
     let mine: Vec<_> = links.iter().filter(|l| l.active && reads(l)).collect();
     let pinned = mine.iter().filter(|l| l.pinned_commit.as_deref().is_some_and(|p| !p.is_empty())).count();
@@ -1280,6 +1281,13 @@ pub fn import_choices(view: &BinderView) -> Vec<(ImportInto, String)> {
     out
 }
 
+/// Where the import dialog starts: as a new manuscript only when the binder is built
+/// and lists none (`no_manuscript`); otherwise into the open manuscript, or (none known
+/// yet, e.g. the binder not built) the request a one-manuscript project has always sent.
+pub fn import_default(no_manuscript: bool, open: Option<String>) -> ImportInto {
+    if no_manuscript { ImportInto::New } else { ImportInto::Manuscript(open.unwrap_or_default()) }
+}
+
 /// The query an import's preview and confirm carry. Into a manuscript: named only while
 /// the project has several (§5.3: a one-manuscript project's requests are unchanged).
 /// As a new one: `new_manuscript=true`, and `like=` the manuscript whose settings it
@@ -1288,7 +1296,7 @@ pub fn import_choices(view: &BinderView) -> Vec<(ImportInto, String)> {
 pub fn import_query(into: &ImportInto, several: bool, open: Option<&str>) -> String {
     let named = |id: &str| crate::pages::book::manuscript_query(Some(id), '&');
     match into {
-        ImportInto::Manuscript(m) if several => crate::pages::book::manuscript_query(Some(m), '?'),
+        ImportInto::Manuscript(m) if several && !m.is_empty() => crate::pages::book::manuscript_query(Some(m), '?'),
         ImportInto::Manuscript(_) => String::new(),
         ImportInto::New => {
             let like = open.filter(|_| several).map(|m| named(m).replacen("manuscript=", "like=", 1));
@@ -1739,11 +1747,13 @@ mod tests {
             link(Some(""), true, None),
             link(Some("ms3"), true, None),
         ];
-        assert_eq!(links_of_manuscript(&links, "ms2", Some("b")), (2, 1));
-        // A link naming none reads the stored primary, never a stand-in.
-        assert_eq!(links_of_manuscript(&links, "b", Some("b")), (2, 0));
-        assert_eq!(links_of_manuscript(&links, "ms3", Some("b")), (1, 0));
-        assert_eq!(links_of_manuscript(&links, "b", None), (0, 0));
+        assert_eq!(links_of_manuscript(&links, "ms2", "b"), (2, 1));
+        // A link naming none reads the stored primary, or with none recorded the book's
+        // own root (the caller passes whichever applies, as the server's `link_root`
+        // resolves it), never the first live manuscript.
+        assert_eq!(links_of_manuscript(&links, "b", "b"), (2, 0));
+        assert_eq!(links_of_manuscript(&links, "ms3", "b"), (1, 0));
+        assert_eq!(links_of_manuscript(&links, "ms3", "ms3"), (3, 0));
     }
 
     #[test]
@@ -1798,5 +1808,17 @@ mod tests {
         assert_eq!(import_query(&ImportInto::New, true, Some("ms2")), "?new_manuscript=true&like=ms2");
         assert_eq!(import_query(&ImportInto::New, false, Some(&m)), "?new_manuscript=true");
         assert_eq!(import_query(&ImportInto::New, true, None), "?new_manuscript=true");
+        // None named (the binder not built yet): the old request, nothing made.
+        assert_eq!(import_query(&ImportInto::Manuscript(String::new()), true, None), "");
+    }
+
+    /// Review round 1: an import is a new manuscript by default only when the binder
+    /// is built and lists none, never because it is not built yet.
+    #[test]
+    fn an_import_defaults_to_a_new_manuscript_only_when_there_is_none() {
+        assert_eq!(import_default(true, None), ImportInto::New);
+        assert_eq!(import_default(false, None), ImportInto::Manuscript(String::new()));
+        assert_eq!(import_query(&import_default(false, None), false, None), "");
+        assert_eq!(import_default(false, Some("ms2".into())), ImportInto::Manuscript("ms2".into()));
     }
 }

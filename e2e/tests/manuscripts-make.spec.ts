@@ -143,7 +143,11 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await expect(header(page)).toContainText("The Salt Road");
   await expect.poll(async () => (await manuscripts(page, bookId)).map((m) => m.id), { timeout: 30_000 }).toEqual([primary]);
 
-  // The reader is told plainly, not shown an error.
+  // The reader is told plainly, not shown an error: mid-read, at the next page it
+  // fetches (its contents are still open from above)...
+  await reader.locator(".reader-chapter-item:not(.part)", { hasText: "Low water" }).click();
+  await expect(reader.locator(".reader-error")).toContainText("The author has taken this manuscript down for now.", { timeout: 15_000 });
+  // ...and on opening the link again.
   await reader.reload();
   await expect(reader.locator(".reader-error")).toContainText("The author has taken this manuscript down for now.", { timeout: 15_000 });
 

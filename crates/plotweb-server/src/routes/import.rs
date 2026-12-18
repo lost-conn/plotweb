@@ -81,7 +81,8 @@ async fn target(
 
 /// Whether the request asks for a new manuscript, and if so whether the book can hold
 /// one (a book with its binder on: every project since P7d). `Ok(None)`: not asked.
-/// The manuscript named by `like` must be one of the book's (live or not) when given.
+/// `like`, when given, must name a live manuscript of the book (404 otherwise, before
+/// anything is written): its settings are the new one's.
 async fn new_target(
     state: &AppState,
     book_id: &str,
@@ -99,7 +100,17 @@ async fn new_target(
     if !state.is_binder_book(book_id) {
         return Err((StatusCode::CONFLICT, Json(json!({ "error": NO_NEW_MANUSCRIPT }))));
     }
-    Ok(Some(q.like.clone().filter(|l| !l.trim().is_empty())))
+    let like = q.like.clone().filter(|l| !l.trim().is_empty());
+    if let Some(l) = &like {
+        let known = match crate::manuscript::read(state, book_id).await {
+            Some(read) => read.select(Which::Named(l)).is_some(),
+            None => false,
+        };
+        if !known {
+            return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))));
+        }
+    }
+    Ok(Some(like))
 }
 
 /// Read a single file field from the multipart upload.
@@ -462,7 +473,10 @@ pub async fn import_to(
     if let super::CanonicalWrite::Refused(e) = canonical {
         let written: Vec<String> = added.iter().map(|(id, _, _)| id.clone()).collect();
         discard_bodies(state, book_id, &written).await;
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e })));
+        // A new manuscript the structure cannot take is the same answer as the check
+        // before the lock gives (409), never a malformed request.
+        let status = if matches!(into, Destination::New { .. }) { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        return (status, Json(json!({ "error": e })));
     }
 
     // Each chapter's place in the top level of the manuscript it went into.
