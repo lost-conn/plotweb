@@ -467,8 +467,8 @@ pub struct MsRow {
     pub y_last: f32,
     /// The light band from its first included dated scene to its last.
     pub band: Option<(f32, f32)>,
-    /// Whether the band opens the manuscript view: until P9 that view shows the first
-    /// manuscript only, so only its band is a button.
+    /// Whether the band opens its manuscript's view (P9c: every manuscript's band does,
+    /// the view following the manuscript opened; the Cut row has none to open).
     pub opens: bool,
 }
 
@@ -1514,8 +1514,8 @@ pub fn layout(input: &Input) -> Layout {
             y,
             y_last,
             band: band_of,
-            // Until P9 the manuscript view shows the first manuscript only.
-            opens: at == Some(0) && band_of.is_some(),
+            // Every manuscript's band opens its own view (P9c); the Cut row is none.
+            opens: row.is_some() && band_of.is_some(),
         });
         row_top += MS_ROW_H + (depth - 1) as f32 * MS_SUB_H;
     }
@@ -2674,14 +2674,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_manuscripts_band_opens_until_p9() {
+    fn every_manuscripts_band_opens_its_view() {
         let scenes = vec![
             scene("dawn", Some("m1"), Place::Included, Some(year(1206))),
             scene("low", Some("m2"), Place::Included, Some(year(1207))),
         ];
         let l = with_scenes(&[], &scenes, false);
         let opens: Vec<(Option<&str>, bool)> = l.ms_rows.iter().map(|r| (r.id.as_deref(), r.opens)).collect();
-        assert_eq!(opens, [(Some("m1"), true), (Some("m2"), false)]);
+        assert_eq!(opens, [(Some("m1"), true), (Some("m2"), true)]);
         assert!(l.ms_rows.iter().all(|r| r.band.is_some()), "both are drawn");
     }
 

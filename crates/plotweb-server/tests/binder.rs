@@ -679,8 +679,8 @@ async fn a_decided_book_is_not_read_again_until_its_project_is_written() {
 /// listed as needing an update in Devices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_p7_build_still_syncs_a_binder_book_after_the_card() {
-    use plotweb_common::client::{BINDER_SCHEMA, CARD_SCHEMA, CLIENT_SCHEMA};
-    assert_eq!((BINDER_SCHEMA, CARD_SCHEMA, CLIENT_SCHEMA), (4, 5, 5));
+    use plotweb_common::client::{BINDER_SCHEMA, CARD_SCHEMA, CLIENT_SCHEMA, MANUSCRIPTS_SCHEMA};
+    assert_eq!((BINDER_SCHEMA, CARD_SCHEMA, MANUSCRIPTS_SCHEMA, CLIENT_SCHEMA), (4, 5, 6, 6));
     assert_eq!(plotweb_server::binder::REQUIRED_SCHEMA, BINDER_SCHEMA, "the card requires nothing new");
 
     let (mut app, a, _) = two_books().await;
@@ -691,7 +691,7 @@ async fn a_p7_build_still_syncs_a_binder_book_after_the_card() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
 
     let devices = app.get("/api/devices").await.json;
-    assert_eq!(devices["current_schema"], 5);
+    assert_eq!(devices["current_schema"], CLIENT_SCHEMA);
     let mine = devices["devices"].as_array().unwrap().iter().find(|d| d["this_device"] == true).expect("this device is listed");
     assert_eq!(mine["schema"], 4);
     assert_eq!(mine["needs_update"], true, "a P7 build is below the current schema");

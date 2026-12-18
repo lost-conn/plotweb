@@ -114,6 +114,8 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         ..
     } = state;
     let bid = state.bid_signal.get();
+    // A scene opened from anywhere makes its manuscript the open one (P9c, §5.1).
+    super::super::open_ms::follow(state, store, new_chapter_id);
     // Clear any pending auto-save timer
     if let Some(h) = auto_save_timer_id.get() {
         rinch_core::clear_timeout(h);

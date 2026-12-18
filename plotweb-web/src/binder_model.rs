@@ -122,8 +122,18 @@ pub struct BinderView {
     pub open_rows: Vec<BinderRow>,
     /// Manuscript roots, in order, with their settings.
     pub manuscripts: Vec<(String, ManuscriptMeta)>,
-    /// Body documents of the included sections of every manuscript (the header total).
-    pub included_bodies: Vec<String>,
+    /// Body documents of each manuscript's included sections (its root's own text too),
+    /// by root (P9c: a manuscript's words are its own, never every manuscript's summed).
+    pub included: BTreeMap<String, Vec<String>>,
+    /// The manuscript a caller naming none reads
+    /// ([`plotweb_crdt::project::primary_manuscript`]: the stored primary while it is
+    /// live, else the first live one).
+    pub primary: Option<String>,
+    /// `meta.primary` as stored, live or not: the manuscript a beta link with none of its
+    /// own reads (P9a).
+    pub stored_primary: Option<String>,
+    /// Every node inside a manuscript (the root too) → that manuscript's root (P9c).
+    pub manuscript_of: BTreeMap<String, String>,
     pub trash_count: usize,
     /// How many live notes the notes root holds (top level).
     pub notes_count: usize,
@@ -164,6 +174,72 @@ impl BinderView {
         self.rows.iter().find(|r| r.id == id)
     }
 
+    /// The body documents counted for manuscript `root`'s words (none for an unknown one).
+    pub fn included_bodies(&self, root: &str) -> &[String] {
+        self.included.get(root).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether the project has more than one manuscript: only then does a surface name
+    /// the one it is about (P9c, §5.3: a one-manuscript project's requests are unchanged).
+    pub fn several(&self) -> bool {
+        self.manuscripts.len() > 1
+    }
+
+    /// The open manuscript (P9c, §5.1): `wanted` while it is a live manuscript, else the
+    /// primary, else the first. `None` only for a project with no manuscript.
+    pub fn open_manuscript(&self, wanted: Option<&str>) -> Option<String> {
+        let live = |id: &str| self.manuscripts.iter().any(|(m, _)| m == id);
+        wanted
+            .filter(|w| live(w))
+            .or(self.primary.as_deref().filter(|p| live(p)))
+            .map(str::to_string)
+            .or_else(|| self.manuscripts.first().map(|(m, _)| m.clone()))
+    }
+
+    /// Whether `id` is a live manuscript's root.
+    pub fn is_manuscript(&self, id: &str) -> bool {
+        self.manuscripts.iter().any(|(m, _)| m == id)
+    }
+
+    /// The settings of manuscript `root`.
+    pub fn meta_of(&self, root: &str) -> Option<&ManuscriptMeta> {
+        self.manuscripts.iter().find(|(m, _)| m == root).map(|(_, meta)| meta)
+    }
+
+    /// The title of manuscript `root` (live or in the trash), "Untitled" for an empty one.
+    pub fn manuscript_title(&self, root: &str) -> Option<String> {
+        self.manuscript_titles
+            .iter()
+            .find(|(m, _)| m == root)
+            .map(|(_, t)| t.clone())
+            .or_else(|| self.row(root).map(|r| r.title.clone()))
+            .map(|t| if t.trim().is_empty() { "Untitled".to_string() } else { t })
+    }
+
+    /// The binder's manuscript headers (P9c, §3.1): one per manuscript once there are
+    /// two, each with its own **+**; with one, exactly the header there always was
+    /// ("New chapter", adding to it).
+    pub fn headers(&self) -> Vec<MsHeader> {
+        self.manuscripts
+            .iter()
+            .map(|(root, meta)| {
+                let level = meta.levels.first().cloned().unwrap_or_else(|| "Chapter".to_string());
+                let what = format!("New {}", level.to_lowercase());
+                MsHeader {
+                    root: root.clone(),
+                    // The tooltip has always said "New chapter", whatever the stack's top
+                    // level is called (the section made is named by it).
+                    add_title: if self.several() {
+                        format!("New chapter in {}", self.manuscript_title(root).unwrap_or_default())
+                    } else {
+                        "New chapter".to_string()
+                    },
+                    new_title: what,
+                }
+            })
+            .collect()
+    }
+
     /// The level stack of the manuscript `id` belongs to (the first manuscript's for a
     /// note).
     pub fn levels_for(&self, id: &str) -> Vec<String> {
@@ -177,6 +253,50 @@ impl BinderView {
             .map(|(_, meta)| meta.levels.clone())
             .unwrap_or_default()
     }
+}
+
+/// One manuscript's header in the binder ([`BinderView::headers`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MsHeader {
+    pub root: String,
+    /// The **+**'s tooltip: "New chapter" (one manuscript, whatever its stack, as before),
+    /// "New chapter in Tidewater".
+    pub add_title: String,
+    /// The title a section made with it starts with ("New chapter").
+    pub new_title: String,
+}
+
+/// A line of the binder's manuscript section (P9c): a later manuscript's header, or a row
+/// (and whether the filter mutes it).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MsLine {
+    Row(BinderRow, bool),
+    Header(MsHeader),
+}
+
+/// The manuscript section's rows, each under its own manuscript's header: the first's
+/// under the section's own (not repeated here), each later one's after its header, which
+/// is there whether or not the filter leaves it any rows, so a row never sits under
+/// another manuscript's **+**.
+pub fn under_headers(headers: &[MsHeader], rows: Vec<(BinderRow, bool)>) -> Vec<MsLine> {
+    let root_of = |row: &BinderRow| match &row.area {
+        Area::Manuscript(root) => Some(root.clone()),
+        _ => None,
+    };
+    let mut rest = rows;
+    let mut out = Vec::new();
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push(MsLine::Header(h.clone()));
+        }
+        let (mine, others): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|(row, _)| root_of(row).as_deref() == Some(h.root.as_str()));
+        out.extend(mine.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
+        rest = others;
+    }
+    // A row in no manuscript a header names (none; never dropped).
+    out.extend(rest.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
+    out
 }
 
 /// Plain words for a recovery reason (§1.2), naming the deleted parent when known.
@@ -197,6 +317,9 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     let tree = project.tree();
     let metas = project.manuscripts();
     let mut view = BinderView { book_id: book_id.to_string(), ..Default::default() };
+    let meta = project.meta();
+    view.primary = plotweb_crdt::project::primary_manuscript(&meta, &tree).map(|m| m.0);
+    view.stored_primary = meta.primary.map(|m| m.0);
     (view.cards, view.named) = crate::scene_card_model::collect(&tree);
     view.statuses = project.statuses();
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
@@ -216,12 +339,14 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         };
         push(&ctx, root, 0, false, &mut view.rows);
         push(&ctx, root, 0, true, &mut view.open_rows);
+        let bodies = view.included.entry(root.0.clone()).or_default();
         for section in tree.sections(root.as_str(), &meta.levels) {
             if let Some(body) = tree.record(section.id.as_str()).and_then(|r| r.body.clone()) {
-                view.included_bodies.push(body);
+                bodies.push(body);
             }
         }
         for id in tree.subtree(root.as_str()) {
+            view.manuscript_of.insert(id.0.clone(), root.0.clone());
             let Some(record) = tree.record(id.as_str()) else { continue };
             view.ms_nodes.push(MsNode {
                 parent: (id != *root).then(|| tree.parent(id.as_str()).map(|p| p.0.clone())).flatten(),
@@ -937,6 +1062,14 @@ pub fn move_message(
                 .unwrap_or_default();
             Some(format!("Now part of {to}: counted, exported, and in the next beta snapshot.{role}"))
         }
+        // From one manuscript into another (P9c, §3.4, Q4): counted there now, and read
+        // by that manuscript's live links instead (a pinned link keeps its frozen copy;
+        // a limited one reads it only if its limit reaches it).
+        (true, true) if !moved.restored && moved.from_manuscript != moved.to_manuscript => {
+            let (Some(from), Some(to)) = (&moved.from_manuscript, &moved.to_manuscript) else { return None };
+            let (from, to) = (manuscript_title(from), manuscript_title(to));
+            Some(format!("Moved to {to}: counted there now. Live links to {from} no longer show it; live links to {to} do, up to their limit."))
+        }
         _ if moved.restored => Some("Restored.".to_string()),
         _ => None,
     }
@@ -970,12 +1103,16 @@ pub fn group(n: u64) -> String {
 /// selects everything nested in it** (P5), so a nested scene comes with its chapter and
 /// is never offered alone: a checkbox that could be unticked without effect would
 /// promise what the export does not do.
-pub fn export_choices<'a>(tree: &Tree, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+///
+/// Only manuscript `root`'s, when one is named (P9c, §2.6: the server exports one
+/// manuscript, so a chapter of another would be dropped from the file).
+pub fn export_choices<'a>(tree: &Tree, ids: impl IntoIterator<Item = &'a str>, root: Option<&str>) -> Vec<String> {
     ids.into_iter()
         .filter(|id| {
-            tree.parent(id)
-                .and_then(|p| tree.record(p.as_str()))
-                .is_some_and(|r| r.kind == Kind::Manuscript)
+            tree.parent(id).is_some_and(|p| {
+                root.is_none_or(|r| p.as_str() == r)
+                    && tree.record(p.as_str()).is_some_and(|r| r.kind == Kind::Manuscript)
+            })
         })
         .map(str::to_string)
         .collect()
@@ -1084,7 +1221,9 @@ mod tests {
         assert!(v.rows[1].included && !v.rows[4].included);
         assert_eq!(v.rows[1].counted, vec!["chapter:c1"]);
         assert!(v.rows[4].counted.is_empty(), "notes show no count");
-        assert_eq!(v.included_bodies, vec!["chapter:c1", "chapter:c2", "chapter:c3"]);
+        assert_eq!(v.included_bodies(&root(&p)), ["chapter:c1", "chapter:c2", "chapter:c3"]);
+        assert_eq!(v.primary.as_deref(), Some(root(&p).as_str()));
+        assert!(!v.several());
     }
 
     #[test]
@@ -1109,7 +1248,7 @@ mod tests {
         assert_eq!(n1.area, Area::Trash);
         assert_eq!(v.trash_count, 1);
         assert_eq!(v.row("c1").unwrap().numeral, Some(1));
-        assert_eq!(v.included_bodies, vec!["chapter:c1", "node:s1"]);
+        assert_eq!(v.included_bodies(&m), ["chapter:c1", "node:s1"]);
     }
 
     #[test]
@@ -1225,8 +1364,162 @@ mod tests {
         let v = build("b", &p);
         let sections: Vec<&str> = v.rows.iter().filter(|r| r.included && r.id != m).map(|r| r.id.as_str()).collect();
         assert_eq!(sections, vec!["c1", "s1", "c2", "c3"]);
-        assert_eq!(export_choices(&p.tree(), sections), vec!["c1", "c2", "c3"], "the scene comes with One");
-        assert!(export_choices(&p.tree(), [m.as_str()]).is_empty(), "never the root itself");
+        assert_eq!(export_choices(&p.tree(), sections.clone(), None), vec!["c1", "c2", "c3"], "the scene comes with One");
+        assert_eq!(export_choices(&p.tree(), sections, Some(m.as_str())), vec!["c1", "c2", "c3"]);
+        assert!(export_choices(&p.tree(), [m.as_str()], None).is_empty(), "never the root itself");
+    }
+
+    /// *The Salt Road* (c1..c3) and *Tidewater* (t1 with its scene s1, t2), P9c.
+    fn two_manuscripts() -> (Project, String) {
+        use plotweb_common::tree::{PosKey, after};
+        let mut p = book();
+        let m = root(&p);
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, after(&PosKey::first())).unwrap();
+        apply(&mut p, |p| binder::create(p, "t1", "Low water", "ms2", 0, NewNode::Section)).unwrap();
+        apply(&mut p, |p| binder::create(p, "s1", "Mudflats", "t1", 0, NewNode::Section)).unwrap();
+        apply(&mut p, |p| binder::create(p, "t2", "Flood", "ms2", 1, NewNode::Section)).unwrap();
+        (p, m)
+    }
+
+    #[test]
+    fn each_manuscript_counts_its_own_words_and_has_its_own_header() {
+        let (p, m) = two_manuscripts();
+        let v = build("b", &p);
+        assert!(v.several());
+        assert_eq!(v.included_bodies(&m), ["chapter:c1", "chapter:c2", "chapter:c3"], "never Tidewater's");
+        let tide = v.included_bodies("ms2");
+        assert_eq!(tide.len(), 3, "{tide:?}");
+        assert!(tide.contains(&"chapter:t1".to_string()) && tide.contains(&"chapter:t2".to_string()));
+        assert!(!tide.contains(&"chapter:c1".to_string()));
+        // The root row's own count is the same set: what the view and the sidebar show.
+        assert_eq!(v.row("ms2").unwrap().counted.len(), 3);
+        let words: HashMap<String, u64> =
+            [("chapter:c1", 10), ("chapter:t1", 3), ("chapter:t2", 4)].map(|(d, n)| (d.to_string(), n)).into();
+        assert_eq!(words_of(v.included_bodies(&m), &words), 10);
+        assert_eq!(words_of(v.included_bodies("ms2"), &words), 7);
+
+        // Which manuscript each node is in.
+        assert_eq!(v.manuscript_of.get("s1").map(String::as_str), Some("ms2"));
+        assert_eq!(v.manuscript_of.get("c2").map(String::as_str), Some(m.as_str()));
+        assert_eq!(v.manuscript_of.get("ms2").map(String::as_str), Some("ms2"));
+        assert!(!v.manuscript_of.contains_key("n1"), "a note is in none");
+
+        // One header per manuscript, each adding to its own, named by it.
+        let headers = v.headers();
+        assert_eq!(headers.iter().map(|h| h.root.as_str()).collect::<Vec<_>>(), [m.as_str(), "ms2"]);
+        assert_eq!(headers[0].add_title, "New chapter in Salt");
+        assert_eq!(headers[1].add_title, "New chapter in Tidewater");
+        assert_eq!(headers[1].new_title, "New chapter");
+
+        // With one manuscript: the one header there always was.
+        let one = build("b", &book());
+        let headers = one.headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New chapter"));
+        // A stack topped by parts makes a part, under the tooltip it always had.
+        let mut p = book();
+        let m = root(&p);
+        apply(&mut p, |p| binder::set_levels(p, &m, &["Part".into(), "Chapter".into()])).unwrap();
+        let headers = build("b", &p).headers();
+        assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New part"));
+    }
+
+    #[test]
+    fn the_open_manuscript_is_the_one_asked_for_while_it_is_live() {
+        let (mut p, m) = two_manuscripts();
+        let v = build("b", &p);
+        assert_eq!(v.open_manuscript(Some("ms2")).as_deref(), Some("ms2"));
+        assert_eq!(v.open_manuscript(None).as_deref(), Some(m.as_str()), "none: the primary");
+        assert_eq!(v.open_manuscript(Some("gone")).as_deref(), Some(m.as_str()), "unknown: the primary");
+        assert_eq!(v.open_manuscript(Some("c1")).as_deref(), Some(m.as_str()), "a chapter is no manuscript");
+        // What may be made the open one ("Set the levels" once passed "").
+        assert!(v.is_manuscript("ms2") && v.is_manuscript(&m));
+        assert!(!v.is_manuscript("") && !v.is_manuscript("c1") && !v.is_manuscript("gone"));
+        // Tidewater in the trash: the primary.
+        p.delete_subtree(&NodeId::from("ms2")).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.open_manuscript(Some("ms2")).as_deref(), Some(m.as_str()));
+        assert!(!v.is_manuscript("ms2"), "a trashed manuscript is not opened");
+        // The primary in the trash (Tidewater back): the first live one, Tidewater.
+        p.restore(&NodeId::from("ms2")).unwrap();
+        p.delete_subtree(&NodeId::from(m.as_str())).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.stored_primary.as_deref(), Some(m.as_str()), "stored as it was");
+        assert_eq!(v.open_manuscript(None).as_deref(), Some("ms2"));
+        assert_eq!(v.open_manuscript(Some(m.as_str())).as_deref(), Some("ms2"));
+        // No manuscript at all: none.
+        p.delete_subtree(&NodeId::from("ms2")).unwrap();
+        assert_eq!(build("b", &p).open_manuscript(Some("ms2")), None);
+    }
+
+    #[test]
+    fn with_the_filter_on_every_row_stays_under_its_own_manuscripts_header() {
+        let (p, m) = two_manuscripts();
+        let v = build("b", &p);
+        let headers = v.headers();
+        let lines = |keep: &dyn Fn(&BinderRow) -> bool| -> Vec<String> {
+            let rows = v.rows.iter().filter(|r| matches!(r.area, Area::Manuscript(_)) && keep(r)).map(|r| (r.clone(), false)).collect();
+            under_headers(&headers, rows)
+                .into_iter()
+                .map(|l| match l {
+                    MsLine::Header(h) => format!("+{}", h.root),
+                    MsLine::Row(r, _) => r.id,
+                })
+                .collect()
+        };
+        // Nothing of the first matches: Tidewater's rows still come after its own header.
+        assert_eq!(lines(&|r| r.id == "t1" || r.id == "s1"), ["+ms2", "t1", "s1"]);
+        // Nothing of Tidewater matches: its header stays (its + adds to it).
+        assert_eq!(lines(&|r| r.id == "c1"), ["c1", "+ms2"]);
+        // Unfiltered: the first's rows, then Tidewater's header and rows.
+        let all = lines(&|_| true);
+        assert_eq!(all[0], m);
+        let at = all.iter().position(|l| l == "+ms2").unwrap();
+        assert!(all[..at].iter().all(|id| v.manuscript_of.get(id) == Some(&m)), "{all:?}");
+        assert!(all[at + 1..].iter().all(|id| v.manuscript_of.get(id).map(String::as_str) == Some("ms2")), "{all:?}");
+    }
+
+    #[test]
+    fn the_export_offers_only_the_open_manuscripts_chapters() {
+        let (p, m) = two_manuscripts();
+        let tree = p.tree();
+        let all = ["c1", "c2", "c3", "t1", "s1", "t2"];
+        assert_eq!(export_choices(&tree, all, Some(m.as_str())), ["c1", "c2", "c3"]);
+        assert_eq!(export_choices(&tree, all, Some("ms2")), ["t1", "t2"], "the scene goes with its chapter");
+        assert_eq!(export_choices(&tree, all, None), ["c1", "c2", "c3", "t1", "t2"]);
+    }
+
+    #[test]
+    fn a_move_between_manuscripts_says_where_it_is_counted_now() {
+        let title = |id: &NodeId| if id.as_str() == "ms2" { "Tidewater".to_string() } else { "The Salt Road".to_string() };
+        let across = binder::Moved {
+            was_included: true,
+            now_included: true,
+            from_manuscript: Some(NodeId::from("m")),
+            to_manuscript: Some(NodeId::from("ms2")),
+            ..Default::default()
+        };
+        assert_eq!(
+            move_message(&across, 1980, title).unwrap(),
+            "Moved to Tidewater: counted there now. Live links to The Salt Road no longer show it; live links to Tidewater do, up to their limit."
+        );
+        // The real op says so too: Two moved into Tidewater.
+        let (mut p, _) = two_manuscripts();
+        let moved = apply(&mut p, |p| binder::move_node(p, "c2", "ms2", 0)).unwrap();
+        assert_eq!(
+            move_message(&moved, 1, title).unwrap(),
+            "Moved to Tidewater: counted there now. Live links to The Salt Road no longer show it; live links to Tidewater do, up to their limit."
+        );
+        // Within one manuscript: nothing, as before.
+        let within = binder::Moved {
+            was_included: true,
+            now_included: true,
+            from_manuscript: Some(NodeId::from("m")),
+            to_manuscript: Some(NodeId::from("m")),
+            ..Default::default()
+        };
+        assert_eq!(move_message(&within, 10, title), None);
     }
 
     #[test]

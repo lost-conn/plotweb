@@ -143,6 +143,10 @@ pub(super) struct BookState {
     /// which shortcut opened the panel (Ctrl+Shift+F / Ctrl+F) and by the scope
     /// switch inside it, so neither is a mode the author is stuck in.
     pub find_book_scope: Signal<bool>,
+    /// With several manuscripts (P9c, Q10), whether the wide scope is "All manuscripts"
+    /// (`true`) or "This manuscript", the open one (`false`). With one it is unused: the
+    /// wide scope is the whole book, as before.
+    pub find_all_manuscripts: Signal<bool>,
     /// The results, grouped by chapter, in book order.
     pub find_results: Signal<Vec<super::panes::find::ChapterHits>>,
     /// Which hit Prev/Next is standing on, as `(chapter_id, index within that
@@ -160,6 +164,10 @@ pub(super) struct BookState {
     pub find_confirm: Signal<bool>,
 
     pub bid_signal: Signal<String>,
+    /// The manuscript the author is working in (phase P, P9c, §5.1; see `super::open_ms`):
+    /// as asked for, so a manuscript no longer live reads as the primary
+    /// (`open_ms::current` resolves it).
+    pub manuscript: Signal<Option<String>>,
     /// This opening of the page ([`crate::open_page`]); see [`BookState::live`].
     pub page: u64,
 
@@ -187,6 +195,9 @@ pub(super) struct BookState {
     pub font_settings: Signal<FontSettings>,
     /// What the last typography save came to (`panes::calendar::status_text`).
     pub font_status: Signal<Option<String>>,
+    /// The manuscript the Typography pane was opened for (P9c): every change in it is
+    /// written there, never to whichever is open by then (`None`: no binder).
+    pub typography_of: Signal<Option<String>>,
     /// Which font slot's dropdown is currently open ("" = none). Shared across the
     /// six pickers so only one is open at a time.
     pub open_slot: Signal<&'static str>,
@@ -435,6 +446,7 @@ impl BookState {
             find_match_case: Signal::new(false),
             find_whole_word: Signal::new(false),
             find_book_scope: Signal::new(true),
+            find_all_manuscripts: Signal::new(false),
             find_results: Signal::new(Vec::new()),
             find_current: Signal::new(None),
             find_debounce_timer_id: Signal::new(None),
@@ -442,6 +454,7 @@ impl BookState {
             find_confirm: Signal::new(false),
 
             bid_signal: Signal::new(book_id.to_string()),
+            manuscript: Signal::new(None),
 
             read_only: Signal::new(true),
             load_failed: Signal::new(false),
@@ -454,6 +467,7 @@ impl BookState {
 
             font_settings: Signal::new(FontSettings::default()),
             font_status: Signal::new(None),
+            typography_of: Signal::new(None),
             open_slot: Signal::new(""),
 
             beta_links: Signal::new(Vec::new()),

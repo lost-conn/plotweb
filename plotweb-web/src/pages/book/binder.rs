@@ -183,6 +183,8 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
     match opens {
         Opens::Manuscript => {
             super::flush::flush_pending_edits(state, store);
+            // This manuscript's view (P9c, §5.1): it is the open one now.
+            super::open_ms::open(state, store, id);
             state.active_pane.set(BookPane::Chapters);
             store.sidebar_open.set(false);
         }
@@ -300,7 +302,8 @@ fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
     }
     let open = match state.active_pane.get() {
         BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
-        BookPane::Chapters => store_root(row),
+        // Only the open manuscript's row (P9c): the view shows that one alone.
+        BookPane::Chapters => store_root(row).filter(|root| super::open_ms::is_open(state, store, root)),
         _ => None,
     };
     if open.as_deref() == Some(row.id.as_str()) {
@@ -725,6 +728,50 @@ fn row_key(row: &BinderRow) -> String {
     format!("{row:?}")
 }
 
+/// What the binder's manuscript section lists: rows, and (P9c, with several manuscripts)
+/// the header of every manuscript after the first, before its rows.
+use binder_model::MsLine as MsItem;
+
+fn ms_item_key(item: &MsItem) -> String {
+    match item {
+        MsItem::Row(row, muted) => format!("{}|{}", row_key(row), muted),
+        MsItem::Header(h) => format!("header|{h:?}"),
+    }
+}
+
+/// The first manuscript's header (the one above the section).
+fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
+    store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
+}
+
+/// [`filtered_manuscript`], each manuscript's rows under its own header: the first's under
+/// the section's (above), each later one's after its own, which is shown whether or not
+/// the filter leaves it any rows (so a row never sits under another manuscript's **+**).
+fn filtered_manuscript_with_headers(state: BookState, store: AppStore) -> Vec<MsItem> {
+    let headers = store.binder.with(|b| b.as_ref().map(|v| v.headers()).unwrap_or_default());
+    binder_model::under_headers(&headers, filtered_manuscript(state, store))
+}
+
+fn render_ms_item(__scope: &mut RenderScope, state: BookState, store: AppStore, item: MsItem) -> NodeHandle {
+    match item {
+        MsItem::Row(row, _) => render_row(__scope, state, store, row),
+        MsItem::Header(h) => {
+            let (root, title) = (h.root.clone(), h.new_title.clone());
+            rsx! {
+                div { class: "bsec bsec-ms", data-root: {h.root.clone()},
+                    span { class: "bsec-label", "Manuscript" }
+                    span {
+                        class: "bsec-add",
+                        title: {h.add_title.clone()},
+                        onclick: move || create_and_rename(state, store, &root, NewNode::Section, &title),
+                        {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ── The sidebar ──────────────────────────────────────────────────────────────
 
 /// The binder: Manuscript, Notes (with the notes filter, Q6) and Trash sections.
@@ -748,14 +795,14 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             div { class: "bsec",
                 span { class: "bsec-label", "Manuscript" }
                 {super::ms_filter::render_toggle(__scope, state, store)}
+                // The first manuscript's +: with one manuscript the header there always
+                // was ("New chapter"); with several, each later one has its own (P9c).
                 span {
                     class: "bsec-add",
-                    title: "New chapter",
+                    title: {move || first_header(store).map(|h| h.add_title).unwrap_or_else(|| "New chapter".to_string())},
                     onclick: move || {
-                        let root = store.binder.get().and_then(|v| v.manuscripts.first().map(|(m, _)| m.clone()));
-                        if let Some(root) = root {
-                            let level = store.binder.get().and_then(|v| v.manuscripts.first().and_then(|(_, m)| m.levels.first().cloned())).unwrap_or_else(|| "Chapter".to_string());
-                            create_and_rename(state, store, &root, NewNode::Section, &format!("New {}", level.to_lowercase()));
+                        if let Some(h) = first_header(store) {
+                            create_and_rename(state, store, &h.root, NewNode::Section, &h.new_title);
                         }
                     },
                     {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
@@ -769,12 +816,12 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             }
             {super::ms_filter::render_bar(__scope, state, store)}
             div { class: "brows", id: "binder-manuscript-rows",
-                for item in filtered_manuscript(state, store) {
+                for item in filtered_manuscript_with_headers(state, store).into_iter().map(|i| (ms_item_key(&i), matches!(i, MsItem::Row(_, true)), i)) {
                     div {
-                        key: format!("{}|{}", row_key(&item.0), item.1),
+                        key: item.0.clone(),
                         class: if item.1 { "is-muted" } else { "" },
                         style: "display: contents;",
-                        {render_row(__scope, state, store, item.0.clone())}
+                        {render_ms_item(__scope, state, store, item.2.clone())}
                     }
                 }
                 if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched_shown == 0 {
@@ -1088,7 +1135,11 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 }
                 span {
                     class: "binder-banner-act",
-                    onclick: move || open_row(state, store, "", Opens::Manuscript),
+                    // The stack this scene's role came from: its own manuscript's view.
+                    onclick: move || {
+                        let root = super::open_ms::of_active(state, store).unwrap_or_default();
+                        open_row(state, store, &root, Opens::Manuscript)
+                    },
                     "Set the levels"
                 }
             }

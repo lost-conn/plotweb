@@ -71,7 +71,7 @@ pub async fn sync_book_doc(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
@@ -105,7 +105,7 @@ pub async fn adopt_book_doc(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
@@ -198,7 +198,7 @@ pub async fn get_canonical_doc(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {
@@ -263,7 +263,7 @@ pub async fn get_frozen_book(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
     let book_doc = format!("book:{book_id}");
@@ -320,7 +320,7 @@ pub async fn get_book_heads(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
 
@@ -517,7 +517,7 @@ pub async fn apply_body_update(
     if !super::verify_book_ownership(&state, &book_id, &user_id).await {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client) {
+    if let Some(refusal) = crate::client_gate::refuse(&state, &book_id, &client).await {
         return refusal;
     }
     if let Some(moved) = moved_to_project(&state, &book_id, &doc_id).await {

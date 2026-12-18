@@ -685,9 +685,18 @@ pub(crate) fn sweep_kept_saves_of_missing(account: &str, listed: &[String]) {
 // Each says whether it was made: for a project book this write **is** the save (the
 // project carries it to the server; no REST `PUT /api/books/{id}` is sent beside it).
 
-pub(crate) fn set_font_settings(book_id: &str, font_settings: &FontSettings) -> bool {
+/// The typography of manuscript `manuscript` (P9c: `None` is the primary's, the edit
+/// every client before P9 made).
+pub(crate) fn set_font_settings(book_id: &str, font_settings: &FontSettings, manuscript: Option<&str>) -> bool {
     let json = serde_json::to_string(font_settings).unwrap_or_else(|_| "{}".to_string());
-    set_meta(book_id, MetaEdit { font_settings_json: Some(json), ..Default::default() })
+    set_meta(
+        book_id,
+        MetaEdit {
+            font_settings_json: Some(json),
+            manuscript: manuscript.map(plotweb_common::tree::NodeId::from),
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn set_calendar(book_id: &str, calendar: Option<&plotweb_common::Calendar>) -> bool {

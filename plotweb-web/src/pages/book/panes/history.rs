@@ -112,6 +112,9 @@ pub struct HistoryLists {
     archive_more: Signal<bool>,
     /// The author asked to see the archive.
     archive_shown: Signal<bool>,
+    /// The manuscript these versions are of (phase P, P9c, §2.7), as every history request
+    /// names it: `None` for a project with one (its requests unchanged).
+    pub ms: Signal<Option<String>>,
 }
 
 impl HistoryLists {
@@ -123,25 +126,51 @@ impl HistoryLists {
             archive: Signal::new(Vec::new()),
             archive_more: Signal::new(false),
             archive_shown: Signal::new(false),
+            ms: Signal::new(None),
         }
     }
 
-    /// Fetch the first page of recent versions and when history began; the archive
-    /// collapses again.
-    pub fn reload(self, bid: &str) {
+    /// `manuscript=` for the manuscript these versions are of, after `sep`.
+    pub fn q(self, sep: char) -> String {
+        super::super::open_ms::query(self.ms.get().as_deref(), sep)
+    }
+
+    /// Whether an answer asked for manuscript `asked` still belongs in these lists: the
+    /// pane may have been opened for another meanwhile, whose lists it must not land in.
+    fn still_for(self, asked: &Option<String>) -> bool {
+        self.ms.get() == *asked
+    }
+
+    /// Fetch the first page of recent versions of manuscript `ms` (`None`: the only one)
+    /// and when history began; the archive collapses again.
+    pub fn reload(self, bid: &str, ms: Option<String>) {
+        if self.ms.get() != ms {
+            self.recent.set(Vec::new());
+            self.started.set(None);
+        }
+        self.ms.set(ms.clone());
+        let q = self.q('&');
         self.archive.set(Vec::new());
         self.archive_more.set(false);
         self.archive_shown.set(false);
+        let asked = ms.clone();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}"),
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(list) = result {
                     self.recent_more.set(has_more(list.len()));
                     self.recent.set(list);
                 }
             },
         );
-        api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start"), move |result| {
+        let q = self.q('?');
+        api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start{q}"), move |result| {
+            if !self.still_for(&ms) {
+                return;
+            }
             if let Ok(start) = result {
                 self.started.set(start.started_at);
             }
@@ -150,9 +179,14 @@ impl HistoryLists {
 
     fn load_more_recent(self, bid: &str) {
         let offset = self.recent.get().len();
+        let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}"),
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.recent_more.set(has_more(more.len()));
                     self.recent.update(|list| list.extend(more));
@@ -164,9 +198,14 @@ impl HistoryLists {
     fn load_archive(self, bid: &str) {
         self.archive_shown.set(true);
         let offset = self.archive.get().len();
+        let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}"),
+            &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.archive_more.set(has_more(more.len()));
                     self.archive.update(|list| list.extend(more));
@@ -176,8 +215,10 @@ impl HistoryLists {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_history_commit(
     __scope: &mut RenderScope,
+    history: HistoryLists,
     commit: CommitInfo,
     preview_commit: Signal<Option<String>>,
     preview_chapters: Signal<Vec<Chapter>>,
@@ -230,8 +271,9 @@ fn render_history_commit(
                                 history_diff.set(None);
                                 let oid2 = oid.clone();
                                 let bid2 = bid.clone();
+                                let q = history.q('?');
                                 api::get::<Vec<Chapter>>(
-                                    &format!("/api/books/{}/history/{}/chapters", bid, oid),
+                                    &format!("/api/books/{}/history/{}/chapters{q}", bid, oid),
                                     move |result| {
                                         if let Ok(chapters) = result {
                                             preview_chapters.set(chapters);
@@ -243,7 +285,7 @@ fn render_history_commit(
                                 if crate::local_book::is_project(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
                                     let cp = oid2.clone();
                                     api::get::<Vec<AsidePassage>>(
-                                        &format!("/api/books/{}/history/{}/aside", bid2, oid2),
+                                        &format!("/api/books/{}/history/{}/aside{}", bid2, oid2, history.q('?')),
                                         move |result| {
                                             if let Ok(passages) = result {
                                                 history_aside.set(Some((cp, passages)));
@@ -252,7 +294,7 @@ fn render_history_commit(
                                     );
                                 }
                                 api::get::<CommitDiff>(
-                                    &format!("/api/books/{}/history/{}/diff", bid2, oid2),
+                                    &format!("/api/books/{}/history/{}/diff{q}", bid2, oid2),
                                     move |result| {
                                         if let Ok(diff) = result {
                                             history_diff.set(Some(diff));
@@ -294,6 +336,7 @@ fn render_history_commit(
                     for ch in preview_chapters.get() {
                         {render_history_chapter_preview(
                             __scope,
+                            history,
                             ch.clone(),
                             preview_content,
                             bid_signal,
@@ -380,6 +423,7 @@ fn history_preview_node(
 
 fn render_history_chapter_preview(
     __scope: &mut RenderScope,
+    history: HistoryLists,
     chapter: Chapter,
     preview_content: Signal<Option<Chapter>>,
     bid_signal: Signal<String>,
@@ -415,7 +459,7 @@ fn render_history_chapter_preview(
                         let ch_id = cid_signal.get();
                         if let Some(commit) = preview_commit.get() {
                             api::get::<Chapter>(
-                                &format!("/api/books/{}/history/{}/chapters/{}", bid, commit, ch_id),
+                                &format!("/api/books/{}/history/{}/chapters/{}{}", bid, commit, ch_id, history.q('?')),
                                 move |result| {
                                 // Closed, or the page left, meanwhile.
                                 if !preview_el.is_alive() {
@@ -452,7 +496,7 @@ fn render_history_chapter_preview(
 }
 
 /// Render the History pane (CSS toggle, always in DOM).
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
+pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: crate::store::AppStore) -> NodeHandle {
     let BookState {
         active_pane,
         history,
@@ -472,6 +516,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         archive,
         archive_more,
         archive_shown,
+        ms,
     } = history;
     rsx! {
         div {
@@ -487,6 +532,19 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 Text { size: "sm", color: "dimmed",
                     "Browse previous versions of your book. You can preview any version and restore it if needed."
                 }
+                // Whose versions, once there are several manuscripts (P9c, §2.7).
+                if ms.get().is_some() {
+                    Space { h: "xs" }
+                    div { class: "history-of", id: "history-of",
+                        Text { size: "sm",
+                            {move || {
+                                let root = ms.get().unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                format!("Versions of {title}.")
+                            }}
+                        }
+                    }
+                }
                 Space { h: "md" }
 
                 if recent.get().is_empty() && started.get().is_none() {
@@ -496,6 +554,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 for commit in recent.get() {
                     {render_history_commit(
                         __scope,
+                        history,
                         commit.clone(),
                         history_preview_commit,
                         history_preview_chapters,
@@ -547,6 +606,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     for commit in archive.get() {
                         {render_history_commit(
                             __scope,
+                            history,
                             commit.clone(),
                             history_preview_commit,
                             history_preview_chapters,

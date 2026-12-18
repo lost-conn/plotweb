@@ -17,6 +17,12 @@
 //! gated: the agent and readers do not go through the client, and the client needs its
 //! reads to show the upgrade banner.
 //!
+//! A book with its binder on (P7a; every book since P7d) requires schema 4, and 6
+//! ([`MANUSCRIPTS_SCHEMA`], P9c) while its project has two or more live manuscripts: a
+//! build from before P9c shows every surface for the first manuscript only, so it
+//! would export, preview, share and restore the wrong one. Whether a project has
+//! several is decided once per write of it ([`several_manuscripts`]).
+//!
 //! Any other book requires 0 unless `PLOTWEB_REQUIRE_SCHEMA` says otherwise, and
 //! production leaves it unset. The knob exists so tests, e2e and the desktop smoke can
 //! drive the client's upgrade state; it can only raise what a book requires, and it gates
@@ -234,19 +240,65 @@ impl ClientGate {
     }
 }
 
-/// The client schema `book_id` requires: [`crate::binder::REQUIRED_SCHEMA`] (4) for a
-/// book whose binder is switched on ([`AppState::is_binder_book`], phase P, P7a),
+/// The client schema `book_id` requires: [`MANUSCRIPTS_SCHEMA`] (6) for a book whose
+/// binder is switched on and whose project has **two or more live manuscripts** (phase
+/// P, P9c: [`several_manuscripts`]), [`crate::binder::REQUIRED_SCHEMA`] (4) for any
+/// other book whose binder is switched on ([`AppState::is_binder_book`], phase P, P7a),
 /// [`crate::projects::REQUIRED_SCHEMA`] (2) for any other project-backed book
 /// ([`AppState::is_project_book`], phase P, P2), else 0 — and never less than
 /// `PLOTWEB_REQUIRE_SCHEMA`'s rules ask, which stay as a test and drill knob.
-pub fn required_schema(state: &AppState, book_id: &str) -> u32 {
+pub async fn required_schema(state: &AppState, book_id: &str) -> u32 {
     let rules = state.client_gate.required_for(book_id);
     if state.is_binder_book(book_id) {
-        rules.max(crate::binder::REQUIRED_SCHEMA)
+        let binder = if several_manuscripts(state, book_id).await {
+            MANUSCRIPTS_SCHEMA
+        } else {
+            crate::binder::REQUIRED_SCHEMA
+        };
+        rules.max(binder)
     } else if state.is_project_book(book_id) {
         rules.max(crate::projects::REQUIRED_SCHEMA)
     } else {
         rules
+    }
+}
+
+/// The schema a binder book with several live manuscripts requires (P9c, §6): a P8
+/// build (schema 5) would show their view, export, Preview, beta links, typography,
+/// history and Find as the first manuscript's.
+pub const MANUSCRIPTS_SCHEMA: u32 = plotweb_common::client::MANUSCRIPTS_SCHEMA;
+
+/// The last answer of [`several_manuscripts`] per book, kept for when its project
+/// cannot be read.
+static SEVERAL: std::sync::LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether `book_id`'s project has two or more live manuscripts. Read once per write of
+/// the project in this process (`crate::beta_frozen::book_manuscripts_checked`, keyed by
+/// [`crate::sync::project_writes`], as the binder's flatness is), so a project that did
+/// not move costs no store read. One that cannot be read keeps the last answer (with
+/// none: one manuscript, so nobody is locked out by a read error), logged.
+pub async fn several_manuscripts(state: &AppState, book_id: &str) -> bool {
+    match crate::beta_frozen::book_manuscripts_checked(state, book_id).await {
+        Ok(known) => {
+            let several = known.is_some_and(|m| m.live.len() >= 2);
+            if let Ok(mut last) = SEVERAL.lock() {
+                last.insert(book_id.to_string(), several);
+            }
+            several
+        }
+        Err(e) => {
+            let last = SEVERAL.lock().ok().and_then(|m| m.get(book_id).copied());
+            eprintln!(
+                "[gate] book {book_id}: how many manuscripts it has cannot be read ({e}); {}",
+                match last {
+                    Some(true) => "keeping the last answer: several",
+                    Some(false) => "keeping the last answer: one",
+                    None => "taken as one",
+                }
+            );
+            last.unwrap_or(false)
+        }
     }
 }
 
@@ -256,8 +308,8 @@ pub fn required_schema(state: &AppState, book_id: &str) -> u32 {
 /// caller cannot see stays a 404) and before anything else, so a held client is
 /// refused before membership checks or a `409` could tell it to unregister or replace
 /// its copy.
-pub fn refuse(state: &AppState, book_id: &str, client: &ClientInfo) -> Option<Response> {
-    let required = required_schema(state, book_id);
+pub async fn refuse(state: &AppState, book_id: &str, client: &ClientInfo) -> Option<Response> {
+    let required = required_schema(state, book_id).await;
     (client.schema < required).then(|| {
         (
             StatusCode::UPGRADE_REQUIRED,
@@ -304,7 +356,7 @@ pub async fn rest_gate(
     if !state.is_project_book(&book_id) {
         return next.run(req).await;
     }
-    let required = required_schema(&state, &book_id);
+    let required = required_schema(&state, &book_id).await;
     let client = req
         .extensions()
         .get::<ClientInfo>()

@@ -426,6 +426,54 @@ export, Preview, beta pane and history show the same things, and no request carr
 `manuscript=` unless there are several (so the wire is unchanged too). The e2e suite runs
 unchanged; the parity tests (§7) pin it.
 
+### 5.4 As built (P9c)
+
+- `plotweb-web/src/pages/book/open_ms.rs` holds the rule: `current` (the open one,
+  resolved by `BinderView::open_manuscript`: asked for while live, else the primary, else
+  the first), `param` (the same, but `None` unless there are several: every request goes
+  through it, so a one-manuscript project's wire is unchanged), `follow` (opening a scene,
+  from the binder, the timeline, Find, Appears in or anywhere else, goes through
+  `do_switch_chapter`, which follows its manuscript; a note is in none and leaves it).
+- `BinderView` gained `included` (bodies **per root**; the old all-manuscripts list is
+  gone), `primary`, `stored_primary`, `manuscript_of` and `headers()`. The binder keeps
+  one `.brows` for the manuscripts (specs and the drop code index it): the first header
+  is the section header as before, each later manuscript's header (`.bsec.bsec-ms`, label
+  "Manuscript", its own **+** titled "New chapter in *title*") sits among the rows.
+- Preview is `/preview/{book}/{manuscript}` (`Route::ReaderPreview(book, Some(ms))`); the
+  path without a manuscript is the primary's, as before.
+- Find: with one manuscript the scopes stay "This chapter" / "Whole book" and the footer
+  "Replace all in book"; with several, "This chapter" / "This manuscript" / "All
+  manuscripts" (`find_all_manuscripts`), "Replace all in manuscript" / "in every
+  manuscript", and the confirm names the manuscript. `store.chapters` carries every
+  manuscript's text: `/sections?manuscript=all` at the page's load when the book lists
+  several, or once when a second manuscript first appears in the binder (from another
+  device). Replace all walks `find_results`, i.e. exactly what Find listed.
+- Typography: the primary's stays the book's (`Book.font_settings`, `MetaEdit` with no
+  manuscript, as before); another's is written with `MetaEdit.manuscript` and read from
+  the project's `ManuscriptMeta`. The editor's fonts are those of the manuscript the open
+  scene is in (a note: the primary's; the view: the open manuscript's).
+- The Beta readers pane says which manuscript a new link reads, and each link's
+  manuscript (a link with none: the stored primary's) once there are several.
+- History names its manuscript on every request (list, start, preview, aside, diff,
+  restore) and says "Versions of *title*"; a restore re-reads every manuscript's sections
+  and shows P9b's `taken_back` as a toast ("Also took back …").
+- The open manuscript is remembered under `plotweb_open_ms/{book}` (localStorage on web;
+  the local store on desktop, read asynchronously as the page opens). The key is per
+  project, not per account (two accounts on one device share where each project reopens).
+  Only a live manuscript's root is ever made the open one (`open_ms::open` ignores an
+  empty id, a node or a trashed manuscript); "Set the levels" opens the stack of the
+  manuscript the open scene is in.
+- Review round 1: the page loads **every** manuscript's fonts as one set
+  (`fonts::families`, `open_ms::all_fonts`), so a scene shows in its manuscript's fonts
+  and opening Typography never unloads another's; the Typography pane writes to the
+  manuscript it was opened for (`typography_of`) and refuses, with a notice, once that one
+  is no longer live; History drops an answer for a manuscript it no longer shows; a
+  restore stopped partway still shows its `taken_back`; the cross-manuscript move toast
+  says "Live links to *The Salt Road* no longer show it; live links to *Tidewater* do, up
+  to their limit" (a pinned link keeps its copy); with the binder filter on, every
+  manuscript's rows stay under its own header, which stays when nothing in it matches;
+  `/preview/{book}/{ms}/…` previews `{ms}`.
+
 ---
 
 ## 6. Schema and the gate
@@ -441,6 +489,12 @@ So, unlike P8's "nothing requires it":
   for the binder (`sync::project_writes`, `sync.rs:422`), cached per process;
 - every other book keeps requiring 4, so no one-manuscript project locks anybody out;
 - Settings → Devices shows schema-5 devices as "needs update" from P9c's release.
+
+As built: the schema-6 rule is for books **with their binder on** (every book since P7d);
+a project-backed book without its binder (shown read-only) keeps requiring 2. Whether a
+project has several live manuscripts is P9a's per-write cache
+(`beta_frozen::book_manuscripts_checked`); an unreadable project keeps the last answer
+(one manuscript when there is none), and is logged.
 
 No manuscript can be made by a user before P9d, so the gate first matters there; it is
 built in P9c so it is in place first.

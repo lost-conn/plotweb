@@ -24,6 +24,8 @@ mod feedback;
 mod flush;
 mod modals;
 mod ms_filter;
+mod open_ms;
+pub(crate) use open_ms::query as manuscript_query;
 pub(crate) mod notes_filter;
 mod panes;
 mod plain_list;
@@ -72,8 +74,8 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
         let mut failed: Option<u16> = None;
         let book_opt = match book_result {
             Ok(book) => {
+                // Loaded by the page's effect (every manuscript's, P9c), once the book is set.
                 let fs = book.font_settings.clone().unwrap_or_default();
-                fonts::load_book_fonts(&fs);
                 font_settings.set(fs);
                 // Before the signal that renders the page, not after: the gate is read
                 // from plain state rather than a signal (as the flag always was), so
@@ -204,6 +206,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // parameter list. Destructured back into plain locals immediately below so every
     // closure and rsx block downstream is unchanged from before the split.
     let state = BookState::new(&book_id, page);
+    // Where the author left this project on this device (P9c, Q6).
+    open_ms::restore(state);
     // The manuscript filter's result, once per write or filter change (P8d).
     ms_filter::install(state, store);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
@@ -277,6 +281,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
         {
             rinch_core::clear_timeout(handle);
         }
+    });
+
+    // The fonts of every manuscript the page can show (P9c): the book's, and each other
+    // manuscript's own, as one set, so neither a scene nor a pane unloads another's.
+    __scope.create_effect(move || {
+        fonts::load_fonts(&open_ms::all_fonts(store));
     });
 
     // Whether anything here can be changed (see the field). Written only when that
@@ -857,7 +867,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         let pinned = if new_beta_pin_version.get() { Some("HEAD".to_string()) } else { None };
         let username_val = new_beta_username.get();
         let username = if username_val.trim().is_empty() { None } else { Some(username_val) };
-        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username, manuscript_id: None };
+        // For the open manuscript (P9c, §2.5), named only when the project has several.
+        let manuscript_id = open_ms::param(state, store);
+        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username, manuscript_id };
         api::post::<_, BetaReaderLink>(
             &format!("/api/books/{}/beta-links", bid), &req,
             move |result| {
@@ -1071,6 +1083,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // ── Sidebar click handlers ──────────────────────────────────
     let open_typography_pane = move || {
         flush_pending_edits();
+        // The open manuscript's typography (P9c).
+        panes::typography::show_open_manuscripts(state, store);
         active_pane.set(BookPane::Typography);
         store.sidebar_open.set(false);
     };
@@ -1085,7 +1099,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
         flush_pending_edits();
         active_pane.set(BookPane::History);
         store.sidebar_open.set(false);
-        history.reload(&bid_signal.get());
+        // The open manuscript's versions (P9c), named only when there are several.
+        history.reload(&bid_signal.get(), open_ms::param(state, store));
     };
 
     let open_timeline_pane = move || {
@@ -1183,9 +1198,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
             // Editor font styles
             style {
                 {move || {
-                    let fs = store.current_book.get()
-                        .and_then(|b| b.font_settings.clone())
-                        .unwrap_or_default();
+                    // The typography of the manuscript the open text is in (P9c, §5.2;
+                    // a note's is the primary's), the book's while there is one.
+                    let fs = open_ms::fonts_of(store, open_ms::fonts_root(state, store).as_deref());
 
                     let h1 = fs.h1.as_deref().unwrap_or("Macondo Swash Caps");
                     let h2 = fs.h2.as_deref().unwrap_or("Macondo Swash Caps");
@@ -1301,9 +1316,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             div {
                                 class: "ws-book-words",
                                 {move || {
-                                    // The tree's included bodies (P7c); without a binder, the chapters.
+                                    // The open manuscript's included bodies (P7c; P9c: only its
+                                    // own); without a binder, the chapters.
+                                    let open = open_ms::current(state, store);
                                     let words: u64 = match store.binder.get() {
-                                        Some(view) => crate::binder_model::words_of(&view.included_bodies, &store.word_counts.get()),
+                                        Some(view) => crate::binder_model::words_of(
+                                            view.included_bodies(open.as_deref().unwrap_or_default()),
+                                            &store.word_counts.get(),
+                                        ),
                                         None => store.chapters.get().iter().map(|c| c.word_count).sum(),
                                     };
                                     format!("{} words", panes::chapters::format_word_count_full(words))
@@ -1360,7 +1380,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             data-tip: "Preview as reader",
                             onclick: move || {
                                 flush_pending_edits();
-                                router::navigate(Route::ReaderPreview(bid_signal.get()));
+                                // The open manuscript's pages (P9c), named only when there are several.
+                                router::navigate(Route::ReaderPreview(bid_signal.get(), open_ms::param(state, store)));
                             },
                             {render_tabler_icon(__scope, TablerIcon::Eye, TablerIconStyle::Outline)}
                         }
@@ -1466,7 +1487,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     )}
 
                     // History pane (CSS toggle)
-                    {panes::history::render(__scope, state)}
+                    {panes::history::render(__scope, state, store)}
 
                     // Calendar pane (CSS toggle) — notes card 4
                     {panes::calendar::render(__scope, state, store)}

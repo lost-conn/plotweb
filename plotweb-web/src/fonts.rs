@@ -67,8 +67,8 @@ pub const APP_FONTS: &[rinch::font::AppFont] = &[
     rinch::font::AppFont::new(include_bytes!("../fonts/SourceSans3.ttf")),
 ];
 
-/// Fonts already loaded globally — skip these when building the dynamic link.
-#[cfg(target_arch = "wasm32")]
+/// Fonts the app loads itself — skipped when building the dynamic link (desktop embeds
+/// them, [`APP_FONTS`]).
 const GLOBAL_FONTS: &[&str] = &["Macondo Swash Caps", "Playwrite DE Grund"];
 
 /// Build a Google Fonts CSS URL for the given font names. Web-only (only the DOM
@@ -85,58 +85,69 @@ pub fn google_fonts_url(fonts: &[&str]) -> String {
     )
 }
 
+/// Every family `all` names, once each, in the order first named (slots h1, h2, h3, body,
+/// quote, code of each settings in turn), leaving out the ones the app loads itself.
+///
+/// A project with several manuscripts (P9c) has a typography per manuscript, and the page
+/// shows any of them (a scene in its manuscript's fonts, the Typography pane for the open
+/// one), so the page loads the union: opening one never unloads what another uses.
+pub fn families(all: &[FontSettings]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for settings in all {
+        for slot in [
+            &settings.h1, &settings.h2, &settings.h3,
+            &settings.body, &settings.quote, &settings.code,
+        ] {
+            if let Some(name) = slot
+                && !name.is_empty()
+                && !GLOBAL_FONTS.contains(&name.as_str())
+                && !out.iter().any(|f| f == name)
+            {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Make the book's Typography fonts available.
 ///
 /// Web: injects a Google Fonts `<link>` into `<head>` (replacing the previous one).
 /// Desktop: there is no DOM, so each family is downloaded as TTF and registered
 /// with rinch's text stack (see [`native`]); text already on screen re-shapes in
 /// it a frame later.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn load_book_fonts(settings: &FontSettings) {
-    for slot in [
-        &settings.h1, &settings.h2, &settings.h3,
-        &settings.body, &settings.quote, &settings.code,
-    ] {
-        if let Some(name) = slot {
-            native::ensure(name);
-        }
+    load_fonts(std::slice::from_ref(settings));
+}
+
+/// Make every family of `all` available ([`families`]): one `<link data-book-fonts>` on
+/// the web, left alone when it already asks for exactly these, replaced when not, removed
+/// when there are none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_fonts(all: &[FontSettings]) {
+    for name in families(all) {
+        native::ensure(&name);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn load_book_fonts(settings: &FontSettings) {
+pub fn load_fonts(all: &[FontSettings]) {
     let document = match web_sys::window().and_then(|w| w.document()) {
         Some(d) => d,
         None => return,
     };
-
-    // Remove previous book-fonts link
-    if let Ok(Some(old)) = document.query_selector("link[data-book-fonts]") {
+    let fonts = families(all);
+    let url = (!fonts.is_empty()).then(|| google_fonts_url(&fonts.iter().map(String::as_str).collect::<Vec<_>>()));
+    let old = document.query_selector("link[data-book-fonts]").ok().flatten();
+    if let Some(old) = &old {
+        if url.is_some() && old.get_attribute("href") == url {
+            return;
+        }
         if let Some(parent) = old.parent_node() {
-            parent.remove_child(&old).ok();
+            parent.remove_child(old).ok();
         }
     }
-
-    // Collect unique fonts that aren't globally loaded
-    let mut fonts: Vec<&str> = Vec::new();
-    let slots: [&Option<String>; 6] = [
-        &settings.h1, &settings.h2, &settings.h3,
-        &settings.body, &settings.quote, &settings.code,
-    ];
-    for slot in &slots {
-        if let Some(name) = slot {
-            let name_str = name.as_str();
-            if !GLOBAL_FONTS.contains(&name_str) && !fonts.contains(&name_str) {
-                fonts.push(name_str);
-            }
-        }
-    }
-
-    if fonts.is_empty() {
-        return;
-    }
-
-    let url = google_fonts_url(&fonts);
+    let Some(url) = url else { return };
     if let Ok(link) = document.create_element("link") {
         link.set_attribute("rel", "stylesheet").ok();
         link.set_attribute("href", &url).ok();
@@ -423,5 +434,25 @@ pub fn load_single_font(family: &str) {
         if let Some(head) = document.head() {
             head.append_child(&link).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    fn fs(body: Option<&str>, h1: Option<&str>) -> FontSettings {
+        FontSettings { body: body.map(Into::into), h1: h1.map(Into::into), ..Default::default() }
+    }
+
+    #[test]
+    fn the_page_loads_every_manuscripts_families_once() {
+        let primary = fs(Some("Lora"), Some("Playfair Display"));
+        let tide = fs(Some("Merriweather"), Some("Lora"));
+        assert_eq!(families(&[primary.clone(), tide.clone()]), ["Playfair Display", "Lora", "Merriweather"]);
+        // Opening Tidewater's pane loads the same set: the primary's stay.
+        assert_eq!(families(&[tide, primary]), ["Lora", "Merriweather", "Playfair Display"]);
+        // The app's own fonts and empty slots are never asked for.
+        assert!(families(&[fs(Some("Macondo Swash Caps"), Some("")), FontSettings::default()]).is_empty());
     }
 }
