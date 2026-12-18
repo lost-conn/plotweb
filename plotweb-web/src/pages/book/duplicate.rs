@@ -19,6 +19,9 @@
 //! (`manuscripts::open_when_live`).
 
 use rinch::prelude::*;
+// The server's answers that leave the sheet's id spent: an id already used for something
+// else, or the copy made under it now in the trash.
+use plotweb_crdt::project::duplicate::{COPY_IN_THE_TRASH, ID_IN_USE};
 
 use crate::binder_model::{self, DupWait};
 use crate::components::sheet::Sheet;
@@ -41,6 +44,8 @@ pub(super) const OFFLINE: &str = "Duplicating needs a connection. Try again when
 /// A request that got no answer: it may have reached the server.
 pub(super) const NO_ANSWER: &str = "The server did not answer, so the copy may have been made: check the binder. \
      Making the copy again is safe; it will not make a second one.";
+/// What the sheet says after a new id was minted for those.
+pub(super) const PRESS_AGAIN: &str = "The copy was not made. Press Make the copy again to make it.";
 const UNCHECKED: &str = "This device's unsent changes could not be checked, so the copy was not made. Try again.";
 const SENDING: &str = "Sending this device's last changes first\u{2026}";
 const COPYING: &str = "Copying\u{2026}";
@@ -199,6 +204,16 @@ fn ask(state: BookState, store: AppStore, root: String, book: String) {
             // No answer: the request may have reached the server (the binder shows it
             // once the project arrives; asking again answers with it).
             Err(e) if e.status == 0 && !e.is_held() => refuse(state, NO_ANSWER),
+            // This id is spent: a new one, so pressing again makes a new copy (a retry of
+            // the same request is still safe, the 200 above covers it).
+            Err(e) if e.status == 409 && e.message == ID_IN_USE => {
+                state.dup_id.set(uuid::Uuid::new_v4().to_string());
+                refuse(state, PRESS_AGAIN);
+            }
+            Err(e) if e.status == 409 && e.message == COPY_IN_THE_TRASH => {
+                state.dup_id.set(uuid::Uuid::new_v4().to_string());
+                refuse(state, "That copy was made and is now in the trash. Press Make the copy again for a new one.");
+            }
             Err(e) => refuse(state, &e.message),
         }
     });

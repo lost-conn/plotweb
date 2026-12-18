@@ -42,6 +42,13 @@ use super::native::{NativeError, edits_as_note, set_note_links};
 pub const NOT_A_MANUSCRIPT: &str = "that is not a manuscript of this project";
 /// The source is a manuscript in the trash: restore it first.
 pub const IN_THE_TRASH: &str = "that manuscript is in the trash; restore it first";
+/// The server's answer when the id a duplicate asked for is already used, other than for
+/// this copy (shared with the client, which then mints a new id).
+pub const ID_IN_USE: &str = "that id is already in use; nothing was copied";
+/// The server's answer when the id a duplicate asked for is this manuscript's copy, made
+/// by an earlier request and since moved to the trash (a 200 would open a manuscript that
+/// is not shown). The client mints a new id.
+pub const COPY_IN_THE_TRASH: &str = "that copy was made and is now in the trash; restore it from there";
 /// The source changed between the plan and the change (the caller holds the project's
 /// lock across both, so only a bug or a hostile document gets here).
 pub const SOURCE_MOVED: &str = "the manuscript changed while it was being copied";

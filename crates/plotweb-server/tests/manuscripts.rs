@@ -1209,7 +1209,7 @@ async fn a_refused_structure_write_leaves_no_bodies() {
     // written and then the tree refuses the root).
     let (status, reply) =
         plotweb_server::routes::manuscripts::duplicate_manuscript(app.state(), &book, "ms2", None, "~x".into()).await;
-    assert!(!status.is_success(), "{status}: {}", reply.0);
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
     assert_eq!(bodies(&app), before, "every body it wrote was removed, owner records too");
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
     assert_eq!(project.tree().manuscripts().len(), 2, "no new root");
@@ -1252,6 +1252,49 @@ async fn asking_again_with_the_same_id_answers_the_copy_already_made() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
     assert_eq!(project.tree().manuscripts().len(), 3);
+}
+
+/// A new body name some document already has (a crash's leftover front matter under
+/// the root's name, say) is refused before anything is written: 409, nothing copied,
+/// the document there untouched. And a copy asked for again once it is in the trash is a
+/// 409 (a 200 would open a manuscript that is not shown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_name_already_taken_or_a_trashed_copy_is_a_conflict() {
+    use plotweb_crdt::project::binder;
+    let (mut app, book) = salt_road_drafts().await;
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::native::apply(p, |p| Ok(p.set_fields(&NodeId::new("ms2"), |r| r.body = Some("node:ms2".into()))?))
+            .unwrap();
+    });
+    write_body(&app, &book, "node:ms2", &paragraph_doc("Epigraph."));
+    plotweb_server::sync::store_put(app.crdt_dir(), "node:draft-z/manifest", b"left behind").unwrap();
+    let docs = |app: &TestApp| {
+        let mut all = plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+        all.extend(plotweb_server::sync::store_list(app.crdt_dir(), "node:").unwrap());
+        all.extend(plotweb_server::sync::store_list(app.crdt_dir(), "_owners/").unwrap());
+        all
+    };
+    let before = docs(&app);
+    let (status, json) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-z" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["error"], json!(plotweb_server::routes::manuscripts::ID_IN_USE));
+    assert_eq!(docs(&app), before, "nothing written, nothing removed");
+    assert_eq!(
+        plotweb_server::sync::store_get(app.crdt_dir(), "node:draft-z/manifest").unwrap().as_deref(),
+        Some(&b"left behind"[..])
+    );
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2, "no new root");
+
+    // A new id makes the copy; trashed, asking again with its id is a conflict.
+    let (status, made) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-t" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::native::apply(p, |p| binder::delete(p, "draft-t")).unwrap();
+    });
+    let (status, json) = duplicate(&mut app, &book, "ms2", json!({ "id": "draft-t" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["error"], json!(plotweb_server::routes::manuscripts::COPY_IN_THE_TRASH));
 }
 
 /// Single-flight per book: a second request while a copy runs is a 409, nothing made.

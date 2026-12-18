@@ -26,9 +26,10 @@
 //! **Idempotent by id.** The client mints the new root's id and sends it (`id`); asked
 //! again with the same id (its first answer was lost), the server answers **200** with
 //! the copy it already made, if that id is a manuscript whose `source` names this one,
-//! and makes nothing. An id already used for anything else is a 409 ([`ID_IN_USE`]), as
-//! is a new body name some document already has (nothing is overwritten). Without an
-//! id the server mints one (each request a new copy).
+//! and makes nothing (409 [`COPY_IN_THE_TRASH`] if that copy has since been trashed). An
+//! id already used for anything else is a 409 ([`ID_IN_USE`]), as is a new body name
+//! some document already has (nothing is overwritten); the client then mints a new id.
+//! Without an id the server mints one (each request a new copy).
 //!
 //! Answers: 201 `{"manuscript": {"id", "title"}, "source": {"manuscript", "at"}}` (200
 //! for the copy already made); 400 for an id that is not one; 404 for a book the user
@@ -42,8 +43,10 @@
 //! The copy's own body writes do not mark the checkpoint debounce (they are not edits),
 //! so the draft's first checkpoint is the baseline recorded here. A crash between the
 //! body writes and the structure change leaves claimed bodies no structure names:
-//! harmless (nothing names or reads them, no surface counts them), and a retry with
-//! the same id answers 409 rather than write over them.
+//! harmless (nothing names or reads them, no surface counts them). A retry with the same
+//! id gets fresh ids for every node, so it collides only on the root's own front matter
+//! (`node:{root}`, when the source root has a body): 409 [`ID_IN_USE`], and the client
+//! asks again with a new id. Otherwise the retry makes the copy and the orphans stay.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -59,14 +62,12 @@ use crate::AppState;
 use crate::auth::AuthSession;
 use crate::routes::verify_book_ownership;
 
-pub use plotweb_crdt::project::duplicate::IN_THE_TRASH;
+pub use plotweb_crdt::project::duplicate::{COPY_IN_THE_TRASH, ID_IN_USE, IN_THE_TRASH};
 
 /// What a duplicate answers while another of the same book is running.
 pub const DUPLICATE_RUNNING: &str = "a copy is already being made in this project; try again in a moment";
 /// What it answers when a body of the source cannot be read or a copy cannot be written.
 pub const NOT_COPIED: &str = "the manuscript could not be copied; nothing was changed";
-/// What it answers when the id asked for is already used, other than for this copy.
-pub const ID_IN_USE: &str = "that id is already in use; nothing was copied";
 
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct DuplicateRequest {
@@ -210,6 +211,9 @@ async fn copy_held(
     // answer lost), or anything else (refused; nothing is written over it).
     if let Some(record) = tree.record(&new_root) {
         return match record.manuscript_source() {
+            Some(made) if made.manuscript.as_str() == source && tree.is_deleted(&new_root) => {
+                Err(reply(StatusCode::CONFLICT, COPY_IN_THE_TRASH))
+            }
             Some(made) if made.manuscript.as_str() == source => Ok(Copy::Already(json!({
                 "manuscript": { "id": new_root, "title": record.title },
                 "source": { "manuscript": source, "at": made.at },

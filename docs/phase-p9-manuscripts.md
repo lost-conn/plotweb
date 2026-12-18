@@ -453,9 +453,11 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
   id**: the client mints the new root's id (`id`) when the sheet opens and sends it with
   every attempt; asked again with an id that is already a manuscript whose `source`
   names this one (the first answer was lost), it answers **200** with that copy and
-  makes nothing. An id used for anything else is **409** (`ID_IN_USE`), as is a new body
-  name some document already has (nothing written over); an id that is not a node id is
-  400; no id, and the server mints one. An unknown `root`,
+  makes nothing, or **409** (`COPY_IN_THE_TRASH`) if that copy has since been trashed.
+  An id used for anything else is **409** (`ID_IN_USE`), as is a new body name some
+  document already has (nothing written over); the client then mints a new id and asks
+  the author to press again. An id that is not a node id is 400; no id, and the server
+  mints one. An unknown `root`,
   or a node that is not a manuscript root, is **404**; a manuscript in the trash is
   **409** (`IN_THE_TRASH`, "restore it first": it exists, so it is not a 404); a book
   without its binder is 409 (`import::NO_NEW_MANUSCRIPT`, as an import as a new
@@ -483,7 +485,10 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
   the draft as an "edit" before its baseline.
 - **A crash** between the body writes and the structure change leaves claimed bodies
   that no structure names. Harmless: nothing names or reads them and no surface counts
-  them; a retry with the same id answers 409 rather than write over them.
+  them. A retry with the same id gets fresh ids for every node, so it collides only on
+  the root's own front matter (`node:{root}`, when the source root has a body): 409
+  `ID_IN_USE`, and the client asks again with a new id. Otherwise the retry makes the
+  copy and the orphans stay.
 - **Body names**: `chapter:{id}` at depth 1, `node:{id}` deeper and for the root's own
   front matter (`node:{root}`); a node with no body gets none.
 - **What is remapped**: a card's POV, setting or cast, a `relative` time's note and an
@@ -522,7 +527,9 @@ source's last copy, or at the end (§3.3: order is creation order, so "at the en
   "reload PlotWeb", or a sign-in wanted), and gives up after 30 s naming what is still
   unsent (`binder_model::dup_wait`, `unsent_names`). A request with no answer (status 0)
   says the copy *may* have been made ("check the binder"); pressing **Make the copy**
-  again sends the same id, so it answers with that copy rather than make another. The work of other manuscripts and notes does not hold it
+  again sends the same id, so it answers with that copy rather than make another. On
+  `ID_IN_USE` or `COPY_IN_THE_TRASH` the sheet mints a new id and says so: pressing
+  again makes a new copy. The work of other manuscripts and notes does not hold it
   up: the server copies only this manuscript. On success it fetches the project
   (`pull_soon`) and the word counts, and opens the draft by `open_when_live`.
 - **The manuscript view** says "Copied from *title* on 16 December 2026"
