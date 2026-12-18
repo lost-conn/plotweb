@@ -49,7 +49,7 @@ export PLOTWEB_CRDT_DIR="${E2E_STATE}/crdt"
 unset PLOTWEB_CUTOVER_BOOKS PLOTWEB_PROJECTS_BOOKS PLOTWEB_BINDER_BOOKS PLOTWEB_F6
 case "${PLOTWEB_E2E_MODE:-}" in
   "")
-    # Makes a second manuscript, which nothing in the UI can yet (tests/legacy-device.ts).
+    # Makes a second manuscript in one step (tests/legacy-device.ts; the UI can too since P9d).
     cargo build -p plotweb-crdt --example legacy_edit
     ;;
   flips)
