@@ -74,8 +74,8 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
         let mut failed: Option<u16> = None;
         let book_opt = match book_result {
             Ok(book) => {
+                // Loaded by the page's effect (every manuscript's, P9c), once the book is set.
                 let fs = book.font_settings.clone().unwrap_or_default();
-                fonts::load_book_fonts(&fs);
                 font_settings.set(fs);
                 // Before the signal that renders the page, not after: the gate is read
                 // from plain state rather than a signal (as the flag always was), so
@@ -281,6 +281,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
         {
             rinch_core::clear_timeout(handle);
         }
+    });
+
+    // The fonts of every manuscript the page can show (P9c): the book's, and each other
+    // manuscript's own, as one set, so neither a scene nor a pane unloads another's.
+    __scope.create_effect(move || {
+        fonts::load_fonts(&open_ms::all_fonts(store));
     });
 
     // Whether anything here can be changed (see the field). Written only when that

@@ -135,6 +135,12 @@ impl HistoryLists {
         super::super::open_ms::query(self.ms.get().as_deref(), sep)
     }
 
+    /// Whether an answer asked for manuscript `asked` still belongs in these lists: the
+    /// pane may have been opened for another meanwhile, whose lists it must not land in.
+    fn still_for(self, asked: &Option<String>) -> bool {
+        self.ms.get() == *asked
+    }
+
     /// Fetch the first page of recent versions of manuscript `ms` (`None`: the only one)
     /// and when history began; the archive collapses again.
     pub fn reload(self, bid: &str, ms: Option<String>) {
@@ -142,14 +148,18 @@ impl HistoryLists {
             self.recent.set(Vec::new());
             self.started.set(None);
         }
-        self.ms.set(ms);
+        self.ms.set(ms.clone());
         let q = self.q('&');
         self.archive.set(Vec::new());
         self.archive_more.set(false);
         self.archive_shown.set(false);
+        let asked = ms.clone();
         api::get::<Vec<CommitInfo>>(
             &format!("/api/books/{bid}/history?archived=false&limit={PAGE}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(list) = result {
                     self.recent_more.set(has_more(list.len()));
                     self.recent.set(list);
@@ -158,6 +168,9 @@ impl HistoryLists {
         );
         let q = self.q('?');
         api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start{q}"), move |result| {
+            if !self.still_for(&ms) {
+                return;
+            }
             if let Ok(start) = result {
                 self.started.set(start.started_at);
             }
@@ -167,9 +180,13 @@ impl HistoryLists {
     fn load_more_recent(self, bid: &str) {
         let offset = self.recent.get().len();
         let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
             &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.recent_more.set(has_more(more.len()));
                     self.recent.update(|list| list.extend(more));
@@ -182,9 +199,13 @@ impl HistoryLists {
         self.archive_shown.set(true);
         let offset = self.archive.get().len();
         let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
             &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.archive_more.set(has_more(more.len()));
                     self.archive.update(|list| list.extend(more));

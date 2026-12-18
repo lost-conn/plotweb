@@ -196,6 +196,11 @@ impl BinderView {
             .or_else(|| self.manuscripts.first().map(|(m, _)| m.clone()))
     }
 
+    /// Whether `id` is a live manuscript's root.
+    pub fn is_manuscript(&self, id: &str) -> bool {
+        self.manuscripts.iter().any(|(m, _)| m == id)
+    }
+
     /// The settings of manuscript `root`.
     pub fn meta_of(&self, root: &str) -> Option<&ManuscriptMeta> {
         self.manuscripts.iter().find(|(m, _)| m == root).map(|(_, meta)| meta)
@@ -259,6 +264,39 @@ pub struct MsHeader {
     pub add_title: String,
     /// The title a section made with it starts with ("New chapter").
     pub new_title: String,
+}
+
+/// A line of the binder's manuscript section (P9c): a later manuscript's header, or a row
+/// (and whether the filter mutes it).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MsLine {
+    Row(BinderRow, bool),
+    Header(MsHeader),
+}
+
+/// The manuscript section's rows, each under its own manuscript's header: the first's
+/// under the section's own (not repeated here), each later one's after its header, which
+/// is there whether or not the filter leaves it any rows, so a row never sits under
+/// another manuscript's **+**.
+pub fn under_headers(headers: &[MsHeader], rows: Vec<(BinderRow, bool)>) -> Vec<MsLine> {
+    let root_of = |row: &BinderRow| match &row.area {
+        Area::Manuscript(root) => Some(root.clone()),
+        _ => None,
+    };
+    let mut rest = rows;
+    let mut out = Vec::new();
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push(MsLine::Header(h.clone()));
+        }
+        let (mine, others): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|(row, _)| root_of(row).as_deref() == Some(h.root.as_str()));
+        out.extend(mine.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
+        rest = others;
+    }
+    // A row in no manuscript a header names (none; never dropped).
+    out.extend(rest.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
+    out
 }
 
 /// Plain words for a recovery reason (§1.2), naming the deleted parent when known.
@@ -1025,11 +1063,12 @@ pub fn move_message(
             Some(format!("Now part of {to}: counted, exported, and in the next beta snapshot.{role}"))
         }
         // From one manuscript into another (P9c, §3.4, Q4): counted there now, and read
-        // by that manuscript's beta readers instead.
+        // by that manuscript's live links instead (a pinned link keeps its frozen copy;
+        // a limited one reads it only if its limit reaches it).
         (true, true) if !moved.restored && moved.from_manuscript != moved.to_manuscript => {
             let (Some(from), Some(to)) = (&moved.from_manuscript, &moved.to_manuscript) else { return None };
             let (from, to) = (manuscript_title(from), manuscript_title(to));
-            Some(format!("Moved to {to}: counted there now. {from}'s beta readers won't see it; {to}'s will."))
+            Some(format!("Moved to {to}: counted there now. Live links to {from} no longer show it; live links to {to} do, up to their limit."))
         }
         _ if moved.restored => Some("Restored.".to_string()),
         _ => None,
@@ -1394,10 +1433,14 @@ mod tests {
         assert_eq!(v.open_manuscript(None).as_deref(), Some(m.as_str()), "none: the primary");
         assert_eq!(v.open_manuscript(Some("gone")).as_deref(), Some(m.as_str()), "unknown: the primary");
         assert_eq!(v.open_manuscript(Some("c1")).as_deref(), Some(m.as_str()), "a chapter is no manuscript");
+        // What may be made the open one ("Set the levels" once passed "").
+        assert!(v.is_manuscript("ms2") && v.is_manuscript(&m));
+        assert!(!v.is_manuscript("") && !v.is_manuscript("c1") && !v.is_manuscript("gone"));
         // Tidewater in the trash: the primary.
         p.delete_subtree(&NodeId::from("ms2")).unwrap();
         let v = build("b", &p);
         assert_eq!(v.open_manuscript(Some("ms2")).as_deref(), Some(m.as_str()));
+        assert!(!v.is_manuscript("ms2"), "a trashed manuscript is not opened");
         // The primary in the trash (Tidewater back): the first live one, Tidewater.
         p.restore(&NodeId::from("ms2")).unwrap();
         p.delete_subtree(&NodeId::from(m.as_str())).unwrap();
@@ -1408,6 +1451,33 @@ mod tests {
         // No manuscript at all: none.
         p.delete_subtree(&NodeId::from("ms2")).unwrap();
         assert_eq!(build("b", &p).open_manuscript(Some("ms2")), None);
+    }
+
+    #[test]
+    fn with_the_filter_on_every_row_stays_under_its_own_manuscripts_header() {
+        let (p, m) = two_manuscripts();
+        let v = build("b", &p);
+        let headers = v.headers();
+        let lines = |keep: &dyn Fn(&BinderRow) -> bool| -> Vec<String> {
+            let rows = v.rows.iter().filter(|r| matches!(r.area, Area::Manuscript(_)) && keep(r)).map(|r| (r.clone(), false)).collect();
+            under_headers(&headers, rows)
+                .into_iter()
+                .map(|l| match l {
+                    MsLine::Header(h) => format!("+{}", h.root),
+                    MsLine::Row(r, _) => r.id,
+                })
+                .collect()
+        };
+        // Nothing of the first matches: Tidewater's rows still come after its own header.
+        assert_eq!(lines(&|r| r.id == "t1" || r.id == "s1"), ["+ms2", "t1", "s1"]);
+        // Nothing of Tidewater matches: its header stays (its + adds to it).
+        assert_eq!(lines(&|r| r.id == "c1"), ["c1", "+ms2"]);
+        // Unfiltered: the first's rows, then Tidewater's header and rows.
+        let all = lines(&|_| true);
+        assert_eq!(all[0], m);
+        let at = all.iter().position(|l| l == "+ms2").unwrap();
+        assert!(all[..at].iter().all(|id| v.manuscript_of.get(id) == Some(&m)), "{all:?}");
+        assert!(all[at + 1..].iter().all(|id| v.manuscript_of.get(id).map(String::as_str) == Some("ms2")), "{all:?}");
     }
 
     #[test]
@@ -1432,14 +1502,14 @@ mod tests {
         };
         assert_eq!(
             move_message(&across, 1980, title).unwrap(),
-            "Moved to Tidewater: counted there now. The Salt Road's beta readers won't see it; Tidewater's will."
+            "Moved to Tidewater: counted there now. Live links to The Salt Road no longer show it; live links to Tidewater do, up to their limit."
         );
         // The real op says so too: Two moved into Tidewater.
         let (mut p, _) = two_manuscripts();
         let moved = apply(&mut p, |p| binder::move_node(p, "c2", "ms2", 0)).unwrap();
         assert_eq!(
             move_message(&moved, 1, title).unwrap(),
-            "Moved to Tidewater: counted there now. The Salt Road's beta readers won't see it; Tidewater's will."
+            "Moved to Tidewater: counted there now. Live links to The Salt Road no longer show it; live links to Tidewater do, up to their limit."
         );
         // Within one manuscript: nothing, as before.
         let within = binder::Moved {

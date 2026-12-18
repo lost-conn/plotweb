@@ -153,6 +153,29 @@ pub fn post<B: Serialize, T: DeserializeOwned + 'static>(
     fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
+/// `POST url` like [`post`], also handing over an error reply's JSON body: a reply that
+/// failed can still say what happened before it did (a restore stopped partway names
+/// what it took back from other manuscripts, P9c).
+pub fn post_keeping_error_body<B: Serialize, T: DeserializeOwned + 'static>(
+    url: &str,
+    body: &B,
+    on_done: impl FnOnce(Result<T, ApiError>, Option<serde_json::Value>) + 'static,
+) {
+    let json = serde_json::to_string(body).unwrap_or_default();
+    let req = ours(Request::post(&full_url(url)))
+        .header("Content-Type", "application/json")
+        .body_str(&json);
+    let url = url.to_string();
+    fetch(req, move |res| {
+        let error_body = res
+            .as_ref()
+            .ok()
+            .filter(|r| r.status >= 400)
+            .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.text()).ok());
+        on_done(parse::<T>(&url, res), error_body)
+    });
+}
+
 /// `PUT url` with a JSON `body`, deserializing the JSON response into `T`.
 pub fn put<B: Serialize, T: DeserializeOwned + 'static>(
     url: &str,

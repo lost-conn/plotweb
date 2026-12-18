@@ -184,7 +184,7 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
         Opens::Manuscript => {
             super::flush::flush_pending_edits(state, store);
             // This manuscript's view (P9c, §5.1): it is the open one now.
-            super::open_ms::open(state, id);
+            super::open_ms::open(state, store, id);
             state.active_pane.set(BookPane::Chapters);
             store.sidebar_open.set(false);
         }
@@ -730,11 +730,7 @@ fn row_key(row: &BinderRow) -> String {
 
 /// What the binder's manuscript section lists: rows, and (P9c, with several manuscripts)
 /// the header of every manuscript after the first, before its rows.
-#[derive(Clone, Debug, PartialEq)]
-enum MsItem {
-    Row(BinderRow, bool),
-    Header(binder_model::MsHeader),
-}
+use binder_model::MsLine as MsItem;
 
 fn ms_item_key(item: &MsItem) -> String {
     match item {
@@ -748,25 +744,12 @@ fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
     store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
 }
 
-/// [`filtered_manuscript`], with each later manuscript's header before its rows.
+/// [`filtered_manuscript`], each manuscript's rows under its own header: the first's under
+/// the section's (above), each later one's after its own, which is shown whether or not
+/// the filter leaves it any rows (so a row never sits under another manuscript's **+**).
 fn filtered_manuscript_with_headers(state: BookState, store: AppStore) -> Vec<MsItem> {
     let headers = store.binder.with(|b| b.as_ref().map(|v| v.headers()).unwrap_or_default());
-    let mut out = Vec::new();
-    let mut at: Option<String> = None;
-    for (row, muted) in filtered_manuscript(state, store) {
-        if let Area::Manuscript(root) = &row.area
-            && at.as_deref() != Some(root.as_str())
-        {
-            if at.is_some()
-                && let Some(h) = headers.iter().find(|h| h.root == *root)
-            {
-                out.push(MsItem::Header(h.clone()));
-            }
-            at = Some(root.clone());
-        }
-        out.push(MsItem::Row(row, muted));
-    }
-    out
+    binder_model::under_headers(&headers, filtered_manuscript(state, store))
 }
 
 fn render_ms_item(__scope: &mut RenderScope, state: BookState, store: AppStore, item: MsItem) -> NodeHandle {
@@ -1152,7 +1135,11 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 }
                 span {
                     class: "binder-banner-act",
-                    onclick: move || open_row(state, store, "", Opens::Manuscript),
+                    // The stack this scene's role came from: its own manuscript's view.
+                    onclick: move || {
+                        let root = super::open_ms::of_active(state, store).unwrap_or_default();
+                        open_row(state, store, &root, Opens::Manuscript)
+                    },
                     "Set the levels"
                 }
             }

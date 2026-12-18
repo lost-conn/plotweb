@@ -235,16 +235,22 @@ where
                         let bid_hist = bid.clone();
                         // Onto the manuscript whose versions these are (P9c).
                         let ms = history.ms.get();
-                        api::post::<_, serde_json::Value>(
+                        api::post_keeping_error_body::<_, serde_json::Value>(
                             &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
-                            move |result| {
+                            move |result, error_body| {
                                 if !state.live() {
                                     return;
                                 }
                                 state.restore_busy.set(false);
                                 if let Err(e) = &result {
                                     state.restore_error.set(Some(restore_error_text(e)));
+                                    // Stopped partway: what it took back from another
+                                    // manuscript was taken all the same (P9b), so it says so.
+                                    if let Some(text) = error_body.as_ref().and_then(taken_back_text) {
+                                        super::binder::toast(state, text, None);
+                                        crate::local_book::pull_soon(&bid_book);
+                                    }
                                     return;
                                 }
                                 show_restore_confirm.set(None);

@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { test, expect, Page, Request } from "@playwright/test";
 import { createBetaLink, createNote, openChapter, openNote, serverNotes, typeInEditor } from "./helpers";
-import { binderBook, chrome, row } from "./binder-helpers";
+import { binderBook, chrome, drag, row } from "./binder-helpers";
 import { asReader, contents, openContents, openPage } from "./reader-helpers";
 import { secondManuscript } from "./legacy-device";
 
@@ -223,6 +223,34 @@ test("a project reopens into the manuscript last opened on this device", async (
   await openChapter(page, "Harbour");
   await page.goto(`/project/${bookId}`);
   await expect(view(page).locator(".chapters-pane-header")).toContainText("The Salt Road", { timeout: 30_000 });
+});
+
+test("\"Set the levels\" opens the stack of the scene's own manuscript", async ({ page }) => {
+  test.setTimeout(240_000);
+  const { bookId, tide } = await twoManuscripts(page);
+  // A chapter from Tidewater's + (its stack is only "Chapter"), dropped into Low water:
+  // deeper than Tidewater's stack goes.
+  await chrome(page);
+  await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add[title^='New']").click();
+  await page.keyboard.press("Escape");
+  await expect(row(page, "New chapter")).toBeVisible();
+  await drag(page, "New chapter", { title: "Low water", frac: 0.5 });
+  await expect
+    .poll(async () => ((await (await page.request.get(`/api/books/${bookId}/sections?manuscript=${tide}`)).json()) as Array<{ title: string }>).length, { timeout: 30_000 })
+    .toBe(2);
+  // Start from the primary's view, then open the scene.
+  await openManuscript(page, "The Salt Road");
+  await chrome(page);
+  await row(page, "New chapter").locator(".brow").click();
+  const banner = page.locator("#banner-beyond-stack");
+  await expect(banner).toBeVisible({ timeout: 30_000 });
+  await banner.locator(".binder-banner-act", { hasText: "Set the levels" }).click();
+  await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater");
+  await expect(page.locator("#level-stack")).toHaveText("Chapter");
+  // And it is remembered as Tidewater, never as "".
+  expect(await page.evaluate((k) => localStorage.getItem(k), `plotweb_open_ms/${bookId}`)).toBe(tide);
+  await page.reload();
+  await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater", { timeout: 30_000 });
 });
 
 test("a build from before P9c is held on a two-manuscript project, not on a one-manuscript one", async ({ page }) => {

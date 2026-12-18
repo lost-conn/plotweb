@@ -195,6 +195,9 @@ pub(super) struct BookState {
     pub font_settings: Signal<FontSettings>,
     /// What the last typography save came to (`panes::calendar::status_text`).
     pub font_status: Signal<Option<String>>,
+    /// The manuscript the Typography pane was opened for (P9c): every change in it is
+    /// written there, never to whichever is open by then (`None`: no binder).
+    pub typography_of: Signal<Option<String>>,
     /// Which font slot's dropdown is currently open ("" = none). Shared across the
     /// six pickers so only one is open at a time.
     pub open_slot: Signal<&'static str>,
@@ -464,6 +467,7 @@ impl BookState {
 
             font_settings: Signal::new(FontSettings::default()),
             font_status: Signal::new(None),
+            typography_of: Signal::new(None),
             open_slot: Signal::new(""),
 
             beta_links: Signal::new(Vec::new()),

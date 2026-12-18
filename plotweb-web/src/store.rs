@@ -235,14 +235,15 @@ impl Route {
                 }
             }
             _ if path.starts_with("/preview/") => {
-                let (id, ms) = match path[9..].split_once('/') {
-                    Some((id, ms)) => (id, Some(ms.to_string()).filter(|m| !m.is_empty() && !m.contains('/'))),
-                    None => (&path[9..], None),
-                };
-                if id.is_empty() {
-                    Route::Dashboard
-                } else {
-                    Route::ReaderPreview(id.to_string(), ms)
+                // `/preview/{book}` or `/preview/{book}/{manuscript}`; anything after the
+                // manuscript is dropped (it previews that manuscript, never quietly the
+                // primary), and a path whose manuscript is empty opens nothing.
+                let mut parts = path[9..].split('/');
+                let id = parts.next().unwrap_or_default();
+                let ms = parts.next();
+                match (id, ms) {
+                    ("", _) | (_, Some("")) => Route::Dashboard,
+                    (id, ms) => Route::ReaderPreview(id.to_string(), ms.map(str::to_string)),
                 }
             }
             _ => Route::Dashboard,
@@ -274,5 +275,8 @@ mod route_paths {
         assert_eq!(Route::ReaderPreview(id.into(), Some("ms2".into())).to_path(), format!("/preview/{id}/ms2"));
         assert_eq!(Route::from_path(&format!("/preview/{id}/ms2")), Route::ReaderPreview(id.into(), Some("ms2".into())));
         assert_eq!(Route::from_path(&format!("/preview/{id}/")), Route::ReaderPreview(id.into(), None));
+        // More after the manuscript: that manuscript still, never the primary.
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2/extra")), Route::ReaderPreview(id.into(), Some("ms2".into())));
+        assert_eq!(Route::from_path(&format!("/preview/{id}//extra")), Route::Dashboard);
     }
 }

@@ -1042,50 +1042,73 @@ pub(in crate::pages::book) fn render(
 
             // Tier 2 — the destructive confirm. A whole-book replace touches
             // chapters the author is not looking at, so it says how many before
-            // it does.
+            // it does. Its title is fixed as it renders, so there is one for a
+            // project with several manuscripts and one for one manuscript (P9c),
+            // and a second manuscript arriving mid-session switches between them.
             Dialog {
-                opened_fn: move || find_confirm.get(),
+                opened_fn: move || find_confirm.get() && several(),
                 onclose: move || find_confirm.set(false),
-                // Rendered as the panel opens; with several manuscripts the body says
-                // which (the scope can change while the panel is open).
-                title: if several() { "Replace all?" } else { "Replace all in book?" },
+                title: "Replace all?",
                 danger: true,
                 confirm_label: "Replace all",
                 onconfirm: move || {
                     find_confirm.set(false);
                     replace_all_in_book(state, store);
                 },
+                {confirm_body(__scope, state, store)}
+            }
+            Dialog {
+                opened_fn: move || find_confirm.get() && !several(),
+                onclose: move || find_confirm.set(false),
+                title: "Replace all in book?",
+                danger: true,
+                confirm_label: "Replace all",
+                onconfirm: move || {
+                    find_confirm.set(false);
+                    replace_all_in_book(state, store);
+                },
+                {confirm_body(__scope, state, store)}
+            }
+        }
+    }
+}
 
-                div {
-                    {move || {
-                        let hits = total_hits(state);
-                        let chapters = find_results.get().iter().filter(|g| !g.hits.is_empty()).count();
-                        let replacement = find_replace.get();
-                        let with = if replacement.is_empty() {
-                            "delete them".to_string()
-                        } else {
-                            format!("replace them with \"{replacement}\"")
-                        };
-                        // Where, once there are several manuscripts (P9c).
-                        let where_ = match scope(state, store) {
-                            Scope::Manuscript => {
-                                let root = super::super::open_ms::current(state, store).unwrap_or_default();
-                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
-                                format!(" of {title}")
-                            }
-                            Scope::All if several() => " across every manuscript".to_string(),
-                            _ => String::new(),
-                        };
-                        format!(
-                            "{hits} {} in {chapters} {}{where_} — {with}.",
-                            if hits == 1 { "match" } else { "matches" },
-                            if chapters == 1 { "chapter" } else { "chapters" },
-                        )
-                    }}
-                }
-                span { class: "pw-dialog-warning",
-                    "Each chapter is opened and saved as it goes. One undo per chapter."
-                }
+/// What the Replace-all confirm says: how many, where (once there are several
+/// manuscripts, P9c) and with what.
+fn confirm_body(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let BookState { find_results, find_replace, .. } = state;
+    let several = move || store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+    rsx! {
+        div {
+            div {
+                {move || {
+                    let hits = total_hits(state);
+                    let chapters = find_results.get().iter().filter(|g| !g.hits.is_empty()).count();
+                    let replacement = find_replace.get();
+                    let with = if replacement.is_empty() {
+                        "delete them".to_string()
+                    } else {
+                        format!("replace them with \"{replacement}\"")
+                    };
+                    // Where, once there are several manuscripts (P9c).
+                    let where_ = match scope(state, store) {
+                        Scope::Manuscript => {
+                            let root = super::super::open_ms::current(state, store).unwrap_or_default();
+                            let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                            format!(" of {title}")
+                        }
+                        Scope::All if several() => " across every manuscript".to_string(),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "{hits} {} in {chapters} {}{where_} — {with}.",
+                        if hits == 1 { "match" } else { "matches" },
+                        if chapters == 1 { "chapter" } else { "chapters" },
+                    )
+                }}
+            }
+            span { class: "pw-dialog-warning",
+                "Each chapter is opened and saved as it goes. One undo per chapter."
             }
         }
     }

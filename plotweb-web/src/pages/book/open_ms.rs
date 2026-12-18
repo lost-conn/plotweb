@@ -14,6 +14,7 @@
 
 use crate::store::AppStore;
 
+use super::BookPane;
 use super::state::BookState;
 
 /// The open manuscript's root, resolved (`None` without a binder or a manuscript).
@@ -52,9 +53,12 @@ pub(in crate::pages::book) fn is_open(state: BookState, store: AppStore, root: &
     current(state, store).as_deref() == Some(root)
 }
 
-/// Make manuscript `root` the open one, and remember it on this device.
-pub(in crate::pages::book) fn open(state: BookState, root: &str) {
-    if state.manuscript.get().as_deref() != Some(root) {
+/// Make manuscript `root` the open one, and remember it on this device. Anything that is
+/// not a live manuscript's root (an empty id, a node, a trashed manuscript) is ignored:
+/// the open manuscript, and what this device remembers, stay as they were.
+pub(in crate::pages::book) fn open(state: BookState, store: AppStore, root: &str) {
+    let known = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(root)));
+    if known && state.manuscript.get().as_deref() != Some(root) {
         state.manuscript.set(Some(root.to_string()));
         remember(&state.bid_signal.get(), root);
     }
@@ -65,7 +69,7 @@ pub(in crate::pages::book) fn open(state: BookState, root: &str) {
 pub(in crate::pages::book) fn follow(state: BookState, store: AppStore, id: &str) {
     let root = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(id).cloned()));
     if let Some(root) = root {
-        open(state, &root);
+        open(state, store, &root);
     }
 }
 
@@ -88,10 +92,34 @@ pub(in crate::pages::book) fn fonts_of(store: AppStore, root: Option<&str>) -> p
     json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
+/// The typography of every live manuscript, the primary's first (the book's alone with
+/// one manuscript, or no binder): what the page loads ([`crate::fonts::families`]), so a
+/// scene shows in its manuscript's fonts and no pane unloads another's.
+pub(in crate::pages::book) fn all_fonts(store: AppStore) -> Vec<plotweb_common::FontSettings> {
+    let mut all = vec![fonts_of(store, None)];
+    let others: Vec<String> = store.binder.with(|b| {
+        b.as_ref()
+            .filter(|v| v.several())
+            .map(|v| v.manuscripts.iter().map(|(m, _)| m.clone()).filter(|m| v.primary.as_ref() != Some(m)).collect())
+            .unwrap_or_default()
+    });
+    all.extend(others.iter().map(|m| fonts_of(store, Some(m))));
+    all
+}
+
+/// The manuscript the open scene is in, else the open manuscript: where "Set the levels"
+/// takes the author (the stack that scene's role came from).
+pub(in crate::pages::book) fn of_active(state: BookState, store: AppStore) -> Option<String> {
+    let BookPane::Editor(id) = state.active_pane.get() else { return current(state, store) };
+    store
+        .binder
+        .with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(&id).cloned()))
+        .or_else(|| current(state, store))
+}
+
 /// The manuscript whose typography the page shows (§5.2): the one the open scene is in,
 /// the primary's for a note, else the open manuscript.
 pub(in crate::pages::book) fn fonts_root(state: BookState, store: AppStore) -> Option<String> {
-    use super::BookPane;
     match state.active_pane.get() {
         BookPane::Editor(id) => store
             .binder
@@ -102,11 +130,16 @@ pub(in crate::pages::book) fn fonts_root(state: BookState, store: AppStore) -> O
     }
 }
 
-/// The manuscript a typography write names: the open one, unless it is the primary
+/// The manuscript a typography write for `root` names: `root`, unless it is the primary
 /// (then none, the edit as it always was).
-pub(in crate::pages::book) fn fonts_target(state: BookState, store: AppStore) -> Option<String> {
-    let root = current(state, store);
-    if is_primary(store, root.as_deref()) { None } else { root }
+pub(in crate::pages::book) fn fonts_target(store: AppStore, root: Option<&str>) -> Option<String> {
+    if is_primary(store, root) { None } else { root.map(str::to_string) }
+}
+
+/// Whether `root` has stopped being a live manuscript (trashed on another device, say)
+/// while something still holds it. `None` (no binder) never has.
+pub(in crate::pages::book) fn gone(store: AppStore, root: Option<&str>) -> bool {
+    root.is_some_and(|r| store.binder.with(|b| b.as_ref().is_some_and(|v| !v.is_manuscript(r))))
 }
 
 /// The key the open manuscript of `book` is remembered under.

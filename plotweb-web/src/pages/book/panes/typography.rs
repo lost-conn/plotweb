@@ -80,8 +80,19 @@ fn filtered_fonts(category: &str, query: &str) -> Vec<fonts::FontInfo> {
 /// project.
 pub(super) fn save_font_settings(fs: FontSettings, state: BookState, store: AppStore) {
     let BookState { font_settings, bid_signal, font_status, .. } = state;
-    let target = super::super::open_ms::fonts_target(state, store);
-    fonts::load_book_fonts(&fs);
+    // The manuscript the pane was opened for, never whichever is open by now; one that is
+    // no longer live (trashed elsewhere meanwhile) takes nothing, and nothing goes to
+    // another in its place.
+    let root = state.typography_of.get();
+    if super::super::open_ms::gone(store, root.as_deref()) {
+        font_status.set(Some(MANUSCRIPT_GONE.to_string()));
+        return;
+    }
+    let target = super::super::open_ms::fonts_target(store, root.as_deref());
+    // This choice with every manuscript's (P9c): never unloading another's.
+    let mut all = super::super::open_ms::all_fonts(store);
+    all.push(fs.clone());
+    fonts::load_fonts(&all);
     font_settings.set(fs.clone());
     let made = crate::local_project::set_font_settings(&bid_signal.get(), &fs, target.as_deref());
     if target.is_none() {
@@ -94,11 +105,21 @@ pub(super) fn save_font_settings(fs: FontSettings, state: BookState, store: AppS
     font_status.set(super::calendar::native_status(made));
 }
 
-/// Show the open manuscript's typography in the pane (P9c), as it opens.
+/// What a change says when the manuscript the pane was opened for has left the project.
+pub(in crate::pages::book) const MANUSCRIPT_GONE: &str =
+    "Not saved: this manuscript is no longer in the project. Open Typography again from the one you want.";
+
+/// Show the open manuscript's typography in the pane (P9c), as it opens: the pane is
+/// that manuscript's until it is opened again.
 pub(in crate::pages::book) fn show_open_manuscripts(state: BookState, store: AppStore) {
     let root = super::super::open_ms::current(state, store);
+    state.typography_of.set(root.clone());
+    if state.font_status.get().as_deref() == Some(MANUSCRIPT_GONE) {
+        state.font_status.set(None);
+    }
     let fs = super::super::open_ms::fonts_of(store, root.as_deref());
-    fonts::load_book_fonts(&fs);
+    // Every manuscript's stay loaded (the page's set, P9c).
+    fonts::load_fonts(&super::super::open_ms::all_fonts(store));
     state.font_settings.set(fs);
 }
 
@@ -236,7 +257,7 @@ pub(in crate::pages::book) fn render(
                     div { class: "typography-of", id: "typography-of",
                         Text { size: "sm", color: "dimmed",
                             {move || {
-                                let root = super::super::open_ms::current(state, store).unwrap_or_default();
+                                let root = state.typography_of.get().unwrap_or_default();
                                 let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
                                 format!("The typography of {title}.")
                             }}

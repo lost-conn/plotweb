@@ -2807,13 +2807,25 @@ fn all_sections_once(book_id: &str, store: AppStore) {
     if ALL_SECTIONS.with(|a| a.borrow().as_deref() == Some(book_id)) {
         return;
     }
+    // Asked for (or being asked for): a rebuild meanwhile does not ask again.
     ALL_SECTIONS.with(|a| *a.borrow_mut() = Some(book_id.to_string()));
-    let bid = book_id.to_string();
-    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/sections?manuscript=all"), move |r| {
-        if let Ok(sections) = r
-            && store.current_book.get().is_some_and(|b| b.id == bid)
-        {
-            add_rest_sections(&bid, sections);
+    fetch_all_sections(book_id.to_string(), store, crate::open_page::current(), 0);
+}
+
+/// Every manuscript's sections, for page `page` of book `bid`; a failure that may pass is
+/// asked for again while the page is open ([`crate::open_page::retry`]), and one that will
+/// not (an older server) is left: Find then reads what the page loaded.
+fn fetch_all_sections(bid: String, store: AppStore, page: u64, tries: u32) {
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{bid}/sections?manuscript=all"), move |r| {
+        if !crate::open_page::is_current(page) || !store.current_book.get().is_some_and(|b| b.id == bid) {
+            return;
+        }
+        match r {
+            Ok(sections) => add_rest_sections(&bid, sections),
+            Err(e) if crate::open_page::may_pass(e.status) => {
+                crate::open_page::retry(page, tries, move || fetch_all_sections(bid, store, page, tries + 1));
+            }
+            Err(e) => log::warn!("every manuscript's sections of {bid}: {} {}", e.status, e.message),
         }
     });
 }

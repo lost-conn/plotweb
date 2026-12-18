@@ -458,7 +458,21 @@ unchanged; the parity tests (§7) pin it.
   restore) and says "Versions of *title*"; a restore re-reads every manuscript's sections
   and shows P9b's `taken_back` as a toast ("Also took back …").
 - The open manuscript is remembered under `plotweb_open_ms/{book}` (localStorage on web;
-  the local store on desktop, read asynchronously as the page opens).
+  the local store on desktop, read asynchronously as the page opens). The key is per
+  project, not per account (two accounts on one device share where each project reopens).
+  Only a live manuscript's root is ever made the open one (`open_ms::open` ignores an
+  empty id, a node or a trashed manuscript); "Set the levels" opens the stack of the
+  manuscript the open scene is in.
+- Review round 1: the page loads **every** manuscript's fonts as one set
+  (`fonts::families`, `open_ms::all_fonts`), so a scene shows in its manuscript's fonts
+  and opening Typography never unloads another's; the Typography pane writes to the
+  manuscript it was opened for (`typography_of`) and refuses, with a notice, once that one
+  is no longer live; History drops an answer for a manuscript it no longer shows; a
+  restore stopped partway still shows its `taken_back`; the cross-manuscript move toast
+  says "Live links to *The Salt Road* no longer show it; live links to *Tidewater* do, up
+  to their limit" (a pinned link keeps its copy); with the binder filter on, every
+  manuscript's rows stay under its own header, which stays when nothing in it matches;
+  `/preview/{book}/{ms}/…` previews `{ms}`.
 
 ---
 
