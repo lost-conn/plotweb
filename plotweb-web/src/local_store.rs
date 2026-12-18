@@ -778,8 +778,15 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         let Stored::Whole(stored) = store.load_whole().await? else {
             return Ok(None);
         };
+        // This tab's copy, unless it holds nothing the stored one lacks (read strictly,
+        // kept on any doubt: [`body_adds_nothing`]).
         if let Some(ours) = handle.collab_snapshot() {
-            preserve_local_bytes_in(&store.backend, doc_id, &ours).await?;
+            let ours = PersistedDoc { snapshot: ours, deltas: Vec::new() };
+            if body_adds_nothing(&ours, &stored, body_unsent(doc_id).await) {
+                log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept");
+            } else {
+                preserve_local_bytes_in(&store.backend, doc_id, &ours.snapshot).await?;
+            }
         }
         let sink = OutboundSink::new(store.clone());
         let out = sink.clone();
@@ -799,7 +806,7 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
     })
     .await?;
     let Some(sink) = adopted else { return Ok(()) };
-    log::warn!("local-first: {doc_id}: another tab replaced this document; kept this tab's copy and took it");
+    log::warn!("local-first: {doc_id}: another tab replaced this document; took it");
     register_body_session(BodySession {
         doc_id: doc_id.to_string(),
         book_id,
@@ -1544,28 +1551,69 @@ async fn preserve_local_copy_unlocked(backend: &Rc<dyn Store>, doc_id: &str) -> 
     keep_stored_copy(backend, doc_id, &doc).await
 }
 
-/// [`preserve_local_copy_in`] for a body the server's `canonical` copy is about to replace:
-/// nothing is kept when the stored copy holds nothing that copy lacks ([`body_adds_nothing`]).
-async fn preserve_body_beside_in(
+/// What [`keep_beside`] did with this device's copies of a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptBeside {
+    /// At least one copy was kept as a rescued copy.
+    Kept,
+    /// There was a copy, and it held nothing the server's lacks: nothing kept.
+    NothingNew,
+    /// There was no copy to keep.
+    NoCopy,
+}
+
+/// Keep this device's copies of body `doc_id`, the stored one and the editor's (`live`,
+/// unless the stored one holds all of it: a keystroke whose delta is still on its way is
+/// only there), before the server's `canonical` copy takes their place. A copy is kept
+/// only if it holds something the server's lacks ([`body_adds_nothing`]); `unsent` is
+/// whether the body carries an edit the server has not confirmed. A kept copy logs itself;
+/// the caller says when a copy was left out ([`KeptBeside::NothingNew`]).
+pub(crate) async fn keep_beside(
     backend: &Rc<dyn Store>,
     doc_id: &str,
+    live: Option<Vec<u8>>,
     canonical: &[u8],
-) -> StorageResult<bool> {
-    rescue_locked(doc_id, async {
-        let store = DocStore::with_backend(backend.clone(), doc_id);
-        let Some(doc) = store.load().await? else {
-            return Ok(false);
-        };
-        if body_adds_nothing(&doc, canonical) {
-            log::info!(
-                "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
-                 replaced without keeping it"
-            );
-            return Ok(false);
+    unsent: bool,
+) -> StorageResult<KeptBeside> {
+    let canonical = PersistedDoc { snapshot: canonical.to_vec(), deltas: Vec::new() };
+    let mut kept = false;
+    let mut nothing_new = false;
+    let stored = rescue_locked(doc_id, async {
+        let stored = DocStore::with_backend(backend.clone(), doc_id).load().await?;
+        if let Some(doc) = &stored {
+            if body_adds_nothing(doc, &canonical, unsent) {
+                nothing_new = true;
+            } else {
+                kept |= keep_stored_copy(backend, doc_id, doc).await?;
+            }
         }
-        keep_stored_copy(backend, doc_id, &doc).await
+        Ok::<_, rinch_storage::StorageError>(stored)
     })
-    .await
+    .await?;
+    if let Some(live) = live {
+        let live = PersistedDoc { snapshot: live, deltas: Vec::new() };
+        let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true));
+        if !held {
+            if body_adds_nothing(&live, &canonical, unsent) {
+                nothing_new = true;
+            } else {
+                kept |= preserve_local_bytes_in(backend, doc_id, &live.snapshot).await?;
+            }
+        }
+    }
+    Ok(if kept {
+        KeptBeside::Kept
+    } else if nothing_new {
+        KeptBeside::NothingNew
+    } else {
+        KeptBeside::NoCopy
+    })
+}
+
+/// Whether body `doc_id` carries an edit the server has not confirmed, this session's or
+/// one stored from an earlier one. An unreadable marker counts as one.
+async fn body_unsent(doc_id: &str) -> bool {
+    crate::sync::label_has_unsent(doc_id) || is_unsent(doc_id).await.unwrap_or(true)
 }
 
 /// Write `doc`, the stored generation of `doc_id`, into the next rescue slot.
@@ -1588,30 +1636,39 @@ async fn keep_stored_copy(backend: &Rc<dyn Store>, doc_id: &str, doc: &Persisted
     Ok(true)
 }
 
-/// Whether this device's copy of a body (`ours`, as stored) holds nothing that the server's
+/// Whether this device's copy of a body (`ours`) holds nothing that the server's
 /// `canonical` copy lacks, judged by content, as [`adds_nothing`] is for the structure
-/// documents: it has no content at all (empty paragraphs only), or it reads back as exactly
-/// the same document, marks included.
+/// documents: it reads back exactly as the server's (marks included), or it has no content
+/// at all (empty paragraphs only) and carries no unsent edit (`unsent`: an author who
+/// deleted everything here wrote something).
 ///
 /// A device that opens a body it has never held seeds its editor from the server's text
 /// (REST) as a document of its own, which shares no history with the server's, so the first
 /// exchange is answered 409 and the server's copy is installed in its place. A copy that was
 /// only opened, never written, is the server's own text (or nothing): keeping it would
-/// announce "work that never reached the server" that is not there. Anything else (an edit,
-/// a paragraph the server lacks, a change of mark, a copy that does not read back) is kept:
-/// the test errs towards keeping.
-pub(crate) fn body_adds_nothing(ours: &PersistedDoc, canonical: &[u8]) -> bool {
-    let Some(ours) = project_rescue(ours).and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-    else {
+/// announce "work that never reached the server" that is not there.
+///
+/// Both copies are read strictly ([`read_body_strictly`]): a piece that does not decode or
+/// apply, or one waiting on a missing dependency, means the copy does not read back, and it
+/// is kept. Anything else that differs (an edit, a paragraph the server lacks, a change of
+/// mark) is kept too: the test errs towards keeping.
+pub(crate) fn body_adds_nothing(ours: &PersistedDoc, canonical: &PersistedDoc, unsent: bool) -> bool {
+    let Some(ours) = read_body_strictly(ours) else {
         return false;
     };
-    if !has_content(&ours) {
+    if !unsent && !has_content(&ours) {
         return true;
     }
-    let theirs = PersistedDoc { snapshot: canonical.to_vec(), deltas: Vec::new() };
-    project_rescue(&theirs)
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .is_some_and(|theirs| theirs == ours)
+    read_body_strictly(canonical).is_some_and(|theirs| theirs == ours)
+}
+
+/// A body (snapshot and deltas) as its `DocNode` JSON, or `None` unless every piece reads:
+/// unlike [`project_rescue`], which hands back the text up to the first piece that does not
+/// integrate, nothing is skipped.
+fn read_body_strictly(doc: &PersistedDoc) -> Option<serde_json::Value> {
+    let whole = crate::sync::body_whole(doc)?;
+    let json = project_rescue(&PersistedDoc { snapshot: whole, deltas: Vec::new() })?;
+    serde_json::from_str(&json).ok()
 }
 
 /// Whether a projected body (`DocNode` JSON) holds anything but empty paragraphs: text
@@ -1948,10 +2005,15 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
             s.sink.store.clone(),
         )
     }) else {
-        // Not open here: kept (unless it holds nothing the server's lacks), as before.
+        // Not open here: kept (unless it holds nothing the server's lacks), as before, and
+        // not replaced.
         let backend = backend().await?;
-        if preserve_body_beside_in(&backend, doc_id, bytes).await? {
-            announce_rescues().await;
+        match keep_beside(&backend, doc_id, None, bytes, body_unsent(doc_id).await).await? {
+            KeptBeside::Kept => announce_rescues().await,
+            KeptBeside::NothingNew => log::info!(
+                "local-first: {doc_id}: this device's copy holds nothing the server's lacks; not kept"
+            ),
+            KeptBeside::NoCopy => {}
         }
         return Ok(false);
     };
@@ -1961,20 +2023,19 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
     // holding this body adopts the server's copy at its next write rather than merging
     // its own (unrelated) one into it.
     let sink = OutboundSink::new(store.clone());
+    let unsent = body_unsent(doc_id).await;
     let installed = crate::doc_lock::locked(doc_id, async {
-        let stored = store.load().await?;
-        // Neither copy is kept when it holds nothing the server's lacks: a body this
-        // device only opened (seeded from the server's own text) is not unsent work.
-        let mut kept = preserve_body_beside_in(&store.backend, doc_id, bytes).await?;
-        // The editor's own copy too, unless the stored one holds it all: a keystroke not
-        // yet stored (its delta still on its way) is only there.
-        if let Some(live) = handle.collab_snapshot() {
-            let live = PersistedDoc { snapshot: live, deltas: Vec::new() };
-            let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true));
-            if !held && !body_adds_nothing(&live, bytes) {
-                kept |= preserve_local_bytes_in(&store.backend, doc_id, &live.snapshot).await?;
-            }
+        // The stored copy and the editor's, each only if it holds something the server's
+        // lacks: a body this device only opened (seeded from the server's own text) is not
+        // unsent work.
+        let kept = keep_beside(&store.backend, doc_id, handle.collab_snapshot(), bytes, unsent).await?;
+        if kept == KeptBeside::NothingNew {
+            log::info!(
+                "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
+                 replaced without keeping it"
+            );
         }
+        let kept = kept == KeptBeside::Kept;
         let out = sink.clone();
         if handle
             .start_collaboration_guest(bytes, move |delta| out.record(delta))
@@ -3253,66 +3314,201 @@ mod tests {
         );
     }
 
+    /// Fixtures for the body-rescue tests: documents built as the editor builds them.
+    struct Bodies {
+        schema: Rc<Schema>,
+    }
+
+    impl Bodies {
+        fn new() -> Self {
+            Bodies { schema: Rc::new(Schema::starter_kit()) }
+        }
+        fn doc(&self, blocks: &str) -> rinch_editor_core::Node {
+            node_from_json(&self.schema, &format!(r#"{{"type":"doc","content":[{blocks}]}}"#))
+        }
+        fn para(&self, text: &str) -> rinch_editor_core::Node {
+            self.doc(&format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"{text}"}}]}}"#))
+        }
+        fn session(&self, node: &rinch_editor_core::Node) -> CollabSession {
+            let state = EditorState::create(self.schema.clone(), node.clone(), rinch_editor_core::default_plugins());
+            CollabSession::new(&state).expect("project")
+        }
+        /// A document of its own holding `node` (what an editor seeded with it hosts).
+        fn hosted(&self, node: &rinch_editor_core::Node) -> Vec<u8> {
+            self.session(node).snapshot()
+        }
+        /// `snapshot` after the edit `from` → `to`, whole.
+        fn edited(&self, snapshot: &[u8], from: &rinch_editor_core::Node, to: &rinch_editor_core::Node) -> Vec<u8> {
+            let mut session = CollabSession::from_bytes(snapshot).expect("loads");
+            session.record_local(&self.schema, from, to).expect("edit");
+            session.snapshot()
+        }
+        /// What an editor seeded from the server's text (REST) hosts: the same content, a
+        /// document of its own.
+        fn seeded_from(&self, canonical: &[u8]) -> (Vec<u8>, rinch_editor_core::Node) {
+            let served: DocNode = serde_json::from_str(&project_rescue(&whole(canonical.to_vec())).unwrap()).unwrap();
+            let node = self.schema.node_from_doc(&served).unwrap();
+            (self.hosted(&node), node)
+        }
+        /// The server's copy, written on another device.
+        fn canonical(&self) -> Vec<u8> {
+            self.edited(
+                &self.hosted(&self.para("Written on device A.")),
+                &self.para("Written on device A."),
+                &self.para("Written on device A. And more."),
+            )
+        }
+    }
+
+    fn whole(snapshot: Vec<u8>) -> PersistedDoc {
+        PersistedDoc { snapshot, deltas: Vec::new() }
+    }
+
+    /// What `later` (a whole document) holds that `earlier` (one too) does not, as a delta.
+    fn delta_between(earlier: &[u8], later: &[u8]) -> Vec<u8> {
+        use yrs::updates::decoder::Decode;
+        use yrs::{ReadTxn, Transact};
+        let load = |bytes: &[u8]| {
+            let doc = yrs::Doc::new();
+            doc.transact_mut().apply_update(yrs::Update::decode_v1(bytes).unwrap()).unwrap();
+            doc
+        };
+        let before = load(earlier).transact().state_vector();
+        load(later).transact().encode_diff_v1(&before)
+    }
+
     /// A body this device only opened is seeded from the server's own text as a document
     /// of its own, so the server answers its first exchange 409 and its copy is installed
     /// in ours' place. Ours then holds nothing the server's lacks, and is not kept: the
     /// banner would announce "work that never reached the server" that is not there (seen
-    /// on a fresh desktop). An empty copy holds nothing either. Anything the author wrote,
-    /// a mark included, is kept, and so is a copy that does not read back.
+    /// on a fresh desktop). An empty copy holds nothing either, unless an edit made it so.
+    /// Anything the author wrote, a mark included, is kept, and so is a copy that does not
+    /// read back.
     #[test]
     fn a_body_only_opened_here_is_replaced_without_keeping_it() {
-        let schema = Rc::new(Schema::starter_kit());
-        let doc = |json: &str| node_from_json(&schema, &format!(r#"{{"type":"doc","content":[{json}]}}"#));
-        let para = |text: &str| doc(&format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"{text}"}}]}}"#));
-        let session_of = |node: &rinch_editor_core::Node| {
-            let state = EditorState::create(schema.clone(), node.clone(), rinch_editor_core::default_plugins());
-            CollabSession::new(&state).expect("project")
-        };
-        let whole = |snapshot: Vec<u8>| PersistedDoc { snapshot, deltas: Vec::new() };
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let server = whole(canonical.clone());
+        let (ours, seeded_node) = b.seeded_from(&canonical);
+        assert!(body_adds_nothing(&whole(ours.clone()), &server, false), "only opened: nothing to keep");
 
-        // The server's copy, written on another device: a seed and then an edit.
-        let mut written = session_of(&para("Written on device A."));
-        written
-            .record_local(&schema, &para("Written on device A."), &para("Written on device A. And more."))
-            .expect("edit");
-        let canonical = written.snapshot();
-
-        // This device seeds its editor from what REST serves (the server's text) and hosts
-        // a document of its own: unrelated to the server's, the same content.
-        let served: DocNode = serde_json::from_str(&project_rescue(&whole(canonical.clone())).unwrap()).unwrap();
-        let seeded_node = schema.node_from_doc(&served).unwrap();
-        let mut seeded = session_of(&seeded_node);
-        let ours = seeded.snapshot();
-        assert!(body_adds_nothing(&whole(ours.clone()), &canonical), "only opened: nothing to keep");
-
-        // Nothing at all (a body with no text yet), whatever the server holds.
-        let empty = session_of(&doc(r#"{"type":"paragraph"}"#)).snapshot();
-        assert!(body_adds_nothing(&whole(empty), &canonical), "an empty copy holds nothing");
+        // Nothing at all (a body with no text yet), whatever the server holds: unless the
+        // author emptied it here (an unsent edit), which is kept.
+        let empty = b.hosted(&b.doc(r#"{"type":"paragraph"}"#));
+        assert!(body_adds_nothing(&whole(empty.clone()), &server, false), "an empty copy holds nothing");
+        assert!(!body_adds_nothing(&whole(empty), &server, true), "emptied here: kept");
+        // The same text with an unsent edit (typed and undone) still holds nothing new.
+        assert!(body_adds_nothing(&whole(ours.clone()), &server, true));
 
         // A sentence typed here is kept, and so is a mark.
-        seeded
-            .record_local(&schema, &seeded_node, &para("Written on device A. And more. Only here."))
-            .expect("edit");
-        let edited = seeded.snapshot();
-        assert!(!body_adds_nothing(&whole(edited.clone()), &canonical), "written here: kept");
-        let bold = doc(
+        let typed = b.edited(&ours, &seeded_node, &b.para("Written on device A. And more. Only here."));
+        assert!(!body_adds_nothing(&whole(typed), &server, false), "written here: kept");
+        let bold = b.doc(
             r#"{"type":"paragraph","content":[{"type":"text","text":"Written on device A. And more.","marks":[{"type":"bold"}]}]}"#,
         );
-        assert!(!body_adds_nothing(&whole(session_of(&bold).snapshot()), &canonical), "a mark: kept");
+        assert!(!body_adds_nothing(&whole(b.hosted(&bold)), &server, false), "a mark: kept");
 
         // So is a copy that does not read back.
-        assert!(!body_adds_nothing(&whole(b"not a document".to_vec()), &canonical));
+        assert!(!body_adds_nothing(&whole(b"not a document".to_vec()), &server, false));
+    }
 
-        // Through the store: nothing kept for the copy only opened, the edited one kept.
+    /// The decision reads every piece of the stored copy or keeps it: a delta that does not
+    /// decode, or one waiting on a delta that is not there, must not hide the deltas after it
+    /// (review round 1: a replay that stopped at the first bad piece read back as the
+    /// server's text, and the typed sentence after it was dropped).
+    #[test]
+    fn a_copy_that_does_not_read_back_whole_is_kept() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let server = whole(canonical.clone());
+        let now = b.para("Written on device A. And more.");
+        let first = b.edited(&canonical, &now, &b.para("Written on device A. And more. Typed here."));
+        let second = b.edited(
+            &first,
+            &b.para("Written on device A. And more. Typed here."),
+            &b.para("Written on device A. And more. Typed here. Then this."),
+        );
+        let typed = delta_between(&canonical, &first);
+        let then = delta_between(&first, &second);
+
+        // Read whole, the copy is the server's plus the typed sentence: kept.
+        let fine = PersistedDoc { snapshot: canonical.clone(), deltas: vec![typed.clone()] };
+        assert!(!body_adds_nothing(&fine, &server, false));
+        // An undecodable delta before it: kept all the same.
+        let garbled = PersistedDoc { snapshot: canonical.clone(), deltas: vec![b"garbage".to_vec(), typed] };
+        assert!(!body_adds_nothing(&garbled, &server, false), "a bad piece must not hide the typed sentence");
+        // A delta whose dependency is missing: kept.
+        let gap = PersistedDoc { snapshot: canonical.clone(), deltas: vec![then] };
+        assert!(!body_adds_nothing(&gap, &server, false), "a delta waiting on a missing one is not nothing");
+        // The server's own copy, read whole, holds nothing new.
+        assert!(body_adds_nothing(&whole(canonical), &server, false));
+    }
+
+    /// `keep_beside`, what `install_server_body` keeps before the server's copy replaces
+    /// this device's: the stored copy and the editor's each only if it holds something the
+    /// server's lacks, the editor's only if the stored one does not hold all of it.
+    #[test]
+    fn the_editors_copy_is_kept_only_if_it_holds_something_new() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (ours, seeded_node) = b.seeded_from(&canonical);
+        let typed = b.edited(&ours, &seeded_node, &b.para("Written on device A. And more. Not stored yet."));
+        let fresh = || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            (dir, backend)
+        };
+        let doc = "chapter:live";
+
+        // Nothing stored, the editor holding only the seed: nothing kept.
+        let (_dir, backend) = fresh();
+        let did = block_on(keep_beside(&backend, doc, Some(ours.clone()), &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::NothingNew);
+        assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty());
+
+        // The seed stored, the editor holding a sentence not stored yet: the editor's kept.
+        let (_dir, backend) = fresh();
+        block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&ours)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, Some(typed.clone()), &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::Kept);
+        let kept = block_on(rescued_copies_in(&backend)).unwrap();
+        assert_eq!(kept.len(), 1);
+        let copy = block_on(read_rescued_copy_in(&backend, doc, &kept[0].1)).unwrap().unwrap();
+        assert!(project_rescue(&copy).unwrap().contains("Not stored yet."));
+
+        // The sentence stored too: kept once (the stored copy holds the editor's).
+        let (_dir, backend) = fresh();
+        block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&typed)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, Some(typed.clone()), &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::Kept);
+        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 1);
+
+        // Nothing at all: nothing to keep.
+        let (_dir, backend) = fresh();
+        let did = block_on(keep_beside(&backend, doc, None, &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::NoCopy);
+    }
+
+    /// `install_server_body` for a body no editor holds: the stored copy is kept only if it
+    /// holds something the server's lacks.
+    #[test]
+    fn a_closed_body_only_opened_here_is_not_kept() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (ours, seeded_node) = b.seeded_from(&canonical);
         let dir = tempfile::tempdir().expect("tempdir");
         let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
-        let store = DocStore::with_backend(backend.clone(), "chapter:opened");
+        use_test_backend(backend.clone());
+
+        let store = DocStore::with_backend(backend.clone(), "chapter:closed");
         block_on(store.publish_snapshot(&ours)).unwrap();
-        assert!(!block_on(preserve_body_beside_in(&backend, "chapter:opened", &canonical)).unwrap());
-        assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty());
-        block_on(store.publish_snapshot(&edited)).unwrap();
-        assert!(block_on(preserve_body_beside_in(&backend, "chapter:opened", &canonical)).unwrap());
-        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 1);
+        assert!(!block_on(install_server_body("chapter:closed", &canonical)).unwrap());
+        assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty(), "only opened: not kept");
+
+        let typed = b.edited(&ours, &seeded_node, &b.para("Written on device A. And more. Only here."));
+        block_on(store.publish_snapshot(&typed)).unwrap();
+        assert!(!block_on(install_server_body("chapter:closed", &canonical)).unwrap());
+        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 1, "written here: kept");
     }
 
     /// Nothing stored yet is not a rescue — a fresh document has nothing to keep.

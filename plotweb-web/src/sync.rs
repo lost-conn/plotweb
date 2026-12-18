@@ -1815,6 +1815,12 @@ pub(crate) fn stored_work_merged(label: &str) {
     }
 }
 
+/// A stored body (snapshot and deltas) as one v1 update, read strictly: `None` if any
+/// piece does not decode or apply, or anything waits on an update that is not there.
+pub(crate) fn body_whole(doc: &crate::local_store::PersistedDoc) -> Option<Vec<u8>> {
+    headless::whole(&doc.snapshot, &doc.deltas)
+}
+
 /// Whether body `sent` holds every change of `now` (`None`: either does not read).
 pub(crate) fn body_covers(sent: &crate::local_store::PersistedDoc, now: &crate::local_store::PersistedDoc) -> Option<bool> {
     headless::covers(sent, now)
@@ -2990,6 +2996,17 @@ mod headless {
             }
         }
         Some(doc)
+    }
+
+    /// The stored document as one v1 update, or `None` if any piece fails to decode or
+    /// apply, or something is left waiting on a missing dependency.
+    pub(super) fn whole(snapshot: &[u8], deltas: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let doc = load(snapshot, deltas)?;
+        let txn = doc.transact();
+        if txn.has_missing_updates() {
+            return None;
+        }
+        Some(txn.encode_state_as_update_v1(&StateVector::default()))
     }
 
     /// The stored document's state vector (v1), to open an exchange with.

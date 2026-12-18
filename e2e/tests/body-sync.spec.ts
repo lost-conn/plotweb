@@ -204,13 +204,17 @@ test("body sync: a device that only opened a chapter keeps no copy of it", async
   await login(deviceB, username, password);
   await deviceB.getByText("Fresh Device Novel", { exact: true }).first().click();
   await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
-  const exchanged = deviceB.waitForResponse(
-    (r) => r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST",
-    { timeout: 30_000 },
-  );
+  // Its exchanges of the chapter: the first is refused (409, unrelated histories) and the
+  // server's copy installed; the one after runs on the installed copy.
+  const exchanges: number[] = [];
+  deviceB.on("response", (r) => {
+    if (r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST") exchanges.push(r.status());
+  });
   await openChapter(deviceB, "Chapter One");
   await expect(deviceB.locator("#editor-main")).toContainText("Written on device A.");
-  await exchanged;
+  // Typed only once the install is done, so the typing cannot land in the copy replaced.
+  await expect.poll(() => exchanges, { timeout: 30_000 }).toEqual(expect.arrayContaining([409, 200]));
+  expect(exchanges.indexOf(200)).toBeGreaterThan(exchanges.indexOf(409));
 
   // Settled: the server's copy is B's now, and B's own syncs (an edit from B reaches A).
   await typeInEditor(deviceB, " And from B.");
