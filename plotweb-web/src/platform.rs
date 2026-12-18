@@ -175,6 +175,19 @@ pub const fn is_web() -> bool {
     cfg!(target_arch = "wasm32")
 }
 
+/// Whether the browser says it has no network (`navigator.onLine` false). Natively
+/// never: the desktop app learns it from a request that gets no answer.
+pub fn is_offline() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        window().is_some_and(|w| !w.navigator().on_line())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// The browser's `navigator.userAgent`; `None` natively or if unreadable.
 pub fn user_agent() -> Option<String> {
     #[cfg(target_arch = "wasm32")]

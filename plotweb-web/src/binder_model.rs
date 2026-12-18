@@ -1305,6 +1305,78 @@ pub fn import_query(into: &ImportInto, several: bool, open: Option<&str>) -> Str
     }
 }
 
+// ── Duplicate as draft (P9e, `docs/phase-p9-manuscripts.md` §4) ────────────────
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+
+/// What the manuscript view says of a manuscript made by *Duplicate as draft* (§4.3):
+/// "Copied from *The Salt Road* on 16 December 2026" (the source's title as it is now,
+/// in the trash or not; "another manuscript" once there is no such node). `None` for
+/// any other manuscript.
+pub fn copied_from_text(tree: &Tree, root: &str) -> Option<String> {
+    let source = tree.record(root)?.manuscript_source()?;
+    let title = tree
+        .record(source.manuscript.as_str())
+        .map(|r| r.title.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "another manuscript".to_string());
+    Some(match source.date() {
+        Some((year, month, day)) => format!("Copied from {title} on {day} {} {year}", MONTHS[month as usize - 1]),
+        None => format!("Copied from {title}"),
+    })
+}
+
+/// The manuscript menu's entry for copying `root` (§4.4): "Draft 2 from this
+/// manuscript", numbered as the suggested title is.
+pub fn draft_label(tree: &Tree, root: &str) -> String {
+    format!("Draft {} from this manuscript", plotweb_common::tree::draft_number(tree, root))
+}
+
+/// Every body document manuscript `root` names (its root's own text too, live nodes
+/// only): what a duplicate copies, so what this device must have sent first.
+pub fn manuscript_docs(tree: &Tree, root: &str) -> BTreeSet<String> {
+    tree.subtree(root)
+        .iter()
+        .filter_map(|id| tree.record(id.as_str()).and_then(|r| r.body.clone()))
+        .collect()
+}
+
+/// How long a duplicate waits for this device's unsent work before it gives up.
+pub const DUP_WAIT_LIMIT_MS: u32 = 30_000;
+
+/// Where a duplicate stands before it asks the server (§4.2): the server copies what it
+/// holds, so this device's unsent work in the manuscript goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DupWait {
+    /// No connection: refused at once.
+    Offline,
+    /// The book is held for an update: nothing of it is sent.
+    Held,
+    /// This many documents still to send.
+    Waiting(usize),
+    /// Nothing unsent: ask the server.
+    Ready,
+    /// Waited [`DUP_WAIT_LIMIT_MS`] and something is still unsent.
+    TooLong,
+}
+
+pub fn dup_wait(offline: bool, held: bool, unsent: usize, waited_ms: u32) -> DupWait {
+    if offline {
+        DupWait::Offline
+    } else if held {
+        DupWait::Held
+    } else if unsent == 0 {
+        DupWait::Ready
+    } else if waited_ms >= DUP_WAIT_LIMIT_MS {
+        DupWait::TooLong
+    } else {
+        DupWait::Waiting(unsent)
+    }
+}
+
 #[cfg(test)]
 mod filter_tests;
 
@@ -1325,6 +1397,44 @@ mod tests {
 
     fn root(p: &Project) -> String {
         p.tree().manuscripts()[0].0.clone()
+    }
+
+    #[test]
+    fn a_draft_says_where_it_came_from_and_a_duplicate_waits_for_unsent_work() {
+        use plotweb_crdt::project::duplicate;
+        let mut p = book();
+        let src = root(&p);
+        let tree = p.tree();
+        assert_eq!(copied_from_text(&tree, &src), None, "an original says nothing");
+        assert_eq!(draft_label(&tree, &src), "Draft 2 from this manuscript");
+        let docs = manuscript_docs(&tree, &src);
+        assert!(["chapter:c1", "chapter:c2", "chapter:c3"].iter().all(|d| docs.contains(*d)), "{docs:?}");
+        assert!(!docs.contains("note:n1"), "the project's notes are not the manuscript's");
+
+        let mut n = 0;
+        let cp = duplicate::plan(&tree, &src, "d2", || {
+            n += 1;
+            format!("k{n}")
+        })
+        .unwrap();
+        apply(&mut p, |p| duplicate::duplicate(p, &cp, "Salt, again", "2026-12-16T09:30:00Z", &Default::default()))
+            .unwrap();
+        let tree = p.tree();
+        assert_eq!(copied_from_text(&tree, "d2").as_deref(), Some("Copied from Salt on 16 December 2026"));
+        assert_eq!(copied_from_text(&tree, "k1"), None, "only a manuscript says it");
+        assert_eq!(draft_label(&tree, &src), "Draft 3 from this manuscript");
+        apply(&mut p, |p| Ok(p.set_fields(&NodeId::new(src.as_str()), |r| r.title = "Brine".into())?)).unwrap();
+        assert_eq!(
+            copied_from_text(&p.tree(), "d2").as_deref(),
+            Some("Copied from Brine on 16 December 2026"),
+            "the source's title as it is now"
+        );
+
+        assert_eq!(dup_wait(true, false, 0, 0), DupWait::Offline);
+        assert_eq!(dup_wait(false, true, 3, 0), DupWait::Held);
+        assert_eq!(dup_wait(false, false, 0, 0), DupWait::Ready);
+        assert_eq!(dup_wait(false, false, 2, 250), DupWait::Waiting(2));
+        assert_eq!(dup_wait(false, false, 2, DUP_WAIT_LIMIT_MS), DupWait::TooLong);
     }
 
     #[test]

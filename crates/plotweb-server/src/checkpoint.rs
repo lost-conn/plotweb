@@ -620,6 +620,9 @@ pub enum Trigger {
     /// A restore of another manuscript took nodes of this one back (phase P, P9b); the
     /// label says so.
     TakenBack(String),
+    /// A manuscript made as a copy of another (phase P, P9e): its first checkpoint, a
+    /// baseline labelled with where it came from.
+    Copied(String),
 }
 
 /// The lock serializing history writes for one book (a pseudo document id in the
@@ -739,6 +742,29 @@ pub async fn record_all(state: &AppState, book_id: &str, trigger: Trigger) -> Re
     Ok(out)
 }
 
+/// Record manuscript `root`'s first checkpoint, a baseline labelled `label` (phase P,
+/// P9e: a manuscript made by *Duplicate as draft* starts its own history at once, rather
+/// than at the next debounce). Nothing when it has a checkpoint already and is unchanged,
+/// when it is not a live manuscript of the book, or when it holds no text at all. Takes
+/// the history lock and its own decision: **the caller holds neither**.
+pub async fn record_baseline(state: &AppState, book_id: &str, root: &str, label: String) -> Result<Option<String>, String> {
+    let lock = history_lock(state, book_id);
+    let _guard = lock.lock().await;
+    if !state.cutover.is_cut_over(book_id) || !book_exists(state, book_id).await? {
+        return Ok(None);
+    }
+    let decision = crate::projects::decide(state, book_id).await;
+    let live = live_of(&decision.mode)?;
+    let Some(base) = decision.scope(read_structure(state, book_id, live)).await? else {
+        return Ok(None);
+    };
+    let Some(current) = base.select(Which::Named(root)) else {
+        return Ok(None);
+    };
+    let rows = of_manuscript(&list(state, book_id).await, root, current.stored_primary(book_id));
+    record_one(state, book_id, &current, &rows, &Trigger::Copied(label), Locks::Take, &[]).await
+}
+
 /// A body outside the manuscript a checkpoint keeps ([`Snapshot::aside`]).
 #[derive(Debug, Clone)]
 struct Aside {
@@ -810,6 +836,7 @@ async fn record_one(
         Trigger::Boot if latest.is_none() => (BASELINE_LABEL.to_string(), "baseline"),
         Trigger::Restored(what) => (format!("Restored to: {what}"), "restore"),
         Trigger::TakenBack(what) => (what.clone(), "edit"),
+        Trigger::Copied(what) if latest.is_none() => (what.clone(), "baseline"),
         _ if same && snapshot.in_trash => ("Moved to the trash".to_string(), "edit"),
         _ if same && moved_trash => ("Restored from the trash".to_string(), "edit"),
         _ => (describe(prev.as_ref(), &snapshot), "edit"),

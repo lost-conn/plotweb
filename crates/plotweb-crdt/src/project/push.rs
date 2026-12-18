@@ -73,6 +73,13 @@
 //!   one change; a root without them would read as a manuscript whose new parts take no
 //!   role, which no correct client makes. A root already stored is never held to it.
 //!
+//! - **A copy's `source` is written only with its node** (P9e;
+//!   `docs/phase-p9-manuscripts.md` §4.3): a push that writes, changes or removes the
+//!   `source` of a node the stored document already had is refused
+//!   ([`PushRefusal::SourceWritten`]). Only the server makes copies (it writes `source`
+//!   with the node, in the same change); a node this push created may carry one (a
+//!   device carrying a copy it merged onto another history, say).
+//!
 //! # What is deliberately not checked
 //!
 //! **A move under a node that is in the trash (not a root).** A device that was offline
@@ -135,6 +142,9 @@ pub enum PushRefusal {
     /// A manuscript root this push made has no settings, or a level stack that does
     /// not read or names no level (P9d).
     ManuscriptSettings(String),
+    /// A node the stored document had has its `source` written, changed or removed
+    /// (P9e: provenance is written once, with the node).
+    SourceWritten(String),
 }
 
 impl fmt::Display for PushRefusal {
@@ -179,6 +189,9 @@ impl fmt::Display for PushRefusal {
             PushRefusal::StatusList(why) => write!(f, "the scene status list: {why}"),
             PushRefusal::ManuscriptSettings(id) => {
                 write!(f, "manuscript {id}: made without a level stack that reads")
+            }
+            PushRefusal::SourceWritten(id) => {
+                write!(f, "node {id}: where it was copied from was rewritten")
             }
         }
     }
@@ -332,6 +345,11 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
+        if let Some(was) = was
+            && !same_ops(&source_ops(before, &was.obj), &source_ops(after, &now.obj))
+        {
+            refusals.push(PushRefusal::SourceWritten(id.clone()));
+        }
         if was.is_none() && !fresh_manuscript_reads(after, &now.obj, id) {
             refusals.push(PushRefusal::ManuscriptSettings(id.clone()));
         }
@@ -390,6 +408,16 @@ pub fn check_push(
     refusals.extend(names_a_card_it_saw(after, suspects));
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// The ops holding a node's `source` values (conflicts included): the same set exactly
+/// when nothing wrote, rewrote or removed it.
+fn source_ops(doc: &AutoCommit, obj: &ObjId) -> Vec<ObjId> {
+    doc.get_all(obj, "source").unwrap_or_default().into_iter().map(|(_, op)| op).collect()
+}
+
+fn same_ops(a: &[ObjId], b: &[ObjId]) -> bool {
+    a.len() == b.len() && a.iter().all(|op| b.contains(op))
 }
 
 /// The new-manuscript rule (see the module docs) for a node this push made: anything

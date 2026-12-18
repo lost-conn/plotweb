@@ -1789,6 +1789,33 @@ pub(crate) fn mark_unsent(doc_id: &str, book_id: &str) {
     }
 }
 
+/// Which of `book_id`'s documents `wanted` names still hold edits the server has not
+/// confirmed (their labels: `project:{id}`, `chapter:…`, `node:…`). What a duplicate
+/// waits on (P9e: the server copies what it holds, so this device's work goes first).
+pub(crate) fn unsent_among(book_id: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut labels: Vec<String> = PENDING.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|(label, pending)| pending.book_id == book_id && wanted(label))
+            .map(|(label, _)| label.clone())
+            .collect()
+    });
+    labels.sort();
+    labels
+}
+
+/// Send `labels` of `book_id` now rather than at their debounce: an open document's
+/// exchange at once, a closed body by delivery. A held book sends nothing.
+pub(crate) fn send_now(book_id: &str, labels: &[String]) {
+    for label in labels {
+        if ENGINE.with(|e| e.borrow().contains_key(label.as_str())) {
+            arm_timer(label, 0);
+        } else if is_body_label(label) {
+            deliver_closed(label, book_id);
+        }
+    }
+}
+
 /// Deliver closed body `doc_id` now if it holds unsent work (a no-op while an editor
 /// carries it, or while its book is held).
 pub(crate) fn deliver_closed(doc_id: &str, book_id: &str) {

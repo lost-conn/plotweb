@@ -385,6 +385,12 @@ pub(super) struct BookState {
     pub new_ms_pending: Signal<Option<super::manuscripts::PendingOpen>>,
     /// The manuscript whose Delete confirm is open (P9d, §3.2, Q9).
     pub delete_ms: Signal<Option<String>>,
+    /// The Duplicate as draft sheet (P9e, §4): the manuscript it copies (`None`: closed),
+    /// the new title, what it is doing now, and why the last try was not made.
+    pub dup_ms: Signal<Option<String>>,
+    pub dup_title: Signal<String>,
+    pub dup_phase: Signal<super::duplicate::DupPhase>,
+    pub dup_error: Signal<Option<String>>,
     /// The manuscript filter (P8d, §5): chips by status and POV, on this device only,
     /// like the notes filter. What it does is worked out once per change
     /// (`super::ms_filter`).
@@ -589,6 +595,10 @@ impl BookState {
             new_ms_error: Signal::new(None),
             new_ms_pending: Signal::new(None),
             delete_ms: Signal::new(None),
+            dup_ms: Signal::new(None),
+            dup_title: Signal::new(String::new()),
+            dup_phase: Signal::new(super::duplicate::DupPhase::Asking),
+            dup_error: Signal::new(None),
             ms_filter: Signal::new(Default::default()),
             ms_filter_open: Signal::new(false),
             status_new_text: Signal::new(String::new()),

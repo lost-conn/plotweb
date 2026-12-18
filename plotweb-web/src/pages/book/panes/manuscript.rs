@@ -57,6 +57,13 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         })
         .unwrap_or_default()
     };
+    // Where a draft came from (P9e, §4.3): provenance only, said once under its stats.
+    let copied_from = move || {
+        let (root, _) = manuscript(state, store)?;
+        store.binder.with(|_| ());
+        crate::local_book::with_open_project(&state.bid_signal.get(), |p| binder_model::copied_from_text(&p.tree(), &root))
+            .flatten()
+    };
     let levels = move || manuscript(state, store).map(|(_, m)| m.levels).unwrap_or_default();
     let numbering = move || manuscript(state, store).map(|(_, m)| m.numbering).unwrap_or_default();
     let set_numbering = move |n: Numbering| {
@@ -140,6 +147,9 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 div { class: "mv-stats",
                     span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }
                     span { class: "mv-counts", {move || counts()} }
+                }
+                if copied_from().is_some() {
+                    div { class: "mv-help", id: "copied-from", {move || copied_from().unwrap_or_default()} }
                 }
 
                 div { class: "mv-section",
