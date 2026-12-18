@@ -761,13 +761,13 @@ fn ms_item_key(item: &MsItem) -> String {
     }
 }
 
-/// The first manuscript's header (the one above the section).
 /// The binder is built and lists no manuscript (every one deleted, P9d); a binder not
 /// built yet is not that.
 fn no_manuscript(store: AppStore) -> bool {
     store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()))
 }
 
+/// The first manuscript's header (the one above the section).
 fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
     store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
 }

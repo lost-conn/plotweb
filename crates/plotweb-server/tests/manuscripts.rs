@@ -846,6 +846,40 @@ async fn a_book_without_its_binder_takes_no_new_manuscript() {
     assert_eq!(project.tree().manuscripts().len(), 2);
 }
 
+/// Review round 2: the structure write itself refusing a new manuscript (here a
+/// `book:`-served book, whose legacy edit cannot make one: `CanonicalWrite::Refused`)
+/// answers 409, the same as the check before the lock, and removes the bodies it wrote.
+/// (Reached through `import_to`, past the route's own binder check.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_manuscript_a_book_served_book_refuses_is_a_conflict_and_leaves_no_bodies() {
+    use plotweb_server::routes::import::{Destination, NO_NEW_MANUSCRIPT, import_to};
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.register("author", "password123").await;
+    let book = app.create_book("The Salt Road").await;
+    app.create_chapter(&book, "Harbour").await;
+    assert!(!app.state().is_project_book(&book), "served from book:");
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    let chapters = vec![
+        plotweb_common::ImportChapter { title: "Moth".into(), content: "Wings.".into() },
+        plotweb_common::ImportChapter { title: "Lamp".into(), content: "Light.".into() },
+    ];
+    let (status, reply) = import_to(
+        app.state(),
+        &book,
+        chapters,
+        Destination::New { id: uuid::Uuid::new_v4().to_string(), title: "Lantern Moths".into(), like: None },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(reply.0["error"], json!(NO_NEW_MANUSCRIPT));
+    assert_eq!(bodies(&app), before, "the bodies it wrote are gone");
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    let titles: Vec<&str> = r.json.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Harbour"]);
+}
+
 /// Q9: a manuscript deleted with the binder's op (the whole manuscript to the trash)
 /// pauses its live links, which read again once it is restored; a link pinned to a
 /// version keeps serving its copy throughout. The last manuscript can go: the card then
@@ -889,9 +923,9 @@ async fn deleting_a_manuscript_pauses_its_live_links_and_restoring_it_brings_the
     assert_eq!((r.status, r.json.clone()), (StatusCode::OK, json!([])), "{}", r.json);
 }
 
-/// Review round 1: the structure refusing a new manuscript inside the lock (here its id
-/// is already a node of the book) answers 409, as the check before the lock does, and
-/// leaves nothing: no new root, no bodies.
+/// Review round 1: a new manuscript the project refuses inside the lock (here its id is
+/// already a node of the book: a project error, `CanonicalWrite::Conflict`) answers 409
+/// and leaves nothing: no new root, no bodies. The `Refused` branch is the next test's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_manuscript_the_structure_refuses_is_a_conflict_and_leaves_nothing() {
     use plotweb_server::routes::import::{Destination, import_to};

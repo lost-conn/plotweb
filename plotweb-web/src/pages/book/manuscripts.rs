@@ -81,12 +81,21 @@ fn create(state: BookState, store: AppStore) {
 }
 
 /// A manuscript waiting to be opened ([`open_when_live`]), with where the author was
-/// when it was asked for: the page, and what its main pane showed.
+/// when it was asked for: the page, what its main pane showed, and the manuscript they
+/// had chosen (`BookState.manuscript`).
 #[derive(Clone, PartialEq)]
 pub(super) struct PendingOpen {
     root: String,
     page: u64,
     pane: BookPane,
+    open: Option<String>,
+}
+
+/// Where the author is now, as [`PendingOpen`] records it.
+struct Here<'a> {
+    page: Option<u64>,
+    pane: &'a BookPane,
+    open: &'a Option<String>,
 }
 
 /// What to do with a pending open now.
@@ -94,14 +103,14 @@ pub(super) struct PendingOpen {
 enum Step {
     /// The binder does not show it yet.
     Wait,
-    /// The author has gone elsewhere since (another page, or another pane on this one):
-    /// it is never opened late, over what they are doing.
+    /// The author has gone elsewhere since (another page, another pane on this one, or
+    /// another manuscript): it is never opened late, over what they are doing.
     Drop,
     Open,
 }
 
-fn step(pending: &PendingOpen, page_now: Option<u64>, pane_now: &BookPane, shown: bool) -> Step {
-    if page_now != Some(pending.page) || *pane_now != pending.pane {
+fn step(pending: &PendingOpen, now: Here<'_>, shown: bool) -> Step {
+    if now.page != Some(pending.page) || *now.pane != pending.pane || *now.open != pending.open {
         Step::Drop
     } else if shown {
         Step::Open
@@ -118,7 +127,12 @@ pub(super) fn open_when_live(state: BookState, store: AppStore, root: String) {
     if !state.live() {
         return;
     }
-    state.new_ms_pending.set(Some(PendingOpen { root, page: state.page, pane: state.active_pane.get() }));
+    state.new_ms_pending.set(Some(PendingOpen {
+        root,
+        page: state.page,
+        pane: state.active_pane.get(),
+        open: state.manuscript.get(),
+    }));
     open_pending(state, store);
 }
 
@@ -126,7 +140,8 @@ fn open_pending(state: BookState, store: AppStore) {
     let Some(pending) = state.new_ms_pending.get() else { return };
     let page_now = state.live().then_some(state.page);
     let shown = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&pending.root)));
-    match step(&pending, page_now, &state.active_pane.get(), shown) {
+    let (pane, open) = (state.active_pane.get(), state.manuscript.get());
+    match step(&pending, Here { page: page_now, pane: &pane, open: &open }, shown) {
         Step::Wait => {}
         Step::Drop => state.new_ms_pending.set(None),
         Step::Open => {
@@ -140,11 +155,12 @@ fn open_pending(state: BookState, store: AppStore) {
 }
 
 /// The page's effect for [`open_when_live`]: it runs when the binder changes, and when
-/// the author moves to another pane (which drops the pending open).
+/// the author moves to another pane or manuscript (which drops the pending open).
 pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
     __scope.create_effect(move || {
         store.binder.with(|_| ());
         state.active_pane.with(|_| ());
+        state.manuscript.with(|_| ());
         if state.new_ms_pending.with(|p| p.is_some()) {
             rinch_core::untracked(|| open_pending(state, store));
         }
@@ -282,7 +298,12 @@ mod tests {
     use super::*;
 
     fn pending(pane: BookPane) -> PendingOpen {
-        PendingOpen { root: "ms2".into(), page: 7, pane }
+        PendingOpen { root: "ms2".into(), page: 7, pane, open: Some("b".into()) }
+    }
+
+    /// `step` with the author on `page`, `pane`, the manuscript they asked from ("b").
+    fn at(p: &PendingOpen, page: Option<u64>, pane: BookPane, shown: bool) -> Step {
+        step(p, Here { page, pane: &pane, open: &Some("b".into()) }, shown)
     }
 
     /// Review round 1: a manuscript made (or imported) waits for the binder, and is never
@@ -290,18 +311,26 @@ mod tests {
     #[test]
     fn a_pending_open_waits_for_the_binder_and_never_jumps_late() {
         let p = pending(BookPane::Chapters);
-        assert_eq!(step(&p, Some(7), &BookPane::Chapters, false), Step::Wait);
-        assert_eq!(step(&p, Some(7), &BookPane::Chapters, true), Step::Open);
+        assert_eq!(at(&p, Some(7), BookPane::Chapters, false), Step::Wait);
+        assert_eq!(at(&p, Some(7), BookPane::Chapters, true), Step::Open);
         // A note opened meanwhile (its title being typed): dropped, not opened over it.
-        assert_eq!(step(&p, Some(7), &BookPane::NoteEditor("n1".into()), false), Step::Drop);
-        assert_eq!(step(&p, Some(7), &BookPane::NoteEditor("n1".into()), true), Step::Drop);
+        assert_eq!(at(&p, Some(7), BookPane::NoteEditor("n1".into()), false), Step::Drop);
+        assert_eq!(at(&p, Some(7), BookPane::NoteEditor("n1".into()), true), Step::Drop);
         // Another scene, or another page (the book left, or opened again).
-        assert_eq!(step(&p, Some(7), &BookPane::Editor("c1".into()), true), Step::Drop);
-        assert_eq!(step(&p, Some(8), &BookPane::Chapters, true), Step::Drop);
-        assert_eq!(step(&p, None, &BookPane::Chapters, true), Step::Drop);
+        assert_eq!(at(&p, Some(7), BookPane::Editor("c1".into()), true), Step::Drop);
+        assert_eq!(at(&p, Some(8), BookPane::Chapters, true), Step::Drop);
+        assert_eq!(at(&p, None, BookPane::Chapters, true), Step::Drop);
         // Asked for from a scene: opened while that scene is still what is shown.
         let from_scene = pending(BookPane::Editor("c1".into()));
-        assert_eq!(step(&from_scene, Some(7), &BookPane::Editor("c1".into()), true), Step::Open);
-        assert_eq!(step(&from_scene, Some(7), &BookPane::Editor("c2".into()), true), Step::Drop);
+        assert_eq!(at(&from_scene, Some(7), BookPane::Editor("c1".into()), true), Step::Open);
+        assert_eq!(at(&from_scene, Some(7), BookPane::Editor("c2".into()), true), Step::Drop);
+        // Another manuscript chosen meanwhile (its row clicked: the pane stays on
+        // Chapters), or the choice cleared: dropped, never a jump from it.
+        let elsewhere = |open: Option<&str>| {
+            step(&p, Here { page: Some(7), pane: &BookPane::Chapters, open: &open.map(str::to_string) }, true)
+        };
+        assert_eq!(elsewhere(Some("ms3")), Step::Drop);
+        assert_eq!(elsewhere(None), Step::Drop);
+        assert_eq!(elsewhere(Some("b")), Step::Open);
     }
 }
