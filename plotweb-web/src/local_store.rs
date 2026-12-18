@@ -1448,22 +1448,34 @@ fn seed_key(doc_id: &str) -> String {
 }
 
 thread_local! {
-    /// Bodies whose seed this session has already let go of, so an exchange does not
-    /// delete it again every time.
+    /// Bodies whose seed this tab has already asked the store to delete, so an exchange
+    /// does not delete it again every time. Only that: a seed is always read from the
+    /// store ([`read_seed_in`]), since another tab may have seeded the body again since.
+    /// A seed left behind (a delete that failed, or one another tab's seeding outran) is
+    /// harmless: a copy that already shares the server's history is never carried
+    /// ([`crate::body_carry::Carry::Related`]).
     static SEED_GONE: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
 }
 
 /// The document body `doc_id` was seeded with here, if it has not yet been let go of.
 async fn read_seed_in(backend: &Rc<dyn Store>, doc_id: &str) -> StorageResult<Option<Vec<u8>>> {
-    if SEED_GONE.with(|s| s.borrow().contains(doc_id)) {
-        return Ok(None);
-    }
     backend.get(&seed_key(doc_id)).await
+}
+
+/// Let go of `doc_id`'s seed now, inside the step that installed the server's copy (or
+/// found ours already shares its history), so no other tab reads it after that step. A
+/// failure is logged and left: a stale seed carries nothing (see [`SEED_GONE`]).
+async fn drop_seed_in(backend: &Rc<dyn Store>, doc_id: &str) {
+    SEED_GONE.with(|s| s.borrow_mut().insert(doc_id.to_string()));
+    if let Err(e) = backend.delete(&seed_key(doc_id)).await {
+        log::warn!("local-first: {doc_id}: could not let go of its seed: {e}");
+    }
 }
 
 /// Whether body `doc_id` still has the document it was seeded with here (an unreadable
 /// store counts as none).
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) async fn has_seed(doc_id: &str) -> bool {
     match backend().await {
         Ok(backend) => read_seed_in(&backend, doc_id).await.ok().flatten().is_some(),
@@ -1504,6 +1516,9 @@ enum Planned {
     Carried(Vec<u8>),
     /// The server's copy as it is: this device's copy holds no edit of its own.
     Canonical,
+    /// This device's copy already shares the server's history: nothing to carry, and
+    /// nothing to replace; an exchange merges them.
+    Related,
 }
 
 /// [`Planned`], from `seed`, the stored copy and the editor's (`live`). `None`: nothing can
@@ -1511,7 +1526,13 @@ enum Planned {
 /// editor's lacks, a paragraph changed on both sides), and the copies are kept aside as
 /// before ([`keep_beside`]).
 fn plan_carry(seed: &[u8], stored: Option<&PersistedDoc>, live: Option<&[u8]>, canonical: &[u8], doc_id: &str) -> Option<Planned> {
-    let ours = match (live, stored) {
+    plan(seed, &ours_of(stored, live, doc_id)?, canonical, doc_id)
+}
+
+/// The copy of this device's to carry: the editor's (only if it holds all the stored one
+/// does), else the stored one.
+fn ours_of(stored: Option<&PersistedDoc>, live: Option<&[u8]>, doc_id: &str) -> Option<Vec<u8>> {
+    Some(match (live, stored) {
         (Some(live), Some(stored)) => {
             // Another tab's work in the stored copy and not in this editor would be lost.
             let shown = PersistedDoc { snapshot: live.to_vec(), deltas: Vec::new() };
@@ -1524,10 +1545,15 @@ fn plan_carry(seed: &[u8], stored: Option<&PersistedDoc>, live: Option<&[u8]>, c
         (Some(live), None) => live.to_vec(),
         (None, Some(stored)) => crate::sync::body_whole(stored)?,
         (None, None) => return None,
-    };
-    match crate::body_carry::carry(seed, &ours, canonical) {
+    })
+}
+
+/// [`Planned`] for `ours` against `canonical`, given `seed`.
+fn plan(seed: &[u8], ours: &[u8], canonical: &[u8], doc_id: &str) -> Option<Planned> {
+    match crate::body_carry::carry(seed, ours, canonical) {
         crate::body_carry::Carry::Carried(bytes) => Some(Planned::Carried(bytes)),
         crate::body_carry::Carry::Nothing => Some(Planned::Canonical),
+        crate::body_carry::Carry::Related => Some(Planned::Related),
         crate::body_carry::Carry::Cannot(why) => {
             log::info!("local-first: {doc_id}: not carried onto the server's copy: {why}");
             None
@@ -2127,27 +2153,51 @@ pub(crate) async fn read_rescued_copy_in(
 /// the first exchange is made again on the server's copy ([`crate::body_carry`]), counted
 /// unsent, and sent by the exchange that follows. Nothing is kept aside then.
 ///
+/// **Another tab got there first** when the stored copy is no longer this tab's and already
+/// holds all of the server's (that tab installed it, its own typing perhaps carried onto
+/// it): this tab takes the stored copy, on its line, rather than writing the bare server's
+/// copy over it, and carries its own typing onto that.
+///
+/// **Already sharing the server's history** (a seed left behind, an answer that came late):
+/// nothing is installed, and `true` asks the caller to exchange again.
+///
 /// **Otherwise** (no seed, as for a copy from before seeds were stored; a paragraph both
 /// sides changed; a copy that does not read) **this device's copy is kept first**
 /// ([`keep_beside`]), unless it holds nothing the server's lacks. A failure to preserve
 /// aborts the install: losing the ability to sync is recoverable, losing the author's
 /// text is not.
 ///
+/// The seed is let go of inside the same locked step as the install, so no other tab can
+/// read it once this copy shares the server's history.
+///
 /// Installing goes through `start_collaboration_guest`, which loads the document and
 /// *then* attaches, so the load is never recorded into the session we are replacing.
-pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8]) -> StorageResult<bool> {
-    let Some((handle, book_id, kind, store)) = with_body_session(doc_id, |s| {
+///
+/// `closed_book` is the book of a body no editor holds here (its session names its own).
+/// `Ok(true)`: the editor's session now shares the server's history; exchange again.
+pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: &[u8]) -> StorageResult<bool> {
+    let Some((handle, book_id, kind, store, line)) = with_body_session(doc_id, |s| {
         (
             s.handle.clone(),
             s.book_id.clone(),
             s.kind,
             s.sink.store.clone(),
+            s.sink.line.borrow().clone(),
         )
     }) else {
         let backend = backend().await?;
-        install_closed_body(&backend, doc_id, book_id, bytes).await?;
+        install_closed_body(&backend, doc_id, closed_book, bytes).await?;
         return Ok(false);
     };
+
+    /// What the locked step did.
+    enum Outcome {
+        /// The editor's copy already shares the server's history: nothing installed.
+        Related,
+        /// The server's document is outside the collab scope: nothing installed.
+        Refused { kept: bool },
+        Installed { kept: bool, carried: bool },
+    }
 
     // Kept or carried, replaced and published as one step: another tab's delta landing in
     // between would be in neither the kept copy nor the new one. A new line: every other tab
@@ -2155,18 +2205,38 @@ pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8
     // its own (unrelated) one into it.
     let sink = OutboundSink::new(store.clone());
     let unsent = body_unsent(doc_id).await;
-    let installed = crate::doc_lock::locked(doc_id, async {
+    let outcome = crate::doc_lock::locked(doc_id, async {
         let seed = read_seed_in(&store.backend, doc_id).await?;
-        let stored = match seed {
-            Some(_) => store.load().await?,
-            None => None,
-        };
+        let stored_line = store.read_line().await?;
+        let stored = store.load().await?;
+        // Another tab installed the server's copy (or one built on it) in this body's
+        // place: that copy is what this tab's work goes onto, on its line.
+        let server = PersistedDoc { snapshot: bytes.to_vec(), deltas: Vec::new() };
+        let adopt = stored
+            .as_ref()
+            .filter(|stored| {
+                line_moved(stored_line.as_deref(), line.as_deref())
+                    && crate::sync::body_covers(stored, &server) == Some(true)
+            })
+            .and_then(crate::sync::body_whole);
+        let base = adopt.clone().unwrap_or_else(|| bytes.to_vec());
         // The editor's copy is taken after the stored one is read, and from here nothing
         // is awaited before the install unless the copies have to be kept: no keystroke
         // typed meanwhile falls between the snapshot and the server's copy.
-        let planned = seed
-            .as_deref()
-            .and_then(|seed| plan_carry(seed, stored.as_ref(), handle.collab_snapshot().as_deref(), bytes, doc_id));
+        let live = handle.collab_snapshot();
+        if live.as_deref().and_then(|live| crate::body_carry::related(live, bytes)) == Some(true) {
+            drop_seed_in(&store.backend, doc_id).await;
+            return Ok::<_, rinch_storage::StorageError>(Outcome::Related);
+        }
+        let ours = match adopt {
+            // The stored copy is the base here, not this tab's work.
+            Some(_) => live.clone(),
+            None => ours_of(stored.as_ref(), live.as_deref(), doc_id),
+        };
+        let planned = match (&seed, &ours) {
+            (Some(seed), Some(ours)) => plan(seed, ours, &base, doc_id),
+            _ => None,
+        };
         let (install, kept, carried) = match planned {
             Some(Planned::Carried(merged)) => (merged, false, true),
             Some(Planned::Canonical) => {
@@ -2174,20 +2244,20 @@ pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8
                     "local-first: {doc_id}: this device's copy holds no edit of its own; replaced \
                      without keeping it"
                 );
-                (bytes.to_vec(), false, false)
+                (base.clone(), false, false)
             }
-            None => {
+            Some(Planned::Related) | None => {
                 // The stored copy and the editor's, each only if it holds something the
-                // server's lacks: a body this device only opened (seeded from the server's
-                // own text) is not unsent work.
-                let kept = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), bytes, unsent).await?;
+                // server's (or, adopting, the stored one) lacks: a body this device only
+                // opened (seeded from the server's own text) is not unsent work.
+                let kept = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), &base, unsent).await?;
                 if kept == KeptBeside::NothingNew {
                     log::info!(
                         "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
                          replaced without keeping it"
                     );
                 }
-                (bytes.to_vec(), kept == KeptBeside::Kept, false)
+                (base.clone(), kept == KeptBeside::Kept, false)
             }
         };
         let out = sink.clone();
@@ -2196,19 +2266,43 @@ pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8
             .is_err()
         {
             log::warn!("local-first: {doc_id}: server document is outside the collab scope");
-            return Ok::<_, rinch_storage::StorageError>((kept, false, false));
+            return Ok(Outcome::Refused { kept });
         }
-        let (generation, line) = store.replace_unlocked(&install).await?;
-        sink.publish(generation, Some(line));
-        Ok((kept, true, carried))
+        if adopt.is_some() {
+            // On the stored line: the carried typing goes onto it as one more delta.
+            let generation = store.read_manifest().await?.unwrap_or_default();
+            sink.publish(generation, stored_line);
+            if carried {
+                match crate::body_carry::update_since(&install, &base) {
+                    Some(update) => sink.record(update),
+                    None => log::warn!("local-first: {doc_id}: the carried edit could not be stored"),
+                }
+            }
+            log::info!("local-first: {doc_id}: another tab installed the server's copy; took it");
+        } else {
+            let (generation, line) = store.replace_unlocked(&install).await?;
+            sink.publish(generation, Some(line));
+        }
+        drop_seed_in(&store.backend, doc_id).await;
+        Ok(Outcome::Installed { kept, carried })
     })
     .await?;
-    let (kept, installed, carried) = installed;
+    let (kept, carried) = match outcome {
+        Outcome::Related => {
+            log::info!("local-first: {doc_id}: this copy already shares the server's history; exchanging again");
+            mark_body_shares_server_history(doc_id).await?;
+            return Ok(true);
+        }
+        Outcome::Refused { kept } => {
+            if kept {
+                announce_rescues().await;
+            }
+            return Ok(false);
+        }
+        Outcome::Installed { kept, carried } => (kept, carried),
+    };
     if kept {
         announce_rescues().await;
-    }
-    if !installed {
-        return Ok(false);
     }
     if carried {
         // Made on the server's copy, which the server does not hold yet: unsent, as typing
@@ -2216,7 +2310,6 @@ pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8
         crate::sync::mark_unsent(doc_id, &book_id);
         log::info!("local-first: {doc_id}: this device's edits were carried onto the server's copy");
     }
-    forget_seed(doc_id);
     mark_body_shares_server_history(doc_id).await?;
 
     // The server's copy: a document it holds, so one to sync.
@@ -2232,35 +2325,52 @@ pub(crate) async fn install_server_body(doc_id: &str, book_id: &str, bytes: &[u8
 
 /// [`install_server_body`] for a body no editor holds. What this device wrote is carried
 /// onto the server's copy, which then takes the stored copy's place, unsent, for the next
-/// delivery to send ([`carry_closed_body`]); or, when nothing can be carried, the stored
-/// copy is kept aside unless it holds nothing the server's lacks, and is not replaced (it
-/// is reconciled when next opened).
+/// delivery to send ([`carry_closed_body`]); a copy with no edit of its own is replaced by
+/// the server's; or, when nothing can be carried, the stored copy is kept aside unless it
+/// holds nothing the server's lacks, and is not replaced (it is reconciled when next
+/// opened).
 async fn install_closed_body(backend: &Rc<dyn Store>, doc_id: &str, book_id: &str, canonical: &[u8]) -> StorageResult<()> {
     let unsent = body_unsent(doc_id).await;
     match carry_closed_body_in(backend, doc_id, book_id, canonical).await? {
-        Some(_) => {}
-        None => match keep_beside(backend, doc_id, || None, canonical, unsent).await? {
+        ClosedCarry::Cannot => match keep_beside(backend, doc_id, || None, canonical, unsent).await? {
             KeptBeside::Kept => announce_rescues().await,
             KeptBeside::NothingNew => log::info!(
                 "local-first: {doc_id}: this device's copy holds nothing the server's lacks; not kept"
             ),
             KeptBeside::NoCopy => {}
         },
+        ClosedCarry::Carried | ClosedCarry::Replaced | ClosedCarry::Related | ClosedCarry::Open => {}
     }
     Ok(())
 }
 
+/// What [`carry_closed_body`] did.
+#[cfg_attr(test, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClosedCarry {
+    /// This device's edits were carried onto the server's copy, which took the stored
+    /// copy's place, counted unsent: deliver it.
+    Carried,
+    /// The stored copy held no edit of its own: the server's copy took its place, and the
+    /// server holds all of it.
+    Replaced,
+    /// The stored copy already shares the server's history (a seed left behind): nothing
+    /// written; deliver it as it is.
+    Related,
+    /// An editor holds the body now: its own exchange settles it.
+    Open,
+    /// Nothing decided this way (no seed, a paragraph both sides changed, a copy that does
+    /// not read): nothing written.
+    Cannot,
+}
+
 /// Carry what this device wrote into closed body `doc_id`, seeded here and never yet
-/// answered by the server, onto the server's copy (`canonical`), which takes the stored
-/// copy's place and is counted unsent: a delivery then sends it like any edit. `Some(true)`
-/// when carried; `Some(false)` when the stored copy holds no edit of its own (nothing is
-/// written); `None` when nothing can be decided this way (no seed, a paragraph both sides
-/// changed, a copy that does not read), and nothing is written either. Keeps nothing aside:
-/// that is the caller's to decide.
-pub(crate) async fn carry_closed_body(doc_id: &str, book_id: &str, canonical: &[u8]) -> StorageResult<Option<bool>> {
-    // Opened meanwhile: its editor's own exchange meets the 409 and carries it.
+/// answered by the server, onto the server's copy (`canonical`). Keeps nothing aside: that
+/// is the caller's to decide ([`ClosedCarry::Cannot`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn carry_closed_body(doc_id: &str, book_id: &str, canonical: &[u8]) -> StorageResult<ClosedCarry> {
     if body_is_open(doc_id) {
-        return Ok(None);
+        return Ok(ClosedCarry::Open);
     }
     let backend = backend().await?;
     carry_closed_body_in(&backend, doc_id, book_id, canonical).await
@@ -2271,36 +2381,49 @@ async fn carry_closed_body_in(
     doc_id: &str,
     book_id: &str,
     canonical: &[u8],
-) -> StorageResult<Option<bool>> {
+) -> StorageResult<ClosedCarry> {
     let store = DocStore::with_backend(backend.clone(), doc_id);
-    let planned = crate::doc_lock::locked(doc_id, async {
+    let done = crate::doc_lock::locked(doc_id, async {
         let Some(seed) = read_seed_in(backend, doc_id).await? else {
-            return Ok::<_, rinch_storage::StorageError>(None);
+            return Ok::<_, rinch_storage::StorageError>(ClosedCarry::Cannot);
         };
         let Stored::Whole(stored) = store.load_whole().await? else {
-            return Ok(None);
+            return Ok(ClosedCarry::Cannot);
         };
-        Ok(match plan_carry(&seed, Some(&stored), None, canonical, doc_id) {
+        let Some(ours) = crate::sync::body_whole(&stored) else {
+            return Ok(ClosedCarry::Cannot);
+        };
+        let done = match plan(&seed, &ours, canonical, doc_id) {
             Some(Planned::Carried(merged)) => {
                 store.replace_unlocked(&merged).await?;
-                Some(true)
+                ClosedCarry::Carried
             }
-            Some(Planned::Canonical) => Some(false),
-            None => None,
-        })
+            Some(Planned::Canonical) => {
+                store.replace_unlocked(canonical).await?;
+                ClosedCarry::Replaced
+            }
+            Some(Planned::Related) => ClosedCarry::Related,
+            None => return Ok(ClosedCarry::Cannot),
+        };
+        drop_seed_in(backend, doc_id).await;
+        Ok(done)
     })
     .await?;
-    match planned {
-        Some(true) => {
+    match done {
+        ClosedCarry::Carried => {
             crate::sync::mark_unsent(doc_id, book_id);
-            forget_seed(doc_id);
-            mark_body_shares_server_history(doc_id).await?;
             log::info!("local-first: {doc_id}: this device's edits were carried onto the server's copy");
         }
-        Some(false) => log::info!("local-first: {doc_id}: this device's copy holds no edit of its own; not kept"),
-        None => {}
+        ClosedCarry::Replaced => {
+            log::info!("local-first: {doc_id}: this device's copy holds no edit of its own; took the server's")
+        }
+        ClosedCarry::Related => {
+            log::info!("local-first: {doc_id}: this copy already shares the server's history; not carried again")
+        }
+        ClosedCarry::Open | ClosedCarry::Cannot => return Ok(done),
     }
-    Ok(planned)
+    mark_body_shares_server_history(doc_id).await?;
+    Ok(done)
 }
 
 // ── Headless bodies (sync engine slice 5) ────────────────────────────────────
@@ -3107,7 +3230,11 @@ async fn seed_and_host_kind(
     };
     // What it was seeded with, first: what the author types from here on is the difference,
     // carried onto the server's copy should that replace this one ([`install_server_body`]).
-    record_seed_in(&store.backend, store.doc_id(), &snapshot).await?;
+    // Best effort: without it the body attaches all the same, and a 409 keeps this copy
+    // aside as before.
+    if let Err(e) = record_seed_in(&store.backend, store.doc_id(), &snapshot).await {
+        log::warn!("local-first: {}: could not store what it was seeded with: {e}", store.doc_id());
+    }
     // A document of its own (nothing readable was stored), so a line of its own. The
     // caller holds the lock ([`attach_body_inner`]).
     let (generation, line) = store.replace_unlocked(&snapshot).await?;
@@ -3888,6 +4015,66 @@ mod tests {
         // Only opened: the server's copy as it is.
         assert!(matches!(plan_carry(&seed, Some(&whole(seed.clone())), Some(&seed), &canonical, "d"), Some(Planned::Canonical)));
         assert!(plan_carry(&seed, None, None, &canonical, "d").is_none());
+    }
+
+    /// Review M1, the courier in another tab: a copy already carried onto the server's (it
+    /// descends from it) met again with a seed (one left behind, or written again before
+    /// the first was let go of) is not carried a second time, which would make its typing
+    /// twice; it is delivered as it is.
+    #[test]
+    fn a_copy_already_carried_is_not_carried_again() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, seeded_node) = b.seeded_from(&canonical);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        use_test_backend(backend.clone());
+        let doc = "chapter:carried-twice";
+        let store = DocStore::with_backend(backend.clone(), doc);
+        block_on(record_seed_in(&backend, doc, &seed)).unwrap();
+        let generation = block_on(store.publish_snapshot(&seed)).unwrap();
+        let typed_node = b.para("Written on device A. And more. Typed on B.");
+        let typed = b.edited(&seed, &seeded_node, &typed_node);
+        block_on(store.append_delta(&generation, 1, &delta_between(&seed, &typed))).unwrap();
+
+        let first = block_on(carry_closed_body_in(&backend, doc, "book", &canonical)).unwrap();
+        assert_eq!(first, ClosedCarry::Carried);
+        let carried = crate::sync::body_whole(&block_on(store.load()).unwrap().unwrap()).unwrap();
+
+        block_on(record_seed_in(&backend, doc, &seed)).unwrap();
+        let again = block_on(carry_closed_body_in(&backend, doc, "book", &canonical)).unwrap();
+        assert_eq!(again, ClosedCarry::Related);
+        let stored = crate::sync::body_whole(&block_on(store.load()).unwrap().unwrap()).unwrap();
+        assert_eq!(stored, carried, "nothing written");
+        let shown: DocNode = serde_json::from_str(&project_rescue(&whole(stored)).unwrap()).unwrap();
+        assert_eq!(b.schema.node_from_doc(&shown).unwrap(), typed_node, "the typing is in it once");
+        assert_eq!(block_on(read_seed_in(&backend, doc)).unwrap(), None, "the stale seed is let go of");
+        crate::sync::forget_unsent_label(doc);
+    }
+
+    /// Review S3: a closed copy seeded here and never typed in takes the server's copy (so
+    /// its courier has it delivered, rather than striking every pass), and its seed goes.
+    #[test]
+    fn a_closed_copy_with_no_edit_of_its_own_takes_the_servers() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, _) = b.seeded_from(&canonical);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        use_test_backend(backend.clone());
+        let doc = "chapter:only-opened";
+        let store = DocStore::with_backend(backend.clone(), doc);
+        block_on(record_seed_in(&backend, doc, &seed)).unwrap();
+        block_on(store.publish_snapshot(&seed)).unwrap();
+
+        let done = block_on(carry_closed_body_in(&backend, doc, "book", &canonical)).unwrap();
+        assert_eq!(done, ClosedCarry::Replaced);
+        let stored = block_on(store.load()).unwrap().unwrap();
+        assert_eq!(crate::sync::body_whole(&stored).unwrap(), crate::sync::body_whole(&whole(canonical.clone())).unwrap());
+        assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty());
+        assert!(!crate::sync::label_has_unsent(doc), "nothing of its own to send");
+        assert!(block_on(body_shares_server_history(doc)).unwrap());
+        assert_eq!(block_on(read_seed_in(&backend, doc)).unwrap(), None);
     }
 
     /// `install_server_body` for a body no editor holds: the stored copy is kept only if it

@@ -31,6 +31,11 @@ pub(crate) enum Carry {
     /// The server's copy with ours' changes made on it: one whole document, descending
     /// from the server's.
     Carried(Vec<u8>),
+    /// Ours already shares history with the server's copy (it holds a change the server's
+    /// copy also holds, as a copy this or another tab already carried does): an ordinary
+    /// exchange merges the two. Carrying it again would make its typing a second time, with
+    /// a new client, so the server would show it twice. The seed is stale.
+    Related,
     /// Nothing can be carried: a block both sides changed, or a document that does not
     /// read. The caller keeps ours aside.
     Cannot(&'static str),
@@ -43,6 +48,16 @@ const MAX_CELLS: usize = 4_000_000;
 /// Carry `ours` (a whole body document, this device's) onto `theirs` (the server's copy),
 /// given `seed`, the document ours was seeded with.
 pub(crate) fn carry(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
+    match related(ours, theirs) {
+        Some(false) => {}
+        Some(true) => return Carry::Related,
+        None => return Carry::Cannot("a copy does not read"),
+    }
+    carry_unrelated(seed, ours, theirs)
+}
+
+/// [`carry`] for two copies already known to share no history.
+fn carry_unrelated(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
     let schema = Rc::new(Schema::starter_kit());
     let read = |bytes: &[u8]| -> Option<Node> {
         CollabSession::from_bytes(bytes).ok()?.projected_doc(&schema).ok()
@@ -59,12 +74,13 @@ pub(crate) fn carry(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
     if ours == seed || ours == theirs {
         return Carry::Nothing;
     }
-    let Some(blocks) = merge3(
+    let blocks = match merge3(
         seed.content().children(),
         ours.content().children(),
         theirs.content().children(),
-    ) else {
-        return Carry::Cannot("a paragraph changed on both sides");
+    ) {
+        Ok(blocks) => blocks,
+        Err(why) => return Carry::Cannot(why),
     };
     if blocks.is_empty() {
         return Carry::Cannot("the merge leaves no paragraph");
@@ -84,18 +100,53 @@ pub(crate) fn carry(seed: &[u8], ours: &[u8], theirs: &[u8]) -> Carry {
     Carry::Carried(bytes)
 }
 
+/// Whether two whole body documents share history: a yrs client id in both state vectors,
+/// the server's own test (`histories_are_unrelated` in plotweb-server's sync), turned
+/// round. An empty document shares nothing. `None` when either does not load.
+pub(crate) fn related(a: &[u8], b: &[u8]) -> Option<bool> {
+    let (a, b) = (state_vector(a)?, state_vector(b)?);
+    Some(a.iter().any(|(client, _)| b.contains_client(client)))
+}
+
+fn load(bytes: &[u8]) -> Option<yrs::Doc> {
+    use yrs::updates::decoder::Decode;
+    use yrs::Transact;
+    let doc = yrs::Doc::new();
+    let update = yrs::Update::decode_v1(bytes).ok()?;
+    doc.transact_mut().apply_update(update).ok()?;
+    Some(doc)
+}
+
+fn state_vector(bytes: &[u8]) -> Option<yrs::StateVector> {
+    use yrs::{ReadTxn, Transact};
+    Some(load(bytes)?.transact().state_vector())
+}
+
+/// What `later` holds that `earlier` does not, as one update (`later` descends from
+/// `earlier`, as a [`Carry::Carried`] copy does from the server's).
+pub(crate) fn update_since(later: &[u8], earlier: &[u8]) -> Option<Vec<u8>> {
+    use yrs::{ReadTxn, Transact};
+    let earlier = state_vector(earlier)?;
+    Some(load(later)?.transact().encode_state_as_update_v1(&earlier))
+}
+
+/// Why [`merge3`] merged nothing.
+const CLASH: &str = "a paragraph changed on both sides";
+const TOO_LONG: &str = "the changed stretch is too long to compare";
+
 /// A three-way merge of block lists: what changed between `base` and `ours` and between
-/// `base` and `theirs`, both applied. `None` when a stretch of `base` was changed on both
-/// sides, differently (two insertions at one place included).
-pub(crate) fn merge3(base: &[Node], ours: &[Node], theirs: &[Node]) -> Option<Vec<Node>> {
+/// `base` and `theirs`, both applied. Refused when a stretch of `base` was changed on both
+/// sides, differently (two insertions at one place included), or when the changed middle is
+/// too long to compare.
+pub(crate) fn merge3(base: &[Node], ours: &[Node], theirs: &[Node]) -> Result<Vec<Node>, &'static str> {
     if ours == base || ours == theirs {
-        return Some(theirs.to_vec());
+        return Ok(theirs.to_vec());
     }
     if theirs == base {
-        return Some(ours.to_vec());
+        return Ok(ours.to_vec());
     }
-    let in_ours = matched(base, ours)?;
-    let in_theirs = matched(base, theirs)?;
+    let in_ours = matched(base, ours).ok_or(TOO_LONG)?;
+    let in_theirs = matched(base, theirs).ok_or(TOO_LONG)?;
     let (mut b, mut o, mut t) = (0, 0, 0);
     let mut out = Vec::with_capacity(ours.len().max(theirs.len()));
     loop {
@@ -109,13 +160,13 @@ pub(crate) fn merge3(base: &[Node], ours: &[Node], theirs: &[Node]) -> Option<Ve
         } else if tc == bc {
             out.extend_from_slice(oc);
         } else {
-            return None;
+            return Err(CLASH);
         }
         let Some((bi, oi, ti)) = next else { break };
         out.push(theirs[ti].clone());
         (b, o, t) = (bi + 1, oi + 1, ti + 1);
     }
-    Some(out)
+    Ok(out)
 }
 
 /// For each block of `a`, the block of `b` it is matched with in a longest common
@@ -302,8 +353,9 @@ mod tests {
         let b = Bodies::new();
         let written = b.doc(&["One."]);
         let seed = b.hosted(&written);
-        assert!(matches!(carry(&seed, b"garbage", &seed), Carry::Cannot(_)));
-        assert!(matches!(carry(b"garbage", &seed, &seed), Carry::Cannot(_)));
+        let theirs = b.hosted(&written);
+        assert!(matches!(carry(&seed, b"garbage", &theirs), Carry::Cannot(_)));
+        assert!(matches!(carry(b"garbage", &seed, &theirs), Carry::Cannot(_)));
         assert!(matches!(carry(&seed, &seed, b"garbage"), Carry::Cannot(_)));
     }
 
@@ -311,6 +363,7 @@ mod tests {
     fn merge3_takes_each_sides_changes_and_refuses_a_clash() {
         let b = Bodies::new();
         let blocks = |texts: &[&str]| b.doc(texts).content().children().to_vec();
+        let merge3 = |base: &[Node], ours: &[Node], theirs: &[Node]| merge3(base, ours, theirs).ok();
         // Disjoint edits: an edit and an addition here, an insertion and a deletion there.
         assert_eq!(
             merge3(
@@ -332,5 +385,151 @@ mod tests {
         assert_eq!(merge3(&base, &blocks(&["a", "x", "b", "c", "d"]), &blocks(&["a", "y", "b", "c", "d"])), None);
         // A deletion on one side, an edit of the same block on the other.
         assert_eq!(merge3(&base, &blocks(&["a", "c", "d"]), &blocks(&["a", "B", "c", "d"])), None);
+    }
+
+    /// Two documents' updates merged into one, as the server merges what it is sent.
+    fn merged(a: &[u8], b: &[u8]) -> Vec<u8> {
+        use yrs::updates::decoder::Decode;
+        use yrs::{ReadTxn, Transact};
+        let doc = yrs::Doc::new();
+        for bytes in [a, b] {
+            doc.transact_mut().apply_update(yrs::Update::decode_v1(bytes).unwrap()).unwrap();
+        }
+        let out = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+        out
+    }
+
+    /// Review M1: a copy already carried (it descends from the server's) met with a seed
+    /// that is still there (another tab's courier racing the seed's removal, a removal that
+    /// failed, a late 409) is not carried again. Carried again, the typing is made a second
+    /// time by a new client, and the server, merging both, shows it twice.
+    #[test]
+    fn a_copy_already_sharing_the_servers_history_is_not_carried_again() {
+        let b = Bodies::new();
+        let written = b.doc(&["Herons waited by the sluice."]);
+        let theirs = b.hosted(&written);
+        let seed = b.hosted(&written);
+        let typed = b.doc(&["Herons waited by the sluice. The tide turned."]);
+        let ours = b.edited(&seed, &written, &typed);
+        let Carry::Carried(once) = carry(&seed, &ours, &theirs) else { panic!("carried") };
+        assert_eq!(related(&once, &theirs), Some(true));
+        assert_eq!(related(&ours, &theirs), Some(false));
+
+        assert!(matches!(carry(&seed, &once, &theirs), Carry::Related));
+
+        // What the guard prevents.
+        let Carry::Carried(twice) = carry_unrelated(&seed, &once, &theirs) else { panic!("unguarded") };
+        let server = b.read(&merged(&once, &twice));
+        let text = format!("{server:?}");
+        assert_eq!(text.matches("The tide turned.").count(), 2, "{text}");
+
+        // An update from the carried copy onto the server's is exactly the carried typing.
+        let update = update_since(&once, &theirs).unwrap();
+        assert_eq!(b.read(&merged(&theirs, &update)), typed);
+    }
+
+    /// A document read from the editor's own JSON.
+    fn rich(b: &Bodies, content: serde_json::Value) -> Node {
+        let doc: DocNode = serde_json::from_value(serde_json::json!({"type": "doc", "content": content})).unwrap();
+        b.schema.node_from_doc(&doc).unwrap()
+    }
+
+    fn italic_para(lead: &str) -> serde_json::Value {
+        serde_json::json!({"type": "paragraph", "content": [
+            {"type": "text", "text": lead},
+            {"type": "text", "text": "slowly", "marks": [{"type": "italic"}]},
+            {"type": "hard_break"},
+            {"type": "text", "text": "and on."},
+        ]})
+    }
+
+    fn link_para(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "paragraph", "content": [
+            {"type": "text", "text": text, "marks": [{"type": "link", "attrs": {"href": "https://example.com/map"}}]},
+        ]})
+    }
+
+    fn image_para(alt: &str) -> serde_json::Value {
+        serde_json::json!({"type": "paragraph", "content": [
+            {"type": "text", "text": "Here: "},
+            {"type": "image", "attrs": {"src": "/api/images/heron.png", "alt": alt}},
+        ]})
+    }
+
+    /// Marks, a scene break, an inline image and a hard break survive the carry and read
+    /// back as merged; a paragraph holding an image changed on both sides is a conflict.
+    #[test]
+    fn rich_paragraphs_carry_and_clash_like_plain_ones() {
+        let b = Bodies::new();
+        let hr = serde_json::json!({"type": "horizontal_rule"});
+        let written = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The map"), image_para("a heron")]));
+        let seed = b.hosted(&written);
+        let theirs_base = b.hosted(&written);
+
+        // Ours edits the italic paragraph (before its hard break); theirs the link.
+        let ours_doc = rich(&b, serde_json::json!([italic_para("It moved very "), hr, link_para("The map"), image_para("a heron")]));
+        let ours = b.edited(&seed, &written, &ours_doc);
+        let theirs_doc = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The old map"), image_para("a heron")]));
+        let theirs = b.edited(&theirs_base, &written, &theirs_doc);
+        let Carry::Carried(carried) = carry(&seed, &ours, &theirs) else { panic!("carried") };
+        assert_eq!(
+            b.read(&carried),
+            rich(&b, serde_json::json!([italic_para("It moved very "), hr, link_para("The old map"), image_para("a heron")]))
+        );
+
+        // A scene break and a paragraph added at the end, apart from theirs' link edit.
+        let end = serde_json::json!({"type": "paragraph", "content": [{"type": "text", "text": "The end."}]});
+        let ours_doc = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The map"), image_para("a heron"), hr, end]));
+        let ours = b.edited(&seed, &written, &ours_doc);
+        let Carry::Carried(carried) = carry(&seed, &ours, &theirs) else { panic!("carried") };
+        assert_eq!(
+            b.read(&carried),
+            rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The old map"), image_para("a heron"), hr, end]))
+        );
+        // A scene break inserted right beside the paragraph theirs changed is one stretch
+        // changed on both sides: a conflict, never a guess.
+        let ours_doc = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The map"), hr, image_para("a heron")]));
+        let ours = b.edited(&seed, &written, &ours_doc);
+        assert!(matches!(carry(&seed, &ours, &theirs), Carry::Cannot(_)));
+
+        // Both changed the image's paragraph: its alt here, its text there.
+        let ours_doc = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The map"), image_para("a grey heron")]));
+        let ours = b.edited(&seed, &written, &ours_doc);
+        let theirs_doc = rich(&b, serde_json::json!([italic_para("It moved "), hr, link_para("The map"), {"type": "paragraph", "content": [
+            {"type": "text", "text": "There: "},
+            {"type": "image", "attrs": {"src": "/api/images/heron.png", "alt": "a heron"}},
+        ]}]));
+        let theirs = b.edited(&theirs_base, &written, &theirs_doc);
+        assert!(matches!(carry(&seed, &ours, &theirs), Carry::Cannot(_)));
+    }
+
+    /// The server's copy of an empty chapter holds no block at all (its CRDT's content is
+    /// empty, and it reads as the starter paragraph); the device, seeded with that
+    /// paragraph, types into it.
+    #[test]
+    fn typing_into_an_empty_chapter_is_carried() {
+        use yrs::{Array, ReadTxn, Transact};
+        let b = Bodies::new();
+        let empty = {
+            let doc = load(&b.hosted(&b.doc(&["Gone."]))).unwrap();
+            let content = doc.get_or_insert_array("content");
+            {
+                let mut txn = doc.transact_mut();
+                let len = content.len(&txn);
+                content.remove_range(&mut txn, 0, len);
+            }
+            let bytes = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+        let shown = b.read(&empty);
+        assert_eq!(shown, b.doc(&[""]), "no block reads as the starter paragraph");
+        let seed = b.hosted(&shown);
+        let typed = b.doc(&["First words."]);
+        let ours = b.edited(&seed, &shown, &typed);
+        let Carry::Carried(carried) = carry(&seed, &ours, &empty) else { panic!("carried") };
+        assert_eq!(b.read(&carried), typed);
+        assert_eq!(b.read(&merged(&empty, &update_since(&carried, &empty).unwrap())), typed);
+        // Only opened: nothing.
+        assert!(matches!(carry(&seed, &seed, &empty), Carry::Nothing));
     }
 }

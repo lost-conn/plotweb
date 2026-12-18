@@ -2616,10 +2616,16 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
 /// (`refusal`, a 409), or it was never exchanged (`None`). If it was seeded here and typed
 /// into before its first exchange, what was typed is carried onto the server's copy
 /// (`local_store::carry_closed_body`), which takes its place, and the delivery starts again
-/// with it. Otherwise the delivery fails (a strike, as a refused one always was; `None`: this
-/// side could not carry it): the body stays unsent and is reconciled when next opened.
+/// with it. A copy with no edit of its own takes the server's copy and is delivered by that;
+/// one already sharing the server's history (its seed left behind) is delivered as it is;
+/// and with no server copy at all (never exchanged), ours stands and is delivered, as an
+/// open body's first exchange would establish it. Otherwise the delivery fails (a strike, as
+/// a refused one always was; `None`: this side could not carry it): the body stays unsent and
+/// is reconciled when next opened.
 #[cfg(not(test))]
 fn carry_then_deliver(doc_id: String, book_id: String, url: String, refusal: Option<BinError>) {
+    // What the server will hold once the stored copy is its own, up to here.
+    let seq = pending_seq(&doc_id);
     send_get_canonical(&url, move |result| {
         let canonical = match result {
             Ok(canonical) => canonical,
@@ -2629,7 +2635,22 @@ fn carry_then_deliver(doc_id: String, book_id: String, url: String, refusal: Opt
             }
         };
         let Some(bytes) = canonical.bytes.clone() else {
-            delivery_failed(&doc_id, &book_id, refusal.as_ref());
+            if refusal.is_some() {
+                delivery_failed(&doc_id, &book_id, refusal.as_ref());
+                return;
+            }
+            // Nothing on the server to reconcile with: ours stands (`take_server_body`'s
+            // "no canonical copy").
+            crate::local_store::spawn(async move {
+                if let Err(e) = crate::local_store::mark_body_shares_server_history(&doc_id).await {
+                    log::warn!("sync {doc_id}: {e}");
+                    delivery_waits(&doc_id, &book_id);
+                    return;
+                }
+                crate::local_store::forget_seed(&doc_id);
+                delivery_done(&doc_id);
+                deliver_body(&doc_id, &book_id);
+            });
             return;
         };
         crate::local_store::spawn(async move {
@@ -2642,17 +2663,27 @@ fn carry_then_deliver(doc_id: String, book_id: String, url: String, refusal: Opt
                 delivery_failed(&doc_id, &book_id, refusal.as_ref());
                 return;
             }
-            match crate::local_store::carry_closed_body(&doc_id, &book_id, &bytes).await {
-                Ok(Some(true)) => {
-                    if let Err(e) =
-                        crate::local_store::record_identity(&doc_id, canonical.lineage.as_deref(), canonical.epoch).await
-                    {
-                        log::warn!("sync {doc_id}: {e}");
-                    }
+            use crate::local_store::ClosedCarry;
+            let carried = crate::local_store::carry_closed_body(&doc_id, &book_id, &bytes).await;
+            if matches!(carried, Ok(ClosedCarry::Carried | ClosedCarry::Replaced | ClosedCarry::Related)) {
+                if let Err(e) =
+                    crate::local_store::record_identity(&doc_id, canonical.lineage.as_deref(), canonical.epoch).await
+                {
+                    log::warn!("sync {doc_id}: {e}");
+                }
+            }
+            match carried {
+                Ok(ClosedCarry::Carried | ClosedCarry::Related) => {
                     delivery_done(&doc_id);
                     deliver_body(&doc_id, &book_id);
                 }
-                Ok(_) => delivery_failed(&doc_id, &book_id, refusal.as_ref()),
+                // The store holds the server's copy: delivered, if nothing came after it.
+                Ok(ClosedCarry::Replaced) => {
+                    let sent = crate::local_store::PersistedDoc { snapshot: bytes, deltas: Vec::new() };
+                    body_delivered(&doc_id, &book_id, seq, Some(sent)).await;
+                }
+                Ok(ClosedCarry::Open) => delivery_done(&doc_id),
+                Ok(ClosedCarry::Cannot) => delivery_failed(&doc_id, &book_id, refusal.as_ref()),
                 Err(e) => {
                     log::warn!("sync {doc_id}: could not carry it onto the server's copy: {e}");
                     delivery_waits(&doc_id, &book_id);
