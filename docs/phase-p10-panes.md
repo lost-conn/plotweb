@@ -1,11 +1,14 @@
 # Phase P, slice P10: panes (design pass)
 
-Status: **draft for the author** (2026-12-18), written before any code, on `main` at
-235d75f (P9 complete). It covers what the book page is today and why one pane is baked into
-it, the layout model and where it is kept, focus and follow mode, stacking, edge-drop
-splits and presets, narrow screens, keeping work safe when a pane closes or changes, the
-same document in two panes, nine live editors, desktop and web, accessibility, the
-sub-PRs, the risks, what is deferred, and the questions only the author can answer (§16).
+Status: **design agreed** (2026-12-18): the author accepted every recommendation in §16
+except Q3, where he chose **(c) never twice**: a scene, note or tool already open in a pane
+is never opened a second time; every way of opening it focuses the pane that has it (§8).
+Written before any code, on `main` at 235d75f (P9 complete). It covers what the book page
+is today and why one pane is baked into it, the layout model and where it is kept, focus
+and follow mode, stacking, edge-drop splits and presets, narrow screens, keeping work safe
+when a pane closes or changes, the one-document-one-pane rule, nine live editors, desktop
+and web, accessibility, the sub-PRs, the risks, what is deferred, and the author's
+decisions (§16).
 Background: `docs/phase-p-projects.md` (decision 4 of 2026-12-09, the P10 row, "Spikes",
 "Biggest risks"), `design/06-projects-mockup.html` (the Workspace and Phone views, the
 "Panes" design note and its script), `docs/phase-p7-binder.md` (decision 2: the editor by
@@ -26,9 +29,12 @@ editor *kind*; sync keeps one open body per kind registered; and the flush that 
 last seconds of typing asks "which pane is active?" and finds one answer. P10 turns each of
 those "one" into "one per pane", behind the same guards that the v17 hotfix and PR #62
 put in after real text was lost, and only then draws columns, stacks, drops and tabs on top.
-None of the three spikes the plan asked for has been run, so the first slice runs them and
-nothing visible ships until they pass. The server and the project document do not change:
-P10 is a client slice from end to end.
+A document is never open in two panes (Q3 = (c)), so "one per pane" never becomes "two on
+one document": each body still has exactly one editor, one session and one stored writer,
+as today. None of the three spikes the plan asked for has been run; Q3 retires the first,
+the second is P10b's design, and the third (nine editors) runs first, before anything
+visible ships. The server and the project document do not change: P10 is a client slice
+from end to end.
 
 The running example is P9's *The Salt Road* project: the author writes *Dawn at the
 marker stones* (Ch. 1, sc. 1) in the left column, with *Ines Varga* (the scene's POV) and
@@ -176,7 +182,7 @@ calendar) when it has none; one debounce, one flush arm, one session slot.
 
 It matters to P10 because every pane must host an editor. With two kinds, each pane
 carries two handles (eighteen at a full grid) and every per-pane table in §7 has two arms.
-Q1 asks where it goes.
+Q1 decided where it goes: its plumbing is merged in P10b (Q1 = (b)).
 
 ### 1.9 The spikes: none has been run
 
@@ -201,9 +207,11 @@ test in PlotWeb. What exists that bears on them:
   `collab_receive` (`rinch-editor-view/src/handle/collaboration.rs:43`, `:79`, `:125`;
   tests in `handle/tests/collab/convergence.rs`), including a **read-only guest** that keeps
   receiving (`handle/tests/collab/read_only.rs:39`). That is the editor half. PlotWeb's
-  half is untested: one stored document written by two sessions (each `OutboundSink`
+  half was never tried: one stored document written by two sessions (each `OutboundSink`
   records only its own handle's edits, `local_store.rs:713`), one generation re-pointed by
   `republish_body`, one sync registration merging into one of two sessions.
+  **Retired by Q3 = (c)**: a document is never open in two panes (§8), so none of these
+  questions arises and spike 1 is not run.
 - **For 2:** the four-rule `claim_write` and its tests (`flush.rs:303-393`) and the e2e
   exit specs (`notes-flush-on-exit`, `chapter-body-crosstalk`, `no-save-without-edit`,
   `editor-title-switch`) cover one surface per kind; nothing covers a surface that is
@@ -211,9 +219,10 @@ test in PlotWeb. What exists that bears on them:
 - **For 3:** nothing. No perf harness exists for typing; rinch MCP has `perf_stats` for
   the native window.
 
-So the design treats all three as open, and **P10a runs them before anything else**
-(§13). The design below is written for the outcome the plan hopes for, and says at each
-point what changes if a spike fails.
+So the design treats spikes 2 and 3 as open. **P10a runs spike 3 before anything else**;
+spike 2 is P10b's design (§7), and its exit is P10b's test list (§13). Spike 1 is retired
+by Q3 = (c). The design below is written for the outcome the plan hopes for, and §9 says
+what changes if spike 3 fails (Q8: unfocused panes become read views).
 
 ### 1.10 What that adds up to
 
@@ -257,10 +266,16 @@ pub struct Pane {
 
 This is the mockup's `columns: [{ width, panes: [{ node, height, follow? }] }]` with a
 stable pane id and a focus. Every operation is a pure function on it
-(`split_right(layout, pane, view)`, `split_down`, `close`, `replace`, `focus_move(dir)`,
-`apply_preset`, `resize`), and the caps are enforced there: `split_right` refuses a fourth
-column, `split_down` a fourth pane in a column, `close` never removes the last pane (it
-empties it, §3.2). The grid in §4 and the tabs in §6 are two drawings of the same record.
+(`open(layout, view, how)`, `split_right(layout, pane)`, `split_down`, `close`,
+`focus_move(dir)`, `apply_preset`, `retarget_follow`, `back`, `resize`), and the caps are
+enforced there: `split_right` refuses a fourth column, `split_down` a fourth pane in a
+column, `close` never removes the last pane (it empties it, §3.2). The grid in §4 and the
+tabs in §6 are two drawings of the same record.
+
+**One invariant above the caps (Q3 = (c)): no view appears twice.** Every operation that
+puts a view in a pane first asks `Layout::find(view)`; if a pane already shows it, the
+operation **focuses that pane and changes nothing else** (`Opened::Focused(pane)` rather
+than `Opened::Placed(pane)`). `Empty` is the only view that may repeat. §8 lists every path.
 
 ### 2.2 What a pane can show
 
@@ -283,7 +298,10 @@ pub enum View {
 
 `BookPane` becomes `View` (one variant each, plus `Empty`; `Editor` and `NoteEditor` fold
 into `Node`, the mode being the open rule's answer). A `Node` that is a manuscript root
-shows its manuscript view, as a click on a root row does today. **Preview** stays a route
+is normalised to `Manuscript(root)`, as a click on a root row shows its view today, so the
+two spellings can never sit in two panes. Two views are the same when their variant and
+target are equal: `History(The Salt Road)` and `History(Tidewater)` may both be open, two
+`Timeline`s may not (`None` is resolved to the manuscript §3.4 names before comparing). **Preview** stays a route
 of its own (Q10). **Find** stays a floating overlay; it searches the focused pane's text
 ("This chapter") or the manuscripts (§3.4). The **feedback rail** belongs to the focused
 pane while it shows a scene (mockup: "The feedback rail belongs to the focused manuscript
@@ -317,8 +335,10 @@ the caps are dropped from the end; widths and heights are renormalised; a pane w
 node is gone (deleted on another device, in another project's layout copied by hand) or
 whose manuscript is no longer live shows `Empty` with one line ("*Low water* is in the
 trash." / "That is no longer in this project."), never an error; a `focus` or `source`
-naming no pane falls back to the first pane. A layout naming nothing at all is today's
-page: one pane with the open manuscript's view. Repair is pure and host-tested.
+naming no pane falls back to the first pane; a view stored in two panes (a hand-edited or
+corrupt value) is kept in the first in reading order and the others show `Empty`. A layout
+naming nothing at all is today's page: one pane with the open manuscript's view. Repair is
+pure and host-tested.
 
 ### 2.5 What is not in it
 
@@ -345,26 +365,33 @@ as if the author were still there.
 
 ### 3.2 Opening things: replace, beside, split
 
-| Gesture | Opens | Notes |
+Every row below first applies §2.1's invariant: **if some pane already shows what is being
+opened, that pane is focused and nothing else changes** (no split, no replace, no Back
+entry). The pane flashes its teal line once so the eye finds it, and on tabs or stops it
+becomes the selected one. §8 goes through every path.
+
+| Gesture | Opens (when nothing shows it yet) | Notes |
 |---|---|---|
 | Click a binder row, a card, a search hit, an outline entry | **In the focused pane** (replaces what it shows) | Today's behaviour, per pane; the pane's own Back returns |
 | **Shift**-click (Cmd/Ctrl too) | In a new pane **to the right** of the focused one | Mockup |
 | **Alt**-click | In a new pane **below** the focused one | Mockup |
-| A link or chip in the text: POV, setting, cast, Appears in, "Notes here", a note's `@`/`$` link | **Beside**: the pane already showing it, else the follow pane, else a split right, else below, else the least recently focused other pane | Mockup's `open(…,"beside")`; the toast says when a pane was reused |
-| A tool (Timeline, History, Typography, Beta readers, Calendar) | Q4 (recommended: beside, as above) | Today: replaces the one pane |
-| A pane header's split buttons | Splits that pane; the new pane shows Q3's choice | Mockup: the same view |
+| A link or chip in the text: POV, setting, cast, Appears in, "Notes here", a note's `@`/`$` link | **Beside**: the follow pane, else a split right, else below, else the least recently focused other pane | Mockup's `open(…,"beside")`; the toast says when a pane was reused |
+| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4) | Today: replaces the one pane |
+| A pane header's split buttons | A new **empty** pane right of / below that pane, focused, listing the last few things opened that no pane shows | The mockup split copied the view; Q3 = (c) rules that out |
 | Close (×) | Closes the pane (§7); the last pane is emptied, not removed | |
 
 A pane remembers where it came from: **Back** is per pane (`note_return`, `scene_return`,
 `timeline_back`, `calendar_return` become one small stack on the pane, not page-wide
 fields), so the note opened from a scene's POV chip in the right column returns there, not
-to whatever the left column shows. When the grid is full, "beside" reuses a pane and says
+to whatever the left column shows. Back **skips** entries another pane shows now (they are
+on screen already) and goes to the first one that is not; with none left, Back is hidden.
+When the grid is full, "beside" reuses a pane and says
 "All nine panes are in use, so it opened in *Ines Varga*'s pane." (mockup wording).
 
 ### 3.3 Follow mode
 
 A follow pane shows something **derived from the scene the author is writing**, and
-changes when that scene changes. Q2 decides what. The recommended version:
+changes when that scene changes. As decided (Q2 = (a)):
 
 - **The source** is the pane the author last focused while it showed a scene
   (`Layout.source`). Focusing a follow pane, a note or the timeline does not change it, so
@@ -383,8 +410,15 @@ changes when that scene changes. Q2 decides what. The recommended version:
   (badge gone, a one-line toast "Stopped following: you're editing *Ines Varga*. Follow
   again from ⋯"). A pane is therefore never retargeted under text the author is typing,
   which removes the most dangerous new exit (§7.4) rather than only guarding it.
+- **When the target is already open in another pane** (the author opened *Ines Varga* in
+  the left column, and the scene's POV is *Ines Varga*), the follow pane **does not open a
+  second copy**: it keeps what it showed, and its badge says "POV *Ines Varga* is open in
+  the left column", a click on which focuses that pane. When that pane later shows
+  something else or closes, the follow pane takes the target up at the next change of
+  source or at once (it re-checks whenever the layout changes).
 - **Opening beside prefers the follow pane** (mockup): a chip click lands there and turns
-  following off for it (it now shows what the author asked for).
+  following off for it (it now shows what the author asked for), unless another pane
+  already shows the target, which is then focused instead.
 - Follow writes nothing to the project and nothing to the server.
 
 ### 3.4 The open manuscript, with panes
@@ -407,7 +441,8 @@ side in their own faces. The font CSS moves from `#editor-main` / `#note-editor-
 distinct manuscript in view.
 
 The binder highlights **every** row that some pane shows (focused pane's row strong, the
-others faint), so the author can see what is open where.
+others faint), so the author can see what is open where, and so a click on a faint row
+(which focuses its pane, §8) does what the highlight suggests.
 
 ---
 
@@ -416,7 +451,8 @@ others faint), so the author can see what is open where.
 ### 4.1 Columns (P10 row, part a)
 
 - 1–3 columns. Split right inserts a column after the pane's own and gives the new one
-  half of that column's width. Closing a column gives its width to its left neighbour
+  half of that column's width; the new pane is `Empty` (or what was being opened into it,
+  §3.2). Closing a column gives its width to its left neighbour
   (the right one if it was first).
 - **Resize**: a 6px handle between columns (pointer drag, a double-click resets to equal),
   clamped so no column is narrower than `PANE_MIN_PX` (400px, tuned on real screens in
@@ -470,8 +506,10 @@ A row dragged over a pane shows one of three targets (mockup `zone()`):
 - **Anywhere else**: open in this pane (replace).
 
 The right edge wins where the two overlap. At a cap the edge simply is not offered (the
-pane highlights as "replace"). Drops use rinch's drag events, the same mechanism as the
-binder's drop rows (P7c), which works natively.
+pane highlights as "replace"). **A row some pane already shows** offers no targets at all:
+while it is dragged, that pane is outlined ("Open here") and the others stay plain, and a
+drop anywhere on the stage focuses it (Q3 = (c)). Drops use rinch's drag events, the same
+mechanism as the binder's drop rows (P7c), which works natively.
 
 ### 5.2 From where
 
@@ -497,8 +535,8 @@ Every drop has a non-drag path (the binder's "Move to…" rule, P7):
 
 ### 5.4 Presets
 
-A layout control in the pane bar (mockup `seg`), a row of small grid icons. Q5 decides
-the set. Recommended four:
+A layout control in the pane bar (mockup `seg`), a row of small grid icons. Four, as
+decided (Q5 = (a)):
 
 | Preset | Shape | Fills |
 |---|---|---|
@@ -508,8 +546,11 @@ the set. Recommended four:
 | **Three columns** | `[1,1,1]` | Focused pane · POV follow · Timeline at When |
 
 Applying a preset **keeps every pane it can** in reading order (column by column, top to
-bottom), fills new places with the list above, and closes the rest through §7's close
-(nothing pending is lost; a pane holding unsaved text is flushed like any close). The
+bottom), fills new places with the list above **skipping anything a kept pane already
+shows** (the next item on the list, else `Empty`: a POV follow pane whose POV is already
+open in a kept pane starts with its badge pointing there, §3.3), and closes the rest
+through §7's close (nothing pending is lost; a pane holding unsaved text is flushed like
+any close). The
 mockup's `[1,3]`, `[2,2]` and `[3,3,3]` stay reachable by splitting.
 
 ### 5.5 A full grid
@@ -543,7 +584,7 @@ selected.
 
 ### 6.3 The phone
 
-Q7 decides. Recommended (the mockup's Phone view): each pane is a **stop** on a bottom
+As decided (Q7 = (a), the mockup's Phone view): each pane is a **stop** on a bottom
 switcher; the switcher scrolls once there are more than four; a tap switches. The binder
 stays the bottom sheet opened from the topbar's menu button (P7c), opening over whichever
 stop is in front. A tap on a POV chip jumps to the stop showing it (or opens it beside, as
@@ -588,13 +629,22 @@ pub struct Surface {
   open manuscript) or "this pane" (a pane's own render and callbacks). Each read is decided
   explicitly in P10b's diff, and named in its description.
 - **The device store** keys surfaces by `SurfaceId`, not by `BodyKind`:
-  `ACTIVE_*_BODY` → `BOUND: HashMap<SurfaceId, doc_id>`; `*_SESSION` → sessions per
-  **document** (§8), each listing the surfaces showing it; `claim_surface(surface, doc)`,
-  `surface_holds(surface, doc)`, `hold_read_only(surface, …)`, `release_surfaces()` (every
-  surface), `open_body_ids()` (every bound document). The BodyKind still travels with the
-  attach (a note's naming rules need it), but it no longer picks a slot.
+  `ACTIVE_*_BODY` → `BOUND: HashMap<SurfaceId, doc_id>`; `*_SESSION` → `SESSIONS:
+  HashMap<SurfaceId, BodySession>`, one per surface exactly as today's one per kind;
+  `claim_surface(surface, doc)`, `surface_holds(surface, doc)`, `hold_read_only(surface,
+  …)`, `release_surfaces()` (every surface), `open_body_ids()` (every bound document). The
+  BodyKind still travels with the attach (a note's naming rules need it), but it no longer
+  picks a slot. Because a document is never in two panes (§8), `BOUND` is one-to-one:
+  **`claim_surface` refuses a document another surface holds** (a debug assertion, and in
+  release it logs and binds nothing, so the pane shows the text read-only rather than open
+  a second writer). `with_body_session(doc)` still finds at most one session, so nothing
+  that calls it changes.
 - **Sync** asks `local_store::body_is_open(doc)` as now, which now means "some surface
-  shows it"; `register_body` drops only bodies no surface shows.
+  shows it"; `register_body` drops only bodies no surface shows. Each open body is
+  registered once, by its one surface, as today: **two panes never share a body
+  registration**, and an open body's merges go into its one session.
+- **`store.open_body`** (`store.rs:34`, the rescue comparison base) becomes a map by
+  document id, one entry per open body.
 
 ### 7.2 Per-pane flush
 
@@ -632,19 +682,25 @@ The v17 hotfix's two rules hold per surface:
    `surface_holds(pane, doc)` *and* that the pane still exists (a closed pane's id is never
    reused, §2.1), then `state.live()`.
 
-And two new ones:
+And three new ones:
 
 3. **A pane is never retargeted under typing.** Follow retargets only clean panes;
    typing pins (§3.3). A retarget that meets a dirty pane anyway (a race) flushes it first
    through `set_view`.
 4. **A closed pane's handle is destroyed only after its flush.** `close` = `flush_surface`,
    detach, release the binding, drop the handle; never the reverse.
+5. **One document, one surface** (Q3 = (c), §8). Enforced twice: by the layout
+   (`Layout::find` before every placement) and by the device store (`claim_surface`
+   refuses a document bound elsewhere). The second catches what the first cannot see: two
+   nodes that name one body document (which `check_push` refuses, but an old or damaged
+   project could hold), and a binding left over by a callback that raced a close.
 
 ### 7.4 Every exit
 
 | Exit | Before | After P10 |
 |---|---|---|
 | Open something in a pane (row, card, chip, search hit, Back) | `flush_pending_edits` (active) | `set_view` → `flush_surface(pane)` |
+| Open something another pane already shows | — (new) | nothing: that pane is focused, no pane changes (§8) |
 | Close a pane | — (new) | `flush_surface(pane)`, then destroy (§7.3 rule 4) |
 | A preset that drops or replaces panes | — (new) | `flush_surface` for each pane it changes |
 | Follow retarget | — (new) | only clean panes; else pinned, never retargeted |
@@ -658,34 +714,66 @@ And two new ones:
 
 ---
 
-## 8. The same document in two panes
+## 8. One document, one pane
 
-Q3 decides whether the author may have it. If yes, and spike 1 passes:
+**Decided (Q3 = (c)): never twice.** A scene, a note, a manuscript view or a tool that
+some pane already shows is never opened a second time. Every way of opening it **focuses
+the pane that has it**, flashes that pane's teal line once, and changes nothing else: no
+split, no replace, no Back entry, no flush (focus is not an exit, §3.1). On tabs and stops
+that pane's tab or stop is selected. The rule lives in one place, `Layout::open` (§2.1),
+which `panes::set_view` calls for every opener, and is backed by the device store's
+one-to-one binding (§7.3 rule 5).
 
-- **One session per document, many handles.** The first pane to open a document makes the
-  session as today (host or guest of the stored document); a second pane joins **as a
-  guest of the first handle** (`collab_snapshot` → `start_collaboration_guest`), and the
-  document's session holds a small **hub**: each handle's `outbound` goes to the one
-  `OutboundSink` (stored once) **and** to every other handle's `collab_receive`. rinch's
-  rule "the transport owns relaying" (`collaboration.rs:27-42`) is exactly this: a hub
-  fanning out raw deltas.
-- **Sync merges into the hub**, not into "the" session: `republish_body` and the sync
-  merge integrate a remote change once and fan it out to every handle.
-- **One stored writer**: only the hub's sink persists, under one generation; the hub
-  survives while any pane shows the document, and the last pane to close it flushes and
-  drops it.
-- **Undo is per pane**: each handle's history records its own typing and maps through the
-  other pane's as peer changes (rinch's history does this for collaborators).
-- **Saves**: dirty and the debounce are per pane, the stored text per document; a note's
-  title and colour save compares against what that pane loaded (`note_heading_saved`), so
-  two panes on one note write only what each changed.
-- **Find's Replace all** over a scene open in another pane replaces through that scene's
-  hub, never by loading it into the focused pane behind the other's back.
+### 8.1 Every path
 
-**If spike 1 fails**, the second pane is a **live read-only view** (rinch's read-only
-guest, `handle/tests/collab/read_only.rs:39`): it shows the text as it changes, with a line
-"Also open in the left pane: edit it there", and a click on that line focuses the editable
-pane. Nothing else in the design changes.
+| Path | When the target is already open in pane *P* |
+|---|---|
+| Click a binder row, a manuscript-view card, an outline entry, a search hit, an Appears-in entry, a timeline tick, a "Notes here" item | Focus *P*. The focused pane keeps what it shows |
+| Shift-click / Alt-click (split right / below) | Focus *P*; no split is made |
+| A chip or link opening "beside" (POV, setting, cast, `@`/`$` links) | Focus *P*; the follow pane is not touched and keeps following |
+| Edge drop (§5.1) | No drop targets are offered; *P* is outlined while dragging; the drop focuses *P* |
+| A pane header's Split right / Split down | Never a question: the new pane opens `Empty` (§3.2), with a list of recent things no pane shows |
+| A preset (§5.4) | Kept panes stay as they are; new places skip what a kept pane shows, taking the next fill or `Empty` |
+| Follow mode retargeting onto a document *P* shows | The follow pane keeps what it shows; its badge says "POV *Ines Varga* is open in the left column" (click: focus *P*); it takes the target up once *P* no longer shows it (§3.3) |
+| Back (per pane) | Entries another pane shows are skipped; Back goes to the first that is not, else is hidden (§3.2) |
+| A tool button (Timeline, Calendar, History, Typography, Beta readers) | Focus the pane showing that tool for that manuscript; `History(Tidewater)` beside `History(The Salt Road)` is allowed (different views, §2.2) |
+| History: previewing a version of a scene open in *P* | Allowed: the preview is the version's text, read-only, not the live document. A **restore** writes through the server as today; *P*'s open session receives the change through sync |
+| Find: a hit in a scene open in *P* | Focus *P* and select the hit there ("This chapter" is the focused pane's scene) |
+| Find: **Replace all** | For each scene in scope: replaced through the editor of the pane that shows it, if one does; otherwise opened in the focused pane as today. Never loaded into a second editor |
+| A feedback item ("go to quote") | Focus *P* and scroll to the quote there |
+| A new manuscript or draft opening (P9d `open_when_live`, P9e) | Focus the pane showing its view if one does; else as a click |
+| The structure arriving late, a role change (`mod.rs:307` reopen) | Same pane, same document: not an "open" for this rule |
+| A stored layout naming one view twice | Repair keeps the first (§2.4) |
+
+### 8.2 What the rule makes unnecessary
+
+- **Spike 1** (two editors on one document): not run.
+- **The per-document hub**, a second session on one document, and `start_collaboration_guest`
+  between two local handles: none exists. Each open body has **one editor, one session,
+  one `OutboundSink`, one storage generation**, exactly as today, so the question of two
+  sinks writing one stored document under one generation (`republish_body` re-pointing
+  both) does not arise.
+- **Shared body registrations**: two panes never hold one body, so sync's one-registration-
+  per-document engine and `with_body_session`'s "the surface holding it" stay true as
+  written (§7.1).
+- **Per-pane undo across panes**, Replace all through a hub, and the read-only mirror
+  fallback: not needed.
+- **Two note panes saving one note's title and colour**: cannot happen.
+
+### 8.3 The proof that no path opens a second editor
+
+Kept from P10b on, in every slice:
+- **host, property test** (`panes_model`): random sequences of every layout operation
+  (`open` with each placement, split, close, preset, follow retarget with random card
+  fields and random other panes, back, resize, repair of random stored values) never leave
+  two panes with the same non-`Empty` view, and an `open` of a shown view returns
+  `Focused(P)` with the layout unchanged but for `focus`;
+- **host** (`local_store`): `claim_surface` refuses a document bound to another surface,
+  and a refused claim binds nothing;
+- **e2e `panes-once.spec.ts`** (P10c, extended in P10d–P10f): with a scene and its POV
+  note open, every path of §8.1 is tried against them; after each the page holds exactly
+  one editor per document (each pane's editor carries `data-doc`), and the expected pane is
+  focused. Run at desktop width, as tabs and as phone stops.
 
 ---
 
@@ -716,9 +804,9 @@ What P10 does to keep it there, before any measurement:
   flushed; an unselected tab costs memory, not frame time.
 
 **Spike 3 measures, P10a, both platforms**: a throwaway build (not merged) mounts nine
-panes in the real page state from P10b's branch (or, if that is not ready, nine
-`spellchecked_editor()` handles on a test route like phase 0's `/editor-spike`), each with
-a 5k-word scene; a scripted typist types 2,000 characters in the focused pane at 10/s while
+`spellchecked_editor()` handles, each attached through `local_store` to its own stored
+5k-word scene (nine different documents, as Q3 = (c) guarantees), in a 3×3 grid on a test
+route like phase 0's `/editor-spike`; a scripted typist types 2,000 characters in the focused pane at 10/s while
 another device's edits arrive in two of the others. Web: Playwright, `performance.now()` in
 the editor's `on_change` to the next `requestAnimationFrame`, p50/p95/max reported. Native:
 rinch MCP `perf_stats` over the same run. Also measured: memory with nine documents, page
@@ -799,31 +887,30 @@ heavy run at a time); e2e in the default mode (and `npm run test:flips` where a 
 touches what a mode changes); phone widths 390 and 360; a desktop smoke through rinch MCP
 for every slice with UI.
 
-**P10a: the spikes (nothing merged but results).** Runs spike 1 and spike 3 on a branch.
-Spike 1: a host test (native target, real `EditorHandle`s, an in-memory store) with two
-handles on one stored document through the hub of §8: 1,000 random interleaved edits from
-both, plus remote deltas arriving through the sync path; the two handles, the stored
-document reloaded from scratch and a third "server" peer all agree, character for
-character; then the same in the browser (a Playwright run on the branch's build) because
-the v17 defects were invisible natively. Spike 3: §9's measurement, web and native.
-Spike 2 is P10b's design and its exit is P10b's test list. **Output:** a results section
-appended to this doc (numbers, what failed, which fallback each decision takes), and the
-spike-1 harness kept as a test if it passes. *The author sees:* nothing. **Gate:** P10b
-starts only once both results are recorded and Q3 and Q8 are settled against them.
+**P10a: the nine-editor spike (nothing merged but results).** Spike 3 only, on a branch:
+§9's measurement, web and native, with the curve at one, three, six and nine panes.
+Spike 1 is retired by Q3 = (c); spike 2 is P10b's design and its exit is P10b's test
+list. **Output:** a results section appended to this doc (numbers, and whether Q8's
+read views are needed, and for how many panes), and the harness kept as
+`npm run test:perf`. *The author sees:* nothing. **Gate:** P10b starts once the result is
+recorded; if it fails, P10b builds the read view beside the editor (Q8 = (a), or (b) if
+the curve allows).
 
 **P10b: surfaces (dark: one pane on screen).** The registry (§7.1), `PaneState` and the
-page split, the device store keyed by surface, sessions per document with the hub (or the
-read-only mirror if spike 1 failed), sync registration by "some surface shows it",
-`set_view`, `flush_surface` / `flush_all` and every exit moved onto them (§7.4, each
-named in the PR), per-pane Back stacks, per-pane font scope and the `#editor-main` ids
-replaced by per-pane attributes, the layout record and its storage (`v1`, one pane), repair
-on load. If Q1 says so, the editor's plumbing is merged here (one surface type, two modes).
-*The author sees:* nothing. *Tests:*
+page split, the device store keyed by surface (one session per surface, one surface per
+document, `claim_surface` refusing a document bound elsewhere), sync registration by
+"some surface shows it", `set_view` with `Layout::open`'s focus-existing rule (§8),
+`flush_surface` / `flush_all` and every exit moved onto them (§7.4, each named in the PR),
+per-pane Back stacks, per-pane font scope and the `#editor-main` ids replaced by per-pane
+attributes (`data-pane`, `data-doc`), the layout record and its storage (`v1`, one pane),
+repair on load, and the editor's plumbing merged (Q1 = (b): one surface type per pane,
+scene and note modes, looking exactly as today). *The author sees:* nothing. *Tests:*
 - host: `panes_model` (every operation, the caps, repair of every malformed layout,
-  `binder_is_sheet`), `claim_write` per surface (the existing tests, now per pane), the
-  surface binding (`the_latest_attach_owns_the_surface` per pane; two panes never
-  supersede each other; a closed pane's continuation abandons), the layout format (round
-  trip, unknown keys kept, a higher `v` set aside);
+  `binder_is_sheet`), **§8.3's property test that no view is ever placed twice**,
+  `claim_write` per surface (the existing tests, now per pane), the surface binding
+  (`the_latest_attach_owns_the_surface` per pane; two panes never supersede each other; a
+  closed pane's continuation abandons; **a document bound to one surface is refused to
+  another**), the layout format (round trip, unknown keys kept, a higher `v` set aside);
 - e2e: the whole suite unchanged (parity), especially `notes-flush-on-exit`,
   `chapter-body-crosstalk`, `no-save-without-edit`, `editor-title-switch`,
   `two-tabs-store`, `sync-single-writer`, `body-sync`, `account-switch`;
@@ -834,36 +921,42 @@ pane header, column resize, the binder sheet and tools rail (§4.1, decision 4),
 rules (§3.2) with Shift-click, follow mode (§3.3), the open manuscript per focused pane
 (§3.4), per-pane fonts, Ctrl+Alt+←/→, the "Split panes" device switch. *The author sees:*
 side-by-side panes with the switch on. *Tests:*
-- host: opening rules (beside → existing, follow, split, reuse), follow source and field
-  resolution, pin on edit;
-- e2e `panes.spec.ts`: split, type in both panes, close each inside the 3s and 800ms
-  windows (text kept), retarget a follow pane by changing scene (POV pane follows), type in
-  the follow pane (pinned, never retargeted), the same scene in two panes (both converge,
-  or the mirror if spike 1 failed), two manuscripts side by side in their own fonts, the
-  binder sheet at 1440px with three columns, the layout restored after reload, a node
-  deleted on another device while open in a pane;
+- host: opening rules (already open → focus, follow, split, reuse), follow source and
+  field resolution, follow onto a document another pane shows (kept, badge), pin on edit;
+- e2e `panes.spec.ts`: split (the new pane empty), type in both panes, close each inside
+  the 3s and 800ms windows (text kept), retarget a follow pane by changing scene (POV pane
+  follows), type in the follow pane (pinned, never retargeted), two manuscripts side by
+  side in their own fonts, the binder sheet at 1440px with three columns, the layout
+  restored after reload, a node deleted on another device while open in a pane;
+- e2e `panes-once.spec.ts` (§8.3): every path of §8.1 available in this slice (click,
+  Shift-click, chips beside, follow, Back, tools, Find hit and Replace all, feedback link,
+  History) against an open scene and note: one editor per document, the right pane focused;
 - desktop: the same, through rinch MCP.
 
 **P10d: stacking (part b).** Split down, row resize, short-pane folding, Alt-click,
 Ctrl+Alt+↑/↓, closing within a column. *Tests:* host (caps per column, heights); e2e
 `panes-stack.spec.ts` (3×3 grid, type in the bottom-right pane, close the middle of a
-column inside the debounce, the scene card folded in a short pane); desktop.
+column inside the debounce, the scene card folded in a short pane); `panes-once` gains
+Alt-click; desktop.
 
 **P10e: edge drops, shortcuts and presets (part c).** Drop zones (§5.1) from rows, cards
 and ticks; the row menu's Open in new pane; every shortcut of §5.3; the preset control and
 its fill rules (§5.4); the full-grid reuse toast. *Tests:* host (preset application keeps
 panes in reading order, fills, closes with flush), e2e `panes-drop.spec.ts` (drag a row to
 the right edge, to the bottom edge, onto the middle; at the cap no edge; a preset with
-unsaved text in a pane it closes: text kept), keyboard-only run of the same; desktop drag
-onto an edge.
+unsaved text in a pane it closes: text kept; a preset never fills a place with what a
+kept pane shows), keyboard-only run of the same; `panes-once` gains the edge drop (no
+targets for an open row, the drop focuses its pane) and presets; desktop drag onto an
+edge.
 
 **P10f: narrow screens, and on by default (part d).** Tabs (769–999px and when columns do
 not fit), the phone switcher (≤768px), the binder sheet rule everywhere, the switcher
 hiding while typing, tab/stop a11y; the device switch on by default. *Tests:* host
 (drawing mode per width); e2e `panes-narrow.spec.ts` at 1280, 900, 390 and 360 (tabs and
 stops from the same layout, switching keeps unsaved text, the binder sheet over a stop, a
-POV chip jumping to its stop); the full suite with the switch on; desktop window narrowed to
-tabs. Cut a desktop release.
+POV chip jumping to its stop); `panes-once` run as tabs and as stops (opening what another
+tab or stop shows selects it); the full suite with the switch on; desktop window narrowed
+to tabs. Cut a desktop release.
 
 **The perf budget** is re-run (§9's harness, kept as `npm run test:perf`, out of the
 default suite because CI timing is noisy) at the end of P10c, P10d and P10f, and recorded
@@ -881,8 +974,11 @@ in each PR.
   before load per handle, re-check after every await, pane ids never reused (§7.3);
   host tests on the binding; `chapter-body-crosstalk.spec.ts` run with two panes switching
   quickly in P10c; browser runs, not only native (the v17 lesson).
-- **Two handles on one document diverging or doubling text.** Spike 1 before anything
-  (P10a); one stored writer per document (§8); the fallback is a read-only mirror.
+- **A path that opens a second editor on one document** (which would bring back two
+  writers of one stored document, the class Q3 = (c) rules out). One rule in
+  `Layout::open`, behind `set_view`, which every opener uses; the device store refusing a
+  second binding as the backstop; §8.3's property test, store test and
+  `panes-once.spec.ts`, extended in every slice that adds a path.
 - **Nine editors too slow.** Spike 3 before anything; §9's structural limits; the read-view
   fallback; the budget re-run per slice.
 - **Sync load with nine open documents.** Only the focused document polls; the heads sweep
@@ -901,8 +997,11 @@ in each PR.
 
 ## 15. Deferred
 
-- **The merged editor's visible half** (one look and toolbar for scenes and notes), if Q1
-  puts only the plumbing in P10.
+- **The merged editor's visible half** (one look and toolbar for scenes and notes): Q1 =
+  (b) puts only the plumbing in P10b.
+- **The same document in two panes**: decided against (Q3 = (c)). Should it ever come
+  back, it needs spike 1 and a per-document hub (one session, several handles); nothing in
+  P10 forecloses it.
 - **Preview in a pane** (Q10), and the reader's composed pages beside the scene.
 - **Moving a pane by dragging its header**; until then close and reopen.
 - **A pane in its own desktop window.**
@@ -915,7 +1014,22 @@ in each PR.
 
 ---
 
-## 16. Questions for the author
+## 16. Questions for the author (decided 2026-12-18: every recommendation accepted except Q3 = (c))
+
+| Q | Decided |
+|---|---|
+| Q1 merged editor | (b) plumbing inside P10b; the visible merge later |
+| Q2 follow mode | (a) a field of the scene being written; typing pins |
+| Q3 same scene twice | **(c) never twice**: opening it focuses the pane that has it (§8) |
+| Q4 tools | (b) beside |
+| Q5 presets | (a) four |
+| Q6 layout memory | (a) per project |
+| Q7 narrow screens | (a) tabs on top, phone stops at the bottom |
+| Q8 if too slow | (a) read views for unfocused panes, (b) if the curve allows |
+| Q9 rollout | (a) device switch, on by default from P10f |
+| Q10 Preview in a pane | (a) later |
+
+The questions as they were asked:
 
 **Q1. The merged editor: before, inside, or after panes?** (P7 decided to merge the scene
 and note editors one day.)
@@ -952,6 +1066,9 @@ beside it, and when you move to a Tamsin scene, Tamsin is. Chips still open besi
 *Recommendation: (a), falling back to (b) if the spike fails.* Re-reading an earlier page
 while writing is the main reason to split a long chapter. (c) is the safest, but it makes
 "Split right" on a scene do something surprising.
+
+*Decided: (c).* Every path is in §8.1; Split right/down opens an empty pane listing recent
+things (§3.2); spike 1 and the two-editors-per-document design are dropped (§8.2).
 
 **Q4. Where tools open** (Timeline, History, Typography, Beta readers, Calendar, a
 manuscript's view).
