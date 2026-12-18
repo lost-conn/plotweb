@@ -778,15 +778,20 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         let Stored::Whole(stored) = store.load_whole().await? else {
             return Ok(None);
         };
-        // This tab's copy, unless it holds nothing the stored one lacks (read strictly,
-        // kept on any doubt: [`body_adds_nothing`]).
-        if let Some(ours) = handle.collab_snapshot() {
-            let ours = PersistedDoc { snapshot: ours, deltas: Vec::new() };
-            if body_adds_nothing(&ours, &stored, body_unsent(doc_id).await) {
-                log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept");
-            } else {
-                preserve_local_bytes_in(&store.backend, doc_id, &ours.snapshot).await?;
+        // This tab's copy, unless it holds nothing the stored one lacks. Its stored unsent
+        // marker is read first: from the snapshot on, nothing is awaited before the stored
+        // copy is opened in the editor unless this copy is kept.
+        let unsent = body_unsent(doc_id).await;
+        let ours = handle.collab_snapshot();
+        let had_copy = ours.is_some();
+        match tab_copy_to_keep(ours, &stored, unsent || crate::sync::label_has_unsent(doc_id)) {
+            Some(ours) => {
+                preserve_local_bytes_in(&store.backend, doc_id, &ours).await?;
             }
+            None if had_copy => {
+                log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept")
+            }
+            None => {}
         }
         let sink = OutboundSink::new(store.clone());
         let out = sink.clone();
@@ -1562,16 +1567,22 @@ pub(crate) enum KeptBeside {
     NoCopy,
 }
 
-/// Keep this device's copies of body `doc_id`, the stored one and the editor's (`live`,
-/// unless the stored one holds all of it: a keystroke whose delta is still on its way is
-/// only there), before the server's `canonical` copy takes their place. A copy is kept
-/// only if it holds something the server's lacks ([`body_adds_nothing`]); `unsent` is
-/// whether the body carries an edit the server has not confirmed. A kept copy logs itself;
-/// the caller says when a copy was left out ([`KeptBeside::NothingNew`]).
+/// Keep this device's copies of body `doc_id`, the stored one and the editor's, before the
+/// server's `canonical` copy takes their place. A copy is kept only if it holds something
+/// the server's lacks ([`body_adds_nothing`]); `unsent` is whether the body carried an edit
+/// the server has not confirmed when the caller looked (its stored marker included).
+///
+/// The editor's copy is taken by `live` **after** the stored copy has been read and decided,
+/// and decided at once, with this session's unsent mark read again: when it is not kept,
+/// nothing is awaited between that snapshot and this function's return, so a caller that
+/// installs the server's copy right after (`install_server_body`) loses no keystroke typed
+/// while the store was being read. The editor's copy is left out too when the stored one
+/// holds all of it. A kept copy logs itself; the caller says when a copy was left out
+/// ([`KeptBeside::NothingNew`]).
 pub(crate) async fn keep_beside(
     backend: &Rc<dyn Store>,
     doc_id: &str,
-    live: Option<Vec<u8>>,
+    live: impl FnOnce() -> Option<Vec<u8>>,
     canonical: &[u8],
     unsent: bool,
 ) -> StorageResult<KeptBeside> {
@@ -1581,6 +1592,7 @@ pub(crate) async fn keep_beside(
     let stored = rescue_locked(doc_id, async {
         let stored = DocStore::with_backend(backend.clone(), doc_id).load().await?;
         if let Some(doc) = &stored {
+            let unsent = unsent || crate::sync::label_has_unsent(doc_id);
             if body_adds_nothing(doc, &canonical, unsent) {
                 nothing_new = true;
             } else {
@@ -1590,6 +1602,10 @@ pub(crate) async fn keep_beside(
         Ok::<_, rinch_storage::StorageError>(stored)
     })
     .await?;
+    // From here to the return, nothing is awaited unless the editor's copy is kept. The
+    // unsent mark is read with the snapshot: an edit in it was counted by then.
+    let live = live();
+    let unsent = unsent || crate::sync::label_has_unsent(doc_id);
     if let Some(live) = live {
         let live = PersistedDoc { snapshot: live, deltas: Vec::new() };
         let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true));
@@ -1608,6 +1624,15 @@ pub(crate) async fn keep_beside(
     } else {
         KeptBeside::NoCopy
     })
+}
+
+/// The copy a tab holds open (`ours`) that another tab has replaced with `stored`, if it is
+/// to be kept: only when it holds something the stored one lacks ([`body_adds_nothing`],
+/// read strictly, kept on any doubt). For [`adopt_moved_line`].
+fn tab_copy_to_keep(ours: Option<Vec<u8>>, stored: &PersistedDoc, unsent: bool) -> Option<Vec<u8>> {
+    let ours = ours?;
+    let copy = PersistedDoc { snapshot: ours, deltas: Vec::new() };
+    (!body_adds_nothing(&copy, stored, unsent)).then_some(copy.snapshot)
 }
 
 /// Whether body `doc_id` carries an edit the server has not confirmed, this session's or
@@ -1648,9 +1673,9 @@ async fn keep_stored_copy(backend: &Rc<dyn Store>, doc_id: &str, doc: &Persisted
 /// only opened, never written, is the server's own text (or nothing): keeping it would
 /// announce "work that never reached the server" that is not there.
 ///
-/// Both copies are read strictly ([`read_body_strictly`]): a piece that does not decode or
-/// apply, or one waiting on a missing dependency, means the copy does not read back, and it
-/// is kept. Anything else that differs (an edit, a paragraph the server lacks, a change of
+/// Our copy is read strictly ([`read_body_strictly`]): a piece that does not decode or
+/// apply, or one waiting on a missing dependency, means it does not read back, and it is
+/// kept. The server's is read as an editor opening it would show it ([`read_body_as_shown`]). Anything else that differs (an edit, a paragraph the server lacks, a change of
 /// mark) is kept too: the test errs towards keeping.
 pub(crate) fn body_adds_nothing(ours: &PersistedDoc, canonical: &PersistedDoc, unsent: bool) -> bool {
     let Some(ours) = read_body_strictly(ours) else {
@@ -1659,7 +1684,14 @@ pub(crate) fn body_adds_nothing(ours: &PersistedDoc, canonical: &PersistedDoc, u
     if !unsent && !has_content(&ours) {
         return true;
     }
-    read_body_strictly(canonical).is_some_and(|theirs| theirs == ours)
+    read_body_as_shown(canonical).is_some_and(|theirs| theirs == ours)
+}
+
+/// The server's (or the other tab's) copy as an editor opening it would show it: read as
+/// the install reads it, so a piece of it waiting on a missing update does not make every
+/// copy of ours differ from it (strictness is for our copy, which is what could be lost).
+fn read_body_as_shown(doc: &PersistedDoc) -> Option<serde_json::Value> {
+    serde_json::from_str(&project_rescue(doc)?).ok()
 }
 
 /// A body (snapshot and deltas) as its `DocNode` JSON, or `None` unless every piece reads:
@@ -2008,7 +2040,7 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
         // Not open here: kept (unless it holds nothing the server's lacks), as before, and
         // not replaced.
         let backend = backend().await?;
-        match keep_beside(&backend, doc_id, None, bytes, body_unsent(doc_id).await).await? {
+        match keep_beside(&backend, doc_id, || None, bytes, body_unsent(doc_id).await).await? {
             KeptBeside::Kept => announce_rescues().await,
             KeptBeside::NothingNew => log::info!(
                 "local-first: {doc_id}: this device's copy holds nothing the server's lacks; not kept"
@@ -2028,7 +2060,7 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
         // The stored copy and the editor's, each only if it holds something the server's
         // lacks: a body this device only opened (seeded from the server's own text) is not
         // unsent work.
-        let kept = keep_beside(&store.backend, doc_id, handle.collab_snapshot(), bytes, unsent).await?;
+        let kept = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), bytes, unsent).await?;
         if kept == KeptBeside::NothingNew {
             log::info!(
                 "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
@@ -3441,7 +3473,11 @@ mod tests {
         let gap = PersistedDoc { snapshot: canonical.clone(), deltas: vec![then] };
         assert!(!body_adds_nothing(&gap, &server, false), "a delta waiting on a missing one is not nothing");
         // The server's own copy, read whole, holds nothing new.
-        assert!(body_adds_nothing(&whole(canonical), &server, false));
+        assert!(body_adds_nothing(&whole(canonical.clone()), &server, false));
+        // The server's copy is read as an editor would show it: a piece of it waiting on a
+        // missing update does not make ours, which holds what it shows, differ from it.
+        let server_gap = PersistedDoc { snapshot: canonical.clone(), deltas: vec![delta_between(&first, &second)] };
+        assert!(body_adds_nothing(&whole(canonical), &server_gap, false));
     }
 
     /// `keep_beside`, what `install_server_body` keeps before the server's copy replaces
@@ -3462,14 +3498,14 @@ mod tests {
 
         // Nothing stored, the editor holding only the seed: nothing kept.
         let (_dir, backend) = fresh();
-        let did = block_on(keep_beside(&backend, doc, Some(ours.clone()), &canonical, false)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || Some(ours.clone()), &canonical, false)).unwrap();
         assert_eq!(did, KeptBeside::NothingNew);
         assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty());
 
         // The seed stored, the editor holding a sentence not stored yet: the editor's kept.
         let (_dir, backend) = fresh();
         block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&ours)).unwrap();
-        let did = block_on(keep_beside(&backend, doc, Some(typed.clone()), &canonical, false)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || Some(typed.clone()), &canonical, false)).unwrap();
         assert_eq!(did, KeptBeside::Kept);
         let kept = block_on(rescued_copies_in(&backend)).unwrap();
         assert_eq!(kept.len(), 1);
@@ -3479,14 +3515,115 @@ mod tests {
         // The sentence stored too: kept once (the stored copy holds the editor's).
         let (_dir, backend) = fresh();
         block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&typed)).unwrap();
-        let did = block_on(keep_beside(&backend, doc, Some(typed.clone()), &canonical, false)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || Some(typed.clone()), &canonical, false)).unwrap();
         assert_eq!(did, KeptBeside::Kept);
         assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 1);
 
         // Nothing at all: nothing to keep.
         let (_dir, backend) = fresh();
-        let did = block_on(keep_beside(&backend, doc, None, &canonical, false)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || None, &canonical, false)).unwrap();
         assert_eq!(did, KeptBeside::NoCopy);
+    }
+
+    /// A store that records every call, to pin what `keep_beside` does in which order.
+    struct Recording {
+        inner: Rc<dyn Store>,
+        calls: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Store for Recording {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.calls.borrow_mut().push(format!("get {key}"));
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.calls.borrow_mut().push(format!("put {key}"));
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.calls.borrow_mut().push(format!("delete {key}"));
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.calls.borrow_mut().push(format!("list {prefix}"));
+            self.inner.list(prefix)
+        }
+    }
+
+    /// Review round 2: the editor's copy is taken after the stored copy has been read, and
+    /// when it is not kept nothing touches the store between that snapshot and the return,
+    /// so the install that follows at once holds every keystroke typed meanwhile (on web
+    /// every store call is a real await).
+    #[test]
+    fn the_editors_copy_is_taken_after_the_stored_one_is_read() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (ours, _) = b.seeded_from(&canonical);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let doc = "chapter:order";
+        block_on(DocStore::with_backend(disk.clone(), doc).publish_snapshot(&ours)).unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let backend: Rc<dyn Store> = Rc::new(Recording { inner: disk, calls: calls.clone() });
+
+        let at_snapshot = Rc::new(RefCell::new(None));
+        let live = {
+            let (calls, at_snapshot, ours) = (calls.clone(), at_snapshot.clone(), ours.clone());
+            move || {
+                *at_snapshot.borrow_mut() = Some(calls.borrow().len());
+                Some(ours)
+            }
+        };
+        let did = block_on(keep_beside(&backend, doc, live, &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::NothingNew);
+        let at = at_snapshot.borrow().expect("the editor's copy was taken");
+        let calls = calls.borrow();
+        assert!(
+            calls[..at].iter().any(|c| c.starts_with(&format!("get {doc}/"))),
+            "the stored copy is read before the editor's is taken: {calls:?}"
+        );
+        assert_eq!(calls[at..].len(), 0, "nothing awaited after the editor's copy is taken: {calls:?}");
+    }
+
+    /// An edit counted while the store was being read (the author emptied the chapter while
+    /// waiting) is seen when the editor's copy is decided: the emptied copy is kept.
+    #[test]
+    fn an_edit_counted_while_waiting_keeps_an_emptied_copy() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let empty = b.hosted(&b.doc(r#"{"type":"paragraph"}"#));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let doc = "chapter:emptied-while-waiting";
+        let live = {
+            let empty = empty.clone();
+            move || {
+                crate::sync::mark_unsent(doc, "book");
+                Some(empty)
+            }
+        };
+        let did = block_on(keep_beside(&backend, doc, live, &canonical, false)).unwrap();
+        assert_eq!(did, KeptBeside::Kept);
+        crate::sync::forget_unsent_label(doc);
+    }
+
+    /// `adopt_moved_line`'s decision: this tab's copy is kept only if it holds something the
+    /// stored copy another tab put in its place lacks.
+    #[test]
+    fn a_tab_copy_another_tab_replaced_is_kept_only_if_it_holds_something_new() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let now = b.para("Written on device A. And more.");
+        let longer = b.edited(&canonical, &now, &b.para("Written on device A. And more. Stored."));
+        // The replacement as another tab stored it: a snapshot and a delta.
+        let stored = PersistedDoc { snapshot: canonical.clone(), deltas: vec![delta_between(&canonical, &longer)] };
+        let (shown, shown_node) = b.seeded_from(&longer);
+
+        assert_eq!(tab_copy_to_keep(Some(shown.clone()), &stored, false), None, "holds nothing new");
+        assert_eq!(tab_copy_to_keep(None, &stored, false), None);
+        let extra = b.edited(&shown, &shown_node, &b.para("Written on device A. And more. Stored. Only this tab."));
+        assert_eq!(tab_copy_to_keep(Some(extra.clone()), &stored, false), Some(extra), "an extra sentence: kept");
+        assert!(tab_copy_to_keep(Some(b"not a document".to_vec()), &stored, false).is_some());
     }
 
     /// `install_server_body` for a body no editor holds: the stored copy is kept only if it
