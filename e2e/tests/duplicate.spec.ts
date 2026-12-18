@@ -92,7 +92,8 @@ test("a draft is a copy: edit it and the original stays; Ines Varga appears in b
 
   // And the timeline has a row for each, with the dated scene in both.
   await openTimeline(page);
-  await expect(page.locator("#timeline-pane .tl-ms-name")).toHaveText(["The Salt Road", DRAFT]);
+  // (A long name is cut short in the row's label.)
+  await expect(page.locator("#timeline-pane .tl-ms-name")).toHaveText(["The Salt Road", /^The Salt Road \u2014 dr/]);
   await expect(tick(page, "Dawn")).toHaveCount(2);
 });
 
@@ -114,13 +115,20 @@ test("text not yet sent is sent before the copy is made, and the copy has it", a
   test.setTimeout(180_000);
   const bookId = await binderBook(page, "The Salt Road", BOOK);
   const dawn = await serverChapterId(page, bookId, "Dawn");
+  const chapterSync = new RegExp(`/sync/chapter:${dawn}`);
+  // The editor first takes the server's copy; only then is anything held (holding that
+  // would leave the device writing into a copy of its own, kept aside when it arrives).
+  const adopted = page.waitForResponse((r) => chapterSync.test(r.url()) && r.ok(), { timeout: 30_000 });
   await openDawn(page);
+  await adopted;
+  await expect.poll(() => unsentLabels(page)).toEqual([]);
+  await page.waitForTimeout(1_000);
 
-  // The chapter's exchanges are held: what is typed stays this device's for now.
+  // The chapter's pushes are held: what is typed stays this device's for now.
   let release: () => void = () => {};
   const gate = new Promise<void>((ok) => (release = ok));
-  await page.route(new RegExp(`/sync/chapter:${dawn}`), async (route) => {
-    await gate;
+  await page.route(chapterSync, async (route) => {
+    if (route.request().method() === "POST") await gate;
     await route.continue().catch(() => {});
   });
   await typeInEditor(page, " Typed just before the copy.");
