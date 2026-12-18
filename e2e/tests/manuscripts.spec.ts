@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import { test, expect, Page, Request } from "@playwright/test";
 import { createBetaLink, createNote, openChapter, openNote, serverNotes, typeInEditor } from "./helpers";
-import { binderBook, chrome, drag, row } from "./binder-helpers";
+import { binderBook, chrome, drag, row, typeTitle } from "./binder-helpers";
 import { asReader, contents, openContents, openPage } from "./reader-helpers";
 import { secondManuscript } from "./legacy-device";
 
@@ -232,16 +232,15 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
   // deeper than Tidewater's stack goes.
   await chrome(page);
   await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add[title^='New']").click();
-  await page.keyboard.press("Escape");
-  await expect(row(page, "New chapter")).toBeVisible();
-  await drag(page, "New chapter", { title: "Low water", frac: 0.5 });
+  await typeTitle(page, "Spring tide");
+  await drag(page, "Spring tide", { title: "Low water", frac: 0.5 });
   await expect
     .poll(async () => ((await (await page.request.get(`/api/books/${bookId}/sections?manuscript=${tide}`)).json()) as Array<{ title: string }>).length, { timeout: 30_000 })
     .toBe(2);
   // Start from the primary's view, then open the scene.
   await openManuscript(page, "The Salt Road");
   await chrome(page);
-  await row(page, "New chapter").locator(".brow").click();
+  await row(page, "Spring tide").locator(".brow").click();
   const banner = page.locator("#banner-beyond-stack");
   await expect(banner).toBeVisible({ timeout: 30_000 });
   await banner.locator(".binder-banner-act", { hasText: "Set the levels" }).click();
