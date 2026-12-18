@@ -162,7 +162,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 div { id: "new-manuscript",
                     TextInput {
                         label: "Title",
-                        placeholder: "Tidewater",
+                        placeholder: "A title",
                         value_fn: move || new_ms_title.get(),
                         oninput: move |v: String| new_ms_title.set(v),
                         onsubmit: move || create(state, store),

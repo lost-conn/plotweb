@@ -252,6 +252,32 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
   await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater", { timeout: 30_000 });
 });
 
+// P9d (a P9c review gap): the scene's manuscript, not the open one. The scene is moved
+// into The Salt Road while it is open and Tidewater stays the open manuscript, so a
+// "Set the levels" that went to the open manuscript would show Tidewater's stack.
+test("\"Set the levels\" follows the scene, not the open manuscript", async ({ page }) => {
+  test.setTimeout(240_000);
+  const { bookId, primary } = await twoManuscripts(page);
+  await chrome(page);
+  await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add[title^='New']").click();
+  await typeTitle(page, "Spring tide");
+  await row(page, "Spring tide").locator(".brow").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Spring tide");
+  // Tidewater is the open manuscript now; the scene goes under Harbour, in The Salt Road
+  // (one level: deeper than its stack goes).
+  await drag(page, "Spring tide", { title: "Harbour", frac: 0.5 });
+  await expect
+    .poll(async () => ((await (await page.request.get(`/api/books/${bookId}/sections?manuscript=${primary}`)).json()) as Array<{ title: string }>).map((s) => s.title), { timeout: 30_000 })
+    .toContain("Spring tide");
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Spring tide");
+  expect(await page.evaluate((k) => localStorage.getItem(k), `plotweb_open_ms/${bookId}`)).not.toBe(primary);
+  const banner = page.locator("#banner-beyond-stack");
+  await expect(banner).toBeVisible({ timeout: 30_000 });
+  await banner.locator(".binder-banner-act", { hasText: "Set the levels" }).click();
+  await expect(view(page).locator(".chapters-pane-header")).toContainText("The Salt Road");
+  expect(await page.evaluate((k) => localStorage.getItem(k), `plotweb_open_ms/${bookId}`)).toBe(primary);
+});
+
 test("a build from before P9c is held on a two-manuscript project, not on a one-manuscript one", async ({ page }) => {
   test.setTimeout(240_000);
   const { bookId } = await twoManuscripts(page);

@@ -333,6 +333,48 @@ it (Q4):
 - Feedback follows the scene (keyed by node id); readers are per manuscript (§2.5).
 - History: both manuscripts record a checkpoint at the next debounce (§2.7).
 
+### 3.5 As built (P9d)
+
+- **New manuscript** is in the tools strip under the binder (`#tool-new-manuscript`), in
+  every manuscript root row's ⋯ menu, and on the empty section header's **+** once no
+  manuscript is left. The **+** on each manuscript's own header stays P9c's "New chapter
+  in *title*": it was built and specced that way in P9c, and a header + that made a
+  manuscript beside a + that makes a chapter would be two identical icons doing different
+  things. The dialog (`pages/book/manuscripts.rs`, a `Sheet`, so a bottom sheet under
+  768px) asks for a title and the level stack (prefilled with the open manuscript's; any
+  separator `parse_stack` reads); everything else is the open manuscript's
+  (`binder_model::new_manuscript_meta`; a page level the new stack does not name falls
+  back to the default). `binder::create_manuscript` trims the stack, drops blanks and
+  duplicates and refuses an empty one (`NO_LEVELS`, shared with `set_levels`); the new
+  manuscript is opened once the binder shows it (`manuscripts::open_when_live`).
+- `check_push` refuses a fresh manuscript root whose `manuscripts.{id}.levels` does not
+  read as at least one non-blank name (`PushRefusal::ManuscriptSettings`). A device that
+  deletes and restores a manuscript writes only locs and `took`: accepted as any delete.
+- **Delete manuscript…** (root row menu, `binder::delete`, which now accepts a live
+  manuscript root) asks first (`binder_model::delete_manuscript_text`: words, role
+  counts in stack order, live links "stop working until you restore it", pinned links
+  "keep showing that version", "Feedback is kept."; links are the active ones naming the
+  root, or naming none while it is the **stored** primary), then deletes with the usual
+  toast and Undo. The trash row of a manuscript has **History** (its versions, read-only:
+  the Restore buttons are hidden and the pane says so, the server refusing with 409 in
+  any case) and **Restore**. With no manuscript left the binder says "No manuscript yet."
+  and the view offers New manuscript and Import.
+- A live link to a manuscript in the trash answers 403 `plotweb_common::MANUSCRIPT_PAUSED`;
+  the reader shows "The author has taken this manuscript down for now…" at opening and
+  if a page fetch meets it mid-read (`pages::reader::beta_error_text`). Restoring the
+  manuscript brings the link back as it was.
+- **Import** (Q1 (c)): the sheet offers "Into *title*" for each live manuscript and "As a
+  new manuscript", starting on the open one. A new manuscript is made **by the server**
+  (`?new_manuscript=true&like={root}`, `routes::import::Destination::New`): the root and
+  its chapters in one project change, titled from the file name
+  (`title_from_filename`), settings copied from `like` (else the primary's), bodies
+  removed if the change is refused. Server-side because the server must hold the
+  manuscript before it can import into it: a root made on the device would need a
+  project push round trip (and a connection) before the upload could name it. Refused
+  with 409 for a book without its binder and 400 when `manuscript=` is named too; the
+  reply is `{"manuscript": {id, title}, "chapters": [...]}` (into a manuscript it is
+  still the chapter list).
+
 ---
 
 ## 4. Duplicate as draft
