@@ -1141,11 +1141,13 @@ fn establish_body_provenance(label: String, doc: Doc) {
 /// Two very different situations answer `409`, and until the server carried a document
 /// identity they were indistinguishable:
 ///
-/// - **Forked.** Same lineage — the same chapter, rebuilt from git by a reconcile, so
-///   our history was abandoned deliberately. Taking the canonical copy is right, and
-///   what we hold is kept first (`preserve_local_copy`) so nothing we wrote is lost,
-///   unless it holds nothing the canonical copy lacks (`local_store::body_adds_nothing`:
-///   a body this device only opened, seeded from the server's own text, or empty).
+/// - **Forked.** Same lineage — the same chapter, rebuilt from git by a reconcile, or
+///   seeded here from the server's text by a device that had never held it. Taking the
+///   canonical copy is right. What this device typed since it was seeded is carried onto
+///   it and sent (`crate::body_carry`); anything that cannot be carried is kept first
+///   (`local_store::keep_beside`) so nothing we wrote is lost, unless it holds nothing the
+///   canonical copy lacks (`local_store::body_adds_nothing`: a body this device only
+///   opened, seeded from the server's own text, or empty).
 /// - **Unrelated.** A different lineage — not this chapter's document at all. Replacing
 ///   ours would destroy one document to install another, so we keep ours and stop. A
 ///   person has to look.
@@ -1157,6 +1159,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
     }
     let cycle = cycle_of(&label);
     let book = doc.book_id().map(str::to_string);
+    let body_book = book.clone().unwrap_or_default();
     send_get_canonical(&doc.url(), move |result| {
         if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
             return;
@@ -1179,7 +1182,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                 });
             }
             Ok(canonical) => {
-                let (label, doc_id) = (label.clone(), doc_id.clone());
+                let (label, doc_id, body_book) = (label.clone(), doc_id.clone(), body_book.clone());
                 crate::local_store::spawn(async move {
                     let bytes = canonical.bytes.unwrap_or_default();
                     let ours = match crate::local_store::local_identity(&doc_id).await {
@@ -1203,7 +1206,7 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                     if is_held_label(&label) || superseded(&label, cycle, None, None) {
                         return;
                     }
-                    match crate::local_store::install_server_body(&doc_id, &bytes).await {
+                    match crate::local_store::install_server_body(&doc_id, &body_book, &bytes).await {
                         Ok(true) => {
                             if let Err(e) = crate::local_store::record_identity(
                                 &doc_id,
@@ -2359,6 +2362,7 @@ fn delivery_strikes(doc_id: &str) -> u32 {
 #[cfg_attr(test, allow(dead_code))]
 fn delivery_succeeded(doc_id: &str, book_id: &str) {
     note_answer(doc_id, None);
+    crate::local_store::forget_seed(doc_id);
     BODY_RETRIES.with(|r| {
         r.borrow_mut().remove(book_id);
     });
@@ -2517,6 +2521,14 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
         crate::local_store::spawn(async move {
             match crate::local_store::body_shares_server_history(&doc_id).await {
                 Ok(true) => {}
+                // Seeded here from the server's text and closed before its first exchange
+                // was answered: what was typed into it is carried onto the server's copy and
+                // delivered (§D8).
+                Ok(false) if crate::local_store::has_seed(&doc_id).await => {
+                    let url = format!("/api/books/{book_id}/sync/{doc_id}");
+                    carry_then_deliver(doc_id, book_id, url, None);
+                    return;
+                }
                 Ok(false) => {
                     log::info!(
                         "sync {doc_id}: kept on this device; it shares no history with the \
@@ -2557,9 +2569,17 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
             };
             let url = format!("/api/books/{book_id}/sync/{doc_id}");
             let update_url = format!("{url}/update");
+            let canonical_url = url.clone();
             send_post(&url, state_vector, move |result| {
                 let framed = match result {
                     Ok(framed) => framed,
+                    // Shares no history with the server's copy after all: a body seeded here
+                    // and closed before its first exchange was answered. What was typed into
+                    // it is carried onto the server's copy and delivered (§D8).
+                    Err(e) if react(&e) == Reaction::Conflict => {
+                        carry_then_deliver(doc_id, book_id, canonical_url, Some(e));
+                        return;
+                    }
                     Err(e) => {
                         delivery_failed(&doc_id, &book_id, Some(&e));
                         return;
@@ -2588,6 +2608,56 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                     Err(e) => delivery_failed(&doc_id, &book_id, Some(&e)),
                 });
             });
+        });
+    });
+}
+
+/// A closed body shares no history with the server's copy: its delivery was refused
+/// (`refusal`, a 409), or it was never exchanged (`None`). If it was seeded here and typed
+/// into before its first exchange, what was typed is carried onto the server's copy
+/// (`local_store::carry_closed_body`), which takes its place, and the delivery starts again
+/// with it. Otherwise the delivery fails (a strike, as a refused one always was; `None`: this
+/// side could not carry it): the body stays unsent and is reconciled when next opened.
+#[cfg(not(test))]
+fn carry_then_deliver(doc_id: String, book_id: String, url: String, refusal: Option<BinError>) {
+    send_get_canonical(&url, move |result| {
+        let canonical = match result {
+            Ok(canonical) => canonical,
+            Err(e) => {
+                delivery_failed(&doc_id, &book_id, Some(&e));
+                return;
+            }
+        };
+        let Some(bytes) = canonical.bytes.clone() else {
+            delivery_failed(&doc_id, &book_id, refusal.as_ref());
+            return;
+        };
+        crate::local_store::spawn(async move {
+            let ours = crate::local_store::local_identity(&doc_id).await.ok().and_then(|(lineage, _)| lineage);
+            if book_is_held(&book_id) {
+                delivery_done(&doc_id);
+                return;
+            }
+            if !identities_agree(ours.as_deref(), canonical.lineage.as_deref()) {
+                delivery_failed(&doc_id, &book_id, refusal.as_ref());
+                return;
+            }
+            match crate::local_store::carry_closed_body(&doc_id, &book_id, &bytes).await {
+                Ok(Some(true)) => {
+                    if let Err(e) =
+                        crate::local_store::record_identity(&doc_id, canonical.lineage.as_deref(), canonical.epoch).await
+                    {
+                        log::warn!("sync {doc_id}: {e}");
+                    }
+                    delivery_done(&doc_id);
+                    deliver_body(&doc_id, &book_id);
+                }
+                Ok(_) => delivery_failed(&doc_id, &book_id, refusal.as_ref()),
+                Err(e) => {
+                    log::warn!("sync {doc_id}: could not carry it onto the server's copy: {e}");
+                    delivery_waits(&doc_id, &book_id);
+                }
+            }
         });
     });
 }
@@ -3349,6 +3419,11 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
         }
         match result {
             Ok(reply) => {
+                // Answered, not refused: a body shares history with the server's copy, and
+                // the document it was seeded with has nothing more to say (§D8).
+                if matches!(doc_of(&label), Some(Doc::Body { .. })) {
+                    crate::local_store::forget_seed(&label);
+                }
                 if reply.is_empty() {
                     confirm_sent(&label);
                     finish(&label, true);
