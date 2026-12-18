@@ -455,3 +455,38 @@ async fn a_scene_card_is_synced_and_a_bad_one_is_refused() {
     })
     .await;
 }
+
+/// P9d: a manuscript made on a device (`binder::create_manuscript`) is accepted, and so
+/// are deleting it and restoring it; a manuscript root pushed without a readable level
+/// stack is refused whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manuscript_made_on_a_device_needs_a_level_stack() {
+    use plotweb_common::tree::ManuscriptMeta;
+    use plotweb_crdt::project::binder;
+    let (mut app, book, _, _) = project_book().await;
+    let current = format!("schema={}; version=test; platform=test; device=test-device", plotweb_common::client::CLIENT_SCHEMA);
+    app.set_client(Some(&current));
+    let mut device = fetch(&mut app, &book).await;
+    let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::create_manuscript(p, "tide", "Tidewater", &meta)).unwrap();
+    plotweb_crdt::project::native::apply(&mut device, |p| {
+        binder::create(p, "low", "Low water", "tide", 0, binder::NewNode::Section).map(|_| ())
+    })
+    .unwrap();
+    let (status, reply) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2);
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::delete(p, "tide")).unwrap();
+    assert_eq!(push(&mut app, &book, &mut device).await.0, StatusCode::OK);
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::restore(p, "tide").map(|_| ())).unwrap();
+    assert_eq!(push(&mut app, &book, &mut device).await.0, StatusCode::OK);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().is_live("low"));
+
+    assert_refused(&mut app, &book, "a manuscript with no level stack", |p| {
+        let pos = tree::after(&PosKey::first());
+        p.create_manuscript(&NodeId::new("bare"), "Bare", &ManuscriptMeta::default(), pos).unwrap();
+    })
+    .await;
+}

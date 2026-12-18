@@ -22,6 +22,7 @@ mod chrome_zone;
 mod css;
 mod feedback;
 mod flush;
+mod manuscripts;
 mod modals;
 mod ms_filter;
 mod open_ms;
@@ -282,6 +283,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
             rinch_core::clear_timeout(handle);
         }
     });
+
+    // A manuscript just made opens once the binder shows it (P9d).
+    manuscripts::install(__scope, state, store);
 
     // The fonts of every manuscript the page can show (P9c): the book's, and each other
     // manuscript's own, as one set, so neither a scene nor a pane unloads another's.
@@ -1360,6 +1364,16 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                 {render_tabler_icon(__scope, TablerIcon::Typography, TablerIconStyle::Outline)}
                             }
                         }
+                        // A project's manuscripts are its own to make (P9d, §3.1).
+                        if !state.read_only.get() {
+                            div {
+                                class: "tool",
+                                id: "tool-new-manuscript",
+                                data-tip: "New manuscript",
+                                onclick: move || manuscripts::open_new(state, store),
+                                {render_tabler_icon(__scope, TablerIcon::Books, TablerIconStyle::Outline)}
+                            }
+                        }
                         div {
                             class: "tool",
                             data-tip: "Beta readers",
@@ -1503,6 +1517,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 add_beta_link,
                 update_beta_link,
             )}
+
+            // New manuscript and Delete manuscript (P9d).
+            {manuscripts::render(__scope, state, store)}
 
             // Find and replace — a floating overlay, not a pane: it stays open
             // over whichever pane is showing, which is the whole point of a

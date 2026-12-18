@@ -105,16 +105,35 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             v.rows.iter().any(|r| r.beyond_stack && r.area == binder_model::Area::Manuscript(root.clone()))
         })
     };
+    let no_manuscript = move || store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()));
     rsx! {
+      Fragment {
+        // Every manuscript deleted (P9d, §3.2): P6's card state, and the way back.
+        div {
+            class: "book-main-scroll",
+            id: "no-manuscript",
+            style: {move || if matches!(active_pane.get(), BookPane::Chapters) && no_manuscript() { "" } else { "display:none;" }},
+            div { class: "chapters-pane manuscript-view",
+                Title { order: 3, "No manuscript yet" }
+                div { class: "mv-help",
+                    "Start one with New manuscript, import a file as one, or restore a deleted one from the trash."
+                }
+                Space { h: "sm" }
+                Group {
+                    Button { size: "sm", onclick: move || super::super::manuscripts::open_new(state, store), "New manuscript" }
+                    Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state, store), "Import" }
+                }
+            }
+        }
         div {
             class: "book-main-scroll",
             id: "manuscript-view",
-            style: {move || if matches!(active_pane.get(), BookPane::Chapters) && store.binder.with(|b| b.is_some()) { "" } else { "display:none;" }},
+            style: {move || if matches!(active_pane.get(), BookPane::Chapters) && store.binder.with(|b| b.is_some()) && !no_manuscript() { "" } else { "display:none;" }},
             div { class: "chapters-pane manuscript-view",
                 div { class: "chapters-pane-header",
                     Title { order: 3, {move || title()} }
                     div { class: "chapters-pane-actions",
-                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state), "Import" }
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state, store), "Import" }
                         Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_export(state, store), "Export" }
                     }
                 }
@@ -233,6 +252,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 }
             }
         }
+      }
     }
 }
 

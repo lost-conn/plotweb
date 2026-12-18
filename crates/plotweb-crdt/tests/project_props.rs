@@ -32,6 +32,13 @@
 //!   per-member cast rule (a re-add beats a concurrent remove; members touched on one
 //!   side only end as that side left them) and that two devices' synopses both stay
 //!   readable until one is written.
+//! - **Manuscripts made and deleted (P9d):** the binder run also makes manuscripts (with
+//!   a level stack), trashes them (the primary and the last one included) and restores
+//!   them, among the other ops on two devices and the server: every push accepted, all
+//!   converge. A focused run deletes a manuscript on one device while another moves
+//!   nodes into it and writes new ones there: each is recovered to the notes root
+//!   (P1's `took` rule), nothing is lost or shown twice, and restoring the manuscript
+//!   on any replica takes each back where the other device put it.
 //!
 //! Case counts are modest so `cargo test` stays quick; `PROPTEST_CASES=N` overrides
 //! every one of them.
@@ -1770,6 +1777,10 @@ enum BinderOp {
     UndoRestore(Index),
     /// A scene card write (P8a) on a node, naming nodes picked from the whole tree.
     Card(Index, CardGen),
+    /// A new manuscript (P9d) with one of three level stacks.
+    CreateManuscript(u8),
+    /// A live manuscript to the trash, with everything in it (P9d).
+    DeleteManuscript(Index),
 }
 
 /// A generated `card::set` patch: targets are picked by index from every node (live or
@@ -1830,8 +1841,13 @@ fn binder_op() -> impl Strategy<Value = BinderOp> {
         1 => any::<Index>().prop_map(BinderOp::UndoDelete),
         1 => any::<Index>().prop_map(BinderOp::UndoRestore),
         4 => (any::<Index>(), card_gen()).prop_map(|(n, c)| BinderOp::Card(n, c)),
+        1 => (0u8..3).prop_map(BinderOp::CreateManuscript),
+        1 => any::<Index>().prop_map(BinderOp::DeleteManuscript),
     ]
 }
+
+/// The level stacks a generated op picks from.
+const STACKS: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
 
 /// What an op's preconditions say it must do on the tree it runs on.
 #[derive(Clone, Debug, PartialEq)]
@@ -1991,8 +2007,7 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
         }
         BinderOp::Levels(k) => {
             let Some(root) = root else { return Ok(()) };
-            let stacks: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
-            let levels: Vec<String> = stacks[*k as usize].iter().map(|s| s.to_string()).collect();
+            let levels: Vec<String> = STACKS[*k as usize].iter().map(|s| s.to_string()).collect();
             judge(op, &native::apply(p, |p| binder::set_levels(p, &root, &levels)), &Expect::Land)
         }
         BinderOp::Numbering(per_parent) => {
@@ -2106,6 +2121,26 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             if let Some(span) = &patch.span {
                 prop_assert_eq!(&after.record(&id).unwrap().facets.span, span);
             }
+            Ok(())
+        }
+        BinderOp::CreateManuscript(k) => {
+            let levels: Vec<String> = STACKS[*k as usize].iter().map(|s| s.to_string()).collect();
+            let meta = ManuscriptMeta { levels: levels.clone(), ..Default::default() };
+            let id = format!("m{fresh}");
+            let r = native::apply(p, |p| binder::create_manuscript(p, &id, "Another", &meta));
+            judge(op, &r, &Expect::Land)?;
+            let after = p.tree();
+            prop_assert_eq!(after.manuscripts().last().map(|m| m.0.clone()), Some(id.clone()), "made last");
+            prop_assert_eq!(&p.manuscripts()[&NodeId::from(id.as_str())].levels, &levels);
+            Ok(())
+        }
+        BinderOp::DeleteManuscript(n) => {
+            let roots: Vec<String> = tree.manuscripts().iter().map(|m| m.0.clone()).collect();
+            let Some(id) = pick(n, &roots) else { return Ok(()) };
+            judge(op, &native::apply(p, |p| binder::delete(p, &id)), &Expect::Land)?;
+            let after = p.tree();
+            prop_assert!(after.is_deleted(&id) && after.trash().iter().any(|t| t.as_str() == id));
+            prop_assert!(!after.manuscripts().iter().any(|m| m.as_str() == id));
             Ok(())
         }
         BinderOp::UndoRestore(n) => {
@@ -2372,6 +2407,106 @@ proptest! {
             let c = d.tree().record("c1").unwrap().card.clone();
             prop_assert_eq!(c.synopsis.as_deref(), Some(chosen.as_str()));
             prop_assert!(c.synopsis_also.is_empty());
+        }
+    }
+}
+
+// ── A manuscript deleted while another device writes in it (P9d) ─────────────
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(48)))]
+
+    /// Device A trashes the manuscript *Tidewater* while device B, offline, moves nodes
+    /// from elsewhere into it (into its root, its chapter or its scene, or under a node
+    /// it moved in before) and makes new ones there. Every push is accepted; once all
+    /// have synced, every node B placed directly under a part of the deleted manuscript
+    /// is live, at the notes root and flagged `ParentDeleted` (it was not in the delete's
+    /// `took`), anything B placed under such a node stays under it, nothing counts as
+    /// manuscript text, and every node appears once. Restoring *Tidewater* on any replica
+    /// takes each back exactly where B put it, unflagged, and every replica agrees.
+    #[test]
+    fn nodes_moved_into_a_manuscript_deleted_concurrently_are_recovered(
+        start in book(),
+        writes in prop::collection::vec((any::<Index>(), any::<Index>(), any::<bool>()), 1..8),
+        restorer in 0usize..3,
+    ) {
+        use plotweb_crdt::project::binder::{self, NewNode};
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+        native::apply(&mut server, |p| binder::create_manuscript(p, "tide", "Tidewater", &meta)).unwrap();
+        native::apply(&mut server, |p| binder::create(p, "low", "Low water", "tide", 0, NewNode::Section)).unwrap();
+        native::apply(&mut server, |p| binder::create(p, "sluice", "Sluice", "low", 0, NewNode::Section)).unwrap();
+        let took: BTreeSet<String> = ["tide", "low", "sluice"].iter().map(|s| s.to_string()).collect();
+        let mut a = Project::load(&server.save()).unwrap();
+        let mut b = Project::load(&server.save()).unwrap();
+        native::apply(&mut a, |p| binder::delete(p, "tide")).unwrap();
+        // B's writes, each into the manuscript as B sees it.
+        let mut placed: BTreeMap<String, String> = BTreeMap::new();
+        for (k, (what, at, create)) in writes.iter().enumerate() {
+            let tree = b.tree();
+            let inside: Vec<String> = tree.subtree("tide").iter().map(|n| n.0.clone()).collect();
+            let target = at.get(&inside).clone();
+            if *create {
+                let id = format!("new{k}");
+                if native::apply(&mut b, |p| binder::create(p, &id, "Written there", &target, usize::MAX, NewNode::Section)).is_ok() {
+                    placed.insert(id, target);
+                }
+                continue;
+            }
+            let outside: Vec<String> = tree
+                .live_nodes()
+                .filter(|n| n.record.kind == Kind::Node && !inside.contains(&n.record.id.0))
+                .map(|n| n.record.id.0.clone())
+                .collect();
+            if outside.is_empty() {
+                continue;
+            }
+            let id = what.get(&outside).clone();
+            if validate_move(&tree, &id, &target).is_ok() {
+                native::apply(&mut b, |p| binder::move_node(p, &id, &target, usize::MAX)).unwrap();
+                placed.insert(id, target);
+            }
+        }
+        // Where B left each (a later write can move a node B placed again).
+        let b_tree = b.tree();
+        let b_parent: BTreeMap<String, String> = placed
+            .keys()
+            .map(|id| (id.clone(), b_tree.parent(id).unwrap().0.clone()))
+            .collect();
+        push(&mut server, &mut a)?;
+        push(&mut server, &mut b)?;
+        push(&mut server, &mut a)?;
+        let tree = server.tree();
+        check_tree(&server, &tree)?;
+        prop_assert_eq!(&a.tree(), &tree);
+        prop_assert_eq!(&b.tree(), &tree);
+        prop_assert!(tree.is_deleted("tide"));
+        for (id, parent) in &b_parent {
+            prop_assert!(tree.is_live(id), "{} is lost in the trash", id);
+            prop_assert!(!tree.included(id), "{} counts while its manuscript is in the trash", id);
+            if took.contains(parent) {
+                prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(NOTES_ROOT.to_string()));
+                prop_assert_eq!(tree.recovered().get(&NodeId::from(id.as_str())), Some(&Recovery::ParentDeleted));
+            } else {
+                prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(parent.clone()), "{} stays under what B put it in", id);
+            }
+        }
+        // Restore it anywhere; all agree, and each goes back where B put it.
+        let mut replicas = [server, a, b];
+        native::apply(&mut replicas[restorer], |p| binder::restore(p, "tide")).unwrap();
+        let [mut server, mut a, mut b] = replicas;
+        for _ in 0..2 {
+            push(&mut server, &mut a)?;
+            push(&mut server, &mut b)?;
+        }
+        let tree = server.tree();
+        check_tree(&server, &tree)?;
+        prop_assert_eq!(&a.tree(), &tree);
+        prop_assert_eq!(&b.tree(), &tree);
+        prop_assert!(tree.is_live("tide") && tree.included("sluice"));
+        for (id, parent) in &b_parent {
+            prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(parent.clone()), "{} back where B put it", id);
+            prop_assert!(!tree.is_recovered(id));
         }
     }
 }

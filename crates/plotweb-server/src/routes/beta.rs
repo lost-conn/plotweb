@@ -424,7 +424,7 @@ pub(crate) async fn open_link(
         }
         crate::beta_frozen::LinkRoot::Paused => Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "this manuscript is not available right now" })),
+            Json(json!({ "error": plotweb_common::MANUSCRIPT_PAUSED })),
         )),
     }
 }

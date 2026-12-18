@@ -65,6 +65,14 @@
 //!   editor's op holds itself to; labels are free) ([`PushRefusal::StatusList`]). A value
 //!   already stored is never held against a later push.
 //!
+//! - **A new manuscript comes with readable settings** (P9d;
+//!   `docs/phase-p9-manuscripts.md` §3.1): a manuscript root this push made (a node key
+//!   the stored document did not have, of kind `manuscript`) has its `manuscripts.{id}`
+//!   entry, and that entry's `levels` reads as a level stack with at least one name
+//!   ([`PushRefusal::ManuscriptSettings`]). `binder::create_manuscript` writes both in
+//!   one change; a root without them would read as a manuscript whose new parts take no
+//!   role, which no correct client makes. A root already stored is never held to it.
+//!
 //! # What is deliberately not checked
 //!
 //! **A move under a node that is in the trash (not a root).** A device that was offline
@@ -124,6 +132,9 @@ pub enum PushRefusal {
     /// A freshly written status list (`meta.statuses`) does not read, or holds a key
     /// that is empty, too long or there twice (P8d).
     StatusList(String),
+    /// A manuscript root this push made has no settings, or a level stack that does
+    /// not read or names no level (P9d).
+    ManuscriptSettings(String),
 }
 
 impl fmt::Display for PushRefusal {
@@ -166,6 +177,9 @@ impl fmt::Display for PushRefusal {
                 write!(f, "node {node}: its card's {field} holds a value of the wrong shape")
             }
             PushRefusal::StatusList(why) => write!(f, "the scene status list: {why}"),
+            PushRefusal::ManuscriptSettings(id) => {
+                write!(f, "manuscript {id}: made without a level stack that reads")
+            }
         }
     }
 }
@@ -318,6 +332,9 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
+        if was.is_none() && !fresh_manuscript_reads(after, &now.obj, id) {
+            refusals.push(PushRefusal::ManuscriptSettings(id.clone()));
+        }
         card_refusals(before, was.map(|w| &w.obj), after, &now.obj, id, &new, &mut refusals, &mut suspects);
         // The node's body, if this push touched it (any value of it).
         let bodies_before = was.map(|w| w.bodies.as_slice()).unwrap_or_default();
@@ -373,6 +390,21 @@ pub fn check_push(
     refusals.extend(names_a_card_it_saw(after, suspects));
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// The new-manuscript rule (see the module docs) for a node this push made: anything
+/// but a manuscript root passes; a root passes when `manuscripts.{id}.levels` reads as a
+/// JSON list of names with at least one that is not blank.
+fn fresh_manuscript_reads(after: &AutoCommit, obj: &ObjId, id: &str) -> bool {
+    let kind = get_str(after, obj, "kind").map(|k| Kind::parse(&k)).unwrap_or_default();
+    if kind != Kind::Manuscript {
+        return true;
+    }
+    get_obj(after, &ROOT, "manuscripts")
+        .and_then(|all| get_obj(after, &all, id))
+        .and_then(|m| get_str(after, &m, "levels"))
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .is_some_and(|levels| levels.iter().any(|l| !l.trim().is_empty()))
 }
 
 /// The status list rule (see the module docs): every `meta.statuses` value this push

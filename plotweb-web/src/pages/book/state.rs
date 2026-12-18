@@ -242,6 +242,9 @@ pub(super) struct BookState {
     pub import_file: Signal<Option<web_sys::File>>,
     /// Full chapter content stored separately (preview only has truncated text)
     pub import_full_chapters: Signal<Vec<ImportChapter>>,
+    /// Where the import goes (P9d, Q1 (c)): a manuscript, or a new one. Set as the sheet
+    /// opens, to the manuscript it was opened from.
+    pub import_into: Signal<crate::binder_model::ImportInto>,
 
     pub show_export_modal: Signal<bool>,
     pub export_format: Signal<&'static str>,
@@ -370,6 +373,18 @@ pub(super) struct BookState {
     pub binder_rename_text: Signal<String>,
     /// The manuscript view's level-stack field.
     pub binder_levels_text: Signal<String>,
+    /// The New manuscript sheet (P9d, §3.1): whether it is open, its title and
+    /// level-stack fields, the manuscript whose settings it copies (the one the author
+    /// was in when it opened; `None`: there is none), and why the last try was not made.
+    pub new_ms_open: Signal<bool>,
+    pub new_ms_title: Signal<String>,
+    pub new_ms_levels: Signal<String>,
+    pub new_ms_from: Signal<Option<String>>,
+    pub new_ms_error: Signal<Option<String>>,
+    /// A manuscript just made (here, or by an import) to open once the binder shows it.
+    pub new_ms_pending: Signal<Option<super::manuscripts::PendingOpen>>,
+    /// The manuscript whose Delete confirm is open (P9d, §3.2, Q9).
+    pub delete_ms: Signal<Option<String>>,
     /// The manuscript filter (P8d, §5): chips by status and POV, on this device only,
     /// like the notes filter. What it does is worked out once per change
     /// (`super::ms_filter`).
@@ -498,6 +513,7 @@ impl BookState {
             import_loading: Signal::new(false),
             import_error: Signal::new(None),
             import_file: Signal::new(None),
+            import_into: Signal::new(crate::binder_model::ImportInto::New),
             import_full_chapters: Signal::new(Vec::new()),
 
             show_export_modal: Signal::new(false),
@@ -566,6 +582,13 @@ impl BookState {
             binder_renaming: Signal::new(None),
             binder_rename_text: Signal::new(String::new()),
             binder_levels_text: Signal::new(String::new()),
+            new_ms_open: Signal::new(false),
+            new_ms_title: Signal::new(String::new()),
+            new_ms_levels: Signal::new(String::new()),
+            new_ms_from: Signal::new(None),
+            new_ms_error: Signal::new(None),
+            new_ms_pending: Signal::new(None),
+            delete_ms: Signal::new(None),
             ms_filter: Signal::new(Default::default()),
             ms_filter_open: Signal::new(false),
             status_new_text: Signal::new(String::new()),

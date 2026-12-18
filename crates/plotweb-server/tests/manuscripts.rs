@@ -737,3 +737,213 @@ async fn without_its_binder_a_two_manuscript_project_requires_only_schema_2() {
     assert!(!app.state().is_binder_book(&book));
     assert_eq!(heads(&mut app, &book).await.0, StatusCode::OK, "the suite's schema-2 client");
 }
+
+// ── P9d: making and deleting manuscripts ─────────────────────────────────────
+
+/// A file imported as a new manuscript (P9d, Q1 (c)): made in the same change as its
+/// chapters, titled from the file, at the end of the manuscripts, its settings those of
+/// the manuscript named by `like` (else the primary's); the reply names it. A book that
+/// cannot hold another, or a request naming both a manuscript and a new one, is refused
+/// before anything is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_imported_as_a_new_manuscript_makes_it_with_the_settings_it_was_asked_for() {
+    let (mut app, book, c) = salt_road().await;
+    app.flag_binder("*");
+    assert!(app.state().is_binder_book(&book));
+    app.set_client(Some(SCHEMA_6_CLIENT));
+    let file = b"# Moth one\n\nWings.\n\n# Moth two\n\nDust.\n";
+
+    // The preview takes the same parameters.
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/preview?new_manuscript=true&like=ms2"), "Lantern Moths.md", file)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true&like=ms2"), "Lantern Moths.md", file)
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["manuscript"]["title"], json!("Lantern Moths"));
+    let moths = r.json["manuscript"]["id"].as_str().unwrap().to_string();
+    let made = ids(&r.json["chapters"]);
+    assert_eq!(made.len(), 2);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let t = project.tree();
+    assert_eq!(t.manuscripts().last().map(|m| m.0.clone()), Some(moths.clone()), "made last");
+    assert_eq!(t.record(&moths).unwrap().title, "Lantern Moths");
+    assert_eq!(t.record(&moths).unwrap().body, None);
+    let meta = &project.manuscripts()[&NodeId::new(moths.as_str())];
+    assert_eq!(meta.levels, vec!["Chapter", "Scene"], "Tidewater's stack");
+    assert_eq!(meta.font_settings_json, r#"{"body":"Lora"}"#, "and its typography");
+    assert_eq!(t.children(&moths).iter().map(|n| n.0.clone()).collect::<Vec<_>>(), made);
+    for id in &made {
+        assert_eq!(t.record(id).unwrap().role.as_ref().map(|r| r.0.as_str()), Some("Chapter"));
+    }
+    let r = app.get(&format!("/api/books/{book}/sections?manuscript={moths}")).await;
+    assert_eq!(r.json[1]["title"], json!("Moth two"));
+    assert_eq!(ids(&app.get(&format!("/api/books/{book}/chapters")).await.json), c, "the primary untouched");
+    let card = app.get(&format!("/api/books/{book}")).await;
+    let listed: Vec<String> =
+        card.json["manuscripts"].as_array().unwrap().iter().map(|m| m["title"].as_str().unwrap().to_string()).collect();
+    assert_eq!(listed, ["The Salt Road", "Tidewater", "Lantern Moths"]);
+
+    // Without `like`: the primary's settings (made distinctive first, so the hard
+    // fallback, one "Chapter" level, cannot pass for them).
+    edit_project(&app, &book, |p| {
+        use plotweb_crdt::project::binder;
+        binder::set_levels(p, &book, &["Book".to_string(), "Chapter".to_string()]).unwrap();
+        binder::set_numbering(p, &book, tree::Numbering::PerParent).unwrap();
+    });
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true"), "notes.txt", b"# One\n\nA.\n")
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["manuscript"]["title"], json!("notes"));
+    let plain = r.json["manuscript"]["id"].as_str().unwrap().to_string();
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let meta = &project.manuscripts()[&NodeId::new(plain.as_str())];
+    assert_eq!(meta.levels, vec!["Book", "Chapter"], "the primary's stack");
+    assert_eq!(meta.numbering, tree::Numbering::PerParent, "and its numbering");
+
+    // A `like` that names no live manuscript of the book: 404, nothing written.
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    for like in ["nobody", "t1"] {
+        let r = app
+            .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true&like={like}"), "x.md", b"# X\n\nY.\n")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{like}: {}", r.json);
+        let r = app
+            .post_multipart(&format!("/api/books/{book}/import/preview?new_manuscript=true&like={like}"), "x.md", b"# X\n\nY.\n")
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{like}: {}", r.json);
+    }
+    assert_eq!(bodies(&app), before);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 4);
+
+    // Both asked: refused, nothing written.
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true&manuscript=ms2"), "x.md", b"# X\n\nY.\n")
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+    assert_eq!(bodies(&app), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_book_without_its_binder_takes_no_new_manuscript() {
+    let (mut app, book, _) = salt_road().await;
+    assert!(!app.state().is_binder_book(&book), "salt_road's binder is off");
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm?new_manuscript=true"), "x.md", b"# X\n\nY.\n")
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json);
+    assert_eq!(r.json["error"], json!(plotweb_server::routes::import::NO_NEW_MANUSCRIPT));
+    assert_eq!(bodies(&app), before, "nothing written");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2);
+}
+
+/// Review round 2: the structure write itself refusing a new manuscript (here a
+/// `book:`-served book, whose legacy edit cannot make one: `CanonicalWrite::Refused`)
+/// answers 409, the same as the check before the lock, and removes the bodies it wrote.
+/// (Reached through `import_to`, past the route's own binder check.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_manuscript_a_book_served_book_refuses_is_a_conflict_and_leaves_no_bodies() {
+    use plotweb_server::routes::import::{Destination, NO_NEW_MANUSCRIPT, import_to};
+    let mut app = TestApp::new_frozen().await;
+    app.flag_projects("");
+    app.register("author", "password123").await;
+    let book = app.create_book("The Salt Road").await;
+    app.create_chapter(&book, "Harbour").await;
+    assert!(!app.state().is_project_book(&book), "served from book:");
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    let chapters = vec![
+        plotweb_common::ImportChapter { title: "Moth".into(), content: "Wings.".into() },
+        plotweb_common::ImportChapter { title: "Lamp".into(), content: "Light.".into() },
+    ];
+    let (status, reply) = import_to(
+        app.state(),
+        &book,
+        chapters,
+        Destination::New { id: uuid::Uuid::new_v4().to_string(), title: "Lantern Moths".into(), like: None },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(reply.0["error"], json!(NO_NEW_MANUSCRIPT));
+    assert_eq!(bodies(&app), before, "the bodies it wrote are gone");
+    let r = app.get(&format!("/api/books/{book}/chapters")).await;
+    let titles: Vec<&str> = r.json.as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Harbour"]);
+}
+
+/// Q9: a manuscript deleted with the binder's op (the whole manuscript to the trash)
+/// pauses its live links, which read again once it is restored; a link pinned to a
+/// version keeps serving its copy throughout. The last manuscript can go: the card then
+/// lists none, and REST's default surfaces have nothing to serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_manuscript_pauses_its_live_links_and_restoring_it_brings_them_back() {
+    let (mut app, book, _) = salt_road().await;
+    let (_, live) = link(&mut app, &book, json!({ "reader_name": "Wren", "manuscript_id": "ms2" })).await;
+    let live = live["token"].as_str().unwrap().to_string();
+    let (status, pinned) =
+        link(&mut app, &book, json!({ "reader_name": "Pinned", "manuscript_id": "ms2", "pinned_commit": "HEAD" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{pinned}");
+    let pinned = pinned["token"].as_str().unwrap().to_string();
+    assert_eq!(app.get(&format!("/api/beta/{live}")).await.status, StatusCode::OK);
+
+    edit_project(&app, &book, |p| plotweb_crdt::project::binder::delete(p, "ms2").unwrap());
+    let r = app.get(&format!("/api/beta/{live}")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.json);
+    assert_eq!(r.json["error"], json!("this manuscript is not available right now"));
+    assert_eq!(app.get(&format!("/api/beta/{live}/pages/t1")).await.status, StatusCode::FORBIDDEN);
+    let r = app.get(&format!("/api/beta/{pinned}")).await;
+    assert_eq!(r.status, StatusCode::OK, "a pinned link keeps its copy: {}", r.json);
+    assert_eq!(r.json["book_title"], json!("Tidewater"));
+
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::binder::restore(p, "ms2").unwrap();
+    });
+    let r = app.get(&format!("/api/beta/{live}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(ids(&r.json["chapters"]), ["t1", "s1", "t2"]);
+
+    // Every manuscript deleted: none listed, nothing served by default.
+    edit_project(&app, &book, |p| {
+        plotweb_crdt::project::binder::delete(p, "ms2").unwrap();
+        plotweb_crdt::project::binder::delete(p, &book).unwrap();
+    });
+    let card = app.get(&format!("/api/books/{book}")).await;
+    assert_eq!(card.status, StatusCode::OK, "{}", card.json);
+    assert_eq!(card.json["manuscripts"], json!([]));
+    let r = app.get(&format!("/api/books/{book}/sections")).await;
+    assert_eq!((r.status, r.json.clone()), (StatusCode::OK, json!([])), "{}", r.json);
+}
+
+/// Review round 1: a new manuscript the project refuses inside the lock (here its id is
+/// already a node of the book: a project error, `CanonicalWrite::Conflict`) answers 409
+/// and leaves nothing: no new root, no bodies. The `Refused` branch is the next test's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_manuscript_the_structure_refuses_is_a_conflict_and_leaves_nothing() {
+    use plotweb_server::routes::import::{Destination, import_to};
+    let (mut app, book, _) = salt_road().await;
+    app.flag_binder("*");
+    let bodies = |app: &TestApp| plotweb_server::sync::store_list(app.crdt_dir(), "chapter:").unwrap();
+    let before = bodies(&app);
+    let chapters = vec![plotweb_common::ImportChapter { title: "Moth".into(), content: "Wings.".into() }];
+    let (status, reply) = import_to(
+        app.state(),
+        &book,
+        chapters,
+        Destination::New { id: "t1".into(), title: "Lantern Moths".into(), like: None },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{}", reply.0);
+    assert_eq!(bodies(&app), before, "no bodies left");
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2, "no new root");
+    assert_eq!(project.tree().record("t1").unwrap().title, "Low water", "t1 untouched");
+}
