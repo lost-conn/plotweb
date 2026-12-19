@@ -82,7 +82,7 @@ previous run's sync history.
 ## Typing latency with several editors (phase P, P10a)
 
 ```
-cd e2e && npm run test:perf      # not part of `npm test`; about an hour at the defaults
+cd e2e && npm run test:perf      # not part of `npm test`; about half an hour at the defaults
 ```
 
 `perf/panes.perf.ts` measures a keystroke's input-to-paint time with 1, 3, 6 and 9 live
@@ -91,10 +91,16 @@ editors, each holding its own 5,000-word scene, for the split-panes design
 The server serves `plotweb-web/dist-perf/`, a `trunk build --release --features
 perf-harness` build (`PLOTWEB_E2E_PERF=1` in `run-test-server.sh`); the `perf-harness`
 Cargo feature adds the `/perf-panes` page, which no other build has. It drives the installed
-Google Chrome (`P10A_CHANNEL` to change), headless unless `P10A_HEADED=1`. Knobs:
-`P10A_NS` (default `1,3,6,9`), `P10A_RUNS` (3), `P10A_CHARS` (2000), `P10A_READ=1` (also the
-read-view fallback at N=9), `P10A_OUT` (where the JSON results go, default
+Google Chrome (`P10A_CHANNEL` to change), headless unless `P10A_HEADED=1`. Knobs (the
+defaults are what the doc's figures used): `P10A_NS` (default `1,3,6,9`), `P10A_RUNS` (2),
+`P10A_CHARS` (1200), `P10A_TRACKS` (`fr`, or `px` for pixel-sized panes), `P10A_READ=1`
+(also the read-view fallback at N=9), `P10A_OUT` (where the JSON results go, default
 `perf/results/`). Run it on an idle machine and look at the load averages it records.
+
+It never reuses a server `npm test` started (that one serves `dist/`, without the
+harness): `E2E_REUSE_SERVER` is ignored here, and `P10A_REUSE_SERVER=1` reuses only a
+server started with `PLOTWEB_E2E_PERF=1`, which the specs check (`/p10a-harness.txt`).
+The page types only into accounts it seeded (`p10a_…`) and refuses any other.
 
 The desktop half has no Playwright: the same page is the desktop build's whole window when
 `PLOTWEB_PERF_PANES` is set (`book=…;n=…;user=…;pass=…;out=…`, see `perf_panes.rs`), and it

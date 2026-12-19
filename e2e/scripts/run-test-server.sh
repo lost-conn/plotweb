@@ -32,8 +32,13 @@ if [[ -f "plotweb-web/${DIST}/index.html" ]]; then
     crates -newer "plotweb-web/${DIST}/index.html" -print -quit 2>/dev/null || true)"
 fi
 if [[ ! -f "plotweb-web/${DIST}/index.html" || -n "$NEWER" ]]; then
-  echo "[e2e] building frontend (trunk build ${TRUNK_ARGS[*]})…"
-  (cd plotweb-web && trunk build "${TRUNK_ARGS[@]}")
+  # `${a[@]+"${a[@]}"}`: an empty array under `set -u` aborts bash before 4.4.
+  echo "[e2e] building frontend (trunk build ${TRUNK_ARGS[*]+${TRUNK_ARGS[*]}})…"
+  (cd plotweb-web && trunk build ${TRUNK_ARGS[@]+"${TRUNK_ARGS[@]}"})
+fi
+if [[ -n "${PLOTWEB_E2E_PERF:-}" ]]; then
+  # Served as /p10a-harness.txt: how the perf specs tell this build from `dist/`.
+  echo perf-harness > "plotweb-web/${DIST}/p10a-harness.txt"
 fi
 
 echo "[e2e] building server…"

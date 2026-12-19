@@ -31,5 +31,10 @@ export default defineConfig({
     ...(base.webServer as object),
     command: "cd .. && PLOTWEB_E2E_PERF=1 bash scripts/run-test-server.sh",
     timeout: 1_800_000,
+    // Never `E2E_REUSE_SERVER`: a server `npm test` started serves `dist/`, which has no
+    // harness. `P10A_REUSE_SERVER=1` reuses one started with `PLOTWEB_E2E_PERF=1` (the
+    // desktop runs, which seed through this config beside their own server); the specs
+    // check its marker either way (`panes.perf.ts`, beforeAll).
+    reuseExistingServer: !!process.env.P10A_REUSE_SERVER,
   } as never,
 });

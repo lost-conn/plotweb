@@ -28,8 +28,11 @@ import * as path from "path";
 
 const OUT = process.env.P10A_OUT ?? path.join(__dirname, "results");
 const NS = (process.env.P10A_NS ?? "1,3,6,9").split(",").map(Number);
-const RUNS = Number(process.env.P10A_RUNS ?? 3);
-const CHARS = Number(process.env.P10A_CHARS ?? 2000);
+// The defaults are what docs/phase-p10-panes.md §17 measured: two runs of 1,200 keys per N.
+const RUNS = Number(process.env.P10A_RUNS ?? 2);
+const CHARS = Number(process.env.P10A_CHARS ?? 1200);
+// `fr` (the default, as measured on the web) or `px`: how the harness sizes its grid tracks.
+const TRACKS = process.env.P10A_TRACKS ?? "fr";
 const WARMUP = Number(process.env.P10A_WARMUP ?? 50);
 const PERIOD_MS = 100;
 const SCENES = 9;
@@ -186,10 +189,17 @@ function stats(xs: number[]) {
 async function openHarness(ctx: BrowserContext, s: Seed, query: string): Promise<Page> {
   const page = await ctx.newPage();
   await page.addInitScript(INSTRUMENT);
-  await page.goto(`/perf-panes?book=${s.book}&${query}`);
-  await page.waitForFunction(() => (window as never as { __p10a?: { ready?: number } }).__p10a?.ready === 1, null, {
-    timeout: 180_000,
-  });
+  await page.goto(`/perf-panes?book=${s.book}&tracks=${TRACKS}&${query}`);
+  await page.waitForFunction(
+    () => {
+      const p = (window as never as { __p10a?: { ready?: number; refused?: number } }).__p10a;
+      return p?.ready === 1 || p?.refused === 1;
+    },
+    null,
+    { timeout: 180_000 },
+  );
+  const refused = await page.evaluate(() => (window as never as { __p10a?: { refused?: number } }).__p10a?.refused === 1);
+  expect(refused, "the harness refuses accounts it did not seed (p10a_…)").toBe(false);
   return page;
 }
 
@@ -377,6 +387,16 @@ async function run(browser: Browser, n: number, read: boolean, label: string) {
 }
 
 // ── The runs ──────────────────────────────────────────────────────────────────
+
+// The server must be serving the harness build (`plotweb-web/dist-perf/`, whose marker
+// `run-test-server.sh` writes), not the suite's `dist/`: a reused server could be either.
+test.beforeAll(async ({ request }) => {
+  const marker = await request.get("/p10a-harness.txt");
+  expect(
+    (await marker.text()).trim(),
+    "the server on :3000 is not serving plotweb-web/dist-perf (start it with PLOTWEB_E2E_PERF=1)",
+  ).toBe("perf-harness");
+});
 
 test("seed only", async ({ browser }) => {
   test.skip(!process.env.P10A_SEED_ONLY, "P10A_SEED_ONLY=1");

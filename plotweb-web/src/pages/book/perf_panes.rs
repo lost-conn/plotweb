@@ -27,6 +27,18 @@
 //! `role=remote` plays the other device: it mounts the given panes and types a word into
 //! them in turn every `every` ms, through their editors, so their edits reach the writer's
 //! panes by sync.
+//!
+//! **It writes into the book it is given.** The writer's typing (Playwright on the web, the
+//! desktop typist) and `role=remote` (a word every 700 ms) edit that book's scenes for
+//! real, through the device store and sync, under whatever account is signed in. So the
+//! page refuses to open anything unless the signed-in account is one the harness seeded
+//! (`p10a_…`, `e2e/perf/panes.perf.ts`'s `seed`, on the scratch e2e server): pointed at a
+//! dev server holding real books, it does nothing.
+//!
+//! `tracks=px|fr`: how the grid's tracks are sized. `px` (the desktop's default) gives
+//! every column and row a definite pixel size, as P10's panes must have (doc §4.1, §17.3);
+//! `fr` is `repeat(n, minmax(0, 1fr))`, the web's default (what the web figures used) and
+//! the configuration that costs the desktop a re-measure of the whole pane per keystroke.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -66,6 +78,32 @@ pub(crate) struct Config {
     /// CSS added after the harness's own, for layout experiments: `css=` (URL-encoded) on
     /// the web, `PLOTWEB_PERF_CSS` on the desktop.
     pub extra_css: String,
+    /// `tracks=px`: definite pixel tracks resolved from `width`/`height` (the desktop's
+    /// default); `tracks=fr`: `minmax(0, 1fr)` tracks (the web's default).
+    pub tracks_px: bool,
+}
+
+/// The grid's gap between panes (`P10A_CSS`), for the pixel tracks.
+const GAP_PX: f32 = 1.0;
+
+/// The grid's `grid-template-*` for `cols` × `rows` panes. Pixel tracks split the window
+/// as the `fr` tracks would (gaps taken out first, rounded down), so both draw the same
+/// panes: at 1920×1080 three columns are 639px, two rows 539px, three rows 359px (the
+/// sizes the desktop's pixel-track figures were measured with, doc §17.3).
+fn grid_tracks(cfg: &Config, cols: usize, rows: usize) -> String {
+    if !cfg.tracks_px {
+        return format!(
+            "grid-template-columns: repeat({cols}, minmax(0, 1fr)); grid-template-rows: repeat({rows}, minmax(0, 1fr));"
+        );
+    }
+    let track = |total: f32, n: usize| ((total - GAP_PX * (n as f32 - 1.0)) / n as f32).floor().max(0.0);
+    let (w, h) = (track(cfg.width, cols), track(cfg.height, rows));
+    format!("grid-template-columns: repeat({cols}, {w}px); grid-template-rows: repeat({rows}, {h}px);")
+}
+
+/// Only accounts the harness seeded (`p10a_…`) are typed into (see the module docs).
+fn may_write_as(username: &str) -> bool {
+    username.starts_with("p10a_")
 }
 
 fn parse(spec: &str, sep: char) -> Option<Config> {
@@ -75,7 +113,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
         read_views: false,
         remote: false,
         every_ms: 700,
-        chars: 1000,
+        chars: 1200,
         warmup: 50,
         period_ms: 100,
         out: None,
@@ -85,6 +123,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
         height: 1080.0,
         spell: true,
         extra_css: String::new(),
+        tracks_px: !cfg!(target_arch = "wasm32"),
     };
     let mut n = 9usize;
     for pair in spec.split(sep) {
@@ -96,7 +135,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
             "mode" => cfg.read_views = v == "read",
             "role" => cfg.remote = v == "remote",
             "every" => cfg.every_ms = v.parse().unwrap_or(700),
-            "chars" => cfg.chars = v.parse().unwrap_or(1000),
+            "chars" => cfg.chars = v.parse().unwrap_or(1200),
             "warmup" => cfg.warmup = v.parse().unwrap_or(50),
             "period" => cfg.period_ms = v.parse().unwrap_or(100),
             "out" => cfg.out = Some(v.to_string()),
@@ -105,6 +144,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
             "width" => cfg.width = v.parse().unwrap_or(1920.0),
             "height" => cfg.height = v.parse().unwrap_or(1080.0),
             "spell" => cfg.spell = v != "off",
+            "tracks" => cfg.tracks_px = v == "px",
             #[cfg(target_arch = "wasm32")]
             "css" => {
                 cfg.extra_css = js_sys::decode_uri_component(v).ok().and_then(|s| s.as_string()).unwrap_or_default()
@@ -275,6 +315,9 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
                 remember_me: false,
             };
             crate::api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |r| match r {
+                Ok(user) if !may_write_as(&user.username) => {
+                    log::error!("p10a: refusing: {} is not an account the harness seeded (p10a_…)", user.username);
+                }
                 Ok(user) => {
                     crate::account::set_user(store, Some(user));
                     go();
@@ -284,6 +327,10 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
         }
         #[cfg(target_arch = "wasm32")]
         crate::logout::check_session(store, move |r| match r {
+            Ok(user) if !may_write_as(&user.username) => {
+                log::error!("p10a: refusing: {} is not an account the harness seeded (p10a_…)", user.username);
+                expose("refused", 1.0);
+            }
             Ok(user) => {
                 crate::account::set_user(store, Some(user));
                 go();
@@ -301,13 +348,16 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
         native::install(cfg.clone(), panes.clone());
     }
 
+    // The prose itself is set in rinch's default editor face (its `[data-pm-editor]` rule,
+    // a system sans, 16px, line height 1.65): the book page's `#editor-main
+    // [data-pm-editor] { font-family: inherit }` is not here, so the two families named
+    // below do not reach the text (the desktop has both embedded; the web loads them from
+    // Google Fonts in `index.html`). The figures were measured so (doc §17.7).
     let fonts = ".p10a-grid { font-family: 'Playwrite DE Grund', serif; }
          .p10a-grid .editor-content { font-family: 'Playwrite DE Grund', serif; }
          .p10a-grid [data-pm-editor] p, .p10a-read-inner p { margin: 0 0 8px 0; text-indent: 0px; }
          .p10a-grid [data-pm-editor] h1, .p10a-grid [data-pm-editor] h2, .p10a-read-inner h1, .p10a-read-inner h2 { font-family: 'Macondo Swash Caps', cursive; }";
-    let grid_style = format!(
-        "grid-template-columns: repeat({cols}, minmax(0, 1fr)); grid-template-rows: repeat({rows}, minmax(0, 1fr));"
-    );
+    let grid_style = grid_tracks(&cfg, cols, rows);
     let extra_css = cfg.extra_css.clone();
     let list: Vec<usize> = (0..n).collect();
     let view_panes = panes.clone();
