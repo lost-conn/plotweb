@@ -511,9 +511,11 @@ for (const { leftAt, of, back } of [
         .toEqual([]);
       expect((await storedKeys(deviceB)).filter((k) => k.startsWith("_rescue/"))).toEqual([]);
       await expect(deviceB.getByText("never reached the server")).toHaveCount(0);
-      // Only another device's copy is refused: B's claim made an imported one B's.
+      // Another device's copy is refused. An imported one is B's from its claim on: once the
+      // delivery has read it nothing is refused (the exchange of the editor left behind, let
+      // go with the claim, may reach the server before it and be, to nobody's notice).
       if (of === "another device's") expect(answered).toContain("POST 409");
-      else expect(answered).not.toContain("POST 409");
+      else expect(answered.slice(answered.indexOf("GET 200"))).not.toContain("POST 409");
 
       // Once each, on the server, on the other device, and here.
       if (of !== "another device's") await openChapter(deviceA, "Chapter One");
