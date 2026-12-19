@@ -890,6 +890,10 @@ pub(crate) fn release_surfaces() {
 
 /// Whether `doc_id` is still what `kind`'s surface is bound to.
 fn surface_holds(kind: BodyKind, doc_id: &str) -> bool {
+    #[cfg(feature = "perf-harness")]
+    if perf_surfaces::claims(doc_id) {
+        return true;
+    }
     let slot = match kind {
         BodyKind::Chapter => &ACTIVE_CHAPTER_BODY,
         BodyKind::Note => &ACTIVE_NOTE_BODY,
@@ -1116,6 +1120,14 @@ fn register_body_session(session: BodySession) {
         return;
     }
     let (kind, doc_id, book_id) = (session.kind, session.doc_id.clone(), session.book_id.clone());
+    #[cfg(feature = "perf-harness")]
+    let session = match perf_surfaces::keep(session) {
+        Some(session) => session,
+        None => {
+            crate::sync::register_body(&doc_id, &book_id);
+            return;
+        }
+    };
     session_slot(kind).with(|s| *s.borrow_mut() = Some(session));
     // A body its node does not name yet syncs once it is named (`name_pending`); one
     // named meanwhile (its first text, or another device) has no entry left.
@@ -1372,6 +1384,10 @@ pub(crate) fn recheck_pending_names() {
 /// Run `f` against the open body session for `doc_id`, or `None` if that document is
 /// no longer the one its surface holds (the author moved on).
 pub(crate) fn with_body_session<R>(doc_id: &str, f: impl FnOnce(&BodySession) -> R) -> Option<R> {
+    #[cfg(feature = "perf-harness")]
+    if perf_surfaces::claims(doc_id) {
+        return perf_surfaces::with(doc_id, f);
+    }
     // Which surface (if either) currently holds this document — resolved before `f`
     // is consumed, since it can only be called once.
     let kind = [BodyKind::Chapter, BodyKind::Note].into_iter().find(|&kind| {
@@ -2663,11 +2679,15 @@ pub(crate) async fn forget_applied_replay(book_id: &str) -> StorageResult<()> {
 /// attached: the body's registration is decided at attach time, so learning late has to
 /// go back for what is open rather than wait for the next chapter to be opened.
 pub(crate) fn open_body_ids() -> Vec<String> {
-    [&ACTIVE_CHAPTER_BODY, &ACTIVE_NOTE_BODY]
+    #[cfg_attr(not(feature = "perf-harness"), allow(unused_mut))]
+    let mut open: Vec<String> = [&ACTIVE_CHAPTER_BODY, &ACTIVE_NOTE_BODY]
         .into_iter()
         .filter_map(|slot| slot.with(|a| a.borrow().clone()))
         .filter(|doc_id| body_is_open(doc_id))
-        .collect()
+        .collect();
+    #[cfg(feature = "perf-harness")]
+    open.extend(perf_surfaces::open_ids());
+    open
 }
 
 /// Whether either editor surface currently holds `doc_id`.
@@ -2907,6 +2927,73 @@ async fn seed_and_host_kind(
     let (generation, line) = store.replace_unlocked(&snapshot).await?;
     sink.publish(generation, Some(line));
     Ok(Some(sink))
+}
+
+// ── P10a perf harness: one surface per mounted editor ─────────────────────────
+//
+// The nine-editor spike (`docs/phase-p10-panes.md` §9, P10a) attaches N chapter editors
+// at once, each to its own stored document, through exactly the attach above
+// (`attach_body_inner`: adopt or seed, compaction, the `OutboundSink` that stores every
+// keystroke, the sync registration). The surfaces above hold one document per kind, so
+// a second attach would supersede the first; this table holds one session per document
+// instead, which is what P10b's registry will do for real. Compiled only with the
+// `perf-harness` feature: a normal build has no such table and nothing here.
+
+#[cfg(feature = "perf-harness")]
+pub(crate) mod perf_surfaces {
+    use super::*;
+    use std::collections::HashSet;
+
+    thread_local! {
+        static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        static SESSIONS: RefCell<HashMap<String, BodySession>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn claims(doc_id: &str) -> bool {
+        CLAIMED.with(|c| c.borrow().contains(doc_id))
+    }
+
+    /// Keep a perf surface's session; hands back any other.
+    pub(super) fn keep(session: BodySession) -> Option<BodySession> {
+        if !claims(&session.doc_id) {
+            return Some(session);
+        }
+        SESSIONS.with(|s| s.borrow_mut().insert(session.doc_id.clone(), session));
+        None
+    }
+
+    pub(super) fn with<R>(doc_id: &str, f: impl FnOnce(&BodySession) -> R) -> Option<R> {
+        SESSIONS.with(|s| s.borrow().get(doc_id).map(f))
+    }
+
+    pub(super) fn open_ids() -> Vec<String> {
+        SESSIONS.with(|s| s.borrow().keys().cloned().collect())
+    }
+
+    /// Whether `doc_id`'s session is attached (its first exchange can start).
+    pub(crate) fn attached(doc_id: &str) -> bool {
+        SESSIONS.with(|s| s.borrow().contains_key(doc_id))
+    }
+
+    /// Attach `handle` to `doc_id` (a chapter body of `book_id`) as the chapter editor
+    /// does, on a surface of its own. `seed_content` is used only if nothing is stored.
+    pub(crate) fn attach(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
+        handle.set_read_only(false);
+        CLAIMED.with(|c| c.borrow_mut().insert(doc_id.clone()));
+        spawn(async move {
+            match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
+                Ok(Some(sink)) => register_body_session(BodySession {
+                    doc_id,
+                    book_id,
+                    kind: BodyKind::Chapter,
+                    handle,
+                    sink,
+                }),
+                Ok(None) => log::warn!("p10a: {doc_id}: attached no session"),
+                Err(e) => log::warn!("p10a: {doc_id}: {e}"),
+            }
+        });
+    }
 }
 
 // ── Surface-binding tests ────────────────────────────────────────────────────

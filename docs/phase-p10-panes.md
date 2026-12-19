@@ -819,6 +819,10 @@ the caret where it was clicked). The budget is then re-measured with one live ed
 eight read views. A middle step, if the curve says so: the three most recently focused
 panes stay live.
 
+**Measured (P10a, §17):** nine live editors fit on both platforms (web p95 6.3 ms, desktop
+6.9 ms), so no read views; on the desktop only with panes sized in pixels, because rinch's
+grid re-measures a whole editor per keystroke inside `minmax(0, 1fr)` tracks (p95 22 ms).
+
 ---
 
 ## 10. Desktop and web
@@ -894,7 +898,8 @@ list. **Output:** a results section appended to this doc (numbers, and whether Q
 read views are needed, and for how many panes), and the harness kept as
 `npm run test:perf`. *The author sees:* nothing. **Gate:** P10b starts once the result is
 recorded; if it fails, P10b builds the read view beside the editor (Q8 = (a), or (b) if
-the curve allows).
+the curve allows). *Recorded in §17:* it passed, Q8 unused, panes sized in pixels; the
+harness is kept behind the `perf-harness` feature (§17.8 says why).
 
 **P10b: surfaces (dark: one pane on screen).** The registry (§7.1), `PaneState` and the
 page split, the device store keyed by surface (one session per surface, one surface per
@@ -1139,3 +1144,254 @@ pane on screen the page is today's either way.
 *Recommendation: (a).* The reader is a page of its own with its own loading and places
 (P7 §10), and putting it in a pane is a slice by itself. Writing beside a note or the
 timeline is what panes are for first.
+
+---
+
+## 17. P10a results (spike 3, measured 2026-12-18)
+
+**Verdict: nine live editors fit the budget on both platforms, so Q8's read views are not
+needed, on one condition for the desktop: panes must have definite sizes.** On the web a
+keystroke with nine live 5,000-word editors, sync running and another device typing into
+two of them reaches the painted frame in 6.3 ms at p95 (budget 25). On the desktop it
+takes 6.9 ms at p95 when the panes' columns and rows are sized in pixels, and 22.2 ms (budget
+16) when the same grid is sized with `minmax(0, 1fr)` tracks: rinch's grid then re-measures
+every paragraph of the edited pane on most keystrokes (below, "The rinch cost"). That cost
+does not depend on how many editors are live: one live editor and eight read views in the
+same `1fr` grid fail it too (26.3 ms), so Q8 would not have fixed it. **What P10 takes from
+this:** P10b/P10c lay panes out with definite pixel sizes (the column widths and stack
+heights the layout record holds, resolved to pixels on resize), never content-sized or
+`fr` tracks, until rinch's fix lands; and every pane keeps a live editor (no read views,
+Q8 unused). The read-view fallback was measured anyway: switching into a read view costs
+26–29 ms on the web and 86 ms on the desktop before the editor is there to type in.
+
+### 17.1 What was measured, and how
+
+**The harness** (committed behind a Cargo feature, see 17.8) is a page that mounts N
+panes in a 3-column grid (1, 3, 6 or 9; 1920×1080), each a chapter editor made by the
+chapter editor's own `spellchecked_editor()` (spellcheck plugin, find plugin), with the
+book page's per-editor effects (entity words from the notes, the user's words, the
+spellcheck switch), each attached to **its own stored scene** through the real
+`local_store` attach (`attach_body_inner`: adopt or seed, compaction, the `OutboundSink`
+that stores every keystroke in IndexedDB or the desktop store and nudges sync), and
+registered with the real sync engine, so every pane's document syncs as an open body does
+today (1.5 s push debounce after an edit, 20 s poll, 60 s heads sweep, the provenance
+check before the first push). Each pane runs the chapter editor's autosave path on change:
+dirty flag, "unsaved", the stall veto, the 3 s timer that counts words, records the count
+and marks it saved. The book is opened as the book page opens one (`open_page`, the book,
+chapters, notes, tree extras, `local_book::enter`, `body_to_open` per chapter). Each run
+seeds a fresh project (nine scenes of about 5,000 words, about 45 paragraphs each,
+imported over REST) so nothing typed in one run lengthens the next.
+
+**The typing.** A typist clicks into the second paragraph of pane 1, types 50 characters
+of warm-up, then 1,200 measured characters at 10 a second on an absolute schedule (five
+sentences, then Enter, as prose is written). For N ≥ 3 a second device (another browser
+context, signed in to the same account, with its own copy of the harness) types a word into
+the last two panes' scenes every 700 ms through the server; the runs check that those words
+arrived in the writer's panes and that the writer's typing reached the server.
+
+**Web timing**: Google Chrome 159 (the installed browser, not Playwright's headless
+shell) through Playwright 1.61, headless (new headless, full rendering pipeline) and, as a
+check, headed inside a nested compositor. Each keystroke is timed from its `keydown`
+event's timestamp to a `MessageChannel` task posted from the next `requestAnimationFrame`
+callback, i.e. after that frame's style, layout and paint. The frame's begin time (the
+rAF timestamp) is kept too: where a key waited for a frame to begin (on battery, 17.4) it
+shows how much of the time was that wait. Event Timing (each keydown's handler time) and
+long tasks are recorded beside it.
+
+**Desktop timing**: in process. The desktop build is the same page when started with
+`PLOTWEB_PERF_PANES`; it injects its own clicks and keys through
+`rinch::inject_platform_event`, the queue winit's events take into the event loop, on the
+same 100 ms schedule, from a thread. A capture-phase keyboard interceptor
+(`rinch_core::set_keyboard_interceptor`, ahead of the editor) pairs each key with its
+injection time, and the next frame counter from `rinch::perf::windows()` closes it: the
+figure is **injection to the end of the first frame after the key was handled** (style,
+layout, paint, present submitted), with that frame's phase times and rinch's per-frame
+counters. That is valid because it is the path a real key takes after winit (event queue,
+dispatch, editor, the frame), and it measures the frame the key's change is painted in;
+what it leaves out is the OS's input delivery and the compositor's scan-out, which no
+in-app clock sees. rinch MCP's `perf_stats` would read the same counters but needs the
+`debug-mcp` feature, which must not be built into a release-like binary; the in-process
+clock needs no control port. The window ran inside a nested, headless KWin
+(`kwin_wayland --virtual`, 1920×1080), so nothing touched the desktop session; its
+scratch data directory was empty at each start.
+
+**Builds** (release-like, as the task asked): web `trunk build --release --features
+perf-harness` (wasm-opt `z`, as production); desktop `cargo build --release --features
+perf-harness` (no `debug-mcp`); the server a debug build on a scratch data directory
+(it serves sync; its speed does not enter a keystroke's time). Everything (builds, the
+server, Chrome, the desktop app) ran under `nice -n 19 ionice -c3`.
+
+**Machine**: AMD Ryzen 9 9955HX (16 cores, 32 threads), 30 GB, NVIDIA RTX 5060 Max-Q
+beside the Radeon iGPU, Linux 7.0.0-48, KDE Plasma (Wayland). **Load control**: one run at
+a time, each after the build it needs (never beside a build); the load average and power
+state recorded before and after every run (with its results); no other process was
+reniced. Other sessions' work ran on the machine at times (a Godot test at nice 19 kept
+one core busy during some desktop runs; the 1-minute load was 0.2 to 3.7 across the
+desktop runs and 0.2 to 3.1 across the headless web runs, 2 to 3 during the read-view
+runs). Each figure below pools two runs of 1,200 keys (one run for the pixel-track desktop
+figures at N = 1, 3 and 6 and with read views), and the per-run p95s are given beside it:
+they agree within about 1.5 ms except in the read-view runs (web 10.0 and 6.3, desktop
+`1fr` 20.0 and 29.5). **Power matters
+more than N**: part of the session ran on battery in the power-saver profile; those runs
+are kept apart (17.4) and every figure in 17.2 and 17.3 is on mains, profile
+"performance".
+
+### 17.2 Web (mains, headless Chrome)
+
+| N | p50 | p95 | p99 | handler p95 | per-run p95 |
+|---|---|---|---|---|---|
+| 1 | 3.0 | 4.2 | 10.6 | 2.2 | 4.5, 4.0 |
+| 3 | 3.2 | 4.2 | 16.8 | 2.3 | 4.1, 4.2 |
+| 6 | 3.3 | 4.6 | 14.9 | 2.8 | 5.1, 4.4 |
+| 9 | 3.9 | **6.3** | 13.9 | 3.0 | 6.1, 7.0 |
+| 9, read views | 5.3 | 6.6 | 16.2 | 3.2 | 10.0, 6.3 |
+
+Keystroke to painted frame, ms (two runs of 1,200 keys each, pooled; "handler" is the
+keydown's own processing time, Event Timing, the larger of the two runs). Nine editors add
+under 1 ms at p50 and about 2 ms at p95 over one; the p99s (11–17 ms) are single frames
+that land on a sync round or the other device's words arriving, at every N. **Headed**,
+inside the nested compositor (a 60 Hz output, so frames follow a display): N = 1 p50 4.1,
+p95 6.0; N = 9 p50 4.9, p95 8.9 (one run each; the machine's load rose to 14 during the
+N = 9 run from another session's work). Both well inside 25 ms.
+
+### 17.3 Desktop (mains)
+
+Keystroke to the end of its frame, ms (1,200 keys a run):
+
+| N | grid tracks | p50 | p95 | p99 | layout p95 | per-run p95 |
+|---|---|---|---|---|---|---|
+| 1 | `1fr` | 5.3 | 6.6 | 7.4 | 3.3 | 6.3, 6.8 |
+| 3 | `1fr` | 6.4 | 19.4 | 20.4 | 16.0 | 19.6, 19.2 |
+| 6 | `1fr` | 7.7 | 20.7 | 21.6 | 16.5 | 20.7, 20.7 |
+| 9 | `1fr` | 8.9 | **22.2** | 23.7 | 17.1 | 21.1, 22.7 |
+| 9, read views | `1fr` | 8.7 | 26.3 | 37.0 | 21.7 | 20.0, 29.5 |
+| 1 | px | 3.9 | 4.8 | 5.3 | 1.5 | 4.8 |
+| 3 | px | 4.3 | 5.3 | 6.0 | 1.6 | 5.3 |
+| 6 | px | 4.9 | 6.1 | 6.6 | 1.9 | 6.1 |
+| 9 | px | 5.5 | **6.9** | 7.6 | 2.2 | 6.7, 7.0 |
+| 9, read views | px | 4.0 | 4.9 | 5.4 | 1.7 | 4.9 |
+
+(`1fr` = the grid as first written, `repeat(3, minmax(0, 1fr))`; px = the same grid with
+its columns and rows in pixels, `PLOTWEB_PERF_CSS`.) The queue wait is under 0.1 ms; paint
+and present are about 1 ms each; the rest is layout. With pixel tracks the curve is
+gentle: nine editors add 1.6 ms at p50 and 2.1 ms at p95 over one. Style stays at 0.3 ms.
+
+**The rinch cost.** With `minmax(0, 1fr)` tracks, when the text column's width comes from
+the track (N ≥ 3: a 640 px pane is narrower than the text measure), a keystroke from the
+third letter of a word to its end (about 40% of them) re-measures every paragraph laid out
+in the edited pane:
+`shape_measure_ifc` 49 and `taffy_measure_calls` 50 against 5 and 6 on the other keystrokes,
+and 15 ms of layout (`time_taffy_compute_ns` is nearly all of it) against 3 ms. Every other
+counter is the same on both kinds of keystroke (style invalidations, restyled elements,
+Taffy style changes, paint). It is not the number of editors (one live editor among eight
+read views shows it), not PlotWeb's spellcheck (the same with it switched off,
+`spell=off`: p95 19.3 against 21.7 ms on battery), and not the pane being narrow as such
+(pixel tracks of the same width remove it); and at full width with the text measure removed
+(`max-width: none`, N = 1) every keystroke does it (p50 16.7 ms). So it is rinch's grid:
+track sizing over `fr` tracks asks the pane for a content size, and answering means
+measuring the editor's paragraphs again. **The fix belongs in rinch** (rinch-dom's grid,
+its Taffy fork's `compute/grid/track_sizing.rs` and the measure cache rinch-dom keeps per
+paragraph): with definite free space and tracks whose minimum is fixed
+(`minmax(0, 1fr)`), CSS Grid needs no item's content size to size the tracks, and a
+paragraph whose text did not change should answer an intrinsic-size question from its
+cache. A test for it: a three-column `minmax(0, 1fr)` grid holding three editors of 50
+paragraphs each, type a word into one, and expect the per-keystroke `ShapeMeasureIfc` to
+stay near what one paragraph costs. Not changed in this slice. P10 does not wait for it:
+definite sizes avoid it.
+
+### 17.4 On battery (power-saver)
+
+The same harness on battery in the power-saver profile (the laptop was unplugged for part
+of the session), as a worst case:
+
+- **Desktop** (one run each, 300–400 keys): N = 9 `1fr` p95 21.7 ms, N = 9 read views
+  19.4 ms: about what mains gives, since the cost is layout, not clock speed.
+- **Web**: handlers 2.6 ms at p95, and from the frame's begin to the painted frame p95 6
+  to 14 ms at every N (N = 9: 8–10 ms). But headless Chrome paces its frames differently
+  there: for half-second stretches a key waits for the next frame at 60 Hz or 30 Hz (the
+  wait before the frame begins is up to 33 ms), so the keystroke-to-paint p95 is about
+  **34 ms at every N, one included** (N = 1: 33.6, N = 9: 34.4). That is the browser's
+  frame pacing on battery, not the editors, and today's single editor has it too; it is
+  not a reason for read views. The web budget on battery in power-saver is not met by one
+  editor either.
+
+### 17.5 The read-view fallback (Q8 = (a)), measured anyway
+
+One live editor, eight read views (the scene as static HTML from its document,
+`node_to_html`, redrawn when the document changes), the same typing:
+
+- **Typing**: web N = 9 read views p95 6.6 ms (nine live: 6.3); desktop 4.9 ms with pixel
+  tracks (nine live: 6.9), 26.3 with `1fr`. Two milliseconds at most, where nine live
+  editors are already well inside the budget.
+- **Switching into a read pane** (click to the frame that shows its live editor, focus
+  placed; the caret is not placed at the click, which a real read view would add): web
+  26–29 ms; desktop **86 ms** with pixel tracks (85–89 ms over eight switches; 72 ms of
+  it layout: mounting a 5,000-word editor builds about 92 paragraph layouts and measures
+  about 185) and 150–200 ms with `1fr`. Typing straight after a switch: web p95
+  7.1–7.5 ms, desktop 6.0 ms.
+
+So read views would cost a visible pause on every click into another pane on the desktop
+and save nothing measurable while typing. Q8 stays unused; (b) "three live" is moot.
+
+### 17.6 Memory, opening, sync
+
+- **Memory.** Web: wasm memory 9.5 MB with one editor, 13.5 MB with nine (it
+  only grows; about 0.5 MB per 5,000-word editor), JS heap 4–7 MB throughout. Desktop
+  resident memory 382 MB with one, 409 MB with nine (about 3.4 MB per editor).
+- **Opening** (harness start to every pane attached and its first sync exchange done):
+  web about 450 ms with one pane, about 550 ms with nine; desktop 0.8 s with one, 1.1 s
+  with nine (pixel tracks; 1.6 s with `1fr`), of which 0.6–0.75 s is opening the book.
+- **Sync** while typing (web, requests to `/sync/` per minute): 79 with one pane, 91, 109
+  and 127 with three, six and nine, the extra being the other panes' polls and the remote
+  words' pulls. The harness keeps today's rule (every open body polls); §9's "only the
+  focused pane polls" would bring nine back near one.
+
+### 17.7 What was not measured
+
+- **The book page around the panes**: no binder, tools rail, pane headers or timeline;
+  the grid is the whole window. The timeline idles when hidden (ffa7cbd) and the binder
+  is not rebuilt by a keystroke, so neither should enter a keystroke's frame, but that
+  is not measured here.
+- **Panes showing other things**: all nine are scene editors; notes use the same editor
+  and are not measured separately.
+- **A headed browser on a real display at length**: the headed check (17.2) is two
+  runs inside a virtual compositor; no physical display's scan-out is in any figure.
+- **The desktop's sync request rate** (the web's is above; the desktop runs the same
+  engine).
+- **Windows and macOS**, and a slower machine: everything here is one fast Linux laptop
+  (on battery it held: 17.4). A machine three times slower would not fit 16 ms with the
+  desktop's pixel-track p95 of 6.9 ms scaled up; that is not measured.
+- **Caret placement at the click** in a read view (the fallback measured focuses the
+  editor, it does not place the caret).
+- With `1fr` tracks the desktop probe timed 5 of the 8 switches in each read-view run
+  (the others were not caught); with pixel tracks all 8.
+
+### 17.8 Running it
+
+```
+# web: builds plotweb-web/dist-perf (release, --features perf-harness) and the server
+cd e2e && npm run test:perf                        # P10A_NS, P10A_RUNS, P10A_CHARS, P10A_READ=1
+# desktop: a server on :3000 serving the same build, a seeded project, then
+cd plotweb-web && cargo build --release --features perf-harness
+PLOTWEB_PERF_PANES='book=<id>;n=9;chars=1200;user=<name>;pass=<password>;out=/tmp/n9.json' \
+  XDG_DATA_HOME=<scratch> ./target/release/plotweb-web
+```
+
+`P10A_SEED_ONLY=1 npm run test:perf -- -g "seed only"` seeds a project and writes its
+`seed.json` (account, password, book) for the desktop run; `P10A_SEED=<seed.json>
+P10A_REMOTE_SECONDS=<n> npm run test:perf -- -g "remote device only"` plays the other
+device beside it. Desktop options: `mode=read`, `spell=off`, `width`/`height`,
+`PLOTWEB_PERF_CSS` (CSS added after the harness's, as the pixel-track runs used). Run it
+inside a nested compositor (`kwin_wayland --virtual --exit-with-session <script>`) to keep
+it off the desktop. Results are JSON, one file a run. Run on mains, on an idle machine,
+and read the load and power state each file records.
+
+**Why the harness is committed** although §13 said P10a merges only results: it is
+compiled only with the `perf-harness` feature, which no production or release build turns
+on (the deploy and desktop-release builds use the default features), so a normal build has
+no `/perf-panes` page, no `PLOTWEB_PERF_PANES` and none of its code: the only changes
+outside the feature are three items made visible to the module
+(`spellchecked_editor`, `DESIGN_TOKENS`, `APP_SHELL_CSS`) and `#[cfg(feature =
+"perf-harness")]` lines in `local_store.rs` and `main.rs`. The suite's `dist/` never holds it
+(`dist-perf/`, ignored), and `npm test` does not run it. P10b–P10e re-run the budget with
+it (§14, "the budget re-run per slice"), which a results-only merge would have to rebuild.

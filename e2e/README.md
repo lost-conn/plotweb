@@ -79,6 +79,28 @@ The script also puts `PLOTWEB_CRDT_DIR` inside the throwaway state dir, so canon
 documents don't leak between runs; without that a "fresh device" test would inherit the
 previous run's sync history.
 
+## Typing latency with several editors (phase P, P10a)
+
+```
+cd e2e && npm run test:perf      # not part of `npm test`; about an hour at the defaults
+```
+
+`perf/panes.perf.ts` measures a keystroke's input-to-paint time with 1, 3, 6 and 9 live
+editors, each holding its own 5,000-word scene, for the split-panes design
+(`docs/phase-p10-panes.md`, "P10a results", which has the numbers and how to read them).
+The server serves `plotweb-web/dist-perf/`, a `trunk build --release --features
+perf-harness` build (`PLOTWEB_E2E_PERF=1` in `run-test-server.sh`); the `perf-harness`
+Cargo feature adds the `/perf-panes` page, which no other build has. It drives the installed
+Google Chrome (`P10A_CHANNEL` to change), headless unless `P10A_HEADED=1`. Knobs:
+`P10A_NS` (default `1,3,6,9`), `P10A_RUNS` (3), `P10A_CHARS` (2000), `P10A_READ=1` (also the
+read-view fallback at N=9), `P10A_OUT` (where the JSON results go, default
+`perf/results/`). Run it on an idle machine and look at the load averages it records.
+
+The desktop half has no Playwright: the same page is the desktop build's whole window when
+`PLOTWEB_PERF_PANES` is set (`book=…;n=…;user=…;pass=…;out=…`, see `perf_panes.rs`), and it
+types into itself through rinch's event queue and writes its own JSON. The doc gives the
+command lines.
+
 ## Upgrade gate (phase P, P0)
 
 The launch script points `PLOTWEB_REQUIRE_SCHEMA` at `<state>/require-schema`, a rules

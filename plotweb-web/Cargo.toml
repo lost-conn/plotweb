@@ -100,6 +100,12 @@ log = "0.4"
 # a release or deploy build; it opens a local control port.
 debug-mcp = ["rinch/debug"]
 
+# The P10a typing-latency harness (`src/pages/book/perf_panes.rs`, `e2e/perf/`): N live
+# chapter editors in a grid at `/perf-panes` (web) or under `PLOTWEB_PERF_PANES`
+# (desktop). Dev/test only, off by default: a build without it has no such page, route
+# or code. `docs/phase-p10-panes.md`, "P10a results", says how to run it.
+perf-harness = []
+
 # ── Render backend ───────────────────────────────────────────────────────────
 # Web: rinch-web (browser DOM). Desktop: rinch's native shell (winit/wgpu) via the
 # `desktop` feature. The editor + mount come from whichever backend is active for

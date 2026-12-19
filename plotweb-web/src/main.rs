@@ -92,6 +92,20 @@ fn app() -> NodeHandle {
     sync::hydrate_cutover(store);
     sync::hydrate_unsent();
 
+    // The P10a typing-latency harness, in place of the app (`--features perf-harness`
+    // only; `pages::book::perf_panes`).
+    #[cfg(feature = "perf-harness")]
+    if let Some(cfg) = crate::pages::book::perf_panes::requested() {
+        return rsx! {
+            ThemeProvider {
+                primary_color_fn: Rc::new(|| "teal"),
+                default_radius: "xs",
+                dark_mode_fn: Rc::new(move || store.dark_mode.get()),
+                {crate::pages::book::perf_panes::page(__scope, store, cfg)}
+            }
+        };
+    }
+
     // Parse the current URL to determine the initial route. On native there is no
     // browser location (and `web_sys::window()` panics off-wasm), so start at the
     // session check with a neutral route.
@@ -251,10 +265,14 @@ fn main() {
     // Window *position* is deliberately not restored: Wayland gives clients no way
     // to place their own surface, and rinch exposes no accessor for the live window
     // size either, so there is nothing to save at exit.
+    #[cfg(feature = "perf-harness")]
+    let (width, height) = pages::book::perf_panes::window_size().unwrap_or((1200, 800));
+    #[cfg(not(feature = "perf-harness"))]
+    let (width, height) = (1200, 800);
     let props = rinch::WindowProps {
         title: "PlotWeb".into(),
-        width: 1200,
-        height: 800,
+        width,
+        height,
         icon: Some(include_bytes!("../assets/icon.png")),
         app_id: Some(APP_ID.to_string()),
         ..Default::default()
