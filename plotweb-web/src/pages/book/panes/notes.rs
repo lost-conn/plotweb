@@ -47,10 +47,9 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, p
         store.sidebar_open.set(false);
         return;
     }
-    if pane.note().as_deref() == Some(note_id.as_str())
-        && pane.mode.get() == surface::Mode::Note
-        && pane.loaded.get().as_deref() == Some(note_id.as_str())
-    {
+    if surface::holds(pane, &note_id, surface::Mode::Note) {
+        // Still the author's latest open in this pane: another note on its way to it is late.
+        pane.begin_request();
         surface::focus(state, pane.id);
         state.notes_selected.set(Some(note_id));
         store.sidebar_open.set(false);
@@ -58,7 +57,12 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, p
     }
     super::super::flush::flush_surface(state, store, pane);
     state.notes_selected.set(Some(note_id.clone()));
-    load_note_then(state, store, pane, note_id, true);
+    if surface::still_shows(pane, &note_id, surface::Mode::Note) {
+        // Shown already, its editor attached to nothing: the view does not move.
+        load_note(state, store, pane, note_id);
+    } else {
+        load_note_then(state, store, pane, note_id, true);
+    }
     store.sidebar_open.set(false);
 }
 

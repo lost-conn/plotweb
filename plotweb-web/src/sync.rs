@@ -571,9 +571,9 @@ pub fn register_book(book_id: &str, store: AppStore) {
 /// sync it now.
 ///
 /// Called by `local_store` once a session is attached, because only then does the
-/// CRDT exist to sync. A body syncs while it is open; the previous body's
-/// registration is dropped, since a cycle against a closed editor has nothing to
-/// drive. (Background sync of unopened bodies is slice 5.)
+/// CRDT exist to sync. A body syncs while it is open; its registration is dropped when
+/// its editor lets go of it ([`drop_closed_bodies`]), since a cycle against a closed
+/// editor has nothing to drive. (Background sync of unopened bodies is slice 5.)
 pub fn register_body(doc_id: &str, book_id: &str) {
     if !enabled_for_book(book_id) {
         return;
@@ -585,34 +585,6 @@ pub fn register_body(doc_id: &str, book_id: &str) {
         // registering later (on the next open) is harmless.
         return;
     };
-    // Drop the entry of every body no editor holds any more, so a closed editor's
-    // document isn't polled forever.
-    let closed: Vec<(String, String)> = ENGINE.with(|e| {
-        let mut engine = e.borrow_mut();
-        let closed = engine
-            .values()
-            .filter_map(|entry| match &entry.doc {
-                Doc::Body { doc_id, book_id } if !entry.doc.still_open() => Some((doc_id.clone(), book_id.clone())),
-                _ => None,
-            })
-            .collect();
-        engine.retain(|_, entry| !matches!(entry.doc, Doc::Body { .. }) || entry.doc.still_open());
-        closed
-    });
-    // What such a body holds unsent is carried by nothing now: its editor's exchange is
-    // gone (abandoned mid-round, if it was running) and an open book's closed bodies wait
-    // for the next sweep, a minute away. Deliver it as a closed body once its last edits
-    // are stored (phase P, P10b: a pane leaving a body inside its first round, e.g. one
-    // that waited for its project push, left it unsent until that sweep).
-    for (doc_id, book_id) in closed {
-        detached(|| {
-            rinch_core::set_timeout(NUDGE_DEBOUNCE_MS, move || {
-                if has_unsent(&doc_id) && !crate::local_store::body_is_open(&doc_id) {
-                    deliver_body(&doc_id, &book_id);
-                }
-            });
-        });
-    }
     register(
         Doc::Body {
             doc_id: doc_id.to_string(),
@@ -620,6 +592,63 @@ pub fn register_body(doc_id: &str, book_id: &str) {
         },
         store,
     );
+}
+
+/// Drop the entry of every body no editor holds any more, so a closed editor's document
+/// isn't polled forever, and see that what it holds unsent is sent.
+///
+/// Run whenever an editor surface is bound again or released (`local_store`), not when the
+/// next body registers: what comes after a scene may register none (a node with no text,
+/// one whose text cannot start a session, a tool), and an entry left behind claims that an
+/// editor carries the body ([`deliver_body`]).
+pub(crate) fn drop_closed_bodies() {
+    let closed: Vec<Entry> = ENGINE.with(|e| {
+        let mut engine = e.borrow_mut();
+        let closed: Vec<String> = engine
+            .iter()
+            .filter(|(_, entry)| matches!(entry.doc, Doc::Body { .. }) && !entry.doc.still_open())
+            .map(|(label, _)| label.clone())
+            .collect();
+        closed.iter().filter_map(|label| engine.remove(label)).collect()
+    });
+    for entry in closed {
+        if let Some(timer) = entry.timer {
+            rinch_core::clear_timeout(timer);
+        }
+        if let Doc::Body { doc_id, book_id } = &entry.doc {
+            closed_body_left(doc_id, book_id);
+        }
+    }
+}
+
+/// An editor let go of body `doc_id`. What it holds unsent is carried by nothing now: its
+/// exchange is gone (abandoned mid-round, if it was running) and an open book's closed
+/// bodies wait for the next sweep, a minute away. Deliver it as a closed body once its last
+/// edits are stored (phase P, P10b: a pane leaving a body inside its first round, e.g. one
+/// that waited for its project push, left it unsent until that sweep).
+pub(crate) fn closed_body_left(doc_id: &str, book_id: &str) {
+    let (doc_id, book_id) = (doc_id.to_string(), book_id.to_string());
+    let deliver = move || {
+        if has_unsent(&doc_id) && !crate::local_store::body_is_open(&doc_id) {
+            deliver_body(&doc_id, &book_id);
+        }
+    };
+    // A test's `SENT` records it at once; its timers would fire on another thread.
+    #[cfg(test)]
+    deliver();
+    #[cfg(not(test))]
+    detached(|| {
+        rinch_core::set_timeout(NUDGE_DEBOUNCE_MS, deliver);
+    });
+}
+
+/// Text was typed into body `doc_id` while the engine did not hold it yet (its attach was
+/// still storing the document), so [`nudge_body`] counted nothing: count it as unsent, if
+/// the book syncs here at all.
+pub(crate) fn typed_uncounted(doc_id: &str, book_id: &str) {
+    if enabled_for_book(book_id) {
+        mark_unsent(doc_id, book_id);
+    }
 }
 
 /// Whether this body document is actively syncing, and so must **not** also be saved
@@ -2391,9 +2420,10 @@ fn deliver_body(doc_id: &str, book_id: &str) {
     if book_is_held(book_id) || crate::local_store::body_is_open(doc_id) {
         return;
     }
-    // Registered means an editor's own exchange carries it.
-    if ENGINE.with(|e| e.borrow().contains_key(doc_id)) {
-        return;
+    // No editor is attached to it, so an entry still registered for it is a closed
+    // editor's: nothing runs for it any more, and it must not stand in the way.
+    if let Some(timer) = ENGINE.with(|e| e.borrow_mut().remove(doc_id)).and_then(|entry| entry.timer) {
+        rinch_core::clear_timeout(timer);
     }
     // Left with its claim on its way: the answer delivers it (phase P, P10b).
     if claim_is_out(doc_id) {
@@ -2758,6 +2788,33 @@ fn carry_then_deliver(doc_id: String, book_id: String, url: String, refusal: Opt
             }
         });
     });
+}
+
+/// Sync `book_id` in a test of the rest of the client: cut over, the unsent set loaded.
+#[cfg(test)]
+pub(crate) fn sync_for_test(book_id: &str) {
+    HYDRATED.with(|h| h.set(true));
+    CUTOVER.with(|c| c.borrow_mut().insert(book_id.to_string()));
+    STORE.with(|s| *s.borrow_mut() = Some(AppStore::new()));
+}
+
+/// What a test made the engine send since the last call.
+#[cfg(test)]
+pub(crate) fn take_sent_for_test() -> Vec<String> {
+    SENT.with(|s| s.take())
+}
+
+#[cfg(test)]
+pub(crate) fn is_registered_for_test(label: &str) -> bool {
+    ENGINE.with(|e| e.borrow().contains_key(label))
+}
+
+/// Nothing a test made this tab send for `doc_id` is still on its way: no delivery
+/// (`DELIVER …`), no provenance claim.
+#[cfg(test)]
+pub(crate) fn settle_for_test(doc_id: &str) {
+    delivery_done(doc_id);
+    CLAIMS.with(|c| c.borrow_mut().remove(doc_id));
 }
 
 #[cfg(test)]
@@ -4393,17 +4450,27 @@ mod upgrade_tests {
         assert_eq!(delivery_strikes("note:sd"), 1);
     }
 
+    /// An open body goes by its editor's exchange, a held book's by nothing. (That an open
+    /// one is not delivered: `local_store`'s
+    /// `a_body_left_for_something_that_registers_none_is_delivered`, which opens one.)
     #[test]
-    fn a_body_its_editor_carries_or_a_held_book_is_not_delivered() {
+    fn a_held_books_body_is_not_delivered() {
         HYDRATED.with(|h| h.set(true));
-        let open = add(body("chapter:e", "be"), Phase::Idle);
-        PENDING.with(|p| {
-            p.borrow_mut().insert(open.clone(), Pending { book_id: "be".into(), seq: 1 });
-        });
-        deliver_body(&open, "be");
         hold_book("bh", 2);
         deliver_body("chapter:h", "bh");
         assert!(sent().is_empty(), "{:?}", sent());
+    }
+
+    /// P10b, review round 1: an entry no editor is attached to does not stand in the way of
+    /// its body's delivery.
+    #[test]
+    fn a_closed_bodys_leftover_entry_does_not_stop_its_delivery() {
+        HYDRATED.with(|h| h.set(true));
+        let left = add(body("chapter:e", "be"), Phase::Idle);
+        deliver_body(&left, "be");
+        assert_eq!(sent(), vec!["DELIVER chapter:e".to_string()]);
+        assert!(!is_registered_for_test(&left));
+        delivery_done(&left);
     }
 
     /// P10b: a body its editor left with its provenance claim unanswered is delivered only

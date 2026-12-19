@@ -1660,12 +1660,12 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
 16. **The perf harness uses the real registry**: its panes attach through
     `attach_chapter_doc` on surfaces 1000+n, and stall vetoes are per surface.
 17. **A body its editor leaves mid-round is delivered as a closed body** (`sync.rs`,
-    `register_body`). Found by the suite: an editor that moved to another scene while its
+    `closed_body_left`). Found by the suite: an editor that moved to another scene while its
     body's first exchange was running abandoned that round, and an open book's closed bodies
     wait for the sweep, a minute later. The same code is on main (`binder-reader-places` "a
     second comment" passes there because the old page was slower to switch); with panes it
     is every pane leaving a body, so the gap is closed here: a body whose engine entry is
-    dropped because no editor holds it, and that still holds unsent work, goes to
+    dropped because no editor holds it (item 20), and that still holds unsent work, goes to
     `deliver_body` 1.5s later (once its last edits are stored; a 404 then waits for the
     structure as before). Typed into before its first exchange (§D8), it goes the way #131
     made for closed bodies (`carry_then_deliver`): carried onto the server's copy once,
@@ -1684,17 +1684,50 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     have been kept aside instead of sent. Item 17 makes that moment 1.5s after leaving, not
     a minute. It asks under the lock now, and of the binding, which the pane takes before
     anything is awaited.
-19. **Three more steps check the pane before touching its editor** (`local_store.rs`:
-    `republish_body`, `adopt_moved_line`, `install_server_body`). Each takes the session's
-    editor, then waits for the document's lock and for reads. If the pane moved on
-    meanwhile, the editor holds another document by then: the first would have stored that
-    document's text with this one's, the other two would have put this document in the
-    editor and kept the other's text aside under this one's name. The same gap is on main,
-    between two chapters or two notes; one editor per pane opens it between a scene and a
-    note too. Each now asks `surface_holds` again after its waits and stops if the answer is
-    no: the stored copy and its seed stand, and item 17's delivery or its next opening
-    carries them. `a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store`
-    moves the pane on at every read of each step.
+19. **A step that took a pane's editor and then waited asks again before it touches it**
+    (`local_store.rs`). The pane may have moved on meanwhile, and the editor then holds
+    another document. Checked again after their waits: the attach's load, the attach's own
+    compaction, `republish_body`, `adopt_moved_line`, `install_server_body`, and
+    `register_body_session`. The first version of this item named only three of them.
+    **Review round 1 found the attach's compaction taken on trust**: it folds the edits in
+    the stored log into one snapshot read from the editor, several store reads after it
+    began, and then sweeps the log. Left in that window, it published the next document's
+    text, or the copy without its log, as this scene's, and unsent typing was gone. It came
+    in with #117, so main has it, between two chapters or two notes.
+    - **What is asked is the claim, not the document** (`Claim::stands`). Each binding of a
+      pane is numbered. An author who leaves a scene and comes back has the pane bound to
+      the same document again, by another attach: the first one's step would find the right
+      name there and an editor that is not its own.
+    - **What was typed during an attach is stored before the document's lock is let go**
+      (`OutboundSink::settle`), under the document it was typed into, wherever the pane is by
+      then. An attach that brings the author back waits for that lock, so it reads it. It is
+      counted unsent when the session registers, or when the attach finds its pane gone,
+      and goes as a closed body then (`left_unattached`): nothing counted it before, as the
+      engine holds a body only from its registration on.
+    - **If another tab replaced the document during the attach** (only where the browser has
+      no Web Locks), the line read with the copy no longer matches: nothing is written
+      over the other document, what was typed is kept as a rescued copy together with the
+      copy it was typed into, and the pane takes the one now stored. Two publishes inside
+      each other can still overwrite one another there, as before: that is what the lock is
+      for.
+    - **An attach that fails** leaves an editor with no document behind it. The save line
+      says so now (the seed refusal's "Unsaved"), instead of "Saved".
+    Tests: `an_attach_left_*`, `typing_during_an_attach_*`, `typing_into_a_document_replaced_*`,
+    `a_superseded_attach_*` and `a_step_whose_pane_moved_on_*` move the pane on at every
+    store call of each step; `attach-race.spec.ts` holds one IndexedDB read open in the
+    browser.
+20. **A scene left for something that registers no body is let go of all the same**
+    (`sync::drop_closed_bodies`). Closed bodies used to be noticed only when the next body
+    registered (item 17), so one left for a node with no text, or for text that cannot
+    start a session, kept its engine entry, and `deliver_body` took that for an editor
+    carrying it, even from the sweep. Every claim and release of a pane runs it now, and an
+    entry no editor is attached to no longer stops a delivery.
+21. **Opening what the pane already holds does nothing only while its editor is attached**
+    (`surface::holds`), or being attached. After a failed attach or a read-only hold the row
+    opens it again, unless something was typed into it since: that text is in no document,
+    and loading the node again would throw it away. **The latest open wins**: opening
+    something the pane holds already, or a tool, makes a node still being fetched for that
+    pane late.
 
 **Typing latency, measured again** (2026-12-19, commit `b86e5f3`, §17's harness and
 machine, `tracks=px`; nothing else of the slice's running, 1-minute load 0.1 to 0.8

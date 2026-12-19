@@ -114,10 +114,9 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         }
         return;
     }
-    if pane.scene().as_deref() == Some(new_chapter_id)
-        && pane.mode.get() == surface::Mode::Scene
-        && pane.loaded.get().as_deref() == Some(new_chapter_id)
-    {
+    if surface::holds(pane, new_chapter_id, surface::Mode::Scene) {
+        // Still the author's latest open in this pane: a note on its way to it is late.
+        pane.begin_request();
         surface::focus(state, pane.id);
         scroll_when_held(pane, new_chapter_id, pending_scroll);
         store.sidebar_open.set(false);

@@ -246,6 +246,8 @@ pub(super) fn set_view(state: BookState, store: AppStore, pane: PaneState, to: B
     }
     state.layout.set(next);
     pane.view.set(to);
+    // The author's latest open in this pane: a node on its way to it is late.
+    pane.begin_request();
     super::panes_store::save_soon(state);
     Opened::Placed(pane.id)
 }
@@ -259,13 +261,14 @@ pub(super) fn show(state: BookState, store: AppStore, to: BookPane) -> Opened {
 /// not hold is opened (fetched and attached), anything else is [`set_view`]. For the Back
 /// arrows, which return to a view they name.
 pub(super) fn show_in(state: BookState, store: AppStore, pane: PaneState, to: BookPane) -> Opened {
-    let holds = |id: &str| pane.loaded.get().as_deref() == Some(id);
+    // Asked of the editor, not of the view: a tool may be drawn over a node it still holds.
+    let has = |id: &str, mode: Mode| pane.loaded.get().as_deref() == Some(id) && pane.mode.get() == mode;
     match &to {
-        BookPane::Editor(id) if !holds(id) || pane.mode.get() != Mode::Scene => {
+        BookPane::Editor(id) if !has(id, Mode::Scene) => {
             super::panes::chapters::do_switch_chapter(state, store, pane, id);
             Opened::Placed(pane.id)
         }
-        BookPane::NoteEditor(id) if !holds(id) || pane.mode.get() != Mode::Note => {
+        BookPane::NoteEditor(id) if !has(id, Mode::Note) => {
             super::panes::notes::open_note_row(state, store, pane, id.clone());
             Opened::Placed(pane.id)
         }
@@ -287,6 +290,20 @@ pub(super) fn reopen(state: BookState, store: AppStore, pane: PaneState) {
         }
         _ => {}
     }
+}
+
+/// Whether `pane` already holds node `id` in `mode`, so that opening it there again has
+/// nothing to do: its text is in the editor, and the editor is attached to the text's own
+/// document (or is being attached).
+///
+/// Not if the attach failed or the node is shown read-only: then opening it again is how
+/// the author asks to try again. Unless they typed into it meanwhile: that text is in no
+/// document, and loading the node again would throw it away.
+pub(super) fn holds(pane: PaneState, id: &str, mode: Mode) -> bool {
+    still_shows(pane, id, mode)
+        && pane.mode.get() == mode
+        && pane.loaded.get().as_deref() == Some(id)
+        && (pane.dirty.get() || crate::local_store::surface_is_open(pane.id))
 }
 
 /// The pane already showing `view`, other than `pane`, if one does: what an opener asks
@@ -628,6 +645,47 @@ mod flush_exit_tests {
         assert_eq!(again, Opened::Focused(pane.id));
         assert!(pane.dirty.get(), "nothing was written: the pane did not change");
         assert_eq!(pane.save_status.get(), "unsaved");
+    }
+
+    /// Review round 1 (P10b): opening what the pane holds has nothing to do only while its
+    /// editor is attached. After a failed attach or a read-only hold the row opens it again,
+    /// unless something was typed into it: loading it again would throw that away.
+    #[test]
+    fn a_pane_holds_a_node_only_while_its_editor_is_attached() {
+        let (state, store) = page();
+        let pane = state.focused();
+        typing_in(state, store, pane, "scene-a");
+        assert!(holds(pane, "scene-a", Mode::Scene), "typed into: never loaded over");
+        pane.dirty.set(false);
+        assert!(!holds(pane, "scene-a", Mode::Scene), "attached to nothing: opening it tries again");
+        assert!(crate::local_store::bind_for_test(pane.id, "chapter:scene-a"));
+        assert!(holds(pane, "scene-a", Mode::Scene), "being attached: left alone");
+        assert!(!holds(pane, "scene-a", Mode::Note) && !holds(pane, "scene-b", Mode::Scene));
+        crate::local_store::release_surface(pane.id);
+    }
+
+    /// Review round 1 (P10b): whatever the author opens last in a pane wins: a node still
+    /// being fetched for it is late, also when what they opened was in the pane already.
+    #[test]
+    fn opening_what_the_pane_holds_makes_a_fetch_for_it_late() {
+        let (state, store) = page();
+        let pane = state.focused();
+        typing_in(state, store, pane, "scene-a");
+        let fetching = pane.begin_request();
+        super::super::panes::chapters::do_switch_chapter(state, store, pane, "scene-a");
+        assert!(!pane.is_request(fetching), "a held scene");
+        assert!(pane.dirty.get(), "and nothing else happened to it");
+
+        let fetching = pane.begin_request();
+        set_view(state, store, pane, BookPane::Timeline);
+        assert!(!pane.is_request(fetching), "a tool");
+
+        set_view(state, store, pane, BookPane::NoteEditor("note-n".into()));
+        pane.loaded.set(Some("note-n".into()));
+        pane.dirty.set(true);
+        let fetching = pane.begin_request();
+        super::super::panes::notes::open_note_row(state, store, pane, "note-n".into());
+        assert!(!pane.is_request(fetching), "a held note");
     }
 
     #[test]
