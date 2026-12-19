@@ -1696,6 +1696,25 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     carries them. `a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store`
     moves the pane on at every read of each step.
 
+**Typing latency, measured again** (2026-12-19, commit `b86e5f3`, §17's harness and
+machine, `tracks=px`; nothing else of the slice's running, 1-minute load 0.1 to 0.8
+throughout). P10a's figures in brackets. The harness draws its own N panes; the page still
+draws one.
+
+| | N | keystrokes | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| Web | 1 | 2400 | 2.8 (3.0) | 4.5 (4.2) | 13.5 (10.6) |
+| Web | 3 | 2400 | 2.8 (3.2) | 3.6 (4.2) | 16.1 (16.8) |
+| Web | 6 | 2400 | 2.9 (3.3) | 3.7 (4.6) | 14.4 (14.9) |
+| Web | 9 | 2400 | 3.0 (3.9) | 3.8 (6.3) | 13.7 (13.9) |
+| Desktop | 1 | 1200, twice | 3.1, 3.1 (3.9) | 3.5, 3.5 (4.8) | 3.8, 3.7 (5.3) |
+| Desktop | 3 | 1200, twice | 3.5, 3.8 | 3.9, 4.5 | 4.3, 4.9 |
+| Desktop | 6 | 1200 | 4.1 | 4.5 | 4.9 |
+| Desktop | 9 | 1200, twice | 5.0, 4.6 (5.5) | 5.9, 5.0 (6.9) | 6.4, 5.4 (7.6) |
+
+Nothing got slower beyond the spread between runs (web N = 1: per-run p95 3.9 and 4.5). The
+lower figures are not claimed as a gain: the two sets were taken on different days.
+
 **Every exit, as moved** (§7.4):
 
 | Exit | Now |
