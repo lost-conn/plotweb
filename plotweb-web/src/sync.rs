@@ -800,6 +800,9 @@ fn exchange_body(label: String, doc: Doc) {
                     finish(&label, false);
                     return;
                 };
+                // Answered, not refused: the body shares history with the server's copy, and
+                // the document it was seeded with has nothing more to say (§D8).
+                crate::local_store::forget_seed(&doc_id);
 
                 // Apply what we lack, through the attached session so the editor and the
                 // CRDT stay in step.
@@ -3450,11 +3453,6 @@ fn round(label: String, state: Rc<RefCell<SyncState>>, n: u32) {
         }
         match result {
             Ok(reply) => {
-                // Answered, not refused: a body shares history with the server's copy, and
-                // the document it was seeded with has nothing more to say (§D8).
-                if matches!(doc_of(&label), Some(Doc::Body { .. })) {
-                    crate::local_store::forget_seed(&label);
-                }
                 if reply.is_empty() {
                     confirm_sent(&label);
                     finish(&label, true);

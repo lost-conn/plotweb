@@ -122,6 +122,17 @@ fn state_vector(bytes: &[u8]) -> Option<yrs::StateVector> {
     Some(load(bytes)?.transact().state_vector())
 }
 
+/// Two whole body documents merged, as an exchange merges them (both histories kept).
+/// `None` when either does not load.
+pub(crate) fn union(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    use yrs::updates::decoder::Decode;
+    use yrs::{ReadTxn, Transact};
+    let doc = load(a)?;
+    doc.transact_mut().apply_update(yrs::Update::decode_v1(b).ok()?).ok()?;
+    let merged = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+    Some(merged)
+}
+
 /// What `later` holds that `earlier` does not, as one update (`later` descends from
 /// `earlier`, as a [`Carry::Carried`] copy does from the server's).
 pub(crate) fn update_since(later: &[u8], earlier: &[u8]) -> Option<Vec<u8>> {

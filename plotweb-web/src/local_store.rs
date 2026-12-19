@@ -1448,12 +1448,17 @@ fn seed_key(doc_id: &str) -> String {
 }
 
 thread_local! {
-    /// Bodies whose seed this tab has already asked the store to delete, so an exchange
-    /// does not delete it again every time. Only that: a seed is always read from the
-    /// store ([`read_seed_in`]), since another tab may have seeded the body again since.
-    /// A seed left behind (a delete that failed, or one another tab's seeding outran) is
-    /// harmless: a copy that already shares the server's history is never carried
-    /// ([`crate::body_carry::Carry::Related`]).
+    /// Bodies whose seed this tab has already let go of, so an exchange does not delete it
+    /// again every time. Only that: a seed is always read from the store
+    /// ([`read_seed_in`]), since another tab may have seeded the body again since.
+    ///
+    /// Where the copy is replaced (an install, a closed body's carry) the seed is deleted
+    /// inside that locked step ([`drop_seed_in`]). Elsewhere ([`forget_seed`]: an exchange
+    /// answered, a delivery accepted, a body the server holds no copy of) the delete is
+    /// spawned, outside any lock, and may come late, fail, or lose to another tab's seeding.
+    /// That is harmless: every copy those paths leave already shares the server's history,
+    /// and such a copy is never carried ([`crate::body_carry::Carry::Related`]); a seed left
+    /// behind only waits for the next delete.
     static SEED_GONE: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
 }
@@ -1525,6 +1530,7 @@ enum Planned {
 /// be decided this way (no copy, one that does not read, a stored copy holding work the
 /// editor's lacks, a paragraph changed on both sides), and the copies are kept aside as
 /// before ([`keep_beside`]).
+#[cfg(test)]
 fn plan_carry(seed: &[u8], stored: Option<&PersistedDoc>, live: Option<&[u8]>, canonical: &[u8], doc_id: &str) -> Option<Planned> {
     plan(seed, &ours_of(stored, live, doc_id)?, canonical, doc_id)
 }
@@ -1721,7 +1727,9 @@ pub(crate) async fn keep_beside(
         let stored = DocStore::with_backend(backend.clone(), doc_id).load().await?;
         if let Some(doc) = &stored {
             let unsent = unsent || crate::sync::label_has_unsent(doc_id);
-            if body_adds_nothing(doc, &canonical, unsent) {
+            // A copy the one installed holds whole (another tab's, which it was built on)
+            // has nothing to lose.
+            if crate::sync::body_covers(&canonical, doc) == Some(true) || body_adds_nothing(doc, &canonical, unsent) {
                 nothing_new = true;
             } else {
                 kept |= keep_stored_copy(backend, doc_id, doc).await?;
@@ -1736,7 +1744,8 @@ pub(crate) async fn keep_beside(
     let unsent = unsent || crate::sync::label_has_unsent(doc_id);
     if let Some(live) = live {
         let live = PersistedDoc { snapshot: live, deltas: Vec::new() };
-        let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true));
+        let held = stored.as_ref().is_some_and(|s| crate::sync::body_covers(s, &live) == Some(true))
+            || crate::sync::body_covers(&canonical, &live) == Some(true);
         if !held {
             if body_adds_nothing(&live, &canonical, unsent) {
                 nothing_new = true;
@@ -2209,57 +2218,42 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         let seed = read_seed_in(&store.backend, doc_id).await?;
         let stored_line = store.read_line().await?;
         let stored = store.load().await?;
-        // Another tab installed the server's copy (or one built on it) in this body's
-        // place: that copy is what this tab's work goes onto, on its line.
-        let server = PersistedDoc { snapshot: bytes.to_vec(), deltas: Vec::new() };
-        let adopt = stored
-            .as_ref()
-            .filter(|stored| {
-                line_moved(stored_line.as_deref(), line.as_deref())
-                    && crate::sync::body_covers(stored, &server) == Some(true)
-            })
-            .and_then(crate::sync::body_whole);
-        let base = adopt.clone().unwrap_or_else(|| bytes.to_vec());
-        // The editor's copy is taken after the stored one is read, and from here nothing
-        // is awaited before the install unless the copies have to be kept: no keystroke
-        // typed meanwhile falls between the snapshot and the server's copy.
+        // Read now, so that once the editor's copy is taken nothing is awaited before the
+        // install and the carried change are stored (unless the copies have to be kept).
+        let generation = store.read_manifest().await?.unwrap_or_default();
+        let moved = line_moved(stored_line.as_deref(), line.as_deref());
+        // The editor's copy is taken after the stored one is read: no keystroke typed
+        // meanwhile falls between the snapshot and the copy installed.
         let live = handle.collab_snapshot();
-        if live.as_deref().and_then(|live| crate::body_carry::related(live, bytes)) == Some(true) {
-            drop_seed_in(&store.backend, doc_id).await;
-            return Ok::<_, rinch_storage::StorageError>(Outcome::Related);
-        }
-        let ours = match adopt {
-            // The stored copy is the base here, not this tab's work.
-            Some(_) => live.clone(),
-            None => ours_of(stored.as_ref(), live.as_deref(), doc_id),
-        };
-        let planned = match (&seed, &ours) {
-            (Some(seed), Some(ours)) => plan(seed, ours, &base, doc_id),
-            _ => None,
-        };
-        let (install, kept, carried) = match planned {
-            Some(Planned::Carried(merged)) => (merged, false, true),
-            Some(Planned::Canonical) => {
-                log::info!(
-                    "local-first: {doc_id}: this device's copy holds no edit of its own; replaced \
-                     without keeping it"
-                );
-                (base.clone(), false, false)
-            }
-            Some(Planned::Related) | None => {
-                // The stored copy and the editor's, each only if it holds something the
-                // server's (or, adopting, the stored one) lacks: a body this device only
-                // opened (seeded from the server's own text) is not unsent work.
-                let kept = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), &base, unsent).await?;
-                if kept == KeptBeside::NothingNew {
-                    log::info!(
-                        "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
-                         replaced without keeping it"
-                    );
+        let (install, adopt, kept, carried) =
+            match plan_install(seed.as_deref(), stored.as_ref(), moved, live.as_deref(), bytes, doc_id) {
+                InstallPlan::Related => {
+                    drop_seed_in(&store.backend, doc_id).await;
+                    return Ok::<_, rinch_storage::StorageError>(Outcome::Related);
                 }
-                (base.clone(), kept == KeptBeside::Kept, false)
-            }
-        };
+                InstallPlan::Install { install, base, adopt, keep, carried } => {
+                    let mut kept = false;
+                    if keep {
+                        // The stored copy and the editor's, each only if it holds something
+                        // the copy installed lacks: a body this device only opened (seeded
+                        // from the server's own text) is not unsent work.
+                        let did = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), &base, unsent).await?;
+                        if did == KeptBeside::NothingNew {
+                            log::info!(
+                                "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
+                                 replaced without keeping it"
+                            );
+                        }
+                        kept = did == KeptBeside::Kept;
+                    } else if !carried {
+                        log::info!(
+                            "local-first: {doc_id}: this device's copy holds no edit of its own; replaced \
+                             without keeping it"
+                        );
+                    }
+                    (install, adopt, kept, carried)
+                }
+            };
         let out = sink.clone();
         if handle
             .start_collaboration_guest(&install, move |delta| out.record(delta))
@@ -2268,20 +2262,21 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
             log::warn!("local-first: {doc_id}: server document is outside the collab scope");
             return Ok(Outcome::Refused { kept });
         }
-        if adopt.is_some() {
-            // On the stored line: the carried typing goes onto it as one more delta.
-            let generation = store.read_manifest().await?.unwrap_or_default();
-            sink.publish(generation, stored_line);
-            if carried {
-                match crate::body_carry::update_since(&install, &base) {
-                    Some(update) => sink.record(update),
-                    None => log::warn!("local-first: {doc_id}: the carried edit could not be stored"),
+        match adopt {
+            // On the stored line: what it lacks of the copy installed (the server's newer
+            // edits, this tab's carried typing) goes onto it as one more delta, stored before
+            // any keystroke typed into the copy installed.
+            Some(onto_stored) => {
+                sink.publish(generation, stored_line);
+                if let Some(update) = onto_stored {
+                    sink.record(update);
                 }
+                log::info!("local-first: {doc_id}: another tab installed the server's copy; took it");
             }
-            log::info!("local-first: {doc_id}: another tab installed the server's copy; took it");
-        } else {
-            let (generation, line) = store.replace_unlocked(&install).await?;
-            sink.publish(generation, Some(line));
+            None => {
+                let (generation, line) = store.replace_unlocked(&install).await?;
+                sink.publish(generation, Some(line));
+            }
         }
         drop_seed_in(&store.backend, doc_id).await;
         Ok(Outcome::Installed { kept, carried })
@@ -2321,6 +2316,86 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         sink,
     });
     Ok(true)
+}
+
+/// What [`install_server_body`] does with the copies it read, decided before anything is
+/// installed ([`plan_install`]).
+#[derive(Debug)]
+enum InstallPlan {
+    /// This device's copy already shares the server's history: install nothing, exchange
+    /// again.
+    Related,
+    Install {
+        /// What the editor takes.
+        install: Vec<u8>,
+        /// What this device's copies are compared with, should they have to be kept.
+        base: Vec<u8>,
+        /// `Some`: on the stored line, which another tab already moved to the server's
+        /// copy, with what the stored copy lacks of `install` (if anything) as one delta.
+        /// `None`: a new line holding `install`.
+        adopt: Option<Option<Vec<u8>>>,
+        /// This device's copies are kept aside first ([`keep_beside`] against `base`).
+        keep: bool,
+        /// This device's edits were carried onto `install`.
+        carried: bool,
+    },
+}
+
+/// [`InstallPlan`] for an open body, from its seed, the stored copy (`moved`: on a line
+/// another tab put there, not this editor's), the editor's copy (`live`) and the server's.
+///
+/// - Ours (the editor's, or with no editor copy the stored one) already shares the server's
+///   history: [`InstallPlan::Related`].
+/// - The stored copy is another tab's and shares the server's history (it installed the
+///   server's copy, perhaps with its own typing carried onto it): that copy, merged with the
+///   server's as an exchange would, is the base, on its line. Never the bare server copy
+///   over it, which would drop that tab's work into a rescued copy.
+/// - Else the server's copy is the base, on a new line.
+///
+/// This tab's typing since its seed is carried onto the base; when it cannot be, its copies
+/// are kept aside first.
+fn plan_install(
+    seed: Option<&[u8]>,
+    stored: Option<&PersistedDoc>,
+    moved: bool,
+    live: Option<&[u8]>,
+    server: &[u8],
+    doc_id: &str,
+) -> InstallPlan {
+    use crate::body_carry::{related, union, update_since};
+    let stored_whole = stored.and_then(crate::sync::body_whole);
+    let ours = live.or(stored_whole.as_deref());
+    if ours.and_then(|ours| related(ours, server)) == Some(true) {
+        return InstallPlan::Related;
+    }
+    let adopted = stored_whole
+        .as_deref()
+        .filter(|stored| moved && related(stored, server) == Some(true))
+        .and_then(|stored| Some((stored.to_vec(), union(stored, server)?)));
+    let base = adopted.as_ref().map_or_else(|| server.to_vec(), |(_, base)| base.clone());
+    let ours = match adopted {
+        // The stored copy is the base here, not this tab's work.
+        Some(_) => live.map(<[u8]>::to_vec),
+        None => ours_of(stored, live, doc_id),
+    };
+    let planned = match (seed, &ours) {
+        (Some(seed), Some(ours)) => plan(seed, ours, &base, doc_id),
+        _ => None,
+    };
+    let (install, keep, carried) = match planned {
+        Some(Planned::Carried(merged)) => (merged, false, true),
+        Some(Planned::Canonical) => (base.clone(), false, false),
+        Some(Planned::Related) | None => (base.clone(), true, false),
+    };
+    let adopt = adopted.map(|(stored, _)| {
+        let behind = carried
+            || crate::sync::body_covers(&PersistedDoc { snapshot: stored.clone(), deltas: Vec::new() }, &PersistedDoc {
+                snapshot: server.to_vec(),
+                deltas: Vec::new(),
+            }) != Some(true);
+        behind.then(|| update_since(&install, &stored)).flatten()
+    });
+    InstallPlan::Install { install, base, adopt, keep, carried }
 }
 
 /// [`install_server_body`] for a body no editor holds. What this device wrote is carried
@@ -4050,6 +4125,116 @@ mod tests {
         assert_eq!(b.schema.node_from_doc(&shown).unwrap(), typed_node, "the typing is in it once");
         assert_eq!(block_on(read_seed_in(&backend, doc)).unwrap(), None, "the stale seed is let go of");
         crate::sync::forget_unsent_label(doc);
+    }
+
+    /// Paragraphs, as a document.
+    fn paras(b: &Bodies, texts: &[&str]) -> rinch_editor_core::Node {
+        let blocks: Vec<String> = texts
+            .iter()
+            .map(|t| format!(r#"{{"type":"paragraph","content":[{{"type":"text","text":"{t}"}}]}}"#))
+            .collect();
+        b.doc(&blocks.join(","))
+    }
+
+    /// A whole body document as the editor would show it.
+    fn shown_as(b: &Bodies, bytes: &[u8]) -> rinch_editor_core::Node {
+        let doc: DocNode = serde_json::from_str(&project_rescue(&whole(bytes.to_vec())).unwrap()).unwrap();
+        b.schema.node_from_doc(&doc).unwrap()
+    }
+
+    /// Review round 2: an open editor whose copy already shares the server's history (a
+    /// seed left behind, an answer come late) installs nothing and exchanges again; with no
+    /// editor copy, the stored one decides.
+    #[test]
+    fn an_open_copy_already_sharing_the_servers_history_installs_nothing() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, _) = b.seeded_from(&canonical);
+        let now = b.para("Written on device A. And more.");
+        let live = b.edited(&canonical, &now, &b.para("Written on device A. And more. Typed."));
+        let plan = plan_install(Some(&seed), None, false, Some(&live), &canonical, "d");
+        assert!(matches!(plan, InstallPlan::Related), "{plan:?}");
+        let plan = plan_install(Some(&seed), Some(&whole(live.clone())), true, None, &canonical, "d");
+        assert!(matches!(plan, InstallPlan::Related), "{plan:?}");
+        // Unrelated (a seeded copy): installed.
+        let plan = plan_install(Some(&seed), None, false, Some(&seed), &canonical, "d");
+        assert!(matches!(plan, InstallPlan::Install { adopt: None, carried: false, keep: false, .. }), "{plan:?}");
+    }
+
+    /// Review S1 / should-3: tab Y carried its typing onto the server's copy and stored it
+    /// on a new line; tab Z, seeded on its own and typed into, then meets the 409. Z takes
+    /// the stored copy on its line (never the bare server copy over it), carries its own
+    /// typing onto it, and both tabs' typing is there once. Also when the server moved on
+    /// since Y's install (the stored copy shares its history without holding all of it).
+    #[test]
+    fn another_tabs_carried_copy_is_taken_and_this_tabs_typing_carried_once() {
+        let b = Bodies::new();
+        let written = paras(&b, &["One.", "Two.", "Three.", "Four.", "Five."]);
+        let server = b.hosted(&written);
+        // Tab Y: seeded, typed, carried onto the server's copy, stored on a line of its own.
+        let seed_y = b.hosted(&written);
+        let typed_y = paras(&b, &["One. By Y.", "Two.", "Three.", "Four.", "Five."]);
+        let ours_y = b.edited(&seed_y, &written, &typed_y);
+        let crate::body_carry::Carry::Carried(carried_y) = crate::body_carry::carry(&seed_y, &ours_y, &server) else {
+            panic!("Y carries")
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let store = DocStore::with_backend(backend.clone(), "chapter:two-tabs");
+        let generation = block_on(store.publish_snapshot(&carried_y)).unwrap();
+        let stored = block_on(store.load()).unwrap().unwrap();
+        // Tab Z: seeded on its own, typed into another paragraph.
+        let seed_z = b.hosted(&written);
+        let live_z = b.edited(&seed_z, &written, &paras(&b, &["One.", "Two.", "Three.", "Four.", "Five. By Z."]));
+
+        let check = |server: &[u8], expected: &rinch_editor_core::Node| {
+            let plan = plan_install(Some(&seed_z), Some(&stored), true, Some(&live_z), server, "chapter:two-tabs");
+            let summary = match &plan {
+                InstallPlan::Related => "related".to_string(),
+                InstallPlan::Install { adopt, keep, carried, .. } => {
+                    format!("adopt {:?}, keep {keep}, carried {carried}", adopt.as_ref().map(Option::is_some))
+                }
+            };
+            let InstallPlan::Install { install, adopt: Some(Some(update)), keep: false, carried: true, .. } = plan else {
+                panic!("takes the stored line and carries Z's typing: {summary}")
+            };
+            assert_eq!(&shown_as(&b, &install), expected);
+            let text = format!("{:?}", shown_as(&b, &install));
+            assert_eq!(text.matches("By Y.").count(), 1, "{text}");
+            assert_eq!(text.matches("By Z.").count(), 1, "{text}");
+            assert_eq!(crate::sync::body_covers(&whole(install.clone()), &whole(server.to_vec())), Some(true));
+            // The stored line with the one delta reads as what the editor took.
+            let onto = PersistedDoc { snapshot: carried_y.clone(), deltas: vec![update] };
+            assert_eq!(&shown_as(&b, &crate::sync::body_whole(&onto).unwrap()), expected);
+            assert_eq!(crate::sync::body_covers(&onto, &whole(install)), Some(true));
+        };
+        check(&server, &paras(&b, &["One. By Y.", "Two.", "Three.", "Four.", "Five. By Z."]));
+        // The server moved on (A edited the third paragraph) since Y installed its copy. (Each
+        // side's edit has a paragraph none touched beside it: the merge works by paragraph.)
+        let moved_on = b.edited(&server, &written, &paras(&b, &["One.", "Two.", "Three. By A.", "Four.", "Five."]));
+        check(&moved_on, &paras(&b, &["One. By Y.", "Two.", "Three. By A.", "Four.", "Five. By Z."]));
+
+        // Z only opened it: the stored copy as it is (with the server's newer edits), and no
+        // copy kept.
+        let InstallPlan::Install { install, adopt: Some(update), keep: false, carried: false, .. } =
+            plan_install(Some(&seed_z), Some(&stored), true, Some(&seed_z), &moved_on, "chapter:two-tabs")
+        else {
+            panic!("takes the stored line")
+        };
+        assert_eq!(shown_as(&b, &install), paras(&b, &["One. By Y.", "Two.", "Three. By A.", "Four.", "Five."]));
+        assert!(update.is_some(), "the server's newer edit goes onto the stored line");
+        let InstallPlan::Install { adopt: Some(None), .. } =
+            plan_install(Some(&seed_z), Some(&stored), true, Some(&seed_z), &server, "chapter:two-tabs")
+        else {
+            panic!("nothing to add to a stored copy holding all of the server's")
+        };
+        // This tab's own line (not moved): a new line holding the server's copy, as before.
+        let InstallPlan::Install { adopt: None, .. } =
+            plan_install(Some(&seed_z), Some(&whole(live_z.clone())), false, Some(&live_z), &server, "chapter:two-tabs")
+        else {
+            panic!("a new line")
+        };
+        let _ = generation;
     }
 
     /// Review S3: a closed copy seeded here and never typed in takes the server's copy (so

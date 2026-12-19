@@ -236,10 +236,6 @@ test("a copy this device kept aside for one account is listed for that account o
 }) => {
   test.setTimeout(150_000);
   const bob = await someoneElse(browser, baseURL!);
-  const exchanges: number[] = [];
-  page.on("response", (r) => {
-    if (/\/sync\/chapter:[0-9a-f-]+$/.test(r.url()) && r.request().method() === "POST") exchanges.push(r.status());
-  });
   // As `aliceWrites`, with "Twin" beside the chapter: it reads as the chapter does, with a
   // history of its own (what a fork serves).
   const alice = await registerNewUser(page, uniqueUser("alice"));
@@ -248,6 +244,11 @@ test("a copy this device kept aside for one account is listed for that account o
     { title: "Only in Salt", paragraphs: [SALT_TEXT] },
     { title: "Twin", paragraphs: [SALT_TEXT] },
   ]);
+  // This chapter's exchanges only (not the twin's).
+  const exchanges: number[] = [];
+  page.on("response", (r) => {
+    if (r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST") exchanges.push(r.status());
+  });
   await page.reload();
   await openChapter(page, "Only in Salt");
   await expect(page.locator("#editor-main")).toContainText(SALT_TEXT);
