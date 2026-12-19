@@ -1661,30 +1661,40 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     `attach_chapter_doc` on surfaces 1000+n, and stall vetoes are per surface.
 17. **A body its editor leaves mid-round is delivered as a closed body** (`sync.rs`,
     `register_body`). Found by the suite: an editor that moved to another scene while its
-    body's first exchange was running (a scene made on the device, its exchange waiting
-    for the project push) abandoned that round, and an open book's closed bodies wait for
-    the sweep, a minute later. The same code is on main (`binder-reader-places` "a second
-    comment" passes there because the old page was slower to switch); with panes it is
-    every pane leaving a body, so the gap is closed here: a body whose engine entry is
+    body's first exchange was running abandoned that round, and an open book's closed bodies
+    wait for the sweep, a minute later. The same code is on main (`binder-reader-places` "a
+    second comment" passes there because the old page was slower to switch); with panes it
+    is every pane leaving a body, so the gap is closed here: a body whose engine entry is
     dropped because no editor holds it, and that still holds unsent work, goes to
     `deliver_body` 1.5s later (once its last edits are stored; a 404 then waits for the
-    structure as before).
-18. **Two e2e specs fixed, not the code**: `account-switch.spec.ts`'s setup now waits for
-    the chapter's first sync before cutting sync off (it raced the provenance claim and
-    lost about one run in two on main too: a body that never reached its first round
-    shares no history with the server's and is kept, not delivered, by design), and
-    `panes-once.spec.ts` is new.
+    structure as before). Typed into before its first exchange (§D8), it goes the way #131
+    made for closed bodies (`carry_then_deliver`): carried onto the server's copy once,
+    nothing kept aside. **Not while a provenance claim of this tab's is unanswered**
+    (`sync::claim_is_out`): on a chapter no device has synced yet (an imported one) the
+    claim puts this device's seeded document in place of the server's, so typing carried
+    onto the old copy meanwhile was refused, its seed gone, and stayed on the device. The
+    claim's answer starts the delivery instead. `body-sync.spec.ts` leaves a chapter inside
+    its first claim and inside its first exchange, another device's and an imported one,
+    with and without coming back while the delivery is in flight.
+18. **A closed body's carry gives way to a pane opening the body**
+    (`local_store::carry_closed_body_in`). #131 asked whether the body was open before it
+    took the document's lock, and of the session, which an attach has only after it lets go
+    of that lock. An author coming back as the delivery ran could have had the copy their
+    editor had just read replaced under it, its seed gone, so what they typed next would
+    have been kept aside instead of sent. Item 17 makes that moment 1.5s after leaving, not
+    a minute. It asks under the lock now, and of the binding, which the pane takes before
+    anything is awaited.
 19. **Three more steps check the pane before touching its editor** (`local_store.rs`:
     `republish_body`, `adopt_moved_line`, `install_server_body`). Each takes the session's
     editor, then waits for the document's lock and for reads. If the pane moved on
     meanwhile, the editor holds another document by then: the first would have stored that
-    document's text as this one's, the other two would have put this document in the editor
-    and kept the other's text aside under this one's name. The same gap is on main, between
-    two chapters or two notes; one editor per pane opens it between a scene and a note too.
-    Each now asks `surface_holds` again after its waits and does nothing if the answer is no:
-    the stored copy stands, unsent if it was, and goes as a closed body (item 17) or at its
-    next opening. Staged in
-    `a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store`.
+    document's text with this one's, the other two would have put this document in the
+    editor and kept the other's text aside under this one's name. The same gap is on main,
+    between two chapters or two notes; one editor per pane opens it between a scene and a
+    note too. Each now asks `surface_holds` again after its waits and stops if the answer is
+    no: the stored copy and its seed stand, and item 17's delivery or its next opening
+    carries them. `a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store`
+    moves the pane on at every read of each step.
 
 **Every exit, as moved** (§7.4):
 

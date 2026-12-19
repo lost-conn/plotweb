@@ -392,111 +392,153 @@ async function storedKeys(page: Page): Promise<string[]> {
  * The same first contact, left before it was answered (phase P, P10b): the author types into
  * a chapter another device wrote and opens another one while the first round is still on its
  * way. That round is abandoned with its editor, so the chapter is delivered as a closed body
- * (`register_body`, 1.5s later), which carries the typing onto the server's copy
- * (`carry_then_deliver`). It must reach the server once, with nothing kept aside; and as
- * much if the author is back in the chapter, typing again, while that delivery is in flight
- * (`ClosedCarry::Open`: the editor's own exchange carries all of it).
+ * (`register_body`), which carries the typing onto the server's copy (`carry_then_deliver`).
+ * It must reach the server once, with nothing kept aside; and as much if the author is back
+ * in the chapter, typing again, while that delivery is in flight (`ClosedCarry::Open`: the
+ * editor's own exchange carries all of it).
  *
- * Held at either request of the round: the provenance claim (`/adopt`: the delivery then
- * finds a seeded body never exchanged) and the exchange after it (the delivery is refused
- * 409 itself).
+ * Left at either request of the round:
+ * - the provenance claim (`/adopt`). The delivery waits for its answer: on a chapter no
+ *   device has written in (imported) the claim puts B's document in place of the server's,
+ *   and typing carried onto the old one meanwhile would be refused and kept aside;
+ * - the exchange after it, which the server refuses (409), as it does the delivery's.
  */
-for (const heldAt of ["claim", "exchange"] as const) {
-  for (const back of [false, true]) {
-    test(`body sync: typing left before its first ${heldAt} is answered is sent once${back ? ", and what is typed on coming back" : ""}`, async ({ browser, baseURL }) => {
-      test.setTimeout(120_000);
-      const FIRST = "Typed on B before its first exchange.";
-      const SECOND = "Typed on coming back.";
-      const deviceA = await openDevice(browser, baseURL!);
-      const { username, password } = await registerNewUser(deviceA);
-      const bookId = await createBook(deviceA, "Left Early Novel");
-      const [one] = await importChapters(deviceA, bookId, [
-        { title: "Chapter One", paragraphs: ["Written on device A."] },
-        { title: "Chapter Two", paragraphs: ["The other chapter."] },
-      ]);
-      const onServer = async () =>
-        JSON.stringify(await (await deviceA.request.get(`/api/books/${bookId}/chapters/${one}`)).json());
+for (const { leftAt, of, back } of [
+  { leftAt: "claim", of: "another device's", back: false },
+  { leftAt: "claim", of: "another device's", back: true },
+  { leftAt: "claim", of: "an imported", back: false },
+  { leftAt: "claim", of: "an imported", back: true },
+  { leftAt: "exchange", of: "another device's", back: false },
+  { leftAt: "exchange", of: "another device's", back: true },
+]) {
+  test(`body sync: typing in ${of} chapter, left before its first ${leftAt} is answered, is sent once${back ? ", and what is typed on coming back" : ""}`, async ({ browser, baseURL }) => {
+    test.setTimeout(120_000);
+    const FIRST = "Typed on B before its first exchange.";
+    const SECOND = "Typed on coming back.";
+    const deviceA = await openDevice(browser, baseURL!);
+    const { username, password } = await registerNewUser(deviceA);
+    const bookId = await createBook(deviceA, "Left Early Novel");
+    const [one] = await importChapters(deviceA, bookId, [
+      { title: "Chapter One", paragraphs: ["Written on device A."] },
+      { title: "Chapter Two", paragraphs: ["The other chapter."] },
+    ]);
+    const onServer = async () =>
+      JSON.stringify(await (await deviceA.request.get(`/api/books/${bookId}/chapters/${one}`)).json());
+    if (of === "another device's") {
+      // Written in from A, so the server's copy is A's document, which a claim leaves alone.
+      await openChapter(deviceA, "Chapter One");
+      await deviceA.locator("#editor-main [data-pm-editor]").click();
+      await deviceA.keyboard.press("Control+End");
+      await deviceA.keyboard.type(" By A.");
+      await expect.poll(onServer, { timeout: 30_000 }).toContain("Written on device A. By A.");
+    }
 
-      // No service worker: a page it controls fetches through it, out of `page.route`'s sight.
-      const deviceB = await openDevice(browser, baseURL!, { serviceWorkers: "block" });
-      const consoleB: string[] = [];
-      deviceB.on("console", (m) => consoleB.push(m.text()));
-      const statuses: string[] = [];
-      deviceB.on("response", (r) => {
-        if (r.url().includes(`/sync/chapter:${one}`)) {
-          statuses.push(`${r.request().method()} ${new URL(r.url()).pathname.split(one)[1]} ${r.status()}`);
-        }
-      });
-      await login(deviceB, username, password);
-      let release!: () => void;
-      const released = new Promise<void>((r) => (release = r));
-      const held: string[] = [];
-      await deviceB.route(new RegExp(`/sync/chapter:${one}`), async (route) => {
-        const path = new URL(route.request().url()).pathname;
-        if (heldAt === "claim" || !path.endsWith("/adopt")) {
-          held.push(`${route.request().method()} ${path.split(one)[1]}`);
-          await released;
-        }
-        await route.continue();
-      });
-      const editor = deviceB.locator("#editor-main");
-      const type = async (text: string) => {
-        await editor.locator("[data-pm-editor]").click();
-        await deviceB.keyboard.press("Control+End");
-        await deviceB.keyboard.type(` ${text}`);
-        // Stored on the device (per keystroke) before anything else happens.
-        await deviceB.waitForTimeout(1_500);
-      };
-      const state = async () => `${JSON.stringify({ held, statuses, keys: await storedKeys(deviceB) })}
-${consoleB.filter((l) => /local-first|sync /.test(l)).join("\n")}`;
+    // No service worker: a page it controls fetches through it, out of `page.route`'s sight.
+    const deviceB = await openDevice(browser, baseURL!, { serviceWorkers: "block" });
+    const consoleB: string[] = [];
+    deviceB.on("console", (m) => consoleB.push(m.text()));
+    await login(deviceB, username, password);
+    // Two gates: what the editor asks (and, at the exchange, the delivery's own first
+    // request), and the server's copy, which only a delivery reads here before the first is
+    // open.
+    const gate = () => {
+      let open!: () => void;
+      const opened = new Promise<void>((r) => (open = r));
+      return { open, opened };
+    };
+    const round = gate();
+    const read = gate();
+    const asked: string[] = [];
+    const answered: string[] = [];
+    await deviceB.route(new RegExp(`/sync/chapter:${one}`), async (route) => {
+      const request = `${route.request().method()} ${new URL(route.request().url()).pathname.split(one)[1]}`.trim();
+      asked.push(request);
+      if (request === "GET") await read.opened;
+      else if (!(leftAt === "exchange" && request === "POST /adopt")) await round.opened;
+      const answer = await route.fetch();
+      answered.push(`${request} ${answer.status()}`);
+      await route.fulfill({ response: answer });
+    });
+    const asks = (request: string) => asked.filter((r) => r === request).length;
+    const editor = deviceB.locator("#editor-main");
+    const type = async (text: string) => {
+      await editor.locator("[data-pm-editor]").click();
+      await deviceB.keyboard.press("Control+End");
+      await deviceB.keyboard.type(` ${text}`);
+      // Stored on the device (per keystroke) before anything else happens.
+      await deviceB.waitForTimeout(1_500);
+    };
+    const state = async () =>
+      [
+        JSON.stringify({ asked, answered, keys: (await storedKeys(deviceB)).filter((k) => /^_(unsent|rescue)\//.test(k)) }),
+        ...consoleB.filter((l) => /local-first|sync /.test(l)),
+      ].join("\n");
 
+    try {
       await deviceB.getByText("Left Early Novel", { exact: true }).first().click();
       await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
       await openChapter(deviceB, "Chapter One");
       await expect(editor).toContainText("Written on device A.");
-      await expect.poll(() => held.length, { timeout: 30_000 }).toBe(1);
+      await expect.poll(() => asks(leftAt === "claim" ? "POST /adopt" : "POST"), { timeout: 30_000 }).toBe(1);
       await type(FIRST);
 
-      // Left inside the round; the delivery of the chapter left is then under way, held too.
+      // Left inside the round.
       await returnChrome(deviceB);
       await openChapter(deviceB, "Chapter Two");
       await expect(editor).toContainText("The other chapter.");
-      await expect.poll(() => held.length, { timeout: 20_000, message: "its delivery starts" }).toBe(2);
+      if (leftAt === "claim") {
+        // Well past the delivery's 1.5s: it waits for the claim.
+        await deviceB.waitForTimeout(4_000);
+        expect(asks("GET"), "nothing is carried while the claim is on its way").toBe(0);
+      } else {
+        await expect.poll(() => asks("POST"), { timeout: 20_000, message: "its delivery starts" }).toBe(2);
+      }
       expect(await onServer(), "nothing has been let through").not.toContain(FIRST);
+      round.open();
+      // The delivery reads the server's copy, to carry the typing onto it.
+      await expect.poll(() => asks("GET"), { timeout: 20_000, message: "its delivery carries" }).toBe(1);
       if (back) {
         await openChapter(deviceB, "Chapter One");
         await expect(editor).toContainText(FIRST);
         await type(SECOND);
       }
-      release();
+      read.open();
 
       const texts = back ? [FIRST, SECOND] : [FIRST];
       for (const text of texts) await expect.poll(onServer, { timeout: 30_000 }).toContain(text);
       await expect
         .poll(async () => (await storedKeys(deviceB)).filter((k) => k === `_unsent/chapter:${one}`), { timeout: 30_000 })
         .toEqual([]);
-      // Refused or never exchanged, it went by the server's copy, not by a plain merge.
-      expect(statuses.join(", ")).toContain("GET  200");
-      expect((await storedKeys(deviceB)).filter((k) => k.startsWith("_rescue/")), await state()).toEqual([]);
+      expect((await storedKeys(deviceB)).filter((k) => k.startsWith("_rescue/"))).toEqual([]);
       await expect(deviceB.getByText("never reached the server")).toHaveCount(0);
+      // Only another device's copy is refused: B's claim made an imported one B's.
+      if (of === "another device's") expect(answered).toContain("POST 409");
+      else expect(answered).not.toContain("POST 409");
 
       // Once each, on the server, on the other device, and here.
+      if (of !== "another device's") await openChapter(deviceA, "Chapter One");
       await returnChrome(deviceB);
       if (!back) await openChapter(deviceB, "Chapter One");
-      await openChapter(deviceA, "Chapter One");
-      await expect(deviceA.locator("#editor-main")).toContainText(texts[texts.length - 1], { timeout: 30_000 });
-      await expect(editor).toContainText(texts[texts.length - 1]);
+      const last = texts[texts.length - 1];
+      await expect(deviceA.locator("#editor-main")).toContainText(last, { timeout: 30_000 });
+      await expect(editor).toContainText(last);
       for (const text of ["Written on device A.", ...texts]) {
         for (const [where, shown] of [
           ["server", await onServer()],
           ["device A", await deviceA.locator("#editor-main").innerText()],
           ["device B", await editor.innerText()],
         ]) {
-          expect(shown.split(text).length - 1, `${text} on ${where}: ${shown}\n${await state()}`).toBe(1);
+          expect(shown.split(text).length - 1, `${text} on ${where}: ${shown}`).toBe(1);
         }
       }
-      await deviceA.context().close();
-      await deviceB.context().close();
-    });
-  }
+    } finally {
+      const seen = await state().catch((e) => String(e));
+      await test.info().attach("device-b", { body: seen, contentType: "text/plain" });
+      if (test.info().status !== test.info().expectedStatus || process.env.E2E_DEVICE_STATE) {
+        console.log(`device B: ${seen}`);
+      }
+    }
+    await deviceA.context().close();
+    await deviceB.context().close();
+  });
 }

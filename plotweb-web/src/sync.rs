@@ -1124,8 +1124,16 @@ fn establish_body_provenance(label: String, doc: Doc) {
     let claim_url = format!("{}/adopt", doc.url());
     let cycle = cycle_of(&label);
     let book = doc.book_id().map(str::to_string);
+    claim_sent(&doc_id);
     send_post(&claim_url, snapshot, move |result| {
+        claim_answered(&doc_id);
         if superseded(&label, cycle, book.as_deref(), result.as_ref().err()) {
+            // Its editor left while it was on its way: what it holds goes as a closed body.
+            if let Some(book) = book.as_deref()
+                && has_unsent(&doc_id)
+            {
+                deliver_body(&doc_id, book);
+            }
             return;
         }
         match result {
@@ -1158,6 +1166,35 @@ fn establish_body_provenance(label: String, doc: Doc) {
             Err(e) => fail(&label, &e),
         }
     });
+}
+
+thread_local! {
+    /// Bodies whose provenance claim (`/adopt`) this tab has sent and has no answer to yet,
+    /// with how many (an editor that came back claims again).
+    static CLAIMS: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+fn claim_sent(doc_id: &str) {
+    CLAIMS.with(|c| *c.borrow_mut().entry(doc_id.to_string()).or_insert(0) += 1);
+}
+
+fn claim_answered(doc_id: &str) {
+    CLAIMS.with(|c| {
+        let mut claims = c.borrow_mut();
+        if let Some(n) = claims.get_mut(doc_id) {
+            *n -= 1;
+            if *n == 0 {
+                claims.remove(doc_id);
+            }
+        }
+    });
+}
+
+/// Whether a claim on `doc_id` is still on its way. It puts this device's document in place
+/// of a server copy no device owns yet, whenever it lands, so nothing may be carried onto
+/// that copy meanwhile: the server would refuse it as unrelated to the document claimed.
+fn claim_is_out(doc_id: &str) -> bool {
+    CLAIMS.with(|c| c.borrow().contains_key(doc_id))
 }
 
 /// Install the server's canonical body document over ours, then start syncing — or
@@ -2356,6 +2393,11 @@ fn deliver_body(doc_id: &str, book_id: &str) {
     }
     // Registered means an editor's own exchange carries it.
     if ENGINE.with(|e| e.borrow().contains_key(doc_id)) {
+        return;
+    }
+    // Left with its claim on its way: the answer delivers it (phase P, P10b).
+    if claim_is_out(doc_id) {
+        log::debug!("sync {doc_id}: delivered once its claim is answered");
         return;
     }
     if delivery_strikes(doc_id) >= MAX_DELIVERY_STRIKES {
@@ -4362,6 +4404,24 @@ mod upgrade_tests {
         hold_book("bh", 2);
         deliver_body("chapter:h", "bh");
         assert!(sent().is_empty(), "{:?}", sent());
+    }
+
+    /// P10b: a body its editor left with its provenance claim unanswered is delivered only
+    /// once every claim is answered. The claim may yet put this device's seeded document in
+    /// place of the server copy a carry would be made onto.
+    #[test]
+    fn a_body_with_a_claim_on_its_way_is_delivered_once_it_is_answered() {
+        HYDRATED.with(|h| h.set(true));
+        claim_sent("chapter:claim");
+        claim_sent("chapter:claim");
+        deliver_body("chapter:claim", "bc");
+        claim_answered("chapter:claim");
+        deliver_body("chapter:claim", "bc");
+        assert!(sent().is_empty(), "an editor that came back claimed again: {:?}", sent());
+        claim_answered("chapter:claim");
+        deliver_body("chapter:claim", "bc");
+        assert_eq!(sent(), vec!["DELIVER chapter:claim".to_string()]);
+        delivery_done("chapter:claim");
     }
 
     #[test]
