@@ -21,6 +21,7 @@ pub mod local_project;
 pub mod local_store;
 pub(crate) mod doc_lock;
 pub(crate) mod stored_merge;
+pub(crate) mod body_carry;
 pub mod local_user;
 pub mod replay;
 pub mod spell;
