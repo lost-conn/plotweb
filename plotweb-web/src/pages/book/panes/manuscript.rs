@@ -14,7 +14,7 @@ use crate::scene_card_model as model;
 use crate::store::AppStore;
 
 use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 
 /// The open manuscript (P9c, §5.1: `open_ms`) with its settings.
 fn manuscript(state: BookState, store: AppStore) -> Option<(String, plotweb_common::tree::ManuscriptMeta)> {
@@ -34,8 +34,9 @@ pub(in crate::pages::book) fn parse_stack(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
-    let BookState { active_pane, binder_levels_text, .. } = state;
+pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let active_pane = pane.view;
+    let BookState { binder_levels_text, .. } = state;
     let title = move || {
         manuscript(state, store)
             .and_then(|(id, _)| store.binder.get().and_then(|v| v.row(&id).map(|r| r.title.clone())))

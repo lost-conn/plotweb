@@ -12,7 +12,7 @@ use crate::pages::quote_match::{self, normalize_whitespace, normalize_whitespace
 use crate::rinch_backend::Editor;
 
 use super::super::sigils;
-use super::super::state::{BookState, SpellMenu};
+use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
 use crate::store::AppStore;
 use super::super::feedback::editor_feedback_item;
@@ -44,11 +44,11 @@ fn focus_editor_from_blank_click(handle: &crate::rinch_backend::EditorHandle) {
     handle.focus();
 }
 
-/// Scroll to and highlight a piece of text within the editor.
-/// Walks all text nodes in `#editor-main`, finds a match for `selected_text`
+/// Scroll to and highlight a piece of text within pane `surface`'s editor.
+/// Walks all text nodes in its scene-mode editor, finds a match for `selected_text`
 /// (disambiguating with `context_block` if there are multiple matches),
 /// creates a Selection over it, scrolls it into view, and applies a flash highlight.
-pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, context_block: &str) {
+pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_text: &str, context_block: &str) {
     log::info!("scroll_to_text_in_editor called, text='{}'", truncate_chars(selected_text, 40));
     if selected_text.is_empty() {
         return;
@@ -58,9 +58,10 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(selected_text: &str, cont
         Some(d) => d,
         None => { log::warn!("scroll_to_text: no document"); return; }
     };
-    let editor = match doc.query_selector("#editor-main").ok().flatten() {
+    let selector = format!(".editor-content[data-mode=\"scene\"][data-surface=\"{surface}\"]");
+    let editor = match doc.query_selector(&selector).ok().flatten() {
         Some(el) => el,
-        None => { log::warn!("scroll_to_text: no #editor-main"); return; }
+        None => { log::warn!("scroll_to_text: no editor in pane {surface}"); return; }
     };
 
     // Collect all text content with node boundaries.
@@ -347,8 +348,8 @@ fn spell_menu_style(menu: &Option<SpellMenu>) -> String {
 /// Render the Editor pane (CSS toggle, always in DOM — preserves undo history).
 #[allow(clippy::too_many_arguments)]
 /// The notes whose bodies `@` the chapter currently open.
-fn notes_on_this_chapter(state: BookState, store: AppStore) -> Vec<sigils::RailLink> {
-    let BookPane::Editor(chapter_id) = state.active_pane.get() else {
+fn notes_on_this_chapter(pane: PaneState, store: AppStore) -> Vec<sigils::RailLink> {
+    let Some(chapter_id) = pane.scene() else {
         return Vec::new();
     };
     sigils::notes_mentioning_chapter(&chapter_id, &store.notes.get())
@@ -358,6 +359,7 @@ pub(in crate::pages::book) fn render<GB, ST, SC, AR, RF, DF, ARO, RFO, DFO, ON>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     open_note: ON,
     book_id: String,
     saved_here_only: impl Fn() -> bool + Copy + 'static,
@@ -381,19 +383,20 @@ where
     DFO: Fn() + 'static,
 {
     let BookState {
-        active_pane,
-        chapter_title,
-        editor_word_count,
-        save_status,
         beta_feedback,
         show_feedback_sidebar,
-        chapter_handle,
         pending_feedback_scroll,
         reply_drafts,
         editor_writing,
         spell_menu,
         ..
     } = state;
+    // This pane's surface, in scene mode (P10b).
+    let active_pane = pane.view;
+    let chapter_title = pane.title;
+    let editor_word_count = pane.word_count;
+    let save_status = pane.save_status;
+    let chapter_handle = pane.handle;
 
     // This chapter's feedback — read wherever the rail, its header count, and
     // the mobile toolbar badge each need "does this chapter have feedback".
@@ -479,6 +482,7 @@ where
         div {
             class: {move || if editor_writing.get() { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
+            data-pane: {pane.id.to_string()},
 
             // ── Spellcheck suggestions ───────────────────────────
             // Drawn here (first child, `position: fixed`) rather than beside the
@@ -552,7 +556,7 @@ where
             if state.read_only.get() {
                 {super::super::plain_list::render_editor_notice(__scope, state, store)}
             } else {
-                {super::super::binder::render_editor_banner(__scope, state, store)}
+                {super::super::binder::render_editor_banner(__scope, state, store, pane)}
             }
 
             // The scene card (P8b): chips and synopsis, folded to a line on a phone.
@@ -573,10 +577,10 @@ where
             // the manuscript side. Mounted only when there are any, on the same
             // reasoning as the feedback rail below: a chapter nothing points at should
             // not hold a row open to say so.
-            if !notes_on_this_chapter(state, store).is_empty() {
+            if !notes_on_this_chapter(pane, store).is_empty() {
                 div { class: "chapter-backlinks",
                     span { class: "chapter-backlinks-label", "Notes here" }
-                    for link in notes_on_this_chapter(state, store) {
+                    for link in notes_on_this_chapter(pane, store) {
                         button {
                             key: {link.id.clone().unwrap_or_default()},
                             class: "chapter-backlink",
@@ -599,6 +603,9 @@ where
                     div {
                         class: "editor-content",
                         id: "editor-main",
+                        data-surface: {pane.id.to_string()},
+                        data-mode: "scene",
+                        data-doc: {move || super::note_editor::doc_attr(state, pane)},
                         oncontextmenu: open_spell_menu,
                         onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
                         Editor {
@@ -643,7 +650,7 @@ where
                         }
                         div { class: "editor-feedback-list",
                             for fb in current_chapter_feedback() {
-                                {editor_feedback_item(__scope, fb, pending_feedback_scroll, reply_drafts, author_reply, resolve_feedback, delete_feedback)}
+                                {editor_feedback_item(__scope, pane.id, fb, pending_feedback_scroll, reply_drafts, author_reply, resolve_feedback, delete_feedback)}
                             }
                         }
                     }
@@ -662,7 +669,7 @@ where
             // were only reachable by scrolling to the end of the chapter —
             // strictly worse than the topbar it replaced.
             if store.binder.with(|b| b.is_some()) {
-                {super::super::binder::render_children(__scope, state, store)}
+                {super::super::binder::render_children(__scope, state, store, pane)}
             }
 
             div { class: "editor-footer",

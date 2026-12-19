@@ -12,14 +12,26 @@ use crate::store::AppStore;
 
 use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
-/// The id of the note currently open, if the note editor is the active pane.
+/// The id of the note the focused pane shows in note mode, if it shows one. The sigil
+/// menu, the facet strip and the rail act on the focused pane (one is drawn until P10c).
 fn open_note_id(state: BookState) -> Option<String> {
-    match state.active_pane.get() {
-        BookPane::NoteEditor(id) => Some(id),
-        _ => None,
+    state.focused().note()
+}
+
+/// The body document `pane`'s editor holds, for its `data-doc` attribute ("" while it
+/// holds none: loading, or no text of its own). One editor per document (§8.3).
+pub(in crate::pages::book) fn doc_attr(state: BookState, pane: PaneState) -> String {
+    let Some(node) = pane.loaded.get() else { return String::new() };
+    let kind = match pane.mode.get() {
+        super::super::surface::Mode::Scene => crate::local_store::BodyKind::Chapter,
+        super::super::surface::Mode::Note => crate::local_store::BodyKind::Note,
+    };
+    match crate::local_project::body_to_open(&state.bid_signal.get(), &node, kind) {
+        crate::local_project::BodyOpen::Named(doc) | crate::local_project::BodyOpen::NameOnSave(doc) => doc,
+        crate::local_project::BodyOpen::NoText => String::new(),
     }
 }
 
@@ -42,7 +54,7 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     let Some(doc) = state.sigil_doc.get() else {
         return;
     };
-    let handle = state.note_handle.get();
+    let handle = state.focused().handle.get();
     let Some(before) = editor_utils::text_before_caret(&handle) else {
         close_sigil_menu(state);
         return;
@@ -102,7 +114,7 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
     // closes the menu in one go, which is what the author was about to type anyway.
     let typed = active.query.chars().count() + 1;
     let inserted = format!("{}{} ", active.sigil.char(), row.token);
-    editor_utils::replace_before_caret(&state.note_handle.get(), typed, &inserted);
+    editor_utils::replace_before_caret(&state.focused().handle.get(), typed, &inserted);
     close_sigil_menu(state);
 }
 
@@ -596,7 +608,7 @@ fn edge_glyph(edge: EdgeKind, target: LinkTarget) -> &'static str {
 /// Open another note by id, from a rail link or the chapter editor's "Notes here" strip.
 pub(in crate::pages::book) fn open_note_by_id(state: BookState, store: AppStore, note_id: String) {
     close_sigil_menu(state);
-    super::notes::open_note_row(state, store, note_id);
+    super::notes::open_note_row(state, store, state.focused(), note_id);
 }
 
 // ── Appears in, and Scenes during this event (P8c) ──────────────────────────
@@ -803,7 +815,10 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
 /// Web-only and compiled out elsewhere: constructing a `Closure` *aborts* off-wasm (see
 /// `crate::platform`), so this cannot be a runtime guard. On desktop the menu is still
 /// fully usable by clicking a row.
-fn install_sigil_keys(state: BookState, book_id: String) {
+///
+/// Installed once per page (P10b: it used to be installed by the note editor's render,
+/// which now runs again whenever a pane's editor changes mode).
+pub(in crate::pages::book) fn install_sigil_keys(state: BookState, book_id: String) {
     // `forget()`-ed, like the book page's own window listeners: it stays bound for the
     // life of the tab, including after this page's scope is gone. Every signal it
     // touches is freed at that point and `Signal::get()` panics on a freed slot, so it
@@ -839,10 +854,14 @@ fn install_sigil_keys(state: BookState, book_id: String) {
 }
 
 /// Render the Note Editor pane (CSS toggle).
+///
+/// The note-mode chrome of `pane`'s editor surface (P10b): drawn while the pane's
+/// surface is in note mode, around the pane's one editor.
 pub(in crate::pages::book) fn render<GB, SN>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     book_id: String,
     saved_here_only: impl Fn() -> bool + Copy + 'static,
     go_back_to_notes: GB,
@@ -852,24 +871,17 @@ where
     GB: Fn() + 'static + Copy,
     SN: Fn() + 'static + Copy,
 {
-    // The editor's change callback runs outside any render scope, so the document
-    // handle the caret geometry needs is captured here, once, while there is one.
-    state.sigil_doc.set(Some(__scope.doc_weak()));
-    install_sigil_keys(state, book_id.clone());
-
-    let BookState {
-        active_pane,
-        note_editor_title,
-        note_save_status,
-        note_editor_color,
-        note_handle,
-        ..
-    } = state;
+    let active_pane = pane.view;
+    let note_editor_title = pane.note_title;
+    let note_save_status = pane.note_status;
+    let note_editor_color = pane.note_color;
+    let note_handle = pane.handle;
     let facet_book = book_id.clone();
     rsx! {
         div {
             style: {move || if matches!(active_pane.get(), BookPane::NoteEditor(_)) { "" } else { "display:none;" }},
             class: "note-editor-pane",
+            data-pane: {pane.id.to_string()},
 
             div { class: "note-editor-topbar",
                 div { class: "note-editor-topbar-left",
@@ -976,6 +988,9 @@ where
                     div {
                         class: "editor-content",
                         id: "note-editor-main",
+                        data-surface: {pane.id.to_string()},
+                        data-mode: "note",
+                        data-doc: {move || doc_attr(state, pane)},
                         style: "min-height: 200px; padding: 12px; border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);",
                         Editor {
                             editor: note_handle.get(),

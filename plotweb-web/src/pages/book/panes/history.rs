@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::api;
 
 use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 
 /// One passage a restore kept aside (`GET …/history/{cp}/aside`, phase P, P5): text
 /// that was outside the manuscript when a version was restored over it. Read-only.
@@ -513,9 +513,14 @@ fn render_history_chapter_preview(
 }
 
 /// Render the History pane (CSS toggle, always in DOM).
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: crate::store::AppStore) -> NodeHandle {
+pub(in crate::pages::book) fn render(
+    __scope: &mut RenderScope,
+    state: BookState,
+    store: crate::store::AppStore,
+    pane: PaneState,
+) -> NodeHandle {
+    let active_pane = pane.view;
     let BookState {
-        active_pane,
         history,
         history_preview_commit,
         history_preview_chapters,

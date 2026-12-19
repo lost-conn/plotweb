@@ -7,7 +7,7 @@ use plotweb_common::BetaReaderLink;
 use crate::store::AppStore;
 
 use super::super::feedback::overview_feedback_item;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
 /// The manuscript a link reads, by title, when the project has several (P9c, §2.5): its
@@ -153,6 +153,7 @@ pub(in crate::pages::book) fn render<CB, TG, DL, AR, RF, DF, NF, CBO, TGO, DLO, 
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     copy_beta_link: CB,
     toggle_beta_link_active: TG,
     delete_beta_link: DL,
@@ -177,8 +178,8 @@ where
     DFO: Fn() + 'static,
     NFO: Fn() + 'static,
 {
+    let active_pane = pane.view;
     let BookState {
-        active_pane,
         new_beta_reader_name,
         new_beta_max_chapter,
         new_beta_max_chapter_text,

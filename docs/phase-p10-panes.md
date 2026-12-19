@@ -1571,3 +1571,106 @@ the feature, all inert:
 The suite's `dist/` never holds it, `npm test` does not run it, and the page types only
 into accounts it seeded (`p10a_…`, refusing any other). Every slice from P10b to P10f
 re-runs the budget with it (§13, §14), which a results-only merge would have to rebuild.
+
+---
+
+## 18. As built (P10b)
+
+P10b shipped dark: the page draws one pane, opened as it always was, and nothing an
+author sees changed. Where the build differs from §7, §8 and §13, or chose where they were
+silent:
+
+**Code.** `plotweb-web/src/panes_model.rs` (the layout, pure: `open`, splits, close,
+repair, the format, §8.3's property test), `pages/book/surface.rs` (`PaneState`, `Mode`,
+`set_view`, `show`/`show_in`, `reopen`, `close`, each pane's debounced saves and its one
+change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
+(`flush_surface`, `flush_all`, `flush_on_hide`), and the device store's surface section
+(`local_store.rs`, "Which document each editor surface is bound to").
+
+1. **`PaneState`, not `Surface` plus a pane.** §7.1's surface fields and the pane's own
+   (view, Back state, scene-card return points, the note heading, the title edit) are one
+   `Copy` struct of signals per pane, `state.panes`; `state.focused()` and
+   `state.pane(id)` find them. The editor's `SurfaceId` is the pane's id.
+2. **The pane's view is still a `BookPane`**, the page's drawn view (`Editor(id)`,
+   `NoteEditor(id)`, a tool), mirrored into the layout's `View` by `surface::model_view`
+   (which reads the open manuscript for the manuscript view and Beta readers) and kept in
+   step by one effect (`keep_layout_in_step`). The model is what `Layout::open` decides
+   on; `BookPane` is what the pane draws. P10c can drop the mirror once panes draw from
+   the layout.
+3. **Back state per pane, as it was, not a `Vec<View>` stack.** The page's four Back
+   slots (`note_return`, `calendar_return`, `scene_return`, `timeline_back`, plus the
+   timeline's scroll) moved onto each pane unchanged. A stack with "skip what another pane
+   shows" (§8.1) comes with the panes that make it matter (P10c).
+4. **One editor per pane, two chromes.** Each pane makes one `EditorHandle`
+   (`spellchecked_editor()`) for its life. `mode` (Scene / Note) picks which chrome is
+   drawn around it, the chapter editor's or the note editor's, by one reactive `if` in the
+   page, so the old chrome is gone before the new one mounts the handle (an
+   `EditorHandle` lives in one `Editor` at a time). Both chromes look exactly as before.
+   What this costs: the undo history of a pane does not survive a switch between a scene
+   and a note in that pane (it did when each had its own editor), and going back from a
+   chip's note to its scene fetches the scene again (the scroll position is restored once
+   it is loaded, `scene_card::scroll_once_loaded`).
+5. **One change hook per pane** (`surface::install`), dispatching on what the pane shows:
+   the scene's 3s autosave and writing mode, Find's re-search, or the note's 800ms save
+   and its sigil menu. Each debounced save captures `(pane, node)` and writes only if the
+   pane still shows that node (§7.2).
+6. **Page-wide tools act on the focused pane**: Find (its "this chapter", its walk, its
+   replace), the spellcheck menu, the sigil menu and keys, the scene card, the feedback
+   rail's "go to quote", Ctrl+S, the open manuscript (§3.4) and the chrome's typography.
+   Each read of the old `active_pane` is now `pane.view` inside a pane's render, or
+   `state.focused()` outside one.
+7. **`claim_surface` refuses by logging**, not a debug assertion: a refused claim binds
+   nothing and the pane's editor is made read-only (`hold_read_only`), in debug builds
+   too, so a test or a developer sees the same thing an author would. Unreachable through
+   the layout today (one pane).
+8. **Re-opening what the pane already shows is a no-op** (§8: focus, nothing else).
+   Before P10b a click on the open chapter's row fetched and reloaded it; now it does not,
+   and no request is made. The one deliberate reload is `surface::reopen` (the structure
+   arriving late, the right to edit changing), which flushes first.
+9. **Late answers are dropped per pane.** Every chapter or note fetch takes a request
+   token from its pane (`begin_request`); a callback for an older one, or for a pane that
+   no longer shows that node, does nothing. Opening a note keeps today's timing (the pane
+   moves to the note when its fetch lands).
+10. **A pane on a tool keeps its editor bound** to the node it last held (as the page did
+    before: its editors stayed attached under the manuscript view). P10c, where a node
+    left in one pane can be opened in another, has to release a pane's binding when it
+    leaves a node, or `claim_surface` will refuse the other pane (safe, but read-only).
+11. **The `#editor-main` / `#note-editor-main` ids are kept** beside the new attributes.
+    Each pane's editor carries `data-pane` (on the chrome's root), `data-surface`,
+    `data-mode` (`scene` / `note`) and `data-doc` (on `.editor-content`), and the page's
+    font rules for a pane's editor are scoped by `[data-pane="N"]` with that pane's own
+    manuscript's fonts (`open_ms::fonts_root_of`); the chrome's typography follows the
+    focused pane. The e2e suite addresses the editors through the ids about 150 times, so
+    dropping them is left to P10c, where two panes make them ambiguous (the selectors move
+    to `[data-pane] [data-mode]` then). The scoped rules out-rank `EDITOR_CSS`'s
+    aligned-paragraph `text-indent: 0`, so the pane's block repeats that rule after its own.
+12. **Deleting a node shown in a pane** flushes that pane and moves it to the manuscript
+    view (as before). With several panes that could be "focused elsewhere" (another pane
+    shows the manuscript view); P10c needs `Empty` for it (§2.4).
+13. **The layout record is kept, not applied.** Read as the page opens (repaired), written
+    500ms after a change and when the page is hidden or left. Every write reads the stored
+    record again first (`panes_store::over`): a record with several panes (a later build,
+    in another tab or before a reload) is never written over, and this page stops writing;
+    one this build cannot read is copied to `….unread` first. `localStorage` on the web,
+    the device store on the desktop.
+14. **Sync**: no change of who polls. "Only the focused pane's document polls" (§9) is
+    left to P10c, where there is more than one.
+15. **`close`** exists and is tested on the host (§7.3 rule 4: flush, detach, release,
+    drop), but nothing calls it until P10c draws a second pane.
+16. **The perf harness uses the real registry**: its panes attach through
+    `attach_chapter_doc` on surfaces 1000+n, and stall vetoes are per surface.
+
+**Every exit, as moved** (§7.4):
+
+| Exit | Now |
+|---|---|
+| A binder row, a manuscript card, a search hit, a timeline tick, a "Notes here" item, a scene card's link | `do_switch_chapter` / `open_note_row` on the focused pane → `set_view` (flushes that pane) |
+| Back (note → chapter, calendar → its origin, timeline → scene, scene → timeline) | `show_in` / `set_view` on the pane |
+| Tool buttons (Timeline, Calendar, History, Typography, Beta readers) | `surface::show` → `set_view` on the focused pane |
+| The manuscript switcher, a new manuscript opening (P9d), its History | `flush_surface` (focused) then `set_view` |
+| Making a manuscript, duplicate, import, history restore | `flush_all` |
+| Dashboard, sign-out, Preview (`leave_page`) | `flush_all` and the layout written |
+| `pagehide` / hidden | `flush_on_hide` over every pane, and the layout written |
+| Delete of a node a pane shows | `flush_surface` on each such pane, then `set_view(Chapters)` |
+| Role change / structure arriving / right to edit (`reopen`) | `flush_surface`, reload in place |
+| Find's walk to another chapter | `flush_surface` (focused) |

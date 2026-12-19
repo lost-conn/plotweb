@@ -390,11 +390,11 @@ fn rescue_label(store: &AppStore, doc_id: &str, slot: &str) -> String {
 /// that fetches is a viewer that can fail, and this has to work on a device that cannot
 /// reach the server at all — which is the device most likely to be holding one.
 fn live_paragraphs(store: &AppStore, doc_id: &str) -> Vec<String> {
-    match store.open_body.get() {
-        Some((open_id, text)) if open_id == doc_id => paragraphs_of(&text),
-        // A different chapter is open, or none. Comparing against the wrong document
-        // would mark every paragraph as missing, which is worse than not comparing.
-        _ => Vec::new(),
+    match store.open_body.with(|open| open.get(doc_id).cloned()) {
+        Some(text) => paragraphs_of(&text),
+        // That chapter is not open. Comparing against the wrong document would mark
+        // every paragraph as missing, which is worse than not comparing.
+        None => Vec::new(),
     }
 }
 

@@ -7,7 +7,7 @@ use crate::fonts;
 use crate::store::AppStore;
 
 use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 
 const SPACING_OPTIONS: &[(f64, &str)] = &[
     (0.0, "None"),
@@ -255,8 +255,10 @@ pub(in crate::pages::book) fn render(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
 ) -> NodeHandle {
-    let BookState { active_pane, font_settings, bid_signal, font_status, .. } = state;
+    let active_pane = pane.view;
+    let BookState { font_settings, bid_signal, font_status, .. } = state;
     rsx! {
         div {
             class: "book-main-scroll",

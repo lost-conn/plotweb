@@ -279,7 +279,7 @@ fn forget(store: AppStore) {
     rinch_core::untracked(|| {
         store.books.set(Vec::new());
         store.shared_books.set(Vec::new());
-        store.open_body.set(None);
+        store.open_body.set(Default::default());
         store.rescue_open.set(None);
         store.rescue_text.set(None);
         store.structure_unsent.set(Vec::new());

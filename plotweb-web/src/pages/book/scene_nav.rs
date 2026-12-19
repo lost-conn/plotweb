@@ -10,7 +10,8 @@
 //!   "Back to …" returns to the scene at the scroll place it was left at.
 //!
 //! Each opening is an exit from what was being edited: it goes through
-//! [`super::binder::open_row`] (or [`super::flush::flush_pending_edits`]) first. A return
+//! [`super::binder::open_row`] (or [`super::surface::set_view`]), which flushes the pane
+//! first. Returns live on the pane (P10b: per-pane Back). A return
 //! is remembered with the scene it belongs to, so a scene opened since by other means
 //! (the binder, Find) goes back where it always did.
 
@@ -119,33 +120,35 @@ fn author_moved(held: Option<&web_sys::Element>) -> bool {
 
 /// Open scene `id` from the timeline (a tick, or an entry on the phone spine).
 pub(super) fn open_from_timeline(state: BookState, store: AppStore, id: &str) {
-    state.timeline_scroll.set(timeline_place());
-    state.timeline_back.set(None);
+    let pane = state.focused();
+    pane.timeline_scroll.set(timeline_place());
+    pane.timeline_back.set(None);
     super::binder::open_row(state, store, id, Opens::Chapter);
-    state.scene_return.set(Some((id.to_string(), BookPane::Timeline)));
+    pane.scene_return.set(Some((id.to_string(), BookPane::Timeline)));
 }
 
 /// Open scene `scene` from note `note`'s rail.
 pub(super) fn open_from_note(state: BookState, store: AppStore, scene: &str, note: &str) {
     super::panes::note_editor::close_sigil_menu(state);
     super::binder::open_row(state, store, scene, Opens::Chapter);
-    state.scene_return.set(Some((scene.to_string(), BookPane::NoteEditor(note.to_string()))));
+    state.focused().scene_return.set(Some((scene.to_string(), BookPane::NoteEditor(note.to_string()))));
 }
 
 /// The chapter editor's back arrow, for a scene opened from the timeline or a note:
 /// `true` if it went back there (else the arrow does what it always did).
 pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
-    let Some((scene, to)) = state.scene_return.get() else { return false };
-    state.scene_return.set(None);
-    let showing = matches!(state.active_pane.get(), BookPane::Editor(id) if id == scene);
+    let pane = state.focused();
+    let Some((scene, to)) = pane.scene_return.get() else { return false };
+    pane.scene_return.set(None);
+    let showing = pane.scene().as_deref() == Some(scene.as_str());
     if !showing {
         return false;
     }
     match to {
         BookPane::Timeline => {
-            state.active_pane.set(BookPane::Timeline);
+            super::surface::set_view(state, store, pane, BookPane::Timeline);
             store.sidebar_open.set(false);
-            let place = state.timeline_scroll.get();
+            let place = pane.timeline_scroll.get();
             twice(state, move || {
                 if let Some((top, across)) = place {
                     if let Some(page) = TIMELINE_ROOT.with(|r| r.borrow().clone()) {
@@ -164,7 +167,7 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
             focus_once_drawn(state, move || {
                 // The note's pane shows only once its fetch lands; until then the rail
                 // found is the one last drawn, hidden, where focusing does nothing.
-                if state.active_pane.get() != shown {
+                if pane.view.get() != shown {
                     return false;
                 }
                 let entry = format!(".note-scene[data-id=\"{scene}\"]");
@@ -172,7 +175,9 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
                 el.map(|el| el.focus()).is_some()
             });
         }
-        other => state.active_pane.set(other),
+        other => {
+            super::surface::show_in(state, store, pane, other);
+        }
     }
     true
 }
@@ -194,13 +199,14 @@ pub(super) fn tick_place(state: BookState, store: AppStore, id: &str) -> Option<
 /// keyboard. Its "Back to …" returns to the scene. An excluded or cut scene's tick shows
 /// only with "excluded & cut" on, so the chip turns it on.
 pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, editor_top: f64) {
-    super::flush::flush_pending_edits(state, store);
+    let pane = state.focused();
     if tick_place(state, store, scene).is_some_and(|p| p != crate::scenes_model::Place::Included) {
         state.timeline_unread.set(true);
     }
-    state.scene_return.set(None);
-    state.timeline_back.set(Some((scene.to_string(), editor_top)));
-    state.active_pane.set(BookPane::Timeline);
+    // `set_view` writes the scene out first.
+    super::surface::set_view(state, store, pane, BookPane::Timeline);
+    pane.scene_return.set(None);
+    pane.timeline_back.set(Some((scene.to_string(), editor_top)));
     store.sidebar_open.set(false);
     let desk = format!(".tl-hit-scene[data-id=\"{scene}\"]");
     let scene_id = scene.to_string();
@@ -247,8 +253,9 @@ pub(super) fn focus_in_timeline(selector: &str) -> bool {
 /// The timeline's "Back to …": the scene it was opened from, at its scroll place, with
 /// the keyboard on its *When* chip.
 pub(super) fn back_to_scene(state: BookState, store: AppStore) {
-    let Some((scene, top)) = state.timeline_back.get() else { return };
-    state.timeline_back.set(None);
+    let pane = state.focused();
+    let Some((scene, top)) = pane.timeline_back.get() else { return };
+    pane.timeline_back.set(None);
     super::scene_card::return_to_scene(state, store, &scene, top);
     super::scene_card::focus_when(state);
 }
@@ -265,7 +272,7 @@ pub(super) fn scene_targets(state: BookState, store: AppStore, notes: &[plotweb_
 
 /// The title of the scene the timeline's "Back to …" returns to.
 pub(super) fn back_title(state: BookState, store: AppStore) -> Option<String> {
-    let (scene, _) = state.timeline_back.get()?;
+    let (scene, _) = state.focused().timeline_back.get()?;
     store.binder.with(|b| {
         b.as_ref()
             .and_then(|v| v.scenes.iter().find(|s| s.id == scene).map(|s| s.shown_title()))

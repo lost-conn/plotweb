@@ -34,13 +34,13 @@
 //! chapter-switch path, **waits for its body document to be attached**, and runs
 //! the replacement as a transaction on the mounted editor.
 //!
-//! Waiting is the part that is easy to get wrong. `loaded_chapter_id` is set the
+//! Waiting is the part that is easy to get wrong. the pane's `loaded` is set the
 //! moment the REST body is in the editor model, but `attach_chapter` is still
 //! in flight at that point — and when it lands it either adopts this device's
 //! stored document (replacing the model) or seeds a fresh one from the REST
 //! content. A replacement made in that window is discarded by whichever of those
 //! happens, silently, with the editor showing the right text for a fraction of a
-//! second first. So readiness is `loaded_chapter_id` **and**
+//! second first. So readiness is the pane's `loaded` **and**
 //! `local_store::body_is_open`, polled; see [`when_chapter_ready`].
 
 use rinch::prelude::*;
@@ -86,13 +86,19 @@ fn options(state: BookState) -> FindOptions {
 
 /// The chapter whose *live* document is the one to search — open in the editor
 /// **and** finished loading.
+///
+/// Find acts on the focused pane (P10b, §3.1): "This chapter" is the scene it shows.
 fn open_chapter_id(state: BookState) -> Option<String> {
-    match state.active_pane.get() {
-        BookPane::Editor(id) if state.loaded_chapter_id.get().as_deref() == Some(id.as_str()) => {
-            Some(id)
-        }
+    let pane = state.focused();
+    match pane.view.get() {
+        BookPane::Editor(id) if pane.loaded.get().as_deref() == Some(id.as_str()) => Some(id),
         _ => None,
     }
+}
+
+/// The focused pane's editor: the one Find searches and replaces in.
+fn handle(state: BookState) -> crate::rinch_backend::EditorHandle {
+    state.focused().handle.get()
 }
 
 /// Every hit in the results, flattened to `(chapter_id, index within chapter)`
@@ -140,7 +146,7 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         state.find_results.set(Vec::new());
         state.find_current.set(None);
         shared.set_current(None);
-        find::plugin::force_redraw(&state.chapter_handle.get());
+        find::plugin::force_redraw(&handle(state));
         return;
     }
 
@@ -156,7 +162,7 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         }
         let (hits, readable) = if is_open {
             (
-                find::find_in_doc(&state.chapter_handle.get().doc(), &query, opts),
+                find::find_in_doc(&handle(state).doc(), &query, opts),
                 true,
             )
         } else {
@@ -263,7 +269,7 @@ fn sync_current_highlight(state: BookState) {
         _ => None,
     };
     find::plugin::shared().set_current(index);
-    find::plugin::force_redraw(&state.chapter_handle.get());
+    find::plugin::force_redraw(&handle(state));
 }
 
 // ── Opening and closing ──────────────────────────────────────────────────────
@@ -292,7 +298,7 @@ pub(in crate::pages::book) fn close(state: BookState) {
     let shared = find::plugin::shared();
     shared.set_active(false);
     shared.set_current(None);
-    find::plugin::force_redraw(&state.chapter_handle.get());
+    find::plugin::force_redraw(&handle(state));
 }
 
 /// Whether the panel is open — what the Escape handler asks before deciding
@@ -415,7 +421,7 @@ fn select_current(state: BookState) {
     if open_chapter_id(state).as_deref() != Some(cid.as_str()) {
         return;
     }
-    let handle = state.chapter_handle.get();
+    let handle = handle(state);
     let hits = find::find_in_doc(&handle.doc(), &state.find_query.get(), options(state));
     let Some(hit) = hits.get(index) else {
         return;
@@ -473,12 +479,11 @@ fn scroll_current_hit_into_view() {
 /// Open `chapter_id` in the editor through the same path a binder row uses
 /// — flush whatever prose surface is active, then switch.
 fn switch_to_chapter(state: BookState, store: AppStore, chapter_id: &str) {
-    super::super::flush::flush_pending_edits(state, store);
-    super::chapters::do_switch_chapter(state, store, chapter_id);
+    super::chapters::do_switch_chapter(state, store, state.focused(), chapter_id);
 }
 
 /// Call `then` once `chapter_id`'s body is genuinely the editor's — see the
-/// module header for why `loaded_chapter_id` alone is not that moment.
+/// module header for why the pane's `loaded` alone is not that moment.
 ///
 /// `then` is boxed rather than generic because this function calls itself: a
 /// generic parameter would make every poll a fresh closure type and the
@@ -488,7 +493,7 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
         return;
     }
     let book_id = state.bid_signal.get();
-    let ready = state.loaded_chapter_id.get().as_deref() == Some(chapter_id.as_str())
+    let ready = state.focused().loaded.get().as_deref() == Some(chapter_id.as_str())
         && match crate::local_project::body_to_open(&book_id, &chapter_id, crate::local_store::BodyKind::Chapter) {
             // A node with no text of its own (phase P, P7b) never attaches a body: its
             // editor is empty and read-only, so there is nothing to find or replace in it
@@ -525,16 +530,17 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
 /// treats the replacement the way they treat typing, and refresh the stored copy
 /// the whole-book search reads.
 fn after_replacing(state: BookState, store: AppStore, chapter_id: &str) {
-    state.chapter_dirty.set(true);
-    state.save_status.set("unsaved");
-    let words = editor_utils::editor_word_count(&state.chapter_handle.get());
-    state.editor_word_count.set(words);
+    let pane = state.focused();
+    pane.dirty.set(true);
+    pane.save_status.set("unsaved");
+    let words = editor_utils::editor_word_count(&handle(state));
+    pane.word_count.set(words);
     super::chapters::record_chapter_word_count(store, &state.bid_signal.get(), chapter_id, words);
 
     // `store.chapters` carries the body the *book load* fetched, which is what
     // every unopened chapter is searched from. Leaving it behind would have the
     // panel go on reporting hits in a chapter it had just cleaned.
-    let Some(content) = editor_utils::editor_content_json(&state.chapter_handle.get()) else {
+    let Some(content) = editor_utils::editor_content_json(&handle(state)) else {
         return;
     };
     let id = chapter_id.to_string();
@@ -566,7 +572,7 @@ pub(in crate::pages::book) fn replace_current(state: BookState, store: AppStore)
     if open_chapter_id(state).as_deref() != Some(cid.as_str()) {
         return;
     }
-    let handle = state.chapter_handle.get();
+    let handle = handle(state);
     let hits = find::find_in_doc(&handle.doc(), &state.find_query.get(), options(state));
     let Some(hit) = hits.get(index) else {
         return;
@@ -591,7 +597,7 @@ pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: Ap
         return 0;
     };
     let replaced = find::replace_all(
-        &state.chapter_handle.get(),
+        &handle(state),
         &state.find_query.get(),
         options(state),
         &state.find_replace.get(),
@@ -627,10 +633,7 @@ pub(in crate::pages::book) fn replace_all_in_book(state: BookState, store: AppSt
     }
     // Where the author was, so they are put back rather than dumped in whatever
     // chapter happened to be last.
-    let origin = match state.active_pane.get() {
-        BookPane::Editor(id) => Some(id),
-        _ => None,
-    };
+    let origin = state.focused().scene();
     replace_step(state, store, targets, 0, origin);
 }
 
@@ -665,7 +668,7 @@ fn replace_step(
         0,
         Box::new(move || {
             let replaced = find::replace_all(
-                &state.chapter_handle.get(),
+                &handle(state),
                 &state.find_query.get(),
                 options(state),
                 &state.find_replace.get(),
@@ -680,7 +683,7 @@ fn replace_step(
 
 fn finish_replace_all(state: BookState, store: AppStore, origin: Option<String>) {
     // The last chapter was never left, so nothing has flushed it.
-    super::super::flush::flush_pending_edits(state, store);
+    super::super::flush::flush_surface(state, store, state.focused());
     if let Some(origin) = origin
         && open_chapter_id(state).as_deref() != Some(origin.as_str())
     {

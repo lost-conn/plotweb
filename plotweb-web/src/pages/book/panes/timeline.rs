@@ -7,7 +7,7 @@
 //!   `BookState::notes_selected`, so it survives leaving the timeline and coming back.
 //! * **open** a note (a bar or its label, a tie, a caption, a lane's name, a held note):
 //!   an **exit** from whatever was being edited, through [`super::notes::open_note_row`],
-//!   which calls `flush_pending_edits` before `active_pane` moves.
+//!   which flushes the pane before its view moves (`surface::set_view`).
 //! * **nest** an event by dragging its bar's handle onto another bar, which sets its
 //!   `event_parent`; dragging it onto empty ribbon takes it out. Written through
 //!   [`super::note_editor::write_event_parent`], which touches nothing else — never the
@@ -78,7 +78,7 @@ fn height(state: BookState, store: AppStore) -> f32 {
 fn layout_memo(state: BookState, store: AppStore) -> (Memo<Layout>, Memo<f32>) {
     let last: Rc<RefCell<Layout>> = Rc::default();
     let layout = Memo::new(move || {
-        if !matches!(state.active_pane.get(), super::super::BookPane::Timeline) {
+        if !state.all_panes().iter().any(|p| matches!(p.view.get(), super::super::BookPane::Timeline)) {
             return last.borrow().clone();
         }
         let l = compute(state, store);
@@ -127,9 +127,11 @@ pub(in crate::pages::book) fn has_scenes(state: BookState, store: AppStore) -> b
     store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == bid && !v.scenes.is_empty()))
 }
 
-/// The scene the chapter editor holds: its tick is drawn highlighted.
+/// The scene the focused pane's editor last held in scene mode: its tick is drawn
+/// highlighted (a note opened in that pane since does not take it away, as it did not
+/// when scenes and notes had an editor each).
 fn is_open_scene(state: BookState, id: &str) -> bool {
-    state.loaded_chapter_id.get().as_deref() == Some(id)
+    state.focused().scene_loaded.get().as_deref() == Some(id)
 }
 
 /// [`is_open_scene`], for the paint attributes only the desktop reads, as [`lit_paint`]:
@@ -168,8 +170,9 @@ fn toggle_follow(state: BookState, id: &str) {
 
 /// Open a note from the drawing. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    state.note_return.set(super::super::BookPane::Timeline);
-    super::notes::open_note_row(state, store, id.to_string());
+    let pane = state.focused();
+    pane.note_return.set(super::super::BookPane::Timeline);
+    super::notes::open_note_row(state, store, pane, id.to_string());
 }
 
 /// Date the dragged held note at the hovered point.
@@ -1247,10 +1250,9 @@ fn words(state: BookState, store: AppStore) -> Vec<(paint::Text, f32)> {
 /// that is hidden (width 0) is measured again when the pane changes.
 #[cfg(not(target_arch = "wasm32"))]
 fn track_scale(layer: NodeHandle, state: BookState, scale: Signal<f32>) {
-    let pane = state.active_pane;
     let _ = rinch_core::Effect::new(move || {
         let _ = rinch::window::window_size();
-        let _ = pane.get();
+        let _ = state.focused().view.get();
         measure_scale(layer.clone(), scale, 0);
     });
 }

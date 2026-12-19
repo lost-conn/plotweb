@@ -5,7 +5,7 @@
 //! not in the project yet, and the chapter's word count is behind. (The prose itself is in
 //! its own document, edit by edit; see `crate::local_store`.) Whatever ends the
 //! editing session — a sidebar entry, a back arrow, opening another document, signing
-//! out — has to write that pending text out *before* it changes `active_pane`, because
+//! out — has to write that pending text out *before* it changes what the pane shows, because
 //! both debounce callbacks check the pane and skip the save once it has moved on. Miss
 //! one exit and the author loses their last few seconds of writing with no indication
 //! that anything happened.
@@ -13,10 +13,20 @@
 //! PR #62 fixed this for the chapter editor with a `flush_editor_if_active` closure
 //! called from each exit, and the note editor — added later, with its own timer and its
 //! own dirty flag — was never added to it. The fix is the same one generalised: a single
-//! [`flush_pending_edits`] that dispatches on the active pane, so an exit calls *one*
-//! thing and a new prose surface is a new match arm here rather than a new call to add
-//! at every exit. That is the property that keeps a third editor from regressing this
-//! the same way: exits no longer name a specific editor.
+//! flush that dispatches on what is shown, so an exit calls *one* thing and a new prose
+//! surface is a new match arm here rather than a new call to add at every exit. That is
+//! the property that keeps a third editor from regressing this the same way: exits no
+//! longer name a specific editor.
+//!
+//! Since phase P, P10b (`docs/phase-p10-panes.md` §7.2) the page has panes, each with one
+//! editor surface, and the same property is taken one step further: exits no longer name
+//! a pane either. [`flush_surface`] writes one pane out and is what
+//! [`super::surface::set_view`] runs before it changes what the pane shows, so an exit that
+//! changes a view is flushed by changing it; [`flush_all`] writes every pane out, for the
+//! exits that leave the page or act on the whole book (sign-out, back to the dashboard,
+//! duplicate, a new manuscript, Find's walk). A debounced save carries the pane and node
+//! it was started for and does nothing once that pane shows something else (the leave
+//! wrote it).
 //!
 //! Every arm has the same four-step shape, and each step is load-bearing:
 //!
@@ -42,7 +52,7 @@ use crate::store::AppStore;
 
 use super::panes;
 use super::stall;
-use super::state::BookState;
+use super::state::{BookState, PaneState};
 use super::BookPane;
 
 /// Decide whether `target` may be written from the shared editor model, and if so mark
@@ -108,74 +118,81 @@ impl TitleEdit {
     }
 }
 
-/// Write the chapter title still waiting for its save, if any: from its timer, and from
-/// every exit. The title is in the project, not in the chapter's text, so it goes on its
-/// own: whether the text was edited, loaded, or can be synced has no say in it.
-pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppStore) {
-    if let Some(h) = state.chapter_title_save_timer_id.get() {
+/// Write the chapter title still waiting for its save in `pane`, if any: from its timer,
+/// and from every exit. The title is in the project, not in the chapter's text, so it goes
+/// on its own: whether the text was edited, loaded, or can be synced has no say in it.
+pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppStore, pane: PaneState) {
+    if let Some(h) = pane.title_timer.get() {
         rinch_core::clear_timeout(h);
-        state.chapter_title_save_timer_id.set(None);
+        pane.title_timer.set(None);
     }
-    let Some(edit) = state.chapter_title_edit.get() else { return };
-    state.chapter_title_edit.set(None);
-    let open = state.active_pane.get() == BookPane::Editor(edit.chapter.clone());
+    let Some(edit) = pane.title_edit.get() else { return };
+    pane.title_edit.set(None);
+    let open = pane.view.get() == BookPane::Editor(edit.chapter.clone());
     if let Err(now) = edit.write(&state.bid_signal.get(), store)
         && open
     {
-        state.chapter_title.set(now);
+        pane.title.set(now);
     }
 }
 
-/// Write out any pending debounced edit on whichever prose surface is active.
+/// Write out `pane`'s pending debounced edit, whatever its surface shows (§7.2).
 ///
-/// Call this from *every* exit, before the pane changes. Safe to call when nothing is
-/// pending or no editor is open — it no-ops.
-pub(in crate::pages::book) fn flush_pending_edits(state: BookState, store: AppStore) {
+/// [`super::surface::set_view`] runs this before the pane's view changes, so an exit that
+/// changes what a pane shows needs nothing more. Safe to call when nothing is pending or
+/// no editor is open — it no-ops. The synopsis being typed in the scene card (page-wide,
+/// for the focused pane's scene) is written too.
+pub(in crate::pages::book) fn flush_surface(state: BookState, store: AppStore, pane: PaneState) {
     super::scene_card::flush_synopsis(state, store);
-    flush_chapter_title(state, store);
-    match state.active_pane.get() {
-        BookPane::Editor(id) => flush_chapter(state, store, id),
-        BookPane::NoteEditor(id) => flush_note(state, id),
+    flush_chapter_title(state, store, pane);
+    match pane.view.get() {
+        BookPane::Editor(id) => flush_chapter(state, store, pane, id),
+        BookPane::NoteEditor(id) => flush_note(state, pane, id),
         _ => {}
+    }
+}
+
+/// Write out every pane's pending edits: the exits that leave the page, or act on the
+/// book as a whole (a copy, a new manuscript, Find's walk), whatever pane they came from.
+pub(in crate::pages::book) fn flush_all(state: BookState, store: AppStore) {
+    for pane in state.all_panes() {
+        flush_surface(state, store, pane);
     }
 }
 
 /// The page is going away or out of sight (`pagehide`, or `visibilitychange` to hidden):
 /// write what is waiting for the project now, while the page can still issue writes. Only
-/// the structure's own writes (a chapter title, the open note's save, a synopsis being typed): a chapter's prose is
+/// the structure's own writes (a chapter title, an open note's save, a synopsis being typed): a chapter's prose is
 /// in its document already, and its save on the debounce stays where it is. The note's save
 /// is kept in `localStorage` in the same moment (`local_project::keep_until_stored`): an
-/// IndexedDB write issued here does not survive the page going.
+/// IndexedDB write issued here does not survive the page going. Every pane's.
 pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
-    flush_chapter_title(state, store);
     // A synopsis being typed is saved too; its field stays open for the author's return.
     super::scene_card::save_synopsis_now(state, store);
-    if let BookPane::NoteEditor(id) = state.active_pane.get() {
-        flush_note(state, id);
+    for pane in state.all_panes() {
+        flush_chapter_title(state, store, pane);
+        if let BookPane::NoteEditor(id) = pane.view.get() {
+            flush_note(state, pane, id);
+        }
     }
 }
 
-/// The chapter half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that
+/// The scene half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that
 /// `do_switch_chapter_inner` already applied to the very same save-on-leave write.
-fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
-    if let Some(h) = state.auto_save_timer_id.get() {
+pub(in crate::pages::book) fn flush_chapter(state: BookState, store: AppStore, pane: PaneState, chapter_id: String) {
+    if let Some(h) = pane.timer.get() {
         rinch_core::clear_timeout(h);
-        state.auto_save_timer_id.set(None);
+        pane.timer.set(None);
     }
     // Step 2.5, between "may this be written" and "write it": *can* it be written?
     // Sync alone carries the body, so with sync stalled this
     // would report a save that persisted nothing. Asked before `claim_write` so the
     // surface stays dirty — this is exactly the "a refused write never marks the
     // surface clean" rule the module header is about, applied to a new refusal.
-    if stall::veto_if_stalled(
-        crate::local_store::BodyKind::Chapter,
-        &state.chapter_handle.get(),
-        &state.bid_signal.get(),
-        state.save_status,
-    ) {
+    if stall::veto_if_stalled(pane.id, &pane.handle.get(), &state.bid_signal.get(), pane.save_status) {
         return;
     }
-    if !claim_write(state.loaded_chapter_id, state.chapter_dirty, &chapter_id) {
+    if !claim_write(pane.loaded, pane.dirty, &chapter_id) {
         return;
     }
     // The debounced count may not have fired for the last few edits; the list must
@@ -184,11 +201,11 @@ fn flush_chapter(state: BookState, store: AppStore, chapter_id: String) {
         store,
         &state.bid_signal.get(),
         &chapter_id,
-        crate::pages::editor_utils::editor_word_count(&state.chapter_handle.get()),
+        crate::pages::editor_utils::editor_word_count(&pane.handle.get()),
     );
     // Every edit is already in the body's own document on this device, which sync
     // carries: there is nothing else to send.
-    state.save_status.set("saved");
+    pane.save_status.set("saved");
 }
 
 /// The title and colour a note save writes: each only if it is not what the note was
@@ -209,32 +226,27 @@ fn heading_edits(
 /// straight through), so the timer path and the leave path cannot drift apart: there is
 /// one place that decides whether a note may be written, and one place that clears
 /// `note_dirty`.
-fn flush_note(state: BookState, note_id: String) {
-    if let Some(h) = state.note_save_timer_id.get() {
+pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note_id: String) {
+    if let Some(h) = pane.timer.get() {
         rinch_core::clear_timeout(h);
-        state.note_save_timer_id.set(None);
+        pane.timer.set(None);
     }
     // The note half of the same veto — see `flush_chapter`.
-    if stall::veto_if_stalled(
-        crate::local_store::BodyKind::Note,
-        &state.note_handle.get(),
-        &state.bid_signal.get(),
-        state.note_save_status,
-    ) {
+    if stall::veto_if_stalled(pane.id, &pane.handle.get(), &state.bid_signal.get(), pane.note_status) {
         return;
     }
-    if !claim_write(state.loaded_note_id, state.note_dirty, &note_id) {
+    if !claim_write(pane.loaded, pane.dirty, &note_id) {
         return;
     }
     let content =
-        crate::pages::editor_utils::editor_content_json(&state.note_handle.get()).unwrap_or_default();
+        crate::pages::editor_utils::editor_content_json(&pane.handle.get()).unwrap_or_default();
     let bid = state.bid_signal.get();
-    let title_val = state.note_editor_title.get();
-    let color_val = state.note_editor_color.get();
+    let title_val = pane.note_title.get();
+    let color_val = pane.note_color.get();
 
     // The title and colour go into the book's structure, and only those the author changed
-    // here: an unchanged field may be older than the note (`BookState::note_heading_saved`).
-    let heading_saved = state.note_heading_saved.get();
+    // here: an unchanged field may be older than the note (`PaneState::note_heading_saved`).
+    let heading_saved = pane.note_heading_saved.get();
     let (title_edit, color_edit) = heading_edits(&heading_saved, &title_val, color_val.as_deref());
     // What the note holds before this save, so a save made again later (below) writes
     // only what nobody has changed since.
@@ -260,8 +272,8 @@ fn flush_note(state: BookState, note_id: String) {
                     crate::local_project::QueuedNoteSave::new(title_edit, color_edit, was),
                 );
             }
-            state.note_heading_saved.set((title_val, color_val));
-            state.note_save_status.set("saved");
+            pane.note_heading_saved.set((title_val, color_val));
+            pane.note_status.set("saved");
         }
         // The project has not loaded here yet (`Structure::Waiting`, which lasts the
         // session): nothing failed and nothing could be written. The save is kept on
@@ -279,17 +291,17 @@ fn flush_note(state: BookState, note_id: String) {
                 &note_id,
                 crate::local_project::QueuedNoteSave::new(title_edit, color_edit, was),
             );
-            state.note_save_status.set("queued");
+            pane.note_status.set("queued");
         }
         // Refused: nothing written; stays dirty for the next save.
         NoteSave::Refused => {
-            state.note_dirty.set(true);
-            state.note_save_status.set("error");
+            pane.dirty.set(true);
+            pane.note_status.set("error");
         }
         // The text could not be given its body name: it is kept as a rescued copy, not
         // in the note, and the editor is held read-only. Nothing more to save here.
         NoteSave::Stranded => {
-            state.note_save_status.set("stranded");
+            pane.note_status.set("stranded");
         }
     }
 }

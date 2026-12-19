@@ -21,7 +21,7 @@ use plotweb_crdt::project::binder::NewNode;
 use crate::binder_model::{self, Area, BinderRow, Drop, NoDrop, Opens, Target, Zone};
 use crate::store::AppStore;
 
-use super::state::BookState;
+use super::state::{BookState, PaneState};
 use super::BookPane;
 
 /// The toast under the binder: what a move or delete did, with its Undo.
@@ -144,13 +144,14 @@ pub(super) fn delete_and_tell(state: BookState, store: AppStore, id: &str) {
         .unwrap_or_else(|| "Untitled".to_string());
     // Whatever is open from inside it is saved first (its pending text would otherwise
     // be written after its node is in the trash), then closed with it.
-    let leaving = open_inside(state, id);
-    if leaving {
-        super::flush::flush_pending_edits(state, store);
+    let leaving: Vec<_> = state.all_panes().into_iter().filter(|p| open_inside(state, *p, id)).collect();
+    for pane in &leaving {
+        super::flush::flush_surface(state, store, *pane);
     }
     if crate::local_project::binder_delete(&b, id) {
-        if leaving {
-            state.active_pane.set(BookPane::Chapters);
+        // Each pane that showed it goes back to the manuscript view (written out above).
+        for pane in leaving {
+            super::surface::set_view(state, store, pane, BookPane::Chapters);
         }
         toast(state, format!("{title} moved to the trash."), Some(Undo::Restore { id: id.to_string() }));
     }
@@ -163,34 +164,35 @@ fn restore_and_tell(state: BookState, id: &str) {
     }
 }
 
-/// Whether the open editor shows `id` or something under it.
-fn open_inside(state: BookState, id: &str) -> bool {
-    let open = match state.active_pane.get() {
-        BookPane::Editor(open) | BookPane::NoteEditor(open) => open,
-        _ => return false,
-    };
+/// Whether `pane`'s editor shows `id` or something under it.
+fn open_inside(state: BookState, pane: super::state::PaneState, id: &str) -> bool {
+    let Some(open) = pane.node() else { return false };
     open == id
         || crate::local_book::with_open_project(&bid(state), |p| p.tree().is_descendant(&open, id)).unwrap_or(false)
 }
 
 /// Open a row: the manuscript view, the chapter editor (a node with a role) or the note
 /// editor (none), decision 2.
+///
+/// In the focused pane (§3.2), through the openers, which flush it first and open nothing
+/// twice (§8).
 pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens) {
+    let pane = state.focused();
     state.binder_menu.set(None);
     // Opened from here, the editor's back arrow goes where it always did (a caller that
     // opens a scene from the timeline or a note sets its own return after, P8c).
-    state.scene_return.set(None);
+    pane.scene_return.set(None);
     match opens {
         Opens::Manuscript => {
-            super::flush::flush_pending_edits(state, store);
+            // Written out before the open manuscript changes under it (its fonts, §5.2).
+            super::flush::flush_surface(state, store, pane);
             // This manuscript's view (P9c, §5.1): it is the open one now.
             super::open_ms::open(state, store, id);
-            state.active_pane.set(BookPane::Chapters);
+            super::surface::set_view(state, store, pane, BookPane::Chapters);
             store.sidebar_open.set(false);
         }
         Opens::Chapter => {
-            super::flush::flush_pending_edits(state, store);
-            super::panes::chapters::do_switch_chapter(state, store, id);
+            super::panes::chapters::do_switch_chapter(state, store, pane, id);
             // Desktop: give the prose the keyboard once the chapter is opened.
             // Nothing else does, so typing straight after picking a chapter went
             // to the list row that was clicked and was dropped until the author
@@ -199,15 +201,15 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
             // soft keyboard on a phone just for opening a chapter.
             #[cfg(not(target_arch = "wasm32"))]
             rinch_core::set_timeout(0, move || {
-                if state.chapter_handle.is_alive() {
-                    state.chapter_handle.get().focus();
+                if state.live() {
+                    state.focused().handle.get().focus();
                 }
             });
         }
         Opens::Note => {
             store.sidebar_open.set(false);
-            state.note_return.set(BookPane::Chapters);
-            super::panes::notes::open_note_row(state, store, id.to_string());
+            pane.note_return.set(BookPane::Chapters);
+            super::panes::notes::open_note_row(state, store, pane, id.to_string());
         }
     }
 }
@@ -235,22 +237,24 @@ fn commit_rename(state: BookState, store: AppStore) {
     }
     let b = bid(state);
     crate::local_project::binder_rename(&b, &id, &title);
-    // The open editor's title follows, and a title typed there a moment ago, its save
-    // still waiting, is not written over this one.
-    match state.active_pane.get() {
-        BookPane::Editor(open) if open == id => {
-            if let Some(h) = state.chapter_title_save_timer_id.get() {
-                rinch_core::clear_timeout(h);
-                state.chapter_title_save_timer_id.set(None);
+    // The open editor's title follows (in whichever pane shows it), and a title typed
+    // there a moment ago, its save still waiting, is not written over this one.
+    for pane in state.all_panes() {
+        match pane.view.get() {
+            BookPane::Editor(open) if open == id => {
+                if let Some(h) = pane.title_timer.get() {
+                    rinch_core::clear_timeout(h);
+                    pane.title_timer.set(None);
+                }
+                pane.title_edit.set(None);
+                pane.title.set(title.clone());
             }
-            state.chapter_title_edit.set(None);
-            state.chapter_title.set(title);
+            BookPane::NoteEditor(open) if open == id => {
+                pane.note_title.set(title.clone());
+                pane.note_heading_saved.update(|saved| saved.0 = title.clone());
+            }
+            _ => {}
         }
-        BookPane::NoteEditor(open) if open == id => {
-            state.note_editor_title.set(title.clone());
-            state.note_heading_saved.update(|saved| saved.0 = title);
-        }
-        _ => {}
     }
     let _ = store;
 }
@@ -300,7 +304,8 @@ fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
     if row.area == Area::Trash {
         cls.push_str(" gone");
     }
-    let open = match state.active_pane.get() {
+    // What the focused pane shows (§3.1: the binder marks the focused pane's node).
+    let open = match state.focused().view.get() {
         BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
         // Only the open manuscript's row (P9c): the view shows that one alone.
         BookPane::Chapters => store_root(row).filter(|root| super::open_ms::is_open(state, store, root)),
@@ -1073,8 +1078,8 @@ pub(super) fn render_move_to(__scope: &mut RenderScope, state: BookState, store:
 
 /// The binder row of whatever the chapter editor has open, on a binder book (`None`
 /// while it is hidden under a folded row).
-fn open_row_now(state: BookState, store: AppStore) -> Option<BinderRow> {
-    let BookPane::Editor(id) = state.active_pane.get() else { return None };
+fn open_row_now(store: AppStore, pane: PaneState) -> Option<BinderRow> {
+    let id = pane.scene()?;
     store.binder.get()?.row(&id).cloned()
 }
 
@@ -1088,8 +1093,8 @@ enum Banner {
     BeyondStack(String),
 }
 
-fn banner_now(state: BookState, store: AppStore) -> Option<Banner> {
-    let BookPane::Editor(id) = state.active_pane.get() else { return None };
+fn banner_now(state: BookState, store: AppStore, pane: PaneState) -> Option<Banner> {
+    let id = pane.scene()?;
     store.binder.with(|b| b.is_some()).then_some(())?;
     let b = bid(state);
     if crate::local_project::body_to_open(&b, &id, crate::local_store::BodyKind::Chapter)
@@ -1107,7 +1112,7 @@ fn banner_now(state: BookState, store: AppStore) -> Option<Banner> {
         if !in_manuscript && !tree.is_deleted(&id) {
             return Some(Banner::Cut);
         }
-        let row = open_row_now(state, store)?;
+        let row = open_row_now(store, pane)?;
         row.beyond_stack.then(|| Banner::BeyondStack(row.role.unwrap_or_default()))
     })
     .flatten()
@@ -1120,8 +1125,8 @@ fn binder_model_manuscript(tree: &plotweb_common::tree::Tree, id: &str) -> bool 
 /// The banner above the chapter editor on a binder book: excluded (with **Include
 /// it**), cut to the notes, no text of its own yet (with **Add text**), or nested
 /// beyond the level stack (Q1's hint).
-pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
-    let shown = move |want: fn(&Banner) -> bool| banner_now(state, store).is_some_and(|b| want(&b));
+pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let shown = move |want: fn(&Banner) -> bool| banner_now(state, store, pane).is_some_and(|b| want(&b));
     rsx! {
         div { class: "binder-banners",
             div {
@@ -1132,7 +1137,7 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 span {
                     class: "binder-banner-act",
                     onclick: move || {
-                        if let BookPane::Editor(id) = state.active_pane.get() {
+                        if let Some(id) = pane.scene() {
                             crate::local_project::binder_set_excluded(&bid(state), &id, false);
                         }
                     },
@@ -1159,12 +1164,12 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 span {
                     class: "binder-banner-act",
                     onclick: move || {
-                        if let BookPane::Editor(id) = state.active_pane.get()
+                        if let Some(id) = pane.scene()
                             && crate::local_project::give_text(&bid(state), &id).is_some()
                         {
-                            // Reopen it: now it names a body, the editor takes text.
-                            state.active_pane.set(BookPane::Chapters);
-                            open_row(state, store, &id, Opens::Chapter);
+                            // Open it again, in its pane: now it names a body, the editor
+                            // takes text.
+                            super::surface::reopen(state, store, pane);
                         }
                     },
                     "Add text"
@@ -1175,7 +1180,7 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 id: "banner-beyond-stack",
                 style: {move || if shown(|b| matches!(b, Banner::BeyondStack(_))) { "" } else { "display:none;" }},
                 span {
-                    {move || match banner_now(state, store) {
+                    {move || match banner_now(state, store, pane) {
                         Some(Banner::BeyondStack(role)) => format!(
                             "This sits deeper than the level stack goes, so it took the role {role}. "
                         ),
@@ -1198,9 +1203,9 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
 
 /// The children of the open node, below the chapter editor (§1.4: a container opens
 /// its own body; what it contains is listed after it).
-pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
     let children = move || -> Vec<(String, String, Opens)> {
-        let BookPane::Editor(id) = state.active_pane.get() else { return Vec::new() };
+        let Some(id) = pane.scene() else { return Vec::new() };
         if store.binder.with(|b| b.is_none()) {
             return Vec::new();
         }

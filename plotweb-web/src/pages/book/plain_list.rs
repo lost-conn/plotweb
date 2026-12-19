@@ -354,7 +354,7 @@ fn nothing_listed(state: BookState, store: AppStore, what: &str) -> String {
 fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: PlainRow) -> NodeHandle {
     let PlainRow { id, title, depth, opens, excluded, .. } = row;
     let (data_id, open_id) = (id.clone(), id.clone());
-    let is_open = std::rc::Rc::new(move || match state.active_pane.get() {
+    let is_open = std::rc::Rc::new(move || match state.focused().view.get() {
         BookPane::Editor(open) | BookPane::NoteEditor(open) => open == open_id,
         _ => false,
     });
@@ -381,13 +381,13 @@ fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: P
 
 /// The main pane before anything is open, for a book without a binder: the notice, and
 /// the export.
-pub(super) fn render_pane(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+pub(super) fn render_pane(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: super::state::PaneState) -> NodeHandle {
     rsx! {
         div {
             class: "book-main-scroll",
             id: "plain-view",
             style: {move || {
-                let shown = matches!(state.active_pane.get(), BookPane::Chapters)
+                let shown = matches!(pane.view.get(), BookPane::Chapters)
                     && matches!(now(state, store), Opening::Plain(_));
                 if shown { "" } else { "display:none;" }
             }},
