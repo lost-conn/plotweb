@@ -2,6 +2,7 @@ import { test, expect, APIRequestContext, Browser, BrowserContext, Page, WebSock
 import {
   addChapter,
   createBook,
+  forkOnce,
   importChapters,
   openChapter,
   registerNewUser,
@@ -235,22 +236,29 @@ test("a copy this device kept aside for one account is listed for that account o
 }) => {
   test.setTimeout(150_000);
   const bob = await someoneElse(browser, baseURL!);
-  const { alice, salt, chapter } = await aliceWrites(page);
-  // The chapter has synced from here once.
-  await typeInEditor(page, " The server has this.");
-  const api = await apiAs(baseURL!, alice);
-  await expect.poll(() => chapterOnServer(api, salt, chapter), { timeout: 30_000 }).toContain("The server has this.");
-  await api.dispose();
-  // The server refuses this device's text once: the editor takes the server's copy and
-  // keeps its own aside.
-  let refused = 0;
-  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
-    if (route.request().method() !== "POST" || refused > 0) return route.continue();
-    refused += 1;
-    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+  // As `aliceWrites`, with "Twin" beside the chapter: it reads as the chapter does, with a
+  // history of its own (what a fork serves).
+  const alice = await registerNewUser(page, uniqueUser("alice"));
+  const salt = await createBook(page, "Salt");
+  const [chapter, twin] = await importChapters(page, salt, [
+    { title: "Only in Salt", paragraphs: [SALT_TEXT] },
+    { title: "Twin", paragraphs: [SALT_TEXT] },
+  ]);
+  // This chapter's exchanges only (not the twin's).
+  const exchanges: number[] = [];
+  page.on("response", (r) => {
+    if (r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST") exchanges.push(r.status());
   });
+  await page.reload();
+  await openChapter(page, "Only in Salt");
+  await expect(page.locator("#editor-main")).toContainText(SALT_TEXT);
+  // The chapter has synced from here once.
+  await expect.poll(() => exchanges, { timeout: 30_000 }).toContain(200);
+  // The server's copy forks from this device's once: the editor takes the server's copy
+  // and keeps its own aside.
+  const refused = await forkOnce(page, salt, chapter, twin);
   await typeInEditor(page, " Only on this device.");
-  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  await expect.poll(refused, { timeout: 30_000 }).toBe(1);
   const banner = page.getByText("never reached the server");
   await expect(banner).toBeVisible({ timeout: 10_000 });
   await page.unrouteAll({ behavior: "ignoreErrors" });
