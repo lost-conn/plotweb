@@ -7,6 +7,8 @@ import {
   registerNewUser,
   serverChapterId,
   typeInEditor,
+  forkOnce,
+  importChapters,
 } from "./helpers";
 
 /**
@@ -22,8 +24,12 @@ import {
  */
 
 /** A device: a fresh context with sync enabled before any script runs. */
-async function openDevice(browser: Browser, baseURL: string): Promise<Page> {
-  const context = await browser.newContext();
+async function openDevice(
+  browser: Browser,
+  baseURL: string,
+  options: { serviceWorkers?: "allow" | "block" } = {},
+): Promise<Page> {
+  const context = await browser.newContext(options);
   await context.addInitScript(() => {
     window.localStorage.setItem("plotweb_sync", "1");
   });
@@ -145,27 +151,31 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
  */
 test("body sync: a copy kept aside when the server's is taken is announced at once", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
-  const page = await openDevice(browser, baseURL!);
+  // Service workers blocked: the fork is staged with `page.route`, which does not see a
+  // worker's fetches.
+  const page = await openDevice(browser, baseURL!, { serviceWorkers: "block" });
   await registerNewUser(page);
   const bookId = await createBook(page, "Refused Novel");
-  await addChapter(page, "Chapter One");
-  const chapter = await serverChapterId(page, bookId, "Chapter One");
+  // "Twin" reads as "Chapter One" does, with a history of its own: what a fork serves.
+  const [chapter, twin] = await importChapters(page, bookId, [
+    { title: "Chapter One", paragraphs: ["The server has this."] },
+    { title: "Twin", paragraphs: ["The server has this."] },
+  ]);
+  await page.reload();
+  const exchanges: number[] = [];
+  page.on("response", (r) => {
+    if (r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST") exchanges.push(r.status());
+  });
   await openChapter(page, "Chapter One");
-  await typeInEditor(page, "The server has this.");
-  const onServer = async () =>
-    JSON.stringify(await (await page.request.get(`/api/books/${bookId}/chapters/${chapter}`)).json());
-  await expect.poll(onServer, { timeout: 30_000 }).toContain("The server has this.");
+  await expect(page.locator("#editor-main")).toContainText("The server has this.");
+  // Synced from here once.
+  await expect.poll(() => exchanges, { timeout: 30_000 }).toContain(200);
   const banner = page.getByText("never reached the server");
   await expect(banner).toHaveCount(0);
 
-  let refused = 0;
-  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
-    if (route.request().method() !== "POST" || refused > 0) return route.continue();
-    refused += 1;
-    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
-  });
+  const refused = await forkOnce(page, bookId, chapter, twin);
   await typeInEditor(page, " Only here.");
-  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  await expect.poll(refused, { timeout: 30_000 }).toBe(1);
   await expect(banner).toBeVisible({ timeout: 10_000 });
   await page.getByRole("button", { name: /View .*Chapter One/ }).click();
   await expect(page.getByText("Kept on this device")).toBeVisible();
@@ -239,6 +249,120 @@ test("body sync: a device that only opened a chapter keeps no copy of it", async
   );
   expect(keys.filter((k) => k.startsWith("_rescue/"))).toEqual([]);
   await expect(deviceB.getByText("never reached the server")).toHaveCount(0);
+
+  await deviceA.context().close();
+  await deviceB.context().close();
+});
+
+/**
+ * A device opening a chapter another device wrote seeds its editor from the server's text
+ * (REST) as a document of its own, which shares no history with the server's: its first
+ * exchange is refused (409) and the server's copy installed in its place. Whatever the
+ * author typed before that is carried onto the server's copy and sent, never moved aside.
+ *
+ * Seen intermittently in manuscripts-make.spec.ts: the second device typed while its first
+ * exchange was still on its way, the typing was kept only as a rescued copy ("This device
+ * kept a copy of work that never reached the server"), its unsent marker cleared, and the
+ * text never reached the server. Here the first exchange is held until B has typed.
+ */
+test("body sync: typing before the first exchange of a chapter another device wrote is sent", async ({ browser, baseURL }) => {
+  test.setTimeout(120_000);
+  const deviceA = await openDevice(browser, baseURL!);
+  const { username, password } = await registerNewUser(deviceA);
+  const bookId = await createBook(deviceA, "Early Typing Novel");
+  await addChapter(deviceA, "Chapter One");
+  const chapter = await serverChapterId(deviceA, bookId, "Chapter One");
+  await openChapter(deviceA, "Chapter One");
+  await typeInEditor(deviceA, "Written on device A.");
+  const onServer = async () =>
+    JSON.stringify(await (await deviceA.request.get(`/api/books/${bookId}/chapters/${chapter}`)).json());
+  await expect.poll(onServer, { timeout: 30_000 }).toContain("Written on device A.");
+
+  // No service worker: a page it controls fetches through it, out of `page.route`'s sight.
+  const deviceB = await openDevice(browser, baseURL!, { serviceWorkers: "block" });
+  await login(deviceB, username, password);
+  // Every body sync request for the chapter is held until B has typed: the first exchange
+  // (its adopt, then the refused exchange) cannot happen before the typing.
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  const held: string[] = [];
+  const statuses: string[] = [];
+  await deviceB.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
+    held.push(`${route.request().method()} ${new URL(route.request().url()).pathname}`);
+    await released;
+    await route.continue();
+  });
+  deviceB.on("response", (r) => {
+    if (r.url().includes(`/sync/chapter:${chapter}`)) statuses.push(`${r.request().method()} ${r.status()}`);
+  });
+  const consoleB: string[] = [];
+  deviceB.on("console", (m) => consoleB.push(`${m.type()}: ${m.text()}`));
+  const keys = async (): Promise<string[]> =>
+    deviceB.evaluate(
+      () =>
+        new Promise<string[]>((resolve, reject) => {
+          const open = indexedDB.open("plotweb");
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const all = open.result.transaction("docs").objectStore("docs").getAllKeys();
+            all.onsuccess = () => {
+              open.result.close();
+              resolve((all.result as IDBValidKey[]).map(String));
+            };
+            all.onerror = () => reject(all.error);
+          };
+        }),
+    );
+  try {
+    await deviceB.getByText("Early Typing Novel", { exact: true }).first().click();
+    await expect(deviceB).toHaveURL(/\/project\/[0-9a-f-]{36}/);
+    await openChapter(deviceB, "Chapter One");
+    await expect(deviceB.locator("#editor-main")).toContainText("Written on device A.");
+    await expect.poll(() => held.length, { timeout: 30_000 }).toBeGreaterThan(0);
+    await deviceB.locator("#editor-main [data-pm-editor]").click();
+    await deviceB.keyboard.press("Control+End");
+    await deviceB.keyboard.type(" Typed on B before its first exchange.");
+    // Stored on the device (per keystroke) before anything is let through.
+    await deviceB.waitForTimeout(1_500);
+    release();
+
+    // The typing reaches the server, and A, once and beside A's text.
+    await expect.poll(onServer, { timeout: 30_000 }).toContain("Typed on B before its first exchange.");
+    await expect(deviceA.locator("#editor-main")).toContainText("Typed on B before its first exchange.", {
+      timeout: 30_000,
+    });
+    const serverText = await onServer();
+    expect(serverText.match(/Written on device A\./g)?.length, serverText).toBe(1);
+    expect(serverText.match(/Typed on B before/g)?.length, serverText).toBe(1);
+    const shown = await deviceB.locator("#editor-main").innerText();
+    expect(shown.match(/Written on device A\./g)?.length, shown).toBe(1);
+    expect(shown.match(/Typed on B before/g)?.length, shown).toBe(1);
+    // It went the way the test is about: the first exchange was refused and the server's
+    // copy installed.
+    expect(statuses, statuses.join(", ")).toContain("POST 409");
+
+    // Nothing moved aside, nothing announced, and nothing left unsent.
+    await expect
+      .poll(async () => (await keys()).filter((k) => k === `_unsent/chapter:${chapter}`), { timeout: 30_000 })
+      .toEqual([]);
+    expect((await keys()).filter((k) => k.startsWith("_rescue/"))).toEqual([]);
+    await expect(deviceB.getByText("never reached the server")).toHaveCount(0);
+  } finally {
+    // What B ends up with, whichever way the run went.
+    const state = {
+      chapter,
+      shown: await deviceB.locator("#editor-main").innerText().catch(() => ""),
+      banner: await deviceB.getByText("never reached the server").count(),
+      unsentAndRescued: (await keys().catch(() => [])).filter((k) => k.startsWith("_unsent/") || k.startsWith("_rescue/")),
+      exchanges: statuses,
+      held,
+      console: consoleB.filter((l) => /local-first|sync /.test(l)),
+    };
+    await test.info().attach("device-b", { body: JSON.stringify(state, null, 2), contentType: "application/json" });
+    if (test.info().status !== test.info().expectedStatus || process.env.E2E_DEVICE_STATE) {
+      console.log(`device B: ${JSON.stringify(state, null, 2)}`);
+    }
+  }
 
   await deviceA.context().close();
   await deviceB.context().close();

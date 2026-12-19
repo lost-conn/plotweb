@@ -528,3 +528,31 @@ export async function openSettings(page: Page) {
   await expect(page).toHaveURL(/\/settings$/);
   await expect(page.getByRole("heading", { name: "Agent access" })).toBeVisible();
 }
+
+/**
+ * Fork `chapter` from this device's copy once, as a second device's history would (§D8):
+ * its next exchange is refused 409, and the canonical copy then fetched is `twin`'s (a
+ * chapter imported with the same text, so a document unrelated to this device's that reads
+ * the same), served under `chapter`'s own identity headers. Answers how many exchanges were
+ * refused. A 409 alone is not a fork: a copy that shares the server's history is never
+ * replaced, it just exchanges again.
+ */
+export async function forkOnce(page: Page, bookId: string, chapter: string, twin: string): Promise<() => number> {
+  const twinBytes = await (await page.request.get(`/api/books/${bookId}/sync/chapter:${twin}`)).body();
+  let refused = 0;
+  let served = 0;
+  await page.route(new RegExp(`/sync/chapter:${chapter}$`), async (route) => {
+    const method = route.request().method();
+    if (method === "POST" && refused === 0) {
+      refused += 1;
+      return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+    }
+    if (method === "GET" && refused === 1 && served === 0) {
+      served += 1;
+      const real = await route.fetch();
+      return route.fulfill({ status: 200, headers: real.headers(), body: twinBytes });
+    }
+    return route.continue();
+  });
+  return () => refused;
+}
