@@ -95,6 +95,31 @@ async function type(page: Page, text: string) {
   await returnChrome(page);
 }
 
+/**
+ * Type `text` into the open scene with nothing of it reaching the server, then `leave` it:
+ * it is in the stored copy's log, on this device only. Returns what lets the server answer.
+ *
+ * Resolves once the scene's delivery as a closed body has read the store and waits for the
+ * server, so that what reads the document next is the attach.
+ */
+async function typeUnsent(page: Page, doc: string, text: string, leave: (page: Page) => Promise<void>) {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => (open = r));
+  let asked = 0;
+  await page.route(new RegExp(`/sync/${doc}`), async (route) => {
+    asked++;
+    await opened;
+    await route.continue();
+  });
+  await type(page, text);
+  // The editor's own exchange, 1.5s after the last key; the delivery's comes as long after
+  // the scene is left.
+  await expect.poll(() => asked, { timeout: 15_000 }).toBe(1);
+  await leave(page);
+  await expect.poll(() => asked, { timeout: 15_000 }).toBe(2);
+  return open;
+}
+
 /** A project with the scenes Harbour and Cliff and the note Ines, Harbour synced. */
 async function project(page: Page) {
   await wrapStore(page);
@@ -130,22 +155,7 @@ for (const away of ["note", "scene"] as const) {
     test.setTimeout(120_000);
     const { doc, onServer } = await project(page);
 
-    // Nothing of the scene's reaches the server from here: its edits are on this device only.
-    let open!: () => void;
-    const opened = new Promise<void>((r) => (open = r));
-    let asked = 0;
-    await page.route(new RegExp(`/sync/${doc}`), async (route) => {
-      asked++;
-      await opened;
-      await route.continue();
-    });
-    await type(page, "Typed and unsent.");
-    await leave(page);
-    // Its delivery as a closed body has read the store and waits for the server: what reads
-    // the document next is the attach.
-    const before = asked;
-    await expect.poll(() => asked, { timeout: 15_000 }).toBeGreaterThanOrEqual(Math.max(before, 1));
-    await page.waitForTimeout(2_500);
+    const open = await typeUnsent(page, doc, "Typed and unsent.", leave);
 
     await hold(page, doc, IN_COMPACTION);
     await chapterRow(page, "Harbour").locator(".brow").click();
@@ -180,10 +190,10 @@ for (const away of ["note", "scene"] as const) {
     await expect(editor(page)).toContainText("Start. Synced. Typed during it.");
   });
 
-  test(`typing while a scene is attached is there on coming back from a ${away}`, async ({ page }) => {
+  test(`unsent typing and typing while a scene is attached are there on coming back from a ${away}`, async ({ page }) => {
     test.setTimeout(120_000);
     const { doc, onServer } = await project(page);
-    await leave(page);
+    const open = await typeUnsent(page, doc, "Typed and unsent.", leave);
 
     await hold(page, doc, IN_COMPACTION);
     await chapterRow(page, "Harbour").locator(".brow").click();
@@ -195,9 +205,10 @@ for (const away of ["note", "scene"] as const) {
     await expect(editor(page)).toContainText("Synced.");
     await release(page, doc);
 
-    await expect(editor(page)).toContainText("Start. Synced. Typed during it.");
+    await expect(editor(page)).toContainText("Start. Synced. Typed and unsent. Typed during it.");
     await type(page, "And after.");
-    await expect.poll(onServer, { timeout: 20_000 }).toContain("Typed during it. And after.");
+    open();
+    await expect.poll(onServer, { timeout: 60_000 }).toContain("Typed and unsent. Typed during it. And after.");
   });
 }
 

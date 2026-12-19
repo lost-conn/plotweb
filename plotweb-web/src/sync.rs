@@ -598,9 +598,10 @@ pub fn register_body(doc_id: &str, book_id: &str) {
 /// isn't polled forever, and see that what it holds unsent is sent.
 ///
 /// Run whenever an editor surface is bound again or released (`local_store`), not when the
-/// next body registers: what comes after a scene may register none (a node with no text,
-/// one whose text cannot start a session, a tool), and an entry left behind claims that an
-/// editor carries the body ([`deliver_body`]).
+/// next body registers: what comes after a scene may register none (a node with no text, one
+/// whose text cannot start a session), and an entry left behind claims that an editor
+/// carries the body ([`deliver_body`]). A pane showing a tool keeps its editor bound, and the
+/// body is open still.
 pub(crate) fn drop_closed_bodies() {
     let closed: Vec<Entry> = ENGINE.with(|e| {
         let mut engine = e.borrow_mut();
