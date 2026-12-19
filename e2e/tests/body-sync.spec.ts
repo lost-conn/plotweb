@@ -7,6 +7,8 @@ import {
   registerNewUser,
   serverChapterId,
   typeInEditor,
+  forkOnce,
+  importChapters,
 } from "./helpers";
 
 /**
@@ -149,27 +151,31 @@ test("body sync: the sweep reaches chapters this device never opened", async ({ 
  */
 test("body sync: a copy kept aside when the server's is taken is announced at once", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
-  const page = await openDevice(browser, baseURL!);
+  // Service workers blocked: the fork is staged with `page.route`, which does not see a
+  // worker's fetches.
+  const page = await openDevice(browser, baseURL!, { serviceWorkers: "block" });
   await registerNewUser(page);
   const bookId = await createBook(page, "Refused Novel");
-  await addChapter(page, "Chapter One");
-  const chapter = await serverChapterId(page, bookId, "Chapter One");
+  // "Twin" reads as "Chapter One" does, with a history of its own: what a fork serves.
+  const [chapter, twin] = await importChapters(page, bookId, [
+    { title: "Chapter One", paragraphs: ["The server has this."] },
+    { title: "Twin", paragraphs: ["The server has this."] },
+  ]);
+  await page.reload();
+  const exchanges: number[] = [];
+  page.on("response", (r) => {
+    if (r.url().endsWith(`/sync/chapter:${chapter}`) && r.request().method() === "POST") exchanges.push(r.status());
+  });
   await openChapter(page, "Chapter One");
-  await typeInEditor(page, "The server has this.");
-  const onServer = async () =>
-    JSON.stringify(await (await page.request.get(`/api/books/${bookId}/chapters/${chapter}`)).json());
-  await expect.poll(onServer, { timeout: 30_000 }).toContain("The server has this.");
+  await expect(page.locator("#editor-main")).toContainText("The server has this.");
+  // Synced from here once.
+  await expect.poll(() => exchanges, { timeout: 30_000 }).toContain(200);
   const banner = page.getByText("never reached the server");
   await expect(banner).toHaveCount(0);
 
-  let refused = 0;
-  await page.route(new RegExp(`/sync/chapter:${chapter}`), async (route) => {
-    if (route.request().method() !== "POST" || refused > 0) return route.continue();
-    refused += 1;
-    return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
-  });
+  const refused = await forkOnce(page, bookId, chapter, twin);
   await typeInEditor(page, " Only here.");
-  await expect.poll(() => refused, { timeout: 30_000 }).toBe(1);
+  await expect.poll(refused, { timeout: 30_000 }).toBe(1);
   await expect(banner).toBeVisible({ timeout: 10_000 });
   await page.getByRole("button", { name: /View .*Chapter One/ }).click();
   await expect(page.getByText("Kept on this device")).toBeVisible();
