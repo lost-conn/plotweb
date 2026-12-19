@@ -13,7 +13,7 @@ use crate::store::{AppStore, Route};
 /// 5 unscaled z-indexes, with tokens and literals mixed inside single rules. Nothing
 /// consumes these yet; adopting them is the work of the page passes that follow, so this
 /// block is deliberately inert and must not change a single pixel on its own.
-const DESIGN_TOKENS: &str = r#"
+pub(crate) const DESIGN_TOKENS: &str = r#"
 :root {
   /* ── Type ──
      Six sizes, each with a job. Previously 11/12/13px all did "small secondary
@@ -138,7 +138,7 @@ fn warm_overrides(dark: bool) -> String {
 }
 
 /// CSS for the app shell layout.
-const APP_SHELL_CSS: &str = r#"
+pub(crate) const APP_SHELL_CSS: &str = r#"
 /* A page component mounts inside an unstyled fragment host between the route
    wrapper and its own root. Give that host the wrapper's full height so a page
    root's `height: 100%` resolves against what the banners left over. */

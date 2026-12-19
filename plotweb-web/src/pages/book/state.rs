@@ -53,7 +53,7 @@ pub(super) struct SpellMenu {
 /// whether or not spellcheck is switched on — the switch lives in the plugin's
 /// shared state (see `crate::spell::plugin`), so flipping it costs a repaint
 /// rather than the author's undo stack.
-fn spellchecked_editor() -> EditorHandle {
+pub(super) fn spellchecked_editor() -> EditorHandle {
     let handle = crate::rinch_backend::create_editor();
     crate::spell::plugin::register(&handle);
     // The find panel's highlighter, registered here for exactly the same reason

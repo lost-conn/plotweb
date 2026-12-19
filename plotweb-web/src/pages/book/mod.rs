@@ -30,6 +30,10 @@ mod open_ms;
 pub(crate) use open_ms::query as manuscript_query;
 pub(crate) mod notes_filter;
 mod panes;
+// The P10a nine-editor typing-latency harness (`docs/phase-p10-panes.md`, "P10a results").
+// Only in a build with `--features perf-harness`; a normal build has no such module.
+#[cfg(feature = "perf-harness")]
+pub(crate) mod perf_panes;
 mod plain_list;
 mod scene_card;
 mod scene_nav;

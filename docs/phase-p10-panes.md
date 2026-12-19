@@ -1,0 +1,1573 @@
+# Phase P, slice P10: panes (design pass)
+
+Status: **design agreed** (2026-12-18): the author accepted every recommendation in §16
+except Q3, where he chose **(c) never twice**: a scene, note or tool already open in a pane
+is never opened a second time; every way of opening it focuses the pane that has it (§8).
+Written before any code, on `main` at 235d75f (P9 complete). It covers what the book page
+is today and why one pane is baked into it, the layout model and where it is kept, focus
+and follow mode, stacking, edge-drop splits and presets, narrow screens, keeping work safe
+when a pane closes or changes, the one-document-one-pane rule, nine live editors, desktop
+and web, accessibility, the sub-PRs, the risks, what is deferred, and the author's
+decisions (§16).
+Background: `docs/phase-p-projects.md` (decision 4 of 2026-12-09, the P10 row, "Spikes",
+"Biggest risks"), `design/06-projects-mockup.html` (the Workspace and Phone views, the
+"Panes" design note and its script), `docs/phase-p7-binder.md` (decision 2: the editor by
+role, and the merged editor), `docs/phase-p8-scene-card.md` (Q8: follow mode waits for
+P10) and `docs/phase-p9-manuscripts.md` (§5: the open manuscript).
+
+**Fixed before this pass.** Panes are free splits capped at **3 columns × 3 panes per
+column**, modelled as a **column list, not a binary split tree**. At a full grid at 1440px
+the binder becomes a sheet once three columns are open (decision 4). The P10 row's four
+parts: (a) 1–3 columns plus follow mode, (b) stacking in a column, (c) edge-drop splits and
+presets, (d) narrow-screen tabs. The layout is **per device**: it never enters the project
+document.
+
+**In one paragraph.** Today the book page shows one thing at a time. That is not a CSS
+fact but a deep one: there is exactly one chapter editor and one note editor, each a
+single `EditorHandle` in a page-wide signal; the device's store binds one document per
+editor *kind*; sync keeps one open body per kind registered; and the flush that saves the
+last seconds of typing asks "which pane is active?" and finds one answer. P10 turns each of
+those "one" into "one per pane", behind the same guards that the v17 hotfix and PR #62
+put in after real text was lost, and only then draws columns, stacks, drops and tabs on top.
+A document is never open in two panes (Q3 = (c)), so "one per pane" never becomes "two on
+one document": each body still has exactly one editor, one session and one stored writer,
+as today. None of the three spikes the plan asked for has been run; Q3 retires the first,
+the second is P10b's design, and the third (nine editors) runs first, before anything
+visible ships. The server and the project document do not change: P10 is a client slice
+from end to end.
+
+The running example is P9's *The Salt Road* project: the author writes *Dawn at the
+marker stones* (Ch. 1, sc. 1) in the left column, with *Ines Varga* (the scene's POV) and
+the Timeline stacked in a right column, and *Tidewater*'s *Low water* in a middle column.
+
+---
+
+## 1. What exists today
+
+### 1.1 The book page: one main pane
+
+- **`BookPane`** (`plotweb-web/src/pages/book/mod.rs:48-63`) is a single enum: the
+  manuscript view (`Chapters`), `Editor(id)`, `NoteEditor(id)`, `Typography`,
+  `BetaReaders`, `Timeline`, `History`, `Calendar`. **`BookState.active_pane`**
+  (`state.rs:80`) holds the one that is showing.
+- Every pane is **mounted all the time and hidden by CSS** (`mod.rs:1433-1495`: "Editor
+  pane (CSS toggle, always in DOM — preserves undo history)", `panes/editor.rs:347`,
+  `:481`; the timeline at `panes/notes.rs:211`). Switching panes only flips `display`.
+  Since ffa7cbd the timeline's layouts are memos that idle while hidden
+  (`panes/timeline.rs:81`).
+- **`BookState`** (`state.rs:78-421`) is about 150 page-wide signals in one `Copy` struct:
+  editor state, find, beta, history, binder, the scene card (`card`, `:303`), return
+  targets for Back (`calendar_return` `:297`, `note_return` `:300`, `timeline_back`
+  `:331`, `scene_return` `:334`), and so on. Almost every field assumes one pane.
+- The sidebar (`mod.rs:1294`) is the binder (P7c, the only sidebar since P7d), 276px wide
+  (`css.rs:1719`), with the tools strip at its foot (Timeline, Typography, New manuscript,
+  Beta readers, History, Preview, Theme, All projects, Sign out). At ≤768px it is a
+  bottom sheet at 72% height, opened from the mobile topbar (`css.rs:1925-1957`).
+- The open manuscript and the binder's row highlight follow the one open node
+  (`binder.rs:166` `open_inside`; `open_ms.rs:122` `fonts_root` reads `active_pane`).
+- The editor font CSS is page-wide and keyed by **element ids**: `#editor-main` and
+  `#note-editor-main` (`mod.rs:1203-1255`, `editor_utils.rs:509-630`), and
+  `scroll_to_text_in_editor` finds the prose by `#editor-main` (`panes/editor.rs:51`,
+  `:61`, `:261`). The ids are on `panes/editor.rs:601` and `panes/note_editor.rs:978`.
+
+### 1.2 Two editor surfaces, everywhere
+
+There are exactly two prose surfaces, the **chapter editor** and the **note editor**
+(P7 decision 2 picks between them by role), and the number two is written into four
+layers:
+
+| Layer | What is per kind | Where |
+|---|---|---|
+| Page | `chapter_handle`, `note_handle` (made once per page, `spellchecked_editor()`), `loaded_chapter_id` / `loaded_note_id`, `chapter_dirty` / `note_dirty`, `auto_save_timer_id` / `note_save_timer_id`, `chapter_title_edit` | `state.rs:56`, `:88-129`, `:192`, `:257`, `:464-465` |
+| Edit hooks | one `on_change` per handle, gated on `active_pane` being that kind | `mod.rs:735`, `:1156` |
+| Device store | the document each surface is bound to (`ACTIVE_CHAPTER_BODY` / `ACTIVE_NOTE_BODY`), its session (`CHAPTER_SESSION` / `NOTE_SESSION`), its seed-time stall | `local_store.rs:846-851`, `:914-919`, `:1098-1101`; `claim_surface` `:855`, `surface_holds` `:892`, `hold_read_only` `:873`, `release_surfaces` `:884` |
+| Sync | the open-body set is "whatever the two surfaces hold" | `local_store.rs:1374` `with_body_session`, `:2665` `open_body_ids`, `:2674` `body_is_open`; `sync.rs:197` `still_open` |
+
+`local_store`'s own tests pin the shape: "the latest attach owns the surface", "chapter and
+note surfaces do not supersede each other" (`local_store.rs:2921-2951`). `store.open_body`
+(`store.rs:34`), the comparison base for a rescued copy, is one value too.
+
+### 1.3 The flush path
+
+`flush.rs` is the result of two incidents:
+
+- **PR #62** (ca6389e) stopped the chapter editor losing its last 3s from exits that did
+  not save, and stopped leaked listeners and timers touching a dead page.
+- **9d1311c** found the note editor losing its last 800ms from **thirteen** exits (the
+  sidebar, opening a chapter, a rail link, signing out, the dashboard…), because the exits
+  named the chapter editor. The fix: one `flush_pending_edits` that dispatches on the
+  active pane (`flush.rs:133-141`), so "exits no longer name an editor".
+
+Its four rules (`flush.rs:21-37`) are the contract every exit relies on: cancel the
+pending timer; write only if the model holds *this* document (`loaded_* == id`); write
+only if it was edited (`*_dirty`); clear the dirty flag only once the write is issued
+(`claim_write`, `flush.rs:60-74`, with host tests at `:303-393`). The chapter half adds
+the sync-stall veto (`flush.rs:160-192`), the note half the project writes of title,
+colour and links (`flush.rs:212-295`), and `flush_on_hide` (`flush.rs:149`) handles
+`pagehide` / `visibilitychange` (`mod.rs:664-684`).
+
+`flush_pending_edits` is called from **31 places**, and `active_pane` is set from 20 and
+read from 53 (grep over `plotweb-web/src`). Every one of them means "the" pane.
+
+The **v17 hotfix** (`docs/sync-engine-design.md:475-489`) added two invariants for
+anything that touches an editor asynchronously: **never load into an editor that still
+holds another document's session** (`editor_utils::detach_before_load`,
+`editor_utils.rs:40`), and **re-check the binding after every await** (`claim_surface` /
+`surface_holds`). Both defects were invisible natively, because the desktop store's
+futures resolve on first poll.
+
+### 1.4 Sync per open document
+
+- `register_body` (`sync.rs:577-604`) registers the body an editor just attached and drops
+  every body entry that is no longer open: "Only one body syncs at a time per surface".
+- The engine is keyed by **document id** (`sync.rs`'s `ENGINE`), so a document is
+  registered once however many editors hold it; but the live session it merges into is
+  found by `with_body_session`, which returns the first surface holding it.
+- An open body polls every 20s (`POLL_INTERVAL_MS`, `sync.rs:56`) and is nudged 1.5s after
+  an edit (`:54`); closed ones are caught by the book's heads sweep every 60s
+  (`SWEEP_INTERVAL_MS`, `:762`).
+- A local edit is stored delta by delta through the session's `OutboundSink`
+  (`local_store.rs:695-720`), under the generation the session last published.
+
+### 1.5 What follows the open manuscript (P9c)
+
+`open_ms.rs` (`docs/phase-p9-manuscripts.md` §5.4): `BookState.manuscript` (`state.rs:170`)
+is set by opening a manuscript row, a scene anywhere (`do_switch_chapter` calls
+`open_ms::follow`, `panes/chapters.rs:118`) or a timeline band, and remembered per
+project per device (`plotweb_open_ms/{book}`, `open_ms.rs:146-190`). The manuscript view,
+Import, Export, Preview, Beta readers, Typography, History, the sidebar total and Find's
+"This manuscript" follow it; a note leaves it alone. The editor's fonts are those of the
+manuscript the open scene is in (`fonts_root`, `open_ms.rs:122`).
+
+### 1.6 The page token, rinch and the desktop build
+
+- **The page token** (`open_page.rs`): each opening of a project page gets a number; every
+  late callback starts with `state.live()` (`state.rs:444`: the token, and
+  `active_pane.is_alive()` as the scope canary). Panes add a second question: *is this
+  pane still showing what the callback was started for?*
+- **rinch**: a reactive child `{move || node}` renders as text, so node swaps must be
+  `if`/`match` blocks (memory note); `onclick` fires on **pointerdown** (touch defers to
+  pointerup inside scroll containers, rinch PR #104), so clickable rows must stay siblings
+  of drag sources, as the binder's are. rinch mounts **any number of editors**: its
+  registry keys each `EditorHandle` by container node id per document
+  (`rinch/crates/rinch-editor-view/src/registry.rs`). Native drag and drop works for the
+  binder (P7c desktop smoke, `docs/phase-p7-binder.md:1147`).
+- **Desktop**: `web_sys::window()` panics natively and building a `Closure` aborts even
+  behind a guard, so browser code goes through `platform::` and `web_only!`; native keys
+  go through `rinch_core::on_app_key` (`mod.rs:697`).
+
+### 1.7 Per-device storage today
+
+Two patterns, both per device and never in the project:
+- **`localStorage` on web, the local store on desktop**, read at page open: the open
+  manuscript (`open_ms.rs:151-190`, key `plotweb_open_ms/{book}`, synchronous on web so the
+  page opens right the first time).
+- **The local store on both**, versioned keys: the chrome-fade switch
+  (`chrome_settings.rs:18`, `chrome/v1/fade`) and the spellcheck switch.
+
+Neither is per account (`open_ms` says so: two accounts on one device share where a
+project reopens).
+
+### 1.8 The merged editor
+
+P7 decision 2 (`docs/phase-p7-binder.md:616-619`): a node with a role opens in the
+manuscript editor, a role-less note in the note editor, and "a **merged editor** is
+planned as its own slice after P7 (not in P7); P7 must not entrench the split further
+than it is today." P8 built the scene card as its own component so the merged editor can
+take it over (`docs/phase-p8-scene-card.md:65-67`); P9 deferred it again
+(`docs/phase-p9-manuscripts.md:768`). It has no design yet. What it means in practice:
+**one editor surface** that opens any node, with the chapter editor's tools (feedback rail,
+scene card, find) when the node has a role and the note editor's (sigils, facets, time,
+calendar) when it has none; one debounce, one flush arm, one session slot.
+
+It matters to P10 because every pane must host an editor. With two kinds, each pane
+carries two handles (eighteen at a full grid) and every per-pane table in §7 has two arms.
+Q1 decided where it goes: its plumbing is merged in P10b (Q1 = (b)).
+
+### 1.9 The spikes: none has been run
+
+`docs/phase-p-projects.md` ("Spikes") listed three, to run "in parallel with P1–P4":
+
+1. **Two editors on one document.** Exit: 1,000 random interleaved edits converge on web
+   and native with nothing lost. Fallback: the second pane is a live read-only view.
+2. **Per-pane flush.** The flush path and editor surfaces become a registry keyed by
+   surface. Exit: closing, replacing or retargeting a pane inside the 3s debounce loses
+   nothing, on every exit path.
+3. **Nine live editors.** Exit: with 9 × 5k-word scenes, typing in the focused pane stays
+   under 16 ms (native) / 25 ms (web) at p95. Otherwise unfocused panes drop to a read view.
+
+**No result exists.** The git log has spikes only from phase 0 (`6dadc2a`, `d2f8a82`,
+`3eae484`, recorded in `docs/offline-first-rinch-plan.md` §"Spike ① – ③"); no doc, commit,
+test or memory note records a pane spike, a typing-latency measurement or a two-handle
+test in PlotWeb. What exists that bears on them:
+
+- **For 1:** rinch's CRDT layer converges many peers under random edits
+  (`rinch-editor-collab/tests/it/fuzz.rs:1116-1208`, up to six peers × 500 rounds) and two
+  `EditorHandle`s converge through `start_collaboration_host` / `_guest` /
+  `collab_receive` (`rinch-editor-view/src/handle/collaboration.rs:43`, `:79`, `:125`;
+  tests in `handle/tests/collab/convergence.rs`), including a **read-only guest** that keeps
+  receiving (`handle/tests/collab/read_only.rs:39`). That is the editor half. PlotWeb's
+  half was never tried: one stored document written by two sessions (each `OutboundSink`
+  records only its own handle's edits, `local_store.rs:713`), one generation re-pointed by
+  `republish_body`, one sync registration merging into one of two sessions.
+  **Retired by Q3 = (c)**: a document is never open in two panes (§8), so none of these
+  questions arises and spike 1 is not run.
+- **For 2:** the four-rule `claim_write` and its tests (`flush.rs:303-393`) and the e2e
+  exit specs (`notes-flush-on-exit`, `chapter-body-crosstalk`, `no-save-without-edit`,
+  `editor-title-switch`) cover one surface per kind; nothing covers a surface that is
+  closed or retargeted.
+- **For 3:** nothing. No perf harness exists for typing; rinch MCP has `perf_stats` for
+  the native window.
+
+So the design treats spikes 2 and 3 as open. **P10a runs spike 3 before anything else**;
+spike 2 is P10b's design (§7), and its exit is P10b's test list (§13). Spike 1 is retired
+by Q3 = (c). The design below is written for the outcome the plan hopes for, and §9 says
+what changes if spike 3 fails (Q8: unfocused panes become read views).
+
+### 1.10 What that adds up to
+
+Panes are mostly not a layout problem. Of the work, the visible grid is the smaller part;
+the larger is turning "the chapter editor" and "the note editor" into "the editor in pane
+*n*" in the page state, the device store, sync and the flush, without reopening the
+holes PR #62, 9d1311c and the v17 hotfix closed. That is why P10b (surfaces) ships with
+one pane on screen and changes nothing the author can see.
+
+---
+
+## 2. The model
+
+### 2.1 The layout record
+
+```rust
+/// One device's layout of one project (`plotweb-web/src/panes_model.rs`, pure, host-tested).
+pub struct Layout {
+    /// 1..=3 columns, left to right.
+    pub columns: Vec<Column>,
+    /// The focused pane. Always names a pane in `columns`.
+    pub focus: PaneId,
+    /// The pane the author last wrote a scene in: what follow panes follow (§3.3).
+    pub source: Option<PaneId>,
+}
+pub struct Column {
+    /// Share of the stage width (0.0–1.0; the columns sum to 1). Drawn as a definite
+    /// pixel width resolved from the stage on resize, never an `fr` track (§4.1).
+    pub width: f32,
+    /// 1..=3 panes, top to bottom.
+    pub panes: Vec<Pane>,
+}
+pub struct Pane {
+    /// Stable for the life of the pane; never reused within a layout.
+    pub id: PaneId, // u32
+    /// Share of the column height (the panes of a column sum to 1). Drawn in pixels,
+    /// as `width` is (§4.2).
+    pub height: f32,
+    pub view: View,
+    pub follow: Option<Follow>,
+}
+```
+
+This is the mockup's `columns: [{ width, panes: [{ node, height, follow? }] }]` with a
+stable pane id and a focus. Every operation is a pure function on it
+(`open(layout, view, how)`, `split_right(layout, pane)`, `split_down`, `close`,
+`focus_move(dir)`, `apply_preset`, `retarget_follow`, `back`, `resize`), and the caps are
+enforced there: `split_right` refuses a fourth column, `split_down` a fourth pane in a
+column, `close` never removes the last pane (it empties it, §3.2). The grid in §4 and the
+tabs in §6 are two drawings of the same record.
+
+**One invariant above the caps (Q3 = (c)): no view appears twice.** Every operation that
+puts a view in a pane first asks `Layout::find(view)`; if a pane already shows it, the
+operation **focuses that pane and changes nothing else** (`Opened::Focused(pane)` rather
+than `Opened::Placed(pane)`). `Empty` is the only view that may repeat. §8 lists every path.
+
+### 2.2 What a pane can show
+
+```rust
+pub enum View {
+    /// A node's text, opened by P7 decision 2: a node with a role in scene mode, one
+    /// without in note mode. The mode is decided when the pane opens it, never by a move.
+    Node(NodeId),
+    /// A manuscript's view (outline, cards, stack, numbering): today's `BookPane::Chapters`.
+    Manuscript(NodeId),
+    Timeline,
+    Calendar,
+    History(Option<NodeId>),     // the manuscript; None = the one §3.4 says
+    Typography(Option<NodeId>),
+    BetaReaders(Option<NodeId>),
+    /// Nothing yet: "Open something from the binder" and the last few things opened.
+    Empty,
+}
+```
+
+`BookPane` becomes `View` (one variant each, plus `Empty`; `Editor` and `NoteEditor` fold
+into `Node`, the mode being the open rule's answer). A `Node` that is a manuscript root
+is normalised to `Manuscript(root)`, as a click on a root row shows its view today, so the
+two spellings can never sit in two panes. Two views are the same when their variant and
+target are equal: `History(The Salt Road)` and `History(Tidewater)` may both be open, two
+`Timeline`s may not (`None` is resolved to the manuscript §3.4 names before comparing). **Preview** stays a route
+of its own (Q10). **Find** stays a floating overlay; it searches the focused pane's text
+("This chapter") or the manuscripts (§3.4). The **feedback rail** belongs to the focused
+pane while it shows a scene (mockup: "The feedback rail belongs to the focused manuscript
+pane").
+
+### 2.3 Where it is kept, and its format
+
+- **Per device, per project** (Q6): web `localStorage["plotweb_panes/{book}"]`, desktop the
+  same key in the local store, read when the page opens exactly as `open_ms::restore`
+  does (`open_ms.rs:151`): synchronously on web so a three-column layout does not flash
+  as one pane first. Written on every layout change, debounced 500ms, and at `pagehide`.
+- **Format**: JSON, versioned inside the value:
+  `{"v":1,"focus":3,"source":1,"columns":[{"w":0.5,"panes":[{"id":1,"h":1,"view":{"node":"…"}}]},…]}`.
+  Each view is a one-key object (`{"node":id}`, `{"manuscript":id}`, `"timeline"`,
+  `{"history":id|null}`…), follow is `{"follow":"pov"|"setting"|"when"}`. A reader
+  ignores unknown keys; a value with a higher `v` than it knows, or one that does not
+  parse, is **set aside, never written over** (kept as `plotweb_panes/{book}.unread`) and
+  the page opens with one pane, so an older build on the same desktop (a downgrade) never
+  destroys a newer build's layout.
+- **Not synced, not per account.** A desktop's nine panes do not follow the author to the
+  phone (decided). Two accounts on one device share a project's layout, as they share its
+  open manuscript; nothing in it is private (node ids of a project the other account
+  cannot open simply fail to open, below).
+- **Two tabs** of one project each hold their own layout in memory; the last to change it
+  writes the key. A tab never re-reads the key while open.
+
+### 2.4 Repair on load
+
+Every load runs `Layout::repair(binder)` before drawing anything: columns and panes over
+the caps are dropped from the end; widths and heights are renormalised; a pane whose
+node is gone (deleted on another device, in another project's layout copied by hand) or
+whose manuscript is no longer live shows `Empty` with one line ("*Low water* is in the
+trash." / "That is no longer in this project."), never an error; a `focus` or `source`
+naming no pane falls back to the first pane; a view stored in two panes (a hand-edited or
+corrupt value) is kept in the first in reading order and the others show `Empty`. A layout
+naming nothing at all is today's page: one pane with the open manuscript's view. Repair is
+pure and host-tested.
+
+### 2.5 What is not in it
+
+Scroll positions and caret positions (each pane keeps its own while open; reopening the
+project starts at the top, as today), the feedback rail's state, Find's state, collapse
+state (synced in the project, unchanged), and anything typed.
+
+---
+
+## 3. Focus and follow
+
+### 3.1 Focus
+
+One pane is focused. It gets the keyboard, the teal top line, full opacity and its
+editor's toolbar; the others dim slightly (mockup `.pane:not(.on) .pb{opacity:.82}`) and
+show their prose without a toolbar. A pointer press anywhere in a pane focuses it, before
+the press does anything else (the mockup's `mousedown`). While the author types, the chrome
+fades as today (`editor_writing`, `state.rs:124`): the binder, the tools rail and every
+pane header; the other panes' prose stays as it is.
+
+Focus is per page; it is not an exit. Moving focus flushes nothing: every pane keeps its
+own pending save (§7), so the debounce of the pane just left runs to its end and saves
+as if the author were still there.
+
+### 3.2 Opening things: replace, beside, split
+
+Every row below first applies §2.1's invariant: **if some pane already shows what is being
+opened, that pane is focused and nothing else changes** (no split, no replace, no Back
+entry). The pane flashes its teal line once so the eye finds it, and on tabs or stops it
+becomes the selected one. §8 goes through every path.
+
+| Gesture | Opens (when nothing shows it yet) | Notes |
+|---|---|---|
+| Click a binder row, a card, a search hit, an outline entry | **In the focused pane** (replaces what it shows) | Today's behaviour, per pane; the pane's own Back returns |
+| **Shift**-click (Cmd/Ctrl too) | In a new pane **to the right** of the focused one | Mockup |
+| **Alt**-click | In a new pane **below** the focused one | Mockup |
+| A link or chip in the text: POV, setting, cast, Appears in, "Notes here", a note's `@`/`$` link | **Beside**: the follow pane, else a split right, else below, else the least recently focused other pane | Mockup's `open(…,"beside")`; the toast says when a pane was reused |
+| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4) | Today: replaces the one pane |
+| A pane header's split buttons | A new **empty** pane right of / below that pane, focused, listing the last few things opened that no pane shows | The mockup split copied the view; Q3 = (c) rules that out |
+| Close (×) | Closes the pane (§7); the last pane is emptied, not removed | |
+
+A pane remembers where it came from: **Back** is per pane (`note_return`, `scene_return`,
+`timeline_back`, `calendar_return` become one small stack on the pane, not page-wide
+fields), so the note opened from a scene's POV chip in the right column returns there, not
+to whatever the left column shows. Back **skips** entries another pane shows now (they are
+on screen already) and goes to the first one that is not; with none left, Back is hidden.
+When the grid is full, "beside" reuses a pane and says
+"All nine panes are in use, so it opened in *Ines Varga*'s pane." (mockup wording).
+
+### 3.3 Follow mode
+
+A follow pane shows something **derived from the scene the author is writing**, and
+changes when that scene changes. As decided (Q2 = (a)):
+
+- **The source** is the pane the author last focused while it showed a scene
+  (`Layout.source`). Focusing a follow pane, a note or the timeline does not change it, so
+  clicking into *Ines Varga* to read does not make *Ines Varga* the thing being followed.
+- **What a pane can follow** is one field of the source scene's card (P8): **POV** (the
+  POV note), **Setting** (the setting note), or, for a timeline pane, **When** (the
+  timeline scrolled to the scene's time, the scene's tick highlighted, P8c's
+  `timeline_back` mechanism). Set from the pane's ⋯ menu: Follow ▸ POV / Setting / When /
+  Off. Several panes may follow, each its own field (POV above, Timeline at When below).
+- **Badge**: a follow pane's header says what it follows and from where: "Following POV of
+  *Dawn at the marker stones*". With nine panes this is how the author tells a follow pane
+  from one that stays put (mockup).
+- **When the field is empty** (the scene has no POV) the pane keeps what it showed, and the
+  badge says "*Crossing* has no POV", with **+ POV** opening the source's card field.
+- **Typing in a follow pane pins it.** The first edit turns following off for that pane
+  (badge gone, a one-line toast "Stopped following: you're editing *Ines Varga*. Follow
+  again from ⋯"). A pane is therefore never retargeted under text the author is typing,
+  which removes the most dangerous new exit (§7.4) rather than only guarding it.
+- **When the target is already open in another pane** (the author opened *Ines Varga* in
+  the left column, and the scene's POV is *Ines Varga*), the follow pane **does not open a
+  second copy**: it keeps what it showed, and its badge says "POV *Ines Varga* is open in
+  the left column", a click on which focuses that pane. When that pane later shows
+  something else or closes, the follow pane takes the target up at the next change of
+  source or at once (it re-checks whenever the layout changes).
+- **Opening beside prefers the follow pane** (mockup): a chip click lands there and turns
+  following off for it (it now shows what the author asked for), unless another pane
+  already shows the target, which is then focused instead.
+- Follow writes nothing to the project and nothing to the server.
+
+### 3.4 The open manuscript, with panes
+
+P9c's single open manuscript (`BookState.manuscript`) becomes **the manuscript of the
+focused pane**: a scene's manuscript, a manuscript view's root, a manuscript-specific tool
+pane's manuscript; a note, the timeline or the calendar leave it as it was. Everything
+§5.2 of P9 lists follows it as now: the binder highlight of the manuscript header, the
+sidebar total, Preview, New beta link, the Typography and History a tool button opens,
+Find's "This manuscript", Import and Export. A tool pane, once open, keeps the manuscript
+it was opened for (P9c's `typography_of` rule, generalised: History of *Tidewater* stays
+*Tidewater*'s when the focus moves to *The Salt Road*), and says which in its header.
+`plotweb_open_ms/{book}` keeps working, and is still what a project with one pane opens
+into.
+
+Fonts become **per pane**: each pane shows its text in its own manuscript's typography
+(`open_ms::fonts_root` asked per pane), so *The Salt Road* and *Tidewater* can sit side by
+side in their own faces. The font CSS moves from `#editor-main` / `#note-editor-main`
+(page-wide ids) to a per-pane scope (`[data-pane="3"] .editor-content …`), generated per
+distinct manuscript in view.
+
+The binder highlights **every** row that some pane shows (focused pane's row strong, the
+others faint), so the author can see what is open where, and so a click on a faint row
+(which focuses its pane, §8) does what the highlight suggests.
+
+---
+
+## 4. Columns and stacking
+
+### 4.1 Columns (P10 row, part a)
+
+- 1–3 columns. Split right inserts a column after the pane's own and gives the new one
+  half of that column's width; the new pane is `Empty` (or what was being opened into it,
+  §3.2). Closing a column gives its width to its left neighbour
+  (the right one if it was first).
+- **Resize**: a 6px handle between columns (pointer drag, a double-click resets to equal),
+  clamped so no column is narrower than `PANE_MIN_PX` (400px, tuned on real screens in
+  P10c). Widths are shares of the stage, so a window resize keeps proportions.
+- **Panes are drawn at definite pixel sizes** (P10a, §17.3): each column's width is
+  resolved from the stage's width and the record's shares **on every resize** (the window,
+  the binder sheet opening or closing, a column handle) and written as pixels; **never
+  `fr` or content-sized tracks** (`1fr`, `minmax(0, 1fr)`, `auto`, `min-content`, a flex
+  share left to the layout engine). The shares stay in the record; only the drawing is in
+  pixels. With `minmax(0, 1fr)` columns rinch re-measures every paragraph of the edited
+  pane on about 40% of keystrokes, 22 ms at p95 on the desktop against a 16 ms budget,
+  and nothing on the web shows it. The resize source and the flex variant: §10. This
+  holds until rinch's fix (§15) lands and a P10 desktop check (§13) shows `fr` tracks
+  cheap.
+- **The binder** (decision 4): it stays the 276px sidebar while the columns fit beside it
+  (`276 + columns × 400 ≤ width`) and **becomes a sheet once three columns are open**
+  (at 1440px three columns get 480px each). As a sheet it slides over the panes from the
+  left, opened by the binder button at the top of a 44px **tools rail** that takes the
+  sidebar's place and keeps the tools strip's icons (Timeline, Typography, Beta readers,
+  History, Preview, Theme, All projects, Sign out); a row opened from the sheet closes it,
+  as the phone sheet does now. Ctrl+B (Cmd+B) toggles it. With two columns at a width where
+  they no longer fit beside it (`< 1076px`) the binder is a sheet too.
+- **Grid or tabs**: at 1000px and wider the layout is drawn as columns whenever every
+  column gets at least `PANE_MIN_PX`; otherwise (narrower windows, three columns under
+  1200px) it is drawn as **tabs** (§6). The layout itself never changes with the window:
+  widening it again brings the columns back.
+
+### 4.2 Stacking (part b)
+
+- 1–3 panes per column. Split down inserts below and halves the pane's height. Close gives
+  the height to the pane above (below if it was the top one).
+- Heights follow §4.1's rule: definite pixel sizes resolved from the column's height and
+  the record's shares on every resize, never `fr` or content-sized rows.
+- A 6px handle between stacked panes resizes them, with a minimum of 120px.
+- **A short pane folds**: under 260px tall, the scene card collapses to its one-line
+  summary (mockup), the editor toolbar shows only when focused, and the pane header
+  shrinks to one 28px line.
+- Stacking costs height, not measure (mockup); it is the cheap way to keep reference
+  material beside the writing, so presets lean on it (§5.4).
+
+### 4.3 The pane header
+
+One strip per pane, replacing today's editor topbar row where it would duplicate it:
+crumb (*The Salt Road* › Ch. 1 › *Dawn at the marker stones*, or the tool's name and
+manuscript), the save state dot, the follow badge, and on hover or focus the buttons
+**Split right**, **Split down** (hidden at the cap), **⋯** (Follow ▸, Open in new pane ▸,
+Close others) and **Close**. The editable title stays in the editor (it is the node's
+title, not the pane's). With one pane on screen the strip is not drawn at all and the page
+looks exactly as today.
+
+---
+
+## 5. Edge-drop splits, shortcuts and presets (part c)
+
+### 5.1 Drop targets
+
+A row dragged over a pane shows one of three targets (mockup `zone()`):
+
+- **Right edge** (the pane's right 30%): split right and open there; offered only while
+  there are fewer than three columns.
+- **Bottom edge** (bottom 30%): split down and open there; only while the column has
+  fewer than three panes.
+- **Anywhere else**: open in this pane (replace).
+
+The right edge wins where the two overlap. At a cap the edge simply is not offered (the
+pane highlights as "replace"). **A row some pane already shows** offers no targets at all:
+while it is dragged, that pane is outlined ("Open here") and the others stay plain, and a
+drop anywhere on the stage focuses it (Q3 = (c)). Drops use rinch's drag events, the same
+mechanism as the binder's drop rows (P7c), which works natively.
+
+### 5.2 From where
+
+- **Binder rows** (every row: scenes, notes, manuscripts, trash rows open read-only as
+  today). The drag that moves a row within the binder is the same drag: over the binder it
+  moves, over a pane it opens. Nothing is moved by dropping on a pane.
+- **Cards** in the manuscript view and **ticks** on the timeline.
+- **Pane headers**: dragging a header onto another pane's edge moves that pane there
+  (deferred to a later slice if P10e runs long, §15; close and reopen does the same).
+- **Not** text links inside prose (a drag inside the editor selects text).
+
+### 5.3 Keyboard and menu equivalents
+
+Every drop has a non-drag path (the binder's "Move to…" rule, P7):
+
+- Row ⋯ menu: **Open in new pane ▸ Right / Below**, and **Open beside**.
+- **Ctrl+Alt+←↑→↓** moves focus between panes (mockup); **Ctrl+Alt+Shift+→ / ↓** splits
+  the focused pane right / down; **Ctrl+Alt+W** closes the focused pane; **Ctrl+Alt+F**
+  toggles follow (POV) on it; **Ctrl+B** toggles the binder sheet. Native through
+  `rinch_core::on_app_key` (`mod.rs:697`), web through the page's `keydown` listener, as
+  Ctrl+S and Ctrl+F are now.
+- Shift-/Alt-click (§3.2) work on every row and card.
+
+### 5.4 Presets
+
+A layout control in the pane bar (mockup `seg`), a row of small grid icons. Four, as
+decided (Q5 = (a)):
+
+| Preset | Shape | Fills |
+|---|---|---|
+| **Single** | `[1]` | The focused pane |
+| **Side by side** | `[1,1]` | Focused pane · a POV follow pane |
+| **Writing + notes** | `[1,2]` | Focused pane · POV follow pane over a Timeline following When |
+| **Three columns** | `[1,1,1]` | Focused pane · POV follow · Timeline at When |
+
+Applying a preset **keeps every pane it can** in reading order (column by column, top to
+bottom), fills new places with the list above **skipping anything a kept pane already
+shows** (the next item on the list, else `Empty`: a POV follow pane whose POV is already
+open in a kept pane starts with its badge pointing there, §3.3), and closes the rest
+through §7's close (nothing pending is lost; a pane holding unsaved text is flushed like
+any close). The
+mockup's `[1,3]`, `[2,2]` and `[3,3,3]` stay reachable by splitting.
+
+### 5.5 A full grid
+
+At nine panes the split buttons and edges disappear; "beside" reuses the follow pane, then
+the least recently focused other pane, and says so (§3.2).
+
+---
+
+## 6. Narrow screens (part d)
+
+### 6.1 Breakpoints
+
+| Width | Drawn as | Binder |
+|---|---|---|
+| ≥ 1000px, columns fit (§4.1) | Columns and stacks | Sidebar, or sheet at three columns / when they do not fit |
+| 769–999px, or columns do not fit | **Tabs**: one pane at a time, a tab strip at the top in reading order | Sidebar if it fits beside one 400px pane, else sheet |
+| ≤ 768px (phone) | **Stops**: one pane at a time, a switcher along the bottom (Q7) | The bottom sheet, as today |
+
+The thresholds are those of the mockup (`@media (max-width:1000px)` tabs) and today's phone
+sheet (`css.rs:1925`). The layout record is the same at every width; only the drawing
+changes, so rotating a tablet or narrowing a window never loses a pane.
+
+### 6.2 Tabs
+
+A tab per pane, column by column, top to bottom (mockup `renderPanes`): the node's title
+(or the tool's name), the follow badge as a small dot, a close ×. The focused pane is the
+selected tab. Splits from a tab add a tab after it; the tab strip scrolls sideways past the
+width. A follow pane retargets while its tab is not selected and shows the new content when
+selected.
+
+### 6.3 The phone
+
+As decided (Q7 = (a), the mockup's Phone view): each pane is a **stop** on a bottom
+switcher; the switcher scrolls once there are more than four; a tap switches. The binder
+stays the bottom sheet opened from the topbar's menu button (P7c), opening over whichever
+stop is in front. A tap on a POV chip jumps to the stop showing it (or opens it beside, as
+§3.2). The switcher **hides while the author types** (the soft keyboard is up and
+`editor_writing` is set) and comes back with the chrome. On a phone the default is one
+stop; splitting is only "Open beside" (a new stop), never right/below, and the layout is
+the phone's own (per device). Long-press in the switcher closes a stop.
+
+### 6.4 The binder sheet rule, in one place
+
+The binder is a sheet when (a) the width is ≤ 768px, or (b) three columns are open, or
+(c) `276 + columns_drawn × 400 > width`. Otherwise it is the sidebar. One pure function
+(`panes_model::binder_is_sheet(width, layout)`), host-tested, used by both the drawing and
+the e2e phone/desktop specs.
+
+---
+
+## 7. Closing, replacing and retargeting without losing work
+
+### 7.1 Surfaces: the registry (spike 2's design)
+
+Every editor becomes a **surface**, keyed by a `SurfaceId` = the pane's id:
+
+```rust
+/// One per pane that can show text (`pages/book/surface.rs`).
+pub struct Surface {
+    pub pane: PaneId,
+    pub handle: EditorHandle,              // made once per pane, reused as today's are
+    pub loaded: Signal<Option<String>>,    // node id whose text the model holds (was loaded_*_id)
+    pub dirty: Signal<bool>,               // (was chapter_dirty / note_dirty)
+    pub timer: Signal<Option<TimeoutHandle>>,
+    pub mode: Signal<Mode>,                // Scene or Note: decision 2, fixed at open
+    pub title_edit: Signal<Option<TitleEdit>>,
+    pub synopsis: …, pub sigils: …, pub back: Signal<Vec<View>>,
+}
+```
+
+- **Page state splits in two.** `BookState` keeps what is truly per page (book id, page
+  token, binder, beta, find, the layout, the focused pane); a `PaneState` holds what each
+  pane needs (its surface, its view, its scroll, its Back stack, its scene card). Every
+  `active_pane.get()` (53 reads) becomes either "the focused pane" (tools, Find, the
+  open manuscript) or "this pane" (a pane's own render and callbacks). Each read is decided
+  explicitly in P10b's diff, and named in its description.
+- **The device store** keys surfaces by `SurfaceId`, not by `BodyKind`:
+  `ACTIVE_*_BODY` → `BOUND: HashMap<SurfaceId, doc_id>`; `*_SESSION` → `SESSIONS:
+  HashMap<SurfaceId, BodySession>`, one per surface exactly as today's one per kind;
+  `claim_surface(surface, doc)`, `surface_holds(surface, doc)`, `hold_read_only(surface,
+  …)`, `release_surfaces()` (every surface), `open_body_ids()` (every bound document). The
+  BodyKind still travels with the attach (a note's naming rules need it), but it no longer
+  picks a slot. Because a document is never in two panes (§8), `BOUND` is one-to-one:
+  **`claim_surface` refuses a document another surface holds** (a debug assertion, and in
+  release it logs and binds nothing, so the pane shows the text read-only rather than open
+  a second writer). `with_body_session(doc)` still finds at most one session, so nothing
+  that calls it changes.
+- **Sync** asks `local_store::body_is_open(doc)` as now, which now means "some surface
+  shows it"; `register_body` drops only bodies no surface shows. Each open body is
+  registered once, by its one surface, as today: **two panes never share a body
+  registration**, and an open body's merges go into its one session.
+- **`store.open_body`** (`store.rs:34`, the rescue comparison base) becomes a map by
+  document id, one entry per open body.
+
+### 7.2 Per-pane flush
+
+`flush_pending_edits(state, store)` becomes two functions:
+
+- `flush_surface(pane)`: today's arm for that pane's mode, with `claim_write(loaded,
+  dirty, target)` on **that pane's** signals, the stall veto, the word count, the note's
+  project writes, `flush_chapter_title` and `flush_synopsis` for that pane. Unchanged rules,
+  one pane.
+- `flush_all(state, store)`: `flush_surface` for every pane, for the exits that leave the
+  page or the account (dashboard, sign-out, account switch, `pagehide`/hidden, a
+  history restore, the duplicate and import flows that flush "what is open" today).
+
+**The rule for exits changes from "flush the active pane" to "flush the pane that is
+changing".** An exit that changes what a pane shows calls `flush_surface(that pane)` before
+it changes `view`; an exit that leaves the page calls `flush_all`. There is exactly one
+function that changes a pane's view, `panes::set_view(state, pane, view)`, and it flushes
+first; every opener (§3.2) goes through it. That is the property that keeps the 31
+call sites from regressing: they stop naming a pane at all, as 9d1311c made them stop
+naming an editor.
+
+Debounce timers capture `(pane, node)` and fire only if that pane still holds that node
+(`loaded == node`), exactly as the chapter timer checks `captured_cid` today
+(`mod.rs:546-560`); a pane closed before its timer fires was flushed by the close, and its
+timer was cancelled with it.
+
+### 7.3 Crosstalk invariants, per pane
+
+The v17 hotfix's two rules hold per surface:
+
+1. **Never load into a handle that holds another document's session**: `set_view`
+   detaches the pane's handle (`detach_before_load`) before anything is loaded, and only
+   that pane's.
+2. **Re-check after every await**: every attach continuation checks
+   `surface_holds(pane, doc)` *and* that the pane still exists (a closed pane's id is never
+   reused, §2.1), then `state.live()`.
+
+And three new ones:
+
+3. **A pane is never retargeted under typing.** Follow retargets only clean panes;
+   typing pins (§3.3). A retarget that meets a dirty pane anyway (a race) flushes it first
+   through `set_view`.
+4. **A closed pane's handle is destroyed only after its flush.** `close` = `flush_surface`,
+   detach, release the binding, drop the handle; never the reverse.
+5. **One document, one surface** (Q3 = (c), §8). Enforced twice: by the layout
+   (`Layout::find` before every placement) and by the device store (`claim_surface`
+   refuses a document bound elsewhere). The second catches what the first cannot see: two
+   nodes that name one body document (which `check_push` refuses, but an old or damaged
+   project could hold), and a binding left over by a callback that raced a close.
+
+### 7.4 Every exit
+
+| Exit | Before | After P10 |
+|---|---|---|
+| Open something in a pane (row, card, chip, search hit, Back) | `flush_pending_edits` (active) | `set_view` → `flush_surface(pane)` |
+| Open something another pane already shows | — (new) | nothing: that pane is focused, no pane changes (§8) |
+| Close a pane | — (new) | `flush_surface(pane)`, then destroy (§7.3 rule 4) |
+| A preset that drops or replaces panes | — (new) | `flush_surface` for each pane it changes |
+| Follow retarget | — (new) | only clean panes; else pinned, never retargeted |
+| Focus another pane | — | nothing (each pane's timer runs to its end) |
+| The node shown is deleted or moved elsewhere (this device or another) | editor stays with a banner (P7 §6) | per pane, unchanged |
+| Tab or stop switch (narrow screens) | — | nothing (every pane stays mounted, §9) |
+| Dashboard, sign-out, account switch, another project | `flush_pending_edits` | `flush_all` |
+| `pagehide` / hidden | `flush_on_hide` | `flush_on_hide` for every pane |
+| Role change of the open node (editor mode would change) | flush, reopen | per pane, unchanged |
+| History restore, duplicate, import | flush the open one | `flush_all` |
+
+---
+
+## 8. One document, one pane
+
+**Decided (Q3 = (c)): never twice.** A scene, a note, a manuscript view or a tool that
+some pane already shows is never opened a second time. Every way of opening it **focuses
+the pane that has it**, flashes that pane's teal line once, and changes nothing else: no
+split, no replace, no Back entry, no flush (focus is not an exit, §3.1). On tabs and stops
+that pane's tab or stop is selected. The rule lives in one place, `Layout::open` (§2.1),
+which `panes::set_view` calls for every opener, and is backed by the device store's
+one-to-one binding (§7.3 rule 5).
+
+### 8.1 Every path
+
+| Path | When the target is already open in pane *P* |
+|---|---|
+| Click a binder row, a manuscript-view card, an outline entry, a search hit, an Appears-in entry, a timeline tick, a "Notes here" item | Focus *P*. The focused pane keeps what it shows |
+| Shift-click / Alt-click (split right / below) | Focus *P*; no split is made |
+| A chip or link opening "beside" (POV, setting, cast, `@`/`$` links) | Focus *P*; the follow pane is not touched and keeps following |
+| Edge drop (§5.1) | No drop targets are offered; *P* is outlined while dragging; the drop focuses *P* |
+| A pane header's Split right / Split down | Never a question: the new pane opens `Empty` (§3.2), with a list of recent things no pane shows |
+| A preset (§5.4) | Kept panes stay as they are; new places skip what a kept pane shows, taking the next fill or `Empty` |
+| Follow mode retargeting onto a document *P* shows | The follow pane keeps what it shows; its badge says "POV *Ines Varga* is open in the left column" (click: focus *P*); it takes the target up once *P* no longer shows it (§3.3) |
+| Back (per pane) | Entries another pane shows are skipped; Back goes to the first that is not, else is hidden (§3.2) |
+| A tool button (Timeline, Calendar, History, Typography, Beta readers) | Focus the pane showing that tool for that manuscript; `History(Tidewater)` beside `History(The Salt Road)` is allowed (different views, §2.2) |
+| History: previewing a version of a scene open in *P* | Allowed: the preview is the version's text, read-only, not the live document. A **restore** writes through the server as today; *P*'s open session receives the change through sync |
+| Find: a hit in a scene open in *P* | Focus *P* and select the hit there ("This chapter" is the focused pane's scene) |
+| Find: **Replace all** | For each scene in scope: replaced through the editor of the pane that shows it, if one does; otherwise opened in the focused pane as today. Never loaded into a second editor |
+| A feedback item ("go to quote") | Focus *P* and scroll to the quote there |
+| A new manuscript or draft opening (P9d `open_when_live`, P9e) | Focus the pane showing its view if one does; else as a click |
+| The structure arriving late, a role change (`mod.rs:307` reopen) | Same pane, same document: not an "open" for this rule |
+| A stored layout naming one view twice | Repair keeps the first (§2.4) |
+
+### 8.2 What the rule makes unnecessary
+
+- **Spike 1** (two editors on one document): not run.
+- **The per-document hub**, a second session on one document, and `start_collaboration_guest`
+  between two local handles: none exists. Each open body has **one editor, one session,
+  one `OutboundSink`, one storage generation**, exactly as today, so the question of two
+  sinks writing one stored document under one generation (`republish_body` re-pointing
+  both) does not arise.
+- **Shared body registrations**: two panes never hold one body, so sync's one-registration-
+  per-document engine and `with_body_session`'s "the surface holding it" stay true as
+  written (§7.1).
+- **Per-pane undo across panes**, Replace all through a hub, and the read-only mirror
+  fallback: not needed.
+- **Two note panes saving one note's title and colour**: cannot happen.
+
+### 8.3 The proof that no path opens a second editor
+
+Kept from P10b on, in every slice:
+- **host, property test** (`panes_model`): random sequences of every layout operation
+  (`open` with each placement, split, close, preset, follow retarget with random card
+  fields and random other panes, back, resize, repair of random stored values) never leave
+  two panes with the same non-`Empty` view, and an `open` of a shown view returns
+  `Focused(P)` with the layout unchanged but for `focus`;
+- **host** (`local_store`): `claim_surface` refuses a document bound to another surface,
+  and a refused claim binds nothing;
+- **e2e `panes-once.spec.ts`** (P10c, extended in P10d–P10f): with a scene and its POV
+  note open, every path of §8.1 is tried against them; after each the page holds exactly
+  one editor per document (each pane's editor carries `data-doc`), and the expected pane is
+  focused. Run at desktop width, as tabs and as phone stops.
+
+---
+
+## 9. Performance with nine editors
+
+What must stay cheap is **a keystroke in the focused pane**. The budget is the plan's:
+p95 under 16 ms natively and 25 ms on the web, measured from the key event to the next
+painted frame, with nine panes each showing a 5,000-word scene. (As P10a measured it,
+§17.1: to the main-thread frame complete on the web, to the frame's present submitted on
+the desktop; a display's vsync can add a frame after either, §17.7.)
+
+What P10 does to keep it there, before any measurement:
+
+- **One editor per pane, mounted only for text views.** Today every view is mounted and
+  hidden (§1.1). With panes, a pane mounts its current view only; its editor handle is kept
+  (not mounted) while it shows a tool, so its undo history survives as it does now. Nine
+  panes are nine editors at most, not eighteen (Q1) and not nine copies of every view.
+- **Per-pane effects, not page-wide ones.** The effects that today repaint both editors on
+  any binder or dictionary change (`mod.rs:383-406`: spell words, user words, the switch)
+  and re-read the open node (`mod.rs:307-372`) become per pane and read only that pane's
+  node, so a structure write costs nine cheap checks, not nine redraws.
+- **Spellcheck runs on visible text only** in unfocused panes, and only after a change to
+  that pane's document.
+- **Sync**: only the focused pane's document polls at 20s; the others rely on the edit
+  nudge and the book's 60s heads sweep (`sync.rs:56`, `:762`). Nine open documents would
+  otherwise be 27 polls a minute.
+- **The timeline** keeps idling while not visible (ffa7cbd); in a narrow tab layout only
+  the selected tab is laid out.
+- **Tabs and stops keep panes mounted but hidden**, so switching is instant and nothing is
+  flushed; an unselected tab costs memory, not frame time.
+
+**Spike 3 measures, P10a, both platforms** *(the plan as written before the spike;
+superseded by what was run, §17.1: the harness is committed behind a feature, timing is
+the keydown's timestamp to the end of the main-thread frame on the web and injection to
+present-submitted in process on the desktop, not `performance.now()` or rinch MCP, and
+each run types 1,200 characters)*: a throwaway build (not merged) mounts nine
+`spellchecked_editor()` handles, each attached through `local_store` to its own stored
+5k-word scene (nine different documents, as Q3 = (c) guarantees), in a 3×3 grid on a test
+route like phase 0's `/editor-spike`; a scripted typist types 2,000 characters in the focused pane at 10/s while
+another device's edits arrive in two of the others. Web: Playwright, `performance.now()` in
+the editor's `on_change` to the next `requestAnimationFrame`, p50/p95/max reported. Native:
+rinch MCP `perf_stats` over the same run. Also measured: memory with nine documents, page
+open time with nine panes, and one, three and six panes for the curve.
+
+**If it fails**, unfocused panes become **read views** (Q8): the scene's text drawn as
+static HTML from the document (the reader's renderer, no editor), updated when the document
+changes, turned into the live editor when the pane is focused (a click focuses and places
+the caret where it was clicked). The budget is then re-measured with one live editor and
+eight read views. A middle step, if the curve says so: the three most recently focused
+panes stay live.
+
+**Measured (P10a, §17):** nine live editors fit on both platforms in the harness (web p95
+6.3 ms, desktop 6.9 ms), so no read views, provided the real page confirms it at P10c
+(§17, "What the verdict rests on"); on the desktop only with panes sized in pixels
+(§4.1), because rinch's grid re-measures a whole editor per keystroke inside
+`minmax(0, 1fr)` tracks (p95 22 ms). The rinch fix is a follow-up for the rinch fork
+(§15).
+
+---
+
+## 10. Desktop and web
+
+- **Shared code**: the model (`panes_model.rs`), repair, the binder-sheet rule and every
+  layout operation are pure and host-tested; the drawing is rsx with `if`/`match` for node
+  swaps (never `{move || node}`).
+- **Keys**: native `on_app_key`, web `keydown` (§5.3), both calling the same functions.
+- **Storage**: localStorage on web, the local store natively (§2.3), behind one module
+  (`panes_store.rs`), with `web_only!` around every browser API and no
+  `web_sys::window()` in shared code.
+- **Resize handles** use rinch pointer events (`ondragmove`, as the timeline ghost does),
+  no DOM `mousemove`; the window size natively comes from rinch's click context
+  (`mod.rs:1271-1286` uses it for the reveal zone).
+- **Pane sizes are pixels** (§4.1, §4.2): definite pixel sizes resolved from the stage on
+  resize, never `fr` or content-sized tracks; the shares stay in the record. The stage's
+  size comes from:
+  - **desktop**: there is no native resize event, so watch the **stage element's
+    `bounds_signal()`** in an effect, as the reader re-cuts its pages
+    (`reader.rs:2093-2105`: it refreshes after every layout, so a window resize and the
+    binder sheet opening both reach it). `rinch::window::window_size()` (reactive, as the
+    timeline reads it, `timeline.rs:1252`) sees only the window, not the binder, so it is
+    not enough alone. `get_click_context().viewport_width` is read only inside an event
+    and cannot drive a resize.
+  - **web**: a `ResizeObserver` on the stage (window `resize` alone misses the binder
+    sheet).
+  - The stage's own size must not depend on the panes' (it is `flex: 1; min-width: 0;
+    overflow: hidden` in the workspace), or the pixels feed back into what they are
+    resolved from. A resize is drawn one frame late at the old sizes; that is accepted.
+  - **Grid or flex**: the evidence (§17.3) is a CSS grid with pixel tracks. If P10c draws
+    columns as a flex row instead, each pane needs `flex: none` with its pixel width **and**
+    `min-width: 0` or a non-`visible` `overflow`, or taffy's flexbox asks the pane for its
+    content's minimum size (`compute/flexbox.rs`, `resolved_minimum_main_size`), the same
+    kind of question that costs the re-measure. That variant is not measured: re-run the
+    desktop check below on it before relying on it.
+- **Drops** use rinch's drag events, proven natively for the binder (P7c).
+- **Desktop smoke** every slice: rinch MCP opens three columns, splits, drops a row on an
+  edge, types in two panes, closes one inside the debounce, restarts the app and finds the
+  layout and the text.
+- **Not on desktop in P10**: a pane in its own window (rinch can hold two windows, but the
+  page state is one per window today), §15.
+
+---
+
+## 11. Accessibility
+
+- Each pane is a `region` landmark labelled by its crumb ("*Dawn at the marker stones*,
+  pane 1 of 3"); the focused pane has `aria-current="true"`.
+- Every pointer action has a key or menu path (§5.3); the edge drop's is the row menu's
+  **Open in new pane**.
+- Focus moves (Ctrl+Alt+arrows) put the keyboard in the pane's editor, or its first
+  control for a tool view; the focus ring is the teal top line plus a 2px outline when
+  focus arrived by keyboard.
+- Narrow screens: the tab strip is a `tablist` with `tab`s and arrow-key movement; the
+  phone switcher is the same, labelled "Panes".
+- Changes the author did not make in view (a follow pane retargeted, a pane reused when
+  the grid is full, a pinned follow pane) are announced through the existing toast, which
+  becomes `aria-live="polite"`.
+- Dimmed unfocused panes keep text contrast at WCAG AA (the dim is on chrome, not prose,
+  in dark mode); `prefers-reduced-motion` turns the sheet slide and the split animation
+  into instant changes.
+
+---
+
+## 12. Server, schema and rollout
+
+- **Server**: nothing. No route, no field, no project change; the layout never leaves the
+  device.
+- **Schema**: `CLIENT_SCHEMA` stays 6. A P10 build writes exactly the project and body
+  operations a P9 build writes; an older device on the same project sees nothing different.
+- **Rollout** (Q9): P10c–P10e ship behind a **per-device switch**, Settings → This device →
+  "Split panes", off by default; with it off the page is today's page (one pane, no split
+  controls). P10f turns it on by default (the switch stays, so a device can turn it off).
+  With one pane, every slice is byte-for-byte today's page, so the existing e2e suite is
+  the parity proof.
+- Releases: P10a nothing; P10b can go out alone (it changes no behaviour and is the
+  riskiest refactor, so it should meet real use before the grid is built on it); P10c–P10f
+  can go out together. Desktop: cut a desktop release after P10f.
+
+---
+
+## 13. Slicing
+
+Each slice is one PR and deploys on its own. Tests as P7–P9 ran them: `cargo test` for the
+host crates, `plotweb-web`'s host tests, at low priority (`nice -n 19 ionice -c3`, one
+heavy run at a time); e2e in the default mode (and `npm run test:flips` where a slice
+touches what a mode changes); phone widths 390 and 360; a desktop smoke through rinch MCP
+for every slice with UI.
+
+**P10a: the nine-editor spike (nothing merged but results).** Spike 3 only, on a branch:
+§9's measurement, web and native, with the curve at one, three, six and nine panes.
+Spike 1 is retired by Q3 = (c); spike 2 is P10b's design and its exit is P10b's test
+list. **Output:** a results section appended to this doc (numbers, and whether Q8's
+read views are needed, and for how many panes), and the harness kept as
+`npm run test:perf`. *The author sees:* nothing. **Gate:** P10b starts once the result is
+recorded; if it fails, P10b builds the read view beside the editor (Q8 = (a), or (b) if
+the curve allows). *Recorded in §17:* it passed in the harness, Q8 unused (subject to
+P10c's check on the real page), panes sized in pixels (§4.1); the harness is kept behind
+the `perf-harness` feature (§17.8 says why).
+
+**P10b: surfaces (dark: one pane on screen).** The registry (§7.1), `PaneState` and the
+page split, the device store keyed by surface (one session per surface, one surface per
+document, `claim_surface` refusing a document bound elsewhere), sync registration by
+"some surface shows it", `set_view` with `Layout::open`'s focus-existing rule (§8),
+`flush_surface` / `flush_all` and every exit moved onto them (§7.4, each named in the PR),
+per-pane Back stacks, per-pane font scope and the `#editor-main` ids replaced by per-pane
+attributes (`data-pane`, `data-doc`), the layout record and its storage (`v1`, one pane),
+repair on load, and the editor's plumbing merged (Q1 = (b): one surface type per pane,
+scene and note modes, looking exactly as today). *The author sees:* nothing. *Tests:*
+- host: `panes_model` (every operation, the caps, repair of every malformed layout,
+  `binder_is_sheet`), **§8.3's property test that no view is ever placed twice**,
+  `claim_write` per surface (the existing tests, now per pane), the surface binding
+  (`the_latest_attach_owns_the_surface` per pane; two panes never supersede each other; a
+  closed pane's continuation abandons; **a document bound to one surface is refused to
+  another**), the layout format (round trip, unknown keys kept, a higher `v` set aside);
+- e2e: the whole suite unchanged (parity), especially `notes-flush-on-exit`,
+  `chapter-body-crosstalk`, `no-save-without-edit`, `editor-title-switch`,
+  `two-tabs-store`, `sync-single-writer`, `body-sync`, `account-switch`;
+- desktop: open a scene and a note, type, switch, reload; nothing lost.
+
+**P10c: columns and follow (row part a).** Split right, close, 1–3 columns, focus, the
+pane header, column resize, the binder sheet and tools rail (§4.1, decision 4), opening
+rules (§3.2) with Shift-click, follow mode (§3.3), the open manuscript per focused pane
+(§3.4), per-pane fonts, Ctrl+Alt+←/→, the "Split panes" device switch. *The author sees:*
+side-by-side panes with the switch on. *Tests:*
+- host: opening rules (already open → focus, follow, split, reuse), follow source and
+  field resolution, follow onto a document another pane shows (kept, badge), pin on edit;
+- e2e `panes.spec.ts`: split (the new pane empty), type in both panes, close each inside
+  the 3s and 800ms windows (text kept), retarget a follow pane by changing scene (POV pane
+  follows), type in the follow pane (pinned, never retargeted), two manuscripts side by
+  side in their own fonts, the binder sheet at 1440px with three columns, the layout
+  restored after reload, a node deleted on another device while open in a pane;
+- e2e `panes-once.spec.ts` (§8.3): every path of §8.1 available in this slice (click,
+  Shift-click, chips beside, follow, Back, tools, Find hit and Replace all, feedback link,
+  History) against an open scene and note: one editor per document, the right pane focused;
+- desktop: the same, through rinch MCP;
+- **desktop layout cost** (§4.1, §17.3): the real book page with 3 columns of 5,000-word
+  scenes, words typed into one pane, rinch's per-frame counters read per keystroke:
+  `shape_measure_ifc` and `taffy_measure_calls` stay near one paragraph's cost (single
+  digits, not ~50, the whole pane) on every keystroke, and layout time stays near 3 ms.
+  Timed with the harness's in-process probe (`perf_panes.rs`, its `native` module: it
+  injects keys and reads `rinch::perf::windows()`), which P10c lets drive the real page,
+  in a release build with `perf-harness` (never `debug-mcp` in a release build; rinch MCP
+  `perf_stats` in a debug build can read the counts alone, which do not depend on the
+  profile). It is the check that catches `fr` columns creeping back, which neither the
+  web suite nor `test:perf` (the harness's own grid) can see. The same run decides §17's
+  condition on Q8: the real page's p95 at 3 columns within 16 ms.
+
+**P10d: stacking (part b).** Split down, row resize, short-pane folding, Alt-click,
+Ctrl+Alt+↑/↓, closing within a column. *Tests:* host (caps per column, heights); e2e
+`panes-stack.spec.ts` (3×3 grid, type in the bottom-right pane, close the middle of a
+column inside the debounce, the scene card folded in a short pane); `panes-once` gains
+Alt-click; desktop; **desktop layout cost** as in P10c, on a 3×3 grid of 5,000-word
+scenes (rows in pixels too).
+
+**P10e: edge drops, shortcuts and presets (part c).** Drop zones (§5.1) from rows, cards
+and ticks; the row menu's Open in new pane; every shortcut of §5.3; the preset control and
+its fill rules (§5.4); the full-grid reuse toast. *Tests:* host (preset application keeps
+panes in reading order, fills, closes with flush), e2e `panes-drop.spec.ts` (drag a row to
+the right edge, to the bottom edge, onto the middle; at the cap no edge; a preset with
+unsaved text in a pane it closes: text kept; a preset never fills a place with what a
+kept pane shows), keyboard-only run of the same; `panes-once` gains the edge drop (no
+targets for an open row, the drop focuses its pane) and presets; desktop drag onto an
+edge.
+
+**P10f: narrow screens, and on by default (part d).** Tabs (769–999px and when columns do
+not fit), the phone switcher (≤768px), the binder sheet rule everywhere, the switcher
+hiding while typing, tab/stop a11y; the device switch on by default. *Tests:* host
+(drawing mode per width); e2e `panes-narrow.spec.ts` at 1280, 900, 390 and 360 (tabs and
+stops from the same layout, switching keeps unsaved text, the binder sheet over a stop, a
+POV chip jumping to its stop); `panes-once` run as tabs and as stops (opening what another
+tab or stop shows selects it); the full suite with the switch on; desktop window narrowed
+to tabs. Cut a desktop release.
+
+**The perf budget** is re-run (§9's harness, kept as `npm run test:perf` and its desktop
+half, out of the default suite because CI timing is noisy) at the end of **every slice
+from P10b to P10f** (P10b moves the attach path the harness uses; P10e's presets change
+layouts), web and desktop, with the desktop at its default pixel tracks, and recorded in
+each PR. From P10c on, the desktop layout-cost check on the real page (above) runs beside
+it, because the harness's grid is not the page's.
+
+---
+
+## 14. Risks and how each is tested
+
+- **Losing the last seconds of typing on a new exit** (close, preset, retarget). One
+  function changes a pane's view and flushes first (§7.2); retargeting never touches a
+  dirty pane (§7.3); every exit has a row in §7.4 and an e2e inside each debounce window
+  (P10c–P10e). P10b keeps every existing exit spec green before any new exit exists.
+- **Crosstalk: one document's text written into another.** Bindings per surface, detach
+  before load per handle, re-check after every await, pane ids never reused (§7.3);
+  host tests on the binding; `chapter-body-crosstalk.spec.ts` run with two panes switching
+  quickly in P10c; browser runs, not only native (the v17 lesson).
+- **A path that opens a second editor on one document** (which would bring back two
+  writers of one stored document, the class Q3 = (c) rules out). One rule in
+  `Layout::open`, behind `set_view`, which every opener uses; the device store refusing a
+  second binding as the backstop; §8.3's property test, store test and
+  `panes-once.spec.ts`, extended in every slice that adds a path.
+- **Nine editors too slow.** Spike 3 before anything; §9's structural limits; the read-view
+  fallback; the budget re-run per slice.
+- **Sync load with nine open documents.** Only the focused document polls; the heads sweep
+  covers the rest (§9); measured in spike 3 (requests per minute).
+- **A pane naming something gone.** Repair on load and per-pane `Empty` with a reason
+  (§2.4); host tests; an e2e deleting an open node on another device.
+- **A newer layout destroyed by an older build** (desktop downgrade). Versioned value, set
+  aside unread, never overwritten (§2.3); host test.
+- **The refactor itself** (150 page signals, 53 reads of the active pane). P10b ships alone
+  with nothing visible, every read decided and listed in the PR, the full e2e suite as the
+  parity proof, and a release before the grid.
+- **Desktop parity.** Every gesture has a key/menu path; rinch MCP smoke every slice.
+- **Phones.** One stop by default; the switcher hides while typing; 390/360 specs.
+
+---
+
+## 15. Deferred
+
+- **The merged editor's visible half** (one look and toolbar for scenes and notes): Q1 =
+  (b) puts only the plumbing in P10b.
+- **The same document in two panes**: decided against (Q3 = (c)). Should it ever come
+  back, it needs spike 1 and a per-document hub (one session, several handles); nothing in
+  P10 forecloses it.
+- **Preview in a pane** (Q10), and the reader's composed pages beside the scene.
+- **Moving a pane by dragging its header**; until then close and reopen.
+- **A pane in its own desktop window.**
+- **Named, saved layouts** beyond the presets; a layout per manuscript.
+- **Syncing a layout across devices** (decided per device; could be "send this layout to
+  my other devices" later).
+- **Scroll and caret positions remembered across reloads.**
+- **Graph and Search tools** from the mockup's tools strip (they exist only in the mockup).
+- **Following the cast** (a pane per cast member) and following a link chain.
+- **Rinch: grid track sizing re-measures editors** (a follow-up for the rinch fork, found
+  in P10a, §17.3; until it lands panes are sized in pixels, §4.1).
+  - *Where*: rinch-dom's grid layout, i.e. its Taffy fork (rev 02d4ac2)
+    `compute/grid/track_sizing.rs`, and the per-paragraph inline-layout (IFC) measure
+    cache in rinch-dom. With definite free space and `minmax(0, 1fr)` tracks, CSS Grid
+    needs no item's content size to size the tracks, yet the fork asks, and each paragraph
+    whose text did not change re-shapes instead of answering from its cache.
+  - *Repro*: the P10a harness on the desktop, `PLOTWEB_PERF_PANES='…;n=3;tracks=fr'`
+    (§17.8): p95 19.4 ms against 5.3 ms with `tracks=px`; or `n=1;tracks=fr` with
+    `PLOTWEB_PERF_CSS='.p10a-pane .editor-content { max-width: none; }'` (the text
+    column's width then comes from the track): every keystroke slow (p50 16.7 ms). In the frame stats, slow keystrokes show
+    `shape_measure_ifc` 49–50 against 5.
+  - *Regression test* (in rinch): a three-column `minmax(0, 1fr)` grid holding three
+    editors of 50 paragraphs each; type a word into one; per-keystroke `ShapeMeasureIfc`
+    must stay near one paragraph's cost (not ~50), on every letter of the word.
+  - *Then*: P10 may draw panes with `fr` tracks again, once the desktop layout-cost check
+    (§13) passes with them.
+
+---
+
+## 16. Questions for the author (decided 2026-12-18: every recommendation accepted except Q3 = (c))
+
+| Q | Decided |
+|---|---|
+| Q1 merged editor | (b) plumbing inside P10b; the visible merge later |
+| Q2 follow mode | (a) a field of the scene being written; typing pins |
+| Q3 same scene twice | **(c) never twice**: opening it focuses the pane that has it (§8) |
+| Q4 tools | (b) beside |
+| Q5 presets | (a) four |
+| Q6 layout memory | (a) per project |
+| Q7 narrow screens | (a) tabs on top, phone stops at the bottom |
+| Q8 if too slow | (a) read views for unfocused panes, (b) if the curve allows |
+| Q9 rollout | (a) device switch, on by default from P10f |
+| Q10 Preview in a pane | (a) later |
+
+The questions as they were asked:
+
+**Q1. The merged editor: before, inside, or after panes?** (P7 decided to merge the scene
+and note editors one day.)
+- (a) **Before P10**, as its own slice: one editor for everything, then panes.
+- (b) **Inside P10's first build slice, plumbing only**: every pane gets one editor that
+  opens a scene or a note in the right mode, so it looks exactly as today; the visible
+  merge (one toolbar, one look) stays a later slice.
+- (c) **After P10**: each pane carries both editors, as the page does today.
+
+*Recommendation: (b).* The work P10 must do anyway (one editor per pane, one save path per
+pane) is most of the merge's plumbing, and doing it once halves the number of editors at a
+full grid (nine, not eighteen). (a) delays panes behind a design nobody has drawn; (c)
+builds every per-pane table twice and then rebuilds it.
+
+**Q2. What follow mode follows.**
+- (a) **A field of the scene you are writing**: its POV note (the default), its setting, or,
+  for a timeline pane, its time. Typing in a follow pane stops it following.
+- (b) **Whatever you click in the binder**: a preview pane that shows the row you selected
+  last.
+- (c) **No automatic following**: chips and links just open "beside".
+
+*Recommendation: (a).* It is what the mockup drew ("Side pane follows the scene's POV")
+and what P8 deferred here: while you write *Dawn at the marker stones*, *Ines Varga* is
+beside it, and when you move to a Tamsin scene, Tamsin is. Chips still open beside, as in
+(c), so nothing is lost by choosing (a).
+
+**Q3. The same scene in two panes.**
+- (a) **Both editable**: split a scene to look at its start while writing its end; typing
+  in either shows in both (only if the first spike proves it safe).
+- (b) **The second is read-only**, live, with "Also open in the left pane: edit it there".
+- (c) **Never twice**: opening a scene that is already open focuses its pane; a split opens
+  an empty pane instead.
+
+*Recommendation: (a), falling back to (b) if the spike fails.* Re-reading an earlier page
+while writing is the main reason to split a long chapter. (c) is the safest, but it makes
+"Split right" on a scene do something surprising.
+
+*Decided: (c).* Every path is in §8.1; Split right/down opens an empty pane listing recent
+things (§3.2); spike 1 and the two-editors-per-document design are dropped (§8.2).
+
+**Q4. Where tools open** (Timeline, History, Typography, Beta readers, Calendar, a
+manuscript's view).
+- (a) **In the pane you are in**, replacing the scene (as today), with Back to return.
+- (b) **Beside**: the same rule as a POV chip, so the scene stays where it is.
+- (c) **As sheets** over the panes, never in a pane.
+
+*Recommendation: (b).* The point of panes is to keep writing while you look something up;
+a tool that throws the scene out of its pane defeats that. With one pane on screen, (b)
+behaves like (a) until you split, so nothing changes for a single-pane day.
+
+**Q5. Presets.**
+- (a) **Four**: Single · Side by side · Writing + notes (one wide pane, two stacked) ·
+  Three columns, filled with the scene, its POV (following) and the timeline at its time.
+- (b) **The mockup's seven** (adds 1+3, 2+2 and the full 3×3).
+- (c) **None**: splitting only.
+
+*Recommendation: (a).* Four covers the layouts a writer reaches for; the others are one or
+two splits away, and seven small grid icons in the bar is clutter.
+
+**Q6. Is the layout remembered per project or once for the device?** (It stays on this
+device either way, as decided.)
+- (a) **Per project**: *The Salt Road* reopens in three columns, *Short fiction* in one.
+- (b) **One layout** for every project on this device (the panes reopen with whatever the
+  project has at those places).
+
+*Recommendation: (a).* What sits beside the writing depends on the project (a cast-heavy
+novel versus a single story), and the open manuscript is already remembered per project.
+
+**Q7. Panes on a narrow window and on a phone.**
+- (a) **Tablet/narrow window: tabs along the top; phone: stops along the bottom** (the
+  mockup), the bottom switcher hiding while you type.
+- (b) **Tabs along the top everywhere**, phone included.
+- (c) **Phone: one pane only**; the desktop's panes do not exist there, and "open beside"
+  just opens.
+
+*Recommendation: (a).* The bottom of a phone is where the thumb is, the switcher gets out
+of the keyboard's way while typing, and on a tablet the top strip reads like any tabbed
+app. (c) is simplest but loses "jump from the scene to its POV and back" on the phone,
+which is where it saves the most taps.
+
+**Q8. If nine live editors turn out too slow.** (The third spike decides whether this
+arises.)
+- (a) **Panes you are not in show the text read-only** and become editable the moment you
+  click into them (the caret lands where you clicked).
+- (b) **Fewer live panes**: the three you used last stay editable, the rest read-only.
+- (c) **Lower the cap** below nine.
+
+*Recommendation: (a), or (b) if the measurement shows three live editors cost nothing.* A
+click into a pane already focuses it, so (a) adds nothing you would notice; (c) gives up
+the 3×3 you decided on.
+
+**Q9. Turning panes on.**
+- (a) **A device switch** (Settings → This device → "Split panes"), off until the narrow
+  screens slice lands, then on by default.
+- (b) **On for everyone slice by slice**: columns appear in one release, stacking in the
+  next.
+
+*Recommendation: (a).* You can try each slice on your desktop while phones and other
+users keep today's page, and turn it off on a device if something goes wrong. With one
+pane on screen the page is today's either way.
+
+**Q10. Preview as reader in a pane.**
+- (a) **Later** (§15): Preview stays a full page, as today.
+- (b) **In P10**: a "Reader" pane showing the focused scene's composed page, live as you
+  type.
+
+*Recommendation: (a).* The reader is a page of its own with its own loading and places
+(P7 §10), and putting it in a pane is a slice by itself. Writing beside a note or the
+timeline is what panes are for first.
+
+---
+
+## 17. P10a results (spike 3, measured 2026-12-18)
+
+**Verdict: in the harness, nine live editors fit the budget on both platforms, so Q8's
+read views are not needed, on one condition for the desktop: panes must have definite
+pixel sizes; and the verdict holds once the real page confirms it at P10c (below).** On
+the web a keystroke with nine live 5,000-word editors, sync running and another device
+typing into two of them completes its main-thread frame in 6.3 ms at p95 (budget 25). On
+the desktop it takes 6.9 ms at p95 to the frame's present when the panes' columns and
+rows are sized in pixels, and 22.2 ms (budget 16) when the same grid is sized with
+`minmax(0, 1fr)` tracks: rinch's grid then re-measures every paragraph of the edited pane
+on about 40% of keystrokes (17.3, "The rinch cost"). That cost does not depend on how many
+editors are live: one live editor and eight read views in the same `1fr` grid fail it too
+(26.3 ms), so Q8 would not have fixed it. **What P10 takes from this:** panes are drawn at
+definite pixel sizes resolved from the stage on resize, never `fr` or content-sized tracks
+(§4.1, §4.2, §10; the shares stay in the record), until rinch's fix (§15) lands; P10c and
+P10d check it on the desktop (§13); and every pane keeps a live editor (no read views, Q8
+unused). The read-view fallback was measured anyway: switching into a read view costs
+26–29 ms on the web and 86 ms on the desktop before the editor is there to type in.
+
+**What the verdict rests on.** "Q8 not needed" is conditional on **a re-check on the
+real page at P10c** (§13: the desktop layout-cost check, which times typing on the book
+page itself at 3 columns), because the harness's workload leaves out:
+
+- **Editing other than typing forward**: spell-flagged typos (the typed text is spelled
+  right, so no new squiggle is drawn per word), Backspace, joining paragraphs, marks
+  (italic, bold), paste, IME composition. Only Enter (a new paragraph every five
+  sentences) changes the structure.
+- **The autosave firing while typing**: typing is continuous at 10 keys a second, so the
+  3 s debounce (word count, record, "saved") fires only after the run, never inside a
+  measured frame. Flushing a pane on leaving it is timed only inside the read-view switch
+  (17.5).
+- **The book page's chrome**: the binder, tools rail, pane headers and the per-pane scene
+  cards (§4.2) are absent; the grid is the whole window (17.7).
+- **The book's typography**: the prose was set in rinch's default editor face (a system
+  sans), not the book's fonts (17.7).
+- **Other hardware**: one fast Linux laptop (17.1); no Windows, macOS or slower machine.
+
+### 17.1 What was measured, and how
+
+**The harness** (committed behind a Cargo feature, see 17.8) is a page that mounts N
+panes in a 3-column grid (1, 3, 6 or 9; 1920×1080), each a chapter editor made by the
+chapter editor's own `spellchecked_editor()` (spellcheck plugin, find plugin), with the
+book page's per-editor effects (entity words from the notes, the user's words, the
+spellcheck switch), each attached to **its own stored scene** through the real
+`local_store` attach (`attach_body_inner`: adopt or seed, compaction, the `OutboundSink`
+that stores every keystroke in IndexedDB or the desktop store and nudges sync), and
+registered with the real sync engine, so every pane's document syncs as an open body does
+today (1.5 s push debounce after an edit, 20 s poll, 60 s heads sweep, the provenance
+check before the first push). Each pane runs the chapter editor's autosave path on change:
+dirty flag, "unsaved", the stall veto, the 3 s timer that counts words, records the count
+and marks it saved. The book is opened as the book page opens one (`open_page`, the book,
+chapters, notes, tree extras, `local_book::enter`, `body_to_open` per chapter). Each run
+seeds a fresh project (nine scenes of about 5,000 words, about 45 paragraphs each,
+imported over REST) so nothing typed in one run lengthens the next.
+
+**The typing.** A typist clicks into the second paragraph of pane 1, types 50 characters
+of warm-up, then 1,200 measured characters at 10 a second on an absolute schedule (five
+sentences, then Enter, as prose is written). For N ≥ 3 a second device (another browser
+context, signed in to the same account, with its own copy of the harness) types a word into
+the last two panes' scenes every 700 ms through the server; the runs check that those words
+arrived in the writer's panes and that the writer's typing reached the server.
+
+**Web timing**: Google Chrome 159 (the installed browser, not Playwright's headless
+shell) through Playwright 1.61, headless (new headless, full rendering pipeline) and, as a
+check, headed inside a nested compositor. Each keystroke is timed from its `keydown`
+event's timestamp to a `MessageChannel` task posted from the next `requestAnimationFrame`
+callback: **the end of the main-thread frame** (its style, layout and paint recorded and
+committed). Rasterising, compositing and showing the frame happen after it on other
+threads and the GPU, and are not in the figure (17.7). The frame's begin time (the
+rAF timestamp) is kept too: where a key waited for a frame to begin (on battery, 17.4) it
+shows how much of the time was that wait. Event Timing (each keydown's handler time) and
+long tasks are recorded beside it.
+
+**Desktop timing**: in process. The desktop build is the same page when started with
+`PLOTWEB_PERF_PANES`; it injects its own clicks and keys through
+`rinch::inject_platform_event`, the queue winit's events take into the event loop, on the
+same 100 ms schedule, from a thread. A capture-phase keyboard interceptor
+(`rinch_core::set_keyboard_interceptor`, ahead of the editor) pairs each key with its
+injection time, and the next frame counter from `rinch::perf::windows()` closes it: the
+figure is **injection to the end of the first frame after the key was handled** (style,
+layout, paint, and the present **submitted** to the compositor), with that frame's phase
+times and rinch's per-frame
+counters. That is valid because it is the path a real key takes after winit (event queue,
+dispatch, editor, the frame), and it measures the frame the key's change is painted in;
+what it leaves out is the OS's input delivery and the compositor's work and scan-out after
+the present, which no in-app clock sees. The compositor here was a virtual KWin with no
+display; on a physical display its vsync can add up to one more frame (16.7 ms at 60 Hz)
+before the key is visible (17.7). rinch MCP's `perf_stats` would read the same counters but needs the
+`debug-mcp` feature, which must not be built into a release-like binary; the in-process
+clock needs no control port. The window ran inside a nested, headless KWin
+(`kwin_wayland --virtual`, 1920×1080), so nothing touched the desktop session; its
+scratch data directory was empty at each start.
+
+**Builds** (release-like, as the task asked): web `trunk build --release --features
+perf-harness` (wasm-opt `z`, as production); desktop `cargo build --release --features
+perf-harness` (no `debug-mcp`); the server a debug build on a scratch data directory
+(it serves sync; its speed does not enter a keystroke's time). Everything (builds, the
+server, Chrome, the desktop app) ran under `nice -n 19 ionice -c3`.
+
+**Machine**: AMD Ryzen 9 9955HX (16 cores, 32 threads), 30 GB, NVIDIA RTX 5060 Max-Q
+beside the Radeon iGPU, Linux 7.0.0-48, KDE Plasma (Wayland). **Load control**: one run at
+a time, each after the build it needs (never beside a build); the load average and power
+state recorded before and after every run (with its results); no other process was
+reniced. Other sessions' work ran on the machine at times (a Godot test at nice 19 kept
+one core busy during some desktop runs; the 1-minute load was 0.2 to 3.7 across the
+desktop runs and 0.2 to 3.1 across the headless web runs, 2 to 3 during the read-view
+runs). Each figure below pools two runs of 1,200 keys (one run for the pixel-track desktop
+figures at N = 1, 3 and 6 and with read views), and the per-run p95s are given beside it:
+they agree within about 1.5 ms except in the read-view runs (web 10.0 and 6.3, desktop
+`1fr` 20.0 and 29.5). **Power matters
+more than N**: part of the session ran on battery in the power-saver profile; those runs
+are kept apart (17.4) and every figure in 17.2 and 17.3 is on mains, profile
+"performance".
+
+### 17.2 Web (mains, headless Chrome)
+
+| N | p50 | p95 | p99 | handler p95 | per-run p95 |
+|---|---|---|---|---|---|
+| 1 | 3.0 | 4.2 | 10.6 | 2.2 | 4.5, 4.0 |
+| 3 | 3.2 | 4.2 | 16.8 | 2.3 | 4.1, 4.2 |
+| 6 | 3.3 | 4.6 | 14.9 | 2.8 | 5.1, 4.4 |
+| 9 | 3.9 | **6.3** | 13.9 | 3.0 | 6.1, 7.0 |
+| 9, read views | 5.3 | 6.6 | 16.2 | 3.2 | 10.0, 6.3 |
+
+Keystroke to its main-thread frame complete, ms (two runs of 1,200 keys each, pooled;
+"handler" is the
+keydown's own processing time, Event Timing, the larger of the two runs). Nine editors add
+under 1 ms at p50 and about 2 ms at p95 over one; the p99s (11–17 ms) are single frames
+that land on a sync round or the other device's words arriving, at every N. **Headed**,
+inside the nested compositor (a 60 Hz output, so frames follow a display): N = 1 p50 4.1,
+p95 6.0; N = 9 p50 4.9, p95 8.9 (one run each; the machine's load rose to 14 during the
+N = 9 run from another session's work). Both well inside 25 ms.
+
+### 17.3 Desktop (mains)
+
+Keystroke to its frame's present submitted, ms (1,200 keys a run):
+
+| N | grid tracks | p50 | p95 | p99 | layout p95 | per-run p95 |
+|---|---|---|---|---|---|---|
+| 1 | `1fr` | 5.3 | 6.6 | 7.4 | 3.3 | 6.3, 6.8 |
+| 3 | `1fr` | 6.4 | 19.4 | 20.4 | 16.0 | 19.6, 19.2 |
+| 6 | `1fr` | 7.7 | 20.7 | 21.6 | 16.5 | 20.7, 20.7 |
+| 9 | `1fr` | 8.9 | **22.2** | 23.7 | 17.1 | 21.1, 22.7 |
+| 9, read views | `1fr` | 8.7 | 26.3 | 37.0 | 21.7 | 20.0, 29.5 |
+| 1 | px | 3.9 | 4.8 | 5.3 | 1.5 | 4.8 |
+| 3 | px | 4.3 | 5.3 | 6.0 | 1.6 | 5.3 |
+| 6 | px | 4.9 | 6.1 | 6.6 | 1.9 | 6.1 |
+| 9 | px | 5.5 | **6.9** | 7.6 | 2.2 | 6.7, 7.0 |
+| 9, read views | px | 4.0 | 4.9 | 5.4 | 1.7 | 4.9 |
+
+(`1fr` = the grid as first written, `repeat(3, minmax(0, 1fr))`, now `tracks=fr`; px =
+the same grid with its columns and rows in pixels, then given as `PLOTWEB_PERF_CSS`, now
+`tracks=px`, the desktop's default, which draws the same sizes. The pixel runs used, at
+1920×1080 with 1px gaps:
+
+```
+N=1  .p10a-grid { grid-template-columns: 1920px !important; grid-template-rows: 1080px !important; }
+N=3  .p10a-grid { grid-template-columns: 639px 639px 639px !important; grid-template-rows: 1080px !important; }
+N=6  .p10a-grid { grid-template-columns: 639px 639px 639px !important; grid-template-rows: 539px 539px !important; }
+N=9  .p10a-grid { grid-template-columns: 639px 639px 639px !important; grid-template-rows: 359px 359px 359px !important; }
+```
+
+) The queue wait is under 0.1 ms; paint
+and present are about 1 ms each; the rest is layout. With pixel tracks the curve is
+gentle: nine editors add 1.6 ms at p50 and 2.1 ms at p95 over one. Style stays at 0.3 ms.
+
+**The rinch cost.** With `minmax(0, 1fr)` tracks, when the text column's width comes from
+the track (N ≥ 3: a 640 px pane is narrower than the text measure), a keystroke from the
+third letter of a word to its end (about 40% of them) re-measures every paragraph laid out
+in the edited pane:
+`shape_measure_ifc` 49 and `taffy_measure_calls` 50 against 5 and 6 on the other keystrokes,
+and 15 ms of layout (`time_taffy_compute_ns` is nearly all of it) against 3 ms. Every other
+counter is the same on both kinds of keystroke (style invalidations, restyled elements,
+Taffy style changes, paint). It is not the number of editors (one live editor among eight
+read views shows it), not PlotWeb's spellcheck (the same with it switched off,
+`spell=off`: p95 19.3 against 21.7 ms on battery), and not the pane being narrow as such
+(pixel tracks of the same width remove it); and at full width with the text measure removed
+(`max-width: none`, N = 1) every keystroke does it (p50 16.7 ms). So it is rinch's grid:
+track sizing over `fr` tracks asks the pane for a content size, and answering means
+measuring the editor's paragraphs again. **The fix belongs in rinch** (rinch-dom's grid,
+its Taffy fork's `compute/grid/track_sizing.rs` and the measure cache rinch-dom keeps per
+paragraph): with definite free space and tracks whose minimum is fixed
+(`minmax(0, 1fr)`), CSS Grid needs no item's content size to size the tracks, and a
+paragraph whose text did not change should answer an intrinsic-size question from its
+cache. A test for it: a three-column `minmax(0, 1fr)` grid holding three editors of 50
+paragraphs each, type a word into one, and expect the per-keystroke `ShapeMeasureIfc` to
+stay near what one paragraph costs. Not changed in this slice. P10 does not wait for it:
+definite sizes avoid it.
+
+**Today's single-pane desktop app** is read not to hit this (from the code, not
+measured): the book page is a flex row (`.book-workspace`), and the editor's width comes
+from flex items with `overflow` containers (`.editor-scroll { flex: 1; overflow-y: auto;
+overflow-x: hidden }`) and the text column's `max-width`, not from a grid track.
+
+### 17.4 On battery (power-saver)
+
+The same harness on battery in the power-saver profile (the laptop was unplugged for part
+of the session), as a worst case:
+
+- **Desktop** (one run each, 300–400 keys): N = 9 `1fr` p95 21.7 ms, N = 9 read views
+  19.4 ms: about what mains gives, since the cost is layout, not clock speed.
+- **Web**: handlers 2.6 ms at p95, and from the frame's begin to the painted frame p95 6
+  to 14 ms at every N (N = 9: 8–10 ms). But headless Chrome paces its frames differently
+  there: for half-second stretches a key waits for the next frame at 60 Hz or 30 Hz (the
+  wait before the frame begins is up to 33 ms), so the keystroke-to-paint p95 is about
+  **34 ms at every N, one included** (N = 1: 33.6, N = 9: 34.4). That is the browser's
+  frame pacing on battery, not the editors, and today's single editor has it too; it is
+  not a reason for read views. The web budget on battery in power-saver is not met by one
+  editor either.
+
+### 17.5 The read-view fallback (Q8 = (a)), measured anyway
+
+One live editor, eight read views (the scene as static HTML from its document,
+`node_to_html`, redrawn when the document changes), the same typing:
+
+- **Typing**: web N = 9 read views p95 6.6 ms (nine live: 6.3); desktop 4.9 ms with pixel
+  tracks (nine live: 6.9), 26.3 with `1fr`. Two milliseconds at most, where nine live
+  editors are already well inside the budget.
+- **Switching into a read pane** (click to the frame that shows its live editor, focus
+  placed; the caret is not placed at the click, which a real read view would add): web
+  26–29 ms; desktop **86 ms** with pixel tracks (85–89 ms over eight switches; 72 ms of
+  it layout: mounting a 5,000-word editor builds about 92 paragraph layouts and measures
+  about 185) and 150–200 ms with `1fr`. Typing straight after a switch: web p95
+  7.1–7.5 ms, desktop 6.0 ms.
+
+So read views would cost a visible pause on every click into another pane on the desktop
+and save nothing measurable while typing. Q8 stays unused; (b) "three live" is moot.
+
+### 17.6 Memory, opening, sync
+
+- **Memory.** Web: wasm memory 9.5 MB with one editor, 13.5 MB with nine (it
+  only grows; about 0.5 MB per 5,000-word editor), JS heap 4–7 MB throughout. Desktop
+  resident memory 382 MB with one, 409 MB with nine (about 3.4 MB per editor).
+- **Opening** (harness start to every pane attached and its first sync exchange done):
+  web about 450 ms with one pane, about 550 ms with nine; desktop 0.8 s with one, 1.1 s
+  with nine (pixel tracks; 1.6 s with `1fr`), of which 0.6–0.75 s is opening the book.
+- **Sync** while typing (web, requests to `/sync/` per minute): 79 with one pane, 91, 109
+  and 127 with three, six and nine, the extra being the other panes' polls and the remote
+  words' pulls. The harness keeps today's rule (every open body polls); §9's "only the
+  focused pane polls" would bring nine back near one.
+
+### 17.7 What was not measured
+
+- **The book page around the panes**: no binder, tools rail, pane headers or timeline;
+  the grid is the whole window. The timeline idles when hidden (ffa7cbd) and the binder
+  is not rebuilt by a keystroke, so neither should enter a keystroke's frame, but that
+  is not measured here.
+- **Panes showing other things**: all nine are scene editors; notes use the same editor
+  and are not measured separately.
+- **A headed browser on a real display at length**: the headed check (17.2) is two
+  runs inside a virtual compositor; no physical display's scan-out is in any figure.
+- **What happens after the frame**: the web figure ends with the main-thread frame
+  (raster, compositing and display not included); the desktop figure ends when the
+  present is submitted to a virtual KWin with no display, so no vsync wait. On a physical
+  60 Hz display the compositor can add up to one frame (16.7 ms) on either platform
+  before the key is visible. The budget is read as the frame done (§9), not as the key on
+screen.
+- **The book's fonts**: the harness's text is set in rinch's default editor face (its
+  `[data-pm-editor]` rule: a system sans, Roboto here, 16px, line height 1.65), because
+  the book page's `#editor-main [data-pm-editor] { font-family: inherit }` rule is not in
+  the harness; its own `Playwrite DE Grund` and `Macondo Swash Caps` rules never reach
+  the prose. The book page sets Playwrite (a script face, likely dearer to shape) at
+  line height 1.8. Not measured; P10c's check on the real page covers it.
+- **The workload's omissions** listed under "What the verdict rests on" above (typos,
+  Backspace, joins, marks, paste, IME, the autosave firing, scene cards).
+- **The desktop's sync request rate** (the web's is above; the desktop runs the same
+  engine).
+- **Windows and macOS**, and a slower machine: everything here is one fast Linux laptop
+  (on battery it held: 17.4). A machine three times slower would not fit 16 ms with the
+  desktop's pixel-track p95 of 6.9 ms scaled up; that is not measured.
+- **Caret placement at the click** in a read view (the fallback measured focuses the
+  editor, it does not place the caret).
+- With `1fr` tracks the desktop probe timed 5 of the 8 switches in each read-view run
+  (the others were not caught); with pixel tracks all 8.
+
+### 17.8 Running it
+
+Every command ran as `nice -n 19 ionice -c3 <cmd>`, one at a time. The defaults are what
+§17's figures used (2 runs × 1,200 keys per N; web `tracks=fr`, desktop `tracks=px`).
+
+**Web** (17.2):
+
+```
+cd e2e && npm run test:perf                  # N = 1, 3, 6, 9, two runs each
+P10A_READ_ONLY=1 npm run test:perf           # the read-view runs (P10A_READ=1: both)
+P10A_HEADED=1 P10A_RUNS=1 P10A_NS=1,9 P10A_CHROME_ARGS=--ozone-platform=wayland \
+  npm run test:perf                          # the headed check, inside a nested KWin
+```
+
+It builds `plotweb-web/dist-perf` (`trunk build --release --features perf-harness`) and the
+server, and serves them over a throwaway data dir (`PLOTWEB_E2E_PERF=1
+scripts/run-test-server.sh`). Other knobs: `P10A_NS`, `P10A_RUNS`, `P10A_CHARS`,
+`P10A_TRACKS=px`, `P10A_OUT`.
+
+**Desktop** (17.3, 17.5), per run:
+
+```
+# 1. a server on :3000 serving dist-perf over a throwaway data dir, kept up for the runs
+#    (it builds dist-perf and the server, and writes the marker the specs check):
+PLOTWEB_E2E_PERF=1 bash e2e/scripts/run-test-server.sh &
+# 2. the build (release, no debug-mcp)
+cd plotweb-web && cargo build --release --features perf-harness
+# 3. a fresh project for this run (writes <out>/seed.json: username, password, book)
+cd e2e && P10A_REUSE_SERVER=1 P10A_SEED_ONLY=1 P10A_OUT=<out> \
+  npx playwright test -c perf/playwright.perf.config.ts -g "seed only"
+# 4. for N >= 3, the other device, typing into the last two panes, in the background
+#    (for CHARS/10 + 40 seconds, + 90 with mode=read)
+P10A_REUSE_SERVER=1 P10A_SEED=<out>/seed.json P10A_REMOTE_SECONDS=$((CHARS/10 + 40)) \
+  P10A_REMOTE_PANES=$((N-2)),$((N-1)) \
+  npx playwright test -c perf/playwright.perf.config.ts -g "remote device only" &
+sleep 8
+# 5. the app, in a nested headless KWin, with scratch XDG dirs (empty each run)
+export PLOTWEB_PERF_PANES="book=<book>;n=<N>;chars=1200;user=<username>;pass=<password>;out=<out>/run.json"
+#   optional: ;mode=read  ;spell=off  ;tracks=fr  ;width=…;height=…
+#   optional: PLOTWEB_PERF_CSS='<css added after the harness's>'
+dbus-run-session -- kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
+  --width 1920 --height 1080 --socket p10a-wl --exit-with-session ./app.sh
+```
+
+where `app.sh` sets `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and
+`XDG_CACHE_HOME` to scratch directories, `PLOTWEB_SERVER=http://127.0.0.1:3000`, and
+runs `./target/release/plotweb-web`. The window closes itself once its JSON is written
+(KWin may then exit with a crash code, 139, which is harmless). The `1fr` desktop rows
+were run on the harness's only grid then, `minmax(0, 1fr)` (now `tracks=fr`), and the
+pixel rows with the CSS in 17.3 over it; `tracks=px`, now the desktop's default, draws the
+same sizes with no CSS. Results are JSON, one file a run. Run
+on mains, on an idle machine, and read the load and power state each file records.
+
+**Why the harness is committed** although §13 said P10a merges only results: it is
+compiled only with the `perf-harness` feature, which no production or release build turns
+on (the deploy and desktop-release builds use the default features), so a normal build has
+no `/perf-panes` page, no `PLOTWEB_PERF_PANES` and none of its code. The changes outside
+the feature, all inert:
+
+- Rust: three items made visible to the module (`spellchecked_editor`, `DESIGN_TOKENS`,
+  `APP_SHELL_CSS`) and `#[cfg(feature = "perf-harness")]` lines in `local_store.rs` and
+  `main.rs`;
+- `e2e/scripts/run-test-server.sh`: a branch taken only with `PLOTWEB_E2E_PERF=1`
+  (`dist-perf/`, the release trunk build, its marker file);
+- `e2e/package.json`: the `test:perf` script; `e2e/perf/` (its own config, never in
+  `npm test`);
+- `.gitignore` (`plotweb-web/dist-perf/`), `e2e/.gitignore` (`perf/results/`) and an
+  `e2e/README.md` section.
+
+The suite's `dist/` never holds it, `npm test` does not run it, and the page types only
+into accounts it seeded (`p10a_…`, refusing any other). Every slice from P10b to P10f
+re-runs the budget with it (§13, §14), which a results-only merge would have to rebuild.
