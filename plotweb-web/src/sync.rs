@@ -585,12 +585,34 @@ pub fn register_body(doc_id: &str, book_id: &str) {
         // registering later (on the next open) is harmless.
         return;
     };
-    // Only one body syncs at a time per surface; drop any previous body entry so a
-    // closed editor's document isn't polled forever.
-    ENGINE.with(|e| {
-        e.borrow_mut()
-            .retain(|_, entry| !matches!(entry.doc, Doc::Body { .. }) || entry.doc.still_open())
+    // Drop the entry of every body no editor holds any more, so a closed editor's
+    // document isn't polled forever.
+    let closed: Vec<(String, String)> = ENGINE.with(|e| {
+        let mut engine = e.borrow_mut();
+        let closed = engine
+            .values()
+            .filter_map(|entry| match &entry.doc {
+                Doc::Body { doc_id, book_id } if !entry.doc.still_open() => Some((doc_id.clone(), book_id.clone())),
+                _ => None,
+            })
+            .collect();
+        engine.retain(|_, entry| !matches!(entry.doc, Doc::Body { .. }) || entry.doc.still_open());
+        closed
     });
+    // What such a body holds unsent is carried by nothing now: its editor's exchange is
+    // gone (abandoned mid-round, if it was running) and an open book's closed bodies wait
+    // for the next sweep, a minute away. Deliver it as a closed body once its last edits
+    // are stored (phase P, P10b: a pane leaving a body inside its first round, e.g. one
+    // that waited for its project push, left it unsent until that sweep).
+    for (doc_id, book_id) in closed {
+        detached(|| {
+            rinch_core::set_timeout(NUDGE_DEBOUNCE_MS, move || {
+                if has_unsent(&doc_id) && !crate::local_store::body_is_open(&doc_id) {
+                    deliver_body(&doc_id, &book_id);
+                }
+            });
+        });
+    }
     register(
         Doc::Body {
             doc_id: doc_id.to_string(),
