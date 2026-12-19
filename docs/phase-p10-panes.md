@@ -1674,6 +1674,17 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     lost about one run in two on main too: a body that never reached its first round
     shares no history with the server's and is kept, not delivered, by design), and
     `panes-once.spec.ts` is new.
+19. **Three more steps check the pane before touching its editor** (`local_store.rs`:
+    `republish_body`, `adopt_moved_line`, `install_server_body`). Each takes the session's
+    editor, then waits for the document's lock and for reads. If the pane moved on
+    meanwhile, the editor holds another document by then: the first would have stored that
+    document's text as this one's, the other two would have put this document in the editor
+    and kept the other's text aside under this one's name. The same gap is on main, between
+    two chapters or two notes; one editor per pane opens it between a scene and a note too.
+    Each now asks `surface_holds` again after its waits and does nothing if the answer is no:
+    the stored copy stands, unsent if it was, and goes as a closed body (item 17) or at its
+    next opening. Staged in
+    `a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store`.
 
 **Every exit, as moved** (§7.4):
 

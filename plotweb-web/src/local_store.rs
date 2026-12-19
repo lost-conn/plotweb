@@ -782,6 +782,10 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         // marker is read first: from the snapshot on, nothing is awaited before the stored
         // copy is opened in the editor unless this copy is kept.
         let unsent = body_unsent(doc_id).await;
+        // The pane moved on during these reads: its editor shows another document now.
+        if !surface_holds(surface, doc_id) {
+            return Ok(None);
+        }
         let ours = handle.collab_snapshot();
         let had_copy = ours.is_some();
         match tab_copy_to_keep(ours, &stored, unsent || crate::sync::label_has_unsent(doc_id)) {
@@ -792,6 +796,10 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
                 log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept")
             }
             None => {}
+        }
+        // Again after keeping a copy, which awaits.
+        if !surface_holds(surface, doc_id) {
+            return Ok(None);
         }
         let sink = OutboundSink::new(store.clone());
         let out = sink.clone();
@@ -2099,10 +2107,16 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
     let sink = OutboundSink::new(store.clone());
     let unsent = body_unsent(doc_id).await;
     let installed = crate::doc_lock::locked(doc_id, async {
+        // The pane moved on while this waited for the lock: a closed body now, left as it is
+        // (unsent if it was) for its delivery or its next opening to reconcile.
+        if !surface_holds(surface, doc_id) {
+            return Ok::<_, rinch_storage::StorageError>((false, false));
+        }
         // The stored copy and the editor's, each only if it holds something the server's
         // lacks: a body this device only opened (seeded from the server's own text) is not
         // unsent work.
-        let kept = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), bytes, unsent).await?;
+        let live = || if surface_holds(surface, doc_id) { handle.collab_snapshot() } else { None };
+        let kept = keep_beside(&store.backend, doc_id, live, bytes, unsent).await?;
         if kept == KeptBeside::NothingNew {
             log::info!(
                 "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
@@ -2110,13 +2124,18 @@ pub(crate) async fn install_server_body(doc_id: &str, bytes: &[u8]) -> StorageRe
             );
         }
         let kept = kept == KeptBeside::Kept;
+        // Or while the copies were read: installing would put this document in an editor
+        // that shows another.
+        if !surface_holds(surface, doc_id) {
+            return Ok((kept, false));
+        }
         let out = sink.clone();
         if handle
             .start_collaboration_guest(bytes, move |delta| out.record(delta))
             .is_err()
         {
             log::warn!("local-first: {doc_id}: server document is outside the collab scope");
-            return Ok::<_, rinch_storage::StorageError>((kept, false));
+            return Ok((kept, false));
         }
         let (generation, line) = store.replace_unlocked(bytes).await?;
         sink.publish(generation, Some(line));
@@ -2732,15 +2751,24 @@ pub(crate) fn body_is_open(doc_id: &str) -> bool {
 /// session first (and so shown in the editor, and sent): the new base must hold it, or
 /// it would be swept. Merged work this tab had not seen counts as unsent here.
 pub(crate) async fn republish_body(doc_id: &str) -> StorageResult<()> {
-    let Some((store, sink, handle)) = with_body_session(doc_id, |session| {
-        (session.sink.store.clone(), session.sink.clone(), session.handle.clone())
+    let Some((store, sink, handle, surface)) = with_body_session(doc_id, |session| {
+        (session.sink.store.clone(), session.sink.clone(), session.handle.clone(), session.surface)
     }) else {
         return Ok(());
     };
     let line = sink.line.borrow().clone();
     let mut merged = false;
+    // Only while the pane still shows this document: it may move on while this waits for the
+    // lock and the reads, and its editor's snapshot is then another document's, which must
+    // not be stored as this one (nor this one's blobs merged into it). Nothing is written
+    // then; what was stored stands.
+    let holds = || surface_holds(surface, doc_id);
     let compacted = store
-        .compact(line.as_deref(), |blob| merged |= handle.collab_receive(blob), || handle.collab_snapshot())
+        .compact(
+            line.as_deref(),
+            |blob| merged |= holds() && handle.collab_receive(blob),
+            || if holds() { handle.collab_snapshot() } else { None },
+        )
         .await?;
     match compacted {
         Compacted::Published { generation, line } => {
@@ -3650,6 +3678,99 @@ mod tests {
         fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
             self.calls.borrow_mut().push(format!("list {prefix}"));
             self.inner.list(prefix)
+        }
+    }
+
+    /// A store during whose first read of `doc` the pane moves on, as it can on web, where
+    /// every read is a real await (`moves` runs once).
+    struct MovesOn {
+        inner: Rc<dyn Store>,
+        doc: &'static str,
+        moves: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    impl Store for MovesOn {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            if key.starts_with(self.doc) {
+                if let Some(moves) = self.moves.borrow_mut().take() {
+                    moves();
+                }
+            }
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// P10b: one editor per pane, whatever it shows. A step that read the pane's session and
+    /// then waited (a republish after a peer's change, the server's copy installed, another
+    /// tab's copy taken) finds the pane on another document: it must neither store that
+    /// document's text as its own nor put its own document in the editor.
+    #[test]
+    fn a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let mine = b.hosted(&b.para("Written here."));
+        let next = b.hosted(&b.para("The next document."));
+        let shown = |bytes: &[u8]| project_rescue(&whole(bytes.to_vec())).unwrap();
+
+        for (surface, doc, step) in [
+            (211, "chapter:moved-republish", "republish"),
+            (212, "chapter:moved-install", "install"),
+            (213, "chapter:moved-adopt", "adopt"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let handle = crate::rinch_backend::create_editor();
+            handle.start_collaboration_guest(&mine, |_| {}).expect("opens");
+            let moves = {
+                let (handle, next) = (handle.clone(), next.clone());
+                move || {
+                    assert!(claim_surface(surface, "note:the-next"));
+                    handle.start_collaboration_guest(&next, |_| {}).expect("opens");
+                }
+            };
+            let backend: Rc<dyn Store> =
+                Rc::new(MovesOn { inner: disk.clone(), doc, moves: RefCell::new(Some(Box::new(moves))) });
+            use_test_backend(backend.clone());
+
+            let on_disk = DocStore::with_backend(disk.clone(), doc);
+            let (generation, line) = block_on(on_disk.replace_unlocked(&mine)).unwrap();
+            let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc));
+            // For "adopt", this tab's line is not the stored one: another tab moved it.
+            sink.publish(generation, Some(if step == "adopt" { "an older line".to_string() } else { line }));
+            assert!(claim_surface(surface, doc));
+            register_body_session(BodySession {
+                doc_id: doc.to_string(),
+                book_id: "book".to_string(),
+                kind: BodyKind::Chapter,
+                surface,
+                handle: handle.clone(),
+                sink,
+            });
+
+            match step {
+                "republish" => block_on(republish_body(doc)).unwrap(),
+                "adopt" => block_on(adopt_moved_line(doc)).unwrap(),
+                _ => assert!(!block_on(install_server_body(doc, &canonical)).unwrap(), "not installed"),
+            }
+
+            let stored = block_on(on_disk.load()).unwrap().expect("still stored");
+            assert_eq!(project_rescue(&stored).unwrap(), shown(&mine), "{step}: the stored copy stands");
+            let editor = handle.collab_snapshot().expect("attached");
+            assert_eq!(shown(&editor), shown(&next), "{step}: the editor keeps the document it moved to");
+            for (_, slot) in block_on(rescued_copies_in(&disk)).unwrap() {
+                let copy = block_on(read_rescued_copy_in(&disk, doc, &slot)).unwrap().unwrap();
+                assert_eq!(project_rescue(&copy).unwrap(), shown(&mine), "{step}: never the other document's text");
+            }
+            release_surface(surface);
         }
     }
 
