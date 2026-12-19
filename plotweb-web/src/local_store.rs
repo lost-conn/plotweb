@@ -1526,15 +1526,6 @@ enum Planned {
     Related,
 }
 
-/// [`Planned`], from `seed`, the stored copy and the editor's (`live`). `None`: nothing can
-/// be decided this way (no copy, one that does not read, a stored copy holding work the
-/// editor's lacks, a paragraph changed on both sides), and the copies are kept aside as
-/// before ([`keep_beside`]).
-#[cfg(test)]
-fn plan_carry(seed: &[u8], stored: Option<&PersistedDoc>, live: Option<&[u8]>, canonical: &[u8], doc_id: &str) -> Option<Planned> {
-    plan(seed, &ours_of(stored, live, doc_id)?, canonical, doc_id)
-}
-
 /// The copy of this device's to carry: the editor's (only if it holds all the stored one
 /// does), else the stored one.
 fn ours_of(stored: Option<&PersistedDoc>, live: Option<&[u8]>, doc_id: &str) -> Option<Vec<u8>> {
@@ -4072,9 +4063,9 @@ mod tests {
         crate::sync::forget_unsent_label(doc);
     }
 
-    /// The editor's copy is carried only if it holds all of the stored one: work another
-    /// tab stored and this editor never took in is not dropped (the copies are kept aside
-    /// instead). With no copy at all nothing is decided.
+    /// The editor's copy is carried only if it holds all of the stored one (on this tab's
+    /// own line): work another tab stored and this editor never took in is not dropped (the
+    /// copies are kept aside instead). With no copy at all nothing is carried either.
     #[test]
     fn a_stored_copy_holding_more_than_the_editors_is_not_carried() {
         let b = Bodies::new();
@@ -4083,13 +4074,24 @@ mod tests {
         let mine = b.edited(&seed, &seeded_node, &b.para("Written on device A. And more. Mine."));
         let theirs_tab = b.edited(&seed, &seeded_node, &b.para("Written on device A. And more. Other tab."));
         let stored = PersistedDoc { snapshot: seed.clone(), deltas: vec![delta_between(&seed, &theirs_tab)] };
-        assert!(plan_carry(&seed, Some(&stored), Some(&mine), &canonical, "d").is_none());
-        // The stored copy is all in the editor's: carried.
+        let plan = plan_install(Some(&seed), Some(&stored), false, Some(&mine), &canonical, "d");
+        assert!(matches!(plan, InstallPlan::Install { keep: true, carried: false, adopt: None, .. }), "{plan:?}");
+        // The stored copy is all in the editor's: carried, nothing kept.
         let stored = PersistedDoc { snapshot: seed.clone(), deltas: vec![delta_between(&seed, &mine)] };
-        assert!(matches!(plan_carry(&seed, Some(&stored), Some(&mine), &canonical, "d"), Some(Planned::Carried(_))));
+        let plan = plan_install(Some(&seed), Some(&stored), false, Some(&mine), &canonical, "d");
+        let InstallPlan::Install { install, keep: false, carried: true, adopt: None, .. } = plan else {
+            panic!("carried: {plan:?}")
+        };
+        assert_eq!(shown_as(&b, &install), b.para("Written on device A. And more. Mine."));
         // Only opened: the server's copy as it is.
-        assert!(matches!(plan_carry(&seed, Some(&whole(seed.clone())), Some(&seed), &canonical, "d"), Some(Planned::Canonical)));
-        assert!(plan_carry(&seed, None, None, &canonical, "d").is_none());
+        let plan = plan_install(Some(&seed), Some(&whole(seed.clone())), false, Some(&seed), &canonical, "d");
+        let InstallPlan::Install { install, keep: false, carried: false, adopt: None, .. } = plan else {
+            panic!("the server's copy: {plan:?}")
+        };
+        assert_eq!(install, canonical);
+        // No copy at all: nothing to carry, kept-aside path (which then has nothing to keep).
+        let plan = plan_install(Some(&seed), None, false, None, &canonical, "d");
+        assert!(matches!(plan, InstallPlan::Install { keep: true, carried: false, .. }), "{plan:?}");
     }
 
     /// Review M1, the courier in another tab: a copy already carried onto the server's (it
@@ -4235,6 +4237,82 @@ mod tests {
             panic!("a new line")
         };
         let _ = generation;
+    }
+
+    /// Review round 3: `keep_beside` treats a stored copy the installed one covers by
+    /// history as adding nothing. The adopted case: another tab's carried copy is stored,
+    /// and what is installed is it merged with the server's newer copy. It does not read as
+    /// the installed copy (it lacks A's newer edit) and is marked unsent, so only the covers
+    /// rule keeps it from becoming a rescued copy.
+    #[test]
+    fn a_stored_copy_the_installed_one_covers_is_not_kept() {
+        let b = Bodies::new();
+        let written = paras(&b, &["One.", "Two.", "Three."]);
+        let server = b.hosted(&written);
+        let seed_y = b.hosted(&written);
+        let ours_y = b.edited(&seed_y, &written, &paras(&b, &["One. By Y.", "Two.", "Three."]));
+        let crate::body_carry::Carry::Carried(carried_y) = crate::body_carry::carry(&seed_y, &ours_y, &server) else {
+            panic!("Y carries")
+        };
+        let moved_on = b.edited(&server, &written, &paras(&b, &["One.", "Two.", "Three. By A."]));
+        let installed = crate::body_carry::union(&carried_y, &moved_on).unwrap();
+        assert_ne!(shown_as(&b, &installed), shown_as(&b, &carried_y), "the copies read differently");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let doc = "chapter:covered";
+        block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&carried_y)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || None, &installed, true)).unwrap();
+        assert_eq!(did, KeptBeside::NothingNew);
+        assert!(block_on(rescued_copies_in(&backend)).unwrap().is_empty());
+    }
+
+    /// The data-safety edge of that rule: a stored copy related to the installed one whose
+    /// only extra is a **deletion** (yrs keeps deletions out of the state vector, so its
+    /// state vector is covered while its delete set is not) holds something the installed
+    /// copy lacks, and is kept. A rule comparing state vectors alone would drop it.
+    #[test]
+    fn a_stored_copy_whose_only_extra_is_a_deletion_is_kept() {
+        use yrs::updates::decoder::Decode;
+        use yrs::{Array, ReadTxn, Transact};
+        let b = Bodies::new();
+        let installed = b.hosted(&paras(&b, &["One.", "Two."]));
+        // The same document with the second paragraph deleted, and nothing else.
+        let load = |bytes: &[u8]| {
+            let doc = yrs::Doc::new();
+            doc.transact_mut().apply_update(yrs::Update::decode_v1(bytes).unwrap()).unwrap();
+            doc
+        };
+        let deleted = {
+            let doc = load(&installed);
+            let content = doc.get_or_insert_array("content");
+            content.remove_range(&mut doc.transact_mut(), 1, 1);
+            let bytes = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+        assert_eq!(shown_as(&b, &deleted), paras(&b, &["One."]));
+        // The edge itself: by state vector alone, the installed copy holds all of it…
+        let (sv_installed, sv_deleted) =
+            (load(&installed).transact().state_vector(), load(&deleted).transact().state_vector());
+        assert!(
+            sv_deleted.iter().all(|(client, clock)| sv_installed.get(client) >= *clock),
+            "precondition: a state-vector comparison would call it covered"
+        );
+        // …but not by history.
+        assert_eq!(crate::sync::body_covers(&whole(installed.clone()), &whole(deleted.clone())), Some(false));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let doc = "chapter:deleted-here";
+        block_on(DocStore::with_backend(backend.clone(), doc).publish_snapshot(&deleted)).unwrap();
+        let did = block_on(keep_beside(&backend, doc, || None, &installed, true)).unwrap();
+        assert_eq!(did, KeptBeside::Kept, "a deletion is work");
+        assert_eq!(block_on(rescued_copies_in(&backend)).unwrap().len(), 1);
+        // The same for the editor's copy.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let did = block_on(keep_beside(&backend, doc, || Some(deleted.clone()), &installed, true)).unwrap();
+        assert_eq!(did, KeptBeside::Kept, "a deletion in the editor is work");
     }
 
     /// Review S3: a closed copy seeded here and never typed in takes the server's copy (so
