@@ -36,8 +36,14 @@ async function aliceWrites(page: Page): Promise<{ alice: Creds; salt: string; ch
   await importChapters(page, salt, [{ title: "Only in Salt", paragraphs: [SALT_TEXT] }]);
   const chapter = await serverChapterId(page, salt, "Only in Salt");
   await page.reload();
+  // The chapter's first sync (its provenance claim) must land before a spec cuts sync
+  // off: a body that never reached it shares no history with the server's copy, and is
+  // then kept, not delivered (`sync.rs`, `establish_body_provenance`). Without this wait
+  // the specs below raced it, and lost about one run in two, on main as well.
+  const firstSync = page.waitForResponse((r) => r.url().includes(`/sync/chapter:${chapter}`) && r.ok());
   await openChapter(page, "Only in Salt");
   await expect(page.locator("#editor-main")).toContainText(SALT_TEXT);
+  await firstSync;
   return { alice, salt, chapter };
 }
 
