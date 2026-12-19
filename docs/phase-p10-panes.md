@@ -1659,6 +1659,21 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     drop), but nothing calls it until P10c draws a second pane.
 16. **The perf harness uses the real registry**: its panes attach through
     `attach_chapter_doc` on surfaces 1000+n, and stall vetoes are per surface.
+17. **A body its editor leaves mid-round is delivered as a closed body** (`sync.rs`,
+    `register_body`). Found by the suite: an editor that moved to another scene while its
+    body's first exchange was running (a scene made on the device, its exchange waiting
+    for the project push) abandoned that round, and an open book's closed bodies wait for
+    the sweep, a minute later. The same code is on main (`binder-reader-places` "a second
+    comment" passes there because the old page was slower to switch); with panes it is
+    every pane leaving a body, so the gap is closed here: a body whose engine entry is
+    dropped because no editor holds it, and that still holds unsent work, goes to
+    `deliver_body` 1.5s later (once its last edits are stored; a 404 then waits for the
+    structure as before).
+18. **Two e2e specs fixed, not the code**: `account-switch.spec.ts`'s setup now waits for
+    the chapter's first sync before cutting sync off (it raced the provenance claim and
+    lost about one run in two on main too: a body that never reached its first round
+    shares no history with the server's and is kept, not delivered, by design), and
+    `panes-once.spec.ts` is new.
 
 **Every exit, as moved** (§7.4):
 
