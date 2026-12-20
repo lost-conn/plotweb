@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use wasm_bindgen::JsCast;
 use rinch::prelude::*;
 use rinch_core::use_store;
@@ -327,19 +326,22 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // What is open was opened on the structure, and with the right to edit, there was
     // then. When either changes (the project arrives late, or the book moves to one
     // mid-session) open it again: that attaches the right document, editable or not.
-    let opened_as = std::rc::Rc::new(Cell::new((None, true)));
     __scope.create_effect(move || {
         let structure = store.opened.get().map(|(_, s)| s);
         let now = (structure, state.read_only.get());
-        if opened_as.replace(now) == now || structure.is_none() {
-            return;
-        }
         // Each pane's, in its own pane: the same document, so not an "open" for the
         // never-twice rule (§8.1).
         rinch_core::untracked(|| {
-            for p in state.all_panes() {
-                surface::reopen(state, store, p);
+            if state.opened_as.get() == now {
+                return;
             }
+            if structure.is_some() {
+                for p in state.all_panes() {
+                    surface::reopen(state, store, p);
+                }
+            }
+            // Last: the stored layout waits for it (`stage::install`).
+            state.opened_as.set(now);
         });
     });
 
@@ -546,6 +548,28 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
+
+        // Every editor of the page types through one hidden field of the engine's, which
+        // keeps the browser's focus when the author presses from one editor into another. A
+        // word still being composed (an input method's) would go over with it, into the other
+        // pane's document, or leave that editor deaf to the keys. So it ends where it was
+        // written, before the press is anything else's.
+        if state.split {
+            let composing = std::rc::Rc::new(std::cell::Cell::new(false));
+            let watch = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+                bail_if_stale!();
+                match event.type_().as_str() {
+                    "compositionstart" => composing.set(true),
+                    "compositionend" => composing.set(false),
+                    _ if composing.get() => stage::end_composition(state, &event),
+                    _ => {}
+                }
+            }) as Box<dyn FnMut(_)>);
+            for name in ["compositionstart", "compositionend", "pointerdown"] {
+                window.add_event_listener_with_callback_and_bool(name, watch.as_ref().unchecked_ref(), true).ok();
+            }
+            watch.forget();
+        }
 
         // Pointer move — brings the chrome back, but only when it's a reach for
         // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the

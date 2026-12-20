@@ -301,6 +301,21 @@ fn took_keyboard(state: BookState, pane: PaneState) {
     untracked(|| surface::focus(state, pane.id));
 }
 
+/// A press in a pane while a word is being composed in another: that one's editor gives the
+/// keyboard up, which ends the composition into its own document.
+pub(super) fn end_composition(state: BookState, press: &web_sys::Event) {
+    use wasm_bindgen::JsCast;
+    let pressed = press
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest("[data-pane]").ok().flatten())
+        .and_then(|el| el.get_attribute("data-pane"));
+    let Some(pressed) = pressed else { return };
+    for pane in state.all_panes().into_iter().filter(|p| p.id.to_string() != pressed) {
+        pane.handle.get().blur();
+    }
+}
+
 /// A press in `pane` (§3.1): it is focused before the press does anything else.
 fn pressed_in(state: BookState, pane: PaneState) {
     untracked(|| {
@@ -952,8 +967,12 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
     __scope.create_effect(move || {
         let ready = store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == state.bid_signal.get()));
         let wanted = state.layout_wanted.with(|w| w.is_some());
+        // What it is opened on (told a moment after the binder) is settled, or every pane
+        // would be opened twice.
+        let on = store.opened.get().filter(|(id, _)| *id == state.bid_signal.get()).map(|(_, s)| s);
+        let settled = on.is_some() && state.opened_as.get() == (on, false);
         // Each pane starts in the manuscript last worked in: that has to be known too.
-        if ready && wanted && state.open_ms_read.get() {
+        if ready && wanted && settled && state.open_ms_read.get() {
             untracked(|| apply_wanted(state, store));
         }
     });

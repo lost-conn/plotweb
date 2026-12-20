@@ -196,6 +196,9 @@ pub(super) struct BookState {
     pub filling: Signal<bool>,
     /// The manuscript this device last worked in has been looked for (`open_ms::restore`).
     pub open_ms_read: Signal<bool>,
+    /// The structure, and whether read-only, that what is open was last opened on (the
+    /// page's own effect keeps it, after opening again whatever was open on another).
+    pub opened_as: Signal<(Option<crate::local_book::Structure>, bool)>,
     pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// True while the author is actively typing in the chapter editor — sidebar,
     /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
@@ -630,6 +633,7 @@ impl BookState {
             layout_writes: Signal::new(super::panes_store::Writes::NotRead),
             filling: Signal::new(false),
             open_ms_read: Signal::new(false),
+            opened_as: Signal::new((None, true)),
             layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),

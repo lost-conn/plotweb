@@ -203,8 +203,10 @@ test("a pane following When: the tick of each scene, and an excluded one's only 
   await shows(page, 1, "Cliff");
   await toggle.click();
   await expect(badge(page, 0)).toHaveText("Following time of Cliff");
-  await expect(tick(page, "Cliff")).toBeInViewport();
+  // The toggle is the author in the timeline, which is left where it is until they leave.
   await focused(page, 0);
+  await crumbOf(page, 1).click();
+  await expect(tick(page, "Cliff")).toBeInViewport();
 });
 
 test("a pane following Setting: changed with the scene, its note trashed, and restored", async ({ page }) => {

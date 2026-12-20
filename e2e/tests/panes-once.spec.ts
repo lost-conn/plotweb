@@ -357,7 +357,7 @@ test("feedback's quote is shown and scrolled to in the pane that has the scene",
   const { bookId } = await panesProject(page, "Feedback panes");
   const paragraphs = Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1} of the long way round, with words enough to wrap in a pane.`);
   const [long] = await importChapters(page, bookId, [{ title: "Long", paragraphs: [...paragraphs, "The last cairn stood alone."] }]);
-  await comment(page, bookId, long, "The last cairn", "Which cairn?");
+  await comment(page, bookId, long, "last cairn stood", "Which cairn?");
   await page.reload();
   await clickRow(page, "Harbour");
   await clickRow(page, "Long", "Shift");

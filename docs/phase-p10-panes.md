@@ -1910,7 +1910,11 @@ open takes, and **nothing follows and nothing is written until the last is fille
 pane is about to show, leave that pane empty and have it stored so. Each pane starts in the
 manuscript this device last worked in (`plotweb_open_ms/{book}`, §3.4), which is waited for
 (the desktop reads it from the store) rather than taken as the primary and written back.
-Something that is not in the project opens nothing, and no pane is made for it.
+They are filled only once the page has settled what the project is opened on
+(`BookState::opened_as`): a fill in the same flush as its arrival was opened again at once,
+a second fetch and attach for every pane at every load.
+Something that is not in the project on this device (feedback on a scene another device made
+a moment ago) opens nothing: no pane is made for it, and the message says so.
 A layout of several panes with the switch **off** is left as it is and not written over;
 it returns when the switch is on again. With it **on**, two tabs of one project each keep
 their own panes, and the last to change writes the record. A layout with stacked panes (a
@@ -1931,13 +1935,24 @@ the account cannot open is never drawn, and its record is not touched.
   any pane's editor holds its document (`name_still_wanted`).
 - Find's "wait until the chapter is in the editor" and its Replace all, the feedback quote,
   a history restore and the page-leave flush each took "the" editor; they ask which pane
-  holds the scene now.
+  holds the scene now. The quote also scrolled the page's first text and, its highlight
+  over, rejoined the split text of the page's first editor: both are its own pane's now.
+- The binder is rebuilt a moment after a write. A follow pane whose note was trashed here
+  read the card from the old one and opened the note again in the pane its delete had just
+  emptied; a retarget asks the project itself (`stage::still_there`).
 - The page's menus, pickers, card and sigil state, the typography preview and the timeline's
   own signals are each pane's (`BookState::at`).
 - An effect that writes what it reads is not run again for it (rinch drops that wake-up):
   harmless with one pane, wrong where one pane's change decides another's. The follow
   panes' effect goes round until nothing moves, and the layout record is brought into step
   after the panes' manuscripts are settled, in the same run.
+- A word half composed with an input method went with the keyboard into the next pane's
+  editor, as the engine types for all of them through one field: it could have been
+  committed there, and where the browser does not end it on a press (DevTools' own input;
+  no real input method was tried) that editor took no keys at all. A press in another pane
+  now ends it first, where it was written (`stage::end_composition`; `panes-ime.spec.ts`).
+  The panes' own keys do nothing while a word is being composed. On the desktop rinch drops
+  an unfinished composition when its editor loses the keyboard, as with one pane.
 - Closing a pane, or a page with several, left its surface bound and its document counted as
   open for good (§18 item 10; 19.1 item 7).
 

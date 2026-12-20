@@ -745,7 +745,7 @@ for (const record of ["none", "one this build cannot read"] as const) {
     // Its row, asked for beside: it is open already, so there is still one pane.
     await clickRow(page, "Tidewater", "Shift");
     await page.waitForTimeout(300);
-    await paneCount(page, 0);
+    await paneCount(page, 1);
     await expect(page.locator("#manuscript-view")).toHaveCount(1);
   });
 }
