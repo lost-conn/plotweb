@@ -2857,6 +2857,15 @@ pub(super) const STAGE_CSS: &str = r#"
     background: var(--rinch-color-body);
     outline: none;
 }
+/* The pane itself has the keyboard (Ctrl+Alt+arrows, Tab): §11. */
+.pane:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6);
+    pointer-events: none;
+    z-index: 5;
+}
 .pane-slot + .pane-slot .pane { border-left: 1px solid var(--rinch-color-border); }
 .pane-body {
     flex: 1;
@@ -2869,6 +2878,8 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane.is-beside.off > .pane-body { opacity: .82; }
 /* Kept, not taken away: the prose does not move when its pane is focused. */
 .pane.is-beside.off .toolbar { visibility: hidden; }
+/* In a column too narrow for it in one row: two, rather than tools out of reach. */
+.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; max-height: 96px; }
 
 /* ── The strip ── */
 .pane-strip {
@@ -2895,7 +2906,7 @@ pub(super) const STAGE_CSS: &str = r#"
     white-space: nowrap;
     text-overflow: ellipsis;
 }
-.crumb-part + .crumb-part::before { content: " \203A "; opacity: .6; }
+.crumb-part + .crumb-part::before { content: "\203A"; margin: 0 5px; font-weight: 400; opacity: .6; }
 .crumb-part:last-child { font-weight: 600; }
 .pane-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--rinch-color-dimmed); }
 .pane-dot.ok { background: var(--rinch-color-teal-6); }

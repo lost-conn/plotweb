@@ -267,18 +267,8 @@ pub(super) fn keyboard_to(state: BookState, id: PaneId, into_text: bool) {
     state.focus_guard.set(Some((id, guard)));
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(0, move || {
-            if !state.live() || state.layout.with(|l| l.focus) != id {
-                return;
-            }
-            // On a phone this would bring up the keyboard for opening something.
-            if drawn(state) == Drawing::Stops {
-                return;
-            }
-            let Some(pane) = state.pane(id) else { return };
-            if into_text && pane.node().is_some() && pane.node() == pane.loaded.get() {
-                pane.handle.get().focus();
-            } else if let Some(root) = pane.root.get() {
-                root.focus();
+            if state.live() && state.layout.with(|l| l.focus) == id {
+                give_keyboard(state, id, into_text);
             }
         });
         rinch_core::set_timeout(FOCUS_GUARD_MS, move || {
@@ -287,6 +277,20 @@ pub(super) fn keyboard_to(state: BookState, id: PaneId, into_text: bool) {
             }
         })
     });
+}
+
+/// [`keyboard_to`], now.
+fn give_keyboard(state: BookState, id: PaneId, into_text: bool) {
+    // On a phone this would bring up the keyboard for opening something.
+    if drawn(state) == Drawing::Stops {
+        return;
+    }
+    let Some(pane) = state.pane(id) else { return };
+    if into_text && pane.node().is_some() && pane.node() == pane.loaded.get() {
+        pane.handle.get().focus();
+    } else if let Some(root) = pane.root.get() {
+        root.focus();
+    }
 }
 
 /// The keyboard arrived in `pane` (Tab, a click, a screen reader): it is the focused one.
@@ -315,10 +319,13 @@ pub(super) fn focus_move(state: BookState, dir: Dir) -> bool {
     }
     let mut next = state.layout.get();
     if !next.focus_move(dir) {
-        return false;
+        // No pane on that side: nothing, but not a word's move in the text either.
+        return next.pane_count() > 1;
     }
     surface::focus(state, next.focus);
-    keyboard_to(state, next.focus, true);
+    // At once: no press is left to finish, and the next key typed belongs there.
+    state.focus_guard.set(None);
+    give_keyboard(state, next.focus, true);
     true
 }
 
