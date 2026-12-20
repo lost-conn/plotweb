@@ -423,7 +423,8 @@ where
     let close_spell_menu = move || spell_menu.set(None);
 
     let open_spell_menu = move || {
-        if !store.spellcheck_enabled.get() || state.read_only.get() {
+        // Nor over text its own document is about to replace: the word's place would move.
+        if !store.spellcheck_enabled.get() || state.read_only.get() || chapter_handle.get().is_read_only() {
             spell_menu.set(None);
             return;
         }
@@ -678,8 +679,9 @@ where
                     {move || format!("{} words", editor_word_count.get())}
                 }
                 div {
-                    class: {|| format!("save-indicator {}", save_status.get())},
-                    {move || match save_status.get() {
+                    class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
+                    {move || match super::super::surface::shown_status(pane.id, save_status) {
+                        "opening" => super::super::surface::OPENING.to_string(),
                         "saving" => "Saving...".to_string(),
                         // "Saved" has to mean the same thing everywhere. For a
                         // cut-over book sync is how an edit reaches the server,

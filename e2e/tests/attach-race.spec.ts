@@ -9,6 +9,7 @@ import {
   openNote,
   registerNewUser,
   returnChrome,
+  serverNotes,
   unsentLabels,
 } from "./helpers";
 
@@ -138,7 +139,7 @@ async function project(page: Page) {
   await expect.poll(onServer, { timeout: 30_000 }).toContain("Synced.");
   const doc = `chapter:${harbour}`;
   await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).not.toContain(doc);
-  return { doc, onServer };
+  return { bookId, doc, onServer };
 }
 
 for (const away of ["note", "scene"] as const) {
@@ -211,6 +212,213 @@ for (const away of ["note", "scene"] as const) {
     await expect.poll(onServer, { timeout: 60_000 }).toContain("Typed and unsent. Typed during it. And after.");
   });
 }
+
+// ── Typing before the document is in the editor ──────────────────────────────
+//
+// A scene or note that is opened shows the text the server sent, then the document stored
+// here takes its place, once the store and the document's lock answer. What was typed in
+// between went with the text it was typed into: shown, called "Saved", and gone. The editor
+// takes no typing until its document is in it, and all of it from then on, with no click.
+
+/** Everything in this browser's store whose key starts with `prefix`. */
+const keysUnder = (page: Page, prefix: string) =>
+  page.evaluate(async (prefix) => {
+    const found: string[] = [];
+    for (const { name } of await indexedDB.databases()) {
+      const db = await new Promise<IDBDatabase>((ok, no) => {
+        const open = indexedDB.open(name!);
+        open.onsuccess = () => ok(open.result);
+        open.onerror = () => no(open.error);
+      });
+      for (const store of Array.from(db.objectStoreNames)) {
+        const keys = await new Promise<IDBValidKey[]>((ok, no) => {
+          const all = db.transaction(store).objectStore(store).getAllKeys();
+          all.onsuccess = () => ok(all.result);
+          all.onerror = () => no(all.error);
+        });
+        found.push(...keys.map(String).filter((k) => k.startsWith(prefix)));
+      }
+      db.close();
+    }
+    return found;
+  }, prefix);
+
+/** What `pane` holds, markup included, without the caret drawn over it. */
+const holds = (pane: ReturnType<typeof editor>) =>
+  pane.locator("[data-pm-editor]").evaluate((el) => {
+    const copy = el.cloneNode(true) as Element;
+    copy.querySelectorAll("[data-pm-caret]").forEach((caret) => caret.remove());
+    return copy.innerHTML;
+  });
+
+/** Type and format in every way the page offers, into an editor that takes none of it. */
+async function tryToEdit(page: Page, pane: ReturnType<typeof editor>) {
+  const text = await holds(pane);
+  const toolbar = page.locator(".toolbar:visible");
+  await toolbar.locator("button").nth(5).click(); // H1
+  await pane.locator("[data-pm-editor]").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("Typed early.");
+  for (const key of ["Enter", "Backspace", "Control+b", "Control+z", "Control+Shift+KeyE"]) await page.keyboard.press(key);
+  await page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "Pasted early.");
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await page.keyboard.insertText("Composed early.");
+  expect(await holds(pane)).toBe(text);
+}
+
+for (const kind of ["scene", "note"] as const) {
+  for (const waits of ["its stored copy is read", "another tab holds its lock"] as const) {
+    test(`a ${kind} takes typing as soon as its document is in, and none before, while ${waits}`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const { bookId, doc: scene } = await project(page);
+      const [ines] = await serverNotes(page, bookId, ["Ines"]);
+      const pane = kind === "scene" ? editor(page) : page.locator("#note-editor-main");
+      const says = page.locator(kind === "scene" ? ".save-indicator" : ".note-save-indicator");
+      const doc = kind === "scene" ? scene : `note:${ines.id}`;
+      const onServer = async () =>
+        JSON.stringify(
+          await (
+            await page.request.get(`/api/books/${bookId}/${kind === "scene" ? "chapters" : "notes"}/${doc.split(":")[1]}`)
+          ).json(),
+        );
+      const open = (page: Page) => (kind === "scene" ? openChapter(page, "Harbour") : openNote(page, "Ines"));
+      if (kind === "note") {
+        // Something stored for it to show.
+        await open(page);
+        await pane.locator("[data-pm-editor]").click();
+        await page.keyboard.type("Start. Synced.");
+        await returnChrome(page);
+        await expect.poll(onServer, { timeout: 30_000 }).toContain("Synced.");
+        await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).not.toContain(doc);
+      }
+      await openChapter(page, "Cliff");
+      await expect(editor(page)).toContainText("Cliff text.");
+
+      let letGo: () => Promise<unknown>;
+      if (waits === "its stored copy is read") {
+        await hold(page, doc, 0);
+        letGo = () => release(page, doc);
+      } else {
+        await page.evaluate(
+          (doc) =>
+            new Promise<void>((held) => {
+              void navigator.locks.request(`plotweb-store/${doc}`, () => {
+                held();
+                return new Promise<void>((done) => (window.__idb.release = done));
+              });
+            }),
+          doc,
+        );
+        letGo = () => release(page, doc);
+      }
+      await open(page);
+      await expect(pane).toContainText("Start. Synced.");
+      if (waits === "its stored copy is read") await held(page);
+
+      await tryToEdit(page, pane);
+      // It says what it is doing once that takes a while, and "Saved" of nothing typed.
+      await expect(says).toHaveText("Opening\u2026");
+      await page.waitForTimeout(3500); // Past both autosaves, which would say "Saved".
+      await expect(says).toHaveText("Opening\u2026");
+
+      // No click: the editor kept the keyboard, and the caret its place.
+      await letGo();
+      await expect(says).toHaveText("Saved");
+      await page.keyboard.type(" Typed after.");
+      await expect(pane).toContainText("Start. Synced. Typed after.");
+      await expect.poll(onServer, { timeout: 30_000 }).toContain("Start. Synced. Typed after.");
+      expect((await onServer()).split("Typed after.").length).toBe(2);
+      expect(await onServer()).not.toContain("early");
+      await expect.poll(() => unsentLabels(page), { timeout: 15_000 }).not.toContain(doc);
+      await expect(says).toHaveText("Saved");
+      expect(await keysUnder(page, "_rescue/")).toEqual([]);
+      await page.reload();
+      await open(page);
+      await expect(pane).toContainText("Start. Synced. Typed after.");
+    });
+  }
+}
+
+test("nothing is typed into what a scene's fetched text is about to replace", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { bookId, doc, onServer } = await project(page);
+  const held: Array<() => void> = [];
+  const hold = () =>
+    page.route(new RegExp(`/api/books/[^/]+/chapters/${doc.split(":")[1]}$`), async (route) => {
+      await new Promise<void>((go) => held.push(go));
+      await route.continue();
+    });
+  // The page's first scene: an empty editor with nothing behind it. Then over another scene.
+  for (const before of ["nothing", "Cliff"]) {
+    await page.reload();
+    if (before === "Cliff") {
+      await openChapter(page, "Cliff");
+      await expect(editor(page)).toContainText("Cliff text.");
+      await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+    }
+    await hold();
+    await openChapter(page, "Harbour");
+    await expect.poll(() => held.length).toBe(1);
+    await editor(page).locator("[data-pm-editor]").click();
+    await page.keyboard.type("Typed early.");
+    await expect(editor(page)).not.toContainText("early");
+    await expect(page.locator(".save-indicator")).toHaveText("Opening\u2026");
+    held.pop()!();
+    await page.unrouteAll({ behavior: "wait" });
+    await expect(editor(page)).toContainText("Start. Synced.");
+    await expect(page.locator(".save-indicator")).toHaveText("Saved");
+    await page.keyboard.type(`After ${before}. `);
+    await expect.poll(onServer, { timeout: 30_000 }).toContain(`After ${before}. `);
+    await returnChrome(page);
+  }
+  expect(await onServer()).not.toContain("early");
+  const chapters = await (await page.request.get(`/api/books/${bookId}/sections`)).json();
+  expect(JSON.stringify(chapters)).not.toContain("early");
+});
+
+test("a note with no body yet takes its first text once it is open", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { bookId } = await project(page);
+  const made = await page.request.post(`/api/books/${bookId}/notes`, { data: { title: "Bare" } });
+  const doc = `note:${(await made.json()).id}`;
+  await page.reload();
+  await hold(page, doc, 0);
+  await openNote(page, "Bare");
+  await held(page);
+  const pane = page.locator("#note-editor-main");
+  await tryToEdit(page, pane);
+  await release(page, doc);
+  await expect(page.locator(".note-save-indicator")).toHaveText("Saved");
+  await page.keyboard.type("Its first text.");
+  await expect(pane).toContainText("Its first text.");
+  const onServer = async () =>
+    JSON.stringify(await (await page.request.get(`/api/books/${bookId}/notes/${doc.split(":")[1]}`)).json());
+  await expect.poll(onServer, { timeout: 30_000 }).toContain("Its first text.");
+  expect(await onServer()).not.toContain("early");
+  expect(await keysUnder(page, "_rescue/")).toEqual([]);
+});
+
+test("an editor whose attach failed can be typed into, and is not called saved", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { doc } = await project(page);
+  await openNote(page, "Ines");
+  await page.evaluate((doc) => {
+    window.__idb.fail = `${doc}/`;
+  }, doc);
+  await openChapter(page, "Harbour");
+  await expect(editor(page)).toContainText("Synced.");
+  await expect(editor(page).locator("[data-pm-readonly]")).toHaveCount(0);
+  await editor(page).locator("[data-pm-editor]").click();
+  await page.keyboard.type("Typed with no document. ");
+  await expect(editor(page)).toContainText("Typed with no document.");
+  const says = page.locator(".save-indicator");
+  await expect(says).toContainText("Unsaved");
+  await page.waitForTimeout(3500);
+  await expect(says).toContainText("Unsaved");
+});
 
 test("a scene whose attach failed is attached when it is opened again", async ({ page }) => {
   test.setTimeout(120_000);

@@ -2644,6 +2644,10 @@ pub(super) const BINDER_CSS: &str = r#"
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
+/* An editor waiting for its text takes no typing for a moment (`local_store`, "An editor
+   waiting for its text"); rinch hides a read-only editor's placeholder, which would blink.
+   Not in one that stays read-only: a book without a binder, a node with no text. */
+.book-workspace:not(.is-read-only) .editor-content[data-doc*=":"] [data-pm-editor][data-pm-readonly] [data-pm-placeholder] { display: block; }
 /* Nothing to write with where nothing can be written. */
 .book-workspace.is-read-only .editor-layout .toolbar,
 .book-workspace.is-read-only .note-edit-tools { display: none; }

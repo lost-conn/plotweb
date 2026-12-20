@@ -38,9 +38,8 @@
 //! moment the REST body is in the editor model, but `attach_chapter` is still
 //! in flight at that point — and when it lands it either adopts this device's
 //! stored document (replacing the model) or seeds a fresh one from the REST
-//! content. A replacement made in that window is discarded by whichever of those
-//! happens, silently, with the editor showing the right text for a fraction of a
-//! second first. So readiness is the pane's `loaded` **and**
+//! content. The editor takes no edit in that window (whichever of those happens would
+//! replace it), so a replacement made there changes nothing. So readiness is the pane's `loaded` **and**
 //! `local_store::body_is_open`, polled; see [`when_chapter_ready`].
 
 use rinch::prelude::*;

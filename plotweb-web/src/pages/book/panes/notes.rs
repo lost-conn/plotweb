@@ -70,7 +70,9 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, p
 /// or the right to edit changed ([`surface::reopen`]).
 pub(in crate::pages::book) fn load_note(state: BookState, store: AppStore, pane: PaneState, note_id: String) {
     // The pane shows the note, so no save may name it until it is loaded again.
+    // Nor may anything be typed: what is fetched replaces it.
     pane.loaded.set(None);
+    crate::local_store::hold_for_text(pane.id, &pane.handle.get());
     load_note_then(state, store, pane, note_id, false);
 }
 
@@ -107,6 +109,10 @@ fn load_note_then(state: BookState, store: AppStore, pane: PaneState, note_id: S
             };
             if result.is_err() {
                 crate::local_book::notice(super::chapters::COULD_NOT_OPEN);
+                // Unless the pane goes on showing a node of its own, still attaching.
+                if pane.loaded.get().is_none() {
+                    crate::local_store::text_did_not_come(pane.id);
+                }
             }
             if let Ok(note) = result {
                 if show {

@@ -181,6 +181,9 @@ pub(in crate::pages::book) fn load_chapter(
     // against `new_cid` while the model still holds the previous chapter (or note: the
     // pane has one editor for both).
     pane.loaded.set(None);
+    // Nor may anything be typed: it would go to the node still in the editor, or (the
+    // page's first) to none, and be replaced by what is fetched.
+    crate::local_store::hold_for_text(pane.id, &pane.handle.get());
     api::get::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
         move |result| {
@@ -205,6 +208,9 @@ pub(in crate::pages::book) fn load_chapter(
         };
         if result.is_err() {
             crate::local_book::notice(COULD_NOT_OPEN);
+            if pane.is_request(request) {
+                crate::local_store::text_did_not_come(pane.id);
+            }
         }
         if let Ok(chapter) = result {
             // Bail if the user switched away while this fetch was in flight, so a

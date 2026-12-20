@@ -1698,7 +1698,16 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
       pane is numbered. An author who leaves a scene and comes back has the pane bound to
       the same document again, by another attach: the first one's step would find the right
       name there and an editor that is not its own.
-    - **What was typed during an attach is stored before the document's lock is let go**
+    - **The editor takes no typing until its document is in it** (`open_for_typing`), from
+      the moment the page starts to fetch the node (`hold_for_text`): what was typed into the
+      text shown meanwhile went with that text. However the attach ends, the editor is opened
+      again to what the book allows, unless the pane moved on. A wait over a second says
+      "Opening…" where the save line is. A fetch that fails leaves the editor shut: it holds
+      nothing of what is shown; opening the node again fetches again. The same holds while a
+      tab's copy is kept aside before another document replaces it (`install_server_body`,
+      `adopt_moved_line`).
+    - **What was typed after that, during the rest of the attach, is stored before the
+      document's lock is let go**
       (`OutboundSink::settle`), under the document it was typed into, wherever the pane is by
       then. An attach that brings the author back waits for that lock, so it reads it. It is
       counted unsent when the session registers, or when the attach finds its pane gone,
@@ -1712,7 +1721,7 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
       for.
     - **An attach that fails** leaves an editor with no document behind it. The save line
       says so now (the seed refusal's "Unsaved"), instead of "Saved".
-    Tests: `an_attach_left_*`, `typing_during_an_attach_*`, `typing_into_a_document_replaced_*`,
+    Tests: `an_editor_takes_*`, `what_is_typed_while_*`, `an_attach_left_*`, `typing_during_an_attach_*`, `typing_into_a_document_replaced_*`,
     `a_superseded_attach_*` and `a_step_whose_pane_moved_on_*` move the pane on at every
     store call of each step; `attach-race.spec.ts` holds one IndexedDB read open in the
     browser.
