@@ -1,16 +1,15 @@
 //! Editor pane: the chapter prose surface, its topbar (title, word count, save
 //! status) and the feedback sidebar. Also home to
-//! `scroll_to_text_in_editor` (which finds the words with `quote_match`), shared with the
+//! `scroll_to_text_in_editor` (which highlights the words: `quote_highlight`), shared with the
 //! feedback cards (`super::super::feedback`) that jump into this pane.
 
 use rinch::prelude::*;
-use wasm_bindgen::JsCast;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::pages::editor_utils;
-use crate::pages::quote_match::{self, normalize_whitespace, normalize_whitespace_map, utf8_byte_to_utf16};
-use crate::rinch_backend::Editor;
+use crate::rinch_backend::{Editor, ScrollAlign};
 
+use super::super::quote_highlight;
 use super::super::sigils;
 use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
@@ -44,281 +43,32 @@ fn focus_editor_from_blank_click(handle: &crate::rinch_backend::EditorHandle) {
     handle.focus();
 }
 
-/// Scroll to and highlight a piece of text within pane `surface`'s editor.
-/// Walks all text nodes in its scene-mode editor, finds a match for `selected_text`
-/// (disambiguating with `context_block` if there are multiple matches),
-/// creates a Selection over it, scrolls it into view, and applies a flash highlight.
-pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_text: &str, context_block: &str) {
-    log::info!("scroll_to_text_in_editor called, text='{}'", truncate_chars(selected_text, 40));
-    if selected_text.is_empty() {
+/// Scroll `pane`'s editor to the words a comment quotes and highlight them for a moment
+/// (`quote_highlight`), told apart by `context_block` if the scene has them more than once.
+///
+/// While the scene is still being opened this waits: the document stored here replaces the
+/// text on screen when it comes (`local_store::attach_chapter`), and a highlight with it.
+pub(in crate::pages::book) fn scroll_to_text_in_editor(pane: PaneState, selected_text: &str, context_block: &str) {
+    if !crate::local_store::waits_for_text(pane.id) {
+        let handle = pane.handle.get();
+        let Some((from, to)) = quote_highlight::find(&handle.doc(), selected_text, context_block) else {
+            log::warn!("scroll_to_text: '{}' is not in the scene", truncate_chars(selected_text, 40));
+            return;
+        };
+        quote_highlight::show(&handle, from, to);
+        // The line it starts on a third of the way down, with what comes before in sight.
+        handle.scroll_into_view_aligned(from, to, ScrollAlign::Fraction(1.0 / 3.0));
         return;
     }
-
-    let doc = match crate::platform::window().and_then(|w| w.document()) {
-        Some(d) => d,
-        None => { log::warn!("scroll_to_text: no document"); return; }
-    };
-    let selector = format!(".editor-content[data-mode=\"scene\"][data-surface=\"{surface}\"]");
-    let editor = match doc.query_selector(&selector).ok().flatten() {
-        Some(el) => el,
-        None => { log::warn!("scroll_to_text: no editor in pane {surface}"); return; }
-    };
-
-    let scroller = editor.closest(".editor-scroll");
-
-    // Collect all text content with node boundaries.
-    // Insert a single space at block-element boundaries so that cross-paragraph
-    // selections (which include \n between blocks) can still be matched after
-    // we normalize whitespace in both the needle and the haystack.
-    let mut text_nodes: Vec<web_sys::Node> = Vec::new();
-    let mut full_text = String::new();
-    let mut node_offsets: Vec<(usize, usize)> = Vec::new(); // (start_byte, end_byte) in full_text
-
-    collect_text_nodes_spaced(&editor, &mut text_nodes, &mut full_text, &mut node_offsets);
-
-    // Normalize whitespace: collapse runs of whitespace into a single space.
-    // Build a mapping from normalized byte offset back to original byte offset.
-    let (norm_text, norm_to_orig) = normalize_whitespace_map(&full_text);
-
-    // Normalize the needle the same way
-    let norm_needle = normalize_whitespace(selected_text);
-    if norm_needle.is_empty() {
-        return;
-    }
-
-    // Find all matches of the normalized needle in the normalized text
-    let mut matches = quote_match::occurrences(&norm_text, &norm_needle);
-
-    // Fuzzy fallback: if no exact match, try progressively shorter prefixes
-    // (the author may have edited the text after feedback was left)
-    if matches.is_empty() && norm_needle.len() > 20 {
-        let min_len = norm_needle.len() / 2;
-        let mut try_len = norm_needle.len() - 1;
-        while try_len >= min_len {
-            // Ensure we don't cut in the middle of a UTF-8 char
-            while try_len > 0 && !norm_needle.is_char_boundary(try_len) {
-                try_len -= 1;
+    let (scene, quote) = (pane.loaded.get(), (selected_text.to_string(), context_block.to_string()));
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(50, move || {
+            // Not once the page is left, or the pane shows something else.
+            if pane.loaded.is_alive() && pane.loaded.get() == scene {
+                scroll_to_text_in_editor(pane, &quote.0, &quote.1);
             }
-            if try_len == 0 { break; }
-            let prefix = &norm_needle[..try_len];
-            matches = quote_match::occurrences(&norm_text, prefix);
-            if !matches.is_empty() {
-                log::info!("scroll_to_text: fuzzy match with {}/{} chars", try_len, norm_needle.len());
-                break;
-            }
-            try_len -= 1;
-        }
-    }
-
-    if matches.is_empty() {
-        log::warn!("scroll_to_text: '{}' not found in editor content ({} chars)", truncate_chars(selected_text, 40), full_text.len());
-        return;
-    }
-    log::info!("scroll_to_text: found {} match(es)", matches.len());
-
-    // Determine the effective needle length used (may be shorter if fuzzy matched)
-    let effective_needle_len = if matches.is_empty() { norm_needle.len() } else {
-        // Check if first match is an exact-length match
-        let first = matches[0];
-        if norm_text[first..].starts_with(&norm_needle) {
-            norm_needle.len()
-        } else {
-            // Fuzzy: find the prefix length that matched
-            let mut l = norm_needle.len() - 1;
-            while l > 0 {
-                if norm_needle.is_char_boundary(l) && norm_text[first..].starts_with(&norm_needle[..l]) {
-                    break;
-                }
-                l -= 1;
-            }
-            l
-        }
-    };
-
-    // Pick the best match using context_block for disambiguation
-    let norm_context = normalize_whitespace(context_block);
-    let Some(norm_match_start) =
-        quote_match::best_match(&norm_text, &matches, effective_needle_len, &norm_context)
-    else {
-        return;
-    };
-
-    // Map normalized offsets back to original byte offsets
-    let match_start = norm_to_orig[norm_match_start];
-    let match_end = if norm_match_start + effective_needle_len < norm_to_orig.len() {
-        norm_to_orig[norm_match_start + effective_needle_len]
-    } else {
-        full_text.len()
-    };
-
-    // Map byte offsets back to text node + byte offset within that node,
-    // then convert to UTF-16 code unit offsets for the DOM Range/Text APIs.
-    let (start_node_idx, start_byte_off) = byte_offset_to_node(&node_offsets, match_start);
-    let (end_node_idx, end_byte_off) = byte_offset_to_node(&node_offsets, match_end);
-
-    // Convert UTF-8 byte offsets to UTF-16 code unit offsets
-    let start_text = text_nodes[start_node_idx].text_content().unwrap_or_default();
-    let end_text = text_nodes[end_node_idx].text_content().unwrap_or_default();
-    let start_u16 = utf8_byte_to_utf16(&start_text, start_byte_off);
-    let end_u16 = utf8_byte_to_utf16(&end_text, end_byte_off);
-
-    log::info!("scroll_to_text: node {}[{}] -> node {}[{}] (u16: {} -> {})",
-        start_node_idx, start_byte_off, end_node_idx, end_byte_off, start_u16, end_u16);
-
-    // Create a Range over the matched text
-    let range = match doc.create_range() {
-        Ok(r) => r,
-        Err(e) => { log::warn!("scroll_to_text: create_range failed: {:?}", e); return; }
-    };
-    if let Err(e) = range.set_start(&text_nodes[start_node_idx], start_u16) {
-        log::warn!("scroll_to_text: set_start failed: {:?}", e);
-        return;
-    }
-    if let Err(e) = range.set_end(&text_nodes[end_node_idx], end_u16) {
-        log::warn!("scroll_to_text: set_end failed: {:?}", e);
-        return;
-    }
-
-    // Scroll the start of the match into view within .editor-scroll
-    let start_parent = match text_nodes[start_node_idx].parent_element() {
-        Some(el) => el,
-        None => return,
-    };
-    // This pane's: the page has one for each scene it shows.
-    if let Ok(Some(scroll_container)) = scroller {
-        let el_rect = start_parent.get_bounding_client_rect();
-        let container_rect = scroll_container.get_bounding_client_rect();
-        let scroll_top = scroll_container.scroll_top() as f64;
-        // Scroll so the target is roughly 1/3 from the top of the container
-        let target = scroll_top + el_rect.top() - container_rect.top()
-            - container_rect.height() / 3.0;
-        scroll_container.set_scroll_top(target.max(0.0) as i32);
-    }
-
-    // Select the range so it's visually highlighted with the browser's native selection
-    if let Some(selection) = doc.get_selection().ok().flatten() {
-        selection.remove_all_ranges().ok();
-        selection.add_range(&range).ok();
-    }
-
-    // Also apply a temporary flash highlight to each text node in the range.
-    // We wrap individual text nodes (not the whole range) to avoid the
-    // cross-element-boundary error that surround_contents throws.
-    let mut marks: Vec<web_sys::Element> = Vec::new();
-    for idx in start_node_idx..=end_node_idx {
-        if idx >= text_nodes.len() { break; }
-        let node = &text_nodes[idx];
-        let text = node.text_content().unwrap_or_default();
-        if text.is_empty() { continue; }
-
-        // Figure out the slice of this text node that's part of the match (in UTF-16 units)
-        let node_u16_len: u32 = text.encode_utf16().count() as u32;
-        let slice_start_u16 = if idx == start_node_idx { start_u16 } else { 0 };
-        let slice_end_u16 = if idx == end_node_idx { end_u16 } else { node_u16_len };
-
-        if slice_start_u16 == 0 && slice_end_u16 == node_u16_len {
-            // Whole text node is in the match — wrap it directly
-            if let Ok(mark) = doc.create_element("mark") {
-                mark.set_class_name("feedback-highlight");
-                if let Some(parent) = node.parent_node() {
-                    parent.insert_before(&mark, Some(node)).ok();
-                    mark.append_child(node).ok();
-                    marks.push(mark);
-                }
-            }
-        } else {
-            // Partial text node — split and wrap the matched portion
-            if let Ok(text_node) = node.clone().dyn_into::<web_sys::Text>() {
-                // Split at slice_end first (so offsets stay valid), then at slice_start
-                let _after = text_node.split_text(slice_end_u16).ok();
-                let matched = text_node.split_text(slice_start_u16).ok();
-                if let Some(matched_node) = matched {
-                    if let Ok(mark) = doc.create_element("mark") {
-                        mark.set_class_name("feedback-highlight");
-                        if let Some(parent) = matched_node.parent_node() {
-                            parent.insert_before(&mark, Some(&matched_node)).ok();
-                            mark.append_child(&matched_node).ok();
-                            marks.push(mark);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Remove marks after animation (2s)
-    // Web-only: `marks` are DOM nodes this function found by querying the
-    // document, so on native it is always empty and there is nothing to unwind.
-    if !marks.is_empty() {
-        crate::web_only! {
-        let closure = wasm_bindgen::closure::Closure::once(move || {
-            for mark in &marks {
-                if let Some(parent) = mark.parent_node() {
-                    while let Some(child) = mark.first_child() {
-                        parent.insert_before(&child, Some(mark)).ok();
-                    }
-                    parent.remove_child(mark).ok();
-                }
-            }
-            // Merge the split text nodes back together, in the editor they were split in:
-            // the engine holds the first part of each.
-            editor.normalize();
-        });
-        if let Some(window) = crate::platform::window() {
-            window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                closure.as_ref().unchecked_ref(),
-                2000,
-            ).ok();
-        }
-        closure.forget();
-        }
-    }
-}
-
-/// Recursively collect text nodes under `node`, inserting a space at block-element
-/// boundaries so that cross-paragraph selections can be matched.
-fn collect_text_nodes_spaced(
-    node: &web_sys::Node,
-    text_nodes: &mut Vec<web_sys::Node>,
-    full_text: &mut String,
-    node_offsets: &mut Vec<(usize, usize)>,
-) {
-    if node.node_type() == web_sys::Node::TEXT_NODE {
-        let start = full_text.len();
-        let content = node.text_content().unwrap_or_default();
-        full_text.push_str(&content);
-        node_offsets.push((start, full_text.len()));
-        text_nodes.push(node.clone());
-        return;
-    }
-    // Insert a space before block elements to separate their text
-    let is_block = if let Ok(el) = node.clone().dyn_into::<web_sys::Element>() {
-        let tag = el.tag_name().to_lowercase();
-        matches!(tag.as_str(), "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "li" | "br")
-    } else {
-        false
-    };
-    if is_block && !full_text.is_empty() && !full_text.ends_with(' ') {
-        full_text.push(' ');
-    }
-    let children = node.child_nodes();
-    for i in 0..children.length() {
-        if let Some(child) = children.item(i) {
-            collect_text_nodes_spaced(&child, text_nodes, full_text, node_offsets);
-        }
-    }
-}
-
-/// Map a byte offset in the concatenated full text back to a (node_index, offset_within_node).
-fn byte_offset_to_node(node_offsets: &[(usize, usize)], byte_offset: usize) -> (usize, usize) {
-    for (i, &(start, end)) in node_offsets.iter().enumerate() {
-        if byte_offset >= start && byte_offset <= end {
-            return (i, byte_offset - start);
-        }
-    }
-    // Fallback: last node, end
-    let last = node_offsets.len().saturating_sub(1);
-    (last, node_offsets.get(last).map(|o| o.1 - o.0).unwrap_or(0))
+        })
+    });
 }
 
 /// Inline `left`/`top` for the spellcheck menu, kept inside the viewport.
@@ -653,7 +403,7 @@ where
                         }
                         div { class: "editor-feedback-list",
                             for fb in current_chapter_feedback() {
-                                {editor_feedback_item(__scope, pane.id, fb, pending_feedback_scroll, reply_drafts, author_reply, resolve_feedback, delete_feedback)}
+                                {editor_feedback_item(__scope, pane, fb, pending_feedback_scroll, reply_drafts, author_reply, resolve_feedback, delete_feedback)}
                             }
                         }
                     }

@@ -67,6 +67,7 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     // installs it. Nothing shows until `book_page` gives it a text to show.
     handle.set_placeholder(CONTAINER_PLACEHOLDER);
     handle.set_placeholder("");
+    super::quote_highlight::register(&handle);
     handle
 }
 

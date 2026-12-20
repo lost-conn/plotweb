@@ -119,7 +119,7 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     let here = state.here();
     // Already viewing this chapter: just scroll. (One pane; beside others it is found below.)
     if here.scene().as_deref() == Some(chapter_id) {
-        panes::editor::scroll_to_text_in_editor(here.id, selected_text, context_block);
+        panes::editor::scroll_to_text_in_editor(here, selected_text, context_block);
         state.show_feedback_sidebar.set(true);
         return;
     }
