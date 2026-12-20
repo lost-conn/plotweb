@@ -504,7 +504,9 @@ pub(super) fn close(state: BookState, store: AppStore, pane: PaneState) {
     state.pane_menu.set(None);
     if surface::close(state, store, pane) && focused {
         let heir = state.layout.with(|l| l.focus);
-        keyboard_to(state, heir, false);
+        // In its text: the neighbour looks focused, so the next key typed belongs there.
+        // Not where that brings up a keyboard on the screen, which nobody asked for.
+        keyboard_to(state, heir, !crate::platform::touch_first());
     }
 }
 
@@ -595,7 +597,8 @@ pub(super) fn show_view(state: BookState, store: AppStore, pane: PaneState, view
         opened
     });
     if opened == Opened::Placed(pane.id) {
-        fill(state, store, pane);
+        // As the page: what it fetches is for the pane, not for what was clicked.
+        state.owner.run(|| fill(state, store, pane));
     }
     opened
 }
@@ -1316,6 +1319,8 @@ fn save_dot(pane: PaneState) -> Option<(&'static str, &'static str)> {
         "saved" | "queued" => ("ok", "Saved"),
         "opening" => ("wait", "Opening\u{2026}"),
         "unsaved" => ("wait", "Unsaved"),
+        "not-read" => ("bad", "Not opened for saving"),
+        "heading-refused" => ("bad", "Title or colour not saved"),
         _ => ("bad", "Not saved"),
     })
 }

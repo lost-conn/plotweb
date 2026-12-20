@@ -244,6 +244,7 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
     if !claim_write(pane.loaded, pane.dirty, &note_id) {
         return;
     }
+    let typed = pane.text_edited.get();
     pane.text_edited.set(false);
     let content =
         crate::pages::editor_utils::editor_content_json(&pane.handle.get()).unwrap_or_default();
@@ -266,6 +267,7 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
     let links = crate::local_project::note_links(&bid, &note_id, &content);
     // These native writes (phase P, P7b) are the save; say only what they came to.
     use crate::local_project::NoteSave;
+    let (heading_edited, indexed) = (title_edit.is_some() || color_edit.is_some(), links == NoteSave::Saved);
     match meta.and(links) {
         NoteSave::Saved => {
             // The project is stored a moment later, in several round trips: until it is,
@@ -300,10 +302,22 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
             );
             pane.note_status.set("queued");
         }
-        // Refused: nothing written; stays dirty for the next save.
+        // Refused while the text is in its own document, where every key put it (a note in
+        // the trash: §19.1 item 10). The text is not what could not be saved, so it holds no
+        // pane open (`stage::stuck`); a changed title or colour stays pending, and is said.
+        NoteSave::Refused if crate::local_store::surface_is_open(pane.id) => {
+            pane.dirty.set(heading_edited || !indexed);
+            pane.note_status.set(match (indexed, heading_edited) {
+                (true, false) => "saved",
+                (true, true) => "heading-refused",
+                (false, _) => "error",
+            });
+        }
+        // Refused, with no document behind the editor: nothing written; stays dirty for the
+        // next save.
         NoteSave::Refused => {
             pane.dirty.set(true);
-            pane.text_edited.set(true);
+            pane.text_edited.set(typed);
             pane.note_status.set("error");
         }
         // The text could not be given its body name: it is kept as a rescued copy, not

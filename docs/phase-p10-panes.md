@@ -1858,7 +1858,10 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
 10. **Deleted here**, a node leaves an empty pane saying "“Ines” is in the trash." (the
     manuscript's view if it is the only pane, as before). **Deleted elsewhere**, its pane
     stays as it is, with "In the trash" in the strip: what is typed in it is still saved
-    with the note.
+    with the note, so the pane closes like any other. The project takes no new title or
+    colour for a node in the trash: one typed there is not saved, the save line says "Text
+    saved — the title or colour couldn't be", and it goes with the pane. Also with the
+    switch off, where the line said "Save failed — retry" of text that was saved.
 11. **History's restore** beside other panes leaves the History pane where it is; alone it
     returns to the manuscript's view as before.
 12. **Find** shows a hit in the pane that has its scene, focuses that pane, and leaves the
@@ -1871,7 +1874,10 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
     and the minute's sweep; a pane polls again as it is focused.
 14. **A failed attach says "Unsaved — couldn't be opened for saving. Copy your changes
     and open it again."** (`stall::NOT_OPENED`), instead of borrowing the line for content
-    sync cannot carry. Also with the switch off.
+    sync cannot carry. Also with the switch off. Before anything is typed the line says
+    "This device could not open its copy, so this may be an older one. Open it again."
+    (`surface::NOT_READ`), as soon as the attach fails: what is on screen then is the
+    server's text, and what this device held beyond it is not in it.
 15. **While the author types** beside other panes the chrome fades in place and nothing
     changes size: a collapsing sidebar would move every other pane's prose, and have each
     pane's text laid out again. Alone, a pane's chrome collapses as today.
@@ -1891,6 +1897,10 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
     page: the code asks the pane (`PaneState::find`, from the pane's own root), and the
     specs start from `.pane` (`e2e/tests/panes-helpers.ts`). They should go when the switch
     does.
+20. **Closing the focused pane gives the keyboard to its neighbour's text**, as Ctrl+Alt+←
+    does: it looks focused, so the next key belongs there. Where touch is how the device is
+    worked (`platform::touch_first`) only the pane is focused, as a text would bring up the
+    keyboard on the screen. "Close others" leaves the keyboard where it was.
 
 ### 19.2 Where the columns do not fit (until P10f)
 
@@ -1931,11 +1941,23 @@ the account cannot open is never drawn, and its record is not touched.
 - **Two attaches at once seeded over the stored copy.** The session's first attach runs the
   one-time body sweep (`BODY_STORE_VERSION`); a second one that arrived meanwhile was told
   not to adopt what is stored, seeded a new document from the server's text and stored it in
-  the old one's place, with every edit that one held and the server did not. One pane never
-  met it; a page that opens with two panes does, every time it is loaded. An attach now
+  the old one's place, with every edit that one held and the server did not. A page that
+  opens with two panes met it every time it was loaded. With one pane it took two scenes
+  opened quickly, one after the other, while the sweep was still reading: the second one's
+  unsent edit was lost (it is on `main`, until this slice lands). An attach now
   waits for the sweep (`local_store::body_docs_swept`), and one that ends with a storage
   error is run again by the next, where it used to leave every later attach of the session
-  seeding. That last half could happen with one pane.
+  seeding.
+- **What a pane needs after the click that made it belonged to what was clicked.** rinch
+  ties an editor's hooks, and on the desktop the answer to a request, to the scope they were
+  made in. The first pane is made with the page; the others from a binder row, a chip or a
+  Split right, all drawn again as soon as what they say changes (a POV, a title, a word
+  count). Their editors went on taking text then with nobody told: never "Unsaved", no
+  sigil menu, a follow pane not pinned, and text that could not be saved was let go with
+  the pane. The hooks are set as the page (`surface::install`, as `BookState::make_pane`
+  did for the signals), and so are a pane's fetches (`load_chapter`, `load_note`,
+  `stage::fill`). What else runs on those paths was gone through: the timers are unowned and ask
+  `state.live()`, and the effects are the page's, or the drawn pane's own.
 - The waiting entry of a bodiless note was dropped when another note opened; it stays while
   any pane's editor holds its document (`name_still_wanted`).
 - Find's "wait until the chapter is in the editor" and its Replace all, the feedback quote,
@@ -2007,7 +2029,9 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
   panes in it, two following at once, Setting and When, a trashed and a restored target),
   `panes-attach.spec.ts` (panes closed, replaced and retargeted while an attach, or the
   store's first read, is held open; another project opened meanwhile), `panes-ime.spec.ts`
-  (a word half composed in one pane, then another pane pressed) and `panes-once.spec.ts`
+  (a word half composed in one pane, then another pane pressed), `panes-hooks.spec.ts` (a
+  pane is heard after the row, chip or button that opened it is drawn again; text that
+  cannot be saved, a note in the trash, the keyboard after a close) and `panes-once.spec.ts`
   (every path of §8.1 that exists; P10b's, extended). No other existing spec was changed.
 - **Desktop**, by hand through the rinch MCP server, 2026-12-19, debug build against a
   scratch server, three scenes of 5,600 words: the switch; Shift-click to three panes;

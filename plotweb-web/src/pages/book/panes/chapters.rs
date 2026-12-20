@@ -167,6 +167,18 @@ pub(in crate::pages::book) fn load_chapter(
     new_chapter_id: &str,
     pending_scroll: Option<Signal<Option<(String, String)>>>,
 ) {
+    // As the page: on the desktop an answer is dropped with the scope that asked, and the
+    // row clicked is drawn again before it comes. The pane would never open.
+    state.owner.run(|| fetch_chapter(state, store, pane, new_chapter_id, pending_scroll));
+}
+
+fn fetch_chapter(
+    state: BookState,
+    store: AppStore,
+    pane: PaneState,
+    new_chapter_id: &str,
+    pending_scroll: Option<Signal<Option<(String, String)>>>,
+) {
     let bid = state.bid_signal.get();
     // Clear any pending auto-save timer (the leave wrote it).
     if let Some(h) = pane.timer.get() {

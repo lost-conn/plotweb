@@ -517,9 +517,24 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// What `pane`'s save line says: `status`, unless its editor has been waiting for its text
 /// for a while ("opening", `local_store::slow_to_open`). It takes no typing until then, and
 /// "Saved" would be about nothing the author can see happen.
+///
+/// Or unless this device could not open its copy of the body ("not-read"): what is shown is
+/// the server's, which may be older, and that is worth knowing before a word is typed into
+/// it. Once one is, `status` says what became of it ("not-opened", `super::stall`).
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
-    if crate::local_store::slow_to_open(pane) { "opening" } else { status.get() }
+    let status = status.get();
+    if crate::local_store::slow_to_open(pane) {
+        "opening"
+    } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
+        "not-read"
+    } else {
+        status
+    }
 }
+
+/// The save line's "not-read" ([`shown_status`]).
+pub(super) const NOT_READ: &str =
+    "This device could not open its copy, so this may be an older one. Open it again.";
 
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";
@@ -677,9 +692,18 @@ pub(super) fn key_in_prose() -> bool {
 
 /// Wire `pane`'s editor up: its change hook (autosave, the chrome fade, the sigil menu,
 /// Find's counts), once, when the pane is made.
+///
+/// As the page, like the pane's signals ([`BookState::make_pane`]): an editor calls a hook
+/// only while the scope it was set in lives, and a pane is made from a click, in the scope
+/// of a row, a chip or a button that is drawn again as soon as what it says changes. Its
+/// editor would go on taking text then and tell nobody: nothing marked unsaved, nothing
+/// refused, no follow pane pinned.
 pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
     // The pane's own menus and card, whichever pane is focused when the edit comes.
-    let state = state.at(pane);
+    state.owner.run(|| hooks(state.at(pane), store, pane));
+}
+
+fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
     // listener is asked before the editor's own keys and cannot see what has the keyboard;
     // this is asked before it, and only while this editor has it.

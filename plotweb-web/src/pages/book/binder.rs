@@ -213,10 +213,12 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
             // landed; skipped on web, where focusing the editor would raise the
             // soft keyboard on a phone just for opening a chapter.
             #[cfg(not(target_arch = "wasm32"))]
-            rinch_core::set_timeout(0, move || {
-                if state.live() && pane.scene().is_some() && state.focused().id == pane.id {
-                    pane.handle.get().focus();
-                }
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(0, move || {
+                    if state.live() && pane.scene().is_some() && state.focused().id == pane.id {
+                        pane.handle.get().focus();
+                    }
+                })
             });
         }
         Opens::Note => {

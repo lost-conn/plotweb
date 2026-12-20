@@ -923,6 +923,12 @@ where
                             // see `panes::editor` and `pages::book::stall`.
                             "unsupported" => "Unsaved — unsupported content".to_string(),
                             "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+                            "not-read" => super::super::surface::NOT_READ.to_string(),
+                            // The note is in the trash: its text goes with it, nothing else is
+                            // written there.
+                            "heading-refused" => {
+                                "Text saved \u{2014} the title or colour couldn\u{2019}t be".to_string()
+                            }
                             _ => "Unsaved".to_string(),
                         }}
                     }

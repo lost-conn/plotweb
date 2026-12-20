@@ -102,6 +102,11 @@ pub(in crate::pages::book) fn load_note(state: BookState, store: AppStore, pane:
 /// its editor goes on holding that, so nothing typed meanwhile is lost); a failed fetch
 /// leaves the pane as it was.
 fn load_note_then(state: BookState, store: AppStore, pane: PaneState, note_id: String, show: bool) {
+    // As the page, for the reason `chapters::load_chapter` gives.
+    state.owner.run(|| fetch_note(state, store, pane, note_id, show));
+}
+
+fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: String, show: bool) {
     let bid = state.bid_signal.get();
     let request = pane.begin_request();
     let bid_open = bid.clone();

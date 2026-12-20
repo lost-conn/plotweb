@@ -556,7 +556,9 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 /* Mirrors `.save-indicator.unsupported` in editor_utils.rs. */
 .note-save-indicator.unsupported,
-.note-save-indicator.not-opened {
+.note-save-indicator.not-opened,
+.note-save-indicator.not-read,
+.note-save-indicator.heading-refused {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;
 }

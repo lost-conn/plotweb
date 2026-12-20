@@ -999,7 +999,7 @@ fn claim_surface(surface: SurfaceId, doc_id: &str) -> bool {
     // A new document on this surface is a new question: whatever the last one's seed
     // did, this one has not been refused yet. Cleared here — synchronously, with the
     // claim — so the indicator can never carry the previous chapter's verdict.
-    SEED_STALL.with(|s| s.borrow_mut().remove(&surface));
+    set_seed_stall(surface, None);
     crate::sync::drop_closed_bodies();
     true
 }
@@ -1040,7 +1040,8 @@ fn hold_read_only(surface: SurfaceId, handle: &EditorHandle) {
 pub(crate) fn release_surfaces() {
     BOUND.with(|b| b.borrow_mut().clear());
     SESSIONS.with(|s| s.borrow_mut().clear());
-    SEED_STALL.with(|s| s.borrow_mut().clear());
+    let stalled: Vec<SurfaceId> = SEED_STALL.with(|s| s.borrow().keys().copied().collect());
+    stalled.into_iter().for_each(|surface| set_seed_stall(surface, None));
     let waiting: Vec<SurfaceId> = WAITS.with(|w| w.borrow().keys().copied().collect());
     waiting.into_iter().for_each(wait_over);
 }
@@ -1052,7 +1053,7 @@ pub(crate) fn release_surfaces() {
 pub(crate) fn release_surface(surface: SurfaceId) {
     BOUND.with(|b| b.borrow_mut().remove(&surface));
     SESSIONS.with(|s| s.borrow_mut().remove(&surface));
-    SEED_STALL.with(|s| s.borrow_mut().remove(&surface));
+    set_seed_stall(surface, None);
     wait_over(surface);
     crate::sync::drop_closed_bodies();
 }
@@ -1248,8 +1249,37 @@ fn editable_for_test(book_id: &str) {
 // reads it after each edit, the same moment it consults `collab_outbound_stall`.
 
 thread_local! {
-    /// Why the seed-time host start refused each surface's document, if it did.
+    /// Why the seed-time host start refused each surface's document, if it did. Written by
+    /// [`set_seed_stall`] alone.
     static SEED_STALL: RefCell<HashMap<SurfaceId, NotAttached>> = RefCell::new(HashMap::new());
+    /// The surfaces whose stored document could not be opened, for the page to say so
+    /// before anything is typed. App lifetime, as [`SLOW`].
+    static NOT_OPENED: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+}
+
+/// Record why `surface`'s body reaches no document, or (`None`) that nothing is known
+/// against it.
+fn set_seed_stall(surface: SurfaceId, why: Option<NotAttached>) {
+    let failed = matches!(why, Some(NotAttached::NotOpened(_)));
+    SEED_STALL.with(|s| match why {
+        Some(why) => s.borrow_mut().insert(surface, why),
+        None => s.borrow_mut().remove(&surface),
+    });
+    let not_opened = NOT_OPENED.with(|s| *s);
+    if rinch_core::untracked(|| not_opened.with(|n| n.contains(&surface))) != failed {
+        not_opened.update(|n| {
+            n.retain(|s| *s != surface);
+            if failed {
+                n.push(surface);
+            }
+        });
+    }
+}
+
+/// Whether the document stored for what `surface` shows could not be opened
+/// ([`NotAttached::NotOpened`]). Reactive.
+pub(crate) fn could_not_open(surface: SurfaceId) -> bool {
+    NOT_OPENED.with(|s| *s).with(|n| n.contains(&surface))
 }
 
 /// Why what is typed into a surface goes nowhere but its editor.
@@ -1481,7 +1511,7 @@ fn attach_body(
                 if claim.stands() {
                     // No document behind this editor: what is typed into it goes nowhere,
                     // and the page must not call it saved.
-                    SEED_STALL.with(|s| s.borrow_mut().insert(surface, NotAttached::NotOpened(e.to_string())));
+                    set_seed_stall(surface, Some(NotAttached::NotOpened(e.to_string())));
                 } else {
                     left_unattached(&doc_id, &book_id, false);
                 }
@@ -3859,7 +3889,7 @@ async fn seed_and_host_kind(
                  collaboration session: {e}",
                 store.doc_id()
             );
-            SEED_STALL.with(|s| s.borrow_mut().insert(claim.surface, NotAttached::Unsupported(e.to_string())));
+            set_seed_stall(claim.surface, Some(NotAttached::Unsupported(e.to_string())));
             handle.stop_collaboration();
             return Ok(None);
         }
