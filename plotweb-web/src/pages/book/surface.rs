@@ -346,6 +346,16 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 // and the node it was started for, and does nothing once the pane shows something else
 // (the leave wrote it, `set_view`).
 
+/// What `pane`'s save line says: `status`, unless its editor has been waiting for its text
+/// for a while ("opening", `local_store::slow_to_open`). It takes no typing until then, and
+/// "Saved" would be about nothing the author can see happen.
+pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
+    if crate::local_store::slow_to_open(pane) { "opening" } else { status.get() }
+}
+
+/// The save line's "opening" ([`shown_status`]).
+pub(super) const OPENING: &str = "Opening\u{2026}";
+
 /// The author typed: the chrome fades while they write, unless this device turned that
 /// off (`store.chrome_fade_enabled`).
 fn start_writing(state: BookState, store: AppStore) {

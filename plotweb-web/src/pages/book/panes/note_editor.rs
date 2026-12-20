@@ -899,8 +899,9 @@ where
                         // `.save-indicator` does, so "unsupported" can be styled as
                         // the warning it is rather than reading like ordinary
                         // "Unsaved".
-                        class: {|| format!("note-save-indicator {}", note_save_status.get())},
-                        {move || match note_save_status.get() {
+                        class: {|| format!("note-save-indicator {}", super::super::surface::shown_status(pane.id, note_save_status))},
+                        {move || match super::super::surface::shown_status(pane.id, note_save_status) {
+                            "opening" => super::super::surface::OPENING.to_string(),
                             "saved" if saved_here_only() => {
                                 "Saved on this device".to_string()
                             }

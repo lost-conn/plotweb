@@ -4,7 +4,7 @@ use rinch::prelude::*;
 use rinch_core::Signal;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use crate::rinch_backend::EditorHandle;
-use rinch_editor_core::EditorState;
+use rinch_editor_core::{EditorState, Node, Pos, Selection};
 use rinch_editor_core::serialize::DocNode;
 
 use wasm_bindgen::prelude::*;
@@ -65,6 +65,38 @@ pub fn load_note_content(handle: &EditorHandle, content: &str) {
     } else {
         handle.load_html(content);
     }
+}
+
+/// Run `load`, which replaces `handle`'s document, and put the caret back where the author
+/// had put it: a document that arrives a moment after its text was shown (the attach,
+/// `local_store`) must not move it to the start. A caret nobody placed is left to the load.
+pub fn keeping_caret<T>(handle: &EditorHandle, load: impl FnOnce() -> T) -> T {
+    let was = handle.state();
+    let out = load();
+    let placed = was.selection != Selection::at_start(&was.doc);
+    if let Selection::Text(sel) = &was.selection
+        && placed
+    {
+        let now = handle.state();
+        let place = |at: Pos| same_place(&was.doc, &now.doc, at);
+        handle.set_selection(Selection::text(place(sel.anchor), place(sel.head)));
+    }
+    out
+}
+
+/// Where position `at` of `was` is in `now`: after the same text, else before the same text
+/// (something was added above it), else as near as `now` reaches.
+fn same_place(was: &Node, now: &Node, at: Pos) -> Pos {
+    let (size, new_size) = (was.content_size(), now.content_size());
+    let after = size.saturating_sub(at.0);
+    let at = if at.0 <= new_size && was.cut(0, at.0) == now.cut(0, at.0) {
+        at.0
+    } else if after <= new_size && was.cut(at.0, size) == now.cut(new_size - after, new_size) {
+        new_size - after
+    } else {
+        at.0.min(new_size)
+    };
+    Selection::near(now, Pos(at), -1).head()
 }
 
 /// Try to parse `content` as `DocNode` JSON and load it via the schema. Returns
@@ -997,7 +1029,10 @@ pub fn editor_toolbar(
             move || {
                 h.command($cmd);
                 r();
-                on_edit();
+                // Refused while the editor waits for its text: nothing to save.
+                if !h.is_read_only() {
+                    on_edit();
+                }
             }
         }};
     }
@@ -1018,7 +1053,9 @@ pub fn editor_toolbar(
                     h.command($cmd);
                 }
                 r();
-                on_edit();
+                if !h.is_read_only() {
+                    on_edit();
+                }
             }
         }};
     }
@@ -1125,8 +1162,9 @@ fn insert_image_via_picker(handle: EditorHandle, book_id: &str, on_edit: impl Fn
         wasm_bindgen_futures::spawn_local(async move {
             match crate::api::upload_image(&bid, &file).await {
                 Ok(resp) => {
-                    handle.insert_image(&resp.url, "");
-                    on_edit();
+                    if handle.insert_image(&resp.url, "") {
+                        on_edit();
+                    }
                 }
                 Err(e) => {
                     web_sys::console::error_1(&format!("Image upload failed: {}", e.message).into());
@@ -1271,6 +1309,48 @@ fn sanitize_node(el: &web_sys::Element) {
 
         // Recurse into the (now attribute-cleaned) allowed element.
         sanitize_node(&child);
+    }
+}
+
+#[cfg(test)]
+mod keeping_caret_tests {
+    use super::*;
+
+    /// `was` with the caret after its first `typed_at` characters, replaced by `now`: what
+    /// typing on gives.
+    fn typed_on(was: &str, at: usize, now: &str) -> String {
+        let handle = crate::rinch_backend::create_editor();
+        handle.load_html(was);
+        handle.set_selection(Selection::cursor(Pos(at + 1)));
+        keeping_caret(&handle, || handle.load_html(now));
+        assert!(handle.insert_text("|"));
+        crate::find::doc::doc_text(&handle.doc())
+    }
+
+    #[test]
+    fn the_caret_stays_after_the_text_it_was_after() {
+        assert_eq!(typed_on("<p>Start.</p>", 6, "<p>Start.</p>"), "Start.|");
+        assert_eq!(typed_on("<p>Start.</p>", 6, "<p>Start. More.</p><p>And.</p>"), "Start.| More.\nAnd.");
+        assert_eq!(typed_on("<p>Start.</p>", 3, "<p>Start.</p>"), "Sta|rt.");
+        // Something added above it.
+        assert_eq!(typed_on("<p>Start.</p>", 6, "<p>Above.</p><p>Start.</p>"), "Above.\nStart.|");
+        // Neither side is the same: as near as there is.
+        assert_eq!(typed_on("<p>Start.</p>", 6, "<p>New</p>"), "New|");
+    }
+
+    #[test]
+    fn a_caret_nobody_placed_is_left_to_the_load() {
+        assert_eq!(typed_on("<p></p>", 0, "<p>Start.</p>"), "|Start.");
+        assert_eq!(typed_on("<p>Start.</p>", 0, "<p>Above.</p><p>Start.</p>"), "|Above.\nStart.");
+    }
+
+    #[test]
+    fn a_selection_is_kept_whole() {
+        let handle = crate::rinch_backend::create_editor();
+        handle.load_html("<p>Start here.</p>");
+        handle.set_selection(Selection::text(Pos(1), Pos(6)));
+        keeping_caret(&handle, || handle.load_html("<p>Start here. More.</p>"));
+        assert_eq!(handle.selection(), Selection::text(Pos(1), Pos(6)));
     }
 }
 
