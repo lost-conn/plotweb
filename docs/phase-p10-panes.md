@@ -1820,7 +1820,7 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
    typing that is in no document (its attach failed, or it holds what sync cannot carry)
    refuses to be closed, replaced, retargeted or sent back, and says so, with "Discard
    that text" beside the message as the only way to let it go. With the switch off such a
-   pane behaves as before (the text goes with the click; the save line says "Not saved").
+   pane behaves as before (the text goes with the click; the save line says "Unsaved").
 5. **A note's title and colour are written even when its text cannot be** (not fetched yet,
    or not in its document): `flush::flush_heading`. Also with the switch off, where such a
    title used to be dropped.
@@ -1855,7 +1855,7 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
 13. **Only the focused pane's text asks the server for news by itself** (§9). The others
     send what is typed in them, and hear of other devices by the project's own exchange
     and the minute's sweep; a pane polls again as it is focused.
-14. **A failed attach says "Not saved — couldn't be opened for saving. Copy your changes
+14. **A failed attach says "Unsaved — couldn't be opened for saving. Copy your changes
     and open it again."** (`stall::NOT_OPENED`), instead of borrowing the line for content
     sync cannot carry. Also with the switch off.
 15. **While the author types** beside other panes the chrome fades in place and nothing

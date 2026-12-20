@@ -39,7 +39,7 @@
 //!
 //! 3. **The document stored here could not be opened** (this device's storage failed, P10c):
 //!    nothing is wrong with the text, and nothing typed is kept anywhere but on screen. It
-//!    says that: **"Not saved — couldn't be opened for saving"**, and to copy it and open
+//!    says that: **"Unsaved — couldn't be opened for saving"**, and to copy it and open
 //!    it again. Said whether or not the book syncs here: it is this device's copy that
 //!    is missing.
 
@@ -76,7 +76,7 @@ fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<No
 
 /// The save line of a body whose document could not be opened on this device.
 pub(in crate::pages::book) const NOT_OPENED: &str =
-    "Not saved \u{2014} couldn\u{2019}t be opened for saving. Copy your changes and open it again.";
+    "Unsaved \u{2014} couldn\u{2019}t be opened for saving. Copy your changes and open it again.";
 
 /// Consult the surface, and if the body is stalled put the save indicator in the one
 /// state that is true — `"unsupported"`, rendered as "Unsaved — unsupported content", or
