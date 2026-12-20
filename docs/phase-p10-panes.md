@@ -1320,8 +1320,9 @@ display; on a physical display its vsync can add up to one more frame (16.7 ms a
 before the key is visible (17.7). rinch MCP's `perf_stats` would read the same counters but needs the
 `debug-mcp` feature, which must not be built into a release-like binary; the in-process
 clock needs no control port. The window ran inside a nested, headless KWin
-(`kwin_wayland --virtual`, 1920×1080), so nothing touched the desktop session; its
-scratch data directory was empty at each start.
+(`kwin_wayland --virtual`, 1920×1080), so no window opened in the desktop session; its
+scratch data directory was empty at each start. (KWin itself ran with the user's own
+config then, and left a `Virtual-0` output in it: 17.8 now gives it its own.)
 
 **Builds** (release-like, as the task asked): web `trunk build --release --features
 perf-harness` (wasm-opt `z`, as production); desktop `cargo build --release --features
@@ -1545,14 +1546,18 @@ sleep 8
 export PLOTWEB_PERF_PANES="book=<book>;n=<N>;chars=1200;user=<username>;pass=<password>;out=<out>/run.json"
 #   optional: ;mode=read  ;spell=off  ;tracks=fr  ;width=…;height=…
 #   optional: PLOTWEB_PERF_CSS='<css added after the harness's>'
-dbus-run-session -- kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
+#    KWin gets a config of its own: it writes its virtual output into the one it finds,
+#    and takes that output's remembered size over --width and --height.
+KDE_DEBUG=1 XDG_CONFIG_HOME=<out>/kwin XDG_STATE_HOME=<out>/kwin XDG_CACHE_HOME=<out>/kwin \
+  dbus-run-session -- kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
   --width 1920 --height 1080 --socket p10a-wl --exit-with-session ./app.sh
 ```
 
 where `app.sh` sets `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and
 `XDG_CACHE_HOME` to scratch directories, `PLOTWEB_SERVER=http://127.0.0.1:3000`, and
 runs `./target/release/plotweb-web`. The window closes itself once its JSON is written
-(KWin may then exit with a crash code, 139, which is harmless). The `1fr` desktop rows
+(KWin may then exit with a crash code, 139, which is harmless; `KDE_DEBUG=1` keeps its
+crash dialog off the desktop). The `1fr` desktop rows
 were run on the harness's only grid then, `minmax(0, 1fr)` (now `tracks=fr`), and the
 pixel rows with the CSS in 17.3 over it; `tracks=px`, now the desktop's default, draws the
 same sizes with no CSS. Results are JSON, one file a run. Run
@@ -1999,8 +2004,9 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
   turned off with unsent text), `panes-follow.spec.ts` (a stored layout put back with follow
   panes in it, two following at once, Setting and When, a trashed and a restored target),
   `panes-attach.spec.ts` (panes closed, replaced and retargeted while an attach, or the
-  store's first read, is held open; another project opened meanwhile) and `panes-once.spec.ts` (every path of §8.1
-  that exists). No other spec was changed.
+  store's first read, is held open; another project opened meanwhile), `panes-ime.spec.ts`
+  (a word half composed in one pane, then another pane pressed) and `panes-once.spec.ts`
+  (every path of §8.1 that exists; P10b's, extended). No other existing spec was changed.
 - **Desktop**, by hand through the rinch MCP server, 2026-12-19, debug build against a
   scratch server, three scenes of 5,600 words: the switch; Shift-click to three panes;
   typing in each; Ctrl+Alt+← and the keyboard with it; Ctrl+B as Bold in the text and as
@@ -2008,3 +2014,13 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
   and by a changed chip, pinned by typing; a pane closed and a pane replaced straight
   after a keystroke; a tool beside; Back; the app closed and started again, with its
   columns, widths and text back. All the typing was on the server.
+- **Desktop, again**, 2026-12-20, on b6419f7: Ctrl+Alt+← and → across three panes, each
+  word in its own; Ctrl+B as Bold in the text; the focused pane closed straight after a
+  keystroke (the keystroke kept; the neighbour has the focus, and its text the keyboard
+  once it is clicked or Ctrl+Alt+arrow goes there); the project left, and another opened
+  and typed in, the moment a third pane was opened; the remembered manuscript with no
+  stored layout; and a 600px window with three columns stored (one pane drawn, "2 of 3",
+  typing and stepping on).
+- **Not tried**: a real input method (the composition spec drives Chrome's own events), and
+  Firefox. On the desktop an unfinished composition is dropped when its editor loses the
+  keyboard, which is rinch's rule for every editor.
