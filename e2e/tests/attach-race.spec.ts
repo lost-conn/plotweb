@@ -432,26 +432,36 @@ test("a note opened again takes no typing while it is fetched", async ({ page })
     .toContain("Typed after.");
 });
 
-// A node this device does not hold: its project never reached it, so the book is a plain list
-// of what the server names, and each row's text is the server's or nothing.
+// A node this device has nothing of to show instead: the book is on its old document, so it is
+// a plain list of what the server names, and each row's text is the server's or nothing.
 for (const kind of ["scene", "note"] as const) {
   test(`a ${kind} whose fetch fails does not go on opening, and its row opens it again`, async ({ page }) => {
     test.setTimeout(120_000);
+    await wrapStore(page);
     await registerNewUser(page);
     const bookId = (await (await page.request.post("/api/books", { data: { title: "Unheld", description: "" } })).json()).id;
     await page.request.post(`/api/books/${bookId}/import/confirm`, {
       multipart: { file: { name: "seed.md", mimeType: "text/markdown", buffer: Buffer.from("# Harbour\n\nServed text.") } },
     });
     await seedNote(page, bookId, "Ines", "Served text.");
+    await page.route(`**/api/books/${bookId}`, async (route) => {
+      const response = await route.fetch();
+      const { model: _model, binder: _binder, ...book } = await response.json();
+      await route.fulfill({ response, json: book });
+    });
     await page.route(/\/sync\//, (route) => route.abort());
     await page.goto(`/project/${bookId}`);
     const row = page.locator("#plain-list .plain-row", { hasText: kind === "scene" ? "Harbour" : "Ines" });
     const pane = page.locator(kind === "scene" ? "#editor-main" : "#note-editor-main");
     const says = page.locator(kind === "scene" ? ".save-indicator" : ".note-save-indicator");
-    // Read, not written, so its row always loads it again. (A note's first fetch leaves the
-    // pane on what it showed.)
-    await row.click({ timeout: 30_000 });
+    // Its attach fails, so its row loads it again into the pane that shows it. (A note's first
+    // fetch leaves the pane on what it showed.)
+    const id = await row.getAttribute("data-id", { timeout: 30_000 });
+    await page.evaluate((doc) => (window.__idb.fail = doc), `${kind === "scene" ? "chapter" : "note"}:${id}/`);
+    await row.click();
     await expect(pane).toContainText("Served text.");
+    await page.waitForTimeout(500);
+    await page.evaluate(() => (window.__idb.fail = undefined));
 
     let fail!: () => void;
     const gate = new Promise<void>((ok) => (fail = ok));
@@ -463,6 +473,7 @@ for (const kind of ["scene", "note"] as const) {
     await row.click();
     await expect(says).toHaveText("Opening\u2026");
     fail();
+    await expect(page.locator(".structure-notice")).toContainText("could not be opened");
     await expect(says).not.toHaveText("Opening\u2026");
     await page.unroute(url);
     const again = page.waitForResponse((r) => url.test(new URL(r.url()).pathname) && r.ok());
