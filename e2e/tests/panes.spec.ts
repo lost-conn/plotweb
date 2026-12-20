@@ -455,6 +455,50 @@ test("a stored layout whose notes are gone, and one of a project this account ca
   await shows(page, 0, "Harbour");
 });
 
+test("a scene opened before the stored layout can be put up is there after it, beside the others", async ({ page: first, browser, baseURL }) => {
+  test.setTimeout(180_000);
+  const { bookId, username, password } = await panesProject(first, "Early");
+  await clickRow(first, "Harbour");
+  await clickRow(first, "Ines", "Shift");
+  await shows(first, 1, "Ines");
+  await expect.poll(async () => (await storedLayout(first, bookId))?.columns?.length).toBe(2);
+  const kept = JSON.stringify(await storedLayout(first, bookId));
+
+  // A browser with that layout and nothing else of the project, which is slow to come: its
+  // scenes are listed, to read, until it does.
+  const page = await (await browser.newContext({ baseURL, viewport: { width: 1440, height: 900 } })).newPage();
+  await splitPanes(page);
+  await login(page, username, password);
+  await expect(page).toHaveURL(/\/$/);
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [`plotweb_panes/${bookId}`, kept]);
+  let come!: () => void;
+  const gate = new Promise<void>((ok) => (come = ok));
+  await page.route(new RegExp(`/sync/project:${bookId}`), async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await page.goto(`/project/${bookId}`);
+  await page.locator("#plain-list .plain-row", { hasText: "Cliff" }).click({ timeout: 40_000 });
+  await expect(page.locator("#editor-main").first()).toContainText("Cliff text.");
+  expect(JSON.stringify(await storedLayout(page, bookId))).toBe(kept);
+
+  come();
+  await paneCount(page, 2);
+  // The stored layout's focus was in Ines's pane: what was opened is there, as a click is.
+  await shows(page, 0, "Harbour");
+  await shows(page, 1, "Cliff");
+  await focused(page, 1);
+  await oneEditorPerDocument(page);
+  await typeIn(page, 1, " Typed once it was.");
+  await typeIn(page, 0, " And beside it.");
+  const id = async (title: string) =>
+    ((await (await page.request.get(`/api/books/${bookId}/chapters`)).json()) as { id: string; title: string }[]).find((c) => c.title === title)!.id;
+  for (const [scene, text] of [["Cliff", "Cliff text. Typed once it was."], ["Harbour", "Harbour text. And beside it."]]) {
+    await expect.poll(async () => serverText(page, bookId, "chapters", await id(scene)), { timeout: 30_000 }).toContain(text);
+  }
+  await page.context().close();
+});
+
 test("a note deleted here empties its pane; deleted on another device, it stays and says so", async ({ page }) => {
   test.setTimeout(180_000);
   const { bookId } = await panesProject(page, "Deleted");

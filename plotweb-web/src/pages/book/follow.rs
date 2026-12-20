@@ -165,7 +165,7 @@ pub(super) fn pin(state: BookState, store: AppStore, pane: PaneState) {
     super::panes_store::save_soon(state);
     let what = pane.node().map(|id| stage::node_title(state, store, &id)).unwrap_or_default();
     let doing = if what.is_empty() { String::new() } else { format!(": you\u{2019}re editing {what}") };
-    stage::say(state, format!("Stopped following{doing}. Follow again from \u{22ef}."));
+    stage::say(state, format!("Stopped following{doing}. Follow again from the pane’s menu."));
 }
 
 fn field_name(follow: Follow) -> &'static str {

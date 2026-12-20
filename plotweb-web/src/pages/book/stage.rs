@@ -817,10 +817,29 @@ fn gone(state: BookState, store: AppStore, view: &View) -> Option<panes_model::G
 
 /// Put the stored layout on the page, once the binder is here to check what it names
 /// ([`BookState::layout_wanted`]). Once, as the page opens: the page has one pane until
-/// then, and what the author opened in it meanwhile (a tool) is opened again after.
+/// then, and what the author opened in it meanwhile is written out and opened again after.
+/// (The desktop reads the layout from its store, so a quick click can be before it.)
 fn apply_wanted(state: BookState, store: AppStore) {
     let Some(mut layout) = state.layout_wanted.get() else { return };
     state.layout_wanted.set(None);
+    // The author has put panes side by side already: theirs is the layout now.
+    if state.layout.with(|l| l.pane_count()) > 1 {
+        state.layout_writes.set(super::panes_store::Writes::Allowed);
+        super::panes_store::save_soon(state);
+        return;
+    }
+    let first = state.focused();
+    // Nor is text that cannot be saved taken off the screen for it: the stored layout stays
+    // stored, and is put up the next time the project opens.
+    if cannot_leave(state, store, first) {
+        return;
+    }
+    let opened_meanwhile = Some(first.view.get())
+        .filter(|v| !matches!(v, BookPane::Chapters | BookPane::Empty))
+        .map(|v| surface::model_view(state.at(first), store, &v));
+    if first.node().is_some() {
+        surface::let_go(first);
+    }
     let wanted = layout.clone();
     let mut emptied = layout.repair(|view| gone(state, store, view));
     // A node's own root is its manuscript's view, never a second spelling of it (§2.2).
@@ -841,8 +860,6 @@ fn apply_wanted(state: BookState, store: AppStore) {
     if !emptied.is_empty() {
         log::info!("panes: {} pane(s) of the stored layout named something gone", emptied.len());
     }
-    let first = state.focused();
-    let opened_meanwhile = (first.view.get() != BookPane::Chapters).then(|| first.view.get());
     let order: Vec<(PaneId, View)> = layout.panes().map(|p| (p.id, p.view.clone())).collect();
     rinch_core::batch(|| {
         let page_ms = super::open_ms::current(state, store);
@@ -878,8 +895,14 @@ fn apply_wanted(state: BookState, store: AppStore) {
         let (Some(pane), false) = (state.pane(*id), view.is_empty()) else { continue };
         show_view(state, store, pane, view, Move::Quiet);
     }
-    if let Some(tool) = opened_meanwhile {
-        open_tool(state, store, tool, How::Click);
+    match opened_meanwhile {
+        Some(view @ View::Node(_)) => {
+            if let Some(pane) = place(state, store, &view, How::Click) {
+                show_view(state, store, pane, &view, Move::Open);
+            }
+        }
+        Some(tool) => open_tool_view(state, store, tool, How::Click),
+        None => {}
     }
     state.layout_writes.set(super::panes_store::Writes::Allowed);
     super::panes_store::save_soon(state);

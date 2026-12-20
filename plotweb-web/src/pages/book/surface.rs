@@ -363,7 +363,7 @@ pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: 
 /// Let go of the node `pane`'s editor holds, its text written out: no session, no
 /// document, nothing pending. What the editor still has on it belongs to nobody until the
 /// next node is loaded, so it takes no typing.
-fn let_go(pane: PaneState) {
+pub(super) fn let_go(pane: PaneState) {
     let handle = pane.handle.get();
     handle.stop_collaboration();
     crate::local_store::release_surface(pane.id);

@@ -1891,7 +1891,11 @@ author was in longest ago, saying so. On a phone the binder is the bottom sheet 
 ### 19.3 The stored layout
 
 Applied once, as the project's binder arrives (it is what says which nodes are there);
-until then the page shows one pane, and a tool opened in that moment is opened again after.
+until then the page shows one pane. What was opened in that moment (a scene to read while a
+slow project loads; on the desktop, where the layout is read from the store, anything
+clicked at once) is written out and opened again after, as a click would. Panes the author
+has already put side by side win over the stored ones, and text that cannot be saved leaves
+the stored layout for the next time.
 A layout of several panes with the switch **off** is left as it is and not written over;
 it returns when the switch is on again. With it **on**, two tabs of one project each keep
 their own panes, and the last to change writes the record. A layout with stacked panes (a
@@ -1953,3 +1957,18 @@ the 16 and 25 ms budgets.
 To run the real page: §17.8's desktop steps with `;page=real` added to
 `PLOTWEB_PERF_PANES` and `n` from 1 to 3. P10d's grid needs its rows adding to
 `perf_panes::real::open_columns`.
+
+### 19.6 Tests
+
+- **Browser**: `panes.spec.ts` (the columns, opening rules, follow, Back, tools, the stored
+  layout, narrow windows, offline and back, two tabs, another tab's sign-in, the switch
+  turned off with unsent text), `panes-attach.spec.ts` (panes closed, replaced and
+  retargeted while an attach is held open) and `panes-once.spec.ts` (every path of §8.1
+  that exists). No other spec was changed.
+- **Desktop**, by hand through the rinch MCP server, 2026-12-19, debug build against a
+  scratch server, three scenes of 5,600 words: the switch; Shift-click to three panes;
+  typing in each; Ctrl+Alt+← and the keyboard with it; Ctrl+B as Bold in the text and as
+  the binder sheet elsewhere; a handle dragged; follow POV, retargeted by the next scene
+  and by a changed chip, pinned by typing; a pane closed and a pane replaced straight
+  after a keystroke; a tool beside; Back; the app closed and started again, with its
+  columns, widths and text back. All the typing was on the server.
