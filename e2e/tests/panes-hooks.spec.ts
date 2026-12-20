@@ -207,6 +207,11 @@ for (const edited of ["text", "title"] as const) {
   });
 }
 
+/** A text has the keyboard (the engine types for every editor through one field). It is
+ * given a moment after the press, sooner than anyone types, but not than a test does. */
+const hasKeyboard = (page: Page) =>
+  expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).toBe("TEXTAREA");
+
 test("the pane that takes the focus of a closed one takes the typing too", async ({ page }) => {
   test.setTimeout(120_000);
   const { bookId, scenes } = await panesProject(page, "Closed");
@@ -216,6 +221,7 @@ test("the pane that takes the focus of a closed one takes the typing too", async
   await typeIn(page, 1, " In Cliff.");
   await closePane(page, 1);
   await paneCount(page, 1);
+  await hasKeyboard(page);
   await page.keyboard.type("Straight on. ");
   await expect(editorOf(page, 0)).toContainText("Straight on.");
   await expect.poll(() => serverText(page, bookId, "chapters", scenes[0]), { timeout: 30_000 }).toContain("Straight on.");
@@ -230,6 +236,7 @@ test("the pane Close others keeps takes the typing", async ({ page }) => {
   await shows(page, 1, "Cliff");
   await paneMenu(page, 0, "Close others");
   await paneCount(page, 1);
+  await hasKeyboard(page);
   await page.keyboard.type("Straight on. ");
   await expect(editorOf(page, 0)).toContainText("Straight on.");
 });
