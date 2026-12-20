@@ -1705,13 +1705,13 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
       "Opening…" where the save line is. A fetch that fails leaves the editor shut: it holds
       nothing of what is shown; opening the node again fetches again. The same holds from the
       moment the editor's copy is taken to be kept aside until another document replaces it
-      (`install_server_body`, `adopt_moved_line`): a millisecond or two. Known, and left: keys
+      (`install_server_body`, `adopt_moved_line`): one store write, 1 to 17 ms measured. Known, and left: keys
       pressed while it is shut are dropped, an IME composition under way is abandoned, an
       image whose upload ends then is not inserted, and on a phone a tap may not raise the
       keyboard until the next one.
     - **An install puts the session it replaces on the new line** before it lets go of the
       lock: a key typed before it and stored only after would find the line moved, and take
-      the stored document again, with what was typed since set aside.
+      the stored document again, with what was typed since set aside or put in another order.
     - **What was typed after that, during the rest of the attach, is stored before the
       document's lock is let go**
       (`OutboundSink::settle`), under the document it was typed into, wherever the pane is by

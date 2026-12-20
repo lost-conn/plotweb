@@ -411,7 +411,7 @@ test("a note opened again takes no typing while it is fetched", async ({ page })
   // Its attach fails, so clicking its row loads it again into the pane that shows it.
   await page.evaluate((doc) => (window.__idb.fail = `${doc}/`), doc);
   await openNote(page, "Ines");
-  await expect(page.locator(".note-save-indicator")).toContainText("Unsaved");
+  await expect(pane.locator("[data-pm-readonly]")).toHaveCount(0); // It has ended.
   await page.evaluate(() => (window.__idb.fail = undefined));
   let go!: () => void;
   const gate = new Promise<void>((ok) => (go = ok));
@@ -423,9 +423,10 @@ test("a note opened again takes no typing while it is fetched", async ({ page })
   await expect(page.locator(".note-save-indicator")).toHaveText("Opening\u2026");
   await tryToEdit(page, pane);
   go();
-  await expect(page.locator(".note-save-indicator")).toHaveText("Saved");
+  await expect(pane.locator("[data-pm-readonly]")).toHaveCount(0);
   await page.keyboard.type("Typed after.");
   await expect(pane).toContainText("Typed after.");
+  await expect(page.locator(".note-save-indicator")).toHaveText("Saved");
   await expect
     .poll(async () => (await page.request.get(`/api/books/${bookId}/notes/${ines.id}`)).text(), { timeout: 30_000 })
     .toContain("Typed after.");
@@ -437,7 +438,7 @@ for (const kind of ["scene", "note"] as const) {
   test(`a ${kind} whose fetch fails does not go on opening, and its row opens it again`, async ({ page }) => {
     test.setTimeout(120_000);
     await registerNewUser(page);
-    const bookId = (await (await page.request.post("/api/books", { data: { title: "Unheld" } })).json()).id;
+    const bookId = (await (await page.request.post("/api/books", { data: { title: "Unheld", description: "" } })).json()).id;
     await page.request.post(`/api/books/${bookId}/import/confirm`, {
       multipart: { file: { name: "seed.md", mimeType: "text/markdown", buffer: Buffer.from("# Harbour\n\nServed text.") } },
     });
