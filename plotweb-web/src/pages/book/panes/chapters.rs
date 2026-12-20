@@ -2,10 +2,6 @@
 //! field the binder, the manuscript view and the editor share.
 
 use rinch::prelude::*;
-// `JsCast` is only used inside `web_only!` blocks now (the inline title input
-// went cross-backend), so the import is wasm-only too.
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
 use plotweb_common::Chapter;
 
 use crate::api;
@@ -15,7 +11,6 @@ use crate::store::AppStore;
 use super::super::state::{BookState, PaneState};
 use super::super::surface;
 use super::super::BookPane;
-#[cfg(target_arch = "wasm32")]
 use super::editor::scroll_to_text_in_editor;
 
 /// Record the open chapter's live word count in the chapter list.
@@ -139,10 +134,7 @@ fn scroll_when_held(pane: PaneState, chapter_id: &str, pending_scroll: Option<Si
         && let Some((selected_text, context_block)) = scroll_signal.get()
     {
         scroll_signal.set(None);
-        let _ = (&selected_text, &context_block);
-        crate::web_only! {
-            scroll_to_text_in_editor(pane.id, &selected_text, &context_block);
-        }
+        scroll_to_text_in_editor(pane, &selected_text, &context_block);
     }
 }
 
@@ -260,30 +252,8 @@ pub(in crate::pages::book) fn load_chapter(
                 chapter.content.clone(),
             );
 
-            // Execute pending feedback scroll if any (walks the editor's rendered
-            // text nodes in this pane's editor). Delay a tick to let the view settle.
-            if let Some(scroll_signal) = pending_scroll {
-                if let Some((selected_text, context_block)) = scroll_signal.get() {
-                    // Clearing the pending scroll is target-independent.
-                    scroll_signal.set(None);
-                    // Web-only: `scroll_to_text_in_editor` walks the DOM editor's
-                    // rendered text nodes, so the scroll itself can't run natively.
-                    let _ = (&selected_text, &context_block);
-                    crate::web_only! {
-                        let surface_id = pane.id;
-                        let closure2 = wasm_bindgen::closure::Closure::once(move || {
-                            scroll_to_text_in_editor(surface_id, &selected_text, &context_block);
-                        });
-                        if let Some(w) = crate::platform::window() {
-                            w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                closure2.as_ref().unchecked_ref(),
-                                50,
-                            ).ok();
-                        }
-                        closure2.forget();
-                    }
-                }
-            }
+            // The comment's quote the scene was opened at, if it was (once it is attached).
+            scroll_when_held(pane, &new_cid, pending_scroll);
         }
         },
     );

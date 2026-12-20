@@ -2081,14 +2081,29 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     border-radius: 3px;
 }
 
+/* The colours of selected text (`app_shell.rs`: teal 8 and 1), then back to whatever the
+   words have of their own: nothing, or Find's mark. Written out, because the desktop's
+   renderer leaves out a keyframe's `var()`. */
 @keyframes feedback-highlight-flash {
-    0% { background-color: rgba(0, 128, 128, 0.4); }
-    100% { background-color: transparent; }
+    0%, 60% { background-color: #099268; color: #c3fae8; }
 }
 
+/* On the editor's decoration of the words (`quote_highlight.rs`). An edit draws it anew,
+   with the class that starts the fade where it was. */
 .feedback-highlight {
-    animation: feedback-highlight-flash 2s ease-out forwards;
+    animation: feedback-highlight-flash 2s ease-out;
     border-radius: 2px;
+}
+.feedback-highlight-1 { animation-delay: -0.25s; }
+.feedback-highlight-2 { animation-delay: -0.5s; }
+.feedback-highlight-3 { animation-delay: -0.75s; }
+.feedback-highlight-4 { animation-delay: -1s; }
+.feedback-highlight-5 { animation-delay: -1.25s; }
+.feedback-highlight-6 { animation-delay: -1.5s; }
+.feedback-highlight-7 { animation-delay: -1.75s; }
+/* No animation to show it (`app_shell.rs`): it stays as it is until it is taken away. */
+@media (prefers-reduced-motion: reduce) {
+    .feedback-highlight { background-color: #099268; color: #c3fae8; }
 }
 
 .feedback-comment {

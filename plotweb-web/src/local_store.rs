@@ -1171,6 +1171,11 @@ pub(crate) fn text_did_not_come(surface: SurfaceId) {
     WAITS.with(|w| w.borrow_mut().insert(surface, Wait { no: NOT_WAITING, fetching: true }));
 }
 
+/// Whether `surface`'s text is still on its way (from the server, or the device's store).
+pub(crate) fn waits_for_text(surface: SurfaceId) -> bool {
+    WAITS.with(|w| w.borrow().get(&surface).is_some_and(|wait| wait.no != NOT_WAITING))
+}
+
 /// Whether `surface`'s editor has waited for its text long enough to say so. Reactive.
 pub(crate) fn slow_to_open(surface: SurfaceId) -> bool {
     SLOW.with(|s| *s).with(|slow| slow.contains(&surface))

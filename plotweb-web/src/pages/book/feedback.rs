@@ -4,21 +4,16 @@
 use std::collections::HashMap;
 
 use rinch::prelude::*;
-// Both are reached only from inside `web_only!` blocks below, so on the native
-// target they are genuinely unused. Gated rather than deleted — matches how
-// `main.rs` imports `JsCast`.
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{BetaFeedback, Chapter};
 
-#[cfg(target_arch = "wasm32")]
 use super::panes::editor::scroll_to_text_in_editor;
+use super::state::PaneState;
 
 /// Render a feedback card in the editor sidebar.
 pub(super) fn editor_feedback_item<AR, RF, DF, ARO, RFO, DFO>(
     __scope: &mut RenderScope,
-    surface: u32,
+    pane: PaneState,
     fb: BetaFeedback,
     scroll_target: Signal<Option<(String, String)>>,
     reply_drafts: Signal<HashMap<String, String>>,
@@ -34,8 +29,6 @@ where
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,
 {
-    // Read only by the web build's scroll (native has no DOM walk).
-    let _ = surface;
     let _fb_id = fb.id.clone();
     let fb_id3 = fb.id.clone();
     let fb_id4 = fb.id.clone();
@@ -95,22 +88,10 @@ where
             div { class: "feedback-quote", style: quote_style,
                 onclick: move || {
                     let data = scroll_data.get();
-                    // Set the signal (for cross-chapter navigation). This half
-                    // works on both targets and must stay outside `web_only!`.
+                    // Set the signal (for cross-chapter navigation), and scroll now (for
+                    // same-chapter clicks).
                     scroll_target.set(Some(data.clone()));
-                    // Also immediately scroll (for same-chapter clicks).
-                    // Web-only: `scroll_to_text_in_editor` walks the DOM editor.
-                    crate::web_only! {
-                        let closure = wasm_bindgen::closure::Closure::once(move || {
-                            scroll_to_text_in_editor(surface, &data.0, &data.1);
-                        });
-                        if let Some(w) = crate::platform::window() {
-                            w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                closure.as_ref().unchecked_ref(), 50,
-                            ).ok();
-                        }
-                        closure.forget();
-                    }
+                    scroll_to_text_in_editor(pane, &data.0, &data.1);
                 },
                 {quote_line}
             }

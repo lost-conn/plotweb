@@ -36,6 +36,7 @@ mod panes;
 #[cfg(feature = "perf-harness")]
 pub(crate) mod perf_panes;
 mod plain_list;
+mod quote_highlight;
 mod scene_card;
 mod scene_nav;
 pub(crate) mod sigils;
@@ -757,7 +758,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             let focused = state.focused();
             // If already viewing this chapter, just scroll directly
             if focused.scene().as_deref() == Some(chapter_id.as_str()) {
-                panes::editor::scroll_to_text_in_editor(focused.id, &selected_text, &context_block);
+                panes::editor::scroll_to_text_in_editor(focused, &selected_text, &context_block);
                 show_feedback_sidebar.set(true);
                 return;
             }
