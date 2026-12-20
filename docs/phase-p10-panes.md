@@ -1963,9 +1963,10 @@ the account cannot open is never drawn, and its record is not touched.
 
 ### 19.5 The budget, on the real page
 
-Release builds, this machine, 2026-12-19, as §17.8 runs them (1,200 keys a run at 10 a
+Release builds, this machine, 2026-12-20, the code of b6419f7, as §17.8 runs them (1,200 keys a run at 10 a
 second, 5,000-word scenes, another device typing into the last two panes from N = 3).
-Load averages (1 minute) were 1.3 to 3.2 throughout.
+Load averages (1 minute) were 1.2 to 2.7, but 4.0 as the first run began, just after the
+build.
 
 **The book page itself** (`page=real`, new: `perf_panes.rs` signs the app in, turns the
 switch on, stores a layout of N columns, opens the project and types into the first pane),
@@ -1973,11 +1974,11 @@ desktop, 1920×1080, milliseconds from the key to the frame presented:
 
 | Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
 |---|---|---|---|---|---|---|---|
-| 3 columns, run 1 | 3.4 | **4.3** | 4.9 | 5.6 | 1.0 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
-| 3 columns, run 2 | 4.1 | **5.1** | 5.8 | 14.7 | 1.3 / 1.7 | 2 / 2 / 4 | 3 / 3 / 7 |
-| 1 pane, switch on | 3.6 | 4.3 | 4.9 | 33.0 | 1.0 / 1.4 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 1 | 4.1 | **4.9** | 5.6 | 13.0 | 1.3 / 1.6 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 2 | 4.0 | **4.9** | 5.5 | 9.2 | 1.3 / 1.6 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.4 | 4.2 | 4.7 | 10.1 | 1.0 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
 
-Three columns cost what one pane does: a keystroke measures its own paragraph and nothing
+Three columns cost 0.7 ms more than one pane does, split between painting and layout: a keystroke measures its own paragraph and nothing
 else's. So §17's condition on Q8 is met (p95 within 16 ms) and **no read views are needed**.
 The text typed and the other device's words were all on the server after each run.
 
@@ -1985,13 +1986,14 @@ The text typed and the other device's words were all on the server after each ru
 
 | | N = 1 | N = 3 | N = 6 | N = 9 |
 |---|---|---|---|---|
-| desktop p95 (one run) | 3.9 | 4.6 | 5.9 | 6.6 |
+| desktop p95 (one run) | 3.6 | 4.3 | 5.0 | 5.9 |
 | desktop `shape_measure_ifc`, p95 | 2 | 2 | 2 | 2 |
-| web p95 (two runs) | 3.9, 4.5 | 5.8, 4.5 | 4.8, 4.7 | 4.9, 7.1 |
+| web p95 (two runs) | 4.0, 3.5 | 4.4, 4.0 | 3.9, 4.5 | 7.9, 5.4 |
 
 P10b's were 3.5 / 3.9–4.5 / 4.5 / 5.0–5.9 on the desktop and 4.5 / 3.6 / 3.7 / 3.8 on the
-web: the spread between runs is as large as the difference, and all of it is far inside
-the 16 and 25 ms budgets.
+web. On the desktop nothing moved. On the web nine panes were slower here, 7.9 and 5.4
+against 3.8, and the two runs differ by as much; all of it is inside the 16 and 25 ms
+budgets.
 
 To run the real page: §17.8's desktop steps with `;page=real` added to
 `PLOTWEB_PERF_PANES` and `n` from 1 to 3. P10d's grid needs its rows adding to
