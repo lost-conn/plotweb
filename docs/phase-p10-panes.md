@@ -1850,8 +1850,8 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
 12. **Find** shows a hit in the pane that has its scene, focuses that pane, and leaves the
     keyboard in its own field. Replace all replaces through the pane that shows each scene;
     the others are walked through the pane the author was in, which is then given back its
-    view and its Back stack. A scene that cannot be opened for it is left alone and is not
-    counted.
+    view and its Back stack. A scene that cannot be opened for it is left alone, and its hits stay
+    listed.
 13. **Only the focused pane's text asks the server for news by itself** (§9). The others
     send what is typed in them, and hear of other devices by the project's own exchange
     and the minute's sweep; a pane polls again as it is focused.
@@ -1867,7 +1867,11 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
     double-click event); the arrow keys move a focused handle by 32px.
 18. **Ctrl+B** toggles the binder only while it is a sheet, and is Bold in the text. With
     the binder a sheet its "moved to the trash" message is drawn on the page, as the sheet
-    may be closed.
+    may be closed. Ctrl+Alt+← and → are heard through rinch's `on_app_key` on both targets,
+    which is asked before the focused editor is: the page's own `window` listener never hears
+    an arrow the editor takes. The desktop's listener is asked before the editor's Bold too,
+    and cannot see what has the keyboard, so each editor notes the keys it is offered
+    (`surface::key_in_prose`).
 19. **The ids stay** (`#editor-main`, `#scene-card` and the rest), once per pane that draws
     them, so every spec of the one-pane page passes as written. Nothing looks one up on the
     page: the code asks the pane (`PaneState::find`, from the pane's own root), and the
@@ -1893,3 +1897,59 @@ it returns when the switch is on again. With it **on**, two tabs of one project 
 their own panes, and the last to change writes the record. A layout with stacked panes (a
 later build's) is left alone. A pane whose note is gone is empty and says why; a project
 the account cannot open is never drawn, and its record is not touched.
+
+### 19.4 What was safe only because there was one pane
+
+- **Two attaches at once seeded over the stored copy.** The session's first attach runs the
+  one-time body sweep (`BODY_STORE_VERSION`); a second one that arrived meanwhile was told
+  not to adopt what is stored, seeded a new document from the server's text and stored it in
+  the old one's place, with every edit that one held and the server did not. One pane never
+  met it; a page that opens with two panes does, every time it is loaded. An attach now
+  waits for the sweep (`local_store::body_docs_swept`), and one that ends with a storage
+  error is run again by the next, where it used to leave every later attach of the session
+  seeding. That last half could happen with one pane.
+- The waiting entry of a bodiless note was dropped when another note opened; it stays while
+  any pane's editor holds its document (`name_still_wanted`).
+- Find's "wait until the chapter is in the editor" and its Replace all, the feedback quote,
+  a history restore and the page-leave flush each took "the" editor; they ask which pane
+  holds the scene now.
+- The page's menus, pickers, card and sigil state, the typography preview and the timeline's
+  own signals are each pane's (`BookState::at`).
+- Closing a pane, or a page with several, left its surface bound and its document counted as
+  open for good (§18 item 10; 19.1 item 7).
+
+### 19.5 The budget, on the real page
+
+Release builds, this machine, 2026-12-19, as §17.8 runs them (1,200 keys a run at 10 a
+second, 5,000-word scenes, another device typing into the last two panes from N = 3).
+Load averages (1 minute) were 1.3 to 3.2 throughout.
+
+**The book page itself** (`page=real`, new: `perf_panes.rs` signs the app in, turns the
+switch on, stores a layout of N columns, opens the project and types into the first pane),
+desktop, 1920×1080, milliseconds from the key to the frame presented:
+
+| Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
+|---|---|---|---|---|---|---|---|
+| 3 columns, run 1 | 3.4 | **4.3** | 4.9 | 5.6 | 1.0 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 2 | 4.1 | **5.1** | 5.8 | 14.7 | 1.3 / 1.7 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.6 | 4.3 | 4.9 | 33.0 | 1.0 / 1.4 | 2 / 2 / 4 | 3 / 3 / 7 |
+
+Three columns cost what one pane does: a keystroke measures its own paragraph and nothing
+else's. So §17's condition on Q8 is met (p95 within 16 ms) and **no read views are needed**.
+The text typed and the other device's words were all on the server after each run.
+
+**The harness's own grid**, re-run on this code:
+
+| | N = 1 | N = 3 | N = 6 | N = 9 |
+|---|---|---|---|---|
+| desktop p95 (one run) | 3.9 | 4.6 | 5.9 | 6.6 |
+| desktop `shape_measure_ifc`, p95 | 2 | 2 | 2 | 2 |
+| web p95 (two runs) | 3.9, 4.5 | 5.8, 4.5 | 4.8, 4.7 | 4.9, 7.1 |
+
+P10b's were 3.5 / 3.9–4.5 / 4.5 / 5.0–5.9 on the desktop and 4.5 / 3.6 / 3.7 / 3.8 on the
+web: the spread between runs is as large as the difference, and all of it is far inside
+the 16 and 25 ms budgets.
+
+To run the real page: §17.8's desktop steps with `;page=real` added to
+`PLOTWEB_PERF_PANES` and `n` from 1 to 3. P10d's grid needs its rows adding to
+`perf_panes::real::open_columns`.
