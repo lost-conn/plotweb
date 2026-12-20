@@ -2047,6 +2047,10 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
   and typed in, the moment a third pane was opened; the remembered manuscript with no
   stored layout; and a 600px window with three columns stored (one pane drawn, "2 of 3",
   typing and stepping on).
+- **Desktop, a third time**, 2026-12-20, on 4bcd552: a scene opened by Shift-click, its
+  status changed (its row drawn again), then typed in: "Unsaved", and on the server; Ctrl+B
+  in it Bold, with the binder a sheet too, which stayed shut; the focused pane closed twice
+  and typed on at once, each time into the neighbour.
 - **Not tried**: a real input method (the composition spec drives Chrome's own events), and
   Firefox. On the desktop an unfinished composition is dropped when its editor loses the
   keyboard, which is rinch's rule for every editor.
