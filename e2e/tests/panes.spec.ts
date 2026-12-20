@@ -19,6 +19,7 @@ import {
   setPov,
   shows,
   splitPanes,
+  storedHere,
   storedLayout,
   SWITCH,
   typeIn,
@@ -546,6 +547,7 @@ test("the switch turned off with three panes open and unsent text in each", asyn
   await page.locator('#tools-rail .tool[aria-label="All projects"]').click();
   await openSettings(page);
   await page.locator("#this-device .rinch-switch").click();
+  await storedHere(page, [`chapter:${scenes[0]}`, `note:${ines}`, `chapter:${scenes[1]}`]);
   await page.goto("/");
   await page.unrouteAll({ behavior: "ignoreErrors" });
   const before = JSON.stringify(await storedLayout(page, bookId));
@@ -629,6 +631,7 @@ test("opened again with the text of every pane unsent: each takes up its own cop
   await typeIn(page, 1, " Ines kept.");
   await typeIn(page, 2, " Cliff kept.");
   await expect.poll(async () => (await unsentLabels(page)).length, { timeout: 15_000 }).toBe(3);
+  await storedHere(page, [`chapter:${scenes[0]}`, `note:${ines}`, `chapter:${scenes[1]}`]);
 
   await page.reload();
   await shows(page, 0, "Harbour");

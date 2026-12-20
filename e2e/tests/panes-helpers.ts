@@ -69,6 +69,15 @@ export async function typeIn(page: Page, n: number, text: string) {
   await expect(at).toContainText(text.trim());
 }
 
+/** Everything typed into `docs` (`chapter:…`, `note:…`) so far is stored on this device. Each
+ * key is written on its own, under the document's lock (`doc_lock.rs`), so this waits its
+ * turn behind them. An unsent marker says only that the first of them is stored. */
+export async function storedHere(page: Page, docs: string[]) {
+  await page.evaluate(async (docs) => {
+    for (const doc of docs) await navigator.locks.request(`plotweb-store/${doc}`, () => undefined);
+  }, docs);
+}
+
 /** Pane `n` shows `title`, its text in and ready to be typed in. */
 export async function shows(page: Page, n: number, title: string) {
   await expect(crumbOf(page, n).locator(".crumb-part").last()).toHaveText(title, { timeout: 15_000 });
