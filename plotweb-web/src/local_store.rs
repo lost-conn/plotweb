@@ -1102,8 +1102,12 @@ struct Wait {
     no: u64,
     /// For the server's copy: nothing attaches what the surface is to show next yet, and an
     /// attach that ends meanwhile (of what it showed before) does not open the editor.
+    /// Stays so if that fetch fails ([`text_did_not_come`]).
     fetching: bool,
 }
+
+/// [`Wait::no`] of a surface whose text did not come: nothing is on its way.
+const NOT_WAITING: u64 = 0;
 
 thread_local! {
     static WAITS: RefCell<HashMap<SurfaceId, Wait>> = RefCell::new(HashMap::new());
@@ -1116,7 +1120,7 @@ thread_local! {
 fn wait_for_text(surface: SurfaceId, fetching: bool) {
     let no = WAITS.with(|w| {
         let mut waits = w.borrow_mut();
-        if let Some(wait) = waits.get_mut(&surface) {
+        if let Some(wait) = waits.get_mut(&surface).filter(|wait| wait.no != NOT_WAITING) {
             wait.fetching = fetching;
             return None;
         }
@@ -1160,8 +1164,11 @@ pub(crate) fn hold_for_text(surface: SurfaceId, handle: &EditorHandle) {
 /// The fetch [`hold_for_text`] waited for failed. The editor stays as it is: it holds
 /// nothing of what the page shows, so there is nothing to type into until the author opens
 /// that again, or something else.
+///
+/// Nor may an attach of what the surface showed before open it, should it end only now.
 pub(crate) fn text_did_not_come(surface: SurfaceId) {
     wait_over(surface);
+    WAITS.with(|w| w.borrow_mut().insert(surface, Wait { no: NOT_WAITING, fetching: true }));
 }
 
 /// Whether `surface`'s editor has waited for its text long enough to say so. Reactive.
@@ -2607,10 +2614,18 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                         // The stored copy and the editor's, each only if it holds something
                         // the copy installed lacks: a body this device only opened (seeded
                         // from the server's own text) is not unsent work.
-                        let live = || if claim.stands() { handle.collab_snapshot() } else { None };
-                        // What is typed while the editor's is written would be in neither it
-                        // nor the copy installed.
-                        shut_for_typing(claim, &handle);
+                        //
+                        // What is typed after the editor's is taken would be in neither it nor
+                        // the copy installed; what is typed before, while the stored one is read
+                        // and kept, is in it. So the editor is shut as it is taken, no earlier,
+                        // and opened again however this ends.
+                        let live = || {
+                            if !claim.stands() {
+                                return None;
+                            }
+                            shut_for_typing(claim, &handle);
+                            handle.collab_snapshot()
+                        };
                         let did = keep_beside(&store.backend, doc_id, live, &base, unsent).await;
                         open_for_typing(claim, &handle, &book_id);
                         let did = did?;
@@ -2658,6 +2673,12 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                 sink.settle(generation, Some(line)).await;
             }
         }
+        // The session this replaces stays registered until the new one is, a few waits after the
+        // lock is let go. A key typed before the install may be waiting for that lock to be
+        // stored, and will find the line moved: this tab is on the new one already, so
+        // [`adopt_moved_line`] has nothing to take. (It took the stored document a second
+        // time, with what had been typed since set aside.)
+        with_body_session(doc_id, |s| *s.sink.line.borrow_mut() = sink.line.borrow().clone());
         drop_seed_in(&store.backend, doc_id).await;
         Ok(Outcome::Installed { kept, carried })
     })
@@ -4654,6 +4675,9 @@ mod tests {
                     let (handle, typed) = (handle.clone(), typed.clone());
                     move || typed.set(Some(handle.insert_text("Typed meanwhile. ")))
                 };
+                // Typed and not stored yet: the stored copy does not hold all of the editor's,
+                // which is therefore kept too, and waited for, once it is taken.
+                assert!(handle.insert_text("Not stored yet. "));
                 let on_disk = DocStore::with_backend(disk.clone(), doc);
                 let stored = if adopts { &canonical } else { &mine };
                 let (generation, line) = block_on(on_disk.replace_unlocked(stored)).unwrap();
@@ -4689,7 +4713,7 @@ mod tests {
                 }
                 release_surface(surface);
                 crate::sync::forget_unsent_label(doc);
-                assert!(kept.contains("Mine."), "{doc}, typed at call {at}: {kept}");
+                assert!(kept.contains("Mine.") && kept.contains("Not stored yet."), "{doc}, typed at call {at}: {kept}");
                 match typed.get() {
                     None => break,
                     Some(true) => {
@@ -4701,6 +4725,132 @@ mod tests {
             }
             assert!(taken > 0 && refused > 0, "{doc}: {taken} taken, {refused} refused");
         }
+    }
+
+    /// A store whose call `at` fails, and works before and after it.
+    struct FailsAt {
+        inner: Rc<dyn Store>,
+        at: Cell<usize>,
+    }
+
+    impl FailsAt {
+        fn or<T: 'static>(&self, call: rinch_storage::StorageFuture<T>) -> rinch_storage::StorageFuture<T> {
+            let at = self.at.get();
+            self.at.set(at.wrapping_sub(1));
+            if at == 0 { Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) }) } else { call }
+        }
+    }
+
+    impl Store for FailsAt {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.or(self.inner.get(key))
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.or(self.inner.put(key, value))
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.or(self.inner.delete(key))
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.or(self.inner.list(prefix))
+        }
+    }
+
+    /// An editor on `mine` with a key not stored yet, its session registered on `surface`,
+    /// about to be given the server's copy; `disk` is what `backend` writes to.
+    fn about_to_install(surface: SurfaceId, doc: &str, mine: &[u8], disk: &Rc<dyn Store>, backend: Rc<dyn Store>) -> EditorHandle {
+        editable_for_test("book");
+        let handle = crate::rinch_backend::create_editor();
+        handle.start_collaboration_guest(mine, |_| {}).expect("opens");
+        assert!(handle.insert_text("Not stored yet. "));
+        let (generation, line) = block_on(DocStore::with_backend(disk.clone(), doc).replace_unlocked(mine)).unwrap();
+        use_test_backend(backend.clone());
+        let sink = OutboundSink::new(DocStore::with_backend(backend, doc));
+        sink.publish(generation, Some(line));
+        assert!(claim_surface(surface, doc));
+        register_body_session(BodySession {
+            doc_id: doc.to_string(),
+            book_id: "book".to_string(),
+            kind: BodyKind::Chapter,
+            claim: claim_on(surface, doc).unwrap(),
+            handle: handle.clone(),
+            sink,
+        });
+        handle
+    }
+
+    /// The editor is shut for a moment in the middle of an install. Whatever the store refuses
+    /// (the stored copy, before the editor's is taken; the kept copy, after), it is opened
+    /// again.
+    #[test]
+    fn an_install_that_fails_leaves_an_editor_that_takes_typing() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, seeded) = b.seeded_from(&canonical);
+        let mine = b.edited(&seed, &seeded, &b.para("Written on device A. And more. Mine."));
+        let doc = "chapter:install-fails";
+        let mut failed = 0;
+        for at in 0.. {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let fails = Rc::new(FailsAt { inner: disk.clone(), at: Cell::new(usize::MAX) });
+            let handle = about_to_install(373, doc, &mine, &disk, fails.clone());
+            fails.at.set(at);
+            let done = block_on(install_server_body(doc, "book", &canonical));
+            let reached = fails.at.get() > at;
+            fails.at.set(usize::MAX);
+            assert!(!handle.is_read_only(), "failed at call {at}");
+            assert!(WAITS.with(|w| !w.borrow().contains_key(&373)), "failed at call {at}");
+            assert!(handle.insert_text("Goes on. "), "failed at call {at}");
+            release_surface(373);
+            crate::sync::forget_unsent_label(doc);
+            if !reached {
+                assert!(done.is_ok());
+                break;
+            }
+            failed += usize::from(done.is_err());
+        }
+        assert!(failed > 3, "{failed} calls fail the install");
+    }
+
+    /// A key typed before an install and stored only after it finds the document on another
+    /// line. This tab has that line already: nothing is to be taken again, or what has been
+    /// typed since goes aside and the caret to the top.
+    #[test]
+    fn a_key_stored_late_does_not_take_an_installed_document_again() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, seeded) = b.seeded_from(&canonical);
+        let mine = b.edited(&seed, &seeded, &b.para("Written on device A. And more. Mine."));
+        let doc = "chapter:stored-late";
+        let mut caret_stays = Vec::new();
+        for at in 0.. {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let moves = Rc::new(MovesOn { inner: disk.clone(), doc, at: Cell::new(usize::MAX), moves: RefCell::new(None) });
+            let handle = about_to_install(374, doc, &mine, &disk, moves.clone());
+            let stays = Rc::new(Cell::new(None));
+            *moves.moves.borrow_mut() = Some({
+                let (handle, stays) = (handle.clone(), stays.clone());
+                Box::new(move || {
+                    let end = rinch_editor_core::Selection::at_end(&handle.doc());
+                    handle.set_selection(end.clone());
+                    block_on(adopt_moved_line(doc)).unwrap();
+                    stays.set(Some(handle.selection() == end));
+                })
+            });
+            moves.at.set(at);
+            block_on(install_server_body(doc, "book", &canonical)).unwrap();
+            release_surface(374);
+            crate::sync::forget_unsent_label(doc);
+            match stays.get() {
+                Some(stays) => caret_stays.push(stays),
+                None => break,
+            }
+        }
+        // The last call comes after the lock is let go, before the new session is registered.
+        // (Those inside the locked step cannot be interrupted so: the lock is what stops it.)
+        assert_eq!(caret_stays.last(), Some(&true), "{caret_stays:?}");
     }
 
     /// Where a pane goes while an attach is at one of its store calls.
@@ -5334,7 +5484,60 @@ mod tests {
         say_if_still_waiting(391, no(391));
         text_did_not_come(391);
         assert!(!slow_to_open(391) && handle.is_read_only(), "it holds nothing of what is shown");
-        release_surface(391);
+        // What the surface showed before was still attaching, and ends only now.
+        assert!(claim_surface(391, "chapter:before"));
+        let before = claim_on(391, "chapter:before").unwrap();
+        open_for_typing(before, &handle, "book");
+        assert!(handle.is_read_only(), "its text is under another title");
+        // Opened again: a wait of its own, said as any other.
+        hold_for_text(391, &handle);
+        say_if_still_waiting(391, NOT_WAITING);
+        assert!(!slow_to_open(391));
+        say_if_still_waiting(391, no(391));
+        assert!(slow_to_open(391));
+        wait_for_text(391, false);
+        open_for_typing(before, &handle, "book");
+        assert!(!handle.is_read_only() && !slow_to_open(391));
+
+        // The tab changes hands: no wait outlives it.
+        hold_for_text(391, &handle);
+        let left = no(391);
+        say_if_still_waiting(391, left);
+        hold_for_text(392, &handle);
+        let late = no(392);
+        release_surfaces();
+        say_if_still_waiting(392, late);
+        assert!(!slow_to_open(391) && !slow_to_open(392));
+        assert!(WAITS.with(|w| w.borrow().is_empty()));
+    }
+
+    /// Shutting an editor for a moment touches neither one the pane has moved on from, nor
+    /// the wait for what it is to show next.
+    #[test]
+    fn an_editor_is_shut_only_while_it_is_still_the_claims() {
+        editable_for_test("book");
+        let handle = crate::rinch_backend::create_editor();
+        assert!(claim_surface(393, "chapter:shut"));
+        let claim = claim_on(393, "chapter:shut").unwrap();
+        shut_for_typing(claim, &handle);
+        assert!(handle.is_read_only());
+        open_for_typing(claim, &handle, "book");
+        assert!(!handle.is_read_only());
+
+        // The page fetches what comes next meanwhile: that opens the editor, not this.
+        hold_for_text(393, &handle);
+        shut_for_typing(claim, &handle);
+        open_for_typing(claim, &handle, "book");
+        assert!(handle.is_read_only());
+
+        // The pane has moved on: the editor is another attach's, open by now.
+        assert!(claim_surface(393, "chapter:next"));
+        wait_for_text(393, false);
+        open_for_typing(claim_on(393, "chapter:next").unwrap(), &handle, "book");
+        shut_for_typing(claim, &handle);
+        assert!(!handle.is_read_only());
+        assert!(WAITS.with(|w| !w.borrow().contains_key(&393)));
+        release_surface(393);
     }
 
     /// An attach that fails leaves an editor with no document behind it. The page must not

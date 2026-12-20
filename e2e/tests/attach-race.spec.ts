@@ -9,6 +9,7 @@ import {
   openNote,
   registerNewUser,
   returnChrome,
+  seedNote,
   serverNotes,
   unsentLabels,
 } from "./helpers";
@@ -400,6 +401,76 @@ test("a note with no body yet takes its first text once it is open", async ({ pa
   expect(await onServer()).not.toContain("early");
   expect(await keysUnder(page, "_rescue/")).toEqual([]);
 });
+
+test("a note opened again takes no typing while it is fetched", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { bookId } = await project(page);
+  const [ines] = await serverNotes(page, bookId, ["Ines"]);
+  const doc = `note:${ines.id}`;
+  const pane = page.locator("#note-editor-main");
+  // Its attach fails, so clicking its row loads it again into the pane that shows it.
+  await page.evaluate((doc) => (window.__idb.fail = `${doc}/`), doc);
+  await openNote(page, "Ines");
+  await expect(page.locator(".note-save-indicator")).toContainText("Unsaved");
+  await page.evaluate(() => (window.__idb.fail = undefined));
+  let go!: () => void;
+  const gate = new Promise<void>((ok) => (go = ok));
+  await page.route(`**/notes/${ines.id}`, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await noteRow(page, "Ines").locator(".brow").click();
+  await expect(page.locator(".note-save-indicator")).toHaveText("Opening\u2026");
+  await tryToEdit(page, pane);
+  go();
+  await expect(page.locator(".note-save-indicator")).toHaveText("Saved");
+  await page.keyboard.type("Typed after.");
+  await expect(pane).toContainText("Typed after.");
+  await expect
+    .poll(async () => (await page.request.get(`/api/books/${bookId}/notes/${ines.id}`)).text(), { timeout: 30_000 })
+    .toContain("Typed after.");
+});
+
+// A node this device does not hold: its project never reached it, so the book is a plain list
+// of what the server names, and each row's text is the server's or nothing.
+for (const kind of ["scene", "note"] as const) {
+  test(`a ${kind} whose fetch fails does not go on opening, and its row opens it again`, async ({ page }) => {
+    test.setTimeout(120_000);
+    await registerNewUser(page);
+    const bookId = (await (await page.request.post("/api/books", { data: { title: "Unheld" } })).json()).id;
+    await page.request.post(`/api/books/${bookId}/import/confirm`, {
+      multipart: { file: { name: "seed.md", mimeType: "text/markdown", buffer: Buffer.from("# Harbour\n\nServed text.") } },
+    });
+    await seedNote(page, bookId, "Ines", "Served text.");
+    await page.route(/\/sync\//, (route) => route.abort());
+    await page.goto(`/project/${bookId}`);
+    const row = page.locator("#plain-list .plain-row", { hasText: kind === "scene" ? "Harbour" : "Ines" });
+    const pane = page.locator(kind === "scene" ? "#editor-main" : "#note-editor-main");
+    const says = page.locator(kind === "scene" ? ".save-indicator" : ".note-save-indicator");
+    // Read, not written, so its row always loads it again. (A note's first fetch leaves the
+    // pane on what it showed.)
+    await row.click({ timeout: 30_000 });
+    await expect(pane).toContainText("Served text.");
+
+    let fail!: () => void;
+    const gate = new Promise<void>((ok) => (fail = ok));
+    const url = kind === "scene" ? /\/chapters\/[0-9a-f-]+$/ : /\/notes\/[0-9a-f-]+$/;
+    await page.route(url, async (route) => {
+      await gate;
+      await route.abort();
+    });
+    await row.click();
+    await expect(says).toHaveText("Opening\u2026");
+    fail();
+    await expect(says).not.toHaveText("Opening\u2026");
+    await page.unroute(url);
+    const again = page.waitForResponse((r) => url.test(new URL(r.url()).pathname) && r.ok());
+    await row.click();
+    await again;
+    await expect(pane).toContainText("Served text.");
+    await expect(says).not.toHaveText("Opening\u2026");
+  });
+}
 
 test("an editor whose attach failed can be typed into, and is not called saved", async ({ page }) => {
   test.setTimeout(120_000);
