@@ -44,10 +44,12 @@ export async function focused(page: Page, n: number) {
 export async function binderUp(page: Page) {
   await chrome(page);
   const bar = page.locator(".book-sidebar");
-  if (await bar.isVisible()) return;
-  const rail = page.locator("#tools-rail .tool").first();
-  if (await rail.isVisible()) await rail.click();
-  else await page.locator(".mobile-topbar .rinch-action-icon").first().click();
+  const phone = (page.viewportSize()?.width ?? 1280) <= 768;
+  const classes = (await bar.getAttribute("class")) ?? "";
+  if ((phone || /\bis-sheet\b/.test(classes)) && !/\bopen\b/.test(classes)) {
+    if (phone) await page.locator(".mobile-topbar .rinch-action-icon").first().click();
+    else await page.locator("#tools-rail .tool").first().click();
+  }
   await expect(bar).toBeVisible();
 }
 

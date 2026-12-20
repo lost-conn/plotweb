@@ -99,7 +99,9 @@ fn app() -> NodeHandle {
     // The P10a typing-latency harness, in place of the app (`--features perf-harness`
     // only; `pages::book::perf_panes`).
     #[cfg(feature = "perf-harness")]
-    if let Some(cfg) = crate::pages::book::perf_panes::requested() {
+    if let Some(cfg) = crate::pages::book::perf_panes::requested()
+        && !crate::pages::book::perf_panes::drives_the_page(store, &cfg)
+    {
         return rsx! {
             ThemeProvider {
                 primary_color_fn: Rc::new(|| "teal"),

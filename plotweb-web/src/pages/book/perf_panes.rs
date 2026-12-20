@@ -36,6 +36,12 @@
 //! (`p10a_…`, `e2e/perf/panes.perf.ts`'s `seed`, on the scratch e2e server): pointed at a
 //! dev server holding real books, it does nothing.
 //!
+//! `page=real` (desktop, P10c): no grid of the harness's own. The same typist drives **the
+//! book page itself**, split into `n` columns (1 to 3), each on one of the book's scenes:
+//! the app is signed in, "Split panes" turned on for this run, a layout of those columns
+//! stored, and the project opened. It is the only check that sees what the real page's
+//! columns cost the layout (doc §13's "desktop layout cost"): the grid above has its own.
+//!
 //! `tracks=px|fr`: how the grid's tracks are sized. `px` (the desktop's default) gives
 //! every column and row a definite pixel size, as P10's panes must have (doc §4.1, §17.3);
 //! `fr` is `repeat(n, minmax(0, 1fr))`, the web's default (what the web figures used) and
@@ -82,6 +88,8 @@ pub(crate) struct Config {
     /// `tracks=px`: definite pixel tracks resolved from `width`/`height` (the desktop's
     /// default); `tracks=fr`: `minmax(0, 1fr)` tracks (the web's default).
     pub tracks_px: bool,
+    /// `page=real`: type into the book page's own columns (desktop).
+    pub real: bool,
 }
 
 /// The grid's gap between panes (`P10A_CSS`), for the pixel tracks.
@@ -125,6 +133,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
         spell: true,
         extra_css: String::new(),
         tracks_px: !cfg!(target_arch = "wasm32"),
+        real: false,
     };
     let mut n = 9usize;
     for pair in spec.split(sep) {
@@ -146,6 +155,7 @@ fn parse(spec: &str, sep: char) -> Option<Config> {
             "height" => cfg.height = v.parse().unwrap_or(1080.0),
             "spell" => cfg.spell = v != "off",
             "tracks" => cfg.tracks_px = v == "px",
+            "page" => cfg.real = v == "real",
             #[cfg(target_arch = "wasm32")]
             "css" => {
                 cfg.extra_css = js_sys::decode_uri_component(v).ok().and_then(|s| s.as_string()).unwrap_or_default()
@@ -252,6 +262,97 @@ impl PartialEq for Pane {
     }
 }
 
+/// Whether this run types into the book page itself (`page=real`): then the app is drawn
+/// as always, and is signed in and brought to the page here.
+pub(crate) fn drives_the_page(store: AppStore, cfg: &Config) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cfg.real {
+        real::open(store, cfg.clone());
+        return true;
+    }
+    let _ = (store, cfg);
+    false
+}
+
+/// `page=real`: the book page, split into columns, for the desktop's typist.
+#[cfg(not(target_arch = "wasm32"))]
+mod real {
+    use super::*;
+
+    pub(super) fn open(store: AppStore, cfg: Config) {
+        let started = now_ms();
+        let req = plotweb_common::LoginRequest {
+            username: cfg.user.clone().unwrap_or_default(),
+            password: cfg.pass.clone().unwrap_or_default(),
+            remember_me: false,
+        };
+        native::install(cfg.clone(), Rc::new(Vec::new()));
+        crate::api::post::<_, plotweb_common::User>("/api/auth/login", &req, move |r| match r {
+            Ok(user) if !may_write_as(&user.username) => {
+                log::error!("p10a: refusing: {} is not an account the harness seeded (p10a_…)", user.username);
+            }
+            Ok(user) => {
+                crate::account::set_user(store, Some(user));
+                let url = format!("/api/books/{}/chapters", cfg.book);
+                crate::api::get::<Vec<Chapter>>(&url, move |chapters| match chapters {
+                    Ok(chapters) => open_columns(store, cfg, &chapters, started),
+                    Err(e) => log::error!("p10a: the chapters did not load: {}", e.message),
+                });
+            }
+            Err(e) => log::error!("p10a: sign-in failed: {}", e.message),
+        });
+    }
+
+    /// Store a layout of one scene a column, then open the project on it.
+    fn open_columns(store: AppStore, cfg: Config, chapters: &[Chapter], started: f64) {
+        let scenes: Vec<String> = cfg.panes.iter().filter_map(|&i| chapters.get(i)).map(|c| c.id.clone()).collect();
+        let n = scenes.len().max(1);
+        let columns: Vec<serde_json::Value> = scenes
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                serde_json::json!({ "w": 1.0 / n as f64, "panes": [{ "id": i + 1, "h": 1, "view": { "node": id } }] })
+            })
+            .collect();
+        let layout = serde_json::json!({ "v": 1, "focus": 1, "source": 1, "next": n + 1, "columns": columns });
+        let book = cfg.book.clone();
+        crate::local_store::spawn(async move {
+            let Ok(backend) = crate::local_store::backend().await else { return };
+            let key = format!("plotweb_panes/{book}");
+            if let Err(e) = backend.put(&key, layout.to_string().as_bytes()).await {
+                log::error!("p10a: could not store the layout: {e}");
+                return;
+            }
+            store.split_panes.set(true);
+            crate::router::navigate(crate::store::Route::Project(book.clone()));
+            when_open(book, scenes, started, 0);
+        });
+    }
+
+    /// The project is here and every column's scene is attached.
+    fn when_open(book: String, scenes: Vec<String>, started: f64, tries: u32) {
+        use crate::local_project::BodyOpen;
+        let docs: Vec<String> = scenes
+            .iter()
+            .filter_map(|id| match crate::local_project::body_to_open(&book, id, BodyKind::Chapter) {
+                BodyOpen::Named(d) | BodyOpen::NameOnSave(d) => Some(d),
+                BodyOpen::NoText => None,
+            })
+            .collect();
+        let open = crate::local_book::structure_of(&book) == Some(crate::local_book::Structure::Project)
+            && docs.len() == scenes.len()
+            && docs.iter().all(|d| crate::local_store::body_is_open(d));
+        if open {
+            expose("attachedMs", now_ms() - started);
+            shared_history(docs, started, Rc::new(Vec::new()), 0);
+        } else if tries < 1200 {
+            later(50, move || when_open(book, scenes, started, tries + 1));
+        } else {
+            log::error!("p10a: the page's columns never opened");
+        }
+    }
+}
+
 /// The harness page (inside the app's theme, in place of the app shell).
 pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> NodeHandle {
     let started = now_ms();
@@ -265,7 +366,7 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
             index,
             chapter: Signal::new(None),
             doc: Signal::new(None),
-            handle: super::state::spellchecked_editor(),
+            handle: super::state::spellchecked_editor(1000 + index as crate::local_store::SurfaceId),
             dirty: Signal::new(false),
             save_status: Signal::new("saved"),
             words: Signal::new(0),
@@ -775,6 +876,13 @@ mod native {
     fn pane_point(cfg: &Config, k: usize) -> (f32, f32) {
         let n = cfg.panes.len();
         let cols = n.clamp(1, 3);
+        if cfg.real {
+            // Past the binder, or the rail that takes its place; down past the strip, the
+            // title, the toolbar and the scene card, into the prose.
+            let aside = if n >= 3 { 44.0 } else { 276.0 };
+            let w = (cfg.width - aside) / cols as f32;
+            return (aside + k as f32 * w + w / 2.0, cfg.height * 0.6);
+        }
         let rows = n.div_ceil(3).max(1);
         let (w, h) = (cfg.width / cols as f32, cfg.height / rows as f32);
         let (c, r) = ((k % 3) as f32, (k / 3) as f32);

@@ -1,6 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import { login, logout, noteRow, openSettings, serverNotes, unsentLabels } from "./helpers";
 import { chrome, menu, row } from "./binder-helpers";
+import { secondManuscript } from "./legacy-device";
 import {
   binderUp,
   clickRow,
@@ -29,7 +30,7 @@ import {
  * other spec of this suite drives.
  */
 
-test.use({ viewport: { width: 1440, height: 900 } });
+test.use({ viewport: { width: 1440, height: 900 }, actionTimeout: 15_000 });
 
 async function noteId(page: Page, bookId: string, title: string): Promise<string> {
   return (await serverNotes(page, bookId, [title])).find((n) => n.title === title)!.id;
@@ -437,6 +438,7 @@ test("a stored layout whose notes are gone, and one of a project this account ca
 
   // Another account in the same browser, at the same address: nothing of it is shown, and the
   // record is left for its owner.
+  await expect.poll(async () => JSON.stringify(await storedLayout(page, bookId)), { timeout: 10_000 }).not.toContain("no-such-node");
   const before = JSON.stringify(await storedLayout(page, bookId));
   await logout(page);
   const other = `other_${Date.now().toString(36)}`;
@@ -563,6 +565,111 @@ test("two tabs with different panes of one project", async ({ page, context }) =
   expect(text.split("From A.").length).toBe(2);
   expect(text.split("From B.").length).toBe(2);
   await expect.poll(() => unsentLabels(page), { timeout: 60_000 }).toEqual([]);
+  for (const tab of [page, b]) await expect(tab.locator("body")).not.toContainText("kept a copy");
+});
+
+test("opened again with the text of every pane unsent: each takes up its own copy from this device", async ({ page }) => {
+  test.setTimeout(180_000);
+  const { bookId, scenes } = await panesProject(page, "Again");
+  const ines = await noteId(page, bookId, "Ines");
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Ines", "Shift");
+  await clickRow(page, "Cliff", "Shift");
+  for (const n of [0, 1, 2]) await ready(page, n);
+  await typeIn(page, 1, "Ines first.");
+  await expect.poll(() => serverText(page, bookId, "notes", ines), { timeout: 30_000 }).toContain("Ines first.");
+  await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+  // The server answers everything but sync: the page opens with its text, the older one.
+  await page.route(/\/sync\/(chapter|note):/, (route) => route.abort());
+  await typeIn(page, 0, " Harbour kept.");
+  await typeIn(page, 1, " Ines kept.");
+  await typeIn(page, 2, " Cliff kept.");
+  await expect.poll(async () => (await unsentLabels(page)).length, { timeout: 15_000 }).toBe(3);
+
+  await page.reload();
+  await shows(page, 0, "Harbour");
+  await shows(page, 1, "Ines");
+  await shows(page, 2, "Cliff");
+  await expect(editorOf(page, 0)).toContainText("Harbour text. Harbour kept.");
+  await expect(editorOf(page, 1)).toContainText("Ines first. Ines kept.");
+  await expect(editorOf(page, 2)).toContainText("Cliff text. Cliff kept.");
+
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await typeIn(page, 0, " And on.");
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[0]), { timeout: 90_000 }).toContain("Harbour text. Harbour kept. And on.");
+  await expect.poll(() => serverText(page, bookId, "notes", ines), { timeout: 90_000 }).toContain("Ines first. Ines kept.");
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[1]), { timeout: 90_000 }).toContain("Cliff text. Cliff kept.");
+  await expect.poll(() => unsentLabels(page), { timeout: 60_000 }).toEqual([]);
+  await expect(page.locator("body")).not.toContainText("kept a copy");
+});
+
+test("another tab signs in as someone else: every pane lets go, and what was typed waits for its owner", async ({ page, context, browser, baseURL }) => {
+  test.setTimeout(180_000);
+  const { bookId, scenes, username, password } = await panesProject(page, "Elsewhere signed");
+  const away = await browser.newContext({ baseURL });
+  const bob = `bob_${Date.now().toString(36)}`;
+  expect((await away.request.post("/api/auth/register", { data: { username: bob, email: `${bob}@example.com`, password } })).ok()).toBeTruthy();
+  await away.close();
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Cliff", "Shift");
+  for (const n of [0, 1]) await ready(page, n);
+  await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+  await page.route(/\/sync\/chapter:/, (route) => route.abort());
+  await typeIn(page, 0, " Left before.");
+  await typeIn(page, 1, " Right before.");
+  await expect.poll(async () => (await unsentLabels(page)).length, { timeout: 15_000 }).toBe(2);
+
+  const other = await context.newPage();
+  await other.goto("/");
+  await logout(other);
+  await login(other, bob, password);
+  await expect(other.locator(".dash-topbar-right .dash-logout")).toBeVisible();
+  await page.bringToFront();
+  await expect(page.locator("#signed-elsewhere")).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("[data-pm-editor]")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("Harbour text.");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  expect((await unsentLabels(other)).sort()).toEqual([`chapter:${scenes[0]}`, `chapter:${scenes[1]}`].sort());
+
+  await logout(other);
+  await login(other, username, password);
+  await expect.poll(() => serverText(other, bookId, "chapters", scenes[0]), { timeout: 60_000 }).toContain("Harbour text. Left before.");
+  await expect.poll(() => serverText(other, bookId, "chapters", scenes[1]), { timeout: 60_000 }).toContain("Cliff text. Right before.");
+  await expect.poll(() => unsentLabels(other), { timeout: 60_000 }).toEqual([]);
+});
+
+test("scenes of two manuscripts beside each other, each in its own fonts; the tools act on the focused one's", async ({ page }) => {
+  test.setTimeout(180_000);
+  const { bookId } = await panesProject(page, "Salt");
+  const tide = crypto.randomUUID();
+  await secondManuscript(page, bookId, { id: tide, title: "Tidewater" }, { id: crypto.randomUUID(), title: "Low water" }, await noteId(page, bookId, "Ines"));
+  await page.goto(`/project/${bookId}`);
+  await expect(row(page, "Low water")).toBeVisible({ timeout: 30_000 });
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Low water", "Shift");
+  await shows(page, 0, "Harbour");
+  await shows(page, 1, "Low water");
+  await typeIn(page, 1, "Herons waited.");
+  const gap = (n: number) =>
+    editorOf(page, n).locator("[data-pm-editor] p").first().evaluate((p) => getComputedStyle(p).marginBottom + "/" + getComputedStyle(p).fontSize);
+  expect(await gap(0)).toBe(await gap(1));
+
+  // Typography opens on the focused pane's manuscript, and changes that pane alone.
+  await chrome(page);
+  await page.locator('[data-tip="Typography"]:visible, #tools-rail [aria-label="Typography"]').first().click();
+  await expect(page.locator("#typography-of")).toHaveText("The typography of Tidewater.");
+  const was = await gap(0);
+  const options = await page.locator("#pw-paragraph-spacing option").evaluateAll((o) => o.map((x) => (x as HTMLOptionElement).value));
+  await page.locator("#pw-paragraph-spacing").selectOption(options.filter((v) => v !== "").pop()!);
+  await expect.poll(() => gap(1)).not.toBe(was);
+  expect(await gap(0)).toBe(was);
+
+  // The same after a reload, side by side; and the other way round for The Salt Road's.
+  await page.reload();
+  await shows(page, 0, "Harbour");
+  await shows(page, 1, "Low water");
+  await expect.poll(() => gap(1)).not.toBe(was);
+  expect(await gap(0)).toBe(was);
 });
 
 test("signed out with panes open and text unsent: stored, marked, and sent when back", async ({ page }) => {

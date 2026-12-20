@@ -3,6 +3,7 @@
 Status: **design agreed** (2026-12-18): the author accepted every recommendation in §16
 except Q3, where he chose **(c) never twice**: a scene, note or tool already open in a pane
 is never opened a second time; every way of opening it focuses the pane that has it (§8).
+Built so far: P10a (§17), P10b (§18) and P10c (§19, behind the "Split panes" switch).
 Written before any code, on `main` at 235d75f (P9 complete). It covers what the book page
 is today and why one pane is baked into it, the layout model and where it is kept, focus
 and follow mode, stacking, edge-drop splits and presets, narrow screens, keeping work safe
@@ -378,7 +379,7 @@ becomes the selected one. §8 goes through every path.
 | **Shift**-click (Cmd/Ctrl too) | In a new pane **to the right** of the focused one | Mockup |
 | **Alt**-click | In a new pane **below** the focused one | Mockup |
 | A link or chip in the text: POV, setting, cast, Appears in, "Notes here", a note's `@`/`$` link | **Beside**: the follow pane, else a split right, else below, else the least recently focused other pane | Mockup's `open(…,"beside")`; the toast says when a pane was reused |
-| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4) | Today: replaces the one pane |
+| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4); with one pane open, in it, and from a tool's own pane, in its place (§19.1) | Today: replaces the one pane |
 | A pane header's split buttons | A new **empty** pane right of / below that pane, focused, listing the last few things opened that no pane shows | The mockup split copied the view; Q3 = (c) rules that out |
 | Close (×) | Closes the pane (§7); the last pane is emptied, not removed | |
 
@@ -417,7 +418,8 @@ changes when that scene changes. As decided (Q2 = (a)):
   second copy**: it keeps what it showed, and its badge says "POV *Ines Varga* is open in
   the left column", a click on which focuses that pane. When that pane later shows
   something else or closes, the follow pane takes the target up at the next change of
-  source or at once (it re-checks whenever the layout changes).
+  source or at once (it re-checks whenever the layout changes, and never while it is the
+  focused pane: §19.1 item 9).
 - **Opening beside prefers the follow pane** (mockup): a chip click lands there and turns
   following off for it (it now shows what the author asked for), unless another pane
   already shows the target, which is then focused instead.
@@ -503,7 +505,8 @@ manuscript), the save state dot, the follow badge, and on hover or focus the but
 **Split right**, **Split down** (hidden at the cap), **⋯** (Follow ▸, Open in new pane ▸,
 Close others) and **Close**. The editable title stays in the editor (it is the node's
 title, not the pane's). With one pane on screen the strip is not drawn at all and the page
-looks exactly as today.
+looks exactly as today. (P10c draws the buttons always, not on hover: a touch screen has
+no hover, and a pane that cannot be closed by what is seen is a trap.)
 
 ---
 
@@ -587,6 +590,9 @@ the least recently focused other pane, and says so (§3.2).
 The thresholds are those of the mockup (`@media (max-width:1000px)` tabs) and today's phone
 sheet (`css.rs:1925`). The layout record is the same at every width; only the drawing
 changes, so rotating a tablet or narrowing a window never loses a pane.
+
+**Until P10f** the two lower rows are drawn as one pane at a time with "‹ 2 of 3 ›" in its
+strip (§19.2).
 
 ### 6.2 Tabs
 
@@ -1600,7 +1606,7 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
 3. **Back state per pane, as it was, not a `Vec<View>` stack.** The page's four Back
    slots (`note_return`, `calendar_return`, `scene_return`, `timeline_back`, plus the
    timeline's scroll) moved onto each pane unchanged. A stack with "skip what another pane
-   shows" (§8.1) comes with the panes that make it matter (P10c).
+   shows" (§8.1) comes with the panes that make it matter (P10c: §19.1 item 8).
 4. **One editor per pane, two chromes.** Each pane makes one `EditorHandle`
    (`spellchecked_editor()`) for its life. `mode` (Scene / Note) picks which chrome is
    drawn around it, the chapter editor's or the note editor's, by one reactive `if` in the
@@ -1634,7 +1640,8 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
 10. **A pane on a tool keeps its editor bound** to the node it last held (as the page did
     before: its editors stayed attached under the manuscript view). P10c, where a node
     left in one pane can be opened in another, has to release a pane's binding when it
-    leaves a node, or `claim_surface` will refuse the other pane (safe, but read-only).
+    leaves a node, or `claim_surface` will refuse the other pane (safe, but read-only). It
+   does, with split panes on: §19.1 item 7.
 11. **The `#editor-main` / `#note-editor-main` ids are kept** beside the new attributes.
     Each pane's editor carries `data-pane` (on the chrome's root), `data-surface`,
     `data-mode` (`scene` / `note`) and `data-doc` (on `.editor-content`), and the page's
@@ -1642,11 +1649,11 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     manuscript's fonts (`open_ms::fonts_root_of`); the chrome's typography follows the
     focused pane. The e2e suite addresses the editors through the ids about 150 times, so
     dropping them is left to P10c, where two panes make them ambiguous (the selectors move
-    to `[data-pane] [data-mode]` then). The scoped rules out-rank `EDITOR_CSS`'s
+    to `[data-pane] [data-mode]` then; P10c kept them instead: §19.1 item 19). The scoped rules out-rank `EDITOR_CSS`'s
     aligned-paragraph `text-indent: 0`, so the pane's block repeats that rule after its own.
 12. **Deleting a node shown in a pane** flushes that pane and moves it to the manuscript
     view (as before). With several panes that could be "focused elsewhere" (another pane
-    shows the manuscript view); P10c needs `Empty` for it (§2.4).
+    shows the manuscript view); P10c needs `Empty` for it (§2.4), and has it: §19.1 item 10.
 13. **The layout record is kept, not applied.** Read as the page opens (repaired), written
     500ms after a change and when the page is hidden or left. Every write reads the stored
     record again first (`panes_store::over`): a record with several panes (a later build,
@@ -1654,7 +1661,7 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     one this build cannot read is copied to `….unread` first. `localStorage` on the web,
     the device store on the desktop.
 14. **Sync**: no change of who polls. "Only the focused pane's document polls" (§9) is
-    left to P10c, where there is more than one.
+    left to P10c, where there is more than one (§19.1 item 13).
 15. **`close`** exists and is tested on the host (§7.3 rule 4: flush, detach, release,
     drop), but nothing calls it until P10c draws a second pane.
 16. **The perf harness uses the real registry**: its panes attach through
@@ -1726,7 +1733,8 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
       each other can still overwrite one another there, as before: that is what the lock is
       for.
     - **An attach that fails** leaves an editor with no document behind it. The save line
-      says so now (the seed refusal's "Unsaved"), instead of "Saved".
+      says so now (the seed refusal's "Unsaved"; since P10c in words of its own, §19.1
+    item 14), instead of "Saved".
     Tests: `an_editor_takes_*`, `what_is_typed_while_*`, `an_attach_left_*`, `typing_during_an_attach_*`, `typing_into_a_document_replaced_*`,
     `a_superseded_attach_*` and `a_step_whose_pane_moved_on_*` move the pane on at every
     store call of each step; `attach-race.spec.ts` holds one IndexedDB read open in the
@@ -1777,3 +1785,111 @@ lower figures are not claimed as a gain: the two sets were taken on different da
 | Delete of a node a pane shows | `flush_surface` on each such pane, then `set_view(Chapters)` |
 | Role change / structure arriving / right to edit (`reopen`) | `flush_surface`, reload in place |
 | Find's walk to another chapter | `flush_surface` (focused) |
+
+---
+
+## 19. As built (P10c)
+
+Columns and follow mode, behind Settings → This device → **Split panes**, off by default.
+With it off the page is drawn by the code it was drawn by, from one pane, and nothing of
+this section runs. The switch is read as a project opens (`panes_settings.rs`:
+`localStorage["panes/v1/split"]` on the web, the same key in the local store on the
+desktop), so a change takes effect at the next project opened.
+
+**Code.** `pages/book/stage.rs` (where something opens, close, split, focus and the
+keyboard, Back, the stored layout, the drawing, the strip, the messages),
+`pages/book/follow.rs` (follow mode and its badge), `pages/book/views.rs` (the scene, note
+and beta reader views, drawn by both pages), `panes_settings.rs` (the switch);
+`panes_model.rs` gained the widths in pixels, the sheet rule, "beside", Back's target and
+resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `close`.
+
+### 19.1 What differs from the spec, or was chosen where it was silent
+
+1. **With one pane there is no strip** (§4.3), so nothing on the page says it can be split.
+   The ways to a second pane are Shift-click (Ctrl, Cmd) on a row, a card or a tick,
+   Shift+Enter on them, and any chip or link, which opens beside. The switch's own text in
+   Settings says so. The row menu's "Open in new pane" is P10e's (§5.3).
+2. **Tools** (Q4 = beside): with one pane a tool opens in it, as today; with several it
+   opens beside the scene or note, unless the focused pane already shows a tool, whose
+   place it takes. A pane that is **empty** is used before a new one is made.
+3. **"Beside" with no room**: the follow pane, else an empty one, else a new column, else
+   the pane the author was in longest ago. The message says which pane was taken and why:
+   "All three panes are in use, so it opened in *Ines Varga*'s pane." or "There is no room
+   for another pane, so it opened in …".
+4. **Text that cannot be saved is never taken off the screen.** A pane whose editor holds
+   typing that is in no document (its attach failed, or it holds what sync cannot carry)
+   refuses to be closed, replaced, retargeted or sent back, and says so, with "Discard
+   that text" beside the message as the only way to let it go. With the switch off such a
+   pane behaves as before (the text goes with the click; the save line says "Not saved").
+5. **A note's title and colour are written even when its text cannot be** (not fetched yet,
+   or not in its document): `flush::flush_heading`. Also with the switch off, where such a
+   title used to be dropped.
+6. **A note's pane changes at once**, its title shown from the device's project and its
+   editor shut until the text is in. With the switch off a note still appears when its
+   fetch lands. A title typed in that moment is kept.
+7. **A pane that leaves a node lets go of it** (`surface::let_go`): the session ends, the
+   device store's binding is released, the editor is emptied and shut. Another pane can
+   then open it. A page that opens or closes releases every pane's
+   (`local_store::release_page_surfaces`), or a project opened again would be refused its
+   own documents. This settles §18 item 10.
+8. **Back is a stack per pane** (20 deep), of views with their scroll places. Only what the
+   author opened goes on it: a follow pane's changes, a delete and the stored layout do
+   not. What another pane shows, or what is in the trash, is passed over. With the switch
+   on the in-view back arrows are hidden beside other panes (the strip has the one Back).
+9. **Follow never changes the pane the author is in**, even with the focus there and
+   nothing typed; its turn comes when the focus leaves. The one exception is the moment it
+   is set from the menu. Typing anywhere in the pane (text, title, colour, time, synopsis)
+   pins it, before anything is saved. An empty pane offers the three things it could
+   follow, as well as what was opened lately.
+10. **Deleted here**, a node leaves an empty pane saying "“Ines” is in the trash." (the
+    manuscript's view if it is the only pane, as before). **Deleted elsewhere**, its pane
+    stays as it is, with "In the trash" in the strip: what is typed in it is still saved
+    with the note.
+11. **History's restore** beside other panes leaves the History pane where it is; alone it
+    returns to the manuscript's view as before.
+12. **Find** shows a hit in the pane that has its scene, focuses that pane, and leaves the
+    keyboard in its own field. Replace all replaces through the pane that shows each scene;
+    the others are walked through the pane the author was in, which is then given back its
+    view and its Back stack. A scene that cannot be opened for it is left alone and is not
+    counted.
+13. **Only the focused pane's text asks the server for news by itself** (§9). The others
+    send what is typed in them, and hear of other devices by the project's own exchange
+    and the minute's sweep; a pane polls again as it is focused.
+14. **A failed attach says "Not saved — couldn't be opened for saving. Copy your changes
+    and open it again."** (`stall::NOT_OPENED`), instead of borrowing the line for content
+    sync cannot carry. Also with the switch off.
+15. **While the author types** beside other panes the chrome fades in place and nothing
+    changes size: a collapsing sidebar would move every other pane's prose, and have each
+    pane's text laid out again. Alone, a pane's chrome collapses as today.
+16. **A pane under 720px** lays its view out as a phone does: the note's rail under its
+    text, narrower margins.
+17. **A handle pressed twice** within 400ms makes the columns equal (rinch has no
+    double-click event); the arrow keys move a focused handle by 32px.
+18. **Ctrl+B** toggles the binder only while it is a sheet, and is Bold in the text. With
+    the binder a sheet its "moved to the trash" message is drawn on the page, as the sheet
+    may be closed.
+19. **The ids stay** (`#editor-main`, `#scene-card` and the rest), once per pane that draws
+    them, so every spec of the one-pane page passes as written. Nothing looks one up on the
+    page: the code asks the pane (`PaneState::find`, from the pane's own root), and the
+    specs start from `.pane` (`e2e/tests/panes-helpers.ts`). They should go when the switch
+    does.
+
+### 19.2 Where the columns do not fit (until P10f)
+
+§6's tabs and phone switcher are P10f's. Until then, when the columns do not fit (a window
+under 1000px, three columns under 1244px with the rail, a phone), **only the focused pane is drawn, the
+whole width**. The others stay mounted and hidden, as they are: nothing is flushed, closed
+or dropped by a window getting narrower, and widening it brings them back. The strip gets
+"‹ 2 of 3 ›" to step through them; a row whose node another pane shows brings that pane to
+the front; Split right is hidden, and something opened beside takes over the pane the
+author was in longest ago, saying so. On a phone the binder is the bottom sheet it was.
+
+### 19.3 The stored layout
+
+Applied once, as the project's binder arrives (it is what says which nodes are there);
+until then the page shows one pane, and a tool opened in that moment is opened again after.
+A layout of several panes with the switch **off** is left as it is and not written over;
+it returns when the switch is on again. With it **on**, two tabs of one project each keep
+their own panes, and the last to change writes the record. A layout with stacked panes (a
+later build's) is left alone. A pane whose note is gone is empty and says why; a project
+the account cannot open is never drawn, and its record is not touched.

@@ -1295,8 +1295,8 @@ pub fn seed_stall(surface: SurfaceId) -> Option<NotAttached> {
 const BODY_STORE_VERSION: &[u8] = b"3";
 const BODY_STORE_VERSION_KEY: &str = "local-store/body-version";
 
-/// Progress of the one-time sweep, so a second attach can't adopt a document the
-/// sweep is about to delete.
+/// Progress of the one-time sweep, so a second attach neither adopts a document the
+/// sweep is about to delete nor seeds one over what is stored while it looks.
 #[derive(Clone, Copy, PartialEq)]
 enum Recovery {
     NotStarted,
@@ -1306,24 +1306,58 @@ enum Recovery {
 
 thread_local! {
     static BODY_RECOVERY: Cell<Recovery> = const { Cell::new(Recovery::NotStarted) };
+    /// Attaches waiting for the sweep another of them is running.
+    static RECOVERY_WAITERS: RefCell<Vec<std::task::Waker>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Ensure the one-time body-doc sweep has happened, returning whether it is now safe
-/// to **adopt** a stored body document.
+/// The sweep being run. However it ends (a storage error included), those waiting for it
+/// go on: if it did not finish, the next of them runs it.
+struct Sweep {
+    ends: Recovery,
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        BODY_RECOVERY.with(|r| r.set(self.ends));
+        RECOVERY_WAITERS.with(|w| w.take()).into_iter().for_each(std::task::Waker::wake);
+    }
+}
+
+/// Wait until no sweep is running.
+async fn sweep_over() {
+    std::future::poll_fn(|cx| {
+        if BODY_RECOVERY.with(|r| r.get()) != Recovery::Running {
+            return std::task::Poll::Ready(());
+        }
+        RECOVERY_WAITERS.with(|w| w.borrow_mut().push(cx.waker().clone()));
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Ensure the one-time body-doc sweep has happened: from then on a stored body document
+/// may be **adopted**, and is.
 ///
 /// The first caller performs the sweep (the state flips synchronously, before any
-/// await, so a second caller can't start a second one). A caller arriving while the
-/// sweep is in flight gets `false` and seeds from REST instead of adopting — adopting
-/// there would race the deletion and could resurrect exactly what is being discarded.
+/// await, so a second caller can't start a second one). A caller arriving while it is in
+/// flight **waits for it**. It must not go on without: adopting would race the deletion,
+/// and seeding from REST (what it did while a page had one pane) would put a new document
+/// in the place of the stored one, with every edit that one holds and the server does not.
+/// A page that opens with two panes attaches two bodies at once, every time it is loaded.
 ///
 /// Structure docs (`book:` / `user:`) are untouched: they were never written by the
 /// affected path, since their mutations are already guarded by book/user id.
-async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
-    match BODY_RECOVERY.with(|r| r.get()) {
-        Recovery::Done => return Ok(true),
-        Recovery::Running => return Ok(false),
-        Recovery::NotStarted => BODY_RECOVERY.with(|r| r.set(Recovery::Running)),
-    }
+async fn body_docs_swept(backend: &Rc<dyn Store>) -> StorageResult<()> {
+    let mut sweep = loop {
+        match BODY_RECOVERY.with(|r| r.get()) {
+            Recovery::Done => return Ok(()),
+            Recovery::Running => sweep_over().await,
+            Recovery::NotStarted => {
+                BODY_RECOVERY.with(|r| r.set(Recovery::Running));
+                break Sweep { ends: Recovery::NotStarted };
+            }
+        }
+    };
 
     if backend.get(BODY_STORE_VERSION_KEY).await?.as_deref() != Some(BODY_STORE_VERSION) {
         for prefix in ["chapter:", "note:"] {
@@ -1338,8 +1372,8 @@ async fn body_docs_adoptable(backend: &Rc<dyn Store>) -> StorageResult<bool> {
         log::info!("local-first: discarded local body docs once (recovery sweep)");
     }
 
-    BODY_RECOVERY.with(|r| r.set(Recovery::Done));
-    Ok(true)
+    sweep.ends = Recovery::Done;
+    Ok(())
 }
 
 // ── Public entry point wired from book.rs ────────────────────────────────────
@@ -1827,10 +1861,8 @@ thread_local! {
 pub(crate) async fn mark_body_born_here(doc_id: &str) -> StorageResult<()> {
     BORN_HERE.with(|b| b.borrow_mut().insert(doc_id.to_string()));
     let backend = backend().await?;
-    if body_docs_adoptable(&backend).await? {
-        backend.put(&origin_key(doc_id), b"synced").await?;
-    }
-    Ok(())
+    body_docs_swept(&backend).await?;
+    backend.put(&origin_key(doc_id), b"synced").await
 }
 
 /// Record that this body doc now shares history with the server's.
@@ -3622,14 +3654,14 @@ async fn attach_body_locked(
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     let doc_id = store.doc_id();
-    // One-time recovery for documents written before the surface-binding fix; also
-    // decides whether adopting a stored body doc is safe right now.
-    let adoptable = body_docs_adoptable(&store.backend).await?;
+    // One-time recovery for documents written before the surface-binding fix: what is
+    // stored once it is over is this body's document.
+    body_docs_swept(&store.backend).await?;
 
     loop {
         // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
-        let mut line = if adoptable { store.read_line().await? } else { None };
-        let loaded = match if adoptable { store.load_whole().await? } else { Stored::Absent } {
+        let mut line = store.read_line().await?;
+        let loaded = match store.load_whole().await? {
             Stored::Whole(doc) => Some(doc),
             Stored::Absent | Stored::Torn => None,
         };
@@ -6100,7 +6132,7 @@ mod tests {
         block_on(backend.put("book:b/manifest", b"g0")).unwrap();
         block_on(backend.put("user:u/manifest", b"g0")).unwrap();
 
-        assert!(block_on(body_docs_adoptable(&backend)).unwrap());
+        block_on(body_docs_swept(&backend)).unwrap();
 
         assert!(
             block_on(backend.list("chapter:")).unwrap().is_empty(),
@@ -6119,12 +6151,36 @@ mod tests {
 
         // A doc written after the sweep survives a second call (no repeat wipe).
         block_on(backend.put("chapter:two/manifest", b"g0")).unwrap();
-        assert!(block_on(body_docs_adoptable(&backend)).unwrap());
+        block_on(body_docs_swept(&backend)).unwrap();
         assert_eq!(
             block_on(backend.list("chapter:")).unwrap().len(),
             1,
             "the sweep runs once, not on every attach"
         );
+    }
+
+    /// Two panes of one page attach at once when it is loaded (P10c): the second finds the
+    /// sweep running. It waits, and never seeds over what is stored; and a sweep that ends
+    /// with a storage error is run again by whoever waited, not left "running" for good
+    /// (every later open would have seeded over the stored copy).
+    #[test]
+    fn an_attach_that_finds_the_sweep_running_waits_for_it() {
+        use std::task::{Context, Poll};
+        BODY_RECOVERY.with(|r| r.set(Recovery::NotStarted));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        for ends in [Recovery::Done, Recovery::NotStarted] {
+            block_on(backend.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+            BODY_RECOVERY.with(|r| r.set(Recovery::Running));
+            let running = Sweep { ends };
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut waits = Box::pin(body_docs_swept(&backend));
+            assert!(matches!(waits.as_mut().poll(&mut cx), Poll::Pending), "it waits");
+            assert!(RECOVERY_WAITERS.with(|w| !w.borrow().is_empty()), "and is told when it is over");
+            drop(running);
+            assert!(matches!(waits.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert!(BODY_RECOVERY.with(|r| r.get()) == Recovery::Done);
+        }
     }
 
     /// The acceptance test: a chapter Automerge doc, edited, persisted through

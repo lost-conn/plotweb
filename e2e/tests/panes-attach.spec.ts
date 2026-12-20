@@ -25,7 +25,7 @@ import {
  * when the test says so.
  */
 
-test.use({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+test.use({ serviceWorkers: "block", viewport: { width: 1440, height: 900 }, actionTimeout: 15_000 });
 
 interface Gate {
   key: string;

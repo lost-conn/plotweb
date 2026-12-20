@@ -537,13 +537,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     panes::find::close(state);
                 }
                 stop_writing();
-            } else if event.ctrl_key() && event.alt_key() && !event.shift_key() {
-                // Ctrl+Alt+Left and Right: the next pane over (§5.3).
-                if let Some(dir) = pane_dir(&event.key())
-                    && stage::focus_move(state, dir)
-                {
-                    event.prevent_default();
-                }
             } else if accel && event.key().eq_ignore_ascii_case("b") && !in_prose(&event) {
                 // Ctrl+B: the binder, while it is a sheet. In the prose it is Bold.
                 if stage::toggle_sheet(state, store) {
@@ -608,6 +601,18 @@ pub fn book_page(book_id: String) -> NodeHandle {
         hide.forget();
     }
 
+    // Ctrl+Alt+Left and Right: the next pane over (§5.3). On both targets through rinch's
+    // own listener, which is asked before the focused editor: its Alt+Left and Ctrl+Left
+    // take the key, and the page's `window` listener above never hears it.
+    rinch_core::on_app_key(move |e| {
+        state.live()
+            && e.is_down()
+            && e.ctrl
+            && e.alt
+            && !e.shift
+            && pane_dir(&e.key).is_some_and(|dir| stage::focus_move(state, dir))
+    });
+
     // ── Native (desktop) key shortcuts ──────────────────────────
     // The block above is browser-only (`platform::window()` is `None` and
     // `Closure::wrap` aborts off-wasm), which left the desktop app with no
@@ -620,6 +625,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     rinch_core::on_app_key(move |e| {
         // Same stale guard as `bail_if_stale!`, spelled out because that macro
         // `return`s `()` and this closure answers a bool.
+        let in_text = surface::key_in_prose();
         if !state.live() {
             return false;
         }
@@ -641,11 +647,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
             stop_writing();
             false
-        } else if e.ctrl && e.alt && !e.shift {
-            pane_dir(&e.key).is_some_and(|dir| stage::focus_move(state, dir))
         } else if accel && e.key.eq_ignore_ascii_case("b") {
-            // Reaches here only if no editor took it for Bold.
-            stage::toggle_sheet(state, store)
+            // Ctrl+B: the binder, while it is a sheet. In the prose it is Bold, and this
+            // listener is asked before the editor is.
+            !in_text && stage::toggle_sheet(state, store)
         } else {
             false
         }

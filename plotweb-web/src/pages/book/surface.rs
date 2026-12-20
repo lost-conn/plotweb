@@ -662,11 +662,32 @@ pub(super) fn title_typed(state: BookState, store: AppStore, pane: PaneState, ne
     })));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The key being dispatched was pressed in an editor's text ([`install`]).
+    static KEY_IN_PROSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the key an app-wide listener is being asked about was pressed in an editor's
+/// text. Answers once for each key: ask for every one (desktop).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn key_in_prose() -> bool {
+    KEY_IN_PROSE.with(|k| k.take())
+}
+
 /// Wire `pane`'s editor up: its change hook (autosave, the chrome fade, the sigil menu,
 /// Find's counts), once, when the pane is made.
 pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
     // The pane's own menus and card, whichever pane is focused when the edit comes.
     let state = state.at(pane);
+    // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
+    // listener is asked before the editor's own keys and cannot see what has the keyboard;
+    // this is asked before it, and only while this editor has it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pane.handle.get().on_key(|_| {
+        KEY_IN_PROSE.with(|k| k.set(true));
+        false
+    });
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so
