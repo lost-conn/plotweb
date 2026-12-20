@@ -296,7 +296,7 @@ mod tests {
         let first = later.focus;
         later.open(View::Timeline, Placement::Right(first));
         assert_eq!(over(None, &ours, false), Over::Write);
-        assert_eq!(over(Some(&ours, false), &ours, false), Over::Same);
+        assert_eq!(over(Some(&ours), &ours, false), Over::Same);
         assert_eq!(over(Some(&Layout::single(View::Timeline).to_json()), &ours, false), Over::Write);
         assert_eq!(over(Some(&later.to_json()), &ours, false), Over::Hold);
         assert_eq!(over(Some(r#"{"v":9}"#), &ours, false), Over::SetAsideThenWrite);
