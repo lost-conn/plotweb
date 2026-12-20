@@ -170,16 +170,23 @@ pub(in crate::pages::book) fn restore(state: BookState) {
         if stored.is_some() {
             state.manuscript.set(stored);
         }
+        state.open_ms_read.set(true);
     }
     #[cfg(not(target_arch = "wasm32"))]
     crate::local_store::spawn(async move {
-        let Ok(backend) = crate::local_store::backend().await else { return };
-        let Ok(Some(bytes)) = backend.get(&key(&book)).await else { return };
-        let Ok(root) = String::from_utf8(bytes) else { return };
+        let stored = match crate::local_store::backend().await {
+            Ok(backend) => backend.get(&key(&book)).await.ok().flatten(),
+            Err(_) => None,
+        };
         // Only onto the page it was read for, and never over a manuscript opened since.
-        if state.live() && state.manuscript.get().is_none() && !root.is_empty() {
-            state.manuscript.set(Some(root));
+        if !state.live() {
+            return;
         }
+        let root = stored.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|root| !root.is_empty());
+        if root.is_some() && state.manuscript.get().is_none() {
+            state.manuscript.set(root);
+        }
+        state.open_ms_read.set(true);
     });
 }
 

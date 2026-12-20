@@ -191,6 +191,11 @@ pub(super) struct BookState {
     /// Whether the layout may be written over this device's stored record
     /// (`panes_store`), and its pending write.
     pub layout_writes: Signal<super::panes_store::Writes>,
+    /// The stored layout is being put up, a pane at a time (`stage::apply_wanted`): what is
+    /// open where is not known until it is all there, so no pane follows anything yet.
+    pub filling: Signal<bool>,
+    /// The manuscript this device last worked in has been looked for (`open_ms::restore`).
+    pub open_ms_read: Signal<bool>,
     pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// True while the author is actively typing in the chapter editor — sidebar,
     /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
@@ -623,6 +628,8 @@ impl BookState {
             layout_wanted: Signal::new(None),
             resizing: Signal::new(None),
             layout_writes: Signal::new(super::panes_store::Writes::NotRead),
+            filling: Signal::new(false),
+            open_ms_read: Signal::new(false),
             layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),

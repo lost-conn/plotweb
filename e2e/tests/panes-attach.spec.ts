@@ -15,6 +15,7 @@ import {
   serverText,
   setPov,
   shows,
+  storedHere,
   typeIn,
 } from "./panes-helpers";
 
@@ -39,6 +40,11 @@ async function wrapStore(page: Page) {
   await page.addInitScript(() => {
     const w = window as unknown as { __gate: Gate };
     w.__gate = { key: "", nth: -1, seen: 0, held: false };
+    const next = sessionStorage.getItem("__gate");
+    if (next) {
+      sessionStorage.removeItem("__gate");
+      w.__gate = { key: next, nth: 0, seen: 0, held: false };
+    }
     const get = IDBObjectStore.prototype.get;
     IDBObjectStore.prototype.get = function (key: IDBValidKey | IDBKeyRange) {
       const gate = w.__gate;
@@ -73,6 +79,8 @@ const hold = (page: Page, doc: string, nth: number) =>
     },
     [`${doc}/manifest`, nth] as const,
   );
+/** Hold the first read of `key` once the page is loaded again. */
+const holdNextLoad = (page: Page, key: string) => page.evaluate((key) => sessionStorage.setItem("__gate", key), key);
 const held = (page: Page) =>
   expect.poll(() => page.evaluate(() => (window as unknown as { __gate: Gate }).__gate.held), { timeout: 15_000 }).toBe(true);
 const release = (page: Page, doc: string) =>
@@ -251,4 +259,121 @@ test("a follow pane retargeted twice while the first note is held shows the seco
   await typeIn(page, 1, " More.");
   await expect.poll(() => serverText(page, bookId, "notes", ines.id), { timeout: 60_000 }).toContain("Ines text. More.");
   expect(await serverText(page, bookId, "notes", tomas.id)).not.toContain("More.");
+});
+
+// The first attach of a page reads the store's version and, once ever, drops what an old
+// build left (`local_store::body_docs_swept`); any other attach waits for it. One that did
+// not seeded a new document over the stored one, and what that held unsent was gone.
+for (const n of [0, 1]) {
+  for (const leaves of ["closed", "given another scene"] as const) {
+    test(`pane ${n} ${leaves} while the page's attaches wait for the store: what was unsent is kept`, async ({ page }) => {
+      test.setTimeout(180_000);
+      await wrapStore(page);
+      const { bookId, scenes } = await panesProject(page, "Swept");
+      await clickRow(page, "Harbour");
+      await clickRow(page, "Cliff", "Shift");
+      await shows(page, 0, "Harbour");
+      await shows(page, 1, "Cliff");
+      await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+      await page.route(/\/sync\//, (route) => route.abort());
+      await typeIn(page, 0, " Harbour unsent.");
+      await typeIn(page, 1, " Cliff unsent.");
+      await storedHere(page, [`chapter:${scenes[0]}`, `chapter:${scenes[1]}`]);
+
+      await holdNextLoad(page, "local-store/body-version");
+      await page.reload();
+      await held(page);
+      await paneCount(page, 2);
+      // Neither takes typing yet.
+      await expect(page.locator(".pane [data-pm-readonly]")).toHaveCount(2);
+      if (leaves === "closed") {
+        await closePane(page, n);
+        await paneCount(page, 1);
+      } else {
+        await crumbOf(page, n).click();
+        await clickRow(page, "Ford");
+        await expect(crumbOf(page, n)).toContainText("Ford");
+      }
+      await page.evaluate(() => (window as unknown as { __gate: Gate }).__gate.release!());
+
+      const other = leaves === "closed" ? 0 : 1 - n;
+      await ready(page, other);
+      await expect(editorOf(page, other)).toContainText(n === 0 ? "Cliff text. Cliff unsent." : "Harbour text. Harbour unsent.");
+      if (leaves !== "closed") {
+        await ready(page, n);
+        await expect(editorOf(page, n)).toContainText("Ford text.");
+      }
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      for (const [i, title] of ["Harbour", "Cliff"].entries()) {
+        await expect
+          .poll(() => serverText(page, bookId, "chapters", scenes[i]), { timeout: 90_000 })
+          .toContain(`${title} text. ${title} unsent.`);
+        expect(await serverText(page, bookId, "chapters", scenes[i])).not.toContain(`${i ? "Harbour" : "Cliff"} unsent`);
+      }
+      expect(await serverText(page, bookId, "chapters", scenes[2])).not.toContain("unsent");
+      // Opened again, it is whole.
+      await clickRow(page, n === 0 ? "Harbour" : "Cliff", "Shift");
+      await expect(page.locator(".pane.is-focus .editor-content[data-surface], .pane[aria-current=true] .editor-content[data-surface]").first()).toContainText(
+        n === 0 ? "Harbour text. Harbour unsent." : "Cliff text. Cliff unsent.",
+      );
+    });
+  }
+}
+
+test("another project opened with three panes typed in and one still being attached", async ({ page }) => {
+  test.setTimeout(240_000);
+  await wrapStore(page);
+  const { bookId, scenes } = await panesProject(page, "Left behind");
+  // Another project, with one scene.
+  const made = await page.request.post("/api/books", { data: { title: "Next one", description: "" } });
+  const nextId = (await made.json()).id as string;
+  const imported = await page.request.post(`/api/books/${nextId}/import/confirm`, {
+    multipart: { file: { name: "n.md", mimeType: "text/markdown", buffer: Buffer.from("# Elsewhere\n\nElsewhere text.") } },
+  });
+  const [elsewhere] = (await imported.json()) as { id: string }[];
+
+  // Something of Ford's in its stored log, for its attach to fold.
+  await clickRow(page, "Ford");
+  await typeIn(page, 0, " Before.");
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[2]), { timeout: 30_000 }).toContain("Before.");
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Cliff", "Shift");
+  await clickRow(page, "Tomas", "Shift");
+  await paneCount(page, 3);
+  await shows(page, 2, "Tomas");
+  const { id: tomas } = await noteDoc(page, bookId, "Tomas");
+  await expect.poll(() => unsentLabels(page), { timeout: 60_000 }).toEqual([]);
+  await hold(page, `chapter:${scenes[2]}`, IN_COMPACTION);
+  await crumbOf(page, 1).click();
+  await clickRow(page, "Ford");
+  await held(page);
+  await typeNow(page, 0, " Harbour left.");
+  await typeNow(page, 1, " Ford left.");
+  await typeNow(page, 2, "Tomas left.");
+  await chrome(page);
+  await page.locator('[data-tip="All projects"]:visible').first().click();
+  await expect(page).toHaveURL(/\/$/);
+  await page.getByText("Next one", { exact: true }).first().click();
+  await expect(page).toHaveURL(new RegExp(nextId));
+  await clickRow(page, "Elsewhere");
+  await expect(editorOf(page, 0)).toContainText("Elsewhere text.");
+  await release(page, `chapter:${scenes[2]}`);
+  await typeIn(page, 0, " Here now.");
+
+  await expect.poll(() => serverText(page, nextId, "chapters", elsewhere.id), { timeout: 60_000 }).toContain("Elsewhere text. Here now.");
+  expect(await serverText(page, nextId, "chapters", elsewhere.id)).not.toContain("left");
+  for (const [kind, id, text] of [
+    ["chapters", scenes[0], "Harbour text. Harbour left."],
+    ["chapters", scenes[2], "Ford text. Before. Ford left."],
+    ["notes", tomas, "Tomas left."],
+  ] as const) {
+    await expect.poll(() => serverText(page, bookId, kind, id), { timeout: 90_000 }).toContain(text);
+  }
+  expect(await serverText(page, bookId, "chapters", scenes[1])).not.toContain("left");
+  await expect.poll(() => unsentLabels(page), { timeout: 60_000 }).toEqual([]);
+  // And back: its three panes, with all of it.
+  await page.goto(`/project/${bookId}`);
+  await paneCount(page, 3);
+  await shows(page, 1, "Ford");
+  await expect(editorOf(page, 1)).toContainText("Ford text. Before. Ford left.");
 });

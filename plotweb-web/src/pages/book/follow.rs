@@ -16,7 +16,7 @@
 use rinch::prelude::*;
 use rinch_core::untracked;
 
-use crate::panes_model::{Follow, Opened, PaneId, View};
+use crate::panes_model::{Follow, Opened, PaneId, Retarget, View};
 use crate::scene_card_model::{self as model, Field, Named};
 use crate::store::AppStore;
 
@@ -29,16 +29,14 @@ pub(super) fn of(state: BookState, id: PaneId) -> Option<Follow> {
     state.layout.with(|l| l.pane(id).and_then(|p| p.follow))
 }
 
-/// The pane whose scene is followed, and that scene: the one the author was last in while
-/// it showed a scene (`Layout::source`), else the first that shows one. A pane that
-/// follows something is never what is followed.
+/// The pane whose scene is followed, and that scene ([`Layout::follow_source`]).
+///
+/// [`Layout::follow_source`]: crate::panes_model::Layout::follow_source
 pub(super) fn source(state: BookState) -> Option<(PaneState, String)> {
-    let (source, order) = state.layout.with(|l| {
-        let order: Vec<PaneId> = l.panes().filter(|p| p.follow.is_none()).map(|p| p.id).collect();
-        (l.source, order)
-    });
     let scene_in = |id: PaneId| state.pane(id).and_then(|p| p.scene().map(|scene| (p, scene)));
-    source.filter(|id| order.contains(id)).and_then(scene_in).or_else(|| order.into_iter().find_map(scene_in))
+    let recent = state.recent.get();
+    let id = state.layout.with(|l| l.follow_source(&recent, |id| scene_in(id).is_some()))?;
+    scene_in(id)
 }
 
 /// Whether `pane` can follow: any pane but the one being followed.
@@ -86,12 +84,13 @@ fn target_now(state: BookState, store: AppStore, follow: Follow) -> Target {
 /// The follow panes' effect: each shows what the scene being written says it should,
 /// whenever the scene, its card, or what the other panes show changes.
 pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
-    // Where each timeline was last scrolled for: again only for another scene.
+    // The scene each timeline was last scrolled for: again only for another one.
     let revealed: Signal<Option<String>> = Signal::new(None);
     __scope.create_effect(move || {
         let following: Vec<(PaneId, Follow)> =
             state.layout.with(|l| l.panes().filter_map(|p| p.follow.map(|f| (p.id, f))).collect());
-        if following.is_empty() {
+        // The stored layout half put up: a pane's target may be on its way to another.
+        if following.is_empty() || state.filling.get() {
             return;
         }
         // The pane the author is in is left alone: its turn comes when they leave it.
@@ -102,17 +101,28 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
             .map(|(id, f)| (id, f, target_now(state, store, f)))
             .collect();
         let scene = source(state).map(|(_, scene)| scene);
+        let shown = scene.as_deref().is_some_and(|scene| super::scene_nav::tick_shown(state, store, scene));
         untracked(|| {
-            for (id, follow, target) in due {
-                let Some(pane) = state.pane(id) else { continue };
-                retarget(state, store, pane, &target);
-                if follow == Follow::When
-                    && let Some(scene) = scene.clone()
-                    && pane.view.get() == super::BookPane::Timeline
-                    && revealed.get().as_ref() != Some(&scene)
-                {
-                    revealed.set(Some(scene.clone()));
-                    super::scene_nav::reveal(state, store, &scene);
+            // One pane's target can be what another follow pane is about to leave, and this
+            // effect is not run again for what it changes itself. So round again while
+            // something moves: each round settles one pane at least.
+            for _ in 0..due.len() {
+                let mut moved = false;
+                for (id, _, target) in &due {
+                    moved |= state.pane(*id).is_some_and(|pane| retarget(state, store, pane, target));
+                }
+                if !moved {
+                    break;
+                }
+            }
+            let timeline = due.iter().any(|(id, follow, _)| {
+                *follow == Follow::When && state.pane(*id).is_some_and(|p| p.view.get() == super::BookPane::Timeline)
+            });
+            let at = scene.filter(|_| shown);
+            if timeline && revealed.get() != at {
+                revealed.set(at.clone());
+                if let Some(scene) = at {
+                    super::scene_nav::scroll_to_tick(state, &scene);
                 }
             }
         });
@@ -121,17 +131,22 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
 
 /// Show `target` in follow pane `pane`, unless it does, another pane does (§8: that one
 /// keeps it, and the badge points there), or there is none (it keeps what it showed).
-fn retarget(state: BookState, store: AppStore, pane: PaneState, target: &Target) {
-    let Target::View(view) = target else { return };
-    if state.layout.with(|l| l.find(view)).is_some() {
-        return;
+/// Whether it changed.
+fn retarget(state: BookState, store: AppStore, pane: PaneState, target: &Target) -> bool {
+    let Target::View(view) = target else { return false };
+    if state.layout.get().retarget_follow(pane.id, view.clone()) != Retarget::Shown {
+        return false;
     }
-    if stage::cannot_leave(state, store, pane) {
-        return;
+    // The card is read from the binder, which is rebuilt a moment after a delete: the note
+    // just trashed would be opened again in the pane its delete has emptied.
+    if !stage::still_there(state, store, view) || stage::cannot_leave(state, store, pane) {
+        return false;
     }
-    if let Opened::Refused = stage::show_view(state, store, pane, view, Move::Quiet) {
+    let opened = stage::show_view(state, store, pane, view, Move::Quiet);
+    if opened == Opened::Refused {
         log::info!("panes: pane {} could not follow to {view:?}", pane.id);
     }
+    opened == Opened::Placed(pane.id)
 }
 
 /// The author chose what `pane` follows (its ⋯ menu), or nothing.
@@ -149,19 +164,18 @@ pub(super) fn set(state: BookState, store: AppStore, pane: PaneState, follow: Op
             && let Some((_, scene)) = source(state)
             && pane.view.get() == super::BookPane::Timeline
         {
-            super::scene_nav::reveal(state, store, &scene);
+            super::scene_nav::scroll_to_tick(state, &scene);
         }
     }
 }
 
 /// The author typed in `pane`: it stops following, and says so.
 pub(super) fn pin(state: BookState, store: AppStore, pane: PaneState) {
-    if of(state, pane.id).is_none() {
+    let mut next = state.layout.get();
+    if next.typed_in(pane.id).is_none() {
         return;
     }
-    state.layout.update(|l| {
-        l.set_follow(pane.id, None);
-    });
+    state.layout.set(next);
     super::panes_store::save_soon(state);
     let what = pane.node().map(|id| stage::node_title(state, store, &id)).unwrap_or_default();
     let doing = if what.is_empty() { String::new() } else { format!(": you\u{2019}re editing {what}") };
@@ -202,6 +216,12 @@ fn badge(state: BookState, store: AppStore, pane: PaneState) -> Option<Badge> {
                     view => format!("{} {}", capital(field), stage::view_title(state, store, &view)),
                 };
                 Some(Badge { text: format!("{what} is open in the {place} column"), to: Some(other), add: None })
+            }
+            // Its tick is behind "excluded & cut", which is the author's to turn on.
+            _ if follow == Follow::When
+                && source(state).is_some_and(|(_, id)| !super::scene_nav::tick_shown(state, store, &id)) =>
+            {
+                plain(format!("{scene} is hidden: \u{201c}excluded & cut\u{201d} is off"))
             }
             _ => plain(format!("Following {field} of {scene}")),
         },

@@ -64,6 +64,8 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_te
         None => { log::warn!("scroll_to_text: no editor in pane {surface}"); return; }
     };
 
+    let scroller = editor.closest(".editor-scroll");
+
     // Collect all text content with node boundaries.
     // Insert a single space at block-element boundaries so that cross-paragraph
     // selections (which include \n between blocks) can still be matched after
@@ -72,7 +74,7 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_te
     let mut full_text = String::new();
     let mut node_offsets: Vec<(usize, usize)> = Vec::new(); // (start_byte, end_byte) in full_text
 
-    collect_text_nodes_spaced(&editor.into(), &mut text_nodes, &mut full_text, &mut node_offsets);
+    collect_text_nodes_spaced(&editor, &mut text_nodes, &mut full_text, &mut node_offsets);
 
     // Normalize whitespace: collapse runs of whitespace into a single space.
     // Build a mapping from normalized byte offset back to original byte offset.
@@ -182,7 +184,8 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_te
         Some(el) => el,
         None => return,
     };
-    if let Ok(Some(scroll_container)) = doc.query_selector(".editor-scroll") {
+    // This pane's: the page has one for each scene it shows.
+    if let Ok(Some(scroll_container)) = scroller {
         let el_rect = start_parent.get_bounding_client_rect();
         let container_rect = scroll_container.get_bounding_client_rect();
         let scroll_top = scroll_container.scroll_top() as f64;
@@ -257,12 +260,9 @@ pub(in crate::pages::book) fn scroll_to_text_in_editor(surface: u32, selected_te
                     parent.remove_child(mark).ok();
                 }
             }
-            // Normalize to merge split text nodes back together
-            if let Some(doc) = crate::platform::window().and_then(|w| w.document()) {
-                if let Ok(Some(editor)) = doc.query_selector("#editor-main") {
-                    editor.normalize();
-                }
-            }
+            // Merge the split text nodes back together, in the editor they were split in:
+            // the engine holds the first part of each.
+            editor.normalize();
         });
         if let Some(window) = crate::platform::window() {
             window.set_timeout_with_callback_and_timeout_and_arguments_0(

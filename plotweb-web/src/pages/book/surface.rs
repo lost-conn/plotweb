@@ -734,12 +734,16 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
 /// the record follows the page. Written only when it differs.
 pub(super) fn keep_layout_in_step(__scope: &mut rinch::prelude::RenderScope, state: BookState, store: AppStore) {
     __scope.create_effect(move || {
+        // First, and the record after it in the same run: an effect is not run again for
+        // what it writes itself.
+        if state.split {
+            store.binder.with(|_| ());
+            state.open_ms_read.get();
+            rinch_core::untracked(|| super::stage::drop_gone_manuscripts(state, store));
+        }
         let shown: Vec<(PaneId, View)> =
             state.all_panes().iter().map(|p| (p.id, model_view(state.at(*p), store, &p.view.get()))).collect();
         rinch_core::untracked(|| {
-            if state.split && super::stage::drop_gone_manuscripts(state, store) {
-                return;
-            }
             let mut next = state.layout.get();
             let mut changed = false;
             for (id, view) in shown {

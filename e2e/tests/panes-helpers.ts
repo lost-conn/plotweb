@@ -135,16 +135,47 @@ export async function panesProject(page: Page, name: string, opts: { width?: num
   return { bookId, scenes, ...who };
 }
 
-/** Give the scene in pane `n` this POV, through its card. */
-export async function setPov(page: Page, n: number, note: string) {
+/** Give the scene in pane `n` this POV (or setting), through its card. */
+export async function setPov(page: Page, n: number, note: string, field: "pov" | "setting" = "pov") {
   await chrome(page);
-  const card = pane(page, n).locator("#scene-card");
-  await card.locator(".sc-full .sc-chip[data-field=pov]").locator(".sc-add").click();
+  const chip = pane(page, n).locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+  await chip.locator(".sc-add").click();
   const picker = pane(page, n).locator("#scene-card-picker");
   await expect(picker).toBeVisible();
   await picker.locator(".sc-opt", { hasText: note }).first().click();
   await expect(picker).toBeHidden();
-  await expect(card.locator(".sc-full .sc-chip[data-field=pov]")).toContainText(note);
+  await expect(chip).toContainText(note);
+}
+
+/** Date the scene in pane `n` through its card. */
+export async function setWhen(page: Page, n: number, when: string) {
+  await chrome(page);
+  const chip = pane(page, n).locator("#scene-card .sc-full .sc-chip[data-field=when]");
+  await chip.locator(".sc-add").click();
+  const input = pane(page, n).locator("#scene-card-picker .sc-when input");
+  await input.fill(when);
+  await input.press("Enter");
+  await expect(pane(page, n).locator("#scene-card-picker")).toBeHidden();
+  await expect(chip).toContainText(when);
+}
+
+/** Open the project with this layout stored for it: a column for each of `panes`, whose ids
+ * are 1, 2, 3 in order. */
+export async function openWith(
+  page: Page,
+  bookId: string,
+  panes: Array<{ view: unknown; follow?: "pov" | "setting" | "when" }>,
+  at: { focus: number; source: number | null },
+) {
+  // Not from the project itself, which writes its own layout out as it is left.
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/$/);
+  const columns = panes.map((p, i) => ({ w: 1 / panes.length, panes: [{ id: i + 1, h: 1, ...p }] }));
+  await page.evaluate(
+    ([k, v]) => localStorage.setItem(k, v),
+    [`plotweb_panes/${bookId}`, JSON.stringify({ v: 1, ...at, next: panes.length + 1, columns })],
+  );
+  await page.goto(`/project/${bookId}`);
 }
 
 /** The text the server holds for a scene or a note. */

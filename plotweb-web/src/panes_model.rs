@@ -286,35 +286,64 @@ impl Layout {
         Opened::Placed(target)
     }
 
-    /// Where a link opened from `from` goes (§3.2, "beside"): the follow pane, else a new
-    /// column to its right if there is room for one (`may_split`: the page knows its
-    /// width, [`Layout::room_for_column`]), else the other pane the author was in longest
-    /// ago (`recent`, the latest first; one never focused counts as longest), else
-    /// `from` itself, the only pane. A pane `usable` says no to is never given: it holds
-    /// text that cannot be written out. Stacking joins in P10d.
+    /// Where something opened beside `from` goes (§3.2). `link`: a link, a chip or a tool
+    /// asked for it, which the follow pane is for first (and which never lands on `from`);
+    /// else it was a Shift-click, which an empty `from` can take itself.
+    ///
+    /// The follow pane (for a link), else a pane that shows nothing, else a new column to
+    /// the right if there is room for one (`may_split`: the page knows its width,
+    /// [`Layout::room_for_column`]), else the other pane the author was in longest ago
+    /// (`recent`, the latest first; one never focused counts as longest), else `from`
+    /// itself, the only pane. A pane `usable` says no to is never given: it holds text that
+    /// cannot be written out. Stacking joins in P10d.
     ///
     /// Only where: nothing changes. `None` if there is nowhere (or `from` is no pane).
     pub fn beside(
         &self,
         from: PaneId,
+        link: bool,
         may_split: bool,
         recent: &[PaneId],
         usable: impl Fn(PaneId) -> bool,
     ) -> Option<Placement> {
         self.pane(from)?;
-        let others: Vec<&Pane> = self.panes().filter(|p| p.id != from && usable(p.id)).collect();
-        if let Some(f) = others.iter().find(|p| p.follow.is_some()) {
+        // `usable` writes a pane's text out: asked only of one about to be taken.
+        let others = || self.panes().filter(|p| p.id != from);
+        if link && let Some(f) = others().find(|p| p.follow.is_some() && usable(p.id)) {
             return Some(Placement::Here(f.id));
+        }
+        if let Some(empty) = self.panes().find(|p| p.view.is_empty() && !(link && p.id == from)) {
+            return Some(Placement::Here(empty.id));
         }
         if may_split && self.columns.len() < MAX_COLUMNS {
             return Some(Placement::Right(from));
         }
         let since = |id: PaneId| recent.iter().position(|&r| r == id).unwrap_or(usize::MAX);
         // The last one wins a tie: the one furthest right.
-        if let Some(old) = others.iter().max_by_key(|p| since(p.id)) {
+        if let Some(old) = others().filter(|p| usable(p.id)).max_by_key(|p| since(p.id)) {
             return Some(Placement::Here(old.id));
         }
         usable(from).then_some(Placement::Here(from))
+    }
+
+    /// The pane whose scene follow panes follow (§3.3): the one the author was last in
+    /// while it showed a scene. The focused pane, if it shows one; else the recorded
+    /// [`Layout::source`]; else, that one showing something else now or being gone, the
+    /// latest of `recent` that does (the latest first), and only then the first in reading
+    /// order. `scene`: whether a pane shows a scene. A pane that follows is never it.
+    pub fn follow_source(&self, recent: &[PaneId], scene: impl Fn(PaneId) -> bool) -> Option<PaneId> {
+        let stays = |id: &PaneId| self.pane(*id).is_some_and(|p| p.follow.is_none()) && scene(*id);
+        std::iter::once(self.focus)
+            .chain(self.source)
+            .chain(recent.iter().copied())
+            .chain(self.panes().map(|p| p.id))
+            .find(stays)
+    }
+
+    /// The author typed in `pane`: it stops following (§3.3), so that nothing retargets it
+    /// under what they write. What it followed, if it did.
+    pub fn typed_in(&mut self, pane: PaneId) -> Option<Follow> {
+        self.pane_mut(pane).and_then(|p| p.follow.take())
     }
 
     /// Whether one more column would still be drawn as columns in a window `width` pixels
@@ -935,29 +964,42 @@ mod tests {
         let all = |_: PaneId| true;
         let mut l = Layout::single(node("a"));
         let f = l.split_right(1).unwrap();
+        // One that shows nothing is taken before a new one is made.
+        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, false, true, &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(f, true, true, &[], all), Some(Placement::Right(f)), "a link never lands on its own pane");
+        assert_eq!(l.beside(f, false, true, &[], all), Some(Placement::Here(f)), "a Shift-click from it does");
         l.set_follow(f, Some(Follow::Pov));
-        assert_eq!(l.beside(1, true, &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Here(f)));
         assert_eq!(l.open(node("b"), Placement::Here(f)), Opened::Placed(f));
         assert_eq!(l.pane(f).unwrap().follow, None, "opening into a follow pane pins it");
         // No follow pane: a split right, while there is room.
-        assert_eq!(l.beside(1, true, &[], all), Some(Placement::Right(1)));
+        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Right(1)));
         // No room: the other pane the author was in longest ago.
-        assert_eq!(l.beside(1, false, &[1, f], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, true, false, &[1, f], all), Some(Placement::Here(f)));
         let third = l.split_right(f).unwrap();
-        assert_eq!(l.beside(1, true, &[1, f, third], all), Some(Placement::Here(third)), "three columns: none more");
-        assert_eq!(l.beside(1, true, &[third, 1, f], all), Some(Placement::Here(f)));
-        assert_eq!(l.beside(1, true, &[1, f], all), Some(Placement::Here(third)), "never focused: longest");
+        assert_eq!(l.open(node("c"), Placement::Here(third)), Opened::Placed(third));
+        assert_eq!(l.beside(1, true, true, &[1, f, third], all), Some(Placement::Here(third)), "three columns: none more");
+        assert_eq!(l.beside(1, true, true, &[third, 1, f], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, true, true, &[1, f], all), Some(Placement::Here(third)), "never focused: longest");
         // Never one holding text that cannot be written out, a follow pane neither.
-        assert_eq!(l.beside(1, true, &[third, 1, f], |p| p != f), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, true, true, &[third, 1, f], |p| p != f), Some(Placement::Here(third)));
         l.set_follow(f, Some(Follow::Pov));
-        assert_eq!(l.beside(1, true, &[f, third, 1], |p| p != f), Some(Placement::Here(third)));
-        assert_eq!(l.beside(1, true, &[], |_| false), None, "nowhere");
-        assert_eq!(l.beside(99, true, &[], all), None);
+        assert_eq!(l.beside(1, true, true, &[f, third, 1], |p| p != f), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, true, true, &[], |_| false), None, "nowhere");
+        assert_eq!(l.beside(99, true, true, &[], all), None);
+        // A Shift-click is for a pane of its own: the follow pane is one like any other.
+        l.set_follow(f, None);
+        l.set_follow(third, Some(Follow::Pov));
+        assert_eq!(l.beside(1, true, true, &[third, 1, f], all), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, false, true, &[third, 1, f], all), Some(Placement::Here(f)));
+        l.set_follow(third, None);
+        l.set_follow(f, Some(Follow::Pov));
         // From the follow pane itself: not in it.
-        assert_eq!(l.beside(f, true, &[f, 1, third], all), Some(Placement::Here(third)));
+        assert_eq!(l.beside(f, true, true, &[f, 1, third], all), Some(Placement::Here(third)));
         // The only pane, and no room: where the author is.
         let one = Layout::single(node("a"));
-        assert_eq!(one.beside(1, false, &[1], all), Some(Placement::Here(1)));
+        assert_eq!(one.beside(1, true, false, &[1], all), Some(Placement::Here(1)));
         check(&l);
     }
 
@@ -1010,6 +1052,55 @@ mod tests {
         assert_eq!(l.pane(f).unwrap().view, node("ines"), "kept what it showed");
         assert_eq!(l.retarget_follow(1, node("x")), Retarget::NotFollowing);
         assert_eq!(l.focus, f, "a retarget never moves the focus");
+    }
+
+    #[test]
+    fn the_follow_source_is_the_scene_the_author_was_last_in() {
+        let mut l = Layout::single(node("harbour"));
+        let cliff = l.split_right(1).unwrap();
+        let ford = l.split_right(cliff).unwrap();
+        l.focus_pane(1);
+        let all = |_: PaneId| true;
+        // The focused pane's scene; from a pane without one, the pane recorded.
+        assert_eq!(l.follow_source(&[], all), Some(1));
+        l.set_source(cliff);
+        l.focus_pane(ford);
+        assert_eq!(l.follow_source(&[ford, cliff, 1], |p| p != ford), Some(cliff));
+        // Recorded, but it shows a note now, or follows: the scene before it, not the leftmost.
+        l.set_source(ford);
+        assert_eq!(l.follow_source(&[ford, cliff, 1], |p| p != ford), Some(cliff));
+        l.set_follow(ford, Some(Follow::Pov));
+        assert_eq!(l.follow_source(&[ford, cliff, 1], all), Some(cliff), "a follow pane is never followed");
+        assert_eq!(l.follow_source(&[ford, 1, cliff], all), Some(1));
+        // Not known: the first in reading order; none, with no scene anywhere.
+        assert_eq!(l.follow_source(&[], all), Some(1));
+        assert_eq!(l.follow_source(&[ford, 99], |p| p == cliff), Some(cliff));
+        assert_eq!(l.follow_source(&[ford, cliff, 1], |_| false), None);
+        // The source closed: the one before it.
+        l.set_follow(ford, None);
+        l.set_source(ford);
+        l.focus_pane(ford);
+        l.close(ford);
+        assert_eq!(l.source, None);
+        assert_eq!(l.follow_source(&[1, cliff], |p| p != l.focus), Some(1));
+    }
+
+    #[test]
+    fn typing_pins_a_follow_pane_and_nothing_retargets_it_after() {
+        let mut l = Layout::single(node("scene"));
+        let f = l.split_right(1).unwrap();
+        l.set_follow(f, Some(Follow::Setting));
+        assert_eq!(l.retarget_follow(f, node("quay")), Retarget::Shown);
+        let others = l.pane(1).cloned();
+        assert_eq!(l.typed_in(f), Some(Follow::Setting));
+        assert_eq!(l.pane(f).unwrap().follow, None);
+        assert_eq!(l.retarget_follow(f, node("ford")), Retarget::NotFollowing);
+        assert_eq!(l.pane(f).unwrap().view, node("quay"), "what is being typed in stays");
+        assert_eq!(l.pane(1).cloned(), others);
+        // Once is enough, and a pane that did not follow is nothing to say.
+        assert_eq!(l.typed_in(f), None);
+        assert_eq!(l.typed_in(1), None);
+        assert_eq!(l.typed_in(99), None);
     }
 
     #[test]
@@ -1219,7 +1310,7 @@ mod tests {
                             2 => Placement::Below(p),
                             _ => {
                                 let recent: Vec<PaneId> = (0..3).map(|_| any_pane(&l, &mut r)).collect();
-                                l.beside(p, r.below(2) == 0, &recent, |_| true).unwrap_or(Placement::Here(p))
+                                l.beside(p, r.below(2) == 0, r.below(2) == 0, &recent, |_| true).unwrap_or(Placement::Here(p))
                             }
                         };
                         let shown = before.find(&view);

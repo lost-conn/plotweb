@@ -419,6 +419,14 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
             surface::focus(state, shown);
             return Some(here);
         }
+        // Asked before a pane is made for it: one that opened nothing would stay, empty.
+        if !can_show(state, store, view) {
+            let trashed = gone(state, store, view).filter(|why| *why == panes_model::Gone::Trashed);
+            let why = trashed.and_then(|why| gone_text(state, store, view, &why));
+            // Gone, or made on another device a moment ago: not to be told apart from here.
+            say(state, why.unwrap_or_else(|| "That is not in this project on this device.".to_string()));
+            return None;
+        }
         if how == How::Click {
             surface::focus(state, here.id);
             return Some(here);
@@ -429,27 +437,13 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
 
 fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneState, how: How) -> PaneState {
     let usable = |id: PaneId| state.pane(id).is_some_and(|p| !cannot_leave(state, store, p));
-    // A chip goes to the follow pane first; then, for either, a pane that shows nothing.
-    let follow = layout
-        .panes()
-        .find(|p| how == How::Beside && p.follow.is_some() && p.id != here.id && usable(p.id))
-        .map(|p| p.id);
-    let empty = layout
-        .panes()
-        .filter(|p| p.view.is_empty() && (p.id != here.id || how == How::Right))
-        .map(|p| p.id)
-        .next();
-    if let Some(pane) = follow.or(empty).and_then(|id| state.pane(id)) {
-        return take(state, here, pane);
-    }
-    if let Some(pane) = new_pane(state, store, here.id) {
-        return take(state, here, pane);
-    }
-    let recent = state.recent.get();
-    match layout.beside(here.id, false, &recent, usable) {
+    let room = layout.room_for_column(state.workspace_px.get());
+    let to = layout.beside(here.id, how == How::Beside, room, &state.recent.get(), usable);
+    match to {
         Some(Placement::Here(id)) if id != here.id => {
             let Some(pane) = state.pane(id) else { return here };
-            if let Some(shown) = layout.pane(id) {
+            // Someone's pane, taken for want of room: say whose.
+            if let Some(shown) = layout.pane(id).filter(|p| !p.view.is_empty() && !(how == How::Beside && p.follow.is_some())) {
                 let name = view_title(state, store, &shown.view);
                 let why = if layout.columns.len() >= MAX_COLUMNS {
                     "All three panes are in use"
@@ -460,7 +454,11 @@ fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneSt
             }
             take(state, here, pane)
         }
-        _ => here,
+        Some(Placement::Right(from)) => match new_pane(state, store, from) {
+            Some(pane) => take(state, here, pane),
+            None => here,
+        },
+        _ => take(state, here, here),
     }
 }
 
@@ -515,6 +513,20 @@ pub(super) fn together<R>(state: BookState, f: impl FnOnce() -> R) -> R {
 /// What a click on node `id` opens it as, if this device's project has it.
 fn opens(state: BookState, id: &str) -> Option<Opens> {
     crate::local_book::with_open_project(&state.bid_signal.get(), |p| crate::binder_model::opens_of(&p.tree(), id)).flatten()
+}
+
+/// Whether [`show_view`], or the opener of a node, has something to show for `view`: what it
+/// names is in this device's project, trashed or not. A book whose project is not open here
+/// (a plain list) shows what its server sends, so there it is never refused.
+fn can_show(state: BookState, store: AppStore, view: &View) -> bool {
+    match view {
+        View::Node(id) => crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
+            matches!(crate::binder_model::opens_of(&p.tree(), id), Some(Opens::Chapter | Opens::Note))
+        })
+        .unwrap_or(true),
+        View::Manuscript(Some(root)) => store.binder.with(|b| b.as_ref().is_none_or(|v| v.is_manuscript(root))),
+        _ => true,
+    }
 }
 
 /// Show `view` in `pane` and load what it needs. `why` says who asked ([`Move`]).
@@ -652,7 +664,7 @@ pub(super) fn remember_place(state: BookState, _store: AppStore, pane: PaneState
 
 /// Whether `view` can be shown again: what it names is still in the project, and not in the
 /// trash.
-fn still_there(state: BookState, store: AppStore, view: &View) -> bool {
+pub(super) fn still_there(state: BookState, store: AppStore, view: &View) -> bool {
     match view {
         View::Node(id) => {
             crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
@@ -758,17 +770,19 @@ pub(super) fn after_delete(state: BookState, store: AppStore, pane: PaneState, t
 /// Each pane names the manuscript it is in, once the binder says; and one showing the view
 /// or the beta readers of a manuscript that has left the project (trashed on another
 /// device) is emptied, as `open_ms::current` would show it another manuscript's, perhaps
-/// one a pane beside it shows already. `true` if anything changed.
-pub(super) fn drop_gone_manuscripts(state: BookState, store: AppStore) -> bool {
+/// one a pane beside it shows already.
+pub(super) fn drop_gone_manuscripts(state: BookState, store: AppStore) {
     if store.binder.with(|b| b.is_none()) {
-        return false;
+        return;
     }
-    let mut changed = false;
     for pane in state.all_panes() {
         let Some(root) = pane.manuscript.get() else {
-            if let Some(root) = super::open_ms::current(state.at(pane), store) {
+            // The one this device last worked in (`open_ms::restore`), which the desktop
+            // can still be reading: the primary, taken in its place, would be remembered.
+            if state.open_ms_read.get()
+                && let Some(root) = super::open_ms::current(state, store)
+            {
                 pane.manuscript.set(Some(root));
-                changed = true;
             }
             continue;
         };
@@ -777,10 +791,8 @@ pub(super) fn drop_gone_manuscripts(state: BookState, store: AppStore) -> bool {
         if !lives && shows_it && state.layout.with(|l| l.pane_count()) > 1 {
             surface::move_view(state, store, pane, BookPane::Empty, Move::Quiet);
             pane.gone.set(Some("That manuscript is no longer in this project.".to_string()));
-            changed = true;
         }
     }
-    changed
 }
 
 // ── The stored layout (§2.3, §2.4) ───────────────────────────────────────────
@@ -888,6 +900,8 @@ fn apply_wanted(state: BookState, store: AppStore) {
         for p in blank.columns.iter_mut().flat_map(|c| c.panes.iter_mut()) {
             p.view = View::Empty;
         }
+        // Half of it up, what is open where is not known: nothing follows until it all is.
+        state.filling.set(true);
         state.layout.set(blank);
         state.panes.set(panes);
     });
@@ -904,6 +918,7 @@ fn apply_wanted(state: BookState, store: AppStore) {
         Some(tool) => open_tool_view(state, store, tool, How::Click),
         None => {}
     }
+    state.filling.set(false);
     state.layout_writes.set(super::panes_store::Writes::Allowed);
     super::panes_store::save_soon(state);
 }
@@ -937,7 +952,8 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
     __scope.create_effect(move || {
         let ready = store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == state.bid_signal.get()));
         let wanted = state.layout_wanted.with(|w| w.is_some());
-        if ready && wanted {
+        // Each pane starts in the manuscript last worked in: that has to be known too.
+        if ready && wanted && state.open_ms_read.get() {
             untracked(|| apply_wanted(state, store));
         }
     });

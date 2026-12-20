@@ -1813,7 +1813,9 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
    opens beside the scene or note, unless the focused pane already shows a tool, whose
    place it takes. A pane that is **empty** is used before a new one is made.
 3. **"Beside" with no room**: the follow pane, else an empty one, else a new column, else
-   the pane the author was in longest ago. The message says which pane was taken and why:
+   the pane the author was in longest ago (`Layout::beside`, which is what runs). A
+   Shift-click asks for a pane of its own, so it does not go to the follow pane first; an
+   empty pane takes it, itself included. The message says which pane was taken and why:
    "All three panes are in use, so it opened in *Ines Varga*'s pane." or "There is no room
    for another pane, so it opened in …".
 4. **Text that cannot be saved is never taken off the screen.** A pane whose editor holds
@@ -1840,7 +1842,14 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
    nothing typed; its turn comes when the focus leaves. The one exception is the moment it
    is set from the menu. Typing anywhere in the pane (text, title, colour, time, synopsis)
    pins it, before anything is saved. An empty pane offers the three things it could
-   follow, as well as what was opened lately.
+   follow, as well as what was opened lately. When the pane recorded as the source no
+   longer shows a scene, the scene pane the author was in before it is followed
+   (`Layout::follow_source`). Of two follow panes, one takes up what the other has just
+   left; when each wants what the other shows, both keep theirs and point at each other.
+   **When** never turns "excluded & cut" on, which is the author's choice for the whole
+   page: for a scene behind it the badge says "*Cliff* is hidden: “excluded & cut” is
+   off", and the timeline goes to its tick once it is turned on. (The *When* chip itself
+   still turns it on: there the author asked to be shown that scene.)
 10. **Deleted here**, a node leaves an empty pane saying "“Ines” is in the trash." (the
     manuscript's view if it is the only pane, as before). **Deleted elsewhere**, its pane
     stays as it is, with "In the trash" in the strip: what is typed in it is still saved
@@ -1895,7 +1904,13 @@ until then the page shows one pane. What was opened in that moment (a scene to r
 slow project loads; on the desktop, where the layout is read from the store, anything
 clicked at once) is written out and opened again after, as a click would. Panes the author
 has already put side by side win over the stored ones, and text that cannot be saved leaves
-the stored layout for the next time.
+the stored layout for the next time. The panes are filled one after another by the path any
+open takes, and **nothing follows and nothing is written until the last is filled**
+(`BookState::filling`): a follow pane looking at half a layout would take a note that a later
+pane is about to show, leave that pane empty and have it stored so. Each pane starts in the
+manuscript this device last worked in (`plotweb_open_ms/{book}`, §3.4), which is waited for
+(the desktop reads it from the store) rather than taken as the primary and written back.
+Something that is not in the project opens nothing, and no pane is made for it.
 A layout of several panes with the switch **off** is left as it is and not written over;
 it returns when the switch is on again. With it **on**, two tabs of one project each keep
 their own panes, and the last to change writes the record. A layout with stacked panes (a
@@ -1919,6 +1934,10 @@ the account cannot open is never drawn, and its record is not touched.
   holds the scene now.
 - The page's menus, pickers, card and sigil state, the typography preview and the timeline's
   own signals are each pane's (`BookState::at`).
+- An effect that writes what it reads is not run again for it (rinch drops that wake-up):
+  harmless with one pane, wrong where one pane's change decides another's. The follow
+  panes' effect goes round until nothing moves, and the layout record is brought into step
+  after the panes' manuscripts are settled, in the same run.
 - Closing a pane, or a page with several, left its surface bound and its document counted as
   open for good (§18 item 10; 19.1 item 7).
 
@@ -1962,8 +1981,10 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
 
 - **Browser**: `panes.spec.ts` (the columns, opening rules, follow, Back, tools, the stored
   layout, narrow windows, offline and back, two tabs, another tab's sign-in, the switch
-  turned off with unsent text), `panes-attach.spec.ts` (panes closed, replaced and
-  retargeted while an attach is held open) and `panes-once.spec.ts` (every path of §8.1
+  turned off with unsent text), `panes-follow.spec.ts` (a stored layout put back with follow
+  panes in it, two following at once, Setting and When, a trashed and a restored target),
+  `panes-attach.spec.ts` (panes closed, replaced and retargeted while an attach, or the
+  store's first read, is held open; another project opened meanwhile) and `panes-once.spec.ts` (every path of §8.1
   that exists). No other spec was changed.
 - **Desktop**, by hand through the rinch MCP server, 2026-12-19, debug build against a
   scratch server, three scenes of 5,600 words: the switch; Shift-click to three panes;

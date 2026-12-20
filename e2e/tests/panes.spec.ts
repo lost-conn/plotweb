@@ -719,6 +719,70 @@ test("scenes of two manuscripts beside each other, each in its own fonts; the to
   expect(await gap(0)).toBe(was);
 });
 
+for (const record of ["none", "one this build cannot read"] as const) {
+  test(`opened with ${record} for a layout, the project opens in the manuscript last worked in`, async ({ page }) => {
+    test.setTimeout(120_000);
+    const { bookId } = await panesProject(page, "Remembered");
+    const tide = crypto.randomUUID();
+    await secondManuscript(page, bookId, { id: tide, title: "Tidewater" }, { id: crypto.randomUUID(), title: "Low water" }, await noteId(page, bookId, "Ines"));
+    await page.goto(`/project/${bookId}`);
+    await expect(row(page, "Low water")).toBeVisible({ timeout: 30_000 });
+    await page.goto("/");
+    await expect(page).toHaveURL(/\/$/);
+    await page.evaluate(
+      ([book, tide, record]) => {
+        localStorage.setItem(`plotweb_open_ms/${book}`, tide);
+        if (record === "none") localStorage.removeItem(`plotweb_panes/${book}`);
+        else localStorage.setItem(`plotweb_panes/${book}`, "{not a layout");
+      },
+      [bookId, tide, record],
+    );
+    await page.goto(`/project/${bookId}`);
+    await expect(page.locator("#manuscript-view .chapters-pane-header").first()).toContainText("Tidewater");
+    await page.waitForTimeout(700);
+    await expect(page.locator("#manuscript-view .chapters-pane-header").first()).toContainText("Tidewater");
+    expect(await page.evaluate((b) => localStorage.getItem(`plotweb_open_ms/${b}`), bookId)).toBe(tide);
+    // Its row, asked for beside: it is open already, so there is still one pane.
+    await clickRow(page, "Tidewater", "Shift");
+    await page.waitForTimeout(300);
+    await paneCount(page, 0);
+    await expect(page.locator("#manuscript-view")).toHaveCount(1);
+  });
+}
+
+test("the manuscript the project opens in is not opened twice by a Shift-click made at once", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { bookId } = await panesProject(page, "At once");
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/$/);
+  await page.evaluate((b) => {
+    localStorage.removeItem(`plotweb_open_ms/${b}`);
+    localStorage.removeItem(`plotweb_panes/${b}`);
+  }, bookId);
+  // Pressed in the turn its row first appears, before anything else can run.
+  await page.addInitScript(() => {
+    new MutationObserver((_, me) => {
+      const row = [...document.querySelectorAll("#binder .brow-wrap")].find((r) => r.querySelector(".btitle")?.textContent === "At once");
+      const brow = row?.querySelector(".brow");
+      if (!brow) return;
+      me.disconnect();
+      queueMicrotask(() => {
+        const at = brow.getBoundingClientRect();
+        const how = { bubbles: true, cancelable: true, shiftKey: true, button: 0, clientX: at.x + 60, clientY: at.y + 5 };
+        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          brow.dispatchEvent(type.startsWith("pointer") ? new PointerEvent(type, { ...how, pointerType: "mouse", pointerId: 1 }) : new MouseEvent(type, how));
+        }
+        (window as unknown as { __pressed: boolean }).__pressed = true;
+      });
+    }).observe(document, { childList: true, subtree: true });
+  });
+  await page.goto(`/project/${bookId}`);
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __pressed?: boolean }).__pressed)).toBe(true);
+  await page.waitForTimeout(500);
+  await expect(page.locator("#manuscript-view")).toHaveCount(1);
+  expect(await page.locator(".pane").count()).toBeLessThanOrEqual(1);
+});
+
 test("signed out with panes open and text unsent: stored, marked, and sent when back", async ({ page }) => {
   test.setTimeout(180_000);
   const { bookId, scenes, username, password } = await panesProject(page, "Sign out");

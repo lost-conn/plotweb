@@ -6,6 +6,7 @@ import {
   importChapters,
   noteRow,
   returnChrome,
+  serverNotes,
   openChapter,
   openNote,
   registerNewUser,
@@ -13,6 +14,7 @@ import {
 import { menu, row } from "./binder-helpers";
 import {
   clickRow,
+  closePane,
   crumbOf,
   editorOf,
   focused,
@@ -23,7 +25,9 @@ import {
   panesProject,
   serverText,
   setPov,
+  setWhen,
   shows,
+  typeIn,
 } from "./panes-helpers";
 
 /**
@@ -325,9 +329,8 @@ test("Find: a hit is shown where its scene is, and Replace all goes through the 
   }
 });
 
-test("feedback's quote and a version's restore act on the pane that has the scene", async ({ page }) => {
-  test.setTimeout(240_000);
-  const { bookId, scenes } = await panesProject(page, "Feedback panes");
+/** A review comment on `quote`, as the author's agent leaves one. */
+async function comment(page: Page, bookId: string, chapter: string, quote: string, says: string) {
   const minted = await page.request.post("/api/tokens", { data: { label: "Agent", book_ids: [bookId] } });
   const token = ((await minted.json()) as { token: string }).token;
   const said = await page.evaluate(
@@ -344,19 +347,204 @@ test("feedback's quote and a version's restore act on the pane that has the scen
       });
       return r.json();
     },
-    { token, args: { book_id: bookId, chapter_id: scenes[1], quote: "Cliff text", comment: "Which cliff?" } },
+    { token, args: { book_id: bookId, chapter_id: chapter, quote, comment: says } },
   );
   expect(said.result.isError).toBe(false);
+}
+
+test("feedback's quote is shown and scrolled to in the pane that has the scene", async ({ page }) => {
+  test.setTimeout(240_000);
+  const { bookId } = await panesProject(page, "Feedback panes");
+  const paragraphs = Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1} of the long way round, with words enough to wrap in a pane.`);
+  const [long] = await importChapters(page, bookId, [{ title: "Long", paragraphs: [...paragraphs, "The last cairn stood alone."] }]);
+  await comment(page, bookId, long, "The last cairn", "Which cairn?");
   await page.reload();
   await clickRow(page, "Harbour");
-  await clickRow(page, "Cliff", "Shift");
-  await shows(page, 1, "Cliff");
+  await clickRow(page, "Long", "Shift");
+  await shows(page, 1, "Long");
+  const quoted = page.locator(".editor-content[data-surface] p", { hasText: "The last cairn stood alone." });
+  await expect(quoted).not.toBeInViewport();
   await crumbOf(page, 0).click();
   await page.locator('.ws-tools .tool[data-tip="Beta readers"]').click();
   await paneCount(page, 3);
   await pane(page, 1).locator(".feedback-quote").first().click();
   await focused(page, 2);
-  await shows(page, 2, "Cliff");
+  await shows(page, 2, "Long");
+  await expect(quoted).toHaveCount(1);
+  await expect(quoted).toBeInViewport();
+  // The highlight over, its paragraph is one text again, and takes typing as any other.
+  await expect(page.locator(".feedback-highlight")).toHaveCount(0);
+  await expect.poll(() => quoted.evaluate((p) => [...p.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).length)).toBe(1);
+  await typeIn(page, 2, " Or so she said.");
+  await expect(pane(page, 2).locator("[data-pm-editor] p").last()).toHaveText("The last cairn stood alone. Or so she said.");
+  await returnChrome(page);
+  await oneEditorPerDocument(page);
+});
+
+test("feedback on a scene this device does not have opens nothing, and no empty pane", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { bookId } = await sceneAndPov(page, "Not here");
+  // Made on another device, and this one's project has not heard of it.
+  await page.route(/\/sync\//, (route) => route.abort());
+  const imported = await page.request.post(`/api/books/${bookId}/import/confirm`, {
+    multipart: { file: { name: "n.md", mimeType: "text/markdown", buffer: Buffer.from("# Elsewhere\n\nElsewhere text.") } },
+  });
+  const [made] = (await imported.json()) as { id: string }[];
+  await comment(page, bookId, made.id, "Elsewhere text", "Where?");
+  await page.reload();
+  await shows(page, 0, "Harbour");
+  await shows(page, 1, "Ines");
+  await toLeft(page);
+  await page.locator('.ws-tools .tool[data-tip="Beta readers"]').click();
+  await paneCount(page, 3);
+  await closePane(page, 2);
+  await paneCount(page, 2);
+  await pane(page, 1).locator(".feedback-quote").first().click();
+  await expect(page.locator(".pane-toast")).toContainText("That is not in this project on this device.");
+  await paneCount(page, 2);
+  await shows(page, 0, "Harbour");
+  await focused(page, 1);
+});
+
+test("a version restored while its scene is open in another pane, just typed in, as is a third", async ({ page }) => {
+  test.setTimeout(300_000);
+  const { bookId, scenes } = await panesProject(page, "Restored panes");
+  type Entry = { oid: string };
+  const history = async () => (await (await page.request.get(`/api/books/${bookId}/history`)).json()) as Entry[];
+  // The first checkpoint lands once the book has been idle.
+  await expect.poll(async () => (await history()).length, { timeout: 120_000, intervals: [2_000] }).toBeGreaterThan(0);
+  const first = (await history())[0].oid;
+
+  await clickRow(page, "Cliff");
+  await clickRow(page, "Ines", "Shift");
+  await shows(page, 1, "Ines");
+  await toLeft(page);
+  await typeIn(page, 0, " Since then.");
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[1]), { timeout: 30_000 }).toContain("Since then.");
+  await returnChrome(page);
+  await page.locator('.ws-tools .tool[data-tip="History"]').click();
+  await paneCount(page, 3);
+  const versions = pane(page, 1).locator(".chapters-pane").getByRole("button", { name: "Restore" });
+  await expect(versions.last()).toBeVisible({ timeout: 15_000 });
+  await typeIn(page, 0, " Just typed.");
+  await typeIn(page, 2, "Her hands, just typed.");
+  await returnChrome(page);
+  const answered = page.waitForResponse((r) => r.url().includes(`/history/${first}/restore`));
+  await versions.last().click();
+  await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Restore", exact: true }).click();
+  expect((await answered).ok()).toBeTruthy();
+
+  // The same panes; the scene as it was then, or with what was still on its way after it.
+  await paneCount(page, 3);
+  await shows(page, 0, "Cliff");
+  await shows(page, 2, "Ines");
+  await expect(editorOf(page, 0)).not.toContainText("Since then.", { timeout: 30_000 });
+  await expect(editorOf(page, 0)).toContainText("Cliff text.");
+  await expect(editorOf(page, 2)).toContainText("Her hands, just typed.");
+  await oneEditorPerDocument(page);
+  // What was typed in it is in the version kept just before, or in the scene; the note's is
+  // in the note.
+  const kept = async () => {
+    const texts = [await serverText(page, bookId, "chapters", scenes[1])];
+    for (const { oid } of (await history()).slice(0, 3)) {
+      texts.push(await (await page.request.get(`/api/books/${bookId}/history/${oid}/chapters/${scenes[1]}`)).text());
+    }
+    return texts.join("\n");
+  };
+  await expect.poll(kept, { timeout: 30_000 }).toContain("Just typed.");
+  expect(await kept()).toContain("Since then.");
+  const ines = (await serverNotes(page, bookId, ["Ines"])).find((n) => n.title === "Ines")!.id as string;
+  await expect.poll(() => serverText(page, bookId, "notes", ines), { timeout: 30_000 }).toContain("Her hands, just typed.");
+  // Both take typing still, and it is theirs.
+  await typeIn(page, 0, " After it.");
+  await typeIn(page, 2, " And hers.");
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[1]), { timeout: 30_000 }).toContain("After it.");
+  await expect.poll(() => serverText(page, bookId, "notes", ines), { timeout: 30_000 }).toContain("And hers.");
+  expect(await serverText(page, bookId, "chapters", scenes[1])).not.toContain("hers");
+  expect(await serverText(page, bookId, "chapters", scenes[0])).not.toMatch(/typed|After|hers/);
+});
+
+test("the timeline's ticks and the scene's Notes here open beside, or focus what is open", async ({ page }) => {
+  test.setTimeout(240_000);
+  const { bookId } = await panesProject(page, "Ticks");
+  for (const [title, when] of [["Harbour", "1206"], ["Cliff", "1208"]]) {
+    await clickRow(page, title);
+    await expect(editorOf(page, 0)).toContainText(`${title} text.`);
+    await setWhen(page, 0, when);
+  }
+  // Ines says she is in Harbour.
+  await clickRow(page, "Ines");
+  await typeIn(page, 0, "@Harbour");
+  await page.locator("#sigil-menu .sigil-row").first().click();
+  await returnChrome(page);
+  const tick = (title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
+  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await expect(page.locator("#timeline-pane")).toBeVisible();
+
+  await tick("Harbour").click({ modifiers: ["Shift"] });
+  await paneCount(page, 2);
+  await shows(page, 1, "Harbour");
+  await focused(page, 1);
+  await expect(pane(page, 0).locator("#timeline-pane")).toBeVisible();
+  // Again, either way: where it is.
+  for (const modifiers of [["Shift"], []] as ("Shift")[][]) {
+    await crumbOf(page, 0).click();
+    await tick("Harbour").click({ modifiers });
+    await focused(page, 1);
+    await paneCount(page, 2);
+  }
+
+  // "Notes here": beside the scene, then where it is.
+  const here = pane(page, 1).locator(".chapter-backlinks .chapter-backlink", { hasText: "Ines" });
+  await expect(here).toBeVisible({ timeout: 30_000 });
+  await here.click();
+  await paneCount(page, 3);
+  await shows(page, 2, "Ines");
+  await focused(page, 2);
+  await here.click();
+  await focused(page, 2);
+  await paneCount(page, 3);
+  await oneEditorPerDocument(page);
+
+  // A plain click on a tick is the timeline's own pane, and Back is the timeline.
+  await crumbOf(page, 0).click();
+  await tick("Cliff").click();
+  await shows(page, 0, "Cliff");
+  await pane(page, 0).locator(".ps-back").click();
+  await expect(pane(page, 0).locator("#timeline-pane")).toBeVisible();
+  await typeIn(page, 1, " Typed beside it.");
+  const harbour = (await (await page.request.get(`/api/books/${bookId}/chapters`)).json()) as { id: string; title: string }[];
+  await expect
+    .poll(() => serverText(page, bookId, "chapters", harbour.find((c) => c.title === "Harbour")!.id), { timeout: 30_000 })
+    .toContain("Typed beside it.");
+});
+
+test("a new manuscript, and a draft, open in the pane the author is in and leave the others", async ({ page }) => {
+  test.setTimeout(240_000);
+  const { bookId, scenes } = await sceneAndPov(page, "Salt Road");
+  const sheet = page.locator(".pw-sheet-body:visible");
+  await typeIn(page, 0, " Before it.");
+  await returnChrome(page);
+  await page.locator('.ws-tools .tool[data-tip="New manuscript"]').click();
+  await sheet.locator("input[placeholder='A title']").fill("Tidewater");
+  await sheet.getByRole("button", { name: "Make manuscript" }).click();
+  await expect(sheet).toHaveCount(0);
+  await paneCount(page, 2);
+  await expect(pane(page, 0).locator("#manuscript-view .chapters-pane-header").first()).toContainText("Tidewater");
+  await shows(page, 1, "Ines");
+  await focused(page, 0);
+  await expect.poll(() => serverText(page, bookId, "chapters", scenes[0]), { timeout: 30_000 }).toContain("Before it.");
+
+  await menu(page, "Salt Road", "Draft 2 from this manuscript");
+  await sheet.getByRole("button", { name: "Make the copy" }).click();
+  await expect(sheet).toHaveCount(0, { timeout: 30_000 });
+  await expect(pane(page, 0).locator("#manuscript-view .chapters-pane-header").first()).toContainText("Salt Road \u2014 draft 2", {
+    timeout: 30_000,
+  });
+  await paneCount(page, 2);
+  await shows(page, 1, "Ines");
+  await pane(page, 0).locator(".ps-back").click();
+  await expect(pane(page, 0).locator("#manuscript-view .chapters-pane-header").first()).toContainText("Tidewater");
   await oneEditorPerDocument(page);
 });
 

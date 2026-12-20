@@ -218,12 +218,25 @@ pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, e
     focus_once_drawn(state, move || focus_tick(&scene_id));
 }
 
-/// Bring the timeline to scene `scene`'s tick. An excluded or cut scene's tick shows only
-/// with "excluded & cut" on, so that is turned on. The keyboard stays where it is.
-pub(super) fn reveal(state: BookState, store: AppStore, scene: &str) {
+/// Whether scene `scene` has a tick on the timeline as it is drawn now: an excluded or cut
+/// scene's is there only with "excluded & cut" on. Reactive.
+pub(super) fn tick_shown(state: BookState, store: AppStore, scene: &str) -> bool {
+    tick_place(state, store, scene)
+        .is_some_and(|p| p == crate::scenes_model::Place::Included || state.timeline_unread.get())
+}
+
+/// Bring the timeline to scene `scene`'s tick, as the author asked: an excluded or cut
+/// scene's shows only with "excluded & cut" on, so that is turned on. The keyboard stays
+/// where it is.
+fn reveal(state: BookState, store: AppStore, scene: &str) {
     if tick_place(state, store, scene).is_some_and(|p| p != crate::scenes_model::Place::Included) {
         state.timeline_unread.set(true);
     }
+    scroll_to_tick(state, scene);
+}
+
+/// Scroll the timeline to scene `scene`'s tick, if it has one there.
+pub(super) fn scroll_to_tick(state: BookState, scene: &str) {
     let desk = format!(".tl-hit-scene[data-id=\"{scene}\"]");
     let phone = format!(".spine-scene[data-id=\"{scene}\"]");
     twice(state, move || {
