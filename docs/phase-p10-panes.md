@@ -1898,9 +1898,10 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
     specs start from `.pane` (`e2e/tests/panes-helpers.ts`). They should go when the switch
     does.
 20. **Closing the focused pane gives the keyboard to its neighbour's text**, as Ctrl+Alt+←
-    does: it looks focused, so the next key belongs there. Where touch is how the device is
+    does, and "Close others" to the text of the pane it keeps: that pane looks focused, so
+    the next key belongs there. Where touch is how the device is
     worked (`platform::touch_first`) only the pane is focused, as a text would bring up the
-    keyboard on the screen. "Close others" leaves the keyboard where it was.
+    keyboard on the screen.
 
 ### 19.2 Where the columns do not fit (until P10f)
 

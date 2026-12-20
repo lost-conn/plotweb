@@ -222,6 +222,18 @@ test("the pane that takes the focus of a closed one takes the typing too", async
   expect(await serverText(page, bookId, "chapters", scenes[1])).not.toContain("Straight on.");
 });
 
+test("the pane Close others keeps takes the typing", async ({ page }) => {
+  test.setTimeout(120_000);
+  await panesProject(page, "Others");
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Cliff", "Shift");
+  await shows(page, 1, "Cliff");
+  await paneMenu(page, 0, "Close others");
+  await paneCount(page, 1);
+  await page.keyboard.type("Straight on. ");
+  await expect(editorOf(page, 0)).toContainText("Straight on.");
+});
+
 test("on a touch screen closing a pane does not bring the keyboard up", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
   const context = await browser.newContext({

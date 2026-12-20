@@ -504,10 +504,14 @@ pub(super) fn close(state: BookState, store: AppStore, pane: PaneState) {
     state.pane_menu.set(None);
     if surface::close(state, store, pane) && focused {
         let heir = state.layout.with(|l| l.focus);
-        // In its text: the neighbour looks focused, so the next key typed belongs there.
-        // Not where that brings up a keyboard on the screen, which nobody asked for.
-        keyboard_to(state, heir, !crate::platform::touch_first());
+        write_on_in(state, heir);
     }
+}
+
+/// Other panes closed, and `id` looks focused: the next key typed belongs in its text. Not
+/// where that brings up a keyboard on the screen, which nobody asked for.
+fn write_on_in(state: BookState, id: PaneId) {
+    keyboard_to(state, id, !crate::platform::touch_first());
 }
 
 /// Close every pane but `pane`. One that cannot be closed ([`stuck`]) stays.
@@ -517,6 +521,8 @@ fn close_others(state: BookState, store: AppStore, pane: PaneState) {
     for other in state.all_panes().into_iter().filter(|p| p.id != pane.id) {
         surface::close(state, store, other);
     }
+    // The menu that was pressed, and had the keyboard, is gone.
+    write_on_in(state, pane.id);
 }
 
 // ── A view by name ───────────────────────────────────────────────────────────
