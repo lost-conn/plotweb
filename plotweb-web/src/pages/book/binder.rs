@@ -19,9 +19,12 @@ use plotweb_common::tree::NOTES_ROOT;
 use plotweb_crdt::project::binder::NewNode;
 
 use crate::binder_model::{self, Area, BinderRow, Drop, NoDrop, Opens, Target, Zone};
+use crate::panes_model::View;
 use crate::store::AppStore;
 
+use super::stage::{self, How};
 use super::state::{BookState, PaneState};
+use super::surface::Move;
 use super::BookPane;
 
 /// The toast under the binder: what a move or delete did, with its Undo.
@@ -150,8 +153,9 @@ pub(super) fn delete_and_tell(state: BookState, store: AppStore, id: &str) {
     }
     if crate::local_project::binder_delete(&b, id) {
         // Each pane that showed it goes back to the manuscript view (written out above).
+        // (with several, its pane is empty and says why: §2.4).
         for pane in leaving {
-            super::surface::set_view(state, store, pane, BookPane::Chapters);
+            stage::after_delete(state, store, pane, &title);
         }
         toast(state, format!("{title} moved to the trash."), Some(Undo::Restore { id: id.to_string() }));
     }
@@ -174,15 +178,24 @@ fn open_inside(state: BookState, pane: super::state::PaneState, id: &str) -> boo
 /// Open a row: the manuscript view, the chapter editor (a node with a role) or the note
 /// editor (none), decision 2.
 ///
-/// In the focused pane (§3.2), through the openers, which flush it first and open nothing
-/// twice (§8).
-pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens) {
-    let pane = state.focused();
+/// Where `how` says (§3.2), through the openers, which flush the pane first and open
+/// nothing twice (§8).
+pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens, how: How) {
     state.binder_menu.set(None);
+    let view = match opens {
+        Opens::Manuscript => View::Manuscript(Some(id.to_string())),
+        Opens::Chapter | Opens::Note => View::Node(id.to_string()),
+    };
+    let Some(pane) = stage::place(state, store, &view, how) else { return };
+    let state = state.at(pane);
     // Opened from here, the editor's back arrow goes where it always did (a caller that
     // opens a scene from the timeline or a note sets its own return after, P8c).
     pane.scene_return.set(None);
     match opens {
+        Opens::Manuscript if state.split => {
+            stage::show_view(state, store, pane, &view, Move::Open);
+            store.sidebar_open.set(false);
+        }
         Opens::Manuscript => {
             // Written out before the open manuscript changes under it (its fonts, §5.2).
             super::flush::flush_surface(state, store, pane);
@@ -201,8 +214,8 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
             // soft keyboard on a phone just for opening a chapter.
             #[cfg(not(target_arch = "wasm32"))]
             rinch_core::set_timeout(0, move || {
-                if state.live() {
-                    state.focused().handle.get().focus();
+                if state.live() && pane.scene().is_some() && state.focused().id == pane.id {
+                    pane.handle.get().focus();
                 }
             });
         }
@@ -313,6 +326,8 @@ fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
     };
     if open.as_deref() == Some(row.id.as_str()) {
         cls.push_str(" sel");
+    } else if state.split && shown_beside(state, row) {
+        cls.push_str(" beside");
     }
     if state.binder_drag.get().as_deref() == Some(row.id.as_str()) {
         cls.push_str(" dragging");
@@ -328,6 +343,16 @@ fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
         });
     }
     cls
+}
+
+/// Whether a pane other than the focused one shows `row` (§3.4: every row some pane shows
+/// is marked, the focused pane's strongly).
+fn shown_beside(state: BookState, row: &BinderRow) -> bool {
+    let view = match row.opens {
+        Opens::Manuscript => View::Manuscript(Some(row.id.clone())),
+        Opens::Chapter | Opens::Note => View::Node(row.id.clone()),
+    };
+    state.layout.with(|l| l.find(&view)).is_some()
 }
 
 fn store_root(row: &BinderRow) -> Option<String> {
@@ -441,7 +466,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     },
                     onclick: move || {
                         if !in_trash {
-                            open_row(state, store, &rid.get(), opens);
+                            open_row(state, store, &rid.get(), opens, How::pressed());
                         }
                     },
 
@@ -543,7 +568,7 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     let menu = rsx! {
         div { class: "bmenu", role: "menu",
             if !is_root {
-                div { class: "bmi", onclick: move || { close(); open_row(state, store, &rid.get(), opens); }, "Open" }
+                div { class: "bmi", onclick: move || { close(); open_row(state, store, &rid.get(), opens, How::pressed()); }, "Open" }
             }
             div {
                 class: "bmi",
@@ -1192,7 +1217,7 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                     // The stack this scene's role came from: its own manuscript's view.
                     onclick: move || {
                         let root = super::open_ms::of_active(state, store).unwrap_or_default();
-                        open_row(state, store, &root, Opens::Manuscript)
+                        open_row(state, store, &root, Opens::Manuscript, How::pressed())
                     },
                     "Set the levels"
                 }
@@ -1234,7 +1259,7 @@ pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store
                     class: "binder-child",
                     onclick: {
                         let (id, opens) = (child.0.clone(), child.2);
-                        move || open_row(state, store, &id, opens)
+                        move || open_row(state, store, &id, opens, How::pressed())
                     },
                     {child.1.clone()}
                 }

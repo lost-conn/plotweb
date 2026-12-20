@@ -369,7 +369,7 @@ fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: P
             style: {indent.clone()},
             onclick: {
                 let id = id.clone();
-                move || super::binder::open_row(state, store, &id, opens)
+                move || super::binder::open_row(state, store, &id, opens, super::stage::How::pressed())
             },
             {title.clone()}
             if excluded {

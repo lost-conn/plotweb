@@ -739,6 +739,23 @@ pub fn settings_page() -> NodeHandle {
                         {this_app_section(__scope)}
                     }
 
+                    div { class: "settings-section", id: "this-device",
+                        h2 { class: "settings-h", "This device" }
+                        p { class: "settings-lede",
+                            "Settings kept on this device only. Your other devices keep their own."
+                        }
+                        Switch {
+                            label: "Split panes",
+                            description: "Show up to three panes side by side in a project: the scene you are writing beside its notes, the timeline or another scene. Shift-click something to open it in a new pane.",
+                            checked_fn: move || store.split_panes.get(),
+                            onchange: move || {
+                                let next = !store.split_panes.get();
+                                store.split_panes.set(next);
+                                crate::panes_settings::persist(next);
+                            },
+                        }
+                    }
+
                     div { class: "settings-section devices-section",
                         h2 { class: "settings-h", "Devices" }
                         p { class: "settings-lede",

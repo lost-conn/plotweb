@@ -34,10 +34,18 @@
 //!
 //! Either way the answer is the same and the footer says the same thing:
 //! **"Unsaved — unsupported content"**.
+//!
+//! ## And one way it never started
+//!
+//! 3. **The document stored here could not be opened** (this device's storage failed, P10c):
+//!    nothing is wrong with the text, and nothing typed is kept anywhere but on screen. It
+//!    says that: **"Not saved — couldn't be opened for saving"**, and to copy it and open
+//!    it again. Said whether or not the book syncs here: it is this device's copy that
+//!    is missing.
 
 use rinch_core::Signal;
 
-use crate::local_store::SurfaceId;
+use crate::local_store::{NotAttached, SurfaceId};
 use crate::rinch_backend::EditorHandle;
 
 use std::cell::RefCell;
@@ -55,18 +63,24 @@ thread_local! {
 ///
 /// `None` for a book where sync does not carry the body: there the REST PUT sends
 /// `content` and a collab refusal costs nothing but the local-first cache.
-fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<String> {
+fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<NotAttached> {
+    let seed = crate::local_store::seed_stall(surface);
+    if matches!(seed, Some(NotAttached::NotOpened(_))) {
+        return seed;
+    }
     if !crate::sync::enabled_for_book(book_id) {
         return None;
     }
-    handle
-        .collab_outbound_stall()
-        .map(|e| e.to_string())
-        .or_else(|| crate::local_store::seed_stall(surface))
+    handle.collab_outbound_stall().map(|e| NotAttached::Unsupported(e.to_string())).or(seed)
 }
 
+/// The save line of a body whose document could not be opened on this device.
+pub(in crate::pages::book) const NOT_OPENED: &str =
+    "Not saved \u{2014} couldn\u{2019}t be opened for saving. Copy your changes and open it again.";
+
 /// Consult the surface, and if the body is stalled put the save indicator in the one
-/// state that is true — `"unsupported"`, rendered as "Unsaved — unsupported content".
+/// state that is true — `"unsupported"`, rendered as "Unsaved — unsupported content", or
+/// `"not-opened"` ([`NOT_OPENED`]).
 ///
 /// Returns `true` when stalled, which every save path takes as a veto: letting the
 /// REST round-trip complete would flip the indicator to `"saved"`, and for a cut-over
@@ -80,7 +94,11 @@ pub(in crate::pages::book) fn veto_if_stalled(
     save_status: Signal<&'static str>,
 ) -> bool {
     match reason(surface, handle, book_id) {
-        Some(text) => {
+        Some(why) => {
+            let (status, text) = match why {
+                NotAttached::Unsupported(text) => ("unsupported", text),
+                NotAttached::NotOpened(text) => ("not-opened", text),
+            };
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.
             let fresh = LAST_LOGGED.with(|l| {
@@ -94,11 +112,11 @@ pub(in crate::pages::book) fn veto_if_stalled(
             });
             if fresh {
                 log::warn!(
-                    "body sync stalled — this edit is not reaching the server and will \
-                     not until the content is removed: {text}"
+                    "body {status}: this edit is not stored or sent, and will not be until \
+                     that is put right: {text}"
                 );
             }
-            save_status.set("unsupported");
+            save_status.set(status);
             true
         }
         None => {

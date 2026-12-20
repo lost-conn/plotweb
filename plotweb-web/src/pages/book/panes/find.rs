@@ -50,8 +50,8 @@ use crate::find::{self, FindOptions, Hit};
 use crate::pages::editor_utils;
 use crate::store::AppStore;
 
-use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
+use super::super::surface;
 
 /// How long the panel waits after a keystroke before searching the book.
 const DEBOUNCE_MS: u32 = 150;
@@ -88,16 +88,25 @@ fn options(state: BookState) -> FindOptions {
 ///
 /// Find acts on the focused pane (P10b, §3.1): "This chapter" is the scene it shows.
 fn open_chapter_id(state: BookState) -> Option<String> {
-    let pane = state.focused();
-    match pane.view.get() {
-        BookPane::Editor(id) if pane.loaded.get().as_deref() == Some(id.as_str()) => Some(id),
-        _ => None,
-    }
+    live_in(state.focused())
 }
 
-/// The focused pane's editor: the one Find searches and replaces in.
-fn handle(state: BookState) -> crate::rinch_backend::EditorHandle {
-    state.focused().handle.get()
+/// The scene `pane`'s editor holds.
+fn live_in(pane: PaneState) -> Option<String> {
+    pane.scene().filter(|id| pane.loaded.get().as_deref() == Some(id.as_str()))
+}
+
+/// The pane whose editor holds chapter `id`, if one does (one at most, §8): its text is
+/// searched, and replaced in, there, never in a second editor.
+fn pane_with(state: BookState, id: &str) -> Option<PaneState> {
+    state.all_panes().into_iter().find(|p| live_in(*p).as_deref() == Some(id))
+}
+
+/// Paint every pane's hits again.
+fn redraw(state: BookState) {
+    for pane in state.all_panes() {
+        find::plugin::force_redraw(&pane.handle.get());
+    }
 }
 
 /// Every hit in the results, flattened to `(chapter_id, index within chapter)`
@@ -145,7 +154,7 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         state.find_results.set(Vec::new());
         state.find_current.set(None);
         shared.set_current(None);
-        find::plugin::force_redraw(&handle(state));
+        redraw(state);
         return;
     }
 
@@ -159,9 +168,10 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         if !in_scope(scope, &chapter.id, is_open, &manuscript_of, open_ms.as_deref()) {
             continue;
         }
-        let (hits, readable) = if is_open {
+        // The live text of one some pane shows, which may be ahead of the stored copy.
+        let (hits, readable) = if let Some(pane) = pane_with(state, &chapter.id) {
             (
-                find::find_in_doc(&handle(state).doc(), &query, opts),
+                find::find_in_doc(&pane.handle.get().doc(), &query, opts),
                 true,
             )
         } else {
@@ -260,15 +270,16 @@ pub(in crate::pages::book) fn schedule_search(state: BookState, store: AppStore)
         })));
 }
 
-/// Point the highlighter at the current hit — but only when that hit is in the
-/// chapter the editor is actually showing.
+/// Point the highlighter at the current hit — but only when that hit is in a chapter
+/// some pane is actually showing, and only in that pane.
 fn sync_current_highlight(state: BookState) {
-    let index = match (open_chapter_id(state), state.find_current.get()) {
-        (Some(open), Some((cid, idx))) if open == cid => Some(idx),
-        _ => None,
-    };
-    find::plugin::shared().set_current(index);
-    find::plugin::force_redraw(&handle(state));
+    let at = state.find_current.get().and_then(|(cid, idx)| pane_with(state, &cid).map(|p| (p, idx)));
+    let shared = find::plugin::shared();
+    if let Some((pane, _)) = at {
+        shared.set_current_in(pane.id);
+    }
+    shared.set_current(at.map(|(_, idx)| idx));
+    redraw(state);
 }
 
 // ── Opening and closing ──────────────────────────────────────────────────────
@@ -297,7 +308,7 @@ pub(in crate::pages::book) fn close(state: BookState) {
     let shared = find::plugin::shared();
     shared.set_active(false);
     shared.set_current(None);
-    find::plugin::force_redraw(&handle(state));
+    redraw(state);
 }
 
 /// Whether the panel is open — what the Escape handler asks before deciding
@@ -393,16 +404,18 @@ pub(in crate::pages::book) fn go_to(
         return;
     }
     state.find_current.set(Some((chapter_id.clone(), index)));
-    if open_chapter_id(state).as_deref() == Some(chapter_id.as_str()) {
+    if let Some(pane) = pane_with(state, &chapter_id) {
+        // Shown in another pane: focused there (§8.1). The keyboard stays in the panel.
+        surface::focus(state, pane.id);
         select_current(state);
         return;
     }
-    switch_to_chapter(state, store, &chapter_id);
+    switch_to_chapter(state, store, state.focused(), &chapter_id);
     when_chapter_ready(
         state,
         chapter_id,
         0,
-        Box::new(move || {
+        Box::new(move |_| {
             // The chapter's live document may differ from the stored copy the
             // count came from (another device, or an unsaved edit), so the hits
             // are found again here rather than trusted from the results list.
@@ -417,10 +430,10 @@ fn select_current(state: BookState) {
     let Some((cid, index)) = state.find_current.get() else {
         return;
     };
-    if open_chapter_id(state).as_deref() != Some(cid.as_str()) {
+    let Some(pane) = pane_with(state, &cid) else {
         return;
-    }
-    let handle = handle(state);
+    };
+    let handle = pane.handle.get();
     let hits = find::find_in_doc(&handle.doc(), &state.find_query.get(), options(state));
     let Some(hit) = hits.get(index) else {
         return;
@@ -428,12 +441,13 @@ fn select_current(state: BookState) {
     // Before the selection, not after: `set_selection` dispatches a transaction
     // and the view pulls its decorations during it, so the current-hit class
     // has to be set by then or the highlight lags one step behind.
+    find::plugin::shared().set_current_in(pane.id);
     find::plugin::shared().set_current(Some(index));
     handle.set_selection(rinch_editor_core::Selection::text(hit.from, hit.to));
-    scroll_current_hit_into_view();
+    scroll_current_hit_into_view(pane.id);
 }
 
-/// Scroll the editor column so the current hit is on screen.
+/// Scroll pane `pane`'s editor column so the current hit is on screen.
 ///
 /// Web-only, and deliberately scrolls `.editor-scroll` rather than calling
 /// `Element::scroll_into_view`: the latter walks every scrollable ancestor and
@@ -441,15 +455,16 @@ fn select_current(state: BookState) {
 /// the author's hand. rinch has no "reveal the selection" call of its own —
 /// `scroll_to_text_in_editor` (this file's neighbour in `panes/editor.rs`) is
 /// the existing precedent for reaching into the DOM for exactly this.
-fn scroll_current_hit_into_view() {
+fn scroll_current_hit_into_view(pane: crate::panes_model::PaneId) {
+    let _ = pane;
     crate::web_only! {
         use wasm_bindgen::JsCast;
         let closure = wasm_bindgen::closure::Closure::once(move || {
             let Some(doc) = crate::platform::document() else { return };
-            let Ok(Some(container)) = doc.query_selector(".editor-layout .editor-scroll") else {
+            let Ok(Some(container)) = doc.query_selector(&format!("[data-pane=\"{pane}\"] .editor-scroll")) else {
                 return;
             };
-            let Ok(Some(hit)) = doc.query_selector("#editor-main .pm-search-hit-current") else {
+            let Ok(Some(hit)) = doc.query_selector(&format!("[data-pane=\"{pane}\"] #editor-main .pm-search-hit-current")) else {
                 return;
             };
             let view = container.get_bounding_client_rect();
@@ -475,24 +490,27 @@ fn scroll_current_hit_into_view() {
 
 // ── Opening a chapter, and knowing when it is really open ────────────────────
 
-/// Open `chapter_id` in the editor through the same path a binder row uses
+/// Open `chapter_id` in `pane`'s editor through the same path a binder row uses
 /// — flush whatever prose surface is active, then switch.
-fn switch_to_chapter(state: BookState, store: AppStore, chapter_id: &str) {
-    super::chapters::do_switch_chapter(state, store, state.focused(), chapter_id);
+fn switch_to_chapter(state: BookState, store: AppStore, pane: PaneState, chapter_id: &str) {
+    super::chapters::do_switch_chapter(state, store, pane, chapter_id);
 }
 
-/// Call `then` once `chapter_id`'s body is genuinely the editor's — see the
-/// module header for why the pane's `loaded` alone is not that moment.
+/// Call `then` once `chapter_id`'s body is genuinely some pane's editor's, with that pane
+/// — see the module header for why the pane's `loaded` alone is not that moment. With
+/// `None` if no editor came to hold it at all (it could not be fetched, or the pane it was
+/// to open in could not leave what it holds).
 ///
 /// `then` is boxed rather than generic because this function calls itself: a
 /// generic parameter would make every poll a fresh closure type and the
 /// recursion would never finish monomorphising.
-fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: Box<dyn FnOnce()>) {
+fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: Box<dyn FnOnce(Option<PaneState>)>) {
     if !state.find_open.is_alive() {
         return;
     }
     let book_id = state.bid_signal.get();
-    let ready = state.focused().loaded.get().as_deref() == Some(chapter_id.as_str())
+    let pane = pane_with(state, &chapter_id);
+    let ready = pane.is_some()
         && match crate::local_project::body_to_open(&book_id, &chapter_id, crate::local_store::BodyKind::Chapter) {
             // A node with no text of its own (phase P, P7b) never attaches a body: its
             // editor is empty and read-only, so there is nothing to find or replace in it
@@ -503,7 +521,7 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
             }
         };
     if ready {
-        then();
+        then(pane);
         return;
     }
     if attempt >= ATTACH_MAX_POLLS {
@@ -512,8 +530,8 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
         // edit reaches the editor and the REST save, it just is not backed by a
         // local CRDT — which is the same position every edit in that browser is
         // in already.
-        log::warn!("find: chapter {chapter_id} never attached its body; replacing anyway");
-        then();
+        log::warn!("find: chapter {chapter_id} never attached its body; going on anyway");
+        then(pane);
         return;
     }
     rinch_core::reactive::unowned(|| {
@@ -528,18 +546,17 @@ fn when_chapter_ready(state: BookState, chapter_id: String, attempt: u32, then: 
 /// Mark the open chapter edited, so the autosave and every save-on-leave path
 /// treats the replacement the way they treat typing, and refresh the stored copy
 /// the whole-book search reads.
-fn after_replacing(state: BookState, store: AppStore, chapter_id: &str) {
-    let pane = state.focused();
+fn after_replacing(state: BookState, store: AppStore, pane: PaneState, chapter_id: &str) {
     pane.dirty.set(true);
     pane.save_status.set("unsaved");
-    let words = editor_utils::editor_word_count(&handle(state));
+    let words = editor_utils::editor_word_count(&pane.handle.get());
     pane.word_count.set(words);
     super::chapters::record_chapter_word_count(store, &state.bid_signal.get(), chapter_id, words);
 
     // `store.chapters` carries the body the *book load* fetched, which is what
     // every unopened chapter is searched from. Leaving it behind would have the
     // panel go on reporting hits in a chapter it had just cleaned.
-    let Some(content) = editor_utils::editor_content_json(&handle(state)) else {
+    let Some(content) = editor_utils::editor_content_json(&pane.handle.get()) else {
         return;
     };
     let id = chapter_id.to_string();
@@ -568,10 +585,11 @@ pub(in crate::pages::book) fn replace_current(state: BookState, store: AppStore)
         step(state, store, 1);
         return;
     };
-    if open_chapter_id(state).as_deref() != Some(cid.as_str()) {
+    let Some(pane) = pane_with(state, &cid) else {
         return;
-    }
-    let handle = handle(state);
+    };
+    surface::focus(state, pane.id);
+    let handle = pane.handle.get();
     let hits = find::find_in_doc(&handle.doc(), &state.find_query.get(), options(state));
     let Some(hit) = hits.get(index) else {
         return;
@@ -579,7 +597,7 @@ pub(in crate::pages::book) fn replace_current(state: BookState, store: AppStore)
     if !find::replace_one(&handle, hit.from, hit.to, &state.find_replace.get()) {
         return;
     }
-    after_replacing(state, store, &cid);
+    after_replacing(state, store, pane, &cid);
     // The hit that was at `index` is gone, so what was `index + 1` is now
     // `index` — leaving the pointer where it is lands on the next occurrence.
     state.find_current.set(Some((cid, index)));
@@ -595,8 +613,9 @@ pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: Ap
     let Some(cid) = open_chapter_id(state) else {
         return 0;
     };
+    let pane = state.focused();
     let replaced = find::replace_all(
-        &handle(state),
+        &pane.handle.get(),
         &state.find_query.get(),
         options(state),
         &state.find_replace.get(),
@@ -604,7 +623,7 @@ pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: Ap
     if replaced == 0 {
         return 0;
     }
-    after_replacing(state, store, &cid);
+    after_replacing(state, store, pane, &cid);
     state.find_current.set(None);
     run_search(state, store);
     replaced
@@ -612,7 +631,8 @@ pub(in crate::pages::book) fn replace_all_in_chapter(state: BookState, store: Ap
 
 /// Replace every hit in every chapter, one chapter at a time.
 ///
-/// Each chapter is opened, waited for, replaced, and left — and *leaving* is
+/// A chapter some pane shows is replaced there (§8.1). Every other one is opened in the
+/// pane the author was in, waited for, replaced, and left — and *leaving* is
 /// what persists it, because every exit flushes the prose surface it is leaving
 /// (`super::super::flush`). The last chapter has no exit, so the walk flushes
 /// explicitly when it finishes rather than trusting the 3s autosave.
@@ -632,8 +652,24 @@ pub(in crate::pages::book) fn replace_all_in_book(state: BookState, store: AppSt
     }
     // Where the author was, so they are put back rather than dumped in whatever
     // chapter happened to be last.
-    let origin = state.focused().scene();
-    replace_step(state, store, targets, 0, origin);
+    let pane = state.focused();
+    let walk = Walk {
+        pane,
+        origin: pane.scene(),
+        view: state.layout.with(|l| l.pane(pane.id).map(|p| p.view.clone())),
+        back: pane.back.get(),
+        opened: state.opened.get(),
+    };
+    replace_step(state, store, targets, 0, walk);
+}
+
+/// A whole-book replace: the pane it opens chapters in, and what that pane had before.
+struct Walk {
+    pane: PaneState,
+    origin: Option<String>,
+    view: Option<crate::panes_model::View>,
+    back: Vec<super::super::stage::BackEntry>,
+    opened: Vec<crate::panes_model::View>,
 }
 
 fn replace_step(
@@ -641,13 +677,14 @@ fn replace_step(
     store: AppStore,
     targets: Vec<String>,
     at: usize,
-    origin: Option<String>,
+    walk: Walk,
 ) {
     if !state.find_open.is_alive() {
         return;
     }
-    if at >= targets.len() {
-        finish_replace_all(state, store, origin);
+    // Its pane was closed meanwhile: the walk ends there, with what it has replaced.
+    if at >= targets.len() || state.pane(walk.pane.id).is_none() {
+        finish_replace_all(state, store, walk);
         return;
     }
     state.find_busy.set(Some(format!(
@@ -657,36 +694,48 @@ fn replace_step(
     )));
 
     let chapter_id = targets[at].clone();
-    if open_chapter_id(state).as_deref() != Some(chapter_id.as_str()) {
-        switch_to_chapter(state, store, &chapter_id);
+    if pane_with(state, &chapter_id).is_none() {
+        switch_to_chapter(state, store, walk.pane, &chapter_id);
     }
     let next_id = chapter_id.clone();
     when_chapter_ready(
         state,
         chapter_id,
         0,
-        Box::new(move || {
-            let replaced = find::replace_all(
-                &handle(state),
-                &state.find_query.get(),
-                options(state),
-                &state.find_replace.get(),
-            );
-            if replaced > 0 {
-                after_replacing(state, store, &next_id);
+        Box::new(move |pane| {
+            // No editor holds it: passed over. The search at the end still lists its hits.
+            if let Some(pane) = pane {
+                let replaced = find::replace_all(
+                    &pane.handle.get(),
+                    &state.find_query.get(),
+                    options(state),
+                    &state.find_replace.get(),
+                );
+                if replaced > 0 {
+                    after_replacing(state, store, pane, &next_id);
+                }
             }
-            replace_step(state, store, targets, at + 1, origin);
+            replace_step(state, store, targets, at + 1, walk);
         }),
     );
 }
 
-fn finish_replace_all(state: BookState, store: AppStore, origin: Option<String>) {
-    // The last chapter was never left, so nothing has flushed it.
-    super::super::flush::flush_surface(state, store, state.focused());
-    if let Some(origin) = origin
+fn finish_replace_all(state: BookState, store: AppStore, walk: Walk) {
+    // The last chapter was never left, so nothing has flushed it; nor have those replaced
+    // in other panes.
+    super::super::flush::flush_all(state, store);
+    if state.split {
+        if let Some(pane) = state.pane(walk.pane.id) {
+            if let Some(view) = walk.view.filter(|v| state.layout.with(|l| l.find(v)).is_none()) {
+                super::super::stage::show_view(state, store, pane, &view, surface::Move::Back);
+            }
+            pane.back.set(walk.back);
+            state.opened.set(walk.opened);
+        }
+    } else if let Some(origin) = walk.origin
         && open_chapter_id(state).as_deref() != Some(origin.as_str())
     {
-        switch_to_chapter(state, store, &origin);
+        switch_to_chapter(state, store, state.focused(), &origin);
     }
     state.find_busy.set(None);
     state.find_current.set(None);

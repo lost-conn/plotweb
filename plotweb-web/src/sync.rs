@@ -735,6 +735,61 @@ pub fn nudge(label_owner: &str, is_book: bool) {
     arm_timer(&label, NUDGE_DEBOUNCE_MS);
 }
 
+// ── Which open bodies poll (phase P, P10c, §9) ───────────────────────────────
+
+thread_local! {
+    /// The one open body that asks the server every [`POLL_INTERVAL_MS`]: the focused
+    /// pane's. `None`: every open body does, as with one pane (and with split panes off).
+    static POLLED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What the server's fingerprint of each open body that does not poll was at the last
+    /// sweep: it runs an exchange only when that moved.
+    static SWEPT_OPEN: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// The page shows several panes and the focused one holds body `doc_id` (`Some("")`: none):
+/// the others' are exchanged when they are edited, and when the sweep sees that the server's
+/// copy moved. `None`: every open body polls again.
+pub(crate) fn poll_only(doc_id: Option<String>) {
+    if POLLED.with(|p| *p.borrow() == doc_id) {
+        return;
+    }
+    let focused = doc_id.clone().filter(|d| !d.is_empty());
+    POLLED.with(|p| *p.borrow_mut() = doc_id);
+    match focused {
+        // Looked at now: ask now, and go on from there. (Nothing for a body still attaching:
+        // it is not registered, and starts with an exchange.)
+        Some(label) => arm_timer(&label, NUDGE_DEBOUNCE_MS),
+        None if POLLED.with(|p| p.borrow().is_none()) => {
+            let idle: Vec<String> = ENGINE.with(|e| {
+                let engine = e.borrow();
+                engine.iter().filter(|(_, entry)| entry.timer.is_none()).map(|(label, _)| label.clone()).collect()
+            });
+            idle.iter().for_each(|label| arm_timer(label, NUDGE_DEBOUNCE_MS));
+        }
+        None => {}
+    }
+}
+
+/// Whether `label`, just exchanged, asks again by itself. A body whose pane is not the
+/// focused one waits for an edit or the sweep, unless it holds something unsent.
+fn polls(label: &str) -> bool {
+    !is_body_label(label)
+        || has_unsent(label)
+        || POLLED.with(|p| p.borrow().as_deref().is_none_or(|polled| polled == label))
+}
+
+/// The sweep found open body `doc_id` at `fingerprint` on the server: if it does not poll
+/// and the server's copy moved since the last sweep, run its exchange.
+fn sweep_open(doc_id: &str, fingerprint: &str) {
+    if polls(doc_id) {
+        return;
+    }
+    let before = SWEPT_OPEN.with(|s| s.borrow_mut().insert(doc_id.to_string(), fingerprint.to_string()));
+    if before.as_deref() != Some(fingerprint) {
+        arm_timer(doc_id, 1);
+    }
+}
+
 /// The label of `book_id`'s structure document: `project:{id}` while the open book is
 /// on its project (phase P), else `book:{id}`.
 fn structure_label(book_id: &str) -> String {
@@ -1059,7 +1114,11 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
         match sweep_action(&doc_id, open, has_unsent(&doc_id)) {
-            SweepAction::Skip => {}
+            SweepAction::Skip => {
+                if let (true, Some(fingerprint)) = (open, fingerprint.first()) {
+                    sweep_open(&doc_id, fingerprint);
+                }
+            }
             SweepAction::Deliver => deliver_body(&doc_id, book_id),
             SweepAction::Pull => {
                 if let Some(fingerprint) = fingerprint.first().cloned() {
@@ -3761,6 +3820,7 @@ fn finish(label: &str, success: bool) {
     });
     match next {
         Some(0) => start_cycle(label),
+        Some(POLL_INTERVAL_MS) if !polls(label) => {}
         Some(delay) => arm_timer(label, delay),
         None => {}
     }

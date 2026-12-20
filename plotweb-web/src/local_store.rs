@@ -1048,14 +1048,22 @@ pub(crate) fn release_surfaces() {
 /// `surface` is gone (its pane closed, or the page that held it left): its document is
 /// no longer open there, its session is dropped, and a continuation still running for it
 /// abandons itself (it finds the surface holding nothing). The page flushes the pane
-/// first (§7.3 rule 4). Closing a pane comes with P10c; P10b's one pane is never closed.
-#[cfg_attr(not(test), allow(dead_code))]
+/// first (§7.3 rule 4).
 pub(crate) fn release_surface(surface: SurfaceId) {
     BOUND.with(|b| b.borrow_mut().remove(&surface));
     SESSIONS.with(|s| s.borrow_mut().remove(&surface));
     SEED_STALL.with(|s| s.borrow_mut().remove(&surface));
     wait_over(surface);
     crate::sync::drop_closed_bodies();
+}
+
+/// The project page opens or leaves (`docs/phase-p10-panes.md` §19): the surfaces of its
+/// panes beyond the first are its own, and no later page rebinds them, so a document left
+/// bound to one would count as open for good. With `all`, the first pane's too: the next
+/// page may show that document in another pane. The page flushed every pane first.
+pub(crate) fn release_page_surfaces(all: bool) {
+    let bound: Vec<SurfaceId> = BOUND.with(|b| b.borrow().keys().copied().filter(|s| all || *s != 1).collect());
+    bound.into_iter().for_each(release_surface);
 }
 
 /// Whether `doc_id` is what `surface` is bound to (by whichever claim: a step that awaited
@@ -1171,6 +1179,11 @@ pub(crate) fn text_did_not_come(surface: SurfaceId) {
     WAITS.with(|w| w.borrow_mut().insert(surface, Wait { no: NOT_WAITING, fetching: true }));
 }
 
+/// Whether `surface`'s text is still on its way (from the server, or the device's store).
+pub(crate) fn waits_for_text(surface: SurfaceId) -> bool {
+    WAITS.with(|w| w.borrow().get(&surface).is_some_and(|wait| wait.no != NOT_WAITING))
+}
+
 /// Whether `surface`'s editor has waited for its text long enough to say so. Reactive.
 pub(crate) fn slow_to_open(surface: SurfaceId) -> bool {
     SLOW.with(|s| *s).with(|slow| slow.contains(&surface))
@@ -1236,7 +1249,17 @@ fn editable_for_test(book_id: &str) {
 
 thread_local! {
     /// Why the seed-time host start refused each surface's document, if it did.
-    static SEED_STALL: RefCell<HashMap<SurfaceId, String>> = RefCell::new(HashMap::new());
+    static SEED_STALL: RefCell<HashMap<SurfaceId, NotAttached>> = RefCell::new(HashMap::new());
+}
+
+/// Why what is typed into a surface goes nowhere but its editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotAttached {
+    /// The text could not start a collaboration session (a table, a blockquote).
+    Unsupported(String),
+    /// The document stored on this device could not be opened (its storage failed): the
+    /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
+    NotOpened(String),
 }
 
 /// Why this surface's body reaches no CRDT at all — the seed-time collaboration
@@ -1246,7 +1269,7 @@ thread_local! {
 /// Only meaningful for a cut-over book with sync on; elsewhere REST carries the body
 /// and the fallback is exactly what it has always been. The caller makes that
 /// judgement — see `pages::book::stall`.
-pub fn seed_stall(surface: SurfaceId) -> Option<String> {
+pub fn seed_stall(surface: SurfaceId) -> Option<NotAttached> {
     SEED_STALL.with(|s| s.borrow().get(&surface).cloned())
 }
 
@@ -1424,7 +1447,7 @@ fn attach_body(
                 if claim.stands() {
                     // No document behind this editor: what is typed into it goes nowhere,
                     // and the page must not call it saved.
-                    SEED_STALL.with(|s| s.borrow_mut().insert(surface, e.to_string()));
+                    SEED_STALL.with(|s| s.borrow_mut().insert(surface, NotAttached::NotOpened(e.to_string())));
                 } else {
                     left_unattached(&doc_id, &book_id, false);
                 }
@@ -1533,12 +1556,18 @@ fn name_is_pending(doc_id: &str) -> bool {
     PENDING_NAMES.with(|p| p.borrow().contains_key(doc_id))
 }
 
+/// Whether a waiting entry may still be written into: text is in it already, or an editor
+/// holds its document (several notes can be open at once, one to a pane: P10c).
+fn name_still_wanted(doc_id: &str, pending: &PendingName) -> bool {
+    pending.edited || bound_anywhere(doc_id)
+}
+
 /// `doc_id` was opened for `node_id`, which does not name it yet. Drops waiting entries
-/// nothing was written into: only one note is open at a time.
+/// nothing was written into whose note no pane shows any more.
 fn expect_name(doc_id: &str, book_id: &str, node_id: &str) {
     PENDING_NAMES.with(|p| {
         let mut map = p.borrow_mut();
-        map.retain(|doc, pending| pending.edited || doc == doc_id);
+        map.retain(|doc, pending| doc == doc_id || name_still_wanted(doc, pending));
         // Reopened before a scheduled naming ran: keep what it knows.
         map.entry(doc_id.to_string()).or_insert_with(|| PendingName {
             book_id: book_id.to_string(),
@@ -1548,9 +1577,10 @@ fn expect_name(doc_id: &str, book_id: &str, node_id: &str) {
     });
 }
 
-/// Forget waiting entries nothing was written into (another document was opened).
+/// Forget waiting entries nothing was written into (another document was opened where
+/// theirs was).
 fn drop_unwritten_names() {
-    PENDING_NAMES.with(|p| p.borrow_mut().retain(|_, pending| pending.edited));
+    PENDING_NAMES.with(|p| p.borrow_mut().retain(|doc, pending| name_still_wanted(doc, pending)));
 }
 
 /// A local edit landed in `doc_id`: if it is waiting for its name, schedule the naming
@@ -3797,7 +3827,7 @@ async fn seed_and_host_kind(
                  collaboration session: {e}",
                 store.doc_id()
             );
-            SEED_STALL.with(|s| s.borrow_mut().insert(claim.surface, e.to_string()));
+            SEED_STALL.with(|s| s.borrow_mut().insert(claim.surface, NotAttached::Unsupported(e.to_string())));
             handle.stop_collaboration();
             return Ok(None);
         }

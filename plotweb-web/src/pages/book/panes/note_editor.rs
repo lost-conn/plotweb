@@ -12,13 +12,14 @@ use crate::store::AppStore;
 
 use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
+use super::super::stage;
 use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
 /// The id of the note the focused pane shows in note mode, if it shows one. The sigil
 /// menu, the facet strip and the rail act on the focused pane (one is drawn until P10c).
 fn open_note_id(state: BookState) -> Option<String> {
-    state.focused().note()
+    state.here().note()
 }
 
 /// The body document `pane`'s editor holds, for its `data-doc` attribute ("" while it
@@ -54,7 +55,7 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     let Some(doc) = state.sigil_doc.get() else {
         return;
     };
-    let handle = state.focused().handle.get();
+    let handle = state.here().handle.get();
     let Some(before) = editor_utils::text_before_caret(&handle) else {
         close_sigil_menu(state);
         return;
@@ -114,7 +115,7 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
     // closes the menu in one go, which is what the author was about to type anyway.
     let typed = active.query.chars().count() + 1;
     let inserted = format!("{}{} ", active.sigil.char(), row.token);
-    editor_utils::replace_before_caret(&state.focused().handle.get(), typed, &inserted);
+    editor_utils::replace_before_caret(&state.here().handle.get(), typed, &inserted);
     close_sigil_menu(state);
 }
 
@@ -385,6 +386,7 @@ fn time_editor(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                         placeholder: "1206 · ~1206 · 1181 – 1211 · 1198 – · after The Siege",
                         value_fn: move || time_draft.get(),
                         oninput: move |v: String| {
+                            stage::author_typed(state, store, state.here());
                             time_draft.set(v);
                             time_error.set(None);
                         },
@@ -605,10 +607,14 @@ fn edge_glyph(edge: EdgeKind, target: LinkTarget) -> &'static str {
     }
 }
 
-/// Open another note by id, from a rail link or the chapter editor's "Notes here" strip.
+/// Open another note by id, from a rail link, a chip or the chapter editor's "Notes here"
+/// strip: beside what is being read, when there are panes (§3.2).
 pub(in crate::pages::book) fn open_note_by_id(state: BookState, store: AppStore, note_id: String) {
     close_sigil_menu(state);
-    super::notes::open_note_row(state, store, state.focused(), note_id);
+    let view = crate::panes_model::View::Node(note_id.clone());
+    if let Some(pane) = stage::place(state, store, &view, stage::How::pressed_beside()) {
+        super::notes::open_note_row(state, store, pane, note_id);
+    }
 }
 
 // ── Appears in, and Scenes during this event (P8c) ──────────────────────────
@@ -797,8 +803,6 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
             }
         }
     };
-    // Its scene entries, for Back from a scene opened from them (P8c).
-    super::super::scene_nav::remember_note_rail(&rail);
     rail
 }
 
@@ -833,7 +837,8 @@ pub(in crate::pages::book) fn install_sigil_keys(state: BookState, book_id: Stri
             let Ok(ev) = e.clone().dyn_into::<web_sys::KeyboardEvent>() else {
                 return;
             };
-            if handle_sigil_key(state, &book_id, &ev.key()) {
+            // The focused pane's menu: the keys go to its editor.
+            if handle_sigil_key(state.at(state.focused()), &book_id, &ev.key()) {
                 ev.prevent_default();
                 ev.stop_propagation();
                 ev.stop_immediate_propagation();
@@ -917,6 +922,7 @@ where
                             // The note half of the chapter footer's stall state —
                             // see `panes::editor` and `pages::book::stall`.
                             "unsupported" => "Unsaved — unsupported content".to_string(),
+                            "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                             _ => "Unsaved".to_string(),
                         }}
                     }

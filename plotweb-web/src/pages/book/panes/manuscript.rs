@@ -13,6 +13,7 @@ use crate::binder_model;
 use crate::scene_card_model as model;
 use crate::store::AppStore;
 
+use super::super::stage::How;
 use super::super::BookPane;
 use super::super::state::{BookState, PaneState};
 
@@ -567,10 +568,10 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
             data-id: {data_id.clone()},
             tabindex: "0",
             role: "button",
-            onclick: move || super::super::binder::open_row(state, store, &id, opens),
+            onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &key_id, opens);
+                    super::super::binder::open_row(state, store, &key_id, opens, How::held(e.shift || e.ctrl || e.meta));
                     return true;
                 }
                 false
@@ -610,10 +611,10 @@ fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, til
             data-id: {data_id.clone()},
             tabindex: "0",
             role: "button",
-            onclick: move || super::super::binder::open_row(state, store, &id, opens),
+            onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &key_id, opens);
+                    super::super::binder::open_row(state, store, &key_id, opens, How::held(e.shift || e.ctrl || e.meta));
                     return true;
                 }
                 false

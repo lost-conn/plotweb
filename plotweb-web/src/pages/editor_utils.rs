@@ -783,7 +783,8 @@ pub const EDITOR_CSS: &str = r#"
 /* Sync stalled on unsupported content: not a failed request, but the body is
    reaching nothing. Reads like `error` on purpose — the author has to act (remove
    the block) before anything they type leaves this tab. */
-.save-indicator.unsupported {
+.save-indicator.unsupported,
+.save-indicator.not-opened {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;
 }

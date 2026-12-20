@@ -16,7 +16,7 @@ use crate::store::AppStore;
 
 use super::super::notes_filter::{self, ChipState, Filter, Term, TreeFilter};
 use super::super::state::{BookState, PaneState};
-use super::super::surface;
+use super::super::{stage, surface};
 use super::super::BookPane;
 
 /// The filter resolved against the current tree. Recomputed per read rather than cached
@@ -41,9 +41,10 @@ fn tree_filter(state: BookState, store: AppStore) -> TreeFilter {
 /// Nothing is shown twice (§8): a note another pane shows is focused there, and one this
 /// pane already holds is left as it is.
 pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, pane: PaneState, note_id: String) {
+    let state = state.at(pane);
     let view = crate::panes_model::View::Node(note_id.clone());
     if let Some(other) = surface::shown_elsewhere(state, pane, &view) {
-        surface::focus(state, other);
+        stage::shown_there(state, other);
         store.sidebar_open.set(false);
         return;
     }
@@ -52,6 +53,21 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, p
         pane.begin_request();
         surface::focus(state, pane.id);
         state.notes_selected.set(Some(note_id));
+        store.sidebar_open.set(false);
+        return;
+    }
+    if state.split {
+        // The pane shows the note at once, as it does a scene: its title and that its text
+        // is on the way. (One pane goes on showing what it did until the text is here.)
+        if surface::still_shows(pane, &note_id, surface::Mode::Note) {
+            super::super::flush::flush_surface(state, store, pane);
+        } else if let crate::panes_model::Opened::Refused =
+            surface::set_view(state, store, pane, BookPane::NoteEditor(note_id.clone()))
+        {
+            return;
+        }
+        state.notes_selected.set(Some(note_id.clone()));
+        load_note(state, store, pane, note_id);
         store.sidebar_open.set(false);
         return;
     }
@@ -73,6 +89,11 @@ pub(in crate::pages::book) fn load_note(state: BookState, store: AppStore, pane:
     // Nor may anything be typed: what is fetched replaces it.
     pane.loaded.set(None);
     crate::local_store::hold_for_text(pane.id, &pane.handle.get());
+    // The title field is the note's from now on: what is typed in it before the text is here
+    // is the note's new title.
+    if state.split {
+        pane.note_status.set("saved");
+    }
     load_note_then(state, store, pane, note_id, false);
 }
 
@@ -131,12 +152,24 @@ fn load_note_then(state: BookState, store: AppStore, pane: PaneState, note_id: S
                 // heard of a rename made here yet.
                 let (title, color) = crate::local_project::note_heading(&bid_open, &note_id)
                     .unwrap_or((note.title, note.color));
+                // Typed in the fields while the text was on its way: that stays, to be saved.
+                let saved = pane.note_heading_saved.get();
+                let typed = (pane.note_title.get(), pane.note_color.get());
                 pane.show_note_heading(title, color);
+                if !show {
+                    if typed.0 != saved.0 {
+                        pane.note_title.set(typed.0);
+                    }
+                    if typed.1 != saved.1 {
+                        pane.note_color.set(typed.1);
+                    }
+                }
 
                 // Load into the editor model (synchronous). Legacy-tolerant:
                 // DocNode JSON if it parses, else the legacy raw-HTML path (notes were
                 // stored as HTML).
                 pane.dirty.set(false);
+                pane.text_edited.set(false);
                 pane.loaded.set(Some(note_id.clone()));
                 let handle = pane.handle.get();
                 editor_utils::load_note_content(&handle, &note.content);
@@ -152,6 +185,9 @@ fn load_note_then(state: BookState, store: AppStore, pane: PaneState, note_id: S
                     note_id.clone(),
                     note.content.clone(),
                 );
+                if pane.heading_edited() {
+                    surface::schedule_note_save(state, store, pane);
+                }
             }
         },
     );

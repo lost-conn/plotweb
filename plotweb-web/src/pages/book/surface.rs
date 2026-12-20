@@ -73,6 +73,9 @@ pub(in crate::pages::book) struct PaneState {
     /// through the schedulers), cleared when a node loads and after a save lands (was
     /// `chapter_dirty` / `note_dirty`).
     pub dirty: Signal<bool>,
+    /// Whether the note's text itself was edited since it was loaded, rather than only its
+    /// title or colour (which are written without it: `flush::flush_note`).
+    pub text_edited: Signal<bool>,
     /// The pending debounced save: 3s for a scene, 800ms for a note.
     pub timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// Bumped by every open in this pane: a fetch's answer for an earlier one is late.
@@ -118,18 +121,41 @@ pub(in crate::pages::book) struct PaneState {
     /// The timeline's place when a tick opened a scene (its page's scroll, and the
     /// drawing's sideways scroll), restored by Back.
     pub timeline_scroll: Signal<Option<(f64, f64)>>,
+    /// What the pane showed before, the latest last (P10c, split panes on): Back goes to
+    /// the latest that no pane shows now ([`super::stage::back`]).
+    pub back: Signal<Vec<super::stage::BackEntry>>,
+
+    // ── With split panes on (P10c) ───────────────────────────────
+    /// The manuscript the pane works in (§3.4): its scene's, its manuscript view's, its
+    /// tool's. With the switch off, the page's own signal (`BookState::manuscript`).
+    pub manuscript: Signal<Option<String>>,
+    /// Why the pane is empty, when that was not the author's doing (§2.4).
+    pub gone: Signal<Option<String>>,
+    /// The pane's root, once drawn: everything looked up in a pane is looked up in here
+    /// (`#editor-main` and the rest are on the page once per pane).
+    pub root: Signal<Option<rinch::prelude::NodeHandle>>,
+    /// Its views' own state ([`BookState::at`]).
+    pub tools: super::state::PaneTools,
+}
+
+impl PartialEq for PaneState {
+    /// The same pane: an id is never given twice in a page (§7.1).
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 impl PaneState {
     /// A new pane `id` showing the manuscript view, with a fresh editor.
-    pub fn new(id: PaneId) -> Self {
+    pub fn new(id: PaneId, manuscript: Signal<Option<String>>) -> Self {
         PaneState {
             id,
             view: Signal::new(BookPane::Chapters),
-            handle: Signal::new(spellchecked_editor()),
+            handle: Signal::new(spellchecked_editor(id)),
             mode: Signal::new(Mode::Scene),
             loaded: Signal::new(None),
             dirty: Signal::new(false),
+            text_edited: Signal::new(false),
             timer: Signal::new(None),
             request: Signal::new(0),
             scene_loaded: Signal::new(None),
@@ -147,6 +173,11 @@ impl PaneState {
             scene_return: Signal::new(None),
             timeline_back: Signal::new(None),
             timeline_scroll: Signal::new(None),
+            back: Signal::new(Vec::new()),
+            manuscript,
+            gone: Signal::new(None),
+            root: Signal::new(None),
+            tools: super::state::PaneTools::new(),
         }
     }
 
@@ -172,6 +203,16 @@ impl PaneState {
             BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// The first element matching `selector` in this pane, once it is drawn.
+    pub fn find(&self, selector: &str) -> Option<rinch::prelude::NodeHandle> {
+        rinch_core::untracked(|| self.root.get()).and_then(|root| root.query_selector(selector))
+    }
+
+    /// Whether the open note's title or colour was changed here and not written yet.
+    pub fn heading_edited(&self) -> bool {
+        (self.note_title.get(), self.note_color.get()) != self.note_heading_saved.get()
     }
 
     /// Show `title` and `color` as the open note's, as it holds them now.
@@ -205,6 +246,7 @@ pub(super) fn model_view(state: BookState, store: AppStore, pane: &BookPane) -> 
         BookPane::Timeline => View::Timeline,
         BookPane::History => View::History(state.history_of.get()),
         BookPane::Calendar => View::Calendar,
+        BookPane::Empty => View::Empty,
     }
 }
 
@@ -220,16 +262,43 @@ pub(super) fn model_view(state: BookState, store: AppStore, pane: &BookPane) -> 
 /// Only the view: loading a node's text is the opener's (`panes::chapters`,
 /// `panes::notes`), which calls this first.
 pub(super) fn set_view(state: BookState, store: AppStore, pane: PaneState, to: BookPane) -> Opened {
+    move_view(state, store, pane, to, Move::Open)
+}
+
+/// Why a pane's view changes ([`move_view`]). The differences are all about panes beside
+/// each other: with one pane every move is [`Move::Open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Move {
+    /// The author opened something: the pane takes the focus, and Back returns to what it
+    /// showed.
+    Open,
+    /// Back, or a stop on Find's walk: as an open, but nothing to come back to.
+    Back,
+    /// Nobody asked for this pane (a follow pane's scene changed, what it showed was
+    /// deleted, the stored layout is being put back): the focus and what the pane follows
+    /// stay as they were.
+    Quiet,
+}
+
+/// [`set_view`], saying why.
+pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: BookPane, why: Move) -> Opened {
+    // As `pane` has it: the manuscript, and the manuscript of a tool, are the pane's own.
+    let state = state.at(pane);
     let view = model_view(state, store, &to);
     let mut next = state.layout.get();
+    let (focus, follow) = (next.focus, next.pane(pane.id).and_then(|p| p.follow));
     match next.open(view.clone(), Placement::Here(pane.id)) {
         Opened::Focused(other) if other != pane.id => {
+            if why == Move::Quiet {
+                return Opened::Focused(other);
+            }
             state.layout.set(next);
             super::panes_store::save_soon(state);
+            super::stage::shown_there(state, other);
             return Opened::Focused(other);
         }
         Opened::Focused(_) if pane.view.with(|v| *v == to) => {
-            if state.layout.with(|l| l.focus) != pane.id {
+            if why != Move::Quiet && state.layout.with(|l| l.focus) != pane.id {
                 state.layout.set(next);
             }
             return Opened::Focused(pane.id);
@@ -239,17 +308,112 @@ pub(super) fn set_view(state: BookState, store: AppStore, pane: PaneState, to: B
     }
     // Leaving what it showed: its pending text is written while the pane still names it.
     flush::flush_surface(state, store, pane);
-    match to {
-        BookPane::Editor(_) => pane.mode.set_if_changed(Mode::Scene),
-        BookPane::NoteEditor(_) => pane.mode.set_if_changed(Mode::Note),
-        _ => {}
+    if state.split {
+        // Text that could not be written out (it is in this editor and nowhere else) is
+        // never taken off the screen: the pane stays (P10c).
+        if super::stage::stuck(pane) {
+            super::stage::say_stuck(state, store, pane);
+            return Opened::Refused;
+        }
+        if why == Move::Open {
+            super::stage::remember_place(state, store, pane);
+            super::stage::note_opened(state, &view);
+        }
+        // Another pane may open what this one leaves: its editor lets go of it (§18.10).
+        let stays = match &to {
+            BookPane::Editor(id) | BookPane::NoteEditor(id) => pane.node().as_deref() == Some(id),
+            _ => false,
+        };
+        if !stays {
+            let_go(pane);
+        }
+        if why == Move::Quiet {
+            next.focus = focus;
+            next.set_follow(pane.id, follow);
+        }
     }
-    state.layout.set(next);
-    pane.view.set(to);
-    // The author's latest open in this pane: a node on its way to it is late.
-    pane.begin_request();
+    let new_note = match &to {
+        BookPane::NoteEditor(id) if state.split && pane.note().as_deref() != Some(id) => {
+            Some(crate::local_project::note_heading(&state.bid_signal.get(), id).unwrap_or_default())
+        }
+        _ => None,
+    };
+    // Both at once: what draws the panes, and what follows them, never sees one without
+    // the other.
+    rinch_core::batch(|| {
+        match to {
+            BookPane::Editor(_) => pane.mode.set_if_changed(Mode::Scene),
+            BookPane::NoteEditor(_) => pane.mode.set_if_changed(Mode::Note),
+            _ => {}
+        }
+        // The fields are this note's from now on, its text still to come.
+        if let Some((title, color)) = new_note {
+            pane.show_note_heading(title, color);
+        }
+        state.layout.set(next);
+        pane.gone.set(None);
+        pane.view.set(to);
+        // The author's latest open in this pane: a node on its way to it is late.
+        pane.begin_request();
+    });
     super::panes_store::save_soon(state);
     Opened::Placed(pane.id)
+}
+
+/// Let go of the node `pane`'s editor holds, its text written out: no session, no
+/// document, nothing pending. What the editor still has on it belongs to nobody until the
+/// next node is loaded, so it takes no typing.
+fn let_go(pane: PaneState) {
+    let handle = pane.handle.get();
+    handle.stop_collaboration();
+    crate::local_store::release_surface(pane.id);
+    handle.set_read_only(true);
+    crate::local_store::text_did_not_come(pane.id);
+    // Nor is it left to be read under the next one's title.
+    crate::pages::editor_utils::load_note_content(&handle, "");
+    pane.loaded.set(None);
+    pane.dirty.set(false);
+    pane.text_edited.set(false);
+}
+
+/// What follows what `pane` shows, for as long as it is drawn: its empty editor's prompt,
+/// and its title when the node is renamed elsewhere.
+pub(super) fn watch(__scope: &mut rinch::prelude::RenderScope, state: BookState, store: AppStore, pane: PaneState) {
+    // A container's own text is optional: say what it is for while there is none.
+    __scope.create_effect(move || {
+        store.binder.with(|_| ());
+        let container = pane.scene().is_some_and(|id| {
+            crate::local_book::with_open_project(&state.bid_signal.get(), |p| !p.tree().children(&id).is_empty())
+                .unwrap_or(false)
+        });
+        pane.handle.get().set_placeholder(if container { super::state::CONTAINER_PLACEHOLDER } else { "" });
+    });
+    // The open chapter's or note's title follows its row when it is renamed elsewhere (the
+    // binder, another device), unless the author is typing one here.
+    __scope.create_effect(move || {
+        store.binder.with(|_| ());
+        rinch_core::untracked(|| {
+            let bid = state.bid_signal.get();
+            match pane.view.get() {
+                BookPane::Editor(id) if pane.title_timer.get().is_none() => {
+                    if let Some(title) = crate::local_project::node_title(&bid, &id)
+                        && title != pane.title.get()
+                    {
+                        pane.title.set(title);
+                    }
+                }
+                BookPane::NoteEditor(id) if !pane.heading_edited() => {
+                    let shown = pane.note_heading_saved.get();
+                    if let Some(now) = crate::local_project::note_heading(&bid, &id)
+                        && shown != now
+                    {
+                        pane.show_note_heading(now.0, now.1);
+                    }
+                }
+                _ => {}
+            }
+        });
+    });
 }
 
 /// Show `to` in the focused pane (what every page-level opener means: §3.2's click).
@@ -315,6 +479,10 @@ pub(super) fn shown_elsewhere(state: BookState, pane: PaneState, view: &View) ->
 /// Focus pane `id` (§3.1): not an exit, nothing is flushed.
 pub(super) fn focus(state: BookState, id: PaneId) {
     if state.layout.with(|l| l.focus) != id {
+        if state.split {
+            // The chrome comes back: the author looked up from the prose.
+            state.editor_writing.set(false);
+        }
         state.layout.update(|l| {
             l.focus_pane(id);
         });
@@ -401,6 +569,7 @@ pub(super) fn save_scene(state: BookState, pane: PaneState, chapter_id: &str) {
 /// no DOM `input` event (no `contenteditable`), so edits are detected via
 /// `EditorHandle::on_change` ([`install`]).
 pub(super) fn schedule_scene_save(state: BookState, store: AppStore, pane: PaneState) {
+    super::stage::author_typed(state, store, pane);
     pane.dirty.set(true);
     let Some(captured) = pane.scene() else { return };
     pane.save_status.set("unsaved");
@@ -440,10 +609,11 @@ pub(super) fn schedule_scene_save(state: BookState, store: AppStore, pane: PaneS
 /// Keeping them separate is what let them disagree: this one used to clear the dirty flag
 /// *before* checking the pane, so once any exit had moved the pane on, the timer would
 /// mark the note clean and save nothing.
-pub(super) fn schedule_note_save(state: BookState, pane: PaneState) {
+pub(super) fn schedule_note_save(state: BookState, store: AppStore, pane: PaneState) {
     if state.read_only.get() {
         return;
     }
+    super::stage::author_typed(state, store, pane);
     pane.dirty.set(true);
     pane.note_status.set("unsaved");
     // Same question as the scene autosave, same reason — a note body travels by sync
@@ -473,6 +643,7 @@ pub(super) fn schedule_note_save(state: BookState, pane: PaneState) {
 /// The scene title field of `pane` was typed in: written a second after the last key
 /// (`flush::flush_chapter_title`), or by the next exit.
 pub(super) fn title_typed(state: BookState, store: AppStore, pane: PaneState, new_title: String) {
+    super::stage::author_typed(state, store, pane);
     pane.title.set(new_title.clone());
     if let Some(h) = pane.title_timer.get() {
         rinch_core::clear_timeout(h);
@@ -494,6 +665,8 @@ pub(super) fn title_typed(state: BookState, store: AppStore, pane: PaneState, ne
 /// Wire `pane`'s editor up: its change hook (autosave, the chrome fade, the sigil menu,
 /// Find's counts), once, when the pane is made.
 pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
+    // The pane's own menus and card, whichever pane is focused when the edit comes.
+    let state = state.at(pane);
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so
@@ -522,7 +695,8 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
                 }
             }
             BookPane::NoteEditor(_) => {
-                schedule_note_save(state, pane);
+                pane.text_edited.set(true);
+                schedule_note_save(state, store, pane);
                 // A sigil only ever arrives by being typed, so the edit notification is
                 // also the completion menu's trigger — rinch has no selection-change
                 // callback, and this is the one moment it would need.
@@ -540,8 +714,11 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
 pub(super) fn keep_layout_in_step(__scope: &mut rinch::prelude::RenderScope, state: BookState, store: AppStore) {
     __scope.create_effect(move || {
         let shown: Vec<(PaneId, View)> =
-            state.all_panes().iter().map(|p| (p.id, model_view(state, store, &p.view.get()))).collect();
+            state.all_panes().iter().map(|p| (p.id, model_view(state.at(*p), store, &p.view.get()))).collect();
         rinch_core::untracked(|| {
+            if state.split && super::stage::drop_gone_manuscripts(state, store) {
+                return;
+            }
             let mut next = state.layout.get();
             let mut changed = false;
             for (id, view) in shown {
@@ -564,25 +741,31 @@ pub(super) fn keep_layout_in_step(__scope: &mut rinch::prelude::RenderScope, sta
 /// binding released, then taken out of the layout. Its id is never given again. The last
 /// pane is not closed (the layout empties it instead): `false`.
 ///
-/// Nothing closes a pane before P10c draws more than one; the order is fixed (and tested)
-/// here so that it lands with the rest of the surface plumbing.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Nor is one holding text that could not be written out ([`super::stage::stuck`]): that
+/// text is in its editor and nowhere else.
 pub(super) fn close(state: BookState, store: AppStore, pane: PaneState) -> bool {
     if state.panes.with(|p| p.len()) <= 1 {
         return false;
     }
     flush::flush_surface(state, store, pane);
+    if super::stage::stuck(pane) {
+        super::stage::say_stuck(state, store, pane);
+        return false;
+    }
     if let Some(h) = pane.title_timer.get() {
         rinch_core::clear_timeout(h);
         pane.title_timer.set(None);
     }
-    pane.handle.get().stop_collaboration();
-    crate::local_store::release_surface(pane.id);
-    pane.loaded.set(None);
+    let_go(pane);
+    // Whatever was on its way to the pane is late.
+    pane.begin_request();
     let mut next = state.layout.get();
     next.close(pane.id);
-    state.layout.set(next);
-    state.panes.update(|panes| panes.retain(|p| p.id != pane.id));
+    rinch_core::batch(|| {
+        state.layout.set(next);
+        state.panes.update(|panes| panes.retain(|p| p.id != pane.id));
+        state.recent.update(|r| r.retain(|id| *id != pane.id));
+    });
     super::panes_store::save_soon(state);
     true
 }
@@ -719,8 +902,7 @@ mod flush_exit_tests {
         let mut layout = state.layout.get();
         let id = layout.split_right(first.id).expect("room for a column");
         state.layout.set(layout);
-        let second = PaneState::new(id);
-        state.panes.update(|p| p.push(second));
+        let second = state.make_pane(id);
         typing_in(state, store, second, "scene-b");
         assert!(close(state, store, second));
         assert!(!second.dirty.get(), "written before it went");
