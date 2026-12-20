@@ -555,7 +555,10 @@ pub(super) const NOTES_CSS: &str = r#"
     color: var(--rinch-color-dimmed);
 }
 /* Mirrors `.save-indicator.unsupported` in editor_utils.rs. */
-.note-save-indicator.unsupported {
+.note-save-indicator.unsupported,
+.note-save-indicator.not-opened,
+.note-save-indicator.not-read,
+.note-save-indicator.heading-refused {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;
 }
@@ -2824,4 +2827,271 @@ pub(super) const BINDER_CSS: &str = r#"
     .bmore { width: 36px; height: 36px; }
     .bmi { padding: 10px 12px; font-size: 15px; }
 }
+"#;
+
+/// CSS for split panes (phase P, P10c): the stage, each pane's strip, the tools rail and
+/// the binder as a sheet. In the page only with the switch on.
+///
+/// The look is `design/06-projects-mockup.html`'s panes. The columns' widths and the
+/// stage's height are written as pixels by `stage::stage_style`, never here (§4.1).
+pub(super) const STAGE_CSS: &str = r#"
+.pane-stage {
+    position: relative;
+    display: grid;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+}
+.pane-slot {
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+.pane {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    background: var(--rinch-color-body);
+    outline: none;
+}
+/* The pane itself has the keyboard (Ctrl+Alt+arrows, Tab): §11. */
+.pane:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6);
+    pointer-events: none;
+    z-index: 5;
+}
+.pane-slot + .pane-slot .pane { border-left: 1px solid var(--rinch-color-border); }
+.pane-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    transition: opacity var(--pw-dur-fast) var(--pw-ease);
+}
+.pane-view { display: contents; }
+.pane.is-beside.off > .pane-body { opacity: .82; }
+/* Kept, not taken away: the prose does not move when its pane is focused. */
+.pane.is-beside.off .toolbar { visibility: hidden; }
+/* In a column too narrow for it in one row: two, rather than tools out of reach. */
+.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; max-height: 96px; }
+
+/* ── The strip ── */
+.pane-strip {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 38px;
+    flex: none;
+    padding: 0 6px 0 14px;
+    border-bottom: 1px solid var(--pw-hairline);
+    font-size: 13px;
+    color: var(--rinch-color-dimmed);
+}
+.pane.on .pane-strip {
+    color: var(--rinch-color-text);
+    box-shadow: inset 0 2px 0 var(--rinch-color-teal-6);
+}
+.pane-strip .sp { flex: 1; min-width: 0; }
+.pane-crumb {
+    flex: 0 1 auto;
+    min-width: 40px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.crumb-part + .crumb-part::before { content: "\203A"; margin: 0 5px; font-weight: 400; opacity: .6; }
+.crumb-part:last-child { font-weight: 600; }
+.pane-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--rinch-color-dimmed); }
+.pane-dot.ok { background: var(--rinch-color-teal-6); }
+.pane-dot.wait { background: var(--rinch-color-yellow-6, #f59f00); }
+.pane-dot.bad { background: var(--rinch-color-red-6, #e03131); }
+.pane-badge {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    padding: 0 7px;
+    color: var(--rinch-color-teal-6);
+}
+.pane-badge.is-trash { color: var(--rinch-color-red-6, #e03131); flex: none; }
+.pane-badge.is-link, .pane-badge-add { cursor: pointer; }
+.pane-badge-add { flex: none; font-size: 11.5px; font-weight: 600; color: var(--rinch-color-teal-6); }
+.pane-tools, .pane-steps { display: flex; align-items: center; flex: none; }
+.pane-step-of { font-size: 12px; padding: 0 4px; white-space: nowrap; }
+.ps-btn {
+    width: 28px;
+    height: 28px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--pw-radius-sm);
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+}
+.ps-btn:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.ps-btn:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+.ps-btn svg { width: 16px; height: 16px; }
+.ps-back { margin-left: -8px; }
+
+.pane-menu-away { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 40; }
+.pane-menu {
+    position: absolute;
+    top: 34px;
+    right: 6px;
+    z-index: 41;
+    min-width: 190px;
+    padding: 6px;
+    border: 1px solid var(--rinch-color-border);
+    border-radius: var(--pw-radius-sm);
+    background: var(--rinch-color-surface);
+    box-shadow: var(--pw-shadow-2);
+    color: var(--rinch-color-text);
+}
+.pane-menu-head { font-size: 11px; color: var(--rinch-color-placeholder); padding: 4px 10px 2px; }
+.pane-menu-item { padding: 6px 10px; border-radius: var(--pw-radius-sm); cursor: pointer; }
+.pane-menu-item:hover { background: var(--pw-hairline); }
+.pane-menu-item.is-set { color: var(--rinch-color-teal-6); font-weight: 600; }
+.pane-menu-rule { height: 1px; margin: 6px 4px; background: var(--pw-hairline); }
+
+/* ── What the strip has already ── */
+.pane.is-beside .editor-topbar-left > :first-child,
+.pane.is-beside .note-editor-topbar,
+.pane.is-beside .tl-back { display: none; }
+/* Its trash, beside the mark in the strip: the save line stays on screen for what it has to
+   say about text that is not saved. */
+.pane.is-beside .editor-topbar { padding-left: 14px; }
+
+/* ── A pane narrower than the notes' two columns: as a phone lays them out ── */
+.pane.is-narrow .note-editor-split { flex-direction: column; overflow-y: auto; }
+.pane.is-narrow .note-editor-body { flex: none; overflow: visible; }
+.pane.is-narrow .note-rail {
+    width: auto;
+    flex: none;
+    border-left: none;
+    border-top: 1px solid var(--rinch-color-border);
+    padding: 16px 24px;
+}
+.pane.is-narrow .book-main-scroll { padding: 24px 20px; }
+.pane.is-narrow .editor-content { padding-left: 24px; padding-right: 24px; }
+
+/* ── Found by the eye (§3.2): the line pulses once ── */
+@keyframes pane-found-a { 0% { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); } 100% { box-shadow: inset 0 0 0 2px transparent; } }
+@keyframes pane-found-b { 0% { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); } 100% { box-shadow: inset 0 0 0 2px transparent; } }
+.pane::after { content: ""; position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
+.pane.flash-a::after { animation: pane-found-a 900ms ease-out 1; }
+.pane.flash-b::after { animation: pane-found-b 900ms ease-out 1; }
+
+/* ── The handles between columns ── */
+.pane-grip {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 20;
+    cursor: col-resize;
+}
+.pane-grip:hover, .pane-grip:focus-visible { background: var(--rinch-color-teal-6); opacity: .5; outline: none; }
+.pane-drag { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 400; cursor: col-resize; }
+
+/* ── An empty pane ── */
+.pane-empty { flex: 1; overflow-y: auto; padding: 48px 24px; max-width: 420px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+.pane-empty-say { color: var(--rinch-color-dimmed); margin: 0 0 20px; }
+.pane-empty-gone { margin: 0 0 8px; }
+.pane-empty-list { margin: 0 0 20px; }
+.pane-empty-head { font-size: 11px; color: var(--rinch-color-placeholder); margin: 0 0 4px; }
+.pane-empty-row { padding: 6px 10px; margin: 0 -10px; border-radius: var(--pw-radius-sm); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-empty-row:hover, .pane-empty-row:focus-visible { background: var(--pw-hairline); outline: none; }
+
+/* ── The message line ── */
+.pane-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 250;
+    max-width: 560px;
+    padding: 9px 14px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+    background: var(--rinch-color-dark-6, #2b2b2b);
+    color: #f1f1f1;
+    box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0, 0, 0, .3));
+}
+.pane-toast-act { font-weight: 600; white-space: nowrap; cursor: pointer; color: var(--rinch-color-teal-4, #63e6be); }
+.pane-toast-x { cursor: pointer; opacity: .7; }
+.book-workspace > .binder-toast { position: fixed; left: 16px; bottom: 16px; width: 248px; margin: 0; z-index: 250; }
+
+/* ── The tools rail, and the binder as a sheet (§4.1) ── */
+.tools-rail {
+    width: 44px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 0;
+    border-right: 1px solid var(--rinch-color-border);
+    background: var(--pw-color-deep);
+    transition: opacity var(--pw-dur-slow) var(--pw-ease);
+}
+.tools-rail .sp { flex: 1; }
+.rail-group { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.tools-rail .tool[data-tip]:hover::after {
+    bottom: auto;
+    top: 50%;
+    left: calc(100% + 6px);
+    transform: translateY(-50%);
+}
+.book-sidebar.is-sheet { display: none; }
+.book-sidebar.is-sheet.open {
+    display: flex;
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 200;
+    box-shadow: 8px 0 30px rgba(0, 0, 0, .3);
+}
+.sidebar-backdrop.is-sheet.open {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, .3);
+    z-index: 199;
+}
+
+/* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
+   no other pane's prose moves ── */
+.pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
+.has-panes.is-writing .pane-strip,
+.has-panes.is-writing .tools-rail,
+.has-panes.is-writing .pane.on .toolbar,
+.has-panes.is-writing .pane.on .editor-topbar { opacity: 0; pointer-events: none; }
+.has-panes.is-writing .book-sidebar { opacity: 0; pointer-events: none; }
+@media (min-width: 769px) {
+    .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
+}
+
+/* ── The binder's other rows that a pane shows (§3.4) ── */
+.brow-wrap.beside { background: var(--pw-hairline); }
 "#;

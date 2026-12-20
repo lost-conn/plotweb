@@ -13,7 +13,7 @@ use crate::pages::editor_utils;
 use crate::store::AppStore;
 
 use super::super::state::{BookState, PaneState};
-use super::super::surface;
+use super::super::{stage, surface};
 use super::super::BookPane;
 #[cfg(target_arch = "wasm32")]
 use super::editor::scroll_to_text_in_editor;
@@ -106,9 +106,11 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
     new_chapter_id: &str,
     pending_scroll: Option<Signal<Option<(String, String)>>>,
 ) {
+    let state = state.at(pane);
     let view = crate::panes_model::View::Node(new_chapter_id.to_string());
     if let Some(other) = surface::shown_elsewhere(state, pane, &view) {
-        surface::focus(state, other);
+        stage::shown_there(state, other);
+        store.sidebar_open.set(false);
         if let Some(other) = state.pane(other) {
             scroll_when_held(other, new_chapter_id, pending_scroll);
         }
@@ -123,10 +125,20 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         return;
     }
     // A scene opened from anywhere makes its manuscript the open one (P9c, §5.1).
-    super::super::open_ms::follow(state, store, new_chapter_id);
     // Write out what the pane shows (`set_view` does, before the view moves: the scene or
     // note being left, if edited, and a title still waiting), then show this one.
-    surface::set_view(state, store, pane, BookPane::Editor(new_chapter_id.to_string()));
+    let in_manuscript = pane.manuscript.get();
+    let opened = stage::together(state, || {
+        super::super::open_ms::follow(state, store, new_chapter_id);
+        let opened = surface::set_view(state, store, pane, BookPane::Editor(new_chapter_id.to_string()));
+        if state.split && opened == crate::panes_model::Opened::Refused {
+            pane.manuscript.set(in_manuscript);
+        }
+        opened
+    });
+    if state.split && opened == crate::panes_model::Opened::Refused {
+        return;
+    }
     load_chapter(state, store, pane, new_chapter_id, pending_scroll);
 }
 
@@ -149,6 +161,18 @@ fn scroll_when_held(pane: PaneState, chapter_id: &str, pending_scroll: Option<Si
 /// Load section `new_cid` into `pane`'s editor, which shows it already
 /// ([`surface::set_view`] ran, or it is opened again: [`surface::reopen`]).
 pub(in crate::pages::book) fn load_chapter(
+    state: BookState,
+    store: AppStore,
+    pane: PaneState,
+    new_chapter_id: &str,
+    pending_scroll: Option<Signal<Option<(String, String)>>>,
+) {
+    // As the page: on the desktop an answer is dropped with the scope that asked, and the
+    // row clicked is drawn again before it comes. The pane would never open.
+    state.owner.run(|| fetch_chapter(state, store, pane, new_chapter_id, pending_scroll));
+}
+
+fn fetch_chapter(
     state: BookState,
     store: AppStore,
     pane: PaneState,
@@ -246,6 +270,7 @@ pub(in crate::pages::book) fn load_chapter(
             );
             // Freshly loaded: nothing to save until the author changes something.
             pane.dirty.set(false);
+            pane.text_edited.set(false);
 
             // Local-first (Phase 2 · Slice 1 · deliverable 1): back this chapter body
             // with a durable document in rinch-storage.

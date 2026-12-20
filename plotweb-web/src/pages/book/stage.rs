@@ -1,0 +1,1546 @@
+//! The stage: several panes side by side (phase P, P10c; `docs/phase-p10-panes.md` §3–§5,
+//! §19). Only with the device's "Split panes" switch on ([`BookState::split`]); with it
+//! off nothing here is drawn, and every function here that an opener calls leaves the page
+//! as it always was.
+//!
+//! * **Where something opens**: [`place`]. Every opener (a binder row, a card, a chip, a
+//!   tool) asks it for a pane first, saying how it was asked ([`How`]). It answers with the
+//!   pane already showing that thing by focusing it ([`shown_there`]) and giving the opener
+//!   nothing to do: one document, one pane (§8).
+//! * **What a pane shows, by name**: [`show_view`], for what is not an author's click on a
+//!   row: Back, a follow pane's next target, the stored layout.
+//! * **Back**, per pane ([`back`]), **close**, **split**, the focus and the keyboard.
+//! * **The drawing**: [`render`], the panes in columns of definite pixel widths (§4.1),
+//!   each with its strip and the one view it shows.
+//!
+//! The text rules are the surface's (`super::surface`): every change of what a pane shows
+//! goes through [`surface::move_view`], every close through [`surface::close`], and both
+//! write the pane out first and refuse while its text cannot be written out ([`stuck`]).
+
+use rinch::prelude::*;
+use rinch_core::untracked;
+use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
+
+use crate::binder_model::Opens;
+use crate::panes_model::{self, Dir, Drawing, Follow, Layout, MAX_COLUMNS, Opened, PANE_MIN_PX, PaneId, Placement, View};
+use crate::store::AppStore;
+
+use super::BookPane;
+use super::state::{BookState, PaneState};
+use super::surface::{self, Move};
+
+/// How many places a pane remembers for Back.
+const BACK_CAP: usize = 20;
+
+/// How many of the things opened lately are remembered for an empty pane's list.
+const OPENED_CAP: usize = 12;
+
+/// How long a pane message stays (the mockup's toast).
+const TOAST_MS: u32 = 5200;
+
+/// How long after an opener moved the focus the browser may still be settling the press
+/// that did it ([`shown_there`]).
+const FOCUS_GUARD_MS: u32 = 300;
+
+/// Two presses on a column handle this close together are a double click.
+const DOUBLE_PRESS_MS: u32 = 400;
+
+/// How a thing was asked for (§3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum How {
+    /// A click: in the focused pane.
+    Click,
+    /// Shift (or Ctrl, or Cmd) held: in a pane of its own to the right.
+    Right,
+    /// A link or a chip: beside what is being read.
+    Beside,
+}
+
+impl How {
+    /// What the press being handled asked for: for the openers whose plain click is
+    /// [`How::Click`]. Only inside an `onclick`; a key handler passes its own event's.
+    pub fn pressed() -> How {
+        let m = rinch_core::events::get_click_context().modifiers;
+        How::held(m.shift || m.ctrl || m.meta)
+    }
+
+    /// The same for a press that opens beside.
+    pub fn pressed_beside() -> How {
+        match How::pressed() {
+            How::Click => How::Beside,
+            how => how,
+        }
+    }
+
+    pub fn held(modified: bool) -> How {
+        if modified { How::Right } else { How::Click }
+    }
+}
+
+/// Where a pane was before ([`PaneState::back`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BackEntry {
+    pub view: View,
+    /// The scroll place it was left at, and the timeline's sideways one.
+    pub top: f64,
+    pub across: f64,
+}
+
+/// A column handle being dragged (§4.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Resizing {
+    col: usize,
+    start_x: f64,
+    start_px: f32,
+}
+
+// ── Names ────────────────────────────────────────────────────────────────────
+
+fn manuscript_title(store: AppStore, root: &str) -> Option<String> {
+    store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(root))).filter(|t| !t.is_empty())
+}
+
+fn several_manuscripts(store: AppStore) -> bool {
+    store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()))
+}
+
+/// What `view` is called: in a pane's strip, a message, the list of an empty pane. Reactive
+/// (titles follow the binder).
+pub(super) fn view_title(state: BookState, store: AppStore, view: &View) -> String {
+    // A tool names its manuscript once there are several.
+    let of = |tool: &str, root: &Option<String>| match root.as_deref().filter(|_| several_manuscripts(store)) {
+        Some(root) => match manuscript_title(store, root) {
+            Some(title) => format!("{tool} \u{b7} {title}"),
+            None => tool.to_string(),
+        },
+        None => tool.to_string(),
+    };
+    match view {
+        View::Node(id) => node_title(state, store, id),
+        View::Manuscript(root) => root
+            .as_deref()
+            .and_then(|r| manuscript_title(store, r))
+            .unwrap_or_else(|| "Manuscript".to_string()),
+        View::Timeline => "Timeline".to_string(),
+        View::Calendar => "Calendar".to_string(),
+        View::History(root) => of("History", root),
+        View::Typography(root) => of("Typography", root),
+        View::BetaReaders(root) => of("Beta readers", root),
+        View::Empty => "Empty".to_string(),
+    }
+}
+
+/// Node `id`'s title as this device's project has it ("Untitled" for none).
+pub(super) fn node_title(state: BookState, store: AppStore, id: &str) -> String {
+    store.binder.with(|_| ());
+    crate::local_project::node_title(&state.bid_signal.get(), id)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Untitled".to_string())
+}
+
+/// The path to `view` for a pane's strip: the titles above it, outermost first, and its
+/// own last.
+fn crumb(state: BookState, store: AppStore, view: &View) -> Vec<String> {
+    let own = view_title(state, store, view);
+    let View::Node(id) = view else { return vec![own] };
+    let above = crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
+        let tree = p.tree();
+        let mut above = Vec::new();
+        let mut at = tree.parent(id).map(|p| p.as_str().to_string());
+        // Bounded: a tree holds no cycle, and nothing here should rely on it.
+        while let Some(record) = at.as_deref().and_then(|a| tree.record(a)).filter(|_| above.len() < 12) {
+            if !record.title.trim().is_empty() {
+                above.push(record.title.clone());
+            }
+            at = tree.parent(record.id.as_str()).map(|p| p.as_str().to_string());
+        }
+        above.reverse();
+        above
+    })
+    .unwrap_or_default();
+    above.into_iter().chain([own]).collect()
+}
+
+/// Where pane `id` is on the stage: "left", "middle", "right" (§3.3's badge).
+pub(super) fn place_name(layout: &Layout, id: PaneId) -> &'static str {
+    let at = layout.columns.iter().position(|c| c.panes.iter().any(|p| p.id == id)).unwrap_or(0);
+    match (layout.columns.len(), at) {
+        (_, 0) => "left",
+        (3, 1) => "middle",
+        _ => "right",
+    }
+}
+
+// ── The message line ─────────────────────────────────────────────────────────
+
+/// Say `text` at the foot of the stage for a moment.
+pub(super) fn say(state: BookState, text: String) {
+    say_about(state, text, None);
+}
+
+/// [`say`], about text in pane `stuck` that could not be saved: with the way out of it.
+fn say_about(state: BookState, text: String, stuck: Option<PaneId>) {
+    state.pane_toast.set(Some((text, stuck)));
+    let said = state.pane_toast_gen.get().wrapping_add(1);
+    state.pane_toast_gen.set(said);
+    rinch_core::reactive::unowned(|| {
+        // Longer when there is something to decide.
+        rinch_core::set_timeout(if stuck.is_some() { TOAST_MS * 3 } else { TOAST_MS }, move || {
+            if state.live() && state.pane_toast_gen.get() == said {
+                state.pane_toast.set(None);
+            }
+        })
+    });
+}
+
+/// Whether `pane` holds text that has nowhere to go: typed, and still not written out once
+/// the pane was flushed (its document could not be opened on this device, or holds what
+/// sync cannot carry: `super::stall`). That text is in the pane's editor and nowhere else,
+/// so nothing closes, replaces or retargets the pane until it is put right.
+pub(super) fn stuck(pane: PaneState) -> bool {
+    let text = match pane.view.get() {
+        BookPane::Editor(_) => true,
+        // A note's title is written without its text (`flush::flush_note`).
+        BookPane::NoteEditor(_) => pane.text_edited.get(),
+        _ => return false,
+    };
+    text && pane.dirty.get() && pane.loaded.get().is_some() && pane.loaded.get() == pane.node()
+}
+
+/// Whether `pane` may not be given something else to show: written out, it still holds text
+/// that is nowhere else ([`stuck`]).
+pub(super) fn cannot_leave(state: BookState, store: AppStore, pane: PaneState) -> bool {
+    super::flush::flush_surface(state, store, pane);
+    stuck(pane)
+}
+
+/// Why `pane` was left as it is ([`stuck`]).
+pub(super) fn say_stuck(state: BookState, store: AppStore, pane: PaneState) {
+    let what = pane.node().map(|id| node_title(state, store, &id)).unwrap_or_default();
+    say_about(
+        state,
+        format!("\u{201c}{what}\u{201d} holds text that could not be saved, so its pane stays as it is. Copy that text first."),
+        Some(pane.id),
+    );
+}
+
+/// The way out of [`stuck`], offered beside [`say_stuck`]: what could not be saved is let
+/// go, on the author's word, and the node opened again as this device has it.
+fn discard(state: BookState, store: AppStore, pane: PaneState) {
+    state.pane_toast.set(None);
+    if !stuck(pane) {
+        return;
+    }
+    pane.dirty.set(false);
+    pane.text_edited.set(false);
+    surface::reopen(state, store, pane);
+    keyboard_to(state, pane.id, false);
+}
+
+// ── Focus and the keyboard ───────────────────────────────────────────────────
+
+/// How the layout is drawn in the window as it is now (§6.1).
+pub(super) fn drawn(state: BookState) -> Drawing {
+    state.layout.with(|l| panes_model::drawing(state.workspace_px.get(), l))
+}
+
+/// Pane `id` shows what was asked for already (§8): it is focused, flashes its line once
+/// so the eye finds it, and takes the keyboard.
+pub(super) fn shown_there(state: BookState, id: PaneId) {
+    surface::focus(state, id);
+    if !state.split {
+        return;
+    }
+    let next = state.flash.get().map_or(1, |(_, n)| n.wrapping_add(1));
+    state.flash.set(Some((id, next)));
+    keyboard_to(state, id, true);
+}
+
+/// Put the keyboard in pane `id`, once what the press that asked for it does is over: in
+/// its text if `into_text` and it shows one, else on the pane itself.
+///
+/// The browser still has that press to finish: it gives the keyboard to what was pressed,
+/// in the pane just left, and that focus must not take the focus back. So until it is
+/// over only `id` may take the focus from the keyboard ([`took_keyboard`]).
+pub(super) fn keyboard_to(state: BookState, id: PaneId, into_text: bool) {
+    let guard = state.focus_guard.get().map_or(1, |(_, n)| n.wrapping_add(1));
+    state.focus_guard.set(Some((id, guard)));
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live() && state.layout.with(|l| l.focus) == id {
+                give_keyboard(state, id, into_text);
+            }
+        });
+        rinch_core::set_timeout(FOCUS_GUARD_MS, move || {
+            if state.live() && state.focus_guard.get().is_some_and(|(_, n)| n == guard) {
+                state.focus_guard.set(None);
+            }
+        })
+    });
+}
+
+/// [`keyboard_to`], now.
+fn give_keyboard(state: BookState, id: PaneId, into_text: bool) {
+    // On a phone this would bring up the keyboard for opening something.
+    if drawn(state) == Drawing::Stops {
+        return;
+    }
+    let Some(pane) = state.pane(id) else { return };
+    if into_text && pane.node().is_some() && pane.node() == pane.loaded.get() {
+        pane.handle.get().focus();
+    } else if let Some(root) = pane.root.get() {
+        root.focus();
+    }
+}
+
+/// The keyboard arrived in `pane` (Tab, a click, a screen reader): it is the focused one.
+fn took_keyboard(state: BookState, pane: PaneState) {
+    if untracked(|| state.focus_guard.get()).is_some_and(|(only, _)| only != pane.id) {
+        return;
+    }
+    untracked(|| surface::focus(state, pane.id));
+}
+
+/// A press in a pane while a word is being composed in another: that one's editor gives the
+/// keyboard up, which ends the composition into its own document.
+pub(super) fn end_composition(state: BookState, press: &web_sys::Event) {
+    use wasm_bindgen::JsCast;
+    let pressed = press
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|el| el.closest("[data-pane]").ok().flatten())
+        .and_then(|el| el.get_attribute("data-pane"));
+    let Some(pressed) = pressed else { return };
+    for pane in state.all_panes().into_iter().filter(|p| p.id.to_string() != pressed) {
+        pane.handle.get().blur();
+    }
+}
+
+/// A press in `pane` (§3.1): it is focused before the press does anything else.
+fn pressed_in(state: BookState, pane: PaneState) {
+    untracked(|| {
+        state.focus_guard.set(None);
+        if state.pane_menu.get().is_some_and(|open| open != pane.id) {
+            state.pane_menu.set(None);
+        }
+        surface::focus(state, pane.id);
+    });
+}
+
+/// Ctrl+Alt+Left and Right (§5.3): the neighbouring pane. `true` if there was one.
+pub(super) fn focus_move(state: BookState, dir: Dir) -> bool {
+    if !state.split {
+        return false;
+    }
+    let mut next = state.layout.get();
+    if !next.focus_move(dir) {
+        // No pane on that side: nothing, but not a word's move in the text either.
+        return next.pane_count() > 1;
+    }
+    surface::focus(state, next.focus);
+    // At once: no press is left to finish, and the next key typed belongs there.
+    state.focus_guard.set(None);
+    give_keyboard(state, next.focus, true);
+    true
+}
+
+/// Ctrl+B (§5.3): the binder, while it is a sheet. `false` when it is not: the key is then
+/// the editor's, or nobody's.
+pub(super) fn toggle_sheet(state: BookState, store: AppStore) -> bool {
+    if !state.split || !sheet(state) {
+        return false;
+    }
+    store.sidebar_open.update(|open| *open = !*open);
+    true
+}
+
+/// Whether the binder is a sheet over the panes, opened from the tools rail (§4.1). On a
+/// phone it is the bottom sheet it always was, and there is no rail.
+pub(super) fn sheet(state: BookState) -> bool {
+    let width = state.workspace_px.get();
+    state.split && width > panes_model::PHONE_MAX_PX && state.layout.with(|l| panes_model::binder_is_sheet(width, l))
+}
+
+/// The author typed in `pane`, in its text, its title or its card, before anything of it is
+/// saved: the pane stops following (§3.3), so nothing retargets it under what is being
+/// written, and it is the focused one, however the keyboard got there.
+pub(super) fn author_typed(state: BookState, store: AppStore, pane: PaneState) {
+    if !state.split {
+        return;
+    }
+    untracked(|| {
+        super::follow::pin(state, store, pane);
+        // Not for Find's walk: its replacements are made in whatever pane shows a scene.
+        if state.find_busy.get().is_none() {
+            surface::focus(state, pane.id);
+        }
+    });
+}
+
+// ── Where something opens (§3.2) ─────────────────────────────────────────────
+
+/// `view` was opened: the first in an empty pane's list.
+pub(super) fn note_opened(state: BookState, view: &View) {
+    if view.is_empty() {
+        return;
+    }
+    state.opened.update(|opened| {
+        opened.retain(|v| v != view);
+        opened.insert(0, view.clone());
+        opened.truncate(OPENED_CAP);
+    });
+}
+
+/// A new, empty pane to the right of `from`, focused. `None` with no room for a column.
+fn new_pane(state: BookState, store: AppStore, from: PaneId) -> Option<PaneState> {
+    if !state.layout.with(|l| l.room_for_column(state.workspace_px.get())) {
+        return None;
+    }
+    let mut next = state.layout.get();
+    let id = next.split_right(from)?;
+    let pane = rinch_core::batch(|| {
+        let pane = state.make_pane(id);
+        pane.view.set(BookPane::Empty);
+        // Where the author is working: what is opened next says otherwise if it is elsewhere.
+        pane.manuscript.set(super::open_ms::current(state, store));
+        state.editor_writing.set(false);
+        state.layout.set(next);
+        pane
+    });
+    surface::install(state, store, pane);
+    super::panes_store::save_soon(state);
+    Some(pane)
+}
+
+/// The pane to open `view` in, asked for by `how`; `None` if a pane shows it already, which
+/// is then focused instead (§8). With split panes off, always the pane it is asked from,
+/// and the opener asks the surface itself.
+///
+/// Nothing but the focus (and a new, empty pane) changes here: the opener goes through
+/// [`surface::set_view`], which writes the pane out first.
+pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) -> Option<PaneState> {
+    let here = state.here();
+    if !state.split {
+        return Some(here);
+    }
+    untracked(|| {
+        let layout = state.layout.get();
+        if let Some(shown) = layout.find(view) {
+            if shown != here.id {
+                shown_there(state, shown);
+                store.sidebar_open.set(false);
+                return None;
+            }
+            surface::focus(state, shown);
+            return Some(here);
+        }
+        // Asked before a pane is made for it: one that opened nothing would stay, empty.
+        if !can_show(state, store, view) {
+            let trashed = gone(state, store, view).filter(|why| *why == panes_model::Gone::Trashed);
+            let why = trashed.and_then(|why| gone_text(state, store, view, &why));
+            // Gone, or made on another device a moment ago: not to be told apart from here.
+            say(state, why.unwrap_or_else(|| "That is not in this project on this device.".to_string()));
+            return None;
+        }
+        if how == How::Click {
+            surface::focus(state, here.id);
+            return Some(here);
+        }
+        Some(place_beside(state, store, &layout, here, how))
+    })
+}
+
+fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneState, how: How) -> PaneState {
+    let usable = |id: PaneId| state.pane(id).is_some_and(|p| !cannot_leave(state, store, p));
+    let room = layout.room_for_column(state.workspace_px.get());
+    let to = layout.beside(here.id, how == How::Beside, room, &state.recent.get(), usable);
+    match to {
+        Some(Placement::Here(id)) if id != here.id => {
+            let Some(pane) = state.pane(id) else { return here };
+            // Someone's pane, taken for want of room: say whose.
+            if let Some(shown) = layout.pane(id).filter(|p| !p.view.is_empty() && !(how == How::Beside && p.follow.is_some())) {
+                let name = view_title(state, store, &shown.view);
+                let why = if layout.columns.len() >= MAX_COLUMNS {
+                    "All three panes are in use"
+                } else {
+                    "There is no room for another pane"
+                };
+                say(state, format!("{why}, so it opened in {}.", whose_pane(&name)));
+            }
+            take(state, here, pane)
+        }
+        Some(Placement::Right(from)) => match new_pane(state, store, from) {
+            Some(pane) => take(state, here, pane),
+            None => here,
+        },
+        _ => take(state, here, here),
+    }
+}
+
+/// "*Ines Varga*'s pane" (§3.2).
+fn whose_pane(name: &str) -> String {
+    format!("{name}\u{2019}s pane")
+}
+
+/// Something opens in `pane`, from `here`: it has the focus, and the keyboard.
+fn take(state: BookState, here: PaneState, pane: PaneState) -> PaneState {
+    surface::focus(state, pane.id);
+    if pane.id != here.id {
+        keyboard_to(state, pane.id, false);
+    }
+    pane
+}
+
+/// A pane's Split right (§3.2): a new empty pane beside it.
+pub(super) fn split(state: BookState, store: AppStore, pane: PaneState) {
+    if let Some(new) = new_pane(state, store, pane.id) {
+        keyboard_to(state, new.id, false);
+    }
+}
+
+/// A pane's Close (§7.3 rule 4): the pane its space goes to takes the focus.
+pub(super) fn close(state: BookState, store: AppStore, pane: PaneState) {
+    let focused = state.layout.with(|l| l.focus) == pane.id;
+    state.pane_menu.set(None);
+    if surface::close(state, store, pane) && focused {
+        let heir = state.layout.with(|l| l.focus);
+        write_on_in(state, heir);
+    }
+}
+
+/// Other panes closed, and `id` looks focused: the next key typed belongs in its text. Not
+/// where that brings up a keyboard on the screen, which nobody asked for.
+fn write_on_in(state: BookState, id: PaneId) {
+    keyboard_to(state, id, !crate::platform::touch_first());
+}
+
+/// Close every pane but `pane`. One that cannot be closed ([`stuck`]) stays.
+fn close_others(state: BookState, store: AppStore, pane: PaneState) {
+    surface::focus(state, pane.id);
+    state.pane_menu.set(None);
+    for other in state.all_panes().into_iter().filter(|p| p.id != pane.id) {
+        surface::close(state, store, other);
+    }
+    // The menu that was pressed, and had the keyboard, is gone.
+    write_on_in(state, pane.id);
+}
+
+// ── A view by name ───────────────────────────────────────────────────────────
+
+/// Run `f` so that what watches the panes sees only what it comes to: a pane's manuscript
+/// and its view change together. With split panes off, just `f`.
+pub(super) fn together<R>(state: BookState, f: impl FnOnce() -> R) -> R {
+    if state.split { rinch_core::batch(f) } else { f() }
+}
+
+/// What a click on node `id` opens it as, if this device's project has it.
+fn opens(state: BookState, id: &str) -> Option<Opens> {
+    crate::local_book::with_open_project(&state.bid_signal.get(), |p| crate::binder_model::opens_of(&p.tree(), id)).flatten()
+}
+
+/// Whether [`show_view`], or the opener of a node, has something to show for `view`: what it
+/// names is in this device's project, trashed or not. A book whose project is not open here
+/// (a plain list) shows what its server sends, so there it is never refused.
+fn can_show(state: BookState, store: AppStore, view: &View) -> bool {
+    match view {
+        View::Node(id) => crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
+            matches!(crate::binder_model::opens_of(&p.tree(), id), Some(Opens::Chapter | Opens::Note))
+        })
+        .unwrap_or(true),
+        View::Manuscript(Some(root)) => store.binder.with(|b| b.as_ref().is_none_or(|v| v.is_manuscript(root))),
+        _ => true,
+    }
+}
+
+/// Show `view` in `pane` and load what it needs. `why` says who asked ([`Move`]).
+pub(super) fn show_view(state: BookState, store: AppStore, pane: PaneState, view: &View, why: Move) -> Opened {
+    let state = state.at(pane);
+    let opened = together(state, || {
+        let before = (pane.manuscript.get(), state.typography_of.get(), state.history_of.get());
+        let of = |root: &Option<String>| {
+            if root.is_some() {
+                pane.manuscript.set(root.clone());
+            }
+        };
+        let to = match view {
+            View::Node(id) => {
+                let root = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(id).cloned()));
+                of(&root);
+                match opens(state, id) {
+                    Some(Opens::Chapter) => BookPane::Editor(id.clone()),
+                    Some(Opens::Note) => BookPane::NoteEditor(id.clone()),
+                    Some(Opens::Manuscript) | None => return Opened::Refused,
+                }
+            }
+            View::Manuscript(root) => {
+                of(root);
+                BookPane::Chapters
+            }
+            View::Typography(root) => {
+                of(root);
+                state.typography_of.set(root.clone());
+                BookPane::Typography
+            }
+            View::History(root) => {
+                of(root);
+                state.history_of.set(root.clone());
+                BookPane::History
+            }
+            View::BetaReaders(root) => {
+                of(root);
+                BookPane::BetaReaders
+            }
+            View::Timeline => BookPane::Timeline,
+            View::Calendar => BookPane::Calendar,
+            View::Empty => BookPane::Empty,
+        };
+        let opened = surface::move_view(state, store, pane, to, why);
+        if opened != Opened::Placed(pane.id) && opened != Opened::Focused(pane.id) {
+            pane.manuscript.set(before.0);
+            state.typography_of.set(before.1);
+            state.history_of.set(before.2);
+        }
+        opened
+    });
+    if opened == Opened::Placed(pane.id) {
+        // As the page: what it fetches is for the pane, not for what was clicked.
+        state.owner.run(|| fill(state, store, pane));
+    }
+    opened
+}
+
+/// Load what `pane` shows now, its view just set.
+fn fill(state: BookState, store: AppStore, pane: PaneState) {
+    let state = state.at(pane);
+    match pane.view.get() {
+        BookPane::Editor(id) => super::panes::chapters::load_chapter(state, store, pane, &id, None),
+        BookPane::NoteEditor(id) => super::panes::notes::load_note(state, store, pane, id),
+        BookPane::Typography => super::panes::typography::show_manuscripts(state, store, state.typography_of.get()),
+        BookPane::History => {
+            // Named only while there are several, or it is in the trash (P9d).
+            let of = state.history_of.get();
+            let root = of.filter(|r| several_manuscripts(store) || super::open_ms::gone(store, Some(r)));
+            state.history.reload(&state.bid_signal.get(), root);
+        }
+        BookPane::Calendar => super::panes::calendar::load_form_of(state, store),
+        BookPane::Chapters | BookPane::BetaReaders | BookPane::Timeline | BookPane::Empty => {}
+    }
+}
+
+/// A tool from the strip or the rail, for the manuscript the author is in.
+pub(super) fn open_tool(state: BookState, store: AppStore, tool: BookPane, how: How) {
+    let root = super::open_ms::current(state, store);
+    let view = match tool {
+        BookPane::Typography => View::Typography(root),
+        BookPane::BetaReaders => View::BetaReaders(root),
+        BookPane::History => View::History(root),
+        BookPane::Calendar => View::Calendar,
+        _ => View::Timeline,
+    };
+    open_tool_view(state, store, view, how);
+}
+
+/// A tool (§3.2, Q4): beside what is being written, unless one pane is open (then in it, as
+/// always) or the pane the author is in shows a tool already (then there: a tool takes a
+/// tool's place, never the scene's).
+pub(super) fn open_tool_view(state: BookState, store: AppStore, view: View, how: How) {
+    let here = state.here();
+    let how = match how {
+        How::Click if state.layout.with(|l| l.pane_count()) > 1 && here.node().is_some() => How::Beside,
+        how => how,
+    };
+    store.sidebar_open.set(false);
+    if let Some(pane) = place(state, store, &view, how) {
+        show_view(state, store, pane, &view, Move::Open);
+    }
+}
+
+// ── Back (§3.2) ──────────────────────────────────────────────────────────────
+
+/// The element of `pane` that scrolls what it shows.
+fn scroller(pane: PaneState) -> Option<NodeHandle> {
+    pane.find(match pane.view.get() {
+        BookPane::Editor(_) => ".editor-scroll",
+        BookPane::NoteEditor(_) => ".note-editor-body",
+        BookPane::Timeline => "#timeline-pane",
+        _ => ".book-main-scroll",
+    })
+}
+
+/// `pane` is about to show something else, asked for by the author: remember what it shows
+/// and where it is scrolled to. Called by [`surface::move_view`] while the layout still has
+/// the view being left (and [`together`] keeps it so).
+pub(super) fn remember_place(state: BookState, _store: AppStore, pane: PaneState) {
+    let Some(view) = state.layout.with(|l| l.pane(pane.id).map(|p| p.view.clone())).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let entry = BackEntry {
+        view,
+        top: scroller(pane).map_or(0.0, |s| s.scroll_top()),
+        across: pane.find(".tl-scroll").map_or(0.0, |s| s.scroll_left()),
+    };
+    pane.back.update(|stack| {
+        stack.push(entry);
+        let over = stack.len().saturating_sub(BACK_CAP);
+        stack.drain(..over);
+    });
+}
+
+/// Whether `view` can be shown again: what it names is still in the project, and not in the
+/// trash.
+pub(super) fn still_there(state: BookState, store: AppStore, view: &View) -> bool {
+    match view {
+        View::Node(id) => {
+            crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
+                let tree = p.tree();
+                tree.record(id).is_some() && !tree.is_deleted(id)
+            })
+            .unwrap_or(false)
+        }
+        View::Manuscript(Some(root)) | View::BetaReaders(Some(root)) => {
+            store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(root)))
+        }
+        View::Empty => false,
+        _ => true,
+    }
+}
+
+/// Where Back goes from `pane`: the latest place still there that no pane shows now.
+/// Reactive: it decides whether the button is drawn.
+fn back_to(state: BookState, store: AppStore, pane: PaneState) -> Option<usize> {
+    store.binder.with(|_| ());
+    let stack = pane.back.get();
+    // What cannot be shown is passed over like what is on screen already.
+    let views: Vec<View> =
+        stack.iter().map(|e| if still_there(state, store, &e.view) { e.view.clone() } else { View::Empty }).collect();
+    state.layout.with(|l| l.back_target(&views))
+}
+
+/// Back in `pane` (§3.2): what it showed before, at its scroll place. With nothing to go
+/// back to (the in-view arrow of a page's only pane), the manuscript's view.
+pub(super) fn back(state: BookState, store: AppStore, pane: PaneState) {
+    let state = state.at(pane);
+    untracked(|| {
+        super::panes::note_editor::close_sigil_menu(state);
+        let Some(i) = back_to(state, store, pane) else {
+            let root = super::open_ms::current(state, store);
+            show_view(state, store, pane, &View::Manuscript(root), Move::Back);
+            return;
+        };
+        let stack = pane.back.get();
+        let entry = stack[i].clone();
+        if show_view(state, store, pane, &entry.view, Move::Back) == Opened::Placed(pane.id) {
+            pane.back.set(stack[..i].to_vec());
+            scroll_to(state, pane, entry, 0);
+            keyboard_to(state, pane.id, false);
+        }
+    });
+}
+
+/// How often, and how many times, [`scroll_to`] looks for the text it returns to (a fetch,
+/// then the stored document).
+const SCROLL_EVERY_MS: u32 = 100;
+const SCROLL_TRIES: u32 = 40;
+
+/// Put `pane` back at `entry`'s scroll place once what it shows is there, unless the pane
+/// or its reader has moved on.
+fn scroll_to(state: BookState, pane: PaneState, entry: BackEntry, tried: u32) {
+    if entry.top <= 0.0 && entry.across <= 0.0 {
+        return;
+    }
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(if tried == 0 { 0 } else { SCROLL_EVERY_MS }, move || {
+            if !state.live() || state.pane(pane.id).is_none() || tried >= SCROLL_TRIES {
+                return;
+            }
+            let still = state.layout.with(|l| l.pane(pane.id).is_some_and(|p| p.view == entry.view));
+            if !still {
+                return;
+            }
+            let there = match pane.node() {
+                // Its text, and the stored document over it.
+                Some(id) => pane.loaded.get() == Some(id) && !crate::local_store::waits_for_text(pane.id),
+                None => true,
+            };
+            if there && let Some(s) = scroller(pane) {
+                s.set_scroll_top(entry.top);
+                if let Some(drawing) = pane.find(".tl-scroll") {
+                    drawing.set_scroll_left(entry.across);
+                }
+                // Drawn this moment, its content may not be as tall yet.
+                if (s.scroll_top() - entry.top).abs() < 2.0 {
+                    return;
+                }
+            }
+            scroll_to(state, pane, entry.clone(), tried + 1);
+        })
+    });
+}
+
+// ── What left the project while shown ────────────────────────────────────────
+
+/// What `pane` showed was deleted here: it is empty, and says so (§2.4). With one pane, the
+/// manuscript's view instead, as always.
+pub(super) fn after_delete(state: BookState, store: AppStore, pane: PaneState, title: &str) {
+    if !state.split || state.layout.with(|l| l.pane_count()) == 1 {
+        surface::set_view(state, store, pane, BookPane::Chapters);
+        return;
+    }
+    if surface::move_view(state, store, pane, BookPane::Empty, Move::Quiet) == Opened::Placed(pane.id) {
+        pane.gone.set(Some(format!("\u{201c}{title}\u{201d} is in the trash.")));
+    }
+}
+
+/// Each pane names the manuscript it is in, once the binder says; and one showing the view
+/// or the beta readers of a manuscript that has left the project (trashed on another
+/// device) is emptied, as `open_ms::current` would show it another manuscript's, perhaps
+/// one a pane beside it shows already.
+pub(super) fn drop_gone_manuscripts(state: BookState, store: AppStore) {
+    if store.binder.with(|b| b.is_none()) {
+        return;
+    }
+    for pane in state.all_panes() {
+        let Some(root) = pane.manuscript.get() else {
+            // The one this device last worked in (`open_ms::restore`), which the desktop
+            // can still be reading: the primary, taken in its place, would be remembered.
+            if state.open_ms_read.get()
+                && let Some(root) = super::open_ms::current(state, store)
+            {
+                pane.manuscript.set(Some(root));
+            }
+            continue;
+        };
+        let lives = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&root)));
+        let shows_it = matches!(pane.view.get(), BookPane::Chapters | BookPane::BetaReaders);
+        if !lives && shows_it && state.layout.with(|l| l.pane_count()) > 1 {
+            surface::move_view(state, store, pane, BookPane::Empty, Move::Quiet);
+            pane.gone.set(Some("That manuscript is no longer in this project.".to_string()));
+        }
+    }
+}
+
+// ── The stored layout (§2.3, §2.4) ───────────────────────────────────────────
+
+/// Why a stored view cannot be shown any more.
+fn gone(state: BookState, store: AppStore, view: &View) -> Option<panes_model::Gone> {
+    use panes_model::Gone;
+    let in_tree = |id: &str| {
+        crate::local_book::with_open_project(&state.bid_signal.get(), |p| {
+            let tree = p.tree();
+            tree.record(id).map(|_| tree.is_deleted(id))
+        })
+        .flatten()
+    };
+    match view {
+        View::Node(id) => match in_tree(id) {
+            None => Some(Gone::Missing),
+            Some(true) => Some(Gone::Trashed),
+            Some(false) => None,
+        },
+        View::Manuscript(Some(root)) | View::BetaReaders(Some(root)) | View::Typography(Some(root)) => {
+            let lives = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(root)));
+            match (lives, in_tree(root)) {
+                (true, _) => None,
+                (false, Some(true)) => Some(Gone::Trashed),
+                (false, _) => Some(Gone::Missing),
+            }
+        }
+        // A trashed manuscript's versions can be read (P9d).
+        View::History(Some(root)) if in_tree(root).is_none() => Some(Gone::Missing),
+        _ => None,
+    }
+}
+
+/// Put the stored layout on the page, once the binder is here to check what it names
+/// ([`BookState::layout_wanted`]). Once, as the page opens: the page has one pane until
+/// then, and what the author opened in it meanwhile is written out and opened again after.
+/// (The desktop reads the layout from its store, so a quick click can be before it.)
+fn apply_wanted(state: BookState, store: AppStore) {
+    let Some(mut layout) = state.layout_wanted.get() else { return };
+    state.layout_wanted.set(None);
+    // The author has put panes side by side already: theirs is the layout now.
+    if state.layout.with(|l| l.pane_count()) > 1 {
+        state.layout_writes.set(super::panes_store::Writes::Allowed);
+        super::panes_store::save_soon(state);
+        return;
+    }
+    let first = state.focused();
+    // Nor is text that cannot be saved taken off the screen for it: the stored layout stays
+    // stored, and is put up the next time the project opens.
+    if cannot_leave(state, store, first) {
+        return;
+    }
+    let opened_meanwhile = Some(first.view.get())
+        .filter(|v| !matches!(v, BookPane::Chapters | BookPane::Empty))
+        .map(|v| surface::model_view(state.at(first), store, &v));
+    if first.node().is_some() {
+        surface::let_go(first);
+    }
+    let wanted = layout.clone();
+    let mut emptied = layout.repair(|view| gone(state, store, view));
+    // A node's own root is its manuscript's view, never a second spelling of it (§2.2).
+    let roots: Vec<(PaneId, String)> = layout
+        .panes()
+        .filter_map(|p| match &p.view {
+            View::Node(id) if opens(state, id) == Some(Opens::Manuscript) => Some((p.id, id.clone())),
+            _ => None,
+        })
+        .collect();
+    for (id, root) in roots {
+        let view = View::Manuscript(Some(root));
+        let twice = layout.find(&view).is_some();
+        if let Some(p) = layout.columns.iter_mut().flat_map(|c| c.panes.iter_mut()).find(|p| p.id == id) {
+            p.view = if twice { View::Empty } else { view };
+        }
+    }
+    if !emptied.is_empty() {
+        log::info!("panes: {} pane(s) of the stored layout named something gone", emptied.len());
+    }
+    let order: Vec<(PaneId, View)> = layout.panes().map(|p| (p.id, p.view.clone())).collect();
+    rinch_core::batch(|| {
+        let page_ms = super::open_ms::current(state, store);
+        let mut panes = Vec::new();
+        for (id, _) in &order {
+            let pane = match state.pane(*id) {
+                Some(pane) => pane,
+                None => {
+                    let pane = state.make_pane(*id);
+                    surface::install(state, store, pane);
+                    pane
+                }
+            };
+            pane.manuscript.set(page_ms.clone());
+            pane.view.set(BookPane::Empty);
+            if let Some(at) = emptied.iter().position(|(e, _)| e == id) {
+                let (_, why) = emptied.remove(at);
+                let was = wanted.pane(*id).map(|p| p.view.clone()).unwrap_or(View::Empty);
+                pane.gone.set(gone_text(state, store, &was, &why));
+            }
+            panes.push(pane);
+        }
+        // As nothing shows yet, every pane starts empty; each is filled below by the path
+        // any open takes, which refuses what is shown already.
+        let mut blank = layout.clone();
+        for p in blank.columns.iter_mut().flat_map(|c| c.panes.iter_mut()) {
+            p.view = View::Empty;
+        }
+        // Half of it up, what is open where is not known: nothing follows until it all is.
+        state.filling.set(true);
+        state.layout.set(blank);
+        state.panes.set(panes);
+    });
+    for (id, view) in &order {
+        let (Some(pane), false) = (state.pane(*id), view.is_empty()) else { continue };
+        show_view(state, store, pane, view, Move::Quiet);
+    }
+    match opened_meanwhile {
+        Some(view @ View::Node(_)) => {
+            if let Some(pane) = place(state, store, &view, How::Click) {
+                show_view(state, store, pane, &view, Move::Open);
+            }
+        }
+        Some(tool) => open_tool_view(state, store, tool, How::Click),
+        None => {}
+    }
+    state.filling.set(false);
+    state.layout_writes.set(super::panes_store::Writes::Allowed);
+    super::panes_store::save_soon(state);
+}
+
+fn gone_text(state: BookState, store: AppStore, view: &View, why: &panes_model::Gone) -> Option<String> {
+    use panes_model::Gone;
+    match why {
+        Gone::Trashed => {
+            let name = match view {
+                View::Node(id) => node_title(state, store, id),
+                View::Manuscript(Some(id)) | View::BetaReaders(Some(id)) | View::Typography(Some(id)) => {
+                    node_title(state, store, id)
+                }
+                _ => return None,
+            };
+            Some(format!("\u{201c}{name}\u{201d} is in the trash."))
+        }
+        Gone::Missing => Some("That is no longer in this project.".to_string()),
+        Gone::Twice => None,
+    }
+}
+
+// ── What the page watches ────────────────────────────────────────────────────
+
+/// The page's own effects for its panes (split panes on).
+pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
+    if !state.split {
+        return;
+    }
+    // The stored layout waits for the binder of this very project.
+    __scope.create_effect(move || {
+        let ready = store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == state.bid_signal.get()));
+        let wanted = state.layout_wanted.with(|w| w.is_some());
+        // What it is opened on (told a moment after the binder) is settled, or every pane
+        // would be opened twice.
+        let on = store.opened.get().filter(|(id, _)| *id == state.bid_signal.get()).map(|(_, s)| s);
+        let settled = on.is_some() && state.opened_as.get() == (on, false);
+        // Each pane starts in the manuscript last worked in: that has to be known too.
+        if ready && wanted && settled && state.open_ms_read.get() {
+            untracked(|| apply_wanted(state, store));
+        }
+    });
+    // The focused pane: the latest, for "the pane the author was in longest ago"; and the
+    // pane a follow pane follows, while it shows a scene and follows nothing itself (§3.3).
+    __scope.create_effect(move || {
+        let focus = state.layout.with(|l| l.focus);
+        let Some(pane) = state.pane(focus) else { return };
+        let scene = pane.scene().is_some();
+        untracked(|| {
+            if state.recent.with(|r| r.first() != Some(&focus)) {
+                state.recent.update(|r| {
+                    r.retain(|id| *id != focus);
+                    r.insert(0, focus);
+                });
+            }
+            let follows = state.layout.with(|l| l.pane(focus).is_some_and(|p| p.follow.is_some()));
+            if scene && !follows && state.layout.with(|l| l.source) != Some(focus) {
+                state.layout.update(|l| l.set_source(focus));
+                super::panes_store::save_soon(state);
+            }
+        });
+    });
+    // The open manuscript is the focused pane's, while it shows something that is one's
+    // (§3.4): a note, the timeline and the calendar leave it as it was.
+    __scope.create_effect(move || {
+        let pane = state.focused();
+        let root = match pane.view.get() {
+            BookPane::Chapters | BookPane::Editor(_) | BookPane::BetaReaders => pane.manuscript.get(),
+            BookPane::Typography => pane.tools.typography_of.get(),
+            BookPane::History => pane.tools.history_of.get(),
+            _ => None,
+        };
+        if let Some(root) = root {
+            untracked(|| super::open_ms::open(state, store, &root));
+        }
+    });
+    // Only the focused pane's text asks the server for news by itself (§9).
+    __scope.create_effect(move || {
+        let several = state.layout.with(|l| l.pane_count()) > 1;
+        let doc = several.then(|| super::panes::note_editor::doc_attr(state, state.focused()));
+        crate::sync::poll_only(doc);
+    });
+    super::follow::install(__scope, state, store);
+}
+
+// ── The drawing ──────────────────────────────────────────────────────────────
+
+/// What a pane draws: one block per kind, so a chapter after a chapter keeps its editor's
+/// page and only another kind of view builds a new one (the old one goes first: an editor
+/// is mounted in one place at a time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shows {
+    Manuscript,
+    Scene,
+    Note,
+    Typography,
+    BetaReaders,
+    Timeline,
+    History,
+    Calendar,
+    Empty,
+}
+
+fn shows(view: &BookPane) -> Shows {
+    match view {
+        BookPane::Chapters => Shows::Manuscript,
+        BookPane::Editor(_) => Shows::Scene,
+        BookPane::NoteEditor(_) => Shows::Note,
+        BookPane::Typography => Shows::Typography,
+        BookPane::BetaReaders => Shows::BetaReaders,
+        BookPane::Timeline => Shows::Timeline,
+        BookPane::History => Shows::History,
+        BookPane::Calendar => Shows::Calendar,
+        BookPane::Empty => Shows::Empty,
+    }
+}
+
+/// The panes in reading order.
+fn in_order(state: BookState) -> Vec<PaneState> {
+    let order: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+    order.into_iter().filter_map(|id| state.pane(id)).collect()
+}
+
+/// The stage: every pane, its place in definite pixels (§4.1).
+///
+/// The pixels are the stage's own measured size shared out by the record
+/// ([`panes_model::column_px`]), written again whenever it is measured anew: the window, the
+/// binder turning into a sheet or back, a handle. Never a track or a flex share left to the
+/// layout engine: on the desktop that makes every keystroke measure the whole pane again
+/// (§17.3).
+pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, book_id: String) -> NodeHandle {
+    let size: Signal<(f32, f32)> = Signal::new((0.0, 0.0));
+    let pressed: Signal<Option<usize>> = Signal::new(None);
+    let order = Memo::new(move || in_order(state).iter().map(|p| p.id).collect::<Vec<_>>());
+    let stage = rsx! {
+        div { class: "pane-stage", id: "pane-stage",
+            style: {move || stage_style(state, size.get())},
+            for id in order.get() {
+                div {
+                    key: {id},
+                    class: "pane-slot",
+                    style: {move || slot_style(state, id)},
+                    {render_pane(__scope, state, store, id, book_id.clone())}
+                }
+            }
+            for i in grips(state) {
+                div {
+                    key: {i},
+                    class: "pane-grip",
+                    role: "separator",
+                    aria-orientation: "vertical",
+                    aria-label: "Resize the panes beside this line",
+                    tabindex: "0",
+                    style: {move || format!("left:{}px;", grip_px(state, size.get().0, i))},
+                    onmousedown: move || {
+                        // Pressed twice: equal columns (rinch has no double-click event).
+                        if pressed.get() == Some(i) {
+                            pressed.set(None);
+                            state.resizing.set(None);
+                            state.layout.update(|l| l.equal_columns());
+                            super::panes_store::save_soon(state);
+                            return;
+                        }
+                        pressed.set(Some(i));
+                        rinch_core::reactive::unowned(|| {
+                            rinch_core::set_timeout(DOUBLE_PRESS_MS, move || {
+                                if state.live() {
+                                    pressed.set(None);
+                                }
+                            })
+                        });
+                        start_resize(state, size.get().0, i);
+                    },
+                    onkeydown: move |e: &KeyEventData| {
+                        let by = match e.key.as_str() {
+                            "ArrowLeft" => -32.0,
+                            "ArrowRight" => 32.0,
+                            _ => return false,
+                        };
+                        if e.ctrl || e.alt {
+                            return false;
+                        }
+                        let stage = size.get().0;
+                        let now = state.layout.with(|l| panes_model::column_px(stage, l)).get(i).copied().unwrap_or(0.0);
+                        resize(state, stage, i, now + by);
+                        true
+                    },
+                }
+            }
+            if state.resizing.get().is_some() {
+                div {
+                    class: "pane-drag",
+                    onmousemove: move || {
+                        let Some(r) = state.resizing.get() else { return };
+                        let x = rinch_core::events::get_click_context().mouse_x as f64;
+                        resize(state, size.get().0, r.col, r.start_px + (x - r.start_x) as f32);
+                    },
+                    onmouseup: move || state.resizing.set(None),
+                }
+            }
+        }
+    };
+    // Measured by the layout engine itself, whatever moved it.
+    let bounds = stage.bounds_signal();
+    __scope.create_effect(move || {
+        let b = bounds.get();
+        if b.width > 0.0 && b.height > 0.0 {
+            size.set_if_changed((b.width.floor(), b.height.floor()));
+            state.stage_px.set_if_changed(b.width.floor());
+        }
+    });
+    stage
+}
+
+fn stage_style(state: BookState, (width, height): (f32, f32)) -> String {
+    if width <= 0.0 || height <= 0.0 {
+        // Not measured yet (the first frame): nothing is drawn at a size that would be wrong.
+        return "visibility:hidden;".to_string();
+    }
+    let tracks = match drawn(state) {
+        Drawing::Columns => state.layout.with(|l| panes_model::column_px(width, l)),
+        // One pane at a time until P10f: the focused one, the whole width (§19).
+        Drawing::Tabs | Drawing::Stops => vec![width],
+    };
+    let tracks: Vec<String> = tracks.iter().map(|w| format!("{w}px")).collect();
+    format!("grid-template-columns:{};grid-template-rows:{height}px;", tracks.join(" "))
+}
+
+/// With no room for columns only the focused pane is drawn; the others stay as they are,
+/// mounted and hidden, so nothing is flushed, closed or lost by a window getting narrower.
+fn slot_style(state: BookState, id: PaneId) -> &'static str {
+    let here = state.layout.with(|l| l.focus) == id;
+    if drawn(state) == Drawing::Columns || here { "" } else { "display:none;" }
+}
+
+/// The gaps between the columns, when they are drawn.
+fn grips(state: BookState) -> Vec<usize> {
+    if drawn(state) != Drawing::Columns {
+        return Vec::new();
+    }
+    (0..state.layout.with(|l| l.columns.len()).saturating_sub(1)).collect()
+}
+
+fn grip_px(state: BookState, stage: f32, i: usize) -> f32 {
+    let px = state.layout.with(|l| panes_model::column_px(stage, l));
+    px.iter().take(i + 1).sum::<f32>() - 3.0
+}
+
+fn start_resize(state: BookState, stage: f32, col: usize) {
+    let px = state.layout.with(|l| panes_model::column_px(stage, l));
+    let Some(start_px) = px.get(col).copied() else { return };
+    let start_x = rinch_core::events::get_click_context().mouse_x as f64;
+    state.resizing.set(Some(Resizing { col, start_x, start_px }));
+}
+
+/// Column `col` drawn `px` wide, the one on its right taking the difference.
+fn resize(state: BookState, stage: f32, col: usize, px: f32) {
+    if stage <= 0.0 {
+        return;
+    }
+    state.layout.update(|l| {
+        let drawn = panes_model::column_px(stage, l);
+        l.take_widths(&drawn);
+        l.resize_column(col, px / stage, PANE_MIN_PX / stage);
+    });
+    super::panes_store::save_soon(state);
+}
+
+/// One pane: its strip, and the one view it shows.
+fn render_pane(__scope: &mut RenderScope, page: BookState, store: AppStore, id: PaneId, book_id: String) -> NodeHandle {
+    let Some(pane) = untracked(|| page.pane(id)) else {
+        return rsx! { div { class: "pane" } };
+    };
+    // Everything in here is this pane's, whichever is focused.
+    let state = page.at(pane);
+    surface::watch(__scope, state, store, pane);
+    let shown = Memo::new(move || pane.view.with(shows));
+    let root = rsx! {
+        div {
+            class: {move || pane_class(state, pane)},
+            data-pane: {id.to_string()},
+            role: "region",
+            tabindex: "-1",
+            aria-label: {move || region_label(state, store, pane)},
+            aria-current: {move || if state.layout.with(|l| l.focus) == id { "true" } else { "false" }},
+            onmousedown: move || pressed_in(state, pane),
+            onfocusin: move || took_keyboard(state, pane),
+            if state.layout.with(|l| l.pane_count()) > 1 {
+                {render_strip(__scope, state, store, pane)}
+            }
+            div { class: "pane-body",
+                match shown.get() {
+                    Shows::Manuscript => {
+                        div { class: "pane-view",
+                            {super::panes::manuscript::render(__scope, state, store, pane)}
+                            {super::plain_list::render_pane(__scope, state, store, pane)}
+                        }
+                    }
+                    Shows::Scene => {super::views::scene(__scope, state, store, pane, book_id.clone())}
+                    Shows::Note => {super::views::note(__scope, state, store, pane, book_id.clone())}
+                    Shows::Typography => {super::panes::typography::render(__scope, state, store, pane)}
+                    Shows::BetaReaders => {super::views::beta_readers(__scope, state, store, pane)}
+                    Shows::Timeline => {super::panes::notes::render(__scope, state, store, pane)}
+                    Shows::History => {super::panes::history::render(__scope, state, store, pane)}
+                    Shows::Calendar => {super::panes::calendar::render(__scope, state, store, pane)}
+                    Shows::Empty => {render_empty(__scope, state, store, pane)}
+                }
+            }
+        }
+    };
+    pane.root.set(Some(root.clone()));
+    root
+}
+
+fn pane_class(state: BookState, pane: PaneState) -> String {
+    let mut class = String::from("pane");
+    let focused = state.layout.with(|l| l.focus) == pane.id;
+    if state.layout.with(|l| l.pane_count()) > 1 {
+        class.push_str(" is-beside");
+        class.push_str(if focused { " on" } else { " off" });
+    }
+    if state.stage_px.get() > 0.0 && column_width(state, pane.id) < NARROW_PX {
+        class.push_str(" is-narrow");
+    }
+    // Two names for one animation, so a second flash in a row runs again.
+    if let Some((id, n)) = state.flash.get()
+        && id == pane.id
+    {
+        class.push_str(if n % 2 == 0 { " flash-a" } else { " flash-b" });
+    }
+    class
+}
+
+/// Below this a pane lays its view out as a phone does: the note's rail under its text, not
+/// beside it.
+const NARROW_PX: f32 = 720.0;
+
+fn column_width(state: BookState, id: PaneId) -> f32 {
+    let stage = state.stage_px.get();
+    if drawn(state) != Drawing::Columns {
+        return stage;
+    }
+    state.layout.with(|l| {
+        let at = l.columns.iter().position(|c| c.panes.iter().any(|p| p.id == id)).unwrap_or(0);
+        panes_model::column_px(stage, l).get(at).copied().unwrap_or(stage)
+    })
+}
+
+fn position(state: BookState, id: PaneId) -> (usize, usize) {
+    state.layout.with(|l| (l.panes().position(|p| p.id == id).map_or(1, |i| i + 1), l.pane_count()))
+}
+
+fn region_label(state: BookState, store: AppStore, pane: PaneState) -> String {
+    let title = view_title(state, store, &pane_view(state, pane));
+    let (at, of) = position(state, pane.id);
+    if of == 1 { title } else { format!("{title}, pane {at} of {of}") }
+}
+
+fn pane_view(state: BookState, pane: PaneState) -> View {
+    state.layout.with(|l| l.pane(pane.id).map(|p| p.view.clone())).unwrap_or(View::Empty)
+}
+
+/// Whether what `pane` shows is in the trash: deleted on another device while it was open
+/// here (it stays, and what is typed in it is kept), or opened from the trash.
+fn in_trash(state: BookState, store: AppStore, pane: PaneState) -> bool {
+    store.binder.with(|_| ());
+    pane.node().is_some_and(|id| {
+        crate::local_book::with_open_project(&state.bid_signal.get(), |p| p.tree().is_deleted(&id)).unwrap_or(false)
+    })
+}
+
+/// The pane's save line as a dot: (class, what it says).
+fn save_dot(pane: PaneState) -> Option<(&'static str, &'static str)> {
+    let status = match pane.view.get() {
+        BookPane::Editor(_) => pane.save_status,
+        BookPane::NoteEditor(_) => pane.note_status,
+        _ => return None,
+    };
+    Some(match surface::shown_status(pane.id, status) {
+        "saved" | "queued" => ("ok", "Saved"),
+        "opening" => ("wait", "Opening\u{2026}"),
+        "unsaved" => ("wait", "Unsaved"),
+        "not-read" => ("bad", "Not opened for saving"),
+        "heading-refused" => ("bad", "Title or colour not saved"),
+        _ => ("bad", "Not saved"),
+    })
+}
+
+/// A press on a strip's button is the button's: it must not give the keyboard to the pane
+/// (that is for what the button does).
+fn key_presses(e: &KeyEventData) -> bool {
+    e.key == "Enter" || e.is_space()
+}
+
+/// The strip across the top of a pane (§4.3), drawn with two panes or more.
+fn render_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let id = pane.id;
+    let menu_open = move || state.pane_menu.get() == Some(id);
+    let one_at_a_time = move || drawn(state) != Drawing::Columns;
+    let step = move |dir: Dir| {
+        focus_move(state, dir);
+    };
+    rsx! {
+        div { class: "pane-strip",
+            if back_to(state, store, pane).is_some() {
+                div {
+                    class: "ps-btn ps-back", role: "button", tabindex: "0", aria-label: "Back", title: "Back",
+                    onclick: move || back(state, store, pane),
+                    onkeydown: move |e: &KeyEventData| key_presses(e) && { back(state, store, pane); true },
+                    {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
+                }
+            }
+            div { class: "pane-crumb",
+                for (i, part) in crumb(state, store, &pane_view(state, pane)).into_iter().enumerate() {
+                    span { key: {format!("{i}:{part}")}, class: "crumb-part", {part.clone()} }
+                }
+            }
+            if save_dot(pane).is_some() {
+                span {
+                    class: {move || format!("pane-dot {}", save_dot(pane).map_or("", |d| d.0))},
+                    title: {move || save_dot(pane).map_or("", |d| d.1).to_string()},
+                    role: "img",
+                    aria-label: {move || save_dot(pane).map_or("", |d| d.1).to_string()},
+                }
+            }
+            if in_trash(state, store, pane) {
+                span { class: "pane-badge is-trash", "In the trash" }
+            }
+            {super::follow::render_badge(__scope, state, store, pane)}
+            span { class: "sp" }
+            if one_at_a_time() {
+                div { class: "pane-steps",
+                    div {
+                        class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane before this one",
+                        onclick: move || step(Dir::Left),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(Dir::Left); true },
+                        {render_tabler_icon(__scope, TablerIcon::ChevronLeft, TablerIconStyle::Outline)}
+                    }
+                    span { class: "pane-step-of", {move || { let (at, of) = position(state, id); format!("{at} of {of}") }} }
+                    div {
+                        class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane after this one",
+                        onclick: move || step(Dir::Right),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(Dir::Right); true },
+                        {render_tabler_icon(__scope, TablerIcon::ChevronRight, TablerIconStyle::Outline)}
+                    }
+                }
+            }
+            div { class: "pane-tools",
+                if state.layout.with(|l| l.room_for_column(state.workspace_px.get())) {
+                    div {
+                        class: "ps-btn ps-split", role: "button", tabindex: "0", aria-label: "Split right", title: "Split right",
+                        onclick: move || split(state, store, pane),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { split(state, store, pane); true },
+                        {render_tabler_icon(__scope, TablerIcon::LayoutColumns, TablerIconStyle::Outline)}
+                    }
+                }
+                div {
+                    class: "ps-btn ps-more", role: "button", tabindex: "0", aria-label: "More", title: "More",
+                    aria-expanded: {move || if menu_open() { "true" } else { "false" }},
+                    onclick: move || toggle_menu(state, id),
+                    onkeydown: move |e: &KeyEventData| key_presses(e) && { toggle_menu(state, id); true },
+                    {render_tabler_icon(__scope, TablerIcon::Dots, TablerIconStyle::Outline)}
+                }
+                div {
+                    class: "ps-btn ps-close", role: "button", tabindex: "0", aria-label: "Close this pane", title: "Close",
+                    onclick: move || close(state, store, pane),
+                    onkeydown: move |e: &KeyEventData| key_presses(e) && { close(state, store, pane); true },
+                    {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                }
+            }
+            if menu_open() {
+                div { class: "pane-menu-away", onclick: move || state.pane_menu.set(None) }
+                div { class: "pane-menu", role: "menu",
+                    if super::follow::may_follow(state, pane) {
+                        div { class: "pane-menu-head", "Follow the scene\u{2019}s" }
+                        for (follow, name) in [(Some(Follow::Pov), "POV"), (Some(Follow::Setting), "Setting"), (Some(Follow::When), "When"), (None, "Off")] {
+                            div {
+                                key: {name},
+                                class: {move || if super::follow::of(state, id) == follow { "pane-menu-item is-set" } else { "pane-menu-item" }},
+                                role: "menuitemradio", tabindex: "0",
+                                aria-checked: {move || if super::follow::of(state, id) == follow { "true" } else { "false" }},
+                                onclick: move || set_follow(state, store, pane, follow),
+                                onkeydown: move |e: &KeyEventData| key_presses(e) && { set_follow(state, store, pane, follow); true },
+                                {name}
+                            }
+                        }
+                        div { class: "pane-menu-rule" }
+                    }
+                    div {
+                        class: "pane-menu-item", role: "menuitem", tabindex: "0",
+                        onclick: move || close_others(state, store, pane),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { close_others(state, store, pane); true },
+                        "Close others"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn toggle_menu(state: BookState, id: PaneId) {
+    state.pane_menu.update(|open| *open = if *open == Some(id) { None } else { Some(id) });
+}
+
+fn set_follow(state: BookState, store: AppStore, pane: PaneState, follow: Option<Follow>) {
+    state.pane_menu.set(None);
+    super::follow::set(state, store, pane, follow);
+}
+
+/// An empty pane (§3.2): why it is empty if something went, and what could go in it.
+fn render_empty(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let offers = move || -> Vec<(String, View)> {
+        store.binder.with(|_| ());
+        let shown: Vec<View> = state.layout.with(|l| l.panes().map(|p| p.view.clone()).collect());
+        let mut seen: Vec<(String, View)> = Vec::new();
+        for view in state.opened.get() {
+            if !shown.contains(&view) && still_there(state, store, &view) && seen.len() < 6 {
+                seen.push((view_title(state, store, &view), view));
+            }
+        }
+        seen
+    };
+    rsx! {
+        div { class: "pane-empty",
+            if pane.gone.get().is_some() {
+                p { class: "pane-empty-gone", role: "status", {move || pane.gone.get().unwrap_or_default()} }
+            }
+            p { class: "pane-empty-say", "Open something from the binder." }
+            if super::follow::may_follow(state, pane) {
+                div { class: "pane-empty-list",
+                    div { class: "pane-empty-head", "Or keep beside the scene you are writing" }
+                    for (follow, name) in [(Follow::Pov, "Its POV character"), (Follow::Setting, "Its setting"), (Follow::When, "Its place on the timeline")] {
+                        div {
+                            key: {name},
+                            class: "pane-empty-row", role: "button", tabindex: "0",
+                            onclick: move || set_follow(state, store, pane, Some(follow)),
+                            onkeydown: move |e: &KeyEventData| key_presses(e) && { set_follow(state, store, pane, Some(follow)); true },
+                            {name}
+                        }
+                    }
+                }
+            }
+            if !offers().is_empty() {
+                div { class: "pane-empty-list",
+                    div { class: "pane-empty-head", "Opened lately" }
+                    for offer in offers() {
+                        {render_offer(__scope, state, store, offer)}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One of the things opened lately, by its title.
+fn render_offer(__scope: &mut RenderScope, state: BookState, store: AppStore, offer: (String, View)) -> NodeHandle {
+    let (title, view) = offer;
+    let by_key = view.clone();
+    rsx! {
+        div {
+            class: "pane-empty-row is-recent", role: "button", tabindex: "0",
+            onclick: move || open_recent(state, store, &view),
+            onkeydown: move |e: &KeyEventData| key_presses(e) && { open_recent(state, store, &by_key); true },
+            {title.clone()}
+        }
+    }
+}
+
+fn open_recent(state: BookState, store: AppStore, view: &View) {
+    if let Some(pane) = place(state, store, view, How::Click) {
+        show_view(state, store, pane, view, Move::Open);
+    }
+}
+
+/// The message line at the foot of the stage, said aloud too.
+pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let stuck_pane = move || state.pane_toast.get().and_then(|(_, pane)| pane);
+    let let_go = move || {
+        if let Some(pane) = stuck_pane().and_then(|id| state.pane(id)) {
+            discard(state, store, pane);
+        }
+    };
+    rsx! {
+        div {
+            class: "pane-toast",
+            role: "status",
+            aria-live: "polite",
+            style: {move || if state.pane_toast.get().is_some() { "" } else { "display:none;" }},
+            span { {move || state.pane_toast.get().map(|(text, _)| text).unwrap_or_default()} }
+            if stuck_pane().is_some() {
+                span {
+                    class: "pane-toast-act", role: "button", tabindex: "0",
+                    onclick: let_go,
+                    onkeydown: move |e: &KeyEventData| key_presses(e) && { let_go(); true },
+                    "Discard that text"
+                }
+            }
+            span { class: "pane-toast-x", role: "button", aria-label: "Dismiss", onclick: move || state.pane_toast.set(None), "\u{2715}" }
+        }
+    }
+}

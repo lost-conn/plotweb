@@ -19,6 +19,7 @@ use crate::components::dialog::Dialog;
 use crate::components::sheet::Sheet;
 use crate::store::AppStore;
 
+use super::stage::{self, How};
 use super::BookPane;
 use super::state::BookState;
 
@@ -148,6 +149,13 @@ fn open_pending(state: BookState, store: AppStore) {
         Step::Drop => state.new_ms_pending.set(None),
         Step::Open => {
             state.new_ms_pending.set(None);
+            if state.split {
+                let view = crate::panes_model::View::Manuscript(Some(pending.root));
+                if let Some(pane) = stage::place(state, store, &view, How::Click) {
+                    stage::show_view(state, store, pane, &view, super::surface::Move::Open);
+                }
+                return;
+            }
             // Leaving whatever is open: its pending text and title are written first
             // (before the open manuscript changes under it), and again by `set_view`.
             super::flush::flush_surface(state, store, focused);
@@ -207,6 +215,10 @@ fn delete_text(state: BookState, store: AppStore, root: &str) -> String {
 
 /// Open manuscript `root`'s versions, in the trash or not: read-only while it is there.
 pub(super) fn open_history(state: BookState, store: AppStore, root: &str) {
+    if state.split {
+        stage::open_tool_view(state, store, crate::panes_model::View::History(Some(root.to_string())), How::pressed());
+        return;
+    }
     // `set_view` writes the pane out first; these versions shown already are focused (§8).
     let previous = state.history_of.get();
     state.history_of.set(Some(root.to_string()));

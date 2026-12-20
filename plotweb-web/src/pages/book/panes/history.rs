@@ -237,7 +237,7 @@ fn render_history_commit(
     preview_commit: Signal<Option<String>>,
     preview_chapters: Signal<Vec<Chapter>>,
     preview_content: Signal<Option<Chapter>>,
-    show_restore_confirm: Signal<Option<String>>,
+    restore: impl Fn(String) + Copy + 'static,
     bid_signal: Signal<String>,
     history_diff: Signal<Option<CommitDiff>>,
     history_aside: Signal<Option<(String, Vec<AsidePassage>)>>,
@@ -326,7 +326,7 @@ fn render_history_commit(
                             size: "xs",
                             color: "blue",
                             onclick: move || {
-                                show_restore_confirm.set(Some(oid_signal.get()));
+                                restore(oid_signal.get());
                             },
                             "Restore"
                         }
@@ -531,6 +531,10 @@ pub(in crate::pages::book) fn render(
         history_aside,
         ..
     } = state;
+    let restore = move |version: String| {
+        state.restore_in.set(pane.id);
+        show_restore_confirm.set(Some(version));
+    };
     let HistoryLists {
         recent,
         recent_more,
@@ -599,7 +603,7 @@ pub(in crate::pages::book) fn render(
                         history_preview_commit,
                         history_preview_chapters,
                         history_preview_content,
-                        show_restore_confirm,
+                        restore,
                         bid_signal,
                         history_diff,
                         history_aside,
@@ -652,7 +656,7 @@ pub(in crate::pages::book) fn render(
                             history_preview_commit,
                             history_preview_chapters,
                             history_preview_content,
-                            show_restore_confirm,
+                            restore,
                             bid_signal,
                             history_diff,
                             history_aside,

@@ -38,6 +38,7 @@ use plotweb_common::{SpanRule, TimeSpan};
 use crate::store::AppStore;
 
 use super::super::ribbon::{self, Nest};
+use super::super::stage::{self, How};
 use super::super::state::BookState;
 use super::super::timeline_layout::{self as tl, Layout};
 use super::timeline_paint as paint;
@@ -130,7 +131,13 @@ pub(in crate::pages::book) fn has_scenes(state: BookState, store: AppStore) -> b
 /// The scene the focused pane's editor last held in scene mode: its tick is drawn
 /// highlighted (a note opened in that pane since does not take it away, as it did not
 /// when scenes and notes had an editor each).
-fn is_open_scene(state: BookState, id: &str) -> bool {
+///
+/// With split panes on, any scene a pane shows: the timeline is beside them, and follows
+/// the one being written (§3.3).
+pub(in crate::pages::book) fn is_open_scene(state: BookState, id: &str) -> bool {
+    if state.split {
+        return state.all_panes().iter().any(|p| p.view.with(|v| matches!(v, super::super::BookPane::Editor(s) if s == id)));
+    }
     state.focused().scene_loaded.get().as_deref() == Some(id)
 }
 
@@ -170,7 +177,8 @@ fn toggle_follow(state: BookState, id: &str) {
 
 /// Open a note from the drawing. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    let pane = state.focused();
+    let view = crate::panes_model::View::Node(id.to_string());
+    let Some(pane) = stage::place(state, store, &view, How::pressed()) else { return };
     pane.note_return.set(super::super::BookPane::Timeline);
     super::notes::open_note_row(state, store, pane, id.to_string());
 }
@@ -743,10 +751,10 @@ fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
             aria-label: {aria.clone()},
             title: {tip.clone()},
             style: {style.clone()},
-            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a),
+            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::scene_nav::open_from_timeline(state, store, &open_b);
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::held(e.shift || e.ctrl || e.meta));
                     return true;
                 }
                 false
@@ -946,7 +954,7 @@ fn more_item_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     let (id, title, tip) = s;
     let open = move || {
         state.timeline_more.set(None);
-        super::super::scene_nav::open_from_timeline(state, store, &id);
+        super::super::scene_nav::open_from_timeline(state, store, &id, How::pressed());
     };
     let aria = format!("Open scene: {tip}");
     let item = rsx! {
@@ -994,10 +1002,10 @@ fn ms_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, r: 
             aria-label: {aria.clone()},
             title: {r.title.clone()},
             style: {style.clone()},
-            onclick: move || super::super::binder::open_row(state, store, &a, crate::binder_model::Opens::Manuscript),
+            onclick: move || super::super::binder::open_row(state, store, &a, crate::binder_model::Opens::Manuscript, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript);
+                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript, How::held(e.shift || e.ctrl || e.meta));
                     return true;
                 }
                 false
@@ -1252,7 +1260,7 @@ fn words(state: BookState, store: AppStore) -> Vec<(paint::Text, f32)> {
 fn track_scale(layer: NodeHandle, state: BookState, scale: Signal<f32>) {
     let _ = rinch_core::Effect::new(move || {
         let _ = rinch::window::window_size();
-        let _ = state.focused().view.get();
+        let _ = state.here().view.get();
         measure_scale(layer.clone(), scale, 0);
     });
 }

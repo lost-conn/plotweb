@@ -23,8 +23,6 @@
 //! each pane has one editor surface in scene or note mode; the card's state stays one per
 //! page and acts on the focused pane (one pane is drawn until P10c).
 
-use std::cell::RefCell;
-
 use rinch::prelude::*;
 
 use crate::scene_card_model::{self as model, CardView, Field, Named};
@@ -81,18 +79,14 @@ impl CardState {
     }
 }
 
-thread_local! {
-    /// The chapter editor's layout, for its scroll place (`.editor-scroll`).
-    static EDITOR_ROOT: RefCell<Option<NodeHandle>> = const { RefCell::new(None) };
+/// The first element matching `selector` in the pane `state` speaks for: the card, its
+/// sheet and its picker are on the page once per pane showing a scene.
+fn in_pane(state: BookState, selector: &str) -> Option<NodeHandle> {
+    state.here().find(selector)
 }
 
-/// The chapter editor registers its layout here once it is built.
-pub(super) fn remember_editor(root: &NodeHandle) {
-    EDITOR_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
-}
-
-fn editor_scroller() -> Option<NodeHandle> {
-    EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(".editor-scroll")))
+fn editor_scroller(state: BookState) -> Option<NodeHandle> {
+    in_pane(state, ".editor-scroll")
 }
 
 fn bid(state: BookState) -> String {
@@ -101,7 +95,7 @@ fn bid(state: BookState) -> String {
 
 /// The node the chapter editor shows, if it has a card here (a binder book only).
 fn open_id(state: BookState) -> Option<String> {
-    match state.focused().view.get() {
+    match state.here().view.get() {
         BookPane::Editor(id) if !state.read_only.get() => Some(id),
         _ => None,
     }
@@ -180,7 +174,7 @@ fn focus_synopsis_line(state: BookState) {
                 return;
             }
             let id = if state.card.sheet.get() { "#scene-card-syn-sheet" } else { "#scene-card-syn" };
-            if let Some(el) = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(id))) {
+            if let Some(el) = in_pane(state, id) {
                 el.focus();
             }
         })
@@ -260,6 +254,7 @@ pub(super) fn flush_synopsis(state: BookState, store: AppStore) {
 
 fn typed(state: BookState, store: AppStore, text: String) {
     let Some((id, _)) = state.card.synopsis.get() else { return };
+    super::stage::author_typed(state, store, state.here());
     state.card.synopsis.set(Some((id, text)));
     cancel_timer(state);
     let handle = rinch_core::reactive::unowned(|| {
@@ -319,11 +314,11 @@ fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) 
 /// the same scroll place.
 fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
     flush_synopsis(state, store);
-    let top = editor_scroller().map_or(0.0, |s| s.scroll_top());
+    let top = editor_scroller(state).map_or(0.0, |s| s.scroll_top());
     state.card.sheet.set(false);
     state.card.picker.set(None);
     state.card.back.set(Some((scene.to_string(), top)));
-    state.focused().note_return.set(BookPane::Editor(scene.to_string()));
+    state.here().note_return.set(BookPane::Editor(scene.to_string()));
     super::panes::note_editor::open_note_by_id(state, store, note.to_string());
 }
 
@@ -331,7 +326,7 @@ fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
 /// again at the scroll place it was left at (reopened first if the editor has since
 /// loaded something else).
 pub(super) fn go_back(state: BookState, store: AppStore) {
-    let pane = state.focused();
+    let pane = state.here();
     let to = pane.note_return.get();
     let back = state.card.back.get();
     state.card.back.set(None);
@@ -352,7 +347,7 @@ pub(super) fn go_back(state: BookState, store: AppStore) {
 /// since loaded something else): Back from a chip's note, and the timeline's "Back to …"
 /// (P8c).
 pub(super) fn return_to_scene(state: BookState, store: AppStore, scene: &str, top: f64) {
-    let pane = state.focused();
+    let pane = state.here();
     if pane.loaded.get().as_deref() == Some(scene) && pane.mode.get() == super::surface::Mode::Scene {
         super::open_ms::follow(state, store, scene);
         super::surface::set_view(state, store, pane, BookPane::Editor(scene.to_string()));
@@ -373,7 +368,7 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
             if !state.live() {
                 return;
             }
-            if let Some(s) = editor_scroller() {
+            if let Some(s) = editor_scroller(state) {
                 s.set_scroll_top(top);
             }
             let loaded = pane.loaded.get().as_deref() == Some(scene.as_str());
@@ -382,7 +377,7 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
                 rinch_core::reactive::unowned(|| {
                     rinch_core::set_timeout(100, move || {
                         if state.live()
-                            && let Some(s) = editor_scroller()
+                            && let Some(s) = editor_scroller(state)
                         {
                             s.set_scroll_top(top);
                         }
@@ -401,10 +396,9 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
 /// focus in a browser.
 pub(super) fn focus_when(state: BookState) {
     super::scene_nav::focus_once_drawn(state, move || {
-        let Some(root) = EDITOR_ROOT.with(|r| r.borrow().clone()) else { return false };
         let mut found = false;
         for selector in ["#scene-card-fold", "#scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
-            if let Some(el) = root.query_selector(selector) {
+            if let Some(el) = in_pane(state, selector) {
                 el.focus();
                 found = true;
             }
@@ -419,13 +413,13 @@ fn open_when(state: BookState, store: AppStore) {
     flush_synopsis(state, store);
     state.card.sheet.set(false);
     state.card.picker.set(None);
-    let top = editor_scroller().map_or(0.0, |s| s.scroll_top());
+    let top = editor_scroller(state).map_or(0.0, |s| s.scroll_top());
     super::scene_nav::open_timeline_at(state, store, &scene, top);
 }
 
 // ── Pickers ──────────────────────────────────────────────────────────────────
 
-fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
+pub(super) fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
     flush_synopsis(state, store);
     state.card.query.set(String::new());
     state.card.when_error.set(None);
@@ -441,7 +435,7 @@ fn open_picker(state: BookState, store: AppStore, id: &str, field: Field) {
             if !state.live() {
                 return;
             }
-            let picker = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector("#scene-card-picker")));
+            let picker = in_pane(state, "#scene-card-picker");
             if let Some(el) = picker.and_then(|p| p.query_selector("input").or_else(|| p.query_selector(".sc-opt"))) {
                 el.focus();
             }
@@ -485,10 +479,7 @@ fn focus_in_card(state: BookState, selectors: Vec<String>) {
                 return;
             }
             let scope = if state.card.sheet.get() { "#scene-card-sheet" } else { "#scene-card" };
-            let el = EDITOR_ROOT.with(|r| {
-                let scope = r.borrow().as_ref().and_then(|root| root.query_selector(scope))?;
-                selectors.iter().find_map(|sel| scope.query_selector(sel))
-            });
+            let el = in_pane(state, scope).and_then(|scope| selectors.iter().find_map(|sel| scope.query_selector(sel)));
             if let Some(el) = el {
                 el.focus();
             }
@@ -503,7 +494,7 @@ fn focus_id(state: BookState, id: &'static str) {
             if !state.live() {
                 return;
             }
-            if let Some(el) = EDITOR_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(id))) {
+            if let Some(el) = in_pane(state, id) {
                 el.focus();
             }
         })
@@ -958,7 +949,7 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
         .binder
         .with(|b| b.as_ref().and_then(|v| v.row(&card.id).map(|r| r.counted.clone())))
         .map(|docs| crate::binder_model::words_of(&docs, &store.word_counts.get()))
-        .unwrap_or_else(|| state.focused().word_count.get() as u64);
+        .unwrap_or_else(|| state.here().word_count.get() as u64);
     rows.push(ChipRow {
         key: format!("words:{words}"),
         name: "words",

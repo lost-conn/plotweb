@@ -23,23 +23,17 @@ use crate::binder_model::Opens;
 use crate::store::AppStore;
 
 use super::BookPane;
+use super::stage::{self, How};
 use super::state::BookState;
 
 thread_local! {
     /// The timeline page (`#timeline-pane`), for its scroll place and its ticks.
     static TIMELINE_ROOT: RefCell<Option<NodeHandle>> = const { RefCell::new(None) };
-    /// The note editor's rail, for its scene entries.
-    static NOTE_RAIL: RefCell<Option<NodeHandle>> = const { RefCell::new(None) };
 }
 
 /// The timeline page registers itself here once it is built.
 pub(super) fn remember_timeline(root: &NodeHandle) {
     TIMELINE_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
-}
-
-/// The note editor's rail registers itself here once it is built.
-pub(super) fn remember_note_rail(root: &NodeHandle) {
-    NOTE_RAIL.with(|r| *r.borrow_mut() = Some(root.clone()));
 }
 
 fn timeline_node(selector: &str) -> Option<NodeHandle> {
@@ -119,25 +113,33 @@ fn author_moved(held: Option<&web_sys::Element>) -> bool {
 }
 
 /// Open scene `id` from the timeline (a tick, or an entry on the phone spine).
-pub(super) fn open_from_timeline(state: BookState, store: AppStore, id: &str) {
-    let pane = state.focused();
+pub(super) fn open_from_timeline(state: BookState, store: AppStore, id: &str, how: How) {
+    if state.split {
+        // Each pane's Back is its own, and keeps the scroll place (`stage::back`).
+        super::binder::open_row(state, store, id, Opens::Chapter, how);
+        return;
+    }
+    let pane = state.here();
     pane.timeline_scroll.set(timeline_place());
     pane.timeline_back.set(None);
-    super::binder::open_row(state, store, id, Opens::Chapter);
+    super::binder::open_row(state, store, id, Opens::Chapter, how);
     pane.scene_return.set(Some((id.to_string(), BookPane::Timeline)));
 }
 
 /// Open scene `scene` from note `note`'s rail.
 pub(super) fn open_from_note(state: BookState, store: AppStore, scene: &str, note: &str) {
     super::panes::note_editor::close_sigil_menu(state);
-    super::binder::open_row(state, store, scene, Opens::Chapter);
-    state.focused().scene_return.set(Some((scene.to_string(), BookPane::NoteEditor(note.to_string()))));
+    super::binder::open_row(state, store, scene, Opens::Chapter, How::pressed_beside());
+    if state.split {
+        return;
+    }
+    state.here().scene_return.set(Some((scene.to_string(), BookPane::NoteEditor(note.to_string()))));
 }
 
 /// The chapter editor's back arrow, for a scene opened from the timeline or a note:
 /// `true` if it went back there (else the arrow does what it always did).
 pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
-    let pane = state.focused();
+    let pane = state.here();
     let Some((scene, to)) = pane.scene_return.get() else { return false };
     pane.scene_return.set(None);
     let showing = pane.scene().as_deref() == Some(scene.as_str());
@@ -171,8 +173,7 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
                     return false;
                 }
                 let entry = format!(".note-scene[data-id=\"{scene}\"]");
-                let el = NOTE_RAIL.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(&entry)));
-                el.map(|el| el.focus()).is_some()
+                pane.find(&entry).map(|el| el.focus()).is_some()
             });
         }
         other => {
@@ -199,17 +200,44 @@ pub(super) fn tick_place(state: BookState, store: AppStore, id: &str) -> Option<
 /// keyboard. Its "Back to …" returns to the scene. An excluded or cut scene's tick shows
 /// only with "excluded & cut" on, so the chip turns it on.
 pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, editor_top: f64) {
-    let pane = state.focused();
+    let from = state.here();
+    // Beside the scene, with panes (§3.2); a timeline on screen already is brought to the
+    // tick (§8).
+    if let Some(pane) = stage::place(state, store, &crate::panes_model::View::Timeline, How::pressed_beside()) {
+        // `set_view` writes the scene out first.
+        let opened = super::surface::set_view(state, store, pane, BookPane::Timeline);
+        if opened == crate::panes_model::Opened::Refused {
+            return;
+        }
+        pane.scene_return.set(None);
+        pane.timeline_back.set((pane.id == from.id).then(|| (scene.to_string(), editor_top)));
+    }
+    store.sidebar_open.set(false);
+    reveal(state, store, scene);
+    let scene_id = scene.to_string();
+    focus_once_drawn(state, move || focus_tick(&scene_id));
+}
+
+/// Whether scene `scene` has a tick on the timeline as it is drawn now: an excluded or cut
+/// scene's is there only with "excluded & cut" on. Reactive.
+pub(super) fn tick_shown(state: BookState, store: AppStore, scene: &str) -> bool {
+    tick_place(state, store, scene)
+        .is_some_and(|p| p == crate::scenes_model::Place::Included || state.timeline_unread.get())
+}
+
+/// Bring the timeline to scene `scene`'s tick, as the author asked: an excluded or cut
+/// scene's shows only with "excluded & cut" on, so that is turned on. The keyboard stays
+/// where it is.
+fn reveal(state: BookState, store: AppStore, scene: &str) {
     if tick_place(state, store, scene).is_some_and(|p| p != crate::scenes_model::Place::Included) {
         state.timeline_unread.set(true);
     }
-    // `set_view` writes the scene out first.
-    super::surface::set_view(state, store, pane, BookPane::Timeline);
-    pane.scene_return.set(None);
-    pane.timeline_back.set(Some((scene.to_string(), editor_top)));
-    store.sidebar_open.set(false);
+    scroll_to_tick(state, scene);
+}
+
+/// Scroll the timeline to scene `scene`'s tick, if it has one there.
+pub(super) fn scroll_to_tick(state: BookState, scene: &str) {
     let desk = format!(".tl-hit-scene[data-id=\"{scene}\"]");
-    let scene_id = scene.to_string();
     let phone = format!(".spine-scene[data-id=\"{scene}\"]");
     twice(state, move || {
         for selector in [&desk, &phone] {
@@ -218,7 +246,6 @@ pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, e
             }
         }
     });
-    focus_once_drawn(state, move || focus_tick(&scene_id));
 }
 
 /// Give the keyboard to scene `id` on the timeline: its tick, or its entry on the phone
@@ -253,7 +280,7 @@ pub(super) fn focus_in_timeline(selector: &str) -> bool {
 /// The timeline's "Back to …": the scene it was opened from, at its scroll place, with
 /// the keyboard on its *When* chip.
 pub(super) fn back_to_scene(state: BookState, store: AppStore) {
-    let pane = state.focused();
+    let pane = state.here();
     let Some((scene, top)) = pane.timeline_back.get() else { return };
     pane.timeline_back.set(None);
     super::scene_card::return_to_scene(state, store, &scene, top);
@@ -272,7 +299,7 @@ pub(super) fn scene_targets(state: BookState, store: AppStore, notes: &[plotweb_
 
 /// The title of the scene the timeline's "Back to …" returns to.
 pub(super) fn back_title(state: BookState, store: AppStore) -> Option<String> {
-    let (scene, _) = state.focused().timeline_back.get()?;
+    let (scene, _) = state.here().timeline_back.get()?;
     store.binder.with(|b| {
         b.as_ref()
             .and_then(|v| v.scenes.iter().find(|s| s.id == scene).map(|s| s.shown_title()))

@@ -110,7 +110,7 @@ pub(in crate::pages::book) fn all_fonts(store: AppStore) -> Vec<plotweb_common::
 /// The manuscript the open scene is in, else the open manuscript: where "Set the levels"
 /// takes the author (the stack that scene's role came from).
 pub(in crate::pages::book) fn of_active(state: BookState, store: AppStore) -> Option<String> {
-    let Some(id) = state.focused().scene() else { return current(state, store) };
+    let Some(id) = state.here().scene() else { return current(state, store) };
     store
         .binder
         .with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(&id).cloned()))
@@ -121,7 +121,7 @@ pub(in crate::pages::book) fn of_active(state: BookState, store: AppStore) -> Op
 /// is in, the primary's for a note, else the open manuscript. The page's own chrome
 /// (binder, tools) follows it.
 pub(in crate::pages::book) fn fonts_root(state: BookState, store: AppStore) -> Option<String> {
-    fonts_root_of(state, store, state.focused())
+    fonts_root_of(state, store, state.here())
 }
 
 /// The manuscript whose typography `pane` shows (§5.2; P10b: per pane).
@@ -130,6 +130,7 @@ pub(in crate::pages::book) fn fonts_root_of(
     store: AppStore,
     pane: super::state::PaneState,
 ) -> Option<String> {
+    let state = state.at(pane);
     match pane.view.get() {
         BookPane::Editor(id) => store
             .binder
@@ -169,16 +170,23 @@ pub(in crate::pages::book) fn restore(state: BookState) {
         if stored.is_some() {
             state.manuscript.set(stored);
         }
+        state.open_ms_read.set(true);
     }
     #[cfg(not(target_arch = "wasm32"))]
     crate::local_store::spawn(async move {
-        let Ok(backend) = crate::local_store::backend().await else { return };
-        let Ok(Some(bytes)) = backend.get(&key(&book)).await else { return };
-        let Ok(root) = String::from_utf8(bytes) else { return };
+        let stored = match crate::local_store::backend().await {
+            Ok(backend) => backend.get(&key(&book)).await.ok().flatten(),
+            Err(_) => None,
+        };
         // Only onto the page it was read for, and never over a manuscript opened since.
-        if state.live() && state.manuscript.get().is_none() && !root.is_empty() {
-            state.manuscript.set(Some(root));
+        if !state.live() {
+            return;
         }
+        let root = stored.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|root| !root.is_empty());
+        if root.is_some() && state.manuscript.get().is_none() {
+            state.manuscript.set(root);
+        }
+        state.open_ms_read.set(true);
     });
 }
 

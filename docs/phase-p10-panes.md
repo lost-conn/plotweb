@@ -3,6 +3,7 @@
 Status: **design agreed** (2026-12-18): the author accepted every recommendation in §16
 except Q3, where he chose **(c) never twice**: a scene, note or tool already open in a pane
 is never opened a second time; every way of opening it focuses the pane that has it (§8).
+Built so far: P10a (§17), P10b (§18) and P10c (§19, behind the "Split panes" switch).
 Written before any code, on `main` at 235d75f (P9 complete). It covers what the book page
 is today and why one pane is baked into it, the layout model and where it is kept, focus
 and follow mode, stacking, edge-drop splits and presets, narrow screens, keeping work safe
@@ -378,7 +379,7 @@ becomes the selected one. §8 goes through every path.
 | **Shift**-click (Cmd/Ctrl too) | In a new pane **to the right** of the focused one | Mockup |
 | **Alt**-click | In a new pane **below** the focused one | Mockup |
 | A link or chip in the text: POV, setting, cast, Appears in, "Notes here", a note's `@`/`$` link | **Beside**: the follow pane, else a split right, else below, else the least recently focused other pane | Mockup's `open(…,"beside")`; the toast says when a pane was reused |
-| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4) | Today: replaces the one pane |
+| A tool (Timeline, History, Typography, Beta readers, Calendar) | Beside, as above (Q4); with one pane open, in it, and from a tool's own pane, in its place (§19.1) | Today: replaces the one pane |
 | A pane header's split buttons | A new **empty** pane right of / below that pane, focused, listing the last few things opened that no pane shows | The mockup split copied the view; Q3 = (c) rules that out |
 | Close (×) | Closes the pane (§7); the last pane is emptied, not removed | |
 
@@ -417,7 +418,8 @@ changes when that scene changes. As decided (Q2 = (a)):
   second copy**: it keeps what it showed, and its badge says "POV *Ines Varga* is open in
   the left column", a click on which focuses that pane. When that pane later shows
   something else or closes, the follow pane takes the target up at the next change of
-  source or at once (it re-checks whenever the layout changes).
+  source or at once (it re-checks whenever the layout changes, and never while it is the
+  focused pane: §19.1 item 9).
 - **Opening beside prefers the follow pane** (mockup): a chip click lands there and turns
   following off for it (it now shows what the author asked for), unless another pane
   already shows the target, which is then focused instead.
@@ -503,7 +505,8 @@ manuscript), the save state dot, the follow badge, and on hover or focus the but
 **Split right**, **Split down** (hidden at the cap), **⋯** (Follow ▸, Open in new pane ▸,
 Close others) and **Close**. The editable title stays in the editor (it is the node's
 title, not the pane's). With one pane on screen the strip is not drawn at all and the page
-looks exactly as today.
+looks exactly as today. (P10c draws the buttons always, not on hover: a touch screen has
+no hover, and a pane that cannot be closed by what is seen is a trap.)
 
 ---
 
@@ -587,6 +590,9 @@ the least recently focused other pane, and says so (§3.2).
 The thresholds are those of the mockup (`@media (max-width:1000px)` tabs) and today's phone
 sheet (`css.rs:1925`). The layout record is the same at every width; only the drawing
 changes, so rotating a tablet or narrowing a window never loses a pane.
+
+**Until P10f** the two lower rows are drawn as one pane at a time with "‹ 2 of 3 ›" in its
+strip (§19.2).
 
 ### 6.2 Tabs
 
@@ -1314,8 +1320,9 @@ display; on a physical display its vsync can add up to one more frame (16.7 ms a
 before the key is visible (17.7). rinch MCP's `perf_stats` would read the same counters but needs the
 `debug-mcp` feature, which must not be built into a release-like binary; the in-process
 clock needs no control port. The window ran inside a nested, headless KWin
-(`kwin_wayland --virtual`, 1920×1080), so nothing touched the desktop session; its
-scratch data directory was empty at each start.
+(`kwin_wayland --virtual`, 1920×1080), so no window opened in the desktop session; its
+scratch data directory was empty at each start. (KWin itself ran with the user's own
+config then, and left a `Virtual-0` output in it: 17.8 now gives it its own.)
 
 **Builds** (release-like, as the task asked): web `trunk build --release --features
 perf-harness` (wasm-opt `z`, as production); desktop `cargo build --release --features
@@ -1539,14 +1546,18 @@ sleep 8
 export PLOTWEB_PERF_PANES="book=<book>;n=<N>;chars=1200;user=<username>;pass=<password>;out=<out>/run.json"
 #   optional: ;mode=read  ;spell=off  ;tracks=fr  ;width=…;height=…
 #   optional: PLOTWEB_PERF_CSS='<css added after the harness's>'
-dbus-run-session -- kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
+#    KWin gets a config of its own: it writes its virtual output into the one it finds,
+#    and takes that output's remembered size over --width and --height.
+KDE_DEBUG=1 XDG_CONFIG_HOME=<out>/kwin XDG_STATE_HOME=<out>/kwin XDG_CACHE_HOME=<out>/kwin \
+  dbus-run-session -- kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
   --width 1920 --height 1080 --socket p10a-wl --exit-with-session ./app.sh
 ```
 
 where `app.sh` sets `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and
 `XDG_CACHE_HOME` to scratch directories, `PLOTWEB_SERVER=http://127.0.0.1:3000`, and
 runs `./target/release/plotweb-web`. The window closes itself once its JSON is written
-(KWin may then exit with a crash code, 139, which is harmless). The `1fr` desktop rows
+(KWin may then exit with a crash code, 139, which is harmless; `KDE_DEBUG=1` keeps its
+crash dialog off the desktop). The `1fr` desktop rows
 were run on the harness's only grid then, `minmax(0, 1fr)` (now `tracks=fr`), and the
 pixel rows with the CSS in 17.3 over it; `tracks=px`, now the desktop's default, draws the
 same sizes with no CSS. Results are JSON, one file a run. Run
@@ -1600,7 +1611,7 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
 3. **Back state per pane, as it was, not a `Vec<View>` stack.** The page's four Back
    slots (`note_return`, `calendar_return`, `scene_return`, `timeline_back`, plus the
    timeline's scroll) moved onto each pane unchanged. A stack with "skip what another pane
-   shows" (§8.1) comes with the panes that make it matter (P10c).
+   shows" (§8.1) comes with the panes that make it matter (P10c: §19.1 item 8).
 4. **One editor per pane, two chromes.** Each pane makes one `EditorHandle`
    (`spellchecked_editor()`) for its life. `mode` (Scene / Note) picks which chrome is
    drawn around it, the chapter editor's or the note editor's, by one reactive `if` in the
@@ -1634,7 +1645,8 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
 10. **A pane on a tool keeps its editor bound** to the node it last held (as the page did
     before: its editors stayed attached under the manuscript view). P10c, where a node
     left in one pane can be opened in another, has to release a pane's binding when it
-    leaves a node, or `claim_surface` will refuse the other pane (safe, but read-only).
+    leaves a node, or `claim_surface` will refuse the other pane (safe, but read-only). It
+   does, with split panes on: §19.1 item 7.
 11. **The `#editor-main` / `#note-editor-main` ids are kept** beside the new attributes.
     Each pane's editor carries `data-pane` (on the chrome's root), `data-surface`,
     `data-mode` (`scene` / `note`) and `data-doc` (on `.editor-content`), and the page's
@@ -1642,11 +1654,11 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     manuscript's fonts (`open_ms::fonts_root_of`); the chrome's typography follows the
     focused pane. The e2e suite addresses the editors through the ids about 150 times, so
     dropping them is left to P10c, where two panes make them ambiguous (the selectors move
-    to `[data-pane] [data-mode]` then). The scoped rules out-rank `EDITOR_CSS`'s
+    to `[data-pane] [data-mode]` then; P10c kept them instead: §19.1 item 19). The scoped rules out-rank `EDITOR_CSS`'s
     aligned-paragraph `text-indent: 0`, so the pane's block repeats that rule after its own.
 12. **Deleting a node shown in a pane** flushes that pane and moves it to the manuscript
     view (as before). With several panes that could be "focused elsewhere" (another pane
-    shows the manuscript view); P10c needs `Empty` for it (§2.4).
+    shows the manuscript view); P10c needs `Empty` for it (§2.4), and has it: §19.1 item 10.
 13. **The layout record is kept, not applied.** Read as the page opens (repaired), written
     500ms after a change and when the page is hidden or left. Every write reads the stored
     record again first (`panes_store::over`): a record with several panes (a later build,
@@ -1654,7 +1666,7 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
     one this build cannot read is copied to `….unread` first. `localStorage` on the web,
     the device store on the desktop.
 14. **Sync**: no change of who polls. "Only the focused pane's document polls" (§9) is
-    left to P10c, where there is more than one.
+    left to P10c, where there is more than one (§19.1 item 13).
 15. **`close`** exists and is tested on the host (§7.3 rule 4: flush, detach, release,
     drop), but nothing calls it until P10c draws a second pane.
 16. **The perf harness uses the real registry**: its panes attach through
@@ -1726,7 +1738,8 @@ change hook), `pages/book/panes_store.rs` (the record), `pages/book/flush.rs`
       each other can still overwrite one another there, as before: that is what the lock is
       for.
     - **An attach that fails** leaves an editor with no document behind it. The save line
-      says so now (the seed refusal's "Unsaved"), instead of "Saved".
+      says so now (the seed refusal's "Unsaved"; since P10c in words of its own, §19.1
+    item 14), instead of "Saved".
     Tests: `an_editor_takes_*`, `what_is_typed_while_*`, `an_attach_left_*`, `typing_during_an_attach_*`, `typing_into_a_document_replaced_*`,
     `a_superseded_attach_*` and `a_step_whose_pane_moved_on_*` move the pane on at every
     store call of each step; `attach-race.spec.ts` holds one IndexedDB read open in the
@@ -1777,3 +1790,268 @@ lower figures are not claimed as a gain: the two sets were taken on different da
 | Delete of a node a pane shows | `flush_surface` on each such pane, then `set_view(Chapters)` |
 | Role change / structure arriving / right to edit (`reopen`) | `flush_surface`, reload in place |
 | Find's walk to another chapter | `flush_surface` (focused) |
+
+---
+
+## 19. As built (P10c)
+
+Columns and follow mode, behind Settings → This device → **Split panes**, off by default.
+With it off the page is drawn by the code it was drawn by, from one pane, and nothing of
+this section runs. The switch is read as a project opens (`panes_settings.rs`:
+`localStorage["panes/v1/split"]` on the web, the same key in the local store on the
+desktop), so a change takes effect at the next project opened.
+
+**Code.** `pages/book/stage.rs` (where something opens, close, split, focus and the
+keyboard, Back, the stored layout, the drawing, the strip, the messages),
+`pages/book/follow.rs` (follow mode and its badge), `pages/book/views.rs` (the scene, note
+and beta reader views, drawn by both pages), `panes_settings.rs` (the switch);
+`panes_model.rs` gained the widths in pixels, the sheet rule, "beside", Back's target and
+resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `close`.
+
+### 19.1 What differs from the spec, or was chosen where it was silent
+
+1. **With one pane there is no strip** (§4.3), so nothing on the page says it can be split.
+   The ways to a second pane are Shift-click (Ctrl, Cmd) on a row, a card or a tick,
+   Shift+Enter on them, and any chip or link, which opens beside. The switch's own text in
+   Settings says so. The row menu's "Open in new pane" is P10e's (§5.3).
+2. **Tools** (Q4 = beside): with one pane a tool opens in it, as today; with several it
+   opens beside the scene or note, unless the focused pane already shows a tool, whose
+   place it takes. A pane that is **empty** is used before a new one is made.
+3. **"Beside" with no room**: the follow pane, else an empty one, else a new column, else
+   the pane the author was in longest ago (`Layout::beside`, which is what runs). A
+   Shift-click asks for a pane of its own, so it does not go to the follow pane first; an
+   empty pane takes it, itself included. The message says which pane was taken and why:
+   "All three panes are in use, so it opened in *Ines Varga*'s pane." or "There is no room
+   for another pane, so it opened in …".
+4. **Text that cannot be saved is never taken off the screen.** A pane whose editor holds
+   typing that is in no document (its attach failed, or it holds what sync cannot carry)
+   refuses to be closed, replaced, retargeted or sent back, and says so, with "Discard
+   that text" beside the message as the only way to let it go. With the switch off such a
+   pane behaves as before (the text goes with the click; the save line says "Unsaved").
+5. **A note's title and colour are written even when its text cannot be** (not fetched yet,
+   or not in its document): `flush::flush_heading`. Also with the switch off, where such a
+   title used to be dropped.
+6. **A note's pane changes at once**, its title shown from the device's project and its
+   editor shut until the text is in. With the switch off a note still appears when its
+   fetch lands. A title typed in that moment is kept.
+7. **A pane that leaves a node lets go of it** (`surface::let_go`): the session ends, the
+   device store's binding is released, the editor is emptied and shut. Another pane can
+   then open it. A page that opens or closes releases every pane's
+   (`local_store::release_page_surfaces`), or a project opened again would be refused its
+   own documents. This settles §18 item 10.
+8. **Back is a stack per pane** (20 deep), of views with their scroll places. Only what the
+   author opened goes on it: a follow pane's changes, a delete and the stored layout do
+   not. What another pane shows, or what is in the trash, is passed over. With the switch
+   on the in-view back arrows are hidden beside other panes (the strip has the one Back).
+9. **Follow never changes the pane the author is in**, even with the focus there and
+   nothing typed; its turn comes when the focus leaves. The one exception is the moment it
+   is set from the menu. Typing anywhere in the pane (text, title, colour, time, synopsis)
+   pins it, before anything is saved. An empty pane offers the three things it could
+   follow, as well as what was opened lately. When the pane recorded as the source no
+   longer shows a scene, the scene pane the author was in before it is followed
+   (`Layout::follow_source`). Of two follow panes, one takes up what the other has just
+   left; when each wants what the other shows, both keep theirs and point at each other.
+   **When** never turns "excluded & cut" on, which is the author's choice for the whole
+   page: for a scene behind it the badge says "*Cliff* is hidden: “excluded & cut” is
+   off", and the timeline goes to its tick once it is turned on. (The *When* chip itself
+   still turns it on: there the author asked to be shown that scene.)
+10. **Deleted here**, a node leaves an empty pane saying "“Ines” is in the trash." (the
+    manuscript's view if it is the only pane, as before). **Deleted elsewhere**, its pane
+    stays as it is, with "In the trash" in the strip: what is typed in it is still saved
+    with the note, so the pane closes like any other. The project takes no new title or
+    colour for a node in the trash: one typed there is not saved, the save line says "Text
+    saved — the title or colour couldn't be", and it goes with the pane. Also with the
+    switch off, where the line said "Save failed — retry" of text that was saved.
+11. **History's restore** beside other panes leaves the History pane where it is; alone it
+    returns to the manuscript's view as before.
+12. **Find** shows a hit in the pane that has its scene, focuses that pane, and leaves the
+    keyboard in its own field. Replace all replaces through the pane that shows each scene;
+    the others are walked through the pane the author was in, which is then given back its
+    view and its Back stack. A scene that cannot be opened for it is left alone, and its hits stay
+    listed.
+13. **Only the focused pane's text asks the server for news by itself** (§9). The others
+    send what is typed in them, and hear of other devices by the project's own exchange
+    and the minute's sweep; a pane polls again as it is focused.
+14. **A failed attach says "Unsaved — couldn't be opened for saving. Copy your changes
+    and open it again."** (`stall::NOT_OPENED`), instead of borrowing the line for content
+    sync cannot carry. Also with the switch off. Before anything is typed the line says
+    "This device could not open its copy, so this may be an older one. Open it again."
+    (`surface::NOT_READ`), as soon as the attach fails: what is on screen then is the
+    server's text, and what this device held beyond it is not in it.
+15. **While the author types** beside other panes the chrome fades in place and nothing
+    changes size: a collapsing sidebar would move every other pane's prose, and have each
+    pane's text laid out again. Alone, a pane's chrome collapses as today.
+16. **A pane under 720px** lays its view out as a phone does: the note's rail under its
+    text, narrower margins.
+17. **A handle pressed twice** within 400ms makes the columns equal (rinch has no
+    double-click event); the arrow keys move a focused handle by 32px.
+18. **Ctrl+B** toggles the binder only while it is a sheet, and is Bold in the text. With
+    the binder a sheet its "moved to the trash" message is drawn on the page, as the sheet
+    may be closed. Ctrl+Alt+← and → are heard through rinch's `on_app_key` on both targets,
+    which is asked before the focused editor is: the page's own `window` listener never hears
+    an arrow the editor takes. The desktop's listener is asked before the editor's Bold too,
+    and cannot see what has the keyboard, so each editor notes the keys it is offered
+    (`surface::key_in_prose`).
+19. **The ids stay** (`#editor-main`, `#scene-card` and the rest), once per pane that draws
+    them, so every spec of the one-pane page passes as written. Nothing looks one up on the
+    page: the code asks the pane (`PaneState::find`, from the pane's own root), and the
+    specs start from `.pane` (`e2e/tests/panes-helpers.ts`). They should go when the switch
+    does.
+20. **Closing the focused pane gives the keyboard to its neighbour's text**, as Ctrl+Alt+←
+    does, and "Close others" to the text of the pane it keeps: that pane looks focused, so
+    the next key belongs there. Where touch is how the device is
+    worked (`platform::touch_first`) only the pane is focused, as a text would bring up the
+    keyboard on the screen.
+
+### 19.2 Where the columns do not fit (until P10f)
+
+§6's tabs and phone switcher are P10f's. Until then, when the columns do not fit (a window
+under 1000px, three columns under 1244px with the rail, a phone), **only the focused pane is drawn, the
+whole width**. The others stay mounted and hidden, as they are: nothing is flushed, closed
+or dropped by a window getting narrower, and widening it brings them back. The strip gets
+"‹ 2 of 3 ›" to step through them; a row whose node another pane shows brings that pane to
+the front; Split right is hidden, and something opened beside takes over the pane the
+author was in longest ago, saying so. On a phone the binder is the bottom sheet it was.
+
+### 19.3 The stored layout
+
+Applied once, as the project's binder arrives (it is what says which nodes are there);
+until then the page shows one pane. What was opened in that moment (a scene to read while a
+slow project loads; on the desktop, where the layout is read from the store, anything
+clicked at once) is written out and opened again after, as a click would. Panes the author
+has already put side by side win over the stored ones, and text that cannot be saved leaves
+the stored layout for the next time. The panes are filled one after another by the path any
+open takes, and **nothing follows and nothing is written until the last is filled**
+(`BookState::filling`): a follow pane looking at half a layout would take a note that a later
+pane is about to show, leave that pane empty and have it stored so. Each pane starts in the
+manuscript this device last worked in (`plotweb_open_ms/{book}`, §3.4), which is waited for
+(the desktop reads it from the store) rather than taken as the primary and written back.
+They are filled only once the page has settled what the project is opened on
+(`BookState::opened_as`): a fill in the same flush as its arrival was opened again at once,
+a second fetch and attach for every pane at every load.
+Something that is not in the project on this device (feedback on a scene another device made
+a moment ago) opens nothing: no pane is made for it, and the message says so.
+A layout of several panes with the switch **off** is left as it is and not written over;
+it returns when the switch is on again. With it **on**, two tabs of one project each keep
+their own panes, and the last to change writes the record. A layout with stacked panes (a
+later build's) is left alone. A pane whose note is gone is empty and says why; a project
+the account cannot open is never drawn, and its record is not touched.
+
+### 19.4 What was safe only because there was one pane
+
+- **Two attaches at once seeded over the stored copy.** The session's first attach runs the
+  one-time body sweep (`BODY_STORE_VERSION`); a second one that arrived meanwhile was told
+  not to adopt what is stored, seeded a new document from the server's text and stored it in
+  the old one's place, with every edit that one held and the server did not. A page that
+  opens with two panes met it every time it was loaded. With one pane it took two scenes
+  opened quickly, one after the other, while the sweep was still reading: the second one's
+  unsent edit was lost (it is on `main`, until this slice lands). An attach now
+  waits for the sweep (`local_store::body_docs_swept`), and one that ends with a storage
+  error is run again by the next, where it used to leave every later attach of the session
+  seeding.
+- **What a pane needs after the click that made it belonged to what was clicked.** rinch
+  ties an editor's hooks, and on the desktop the answer to a request, to the scope they were
+  made in. The first pane is made with the page; the others from a binder row, a chip or a
+  Split right, all drawn again as soon as what they say changes (a POV, a title, a word
+  count). Their editors went on taking text then with nobody told: never "Unsaved", no
+  sigil menu, a follow pane not pinned, and text that could not be saved was let go with
+  the pane. The hooks are set as the page (`surface::install`, as `BookState::make_pane`
+  did for the signals), and so are a pane's fetches (`load_chapter`, `load_note`,
+  `stage::fill`). What else runs on those paths was gone through: the timers are unowned and ask
+  `state.live()`, and the effects are the page's, or the drawn pane's own.
+- The waiting entry of a bodiless note was dropped when another note opened; it stays while
+  any pane's editor holds its document (`name_still_wanted`).
+- Find's "wait until the chapter is in the editor" and its Replace all, the feedback quote,
+  a history restore and the page-leave flush each took "the" editor; they ask which pane
+  holds the scene now. The quote also scrolled the page's first text and, its highlight
+  over, rejoined the split text of the page's first editor: both are its own pane's now.
+- The binder is rebuilt a moment after a write. A follow pane whose note was trashed here
+  read the card from the old one and opened the note again in the pane its delete had just
+  emptied; a retarget asks the project itself (`stage::still_there`).
+- The page's menus, pickers, card and sigil state, the typography preview and the timeline's
+  own signals are each pane's (`BookState::at`).
+- An effect that writes what it reads is not run again for it (rinch drops that wake-up):
+  harmless with one pane, wrong where one pane's change decides another's. The follow
+  panes' effect goes round until nothing moves, and the layout record is brought into step
+  after the panes' manuscripts are settled, in the same run.
+- A word half composed with an input method went with the keyboard into the next pane's
+  editor, as the engine types for all of them through one field: it could have been
+  committed there, and where the browser does not end it on a press (DevTools' own input;
+  no real input method was tried) that editor took no keys at all. A press in another pane
+  now ends it first, where it was written (`stage::end_composition`; `panes-ime.spec.ts`).
+  The panes' own keys do nothing while a word is being composed. On the desktop rinch drops
+  an unfinished composition when its editor loses the keyboard, as with one pane.
+- Closing a pane, or a page with several, left its surface bound and its document counted as
+  open for good (§18 item 10; 19.1 item 7).
+
+### 19.5 The budget, on the real page
+
+Release builds, this machine, 2026-12-20, the code of b6419f7, as §17.8 runs them (1,200 keys a run at 10 a
+second, 5,000-word scenes, another device typing into the last two panes from N = 3).
+Load averages (1 minute) were 1.2 to 2.7, but 4.0 as the first run began, just after the
+build.
+
+**The book page itself** (`page=real`, new: `perf_panes.rs` signs the app in, turns the
+switch on, stores a layout of N columns, opens the project and types into the first pane),
+desktop, 1920×1080, milliseconds from the key to the frame presented:
+
+| Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
+|---|---|---|---|---|---|---|---|
+| 3 columns, run 1 | 4.1 | **4.9** | 5.6 | 13.0 | 1.3 / 1.6 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 2 | 4.0 | **4.9** | 5.5 | 9.2 | 1.3 / 1.6 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.4 | 4.2 | 4.7 | 10.1 | 1.0 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
+
+Three columns cost 0.7 ms more than one pane does, split between painting and layout: a keystroke measures its own paragraph and nothing
+else's. So §17's condition on Q8 is met (p95 within 16 ms) and **no read views are needed**.
+The text typed and the other device's words were all on the server after each run.
+
+**The harness's own grid**, re-run on this code:
+
+| | N = 1 | N = 3 | N = 6 | N = 9 |
+|---|---|---|---|---|
+| desktop p95 (one run) | 3.6 | 4.3 | 5.0 | 5.9 |
+| desktop `shape_measure_ifc`, p95 | 2 | 2 | 2 | 2 |
+| web p95 (two runs) | 4.0, 3.5 | 4.4, 4.0 | 3.9, 4.5 | 7.9, 5.4 |
+
+P10b's were 3.5 / 3.9–4.5 / 4.5 / 5.0–5.9 on the desktop and 4.5 / 3.6 / 3.7 / 3.8 on the
+web. On the desktop nothing moved. On the web nine panes were slower here, 7.9 and 5.4
+against 3.8, and the two runs differ by as much; all of it is inside the 16 and 25 ms
+budgets.
+
+To run the real page: §17.8's desktop steps with `;page=real` added to
+`PLOTWEB_PERF_PANES` and `n` from 1 to 3. P10d's grid needs its rows adding to
+`perf_panes::real::open_columns`.
+
+### 19.6 Tests
+
+- **Browser**: `panes.spec.ts` (the columns, opening rules, follow, Back, tools, the stored
+  layout, narrow windows, offline and back, two tabs, another tab's sign-in, the switch
+  turned off with unsent text), `panes-follow.spec.ts` (a stored layout put back with follow
+  panes in it, two following at once, Setting and When, a trashed and a restored target),
+  `panes-attach.spec.ts` (panes closed, replaced and retargeted while an attach, or the
+  store's first read, is held open; another project opened meanwhile), `panes-ime.spec.ts`
+  (a word half composed in one pane, then another pane pressed), `panes-hooks.spec.ts` (a
+  pane is heard after the row, chip or button that opened it is drawn again; text that
+  cannot be saved, a note in the trash, the keyboard after a close) and `panes-once.spec.ts`
+  (every path of §8.1 that exists; P10b's, extended). No other existing spec was changed.
+- **Desktop**, by hand through the rinch MCP server, 2026-12-19, debug build against a
+  scratch server, three scenes of 5,600 words: the switch; Shift-click to three panes;
+  typing in each; Ctrl+Alt+← and the keyboard with it; Ctrl+B as Bold in the text and as
+  the binder sheet elsewhere; a handle dragged; follow POV, retargeted by the next scene
+  and by a changed chip, pinned by typing; a pane closed and a pane replaced straight
+  after a keystroke; a tool beside; Back; the app closed and started again, with its
+  columns, widths and text back. All the typing was on the server.
+- **Desktop, again**, 2026-12-20, on b6419f7: Ctrl+Alt+← and → across three panes, each
+  word in its own; Ctrl+B as Bold in the text; the focused pane closed straight after a
+  keystroke (the keystroke kept; the neighbour has the focus, and its text the keyboard
+  once it is clicked or Ctrl+Alt+arrow goes there); the project left, and another opened
+  and typed in, the moment a third pane was opened; the remembered manuscript with no
+  stored layout; and a 600px window with three columns stored (one pane drawn, "2 of 3",
+  typing and stepping on).
+- **Desktop, a third time**, 2026-12-20, on 4bcd552: a scene opened by Shift-click, its
+  status changed (its row drawn again), then typed in: "Unsaved", and on the server; Ctrl+B
+  in it Bold, with the binder a sheet too, which stayed shut; the focused pane closed twice
+  and typed on at once, each time into the neighbour.
+- **Not tried**: a real input method (the composition spec drives Chrome's own events), and
+  Firefox. On the desktop an unfinished composition is dropped when its editor loses the
+  keyboard, which is rinch's rule for every editor.

@@ -72,7 +72,7 @@ web-sys = { version = "0.3", features = [
     "Headers", "Request", "RequestInit", "RequestMode", "RequestCredentials",
     "Response",
     "History", "PopStateEvent",
-    "Navigator", "Clipboard",
+    "Navigator", "Clipboard", "MediaQueryList",
     "WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType",
     "TouchEvent", "TouchList", "Touch",
     "File", "FileList", "FileReader", "Blob", "FormData", "Url", "HtmlAnchorElement",

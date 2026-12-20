@@ -189,11 +189,6 @@ where
     let BookState {
         show_restore_confirm,
         bid_signal,
-        history,
-        history_preview_commit,
-        history_preview_chapters,
-        history_preview_content,
-        history_diff,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -273,8 +268,11 @@ where
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
                         let bid_hist = bid.clone();
+                        // The History the version was chosen in (`BookState::restore_in`).
+                        let in_pane = state.pane(state.restore_in.get()).unwrap_or_else(|| state.focused());
+                        let of_pane = state.at(in_pane);
                         // Onto the manuscript whose versions these are (P9c).
-                        let ms = history.ms.get();
+                        let ms = of_pane.history.ms.get();
                         api::post_keeping_error_body::<_, serde_json::Value>(
                             &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
@@ -344,12 +342,16 @@ where
                                             crate::local_book::pull_soon(&bid_rest);
                                         }
                                         // Refresh history
-                                        history.reload(&bid_hist, ms.clone());
-                                        history_preview_commit.set(None);
-                                        history_preview_chapters.set(Vec::new());
-                                        history_preview_content.set(None);
-                                        history_diff.set(None);
-                                        super::surface::set_view(state, store, state.focused(), BookPane::Chapters);
+                                        of_pane.history.reload(&bid_hist, ms.clone());
+                                        of_pane.history_preview_commit.set(None);
+                                        of_pane.history_preview_chapters.set(Vec::new());
+                                        of_pane.history_preview_content.set(None);
+                                        of_pane.history_diff.set(None);
+                                        // The manuscript's view, as it reads now. Beside other
+                                        // panes the list stays: it shows the restore itself.
+                                        if state.layout.with(|l| l.pane_count()) == 1 {
+                                            super::surface::set_view(state, store, state.focused(), BookPane::Chapters);
+                                        }
                                     });
                                 });
                             },
