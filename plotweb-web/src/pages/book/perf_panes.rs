@@ -7,7 +7,8 @@
 //! plugins, placeholder), mounted inside the chapter editor's `.editor-scroll >
 //! .editor-content` with its CSS and typography, and attached to **its own** stored body
 //! through `local_store`'s real attach (adopt or seed, compaction, an `OutboundSink`
-//! storing every keystroke, sync registration: `local_store::perf_surfaces`). Sync runs
+//! storing every keystroke, sync registration: since P10b the real surface registry, one
+//! surface per pane, `local_store::attach_chapter_doc`). Sync runs
 //! as it does for an open body (first exchange, 1.5s nudge after an edit, 20s poll; the
 //! project document syncs too), and each pane does what the chapter editor's `on_change`
 //! does: dirty flag, "unsaved", the stall check, the 3s autosave debounce that recounts
@@ -237,6 +238,12 @@ struct Pane {
     timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// The read view's element, once drawn.
     read_el: Signal<Option<NodeHandle>>,
+}
+
+/// Pane `index`'s surface in the device store's registry: ids no book page's pane gets
+/// (those count up from 1), so the harness's surfaces are its own.
+fn surface_of(pane: &Pane) -> crate::local_store::SurfaceId {
+    1000 + pane.index as crate::local_store::SurfaceId
 }
 
 impl PartialEq for Pane {
@@ -484,7 +491,7 @@ fn switch(panes: &Rc<Vec<Pane>>, live: Signal<usize>, k: usize, store: AppStore,
 fn schedule_autosave(pane: &Pane, store: AppStore, book_id: &str) {
     pane.dirty.set(true);
     pane.save_status.set("unsaved");
-    super::stall::veto_if_stalled(BodyKind::Chapter, &pane.handle, book_id, pane.save_status);
+    super::stall::veto_if_stalled(surface_of(pane), &pane.handle, book_id, pane.save_status);
     if let Some(h) = pane.timer.get() {
         rinch_core::clear_timeout(h);
     }
@@ -503,7 +510,7 @@ fn save(pane: &Pane, store: AppStore, book_id: &str) {
         super::panes::chapters::record_chapter_word_count(store, book_id, &ch.id, words);
     }
     pane.dirty.set(false);
-    if super::stall::veto_if_stalled(BodyKind::Chapter, &pane.handle, book_id, pane.save_status) {
+    if super::stall::veto_if_stalled(surface_of(pane), &pane.handle, book_id, pane.save_status) {
         pane.dirty.set(true);
         return;
     }
@@ -590,7 +597,7 @@ fn when_structure_open(
         let bid = bid.clone();
         crate::api::get::<Chapter>(&format!("/api/books/{bid}/chapters/{}", ch.id), move |full| {
             let seed = full.map(|c| c.content).unwrap_or_default();
-            crate::local_store::perf_surfaces::attach(p.handle.clone(), bid, doc, seed);
+            crate::local_store::attach_chapter_doc(surface_of(&p), p.handle.clone(), bid, doc, seed);
         });
     }
     wait_ready(docs, started, cfg.read_views, panes, 0);
@@ -599,7 +606,7 @@ fn when_structure_open(
 /// Ready: every pane attached and sharing the server's history (its first exchange done).
 fn wait_ready(docs: Rc<RefCell<Vec<String>>>, started: f64, read_views: bool, panes: Rc<Vec<Pane>>, tries: u32) {
     let all = docs.borrow().clone();
-    if !all.iter().all(|d| crate::local_store::perf_surfaces::attached(d)) {
+    if !all.iter().all(|d| crate::local_store::body_is_open(d)) {
         if tries < 1200 {
             later(50, move || wait_ready(docs, started, read_views, panes, tries + 1));
         }

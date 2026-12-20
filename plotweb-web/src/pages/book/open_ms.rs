@@ -110,17 +110,27 @@ pub(in crate::pages::book) fn all_fonts(store: AppStore) -> Vec<plotweb_common::
 /// The manuscript the open scene is in, else the open manuscript: where "Set the levels"
 /// takes the author (the stack that scene's role came from).
 pub(in crate::pages::book) fn of_active(state: BookState, store: AppStore) -> Option<String> {
-    let BookPane::Editor(id) = state.active_pane.get() else { return current(state, store) };
+    let Some(id) = state.focused().scene() else { return current(state, store) };
     store
         .binder
         .with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(&id).cloned()))
         .or_else(|| current(state, store))
 }
 
-/// The manuscript whose typography the page shows (§5.2): the one the open scene is in,
-/// the primary's for a note, else the open manuscript.
+/// The manuscript whose typography the focused pane shows (§5.2): the one the open scene
+/// is in, the primary's for a note, else the open manuscript. The page's own chrome
+/// (binder, tools) follows it.
 pub(in crate::pages::book) fn fonts_root(state: BookState, store: AppStore) -> Option<String> {
-    match state.active_pane.get() {
+    fonts_root_of(state, store, state.focused())
+}
+
+/// The manuscript whose typography `pane` shows (§5.2; P10b: per pane).
+pub(in crate::pages::book) fn fonts_root_of(
+    state: BookState,
+    store: AppStore,
+    pane: super::state::PaneState,
+) -> Option<String> {
+    match pane.view.get() {
         BookPane::Editor(id) => store
             .binder
             .with(|b| b.as_ref().and_then(|v| v.manuscript_of.get(&id).cloned()))

@@ -110,7 +110,8 @@ fn start(state: BookState, store: AppStore) {
     if state.dup_phase.get() != DupPhase::Asking {
         return;
     }
-    super::flush::flush_pending_edits(state, store);
+    // A copy of the whole manuscript: every pane is written out first (§7.4).
+    super::flush::flush_all(state, store);
     state.dup_error.set(None);
     state.dup_phase.set(DupPhase::Sending);
     wait(state, store, root, 0);

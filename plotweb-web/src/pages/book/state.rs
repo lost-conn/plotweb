@@ -18,7 +18,7 @@ use rinch_core::Signal;
 
 use crate::rinch_backend::EditorHandle;
 
-use super::BookPane;
+pub(super) use super::surface::PaneState;
 
 /// The open spellcheck suggestion menu: what was right-clicked, what to offer, and
 /// where to draw it.
@@ -76,40 +76,16 @@ pub(super) const CONTAINER_PLACEHOLDER: &str =
 
 #[derive(Clone, Copy)]
 pub(super) struct BookState {
-    // ── Book / chapter editor state ─────────────────────────────
-    pub active_pane: Signal<BookPane>,
-    pub chapter_title: Signal<String>,
-    pub save_status: Signal<&'static str>,
-    pub editor_word_count: Signal<u64>,
-    /// The chapter id whose content is currently loaded in the editor model. `None`
-    /// during the fetch window of a chapter switch — save-on-leave / autosave only
-    /// persist when this matches the target chapter, so a not-yet-loaded editor
-    /// (still holding the previous chapter) can't overwrite the wrong chapter.
-    pub loaded_chapter_id: Signal<Option<String>>,
-    /// Has this surface been edited since the document was loaded?
-    ///
-    /// Save-on-leave used to fire unconditionally, so merely opening a chapter or note
-    /// and navigating away rewrote it with whatever the editor happened to hold. That is
-    /// harmless while the editor holds what is stored, and destroys the stored copy the
-    /// moment it doesn't — a divergent canonical copy, a failed load, the chapter
-    /// crosstalk bug. A note lost a paragraph in production exactly this way: it was
-    /// opened, showed the (blank) canonical copy of a diverged document, and the walk
-    /// away wrote that blank over git.
-    ///
-    /// Set where a save is *requested* (every path that means "something changed" goes
-    /// through the schedulers), cleared when a document loads and after a save lands.
-    pub chapter_dirty: Signal<bool>,
-    pub note_dirty: Signal<bool>,
-    /// The note id whose content is currently loaded in the note editor model — the
-    /// note-side twin of `loaded_chapter_id`, and needed for the same reason: one
-    /// editor model is reused for every note, so save-on-leave must confirm the model
-    /// holds the note it is about to write before writing it. Set by both note-open
-    /// paths (`panes::notes`' card click and `panes::note_editor::open_note_by_id`),
-    /// and cleared the moment a load is started so a flush landing mid-switch can't
-    /// write the outgoing note's text under the incoming note's id.
-    pub loaded_note_id: Signal<Option<String>>,
-    pub auto_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
-
+    // ── The panes (phase P, P10b; `docs/phase-p10-panes.md` §2, §7.1) ─
+    /// This device's layout of the project: which pane shows what, and which has the
+    /// focus. What each pane holds besides (its editor, its Back) is in [`Self::panes`].
+    pub layout: Signal<crate::panes_model::Layout>,
+    /// One [`PaneState`] per pane of the layout (one, while P10b draws one).
+    pub panes: Signal<Vec<PaneState>>,
+    /// Whether the layout may be written over this device's stored record
+    /// (`panes_store`), and its pending write.
+    pub layout_writes: Signal<super::panes_store::Writes>,
+    pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// True while the author is actively typing in the chapter editor — sidebar,
     /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
     /// desktop, the sidebar, chrome rows and feedback rail also collapse to zero
@@ -123,17 +99,12 @@ pub(super) struct BookState {
     /// stays collapsed for as long as the author keeps looking at the page.
     pub editor_writing: Signal<bool>,
 
-    /// Model-first prose editors (rinch-editor-view), one per prose surface. Stored in
-    /// Signals so the (Copy) save/switch closures can grab a clone via `.get()`.
-    pub chapter_handle: Signal<EditorHandle>,
-    pub note_handle: Signal<EditorHandle>,
-
     /// The spellcheck suggestion menu, when one is open. See [`SpellMenu`].
     pub spell_menu: Signal<Option<SpellMenu>>,
 
     // ── Find and replace (see `panes::find`) ─────────────────────
     /// Whether the find panel is on screen. It is a floating overlay rather than
-    /// a pane, so this — not `active_pane` — is what mounts it.
+    /// a pane, so this — not what a pane shows — is what mounts it.
     pub find_open: Signal<bool>,
     pub find_query: Signal<String>,
     pub find_replace: Signal<String>,
@@ -186,11 +157,6 @@ pub(super) struct BookState {
     /// The server did not send the notes (the list says so rather than "No notes").
     pub notes_failed: Signal<bool>,
 
-    /// The inline chapter title's save timer.
-    pub chapter_title_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
-    /// What was typed there and is not written yet (`flush::flush_chapter_title`).
-    pub chapter_title_edit: Signal<Option<super::flush::TitleEdit>>,
-
     // ── Typography state ─────────────────────────────────────────
     pub font_settings: Signal<FontSettings>,
     /// What the last typography save came to (`panes::calendar::status_text`).
@@ -198,6 +164,9 @@ pub(super) struct BookState {
     /// The manuscript the Typography pane was opened for (P9c): every change in it is
     /// written there, never to whichever is open by then (`None`: no binder).
     pub typography_of: Signal<Option<String>>,
+    /// The manuscript the History pane lists (`None`: the book's, or no binder). Set by
+    /// whatever opens it, before it is shown: it is part of what the pane shows (§2.2).
+    pub history_of: Signal<Option<String>>,
     /// Which font slot's dropdown is currently open ("" = none). Shared across the
     /// six pickers so only one is open at a time.
     pub open_slot: Signal<&'static str>,
@@ -253,15 +222,6 @@ pub(super) struct BookState {
     pub export_error: Signal<Option<String>>,
 
     // ── Notes state ───────────────────────────────────────────────
-    pub note_save_status: Signal<&'static str>,
-    pub note_save_timer_id: Signal<Option<rinch_core::TimeoutHandle>>,
-    pub note_editor_title: Signal<String>,
-    pub note_editor_color: Signal<Option<String>>,
-    /// The title and colour the open note was given when it was loaded or last saved. A
-    /// save writes each only if the author has changed it since: what the fields hold
-    /// otherwise may be older than the note (it was renamed in the binder, or on another
-    /// device), and writing it would put the old title back.
-    pub note_heading_saved: Signal<(String, Option<String>)>,
     /// The sigil token the caret is sitting at the end of, and where the caret is, so
     /// the completion menu can hang off it. `None` closes the menu — which is also what
     /// typing a space does, since the token ends there.
@@ -292,12 +252,6 @@ pub(super) struct BookState {
     pub calendar_status: Signal<Option<String>>,
     /// The span rule's save state, beside the calendar's.
     pub span_rule_status: Signal<Option<String>>,
-    /// Where the calendar screen's back arrow goes: the note it was opened from, or the
-    /// timeline.
-    pub calendar_return: Signal<BookPane>,
-    /// Where the note editor's back arrow goes: the timeline if the note was opened from
-    /// there, else the manuscript.
-    pub note_return: Signal<BookPane>,
     /// The scene card's state (P8b): the synopsis being typed, the open picker, the
     /// phone's sheet, where Back returns to.
     pub card: super::scene_card::CardState,
@@ -326,15 +280,6 @@ pub(super) struct BookState {
     pub timeline_lanes: Signal<bool>,
     /// The Manuscripts zone's "Show excluded and cut" (P8c, §3.3): off by default.
     pub timeline_unread: Signal<bool>,
-    /// The timeline was opened from a scene's *When* chip: that scene and the chapter
-    /// editor's scroll place, for the timeline's "Back to …" (P8c).
-    pub timeline_back: Signal<Option<(String, f64)>>,
-    /// A scene opened from the timeline or a note's rail (P8c): the scene, and where the
-    /// chapter editor's back arrow returns while that scene is the one shown.
-    pub scene_return: Signal<Option<(String, BookPane)>>,
-    /// The timeline's place when a tick opened a scene (its page's scroll, and the
-    /// drawing's sideways scroll), restored by Back.
-    pub timeline_scroll: Signal<Option<(f64, f64)>>,
     /// The ribbon bar being dragged by its handle, to nest it or take it out.
     pub ribbon_dragging: Signal<Option<String>>,
     /// What that drag is over: `Some(Some(id))` a bar, `Some(None)` the empty ribbon.
@@ -421,11 +366,23 @@ pub(super) struct BookState {
 }
 
 impl BookState {
-    /// Show `title` and `color` as the open note's, as it holds them now.
-    pub fn show_note_heading(&self, title: String, color: Option<String>) {
-        self.note_editor_title.set(title.clone());
-        self.note_editor_color.set(color.clone());
-        self.note_heading_saved.set((title, color));
+    /// The focused pane: what the tools, Find, the open manuscript and the keyboard
+    /// shortcuts act on (§3.1, §3.4). While P10b draws one pane, the only one.
+    pub fn focused(&self) -> PaneState {
+        let focus = self.layout.with(|l| l.focus);
+        self.panes.with(|panes| {
+            panes.iter().find(|p| p.id == focus).or_else(|| panes.first()).copied().expect("a page has a pane")
+        })
+    }
+
+    /// Pane `id`, while it exists (a closed pane's id is never given again).
+    pub fn pane(&self, id: crate::panes_model::PaneId) -> Option<PaneState> {
+        self.panes.with(|panes| panes.iter().find(|p| p.id == id).copied())
+    }
+
+    /// Every pane, in no particular order.
+    pub fn all_panes(&self) -> Vec<PaneState> {
+        self.panes.get()
     }
 
     /// Whether this opening of the book page is still the one on screen. Asked first by
@@ -438,31 +395,25 @@ impl BookState {
     /// * `open_page` catches a *remount of this same page*: opening another book. It
     ///   cannot catch navigation *away*, because leaving for the reader or the dashboard
     ///   opens no book.
-    /// * `is_alive` catches *scope disposal*, exactly that case. `active_pane` is the
-    ///   canary: every signal here belongs to the same scope, so if it is gone they all
-    ///   are.
+    /// * `is_alive` catches *scope disposal*, exactly that case. `layout` is the
+    ///   canary: every signal here, the panes' included, belongs to the same scope, so if
+    ///   it is gone they all are.
     pub fn live(&self) -> bool {
-        crate::open_page::is_current(self.page) && self.active_pane.is_alive()
+        crate::open_page::is_current(self.page) && self.layout.is_alive()
     }
 
     /// The state of `book_id`'s page, opened as `page` ([`crate::open_page::begin`]).
     pub fn new(book_id: &str, page: u64) -> Self {
         Self {
             page,
-            active_pane: Signal::new(BookPane::Chapters),
-            chapter_title: Signal::new(String::new()),
-            save_status: Signal::new("saved"),
-            editor_word_count: Signal::new(0),
-            loaded_chapter_id: Signal::new(None),
-            chapter_dirty: Signal::new(false),
-            note_dirty: Signal::new(false),
-            loaded_note_id: Signal::new(None),
-            auto_save_timer_id: Signal::new(None),
+            // One pane, showing the manuscript view: today's page (§2.4). The layout this
+            // device kept is read once the page is built (`panes_store::restore`).
+            layout: Signal::new(crate::panes_model::Layout::single(crate::panes_model::View::Manuscript(None))),
+            panes: Signal::new(vec![PaneState::new(1)]),
+            layout_writes: Signal::new(super::panes_store::Writes::NotRead),
+            layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),
-
-            chapter_handle: Signal::new(spellchecked_editor()),
-            note_handle: Signal::new(spellchecked_editor()),
 
             spell_menu: Signal::new(None),
 
@@ -488,12 +439,11 @@ impl BookState {
             load_slow: Signal::new(false),
             notes_failed: Signal::new(false),
 
-            chapter_title_save_timer_id: Signal::new(None),
-            chapter_title_edit: Signal::new(None),
 
             font_settings: Signal::new(FontSettings::default()),
             font_status: Signal::new(None),
             typography_of: Signal::new(None),
+            history_of: Signal::new(None),
             open_slot: Signal::new(""),
 
             beta_links: Signal::new(Vec::new()),
@@ -533,11 +483,6 @@ impl BookState {
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
 
-            note_save_status: Signal::new("saved"),
-            note_save_timer_id: Signal::new(None),
-            note_editor_title: Signal::new(String::new()),
-            note_editor_color: Signal::new(None),
-            note_heading_saved: Signal::new((String::new(), None)),
             sigil_active: Signal::new(None),
             sigil_caret: Signal::new(None),
             sigil_rows: Signal::new(Vec::new()),
@@ -551,8 +496,6 @@ impl BookState {
             calendar_row_ids: Signal::new(Vec::new()),
             calendar_status: Signal::new(None),
             span_rule_status: Signal::new(None),
-            calendar_return: Signal::new(BookPane::Timeline),
-            note_return: Signal::new(BookPane::Chapters),
             card: super::scene_card::CardState::new(),
             notes_filter: Signal::new(super::notes_filter::Filter::default()),
             notes_selected: Signal::new(None),
@@ -562,9 +505,6 @@ impl BookState {
             timeline_ribbon: Signal::new(true),
             timeline_lanes: Signal::new(true),
             timeline_unread: Signal::new(false),
-            timeline_back: Signal::new(None),
-            scene_return: Signal::new(None),
-            timeline_scroll: Signal::new(None),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
             ribbon_refusal: Signal::new(None),

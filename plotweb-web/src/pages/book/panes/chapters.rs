@@ -12,7 +12,8 @@ use crate::api;
 use crate::pages::editor_utils;
 use crate::store::AppStore;
 
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
+use super::super::surface;
 use super::super::BookPane;
 #[cfg(target_arch = "wasm32")]
 use super::editor::scroll_to_text_in_editor;
@@ -89,73 +90,81 @@ pub(in crate::pages::book) fn abbreviate_word_count(count: u64) -> String {
     }
 }
 
-/// Switch to editing a chapter. Saves the current one if it was edited, clears timers,
-/// loads the new one.
-pub(in crate::pages::book) fn do_switch_chapter(state: BookState, store: AppStore, new_chapter_id: &str) {
-    do_switch_chapter_inner(state, store, new_chapter_id, None);
+/// Open a section in `pane`'s editor, in scene mode (§3.2's click). Saves what the pane
+/// showed if it was edited, clears its timers, loads the new one.
+///
+/// Nothing is shown twice (§8): a section another pane shows is focused there, and one
+/// this pane already holds is left as it is (no reload, no flush).
+pub(in crate::pages::book) fn do_switch_chapter(state: BookState, store: AppStore, pane: PaneState, new_chapter_id: &str) {
+    do_switch_chapter_inner(state, store, pane, new_chapter_id, None);
 }
 
 pub(in crate::pages::book) fn do_switch_chapter_inner(
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     new_chapter_id: &str,
     pending_scroll: Option<Signal<Option<(String, String)>>>,
 ) {
-    let BookState {
-        active_pane,
-        auto_save_timer_id,
-        chapter_title_save_timer_id,
-        save_status,
-        editor_word_count,
-        loaded_chapter_id,
-        chapter_dirty,
-        chapter_handle,
-        chapter_title,
-        ..
-    } = state;
-    let bid = state.bid_signal.get();
+    let view = crate::panes_model::View::Node(new_chapter_id.to_string());
+    if let Some(other) = surface::shown_elsewhere(state, pane, &view) {
+        surface::focus(state, other);
+        if let Some(other) = state.pane(other) {
+            scroll_when_held(other, new_chapter_id, pending_scroll);
+        }
+        return;
+    }
+    if surface::holds(pane, new_chapter_id, surface::Mode::Scene) {
+        // Still the author's latest open in this pane: a note on its way to it is late.
+        pane.begin_request();
+        surface::focus(state, pane.id);
+        scroll_when_held(pane, new_chapter_id, pending_scroll);
+        store.sidebar_open.set(false);
+        return;
+    }
     // A scene opened from anywhere makes its manuscript the open one (P9c, §5.1).
     super::super::open_ms::follow(state, store, new_chapter_id);
-    // Clear any pending auto-save timer
-    if let Some(h) = auto_save_timer_id.get() {
-        rinch_core::clear_timeout(h);
-        auto_save_timer_id.set(None);
+    // Write out what the pane shows (`set_view` does, before the view moves: the scene or
+    // note being left, if edited, and a title still waiting), then show this one.
+    surface::set_view(state, store, pane, BookPane::Editor(new_chapter_id.to_string()));
+    load_chapter(state, store, pane, new_chapter_id, pending_scroll);
+}
+
+/// A feedback item's quote, scrolled to in `pane`, which already holds `chapter_id`.
+fn scroll_when_held(pane: PaneState, chapter_id: &str, pending_scroll: Option<Signal<Option<(String, String)>>>) {
+    if pane.loaded.get().as_deref() != Some(chapter_id) {
+        return;
     }
-
-    // A title edited just before switching is still waiting for its save.
-    super::super::flush::flush_chapter_title(state, store);
-
-    // Save the chapter we're leaving — but ONLY if its content is the one currently
-    // loaded in the editor model. While a switch is still loading (loaded_chapter_id
-    // != the pane's chapter), the model holds the *previous* chapter's content;
-    // reading it here and writing it to `current_id` would overwrite that chapter
-    // with another chapter's content (the chapter-overwrite bug when switching
-    // quickly between chapters).
-    let leaving_id = match active_pane.get() {
-        // ...and only if it was actually edited. Without that, leaving a chapter you
-        // merely looked at rewrites it with whatever the editor was handed — which is
-        // how a divergent or mis-loaded document overwrites the stored one.
-        BookPane::Editor(id)
-            if loaded_chapter_id.get().as_deref() == Some(id.as_str()) && chapter_dirty.get() =>
-        {
-            Some(id)
+    if let Some(scroll_signal) = pending_scroll
+        && let Some((selected_text, context_block)) = scroll_signal.get()
+    {
+        scroll_signal.set(None);
+        let _ = (&selected_text, &context_block);
+        crate::web_only! {
+            scroll_to_text_in_editor(pane.id, &selected_text, &context_block);
         }
-        _ => None,
-    };
-    if let Some(current_id) = leaving_id {
-        // Every edit is already in the body's own document, which sync carries; leaving
-        // settles the count (the debounced one may not have fired for the last edits).
-        record_chapter_word_count(
-            store,
-            &bid,
-            &current_id,
-            editor_utils::editor_word_count(&chapter_handle.get()),
-        );
-        chapter_dirty.set(false);
     }
+}
 
-    // Switch pane. The title field follows at once: until the fetch below lands it would
-    // hold the title of the chapter being left, and typing in it would save that.
+/// Load section `new_cid` into `pane`'s editor, which shows it already
+/// ([`surface::set_view`] ran, or it is opened again: [`surface::reopen`]).
+pub(in crate::pages::book) fn load_chapter(
+    state: BookState,
+    store: AppStore,
+    pane: PaneState,
+    new_chapter_id: &str,
+    pending_scroll: Option<Signal<Option<(String, String)>>>,
+) {
+    let bid = state.bid_signal.get();
+    // Clear any pending auto-save timer (the leave wrote it).
+    if let Some(h) = pane.timer.get() {
+        rinch_core::clear_timeout(h);
+        pane.timer.set(None);
+    }
+    let request = pane.begin_request();
+
+    // The title field follows at once: until the fetch below lands it would hold the
+    // title of the chapter being left, and typing in it would save that.
     let new_cid = new_chapter_id.to_string();
     let device_title = {
         let (bid, cid) = (bid.clone(), new_cid.clone());
@@ -164,14 +173,14 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
                 .or_else(|| store.chapters.with(|cs| cs.iter().find(|c| c.id == cid).map(|c| c.title.clone())))
         }
     };
-    chapter_title.set(device_title().unwrap_or_default());
-    active_pane.set(BookPane::Editor(new_cid.clone()));
-    save_status.set("saved");
+    pane.title.set(device_title().unwrap_or_default());
+    pane.save_status.set("saved");
     store.sidebar_open.set(false);
 
     // Mark the editor as not-yet-loaded for the new chapter so a save can't fire
-    // against `new_cid` while the model still holds the previous chapter.
-    loaded_chapter_id.set(None);
+    // against `new_cid` while the model still holds the previous chapter (or note: the
+    // pane has one editor for both).
+    pane.loaded.set(None);
     api::get::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
         move |result| {
@@ -199,34 +208,38 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
         }
         if let Ok(chapter) = result {
             // Bail if the user switched away while this fetch was in flight, so a
-            // slow stale response can't clobber the now-current chapter's editor.
-            if active_pane.get() != BookPane::Editor(new_cid.clone()) {
+            // slow stale response can't clobber the now-current chapter's editor. The
+            // pane must still show it, and this must still be the pane's latest open
+            // (§7.3 rule 2).
+            if !surface::still_shows(pane, &new_cid, surface::Mode::Scene) || !pane.is_request(request) {
                 return;
             }
             // This device's copy of the book is the truth for titles: the server may not
             // have heard of a rename made here yet. And if the author is already typing
             // a new one, that stays.
-            if chapter_title_save_timer_id.get().is_none() {
-                chapter_title.set(device_title().unwrap_or_else(|| chapter.title.clone()));
+            if pane.title_timer.get().is_none() {
+                pane.title.set(device_title().unwrap_or_else(|| chapter.title.clone()));
             }
-            editor_word_count.set(chapter.word_count);
+            pane.word_count.set(chapter.word_count);
 
             // Load into the editor model (synchronous). Legacy-tolerant: DocNode JSON
             // if it parses, else the legacy Markdown → HTML path.
-            let handle = chapter_handle.get();
+            let handle = pane.handle.get();
             editor_utils::load_chapter_content(&handle, &chapter.content);
             handle.set_dark_mode(store.dark_mode.get());
 
             // The model now reflects the current chapter — save-on-leave / autosave
             // may safely persist it.
-            loaded_chapter_id.set(Some(new_cid.clone()));
+            pane.loaded.set(Some(new_cid.clone()));
+            pane.scene_loaded.set(Some(new_cid.clone()));
             // What a rescued copy is compared against (see `store.open_body`).
-            store.open_body.set(Some((
+            surface::note_open_body(
+                store,
                 crate::local_project::body_name(&bid, &new_cid, crate::local_store::BodyKind::Chapter),
                 chapter.content.clone(),
-            )));
+            );
             // Freshly loaded: nothing to save until the author changes something.
-            chapter_dirty.set(false);
+            pane.dirty.set(false);
 
             // Local-first (Phase 2 · Slice 1 · deliverable 1): back this chapter body
             // with a durable document in rinch-storage.
@@ -234,6 +247,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             // the just-loaded REST content seeds a fresh host doc. Every subsequent
             // keystroke's change delta is persisted locally.
             crate::local_store::attach_chapter(
+                pane.id,
                 handle.clone(),
                 bid.clone(),
                 new_cid.clone(),
@@ -241,7 +255,7 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
             );
 
             // Execute pending feedback scroll if any (walks the editor's rendered
-            // text nodes under #editor-main). Delay a tick to let the view settle.
+            // text nodes in this pane's editor). Delay a tick to let the view settle.
             if let Some(scroll_signal) = pending_scroll {
                 if let Some((selected_text, context_block)) = scroll_signal.get() {
                     // Clearing the pending scroll is target-independent.
@@ -250,8 +264,9 @@ pub(in crate::pages::book) fn do_switch_chapter_inner(
                     // rendered text nodes, so the scroll itself can't run natively.
                     let _ = (&selected_text, &context_block);
                     crate::web_only! {
+                        let surface_id = pane.id;
                         let closure2 = wasm_bindgen::closure::Closure::once(move || {
-                            scroll_to_text_in_editor(&selected_text, &context_block);
+                            scroll_to_text_in_editor(surface_id, &selected_text, &context_block);
                         });
                         if let Some(w) = crate::platform::window() {
                             w.set_timeout_with_callback_and_timeout_and_arguments_0(

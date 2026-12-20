@@ -18,8 +18,10 @@
 //! node writes nothing. The card is drawn only for a book with its binder on
 //! (`state.read_only` is false); a book that can only be read here shows none.
 //!
-//! Built as its own component, handed the open node only through `active_pane`, so the
-//! merged editor planned after P7 can take it over.
+//! Built as its own component, handed the open node only through what the focused pane
+//! shows, so the merged editor can take it over. Since P10b (`docs/phase-p10-panes.md`)
+//! each pane has one editor surface in scene or note mode; the card's state stays one per
+//! page and acts on the focused pane (one pane is drawn until P10c).
 
 use std::cell::RefCell;
 
@@ -99,7 +101,7 @@ fn bid(state: BookState) -> String {
 
 /// The node the chapter editor shows, if it has a card here (a binder book only).
 fn open_id(state: BookState) -> Option<String> {
-    match state.active_pane.get() {
+    match state.focused().view.get() {
         BookPane::Editor(id) if !state.read_only.get() => Some(id),
         _ => None,
     }
@@ -246,7 +248,7 @@ fn keep_text(state: BookState, store: AppStore, id: &str, text: &str) {
     }
 }
 
-/// Every exit from the editor (`flush::flush_pending_edits`), a blur and Enter: save the
+/// Every exit from the editor (`flush::flush_surface`), a blur and Enter: save the
 /// synopsis being typed and close the field.
 pub(super) fn flush_synopsis(state: BookState, store: AppStore) {
     if state.card.synopsis.get().is_none() {
@@ -321,7 +323,7 @@ fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
     state.card.sheet.set(false);
     state.card.picker.set(None);
     state.card.back.set(Some((scene.to_string(), top)));
-    state.note_return.set(BookPane::Editor(scene.to_string()));
+    state.focused().note_return.set(BookPane::Editor(scene.to_string()));
     super::panes::note_editor::open_note_by_id(state, store, note.to_string());
 }
 
@@ -329,18 +331,20 @@ fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
 /// again at the scroll place it was left at (reopened first if the editor has since
 /// loaded something else).
 pub(super) fn go_back(state: BookState, store: AppStore) {
-    let to = state.note_return.get();
+    let pane = state.focused();
+    let to = pane.note_return.get();
     let back = state.card.back.get();
     state.card.back.set(None);
     match (to, back) {
         (BookPane::Editor(scene), Some((left, top))) if left == scene => {
-            state.note_return.set(BookPane::Chapters);
+            pane.note_return.set(BookPane::Chapters);
             return_to_scene(state, store, &scene, top);
         }
-        (BookPane::Editor(scene), None) if state.loaded_chapter_id.get().as_deref() != Some(scene.as_str()) => {
-            super::panes::chapters::do_switch_chapter(state, store, &scene);
+        // `show_in` opens a scene the pane's editor no longer holds (it held the note
+        // since: one editor per pane, P10b), and only shows anything else.
+        (to, _) => {
+            super::surface::show_in(state, store, pane, to);
         }
-        (to, _) => state.active_pane.set(to),
     }
 }
 
@@ -348,24 +352,47 @@ pub(super) fn go_back(state: BookState, store: AppStore) {
 /// since loaded something else): Back from a chip's note, and the timeline's "Back to …"
 /// (P8c).
 pub(super) fn return_to_scene(state: BookState, store: AppStore, scene: &str, top: f64) {
-    if state.loaded_chapter_id.get().as_deref() == Some(scene) {
+    let pane = state.focused();
+    if pane.loaded.get().as_deref() == Some(scene) && pane.mode.get() == super::surface::Mode::Scene {
         super::open_ms::follow(state, store, scene);
-        state.active_pane.set(BookPane::Editor(scene.to_string()));
+        super::surface::set_view(state, store, pane, BookPane::Editor(scene.to_string()));
     } else {
-        super::panes::chapters::do_switch_chapter(state, store, scene);
+        // The pane's one editor held the note since (P10b): the scene is opened again.
+        super::panes::chapters::do_switch_chapter(state, store, pane, scene);
     }
-    // Twice: once laid out, and again once a reopened chapter has its text.
-    for delay in [0, 250] {
-        rinch_core::reactive::unowned(|| {
-            rinch_core::set_timeout(delay, move || {
-                if state.live()
-                    && let Some(s) = editor_scroller()
-                {
-                    s.set_scroll_top(top);
-                }
-            })
-        });
-    }
+    // Once laid out, and again once a reopened chapter has its text (checked until it
+    // has: the scene may have to be fetched again).
+    scroll_once_loaded(state, pane, scene.to_string(), top, 0);
+}
+
+/// Put the scene's scroll place back: now, and again once `pane` holds `scene` (tried for
+/// about two seconds).
+fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: String, top: f64, attempt: u32) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(if attempt == 0 { 0 } else { 50 }, move || {
+            if !state.live() {
+                return;
+            }
+            if let Some(s) = editor_scroller() {
+                s.set_scroll_top(top);
+            }
+            let loaded = pane.loaded.get().as_deref() == Some(scene.as_str());
+            if loaded {
+                // Once more after the text is laid out.
+                rinch_core::reactive::unowned(|| {
+                    rinch_core::set_timeout(100, move || {
+                        if state.live()
+                            && let Some(s) = editor_scroller()
+                        {
+                            s.set_scroll_top(top);
+                        }
+                    })
+                });
+            } else if attempt < 40 {
+                scroll_once_loaded(state, pane, scene, top, attempt + 1);
+            }
+        })
+    });
 }
 
 /// Give the keyboard back to the *When* chip once the scene shows again (the timeline's
@@ -931,7 +958,7 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
         .binder
         .with(|b| b.as_ref().and_then(|v| v.row(&card.id).map(|r| r.counted.clone())))
         .map(|docs| crate::binder_model::words_of(&docs, &store.word_counts.get()))
-        .unwrap_or_else(|| state.editor_word_count.get() as u64);
+        .unwrap_or_else(|| state.focused().word_count.get() as u64);
     rows.push(ChipRow {
         key: format!("words:{words}"),
         name: "words",

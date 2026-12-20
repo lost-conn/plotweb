@@ -70,7 +70,8 @@ fn create(state: BookState, store: AppStore) {
         .as_deref()
         .and_then(|root| store.binder.with(|b| b.as_ref().and_then(|v| v.meta_of(root).cloned())));
     let meta = binder_model::new_manuscript_meta(from_meta.as_ref(), levels);
-    super::flush::flush_pending_edits(state, store);
+    // Acts on the book as a whole: every pane is written out (§7.4).
+    super::flush::flush_all(state, store);
     match crate::local_project::binder_create_manuscript(&state.bid_signal.get(), &title, &meta) {
         Some(root) => {
             close_new(state);
@@ -130,7 +131,7 @@ pub(super) fn open_when_live(state: BookState, store: AppStore, root: String) {
     state.new_ms_pending.set(Some(PendingOpen {
         root,
         page: state.page,
-        pane: state.active_pane.get(),
+        pane: state.focused().view.get(),
         open: state.manuscript.get(),
     }));
     open_pending(state, store);
@@ -140,16 +141,18 @@ fn open_pending(state: BookState, store: AppStore) {
     let Some(pending) = state.new_ms_pending.get() else { return };
     let page_now = state.live().then_some(state.page);
     let shown = store.binder.with(|b| b.as_ref().is_some_and(|v| v.is_manuscript(&pending.root)));
-    let (pane, open) = (state.active_pane.get(), state.manuscript.get());
+    let focused = state.focused();
+    let (pane, open) = (focused.view.get(), state.manuscript.get());
     match step(&pending, Here { page: page_now, pane: &pane, open: &open }, shown) {
         Step::Wait => {}
         Step::Drop => state.new_ms_pending.set(None),
         Step::Open => {
             state.new_ms_pending.set(None);
-            // Leaving whatever is open: its pending text and title are written first.
-            super::flush::flush_pending_edits(state, store);
+            // Leaving whatever is open: its pending text and title are written first
+            // (before the open manuscript changes under it), and again by `set_view`.
+            super::flush::flush_surface(state, store, focused);
             super::open_ms::open(state, store, &pending.root);
-            state.active_pane.set(BookPane::Chapters);
+            super::surface::set_view(state, store, focused, BookPane::Chapters);
         }
     }
 }
@@ -159,7 +162,7 @@ fn open_pending(state: BookState, store: AppStore) {
 pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppStore) {
     __scope.create_effect(move || {
         store.binder.with(|_| ());
-        state.active_pane.with(|_| ());
+        state.focused().view.with(|_| ());
         state.manuscript.with(|_| ());
         if state.new_ms_pending.with(|p| p.is_some()) {
             rinch_core::untracked(|| open_pending(state, store));
@@ -204,10 +207,18 @@ fn delete_text(state: BookState, store: AppStore, root: &str) -> String {
 
 /// Open manuscript `root`'s versions, in the trash or not: read-only while it is there.
 pub(super) fn open_history(state: BookState, store: AppStore, root: &str) {
-    super::flush::flush_pending_edits(state, store);
-    state.active_pane.set(BookPane::History);
+    // `set_view` writes the pane out first; these versions shown already are focused (§8).
+    let previous = state.history_of.get();
+    state.history_of.set(Some(root.to_string()));
     store.sidebar_open.set(false);
-    state.history.reload(&state.bid_signal.get(), Some(root.to_string()));
+    match super::surface::set_view(state, store, state.focused(), BookPane::History) {
+        crate::panes_model::Opened::Placed(_) => state.history.reload(&state.bid_signal.get(), Some(root.to_string())),
+        _ => {
+            if previous.as_deref() != Some(root) {
+                state.history_of.set(previous);
+            }
+        }
+    }
 }
 
 /// The New manuscript sheet and the Delete manuscript confirm.

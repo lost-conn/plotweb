@@ -37,23 +37,17 @@
 
 use rinch_core::Signal;
 
-use crate::local_store::BodyKind;
+use crate::local_store::SurfaceId;
 use crate::rinch_backend::EditorHandle;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 thread_local! {
-    /// The stall text most recently logged for each surface, so a stall is logged
-    /// once rather than once per keystroke — the condition can persist for the whole
-    /// time the author keeps typing into the unsupported block.
-    static LAST_LOGGED: RefCell<[Option<String>; 2]> = const { RefCell::new([None, None]) };
-}
-
-fn slot(kind: BodyKind) -> usize {
-    match kind {
-        BodyKind::Chapter => 0,
-        BodyKind::Note => 1,
-    }
+    /// The stall text most recently logged for each surface (pane, P10b), so a stall is
+    /// logged once rather than once per keystroke — the condition can persist for the
+    /// whole time the author keeps typing into the unsupported block.
+    static LAST_LOGGED: RefCell<HashMap<SurfaceId, String>> = RefCell::new(HashMap::new());
 }
 
 /// Why this surface's body is not reaching the server, if it isn't — mid-session
@@ -61,14 +55,14 @@ fn slot(kind: BodyKind) -> usize {
 ///
 /// `None` for a book where sync does not carry the body: there the REST PUT sends
 /// `content` and a collab refusal costs nothing but the local-first cache.
-fn reason(kind: BodyKind, handle: &EditorHandle, book_id: &str) -> Option<String> {
+fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<String> {
     if !crate::sync::enabled_for_book(book_id) {
         return None;
     }
     handle
         .collab_outbound_stall()
         .map(|e| e.to_string())
-        .or_else(|| crate::local_store::seed_stall(kind))
+        .or_else(|| crate::local_store::seed_stall(surface))
 }
 
 /// Consult the surface, and if the body is stalled put the save indicator in the one
@@ -80,22 +74,21 @@ fn reason(kind: BodyKind, handle: &EditorHandle, book_id: &str) -> Option<String
 /// surface *dirty*, so the text is still pending for whichever flush runs after the
 /// author removes the unsupported content.
 pub(in crate::pages::book) fn veto_if_stalled(
-    kind: BodyKind,
+    surface: SurfaceId,
     handle: &EditorHandle,
     book_id: &str,
     save_status: Signal<&'static str>,
 ) -> bool {
-    let i = slot(kind);
-    match reason(kind, handle, book_id) {
+    match reason(surface, handle, book_id) {
         Some(text) => {
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.
             let fresh = LAST_LOGGED.with(|l| {
                 let mut l = l.borrow_mut();
-                if l[i].as_deref() == Some(text.as_str()) {
+                if l.get(&surface).map(String::as_str) == Some(text.as_str()) {
                     false
                 } else {
-                    l[i] = Some(text.clone());
+                    l.insert(surface, text.clone());
                     true
                 }
             });
@@ -111,7 +104,7 @@ pub(in crate::pages::book) fn veto_if_stalled(
         None => {
             // Cleared, so a later recurrence logs again rather than being swallowed
             // as a duplicate of a stall the author already resolved.
-            LAST_LOGGED.with(|l| l.borrow_mut()[i] = None);
+            LAST_LOGGED.with(|l| l.borrow_mut().remove(&surface));
             false
         }
     }

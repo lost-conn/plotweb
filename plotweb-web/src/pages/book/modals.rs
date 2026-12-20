@@ -194,7 +194,6 @@ where
         history_preview_chapters,
         history_preview_content,
         history_diff,
-        active_pane,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -266,6 +265,9 @@ where
                         }
                         state.restore_busy.set(true);
                         state.restore_error.set(None);
+                        // A restore rewrites the book under every pane: what each holds
+                        // unwritten is written first (§7.4).
+                        super::flush::flush_all(state, store);
                         let project = crate::local_book::is_project(&bid);
                         let bid_book = bid.clone();
                         let bid_ch = bid.clone();
@@ -347,7 +349,7 @@ where
                                         history_preview_chapters.set(Vec::new());
                                         history_preview_content.set(None);
                                         history_diff.set(None);
-                                        active_pane.set(BookPane::Chapters);
+                                        super::surface::set_view(state, store, state.focused(), BookPane::Chapters);
                                     });
                                 });
                             },
@@ -667,6 +669,9 @@ where
                                     None => return,
                                 };
                                 import_loading.set(true);
+                                // An import writes the book's structure: every pane's
+                                // unwritten edits go first (§7.4).
+                                super::flush::flush_all(state, store);
                                 // Where the author chose (P9d, Q1 (c)): a manuscript, named
                                 // only when there are several, or a new one.
                                 let ms = import_query(state, store);

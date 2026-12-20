@@ -534,17 +534,25 @@ impl DocStore {
         seq: u64,
         delta: &[u8],
     ) -> StorageResult<Appended> {
-        crate::doc_lock::locked(&self.doc_id, async {
-            let _storing = Storing::begin(&self.doc_id);
-            if line_moved(self.read_line().await?.as_deref(), ours) {
-                return Ok(Appended::LineMoved);
-            }
-            let generation = self.read_manifest().await?.unwrap_or_else(|| fallback.to_string());
-            self.backend.put(&self.delta_key(&generation, seq), delta).await?;
-            crate::sync::content_stored(&self.doc_id);
-            Ok(Appended::Stored)
-        })
-        .await
+        crate::doc_lock::locked(&self.doc_id, self.append_unlocked(ours, fallback, seq, delta)).await
+    }
+
+    /// [`Self::append_live`] for a step that holds the lock already.
+    async fn append_unlocked(
+        &self,
+        ours: Option<&str>,
+        fallback: &str,
+        seq: u64,
+        delta: &[u8],
+    ) -> StorageResult<Appended> {
+        let _storing = Storing::begin(&self.doc_id);
+        if line_moved(self.read_line().await?.as_deref(), ours) {
+            return Ok(Appended::LineMoved);
+        }
+        let generation = self.read_manifest().await?.unwrap_or_else(|| fallback.to_string());
+        self.backend.put(&self.delta_key(&generation, seq), delta).await?;
+        crate::sync::content_stored(&self.doc_id);
+        Ok(Appended::Stored)
     }
 
     /// Whether everything stored is this tab's own, by key alone: one generation, `ours`,
@@ -698,6 +706,10 @@ struct OutboundSink {
     /// The line ([`Compacted`]) this session's document continues, once known.
     line: RefCell<Option<String>>,
     pending: RefCell<Vec<Vec<u8>>>,
+    /// Something was typed while nothing counted it: the sync engine holds a body from its
+    /// registration on, which comes after this sink's document is stored. Whoever
+    /// registers the session (or finds its pane gone) counts it ([`register_body_session`]).
+    typed: Cell<bool>,
 }
 
 impl OutboundSink {
@@ -707,6 +719,7 @@ impl OutboundSink {
             generation: RefCell::new(None),
             line: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
+            typed: Cell::new(false),
         })
     }
 
@@ -715,7 +728,10 @@ impl OutboundSink {
     fn record(&self, delta: Vec<u8>) {
         match self.generation.borrow().clone() {
             Some(generation) => self.persist(generation, delta),
-            None => self.pending.borrow_mut().push(delta),
+            None => {
+                self.pending.borrow_mut().push(delta);
+                self.typed.set(true);
+            }
         }
         // A bodiless note's first text: give the body its name now (phase P, P7b).
         let doc_id = self.store.doc_id();
@@ -723,6 +739,43 @@ impl OutboundSink {
         // Tell the sync engine there is something to send. Structure and the user index
         // have always done this; bodies did not, so a chapter edit waited out the poll.
         crate::sync::nudge_body(&doc_id);
+    }
+
+    /// The document is stored as `generation` on `line`, and the caller still holds its
+    /// lock: store every buffered delta, then record each new one as it comes.
+    ///
+    /// Stored here, not after the lock is let go: the pane may have moved on, or moved on
+    /// and come back, and the attach that brings the document back waits for this lock. It
+    /// must read what was typed, and no other tab may replace the document in between.
+    ///
+    /// `false` if the document is on another line by now (only possible where nothing
+    /// takes the lock: a browser without Web Locks): what is left stays buffered, never
+    /// appended to a document it was not typed into.
+    async fn settle(&self, generation: String, line: Option<String>) -> bool {
+        if line.is_some() {
+            *self.line.borrow_mut() = line;
+        }
+        loop {
+            let pending = std::mem::take(&mut *self.pending.borrow_mut());
+            if pending.is_empty() {
+                // Nothing awaited since the last look: the next delta finds the generation.
+                *self.generation.borrow_mut() = Some(generation);
+                return true;
+            }
+            let line = self.line.borrow().clone();
+            for (at, delta) in pending.iter().enumerate() {
+                match self.store.append_unlocked(line.as_deref(), &generation, next_delta_seq(), delta).await {
+                    Ok(Appended::Stored) => {}
+                    Ok(Appended::LineMoved) => {
+                        // In front of what was typed since: deltas stay in order.
+                        self.pending.borrow_mut().splice(0..0, pending[at..].iter().cloned());
+                        *self.generation.borrow_mut() = Some(generation);
+                        return false;
+                    }
+                    Err(e) => log::warn!("local-first: append delta failed: {e}"),
+                }
+            }
+        }
     }
 
     /// The document is stored as `generation` on `line`: flush any buffered deltas to it
@@ -765,8 +818,8 @@ impl OutboundSink {
 /// open the stored one in the editor, as that tab did. Nothing is merged across the two
 /// (they would concatenate). A no-op once this tab holds the stored line.
 async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
-    let Some((handle, book_id, kind, store, line)) = with_body_session(doc_id, |s| {
-        (s.handle.clone(), s.book_id.clone(), s.kind, s.sink.store.clone(), s.sink.line.borrow().clone())
+    let Some((handle, book_id, kind, claim, store, line)) = with_body_session(doc_id, |s| {
+        (s.handle.clone(), s.book_id.clone(), s.kind, s.claim, s.sink.store.clone(), s.sink.line.borrow().clone())
     }) else {
         return Ok(());
     };
@@ -782,6 +835,10 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         // marker is read first: from the snapshot on, nothing is awaited before the stored
         // copy is opened in the editor unless this copy is kept.
         let unsent = body_unsent(doc_id).await;
+        // The pane moved on during these reads: its editor shows another document now.
+        if !claim.stands() {
+            return Ok(None);
+        }
         let ours = handle.collab_snapshot();
         let had_copy = ours.is_some();
         match tab_copy_to_keep(ours, &stored, unsent || crate::sync::label_has_unsent(doc_id)) {
@@ -792,6 +849,10 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
                 log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept")
             }
             None => {}
+        }
+        // Again after keeping a copy, which awaits.
+        if !claim.stands() {
+            return Ok(None);
         }
         let sink = OutboundSink::new(store.clone());
         let out = sink.clone();
@@ -806,7 +867,7 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
             handle.collab_receive(delta);
         }
         let generation = store.read_manifest().await?.unwrap_or_default();
-        sink.publish(generation, stored_line);
+        sink.settle(generation, stored_line).await;
         Ok::<_, rinch_storage::StorageError>(Some(sink))
     })
     .await?;
@@ -816,6 +877,7 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         doc_id: doc_id.to_string(),
         book_id,
         kind,
+        claim,
         handle,
         sink,
     });
@@ -839,66 +901,172 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
 //
 // So each surface records the doc-id it is currently bound to, set **synchronously**
 // when the attach is requested. Every continuation re-checks it before touching the
-// editor and abandons itself if it has been superseded. Chapter and note editors are
-// separate surfaces with separate handles, so they track separately — opening a note
-// must not abandon an in-flight chapter attach.
+// editor and abandons itself if it has been superseded.
+//
+// What it re-checks is its **claim** ([`Claim::stands`]), not the doc-id: an author who
+// opens another document and comes back has the surface bound to the first one again, by a
+// second claim with its own attach. The first one's continuation finds the right doc-id
+// there and an editor that is no longer its own.
+//
+// A surface is one editor: since phase P, P10b, the editor of one pane of the book page
+// (`docs/phase-p10-panes.md` §7.1), keyed by the pane's id, whatever it shows (a scene or
+// a note: the `BodyKind` travels with the attach, it no longer picks a slot). Surfaces do
+// not supersede each other: opening something in one pane never abandons another pane's
+// attach. And a document is never bound to two surfaces (§8, Q3 = (c)): the page never
+// opens one document in two panes, and [`claim_surface`] refuses it if anything tries, so
+// each open body has one editor, one session and one stored writer.
 
-thread_local! {
-    /// Doc-id the chapter editor surface is bound to.
-    static ACTIVE_CHAPTER_BODY: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Doc-id the note editor surface is bound to.
-    static ACTIVE_NOTE_BODY: RefCell<Option<String>> = const { RefCell::new(None) };
+/// One editor surface: the id of the book page's pane that holds it.
+pub type SurfaceId = u32;
+
+/// What a surface is bound to.
+struct Bound {
+    /// The document (`""`: held read-only, bound to nothing).
+    doc_id: String,
+    /// Which claim bound it ([`Claim`]).
+    no: u64,
+    /// Its attach is still running ([`Claim::attach_ended`]).
+    opening: bool,
 }
 
-/// Bind `kind`'s surface to `doc_id`, superseding whatever it held. Call
-/// **synchronously** with the request, before any await.
-fn claim_surface(kind: BodyKind, doc_id: &str) {
-    let slot = match kind {
-        BodyKind::Chapter => &ACTIVE_CHAPTER_BODY,
-        BodyKind::Note => &ACTIVE_NOTE_BODY,
-    };
-    slot.with(|a| *a.borrow_mut() = Some(doc_id.to_string()));
+thread_local! {
+    static BOUND: RefCell<HashMap<SurfaceId, Bound>> = RefCell::new(HashMap::new());
+    static NEXT_CLAIM: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One binding of one surface: it stands until the surface is bound again, to whatever
+/// document, or released. What a step that took the surface's editor and then awaited asks
+/// before it reads or writes that editor ([`Claim::stands`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Claim {
+    surface: SurfaceId,
+    no: u64,
+}
+
+impl Claim {
+    fn stands(self) -> bool {
+        BOUND.with(|b| b.borrow().get(&self.surface).is_some_and(|bound| bound.no == self.no))
+    }
+
+    /// Its attach is over, whether or not it left a session.
+    fn attach_ended(self) {
+        BOUND.with(|b| {
+            if let Some(bound) = b.borrow_mut().get_mut(&self.surface)
+                && bound.no == self.no
+            {
+                bound.opening = false;
+            }
+        });
+    }
+}
+
+/// The claim by which `surface` holds `doc_id`, if it does.
+fn claim_on(surface: SurfaceId, doc_id: &str) -> Option<Claim> {
+    BOUND.with(|b| {
+        b.borrow().get(&surface).filter(|bound| bound.doc_id == doc_id).map(|bound| Claim { surface, no: bound.no })
+    })
+}
+
+/// Bind `surface` to `doc_id`, superseding whatever it held. Call **synchronously** with
+/// the request, before any await. What the surface showed is a closed body from here on:
+/// the sync engine lets go of it and delivers what it holds unsent
+/// ([`crate::sync::drop_closed_bodies`]), whatever comes next on the surface, a document
+/// or nothing.
+///
+/// Refused, binding nothing, if another surface holds `doc_id` (§7.3 rule 5): two
+/// surfaces on one document would be two writers of one stored document. The page opens
+/// what is already open by focusing its pane, so this catches only what the layout cannot
+/// see (two nodes naming one body, a callback that raced a close); the caller then shows
+/// the text read-only. `false` when refused.
+fn claim_surface(surface: SurfaceId, doc_id: &str) -> bool {
+    if let Some(other) = bound_elsewhere(surface, doc_id) {
+        log::error!(
+            "local-first: {doc_id} is open in pane {other} already; pane {surface} shows it read-only"
+        );
+        return false;
+    }
+    let no = NEXT_CLAIM.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    let bound = Bound { doc_id: doc_id.to_string(), no, opening: !doc_id.is_empty() };
+    BOUND.with(|b| b.borrow_mut().insert(surface, bound));
     // A new document on this surface is a new question: whatever the last one's seed
     // did, this one has not been refused yet. Cleared here — synchronously, with the
     // claim — so the indicator can never carry the previous chapter's verdict.
-    seed_stall_slot(kind).with(|s| *s.borrow_mut() = None);
+    SEED_STALL.with(|s| s.borrow_mut().remove(&surface));
+    crate::sync::drop_closed_bodies();
+    true
 }
 
-/// Bind `kind`'s surface to no document and make its editor read-only: a node with no
-/// text of its own (phase P, P7b). The previous document's session is detached and
-/// dropped, so nothing typed or delivered reaches it; the next attach undoes this.
+/// [`claim_surface`] as the page's tests see it: `surface` is opening `doc_id`.
+#[cfg(test)]
+pub(crate) fn bind_for_test(surface: SurfaceId, doc_id: &str) -> bool {
+    claim_surface(surface, doc_id)
+}
+
+/// The surface other than `surface` that holds `doc_id`, if one does.
+fn bound_elsewhere(surface: SurfaceId, doc_id: &str) -> Option<SurfaceId> {
+    if doc_id.is_empty() {
+        return None;
+    }
+    BOUND.with(|b| b.borrow().iter().find(|(s, d)| **s != surface && d.doc_id == doc_id).map(|(s, _)| *s))
+}
+
+/// Bind `surface` to no document and make its editor read-only: a node with no text of
+/// its own (phase P, P7b), or a document another surface holds. The previous document's
+/// session is detached and dropped, so nothing typed or delivered reaches it; the next
+/// attach undoes this.
 ///
 /// Also what a book whose structure is not open here shows ([`structure_is_open`]): the
 /// text the server sent, with no document behind it.
-fn hold_read_only(kind: BodyKind, handle: &EditorHandle) {
-    claim_surface(kind, "");
+fn hold_read_only(surface: SurfaceId, handle: &EditorHandle) {
+    claim_surface(surface, "");
     handle.stop_collaboration();
-    session_slot(kind).with(|s| *s.borrow_mut() = None);
+    SESSIONS.with(|s| s.borrow_mut().remove(&surface));
     handle.set_read_only(true);
 }
 
-/// The tab changed hands ([`crate::account`]): neither editor surface holds a document
-/// any more, and no session stays attached. Each body becomes a closed one: what it holds
+/// The tab changed hands ([`crate::account`]): no editor surface holds a document any
+/// more, and no session stays attached. Each body becomes a closed one: what it holds
 /// unsent stays stored and marked, and goes by its book's courier once its owner is signed
 /// in (an open body would wait for an editor exchange nothing runs any more).
 pub(crate) fn release_surfaces() {
-    for kind in [BodyKind::Chapter, BodyKind::Note] {
-        claim_surface(kind, "");
-        session_slot(kind).with(|s| *s.borrow_mut() = None);
-    }
+    BOUND.with(|b| b.borrow_mut().clear());
+    SESSIONS.with(|s| s.borrow_mut().clear());
+    SEED_STALL.with(|s| s.borrow_mut().clear());
 }
 
-/// Whether `doc_id` is still what `kind`'s surface is bound to.
-fn surface_holds(kind: BodyKind, doc_id: &str) -> bool {
-    #[cfg(feature = "perf-harness")]
-    if perf_surfaces::claims(doc_id) {
-        return true;
-    }
-    let slot = match kind {
-        BodyKind::Chapter => &ACTIVE_CHAPTER_BODY,
-        BodyKind::Note => &ACTIVE_NOTE_BODY,
-    };
-    slot.with(|a| a.borrow().as_deref() == Some(doc_id))
+/// `surface` is gone (its pane closed, or the page that held it left): its document is
+/// no longer open there, its session is dropped, and a continuation still running for it
+/// abandons itself (it finds the surface holding nothing). The page flushes the pane
+/// first (§7.3 rule 4). Closing a pane comes with P10c; P10b's one pane is never closed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn release_surface(surface: SurfaceId) {
+    BOUND.with(|b| b.borrow_mut().remove(&surface));
+    SESSIONS.with(|s| s.borrow_mut().remove(&surface));
+    SEED_STALL.with(|s| s.borrow_mut().remove(&surface));
+    crate::sync::drop_closed_bodies();
+}
+
+/// Whether `doc_id` is what `surface` is bound to (by whichever claim: a step that awaited
+/// asks [`Claim::stands`] instead).
+#[cfg(test)]
+fn surface_holds(surface: SurfaceId, doc_id: &str) -> bool {
+    claim_on(surface, doc_id).is_some()
+}
+
+/// Whether `surface`'s editor is attached to the document it was last bound to, or is still
+/// being attached. `false`: the attach failed, its text could not start a session, or the
+/// surface is held read-only, so opening the same thing again may do better.
+pub(crate) fn surface_is_open(surface: SurfaceId) -> bool {
+    BOUND.with(|b| b.borrow().get(&surface).is_some_and(|bound| bound.opening))
+        || SESSIONS.with(|s| s.borrow().get(&surface).is_some_and(|session| session.claim.stands()))
+}
+
+/// Whether some surface is bound to `doc_id` (its attach may still be running).
+fn bound_anywhere(doc_id: &str) -> bool {
+    !doc_id.is_empty() && BOUND.with(|b| b.borrow().values().any(|d| d.doc_id == doc_id))
 }
 
 // ── Seed-time refusal, per surface ───────────────────────────────────────────
@@ -916,17 +1084,8 @@ fn surface_holds(kind: BodyKind, doc_id: &str) -> bool {
 // reads it after each edit, the same moment it consults `collab_outbound_stall`.
 
 thread_local! {
-    /// Why the seed-time host start refused the chapter surface's document, if it did.
-    static CHAPTER_SEED_STALL: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// The note surface's copy of the same fact.
-    static NOTE_SEED_STALL: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-fn seed_stall_slot(kind: BodyKind) -> &'static std::thread::LocalKey<RefCell<Option<String>>> {
-    match kind {
-        BodyKind::Chapter => &CHAPTER_SEED_STALL,
-        BodyKind::Note => &NOTE_SEED_STALL,
-    }
+    /// Why the seed-time host start refused each surface's document, if it did.
+    static SEED_STALL: RefCell<HashMap<SurfaceId, String>> = RefCell::new(HashMap::new());
 }
 
 /// Why this surface's body reaches no CRDT at all — the seed-time collaboration
@@ -936,8 +1095,8 @@ fn seed_stall_slot(kind: BodyKind) -> &'static std::thread::LocalKey<RefCell<Opt
 /// Only meaningful for a cut-over book with sync on; elsewhere REST carries the body
 /// and the fallback is exactly what it has always been. The caller makes that
 /// judgement — see `pages::book::stall`.
-pub fn seed_stall(kind: BodyKind) -> Option<String> {
-    seed_stall_slot(kind).with(|s| s.borrow().clone())
+pub fn seed_stall(surface: SurfaceId) -> Option<String> {
+    SEED_STALL.with(|s| s.borrow().get(&surface).cloned())
 }
 
 // ── One-time recovery sweep ──────────────────────────────────────────────────
@@ -1030,6 +1189,7 @@ fn structure_is_open(book_id: &str) -> bool {
 /// CRDT or fire the wrong `outbound`. Superseded by the next call for this surface —
 /// see the surface-binding note above.
 pub fn attach_chapter(
+    surface: SurfaceId,
     handle: EditorHandle,
     book_id: String,
     chapter_id: String,
@@ -1042,13 +1202,13 @@ pub fn attach_chapter(
     // text too).
     use crate::local_project::BodyOpen;
     if !structure_is_open(&book_id) {
-        hold_read_only(BodyKind::Chapter, &handle);
+        hold_read_only(surface, &handle);
         return;
     }
     let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
         BodyOpen::Named(doc) | BodyOpen::NameOnSave(doc) => doc,
         BodyOpen::NoText => {
-            hold_read_only(BodyKind::Chapter, &handle);
+            hold_read_only(surface, &handle);
             // The binder says so in the editor, with an "Add text" (P7c).
             if !crate::local_book::can_edit(&book_id) {
                 crate::local_book::notice(crate::local_project::NO_TEXT_NOTICE);
@@ -1058,24 +1218,78 @@ pub fn attach_chapter(
     };
     // The author opened something with text: the no-text line is about something else.
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
+    attach_chapter_doc(surface, handle, book_id, doc_id, seed_content);
+}
+
+/// Attach `handle` on `surface` to chapter body `doc_id` of `book_id` (the document its
+/// node names, already resolved), seeding from `seed_content` if nothing is stored.
+///
+/// Also how the P10a harness attaches its panes (`pages::book::perf_panes`): one surface
+/// each, through exactly this path.
+pub(crate) fn attach_chapter_doc(
+    surface: SurfaceId,
+    handle: EditorHandle,
+    book_id: String,
+    doc_id: String,
+    seed_content: String,
+) {
+    attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Chapter);
+}
+
+/// Bind `surface` to body `doc_id` and attach its editor to the stored document, seeding
+/// from `seed_content` if nothing is stored. Returns at once; the work is spawned.
+fn attach_body(
+    surface: SurfaceId,
+    handle: EditorHandle,
+    book_id: String,
+    doc_id: String,
+    seed_content: String,
+    kind: BodyKind,
+) {
     // A book without a binder (P7d) is read, not written: its body document is attached
     // all the same, so what this device holds is what is shown, and text typed here in
     // an earlier session is still delivered.
     handle.set_read_only(!crate::local_book::can_edit(&book_id));
-    claim_surface(BodyKind::Chapter, &doc_id);
+    let claimed = claim_surface(surface, &doc_id);
+    let Some(claim) = claim_on(surface, &doc_id).filter(|_| claimed) else {
+        hold_read_only(surface, &handle);
+        return;
+    };
     spawn(async move {
-        match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
-            Ok(Some(sink)) => register_body_session(BodySession {
-                doc_id,
-                book_id,
-                kind: BodyKind::Chapter,
-                handle,
-                sink,
-            }),
-            Ok(None) => {}
-            Err(e) => log::warn!("local-first: {doc_id}: {e}"),
+        let attached = attach_claimed(claim, &handle, &doc_id, &seed_content, kind).await;
+        claim.attach_ended();
+        match attached {
+            Ok(Some(sink)) => register_body_session(BodySession { doc_id, book_id, kind, claim, handle, sink }),
+            Ok(None) if claim.stands() => {}
+            Ok(None) => left_unattached(&doc_id, &book_id, false),
+            Err(e) => {
+                log::warn!("local-first: {doc_id}: {e}");
+                if claim.stands() {
+                    // No document behind this editor: what is typed into it goes nowhere,
+                    // and the page must not call it saved.
+                    SEED_STALL.with(|s| s.borrow_mut().insert(surface, e.to_string()));
+                } else {
+                    left_unattached(&doc_id, &book_id, false);
+                }
+            }
         }
     });
+}
+
+/// The pane of body `doc_id` moved on before its attach could register a session: it is a
+/// closed body nobody registered, so nothing was told it closed. `typed`: text was typed
+/// into it meanwhile, which is stored but counted nowhere. Count it, and deliver what the
+/// body holds unsent (whether this attach's typing or an earlier delivery's that gave way
+/// to it, [`ClosedCarry::Open`]).
+fn left_unattached(doc_id: &str, book_id: &str, typed: bool) {
+    // Not named by its note yet: the naming counts it and delivers it ([`body_now_named`]).
+    if name_is_pending(doc_id) {
+        return;
+    }
+    if typed {
+        crate::sync::typed_uncounted(doc_id, book_id);
+    }
+    crate::sync::closed_body_left(doc_id, book_id);
 }
 
 // ── The open body document, for the sync engine ──────────────────────────────
@@ -1088,6 +1302,8 @@ pub(crate) struct BodySession {
     /// Body sync endpoints are book-scoped, so the attach carries the book through.
     pub book_id: String,
     kind: BodyKind,
+    /// The surface (pane) whose editor this is, as it was bound for this session.
+    claim: Claim,
     pub handle: EditorHandle,
     sink: Rc<OutboundSink>,
 }
@@ -1100,38 +1316,30 @@ impl BodySession {
 }
 
 thread_local! {
-    static CHAPTER_SESSION: RefCell<Option<BodySession>> = const { RefCell::new(None) };
-    static NOTE_SESSION: RefCell<Option<BodySession>> = const { RefCell::new(None) };
-}
-
-fn session_slot(kind: BodyKind) -> &'static std::thread::LocalKey<RefCell<Option<BodySession>>> {
-    match kind {
-        BodyKind::Chapter => &CHAPTER_SESSION,
-        BodyKind::Note => &NOTE_SESSION,
-    }
+    /// Each surface's session, one per surface exactly as there was one per kind.
+    static SESSIONS: RefCell<HashMap<SurfaceId, BodySession>> = RefCell::new(HashMap::new());
 }
 
 /// Publish a freshly-attached body session, and offer it to the sync engine if the
 /// book's structure names it (else [`name_pending`] does, once text is written into it).
 fn register_body_session(session: BodySession) {
-    // Superseded between the attach finishing and this call: drop it rather than
-    // overwrite the surface's current session.
-    if !surface_holds(session.kind, &session.doc_id) {
+    let (claim, doc_id, book_id) = (session.claim, session.doc_id.clone(), session.book_id.clone());
+    let typed = session.sink.typed.take();
+    // Superseded while the attach (or an install) finished in the store: drop it rather
+    // than overwrite the surface's current session, and see that what it stored is sent.
+    if !claim.stands() {
+        left_unattached(&doc_id, &book_id, typed);
         return;
     }
-    let (kind, doc_id, book_id) = (session.kind, session.doc_id.clone(), session.book_id.clone());
-    #[cfg(feature = "perf-harness")]
-    let session = match perf_surfaces::keep(session) {
-        Some(session) => session,
-        None => {
-            crate::sync::register_body(&doc_id, &book_id);
-            return;
-        }
-    };
-    session_slot(kind).with(|s| *s.borrow_mut() = Some(session));
+    SESSIONS.with(|s| s.borrow_mut().insert(claim.surface, session));
     // A body its node does not name yet syncs once it is named (`name_pending`); one
     // named meanwhile (its first text, or another device) has no entry left.
     if !name_is_pending(&doc_id) {
+        // Typed before the engine held it: counted now, so it is sent even if this session
+        // ends before its first exchange does.
+        if typed {
+            crate::sync::typed_uncounted(&doc_id, &book_id);
+        }
         crate::sync::register_body(&doc_id, &book_id);
     }
 }
@@ -1294,7 +1502,7 @@ fn body_now_named(doc_id: &str, book_id: &str, edited: bool, named_here: bool) {
         crate::sync::mark_unsent(doc_id, book_id);
     }
     let open = with_body_session(doc_id, |_| ()).is_some();
-    let attaching = !open && surface_holds(BodyKind::Note, doc_id);
+    let attaching = !open && bound_anywhere(doc_id);
     match after_naming(open, attaching, edited) {
         AfterNaming::RegisterOpen => crate::sync::register_body(doc_id, book_id),
         AfterNaming::DeliverClosed => crate::sync::deliver_closed(doc_id, book_id),
@@ -1308,10 +1516,10 @@ fn body_now_named(doc_id: &str, book_id: &str, edited: bool, named_here: bool) {
 fn strand_text(doc_id: &str, why: &str) {
     log::warn!("local-first: {doc_id}: its text cannot be named ({why}); keeping it as a rescued copy");
     STRANDED.with(|s| s.borrow_mut().insert(doc_id.to_string()));
-    let live = with_body_session(doc_id, |s| (s.kind, s.handle.clone()));
+    let live = with_body_session(doc_id, |s| (s.claim.surface, s.handle.clone()));
     let snapshot = live.as_ref().and_then(|(_, handle)| handle.collab_snapshot());
-    if let Some((kind, handle)) = &live {
-        hold_read_only(*kind, handle);
+    if let Some((surface, handle)) = &live {
+        hold_read_only(*surface, handle);
     }
     let doc = doc_id.to_string();
     spawn(async move {
@@ -1384,20 +1592,15 @@ pub(crate) fn recheck_pending_names() {
 /// Run `f` against the open body session for `doc_id`, or `None` if that document is
 /// no longer the one its surface holds (the author moved on).
 pub(crate) fn with_body_session<R>(doc_id: &str, f: impl FnOnce(&BodySession) -> R) -> Option<R> {
-    #[cfg(feature = "perf-harness")]
-    if perf_surfaces::claims(doc_id) {
-        return perf_surfaces::with(doc_id, f);
-    }
-    // Which surface (if either) currently holds this document — resolved before `f`
-    // is consumed, since it can only be called once.
-    let kind = [BodyKind::Chapter, BodyKind::Note].into_iter().find(|&kind| {
-        session_slot(kind).with(|s| {
-            s.borrow()
-                .as_ref()
-                .is_some_and(|session| session.doc_id == doc_id)
-        }) && surface_holds(kind, doc_id)
-    })?;
-    session_slot(kind).with(|s| s.borrow().as_ref().map(f))
+    // The one surface holding this document (one at most: `claim_surface`), and only while
+    // the claim its session was made under stands: a session stays listed until its
+    // surface's next one replaces it, its editor long detached from it.
+    SESSIONS.with(|s| {
+        s.borrow()
+            .values()
+            .find(|session| session.doc_id == doc_id && session.claim.stands())
+            .map(f)
+    })
 }
 
 // ── Provenance (design §D8) ──────────────────────────────────────────────────
@@ -2192,11 +2395,12 @@ pub(crate) async fn read_rescued_copy_in(
 /// `closed_book` is the book of a body no editor holds here (its session names its own).
 /// `Ok(true)`: the editor's session now shares the server's history; exchange again.
 pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: &[u8]) -> StorageResult<bool> {
-    let Some((handle, book_id, kind, store, line)) = with_body_session(doc_id, |s| {
+    let Some((handle, book_id, kind, claim, store, line)) = with_body_session(doc_id, |s| {
         (
             s.handle.clone(),
             s.book_id.clone(),
             s.kind,
+            s.claim,
             s.sink.store.clone(),
             s.sink.line.borrow().clone(),
         )
@@ -2212,6 +2416,9 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         Related,
         /// The server's document is outside the collab scope: nothing installed.
         Refused { kept: bool },
+        /// The pane shows another document by now: nothing installed, the stored copy (and
+        /// its seed) left as it was.
+        Left { kept: bool },
         Installed { kept: bool, carried: bool },
     }
 
@@ -2229,6 +2436,12 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         // install and the carried change are stored (unless the copies have to be kept).
         let generation = store.read_manifest().await?.unwrap_or_default();
         let moved = line_moved(stored_line.as_deref(), line.as_deref());
+        // The pane moved on while this waited for the lock and the reads: its editor holds
+        // another document. A closed body now, left as it is, its seed with it: its delivery
+        // carries what it holds ([`carry_closed_body`]), or its next opening does.
+        if !claim.stands() {
+            return Ok::<_, rinch_storage::StorageError>(Outcome::Left { kept: false });
+        }
         // The editor's copy is taken after the stored one is read: no keystroke typed
         // meanwhile falls between the snapshot and the copy installed.
         let live = handle.collab_snapshot();
@@ -2236,7 +2449,7 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
             match plan_install(seed.as_deref(), stored.as_ref(), moved, live.as_deref(), bytes, doc_id) {
                 InstallPlan::Related => {
                     drop_seed_in(&store.backend, doc_id).await;
-                    return Ok::<_, rinch_storage::StorageError>(Outcome::Related);
+                    return Ok(Outcome::Related);
                 }
                 InstallPlan::Install { install, base, adopt, keep, carried } => {
                     let mut kept = false;
@@ -2244,7 +2457,8 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                         // The stored copy and the editor's, each only if it holds something
                         // the copy installed lacks: a body this device only opened (seeded
                         // from the server's own text) is not unsent work.
-                        let did = keep_beside(&store.backend, doc_id, || handle.collab_snapshot(), &base, unsent).await?;
+                        let live = || if claim.stands() { handle.collab_snapshot() } else { None };
+                        let did = keep_beside(&store.backend, doc_id, live, &base, unsent).await?;
                         if did == KeptBeside::NothingNew {
                             log::info!(
                                 "local-first: {doc_id}: this device's copy holds nothing the server's lacks; \
@@ -2252,6 +2466,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                             );
                         }
                         kept = did == KeptBeside::Kept;
+                        // Asked again: keeping them awaits.
+                        if !claim.stands() {
+                            return Ok(Outcome::Left { kept });
+                        }
                     } else if !carried {
                         log::info!(
                             "local-first: {doc_id}: this device's copy holds no edit of its own; replaced \
@@ -2274,15 +2492,15 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
             // edits, this tab's carried typing) goes onto it as one more delta, stored before
             // any keystroke typed into the copy installed.
             Some(onto_stored) => {
-                sink.publish(generation, stored_line);
                 if let Some(update) = onto_stored {
                     sink.record(update);
                 }
+                sink.settle(generation, stored_line).await;
                 log::info!("local-first: {doc_id}: another tab installed the server's copy; took it");
             }
             None => {
                 let (generation, line) = store.replace_unlocked(&install).await?;
-                sink.publish(generation, Some(line));
+                sink.settle(generation, Some(line)).await;
             }
         }
         drop_seed_in(&store.backend, doc_id).await;
@@ -2295,7 +2513,7 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
             mark_body_shares_server_history(doc_id).await?;
             return Ok(true);
         }
-        Outcome::Refused { kept } => {
+        Outcome::Refused { kept } | Outcome::Left { kept } => {
             if kept {
                 announce_rescues().await;
             }
@@ -2319,6 +2537,7 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         doc_id: doc_id.to_string(),
         book_id,
         kind,
+        claim,
         handle,
         sink,
     });
@@ -2439,7 +2658,7 @@ pub(crate) enum ClosedCarry {
     /// The stored copy already shares the server's history (a seed left behind): nothing
     /// written; deliver it as it is.
     Related,
-    /// An editor holds the body now: its own exchange settles it.
+    /// A pane holds the body now, or is opening it: its own exchange settles it.
     Open,
     /// Nothing decided this way (no seed, a paragraph both sides changed, a copy that does
     /// not read): nothing written.
@@ -2451,7 +2670,7 @@ pub(crate) enum ClosedCarry {
 /// is the caller's to decide ([`ClosedCarry::Cannot`]).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) async fn carry_closed_body(doc_id: &str, book_id: &str, canonical: &[u8]) -> StorageResult<ClosedCarry> {
-    if body_is_open(doc_id) {
+    if bound_anywhere(doc_id) {
         return Ok(ClosedCarry::Open);
     }
     let backend = backend().await?;
@@ -2466,6 +2685,13 @@ async fn carry_closed_body_in(
 ) -> StorageResult<ClosedCarry> {
     let store = DocStore::with_backend(backend.clone(), doc_id);
     let done = crate::doc_lock::locked(doc_id, async {
+        // Asked under the lock, and of the binding rather than the session: an attach binds
+        // its pane before it asks for this lock and has a session only after it lets go of
+        // it. One that ran while this waited holds the copy about to be replaced, and what
+        // the author typed into it next would be kept aside, its seed gone.
+        if bound_anywhere(doc_id) {
+            return Ok(ClosedCarry::Open);
+        }
         let Some(seed) = read_seed_in(backend, doc_id).await? else {
             return Ok::<_, rinch_storage::StorageError>(ClosedCarry::Cannot);
         };
@@ -3065,24 +3291,22 @@ pub(crate) async fn forget_applied_replay(book_id: &str) -> StorageResult<()> {
     backend().await?.delete(&replaying_key(book_id)).await
 }
 
-/// The body documents the two editor surfaces currently hold.
+/// The body documents the editor surfaces currently hold, every one.
 ///
 /// For the case where a book turns out to be cut over *after* its chapter was already
 /// attached: the body's registration is decided at attach time, so learning late has to
 /// go back for what is open rather than wait for the next chapter to be opened.
 pub(crate) fn open_body_ids() -> Vec<String> {
-    #[cfg_attr(not(feature = "perf-harness"), allow(unused_mut))]
-    let mut open: Vec<String> = [&ACTIVE_CHAPTER_BODY, &ACTIVE_NOTE_BODY]
-        .into_iter()
-        .filter_map(|slot| slot.with(|a| a.borrow().clone()))
-        .filter(|doc_id| body_is_open(doc_id))
-        .collect();
-    #[cfg(feature = "perf-harness")]
-    open.extend(perf_surfaces::open_ids());
-    open
+    let bound: Vec<String> = BOUND.with(|b| b.borrow().values().map(|d| d.doc_id.clone()).filter(|d| !d.is_empty()).collect());
+    bound.into_iter().filter(|doc_id| body_is_open(doc_id)).collect()
 }
 
-/// Whether either editor surface currently holds `doc_id`.
+/// Whether some surface is bound to `doc_id` (opened, its attach maybe still running).
+pub(crate) fn body_is_bound(doc_id: &str) -> bool {
+    bound_anywhere(doc_id)
+}
+
+/// Whether some editor surface currently holds `doc_id` (its session attached).
 pub(crate) fn body_is_open(doc_id: &str) -> bool {
     with_body_session(doc_id, |_| ()).is_some()
 }
@@ -3099,15 +3323,23 @@ pub(crate) fn body_is_open(doc_id: &str) -> bool {
 /// session first (and so shown in the editor, and sent): the new base must hold it, or
 /// it would be swept. Merged work this tab had not seen counts as unsent here.
 pub(crate) async fn republish_body(doc_id: &str) -> StorageResult<()> {
-    let Some((store, sink, handle)) = with_body_session(doc_id, |session| {
-        (session.sink.store.clone(), session.sink.clone(), session.handle.clone())
+    let Some((store, sink, handle, claim)) = with_body_session(doc_id, |session| {
+        (session.sink.store.clone(), session.sink.clone(), session.handle.clone(), session.claim)
     }) else {
         return Ok(());
     };
     let line = sink.line.borrow().clone();
     let mut merged = false;
+    // Only while the pane still shows this document: it may move on while this waits for the
+    // lock and the reads, and its editor's snapshot is then another document's, which must
+    // not be stored as this one (nor this one's blobs merged into it). Nothing is written
+    // then; what was stored stands.
     let compacted = store
-        .compact(line.as_deref(), |blob| merged |= handle.collab_receive(blob), || handle.collab_snapshot())
+        .compact(
+            line.as_deref(),
+            |blob| merged |= claim.stands() && handle.collab_receive(blob),
+            || if claim.stands() { handle.collab_snapshot() } else { None },
+        )
         .await?;
     match compacted {
         Compacted::Published { generation, line } => {
@@ -3126,33 +3358,55 @@ pub(crate) async fn republish_body(doc_id: &str) -> StorageResult<()> {
 /// Shared body-doc attach for a chapter or a note (they differ only in `kind`'s
 /// legacy-content seed loader). Adopts a local doc if one exists (guest + delta
 /// replay + compaction), else seeds a fresh host doc from `seed_content`.
-/// Returns the sink for the attached session, or `None` when no session was attached
-/// (superseded mid-attach, or content outside the staged collab scope).
-async fn attach_body_inner(
+///
+/// Returns the sink of the session it attached, whether or not the pane is still on it
+/// ([`register_body_session`] decides, and knows from the sink if anything was typed), or
+/// `None` when none was attached (superseded before that, or content outside the staged
+/// collab scope).
+async fn attach_claimed(
+    claim: Claim,
     handle: &EditorHandle,
     doc_id: &str,
     seed_content: &str,
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
+    // Superseded before it began: the editor is another attach's already.
+    if !claim.stands() {
+        return Ok(None);
+    }
     // Detach any prior session before touching the editor model.
     handle.stop_collaboration();
 
     let store = DocStore::open(doc_id).await?;
 
-    // Superseded while the backend was opening: the surface has moved to another
-    // document, so everything below would write this one's content into it.
-    if !surface_holds(kind, doc_id) {
-        return Ok(None);
-    }
-
     // Read, adopted (or seeded) and compacted as one step: what another tab appends in
     // between would be swept by this compaction, and two tabs seeding one new body at
     // once would make two documents of it. The editor work inside is synchronous.
-    crate::doc_lock::locked(doc_id, attach_body_locked(handle, &store, doc_id, seed_content, kind)).await
+    crate::doc_lock::locked(doc_id, attach_body_locked(claim, handle, &store, doc_id, seed_content, kind)).await
 }
 
-/// [`attach_body_inner`]'s step under the document's lock.
+/// [`attach_claimed`], by the claim `surface` has on `doc_id` now.
+#[cfg(test)]
+async fn attach_body_inner(
+    surface: SurfaceId,
+    handle: &EditorHandle,
+    doc_id: &str,
+    seed_content: &str,
+    kind: BodyKind,
+) -> StorageResult<Option<Rc<OutboundSink>>> {
+    let claim = claim_on(surface, doc_id).expect("claimed first");
+    attach_claimed(claim, handle, doc_id, seed_content, kind).await
+}
+
+/// [`attach_claimed`]'s step under the document's lock.
+///
+/// The pane may move on at any await, and the editor holds another document then (or this
+/// one again, for another attach: [`Claim`]). Up to the moment the stored document is put
+/// in the editor, that ends the step with nothing written. After it, the editor's copy is
+/// only read while the claim stands; what was typed into it before the pane left is in the
+/// sink, and is stored before the lock is let go ([`OutboundSink::settle`]).
 async fn attach_body_locked(
+    claim: Claim,
     handle: &EditorHandle,
     store: &DocStore,
     doc_id: &str,
@@ -3163,46 +3417,100 @@ async fn attach_body_locked(
     // decides whether adopting a stored body doc is safe right now.
     let adoptable = body_docs_adoptable(&store.backend).await?;
 
-    let loaded = if adoptable { store.load().await? } else { None };
-
-    // Same check after the (IndexedDB) reads — this is the wide window in practice.
-    if !surface_holds(kind, doc_id) {
-        return Ok(None);
-    }
-
-    match loaded {
-        Some(persisted) => {
-            let sink = OutboundSink::new(store.clone());
-            let out = sink.clone();
-            if handle
-                .start_collaboration_guest(&persisted.snapshot, move |delta| out.record(delta))
-                .is_err()
-            {
-                // Base snapshot unreadable / out of the staged collab scope — the
-                // editor is still untouched, so re-seed from REST and host afresh.
-                return seed_and_host_kind(handle, store, seed_content, kind).await;
-            }
-            // Replay the persisted delta log to reach the last-saved content.
-            // `collab_receive` integrates without re-broadcasting, so `sink` stays
-            // untouched here.
-            for delta in &persisted.deltas {
-                handle.collab_receive(delta);
-            }
-            // Compact the replayed session into a fresh generation snapshot: bounds
-            // the log and gives this session's future deltas a clean base + prefix.
-            // Nothing to merge: the lock has been held since the read.
-            let fallback = persisted.snapshot.clone();
-            match store
-                .compact_unlocked(None, |_| {}, || Some(handle.collab_snapshot().unwrap_or(fallback)))
-                .await?
-            {
-                Compacted::Published { generation, line } => sink.publish(generation, Some(line)),
-                // Unreachable: no line held, and a snapshot was given.
-                Compacted::LineMoved | Compacted::Nothing => {}
-            }
-            Ok(Some(sink))
+    loop {
+        // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
+        let mut line = if adoptable { store.read_line().await? } else { None };
+        let loaded = match if adoptable { store.load_whole().await? } else { Stored::Absent } {
+            Stored::Whole(doc) => Some(doc),
+            Stored::Absent | Stored::Torn => None,
+        };
+        if loaded.is_some() && line.is_none() {
+            // Stored before lines were: give it one, so what is typed now can be told from
+            // another document's from here on.
+            let new = new_line();
+            store.backend.put(&store.line_key(), new.as_bytes()).await?;
+            line = Some(new);
         }
-        None => seed_and_host_kind(handle, store, seed_content, kind).await,
+
+        // Superseded while the backend was opening, the lock was another's or the store was
+        // read (the wide window in practice): everything below would put this document into
+        // an editor that shows another.
+        if !claim.stands() {
+            return Ok(None);
+        }
+
+        let Some(persisted) = loaded else {
+            return seed_and_host_kind(claim, handle, store, seed_content, kind).await;
+        };
+        let sink = OutboundSink::new(store.clone());
+        let out = sink.clone();
+        if handle
+            .start_collaboration_guest(&persisted.snapshot, move |delta| out.record(delta))
+            .is_err()
+        {
+            // Base snapshot unreadable / out of the staged collab scope — the
+            // editor is still untouched, so re-seed from REST and host afresh.
+            return seed_and_host_kind(claim, handle, store, seed_content, kind).await;
+        }
+        // Replay the persisted delta log to reach the last-saved content.
+        // `collab_receive` integrates without re-broadcasting, so `sink` stays
+        // untouched here.
+        for delta in &persisted.deltas {
+            handle.collab_receive(delta);
+        }
+        // Compact the replayed session into a fresh generation snapshot: bounds
+        // the log and gives this session's future deltas a clean base + prefix.
+        // Nothing to merge: the lock has been held since the read.
+        //
+        // Only with this document's own snapshot: while the claim stands, and only if the
+        // editor has one to give. Otherwise nothing is written over what is stored, which
+        // is all there is of the edits in its log.
+        let compacted = store
+            .compact_unlocked(line.as_deref(), |_| {}, || if claim.stands() { handle.collab_snapshot() } else { None })
+            .await;
+        let stored = match compacted {
+            Ok(Compacted::Published { generation, line }) => sink.settle(generation, Some(line)).await,
+            Ok(Compacted::LineMoved) => false,
+            other => {
+                if let Err(e) = other {
+                    log::warn!("local-first: {doc_id}: not compacted, its log stands: {e}");
+                }
+                let generation = store.read_manifest().await?.unwrap_or_else(|| next_gen(None));
+                sink.settle(generation, line).await
+            }
+        };
+        if stored {
+            return Ok(Some(sink));
+        }
+        // Another tab put a different document in its place since the read above: possible
+        // only where nothing takes the lock ([`crate::doc_lock`]). What was typed meanwhile
+        // belongs to the one that was read, so it is kept aside with it, and the pane, if it
+        // is still here, takes the one stored now.
+        keep_typed_aside(store, &persisted, &sink).await?;
+        if !claim.stands() {
+            return Ok(None);
+        }
+    }
+}
+
+/// Keep what is buffered in `sink`, typed into `base`, as a rescued copy, unless the
+/// document stored in `base`'s place holds all of it.
+async fn keep_typed_aside(store: &DocStore, base: &PersistedDoc, sink: &OutboundSink) -> StorageResult<()> {
+    let mut copy = PersistedDoc { snapshot: base.snapshot.clone(), deltas: base.deltas.clone() };
+    loop {
+        // Again after each copy kept, which awaits.
+        let typed = std::mem::take(&mut *sink.pending.borrow_mut());
+        if typed.is_empty() {
+            return Ok(());
+        }
+        copy.deltas.extend(typed);
+        if let Some(stored) = store.load().await?
+            && body_adds_nothing(&copy, &stored, true)
+        {
+            continue;
+        }
+        rescue_locked(store.doc_id(), keep_stored_copy(&store.backend, store.doc_id(), &copy)).await?;
+        announce_rescues().await;
     }
 }
 
@@ -3212,6 +3520,7 @@ async fn attach_body_locked(
 /// local document exists yet. Note *structure* (title/color/tree position) is not a
 /// body concern — it lives in the `book:` doc (see [`crate::local_book`]).
 pub fn attach_note(
+    surface: SurfaceId,
     handle: EditorHandle,
     book_id: String,
     note_id: String,
@@ -3223,43 +3532,29 @@ pub fn attach_note(
     use crate::local_project::BodyOpen;
     if !structure_is_open(&book_id) {
         drop_unwritten_names();
-        hold_read_only(BodyKind::Note, &handle);
+        hold_read_only(surface, &handle);
         return;
     }
     match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
         BodyOpen::Named(doc) => {
             drop_unwritten_names();
-            attach_note_body(handle, book_id, doc, seed_content);
+            attach_note_body(surface, handle, book_id, doc, seed_content);
         }
         BodyOpen::NameOnSave(doc) => {
             expect_name(&doc, &book_id, &note_id);
-            attach_note_body(handle, book_id, doc, seed_content);
+            attach_note_body(surface, handle, book_id, doc, seed_content);
         }
         BodyOpen::NoText => {
             drop_unwritten_names();
-            hold_read_only(BodyKind::Note, &handle);
+            hold_read_only(surface, &handle);
         }
     }
 }
 
-fn attach_note_body(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
+fn attach_note_body(surface: SurfaceId, handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
     STRANDED.with(|s| s.borrow_mut().remove(&doc_id));
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
-    handle.set_read_only(!crate::local_book::can_edit(&book_id));
-    claim_surface(BodyKind::Note, &doc_id);
-    spawn(async move {
-        match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Note).await {
-            Ok(Some(sink)) => register_body_session(BodySession {
-                doc_id,
-                book_id,
-                kind: BodyKind::Note,
-                handle,
-                sink,
-            }),
-            Ok(None) => {}
-            Err(e) => log::warn!("local-first: {doc_id}: {e}"),
-        }
-    });
+    attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Note);
 }
 
 /// Which editor loader seeds a fresh body doc (chapter vs note). The two differ only
@@ -3285,6 +3580,7 @@ impl BodyKind {
 /// Fresh-doc path: seed the editor from the REST content, project it onto a new
 /// CRDT as host, and publish the initial snapshot.
 async fn seed_and_host_kind(
+    claim: Claim,
     handle: &EditorHandle,
     store: &DocStore,
     seed_content: &str,
@@ -3309,7 +3605,7 @@ async fn seed_and_host_kind(
                  collaboration session: {e}",
                 store.doc_id()
             );
-            seed_stall_slot(kind).with(|s| *s.borrow_mut() = Some(e.to_string()));
+            SEED_STALL.with(|s| s.borrow_mut().insert(claim.surface, e.to_string()));
             handle.stop_collaboration();
             return Ok(None);
         }
@@ -3322,77 +3618,11 @@ async fn seed_and_host_kind(
         log::warn!("local-first: {}: could not store what it was seeded with: {e}", store.doc_id());
     }
     // A document of its own (nothing readable was stored), so a line of its own. The
-    // caller holds the lock ([`attach_body_inner`]).
+    // caller holds the lock ([`attach_claimed`]). The snapshot was taken as the host
+    // started, before anything was awaited: it is this document's wherever the pane is now.
     let (generation, line) = store.replace_unlocked(&snapshot).await?;
-    sink.publish(generation, Some(line));
+    sink.settle(generation, Some(line)).await;
     Ok(Some(sink))
-}
-
-// ── P10a perf harness: one surface per mounted editor ─────────────────────────
-//
-// The nine-editor spike (`docs/phase-p10-panes.md` §9, P10a) attaches N chapter editors
-// at once, each to its own stored document, through exactly the attach above
-// (`attach_body_inner`: adopt or seed, compaction, the `OutboundSink` that stores every
-// keystroke, the sync registration). The surfaces above hold one document per kind, so
-// a second attach would supersede the first; this table holds one session per document
-// instead, which is what P10b's registry will do for real. Compiled only with the
-// `perf-harness` feature: a normal build has no such table and nothing here.
-
-#[cfg(feature = "perf-harness")]
-pub(crate) mod perf_surfaces {
-    use super::*;
-    use std::collections::HashSet;
-
-    thread_local! {
-        static CLAIMED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-        static SESSIONS: RefCell<HashMap<String, BodySession>> = RefCell::new(HashMap::new());
-    }
-
-    pub(crate) fn claims(doc_id: &str) -> bool {
-        CLAIMED.with(|c| c.borrow().contains(doc_id))
-    }
-
-    /// Keep a perf surface's session; hands back any other.
-    pub(super) fn keep(session: BodySession) -> Option<BodySession> {
-        if !claims(&session.doc_id) {
-            return Some(session);
-        }
-        SESSIONS.with(|s| s.borrow_mut().insert(session.doc_id.clone(), session));
-        None
-    }
-
-    pub(super) fn with<R>(doc_id: &str, f: impl FnOnce(&BodySession) -> R) -> Option<R> {
-        SESSIONS.with(|s| s.borrow().get(doc_id).map(f))
-    }
-
-    pub(super) fn open_ids() -> Vec<String> {
-        SESSIONS.with(|s| s.borrow().keys().cloned().collect())
-    }
-
-    /// Whether `doc_id`'s session is attached (its first exchange can start).
-    pub(crate) fn attached(doc_id: &str) -> bool {
-        SESSIONS.with(|s| s.borrow().contains_key(doc_id))
-    }
-
-    /// Attach `handle` to `doc_id` (a chapter body of `book_id`) as the chapter editor
-    /// does, on a surface of its own. `seed_content` is used only if nothing is stored.
-    pub(crate) fn attach(handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
-        handle.set_read_only(false);
-        CLAIMED.with(|c| c.borrow_mut().insert(doc_id.clone()));
-        spawn(async move {
-            match attach_body_inner(&handle, &doc_id, &seed_content, BodyKind::Chapter).await {
-                Ok(Some(sink)) => register_body_session(BodySession {
-                    doc_id,
-                    book_id,
-                    kind: BodyKind::Chapter,
-                    handle,
-                    sink,
-                }),
-                Ok(None) => log::warn!("p10a: {doc_id}: attached no session"),
-                Err(e) => log::warn!("p10a: {doc_id}: {e}"),
-            }
-        });
-    }
 }
 
 // ── Surface-binding tests ────────────────────────────────────────────────────
@@ -3407,32 +3637,82 @@ pub(crate) mod perf_surfaces {
 mod surface_tests {
     use super::*;
 
+    // Panes 1, 2, … are surfaces (P10b, `docs/phase-p10-panes.md` §7.1). The binding is
+    // thread-local and the tests share threads, so each test uses its own surface ids and
+    // documents.
+
     #[test]
     fn the_latest_attach_owns_the_surface() {
-        claim_surface(BodyKind::Chapter, "chapter:a");
-        assert!(surface_holds(BodyKind::Chapter, "chapter:a"));
+        assert!(claim_surface(101, "chapter:a"));
+        assert!(surface_holds(101, "chapter:a"));
 
         // The author clicks another chapter while chapter:a is still attaching.
-        claim_surface(BodyKind::Chapter, "chapter:b");
+        assert!(claim_surface(101, "chapter:b"));
         assert!(
-            !surface_holds(BodyKind::Chapter, "chapter:a"),
+            !surface_holds(101, "chapter:a"),
             "chapter:a's continuation must abandon itself — resuming would load its \
              content into the editor now showing chapter:b, and the autosave would \
              then persist it over chapter:b"
         );
-        assert!(surface_holds(BodyKind::Chapter, "chapter:b"));
+        assert!(surface_holds(101, "chapter:b"));
+        // And from a scene to a note in the same pane: one surface, whatever it shows.
+        assert!(claim_surface(101, "note:n1"));
+        assert!(!surface_holds(101, "chapter:b"));
+        release_surface(101);
     }
 
     #[test]
-    fn chapter_and_note_surfaces_do_not_supersede_each_other() {
-        claim_surface(BodyKind::Chapter, "chapter:a");
-        claim_surface(BodyKind::Note, "note:n");
+    fn two_panes_never_supersede_each_other() {
+        assert!(claim_surface(111, "chapter:p1"));
+        assert!(claim_surface(112, "note:p2"));
         assert!(
-            surface_holds(BodyKind::Chapter, "chapter:a"),
-            "they are separate editors with separate handles: opening a note must not \
-             abandon an in-flight chapter attach"
+            surface_holds(111, "chapter:p1"),
+            "they are separate editors with separate handles: opening a note in one pane \
+             must not abandon another pane's in-flight attach"
         );
-        assert!(surface_holds(BodyKind::Note, "note:n"));
+        assert!(surface_holds(112, "note:p2"));
+        assert_eq!(open_bound(&[111, 112]), vec!["chapter:p1", "note:p2"]);
+        release_surface(111);
+        release_surface(112);
+    }
+
+    /// Q3 = (c), §7.3 rule 5: a document bound to one surface is refused to another, and a
+    /// refused claim binds nothing (the second pane keeps what it held, and never holds a
+    /// second writer of the document).
+    #[test]
+    fn a_document_bound_to_one_surface_is_refused_to_another() {
+        assert!(claim_surface(121, "chapter:once"));
+        assert!(claim_surface(122, "note:other"));
+        assert!(!claim_surface(122, "chapter:once"), "a second binding is refused");
+        assert!(surface_holds(122, "note:other"), "and binds nothing: the pane keeps what it held");
+        assert!(!surface_holds(122, "chapter:once"));
+        assert!(surface_holds(121, "chapter:once"), "the first binding is untouched");
+        // Re-claiming on the surface that holds it is no second binding.
+        assert!(claim_surface(121, "chapter:once"));
+        // Held read-only (`""`) on any number of surfaces is never a conflict.
+        assert!(claim_surface(123, ""));
+        assert!(claim_surface(124, ""));
+        // Once the first lets it go, the other may take it.
+        assert!(claim_surface(121, "chapter:next"));
+        assert!(claim_surface(122, "chapter:once"));
+        for s in 121..=124 {
+            release_surface(s);
+        }
+    }
+
+    /// A closed pane's continuation abandons: its surface holds nothing once released.
+    #[test]
+    fn a_closed_panes_continuation_abandons() {
+        assert!(claim_surface(131, "chapter:closing"));
+        release_surface(131);
+        assert!(!surface_holds(131, "chapter:closing"));
+        assert!(!bound_anywhere("chapter:closing"));
+        assert!(claim_surface(132, "chapter:closing"), "and the document is free for another pane");
+        release_surface(132);
+    }
+
+    fn open_bound(surfaces: &[SurfaceId]) -> Vec<String> {
+        BOUND.with(|b| surfaces.iter().filter_map(|s| b.borrow().get(s).map(|d| d.doc_id.clone())).collect())
     }
 
     /// P7b review round 2: a bodiless note opened waits for its name; another note
@@ -3470,7 +3750,7 @@ mod surface_tests {
     #[test]
     fn an_unclaimed_surface_holds_nothing() {
         // A doc-id that was never claimed is never treated as current.
-        assert!(!surface_holds(BodyKind::Note, "note:never-claimed"));
+        assert!(!surface_holds(199, "note:never-claimed"));
     }
 }
 
@@ -4034,6 +4314,574 @@ mod tests {
             self.calls.borrow_mut().push(format!("list {prefix}"));
             self.inner.list(prefix)
         }
+    }
+
+    /// A store during one of whose calls for `doc` (or a rescued copy) the pane moves on, as
+    /// it can on web, where every call is a real await: at the `at`th (from 0), `moves` runs,
+    /// once.
+    struct MovesOn {
+        inner: Rc<dyn Store>,
+        doc: &'static str,
+        at: Cell<usize>,
+        moves: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    impl MovesOn {
+        fn called(&self, key: &str) {
+            if key.starts_with(self.doc) || key.starts_with("_rescue/") {
+                match self.at.get() {
+                    0 => {
+                        let moves = self.moves.borrow_mut().take();
+                        if let Some(moves) = moves {
+                            moves();
+                        }
+                    }
+                    n => self.at.set(n - 1),
+                }
+            }
+        }
+    }
+
+    impl Store for MovesOn {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.called(key);
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.called(key);
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.called(key);
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.called(prefix);
+            self.inner.list(prefix)
+        }
+    }
+
+    /// P10b: one editor per pane, whatever it shows. A step that read the pane's session and
+    /// then waited (a republish after a peer's change, the server's copy installed, another
+    /// tab's copy taken) can find the pane on another document, at any of its reads. It must
+    /// neither store that document's text as its own, nor keep it aside under its own name,
+    /// nor put its own document in the editor.
+    #[test]
+    fn a_step_whose_pane_moved_on_touches_neither_the_editor_nor_the_store() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, seeded) = b.seeded_from(&canonical);
+        // Typed here since the seed, beside the server's text: the install carries it.
+        let mine = b.edited(&seed, &seeded, &b.para("Written on device A. And more. Mine."));
+        let next = b.hosted(&b.para("The next document."));
+        let shown = |bytes: &[u8]| project_rescue(&whole(bytes.to_vec())).unwrap();
+
+        for (surface, doc, step) in [
+            (211, "chapter:moved-republish", "republish"),
+            (212, "chapter:moved-adopt", "adopt"),
+            // This tab's copy holds typing the stored one lacks: it is kept aside first.
+            (215, "chapter:moved-adopt-keep", "adopt"),
+            // With its seed the install carries; without one it keeps the copies aside.
+            (213, "chapter:moved-carry", "install"),
+            (214, "chapter:moved-keep", "install"),
+        ] {
+            for at in 0.. {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+                let handle = crate::rinch_backend::create_editor();
+                handle.start_collaboration_guest(&mine, |_| {}).expect("opens");
+                let moved = Rc::new(Cell::new(false));
+                let moves = {
+                    let (handle, next, moved) = (handle.clone(), next.clone(), moved.clone());
+                    move || {
+                        assert!(claim_surface(surface, "note:the-next"));
+                        handle.start_collaboration_guest(&next, |_| {}).expect("opens");
+                        moved.set(true);
+                    }
+                };
+                let on_disk = DocStore::with_backend(disk.clone(), doc);
+                let stored_first = if doc == "chapter:moved-adopt-keep" { &canonical } else { &mine };
+                let (generation, line) = block_on(on_disk.replace_unlocked(stored_first)).unwrap();
+                if doc == "chapter:moved-carry" {
+                    block_on(record_seed_in(&disk, doc, &seed)).unwrap();
+                }
+                let backend: Rc<dyn Store> = Rc::new(MovesOn {
+                    inner: disk.clone(),
+                    doc,
+                    at: Cell::new(at),
+                    moves: RefCell::new(Some(Box::new(moves))),
+                });
+                use_test_backend(backend.clone());
+                let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc));
+                // For "adopt", this tab's line is not the stored one: another tab moved it.
+                sink.publish(generation, Some(if step == "adopt" { "an older line".to_string() } else { line }));
+                assert!(claim_surface(surface, doc));
+                register_body_session(BodySession {
+                    doc_id: doc.to_string(),
+                    book_id: "book".to_string(),
+                    kind: BodyKind::Chapter,
+                    claim: claim_on(surface, doc).unwrap(),
+                    handle: handle.clone(),
+                    sink,
+                });
+
+                match step {
+                    "republish" => block_on(republish_body(doc)).unwrap(),
+                    "adopt" => block_on(adopt_moved_line(doc)).unwrap(),
+                    _ => drop(block_on(install_server_body(doc, "book", &canonical)).unwrap()),
+                }
+                release_surface(surface);
+                crate::sync::forget_unsent_label(doc);
+                if !moved.get() {
+                    assert!(at > 0, "{doc}: the step reads the store");
+                    break;
+                }
+
+                let editor = handle.collab_snapshot().expect("attached");
+                assert_eq!(shown(&editor), shown(&next), "{doc} at read {at}: the editor keeps what it moved to");
+                let stored = block_on(on_disk.load()).unwrap().expect("still stored");
+                let stored = project_rescue(&stored).unwrap();
+                // An install past its last look at the pane finishes in the store.
+                assert!(
+                    stored == shown(stored_first) || (step == "install" && stored == shown(&canonical)),
+                    "{doc} at read {at}: stored {stored}"
+                );
+                for (_, slot) in block_on(rescued_copies_in(&disk)).unwrap() {
+                    let copy = block_on(read_rescued_copy_in(&disk, doc, &slot)).unwrap().unwrap();
+                    assert_eq!(project_rescue(&copy).unwrap(), shown(&mine), "{doc} at read {at}: kept aside");
+                }
+                if at == 0 && doc == "chapter:moved-carry" {
+                    assert!(block_on(read_seed_in(&disk, doc)).unwrap().is_some(), "its delivery can still carry it");
+                    assert!(block_on(rescued_copies_in(&disk)).unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    /// Where a pane goes while an attach is at one of its store calls.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Goes {
+        /// Nowhere: the author types on.
+        Stays,
+        /// To another document, whose attach is still running: the editor has no session.
+        Leaves,
+        /// To another document, its session attached.
+        ToAttached,
+        /// Away and back to this one: bound to it again, by another attach.
+        Back,
+    }
+
+    /// What `handle` shows, if it is attached to anything.
+    fn shows(handle: &EditorHandle) -> Option<String> {
+        handle.collab_snapshot().map(|bytes| project_rescue(&whole(bytes)).unwrap())
+    }
+
+    /// A device whose copy of `doc` is "Base." and a delta typed since, unsent.
+    fn typed_and_unsent(b: &Bodies, doc: &str) -> (tempfile::TempDir, Rc<dyn Store>, DocStore) {
+        let base_node = b.para("Base.");
+        let base = b.hosted(&base_node);
+        let typed = b.edited(&base, &base_node, &b.para("Base. Typed and unsent."));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+        let on_disk = DocStore::with_backend(disk.clone(), doc);
+        let (generation, _) = block_on(on_disk.replace_unlocked(&base)).unwrap();
+        block_on(on_disk.append_delta(&generation, 0, &delta_between(&base, &typed))).unwrap();
+        (dir, disk, on_disk)
+    }
+
+    /// P10b, review round 1: an attach whose pane moves on at any of its store calls, its own
+    /// compaction's included, publishes nothing of the editor's, which holds another document
+    /// by then (or none yet), and leaves that document in the editor. What was typed into the
+    /// stored copy before stays whole.
+    fn an_attach_left(doc: &'static str, surface: SurfaceId, goes: Goes) {
+        let b = Bodies::new();
+        let next = b.hosted(&b.para("The next document."));
+        let mut bad = Vec::new();
+        for at in 0.. {
+            let (_dir, disk, on_disk) = typed_and_unsent(&b, doc);
+            let handle = crate::rinch_backend::create_editor();
+            let moved = Rc::new(Cell::new(false));
+            let moves = {
+                let (handle, next, moved) = (handle.clone(), next.clone(), moved.clone());
+                move || {
+                    assert!(claim_surface(surface, "note:the-next"));
+                    handle.stop_collaboration();
+                    if goes == Goes::ToAttached {
+                        handle.start_collaboration_guest(&next, |_| {}).expect("opens");
+                    }
+                    if goes == Goes::Back {
+                        assert!(claim_surface(surface, doc));
+                        handle.stop_collaboration();
+                    }
+                    moved.set(true);
+                }
+            };
+            use_test_backend(Rc::new(MovesOn {
+                inner: disk.clone(),
+                doc,
+                at: Cell::new(at),
+                moves: RefCell::new(Some(Box::new(moves))),
+            }));
+            assert!(claim_surface(surface, doc));
+            block_on(attach_body_inner(surface, &handle, doc, "", BodyKind::Chapter)).unwrap();
+            release_surface(surface);
+            crate::sync::forget_unsent_label(doc);
+            if !moved.get() {
+                assert!(at > 4, "the attach reads and writes the store");
+                break;
+            }
+            let stored = project_rescue(&block_on(on_disk.load()).unwrap().unwrap()).unwrap();
+            if !stored.contains("Typed and unsent.") {
+                bad.push(format!("call {at}: stored {stored}"));
+            }
+            let expected = (goes == Goes::ToAttached).then(|| project_rescue(&whole(next.clone())).unwrap());
+            if shows(&handle) != expected {
+                bad.push(format!("call {at}: the editor shows {:?}", shows(&handle)));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn an_attach_left_mid_compaction_keeps_the_typing() {
+        an_attach_left("chapter:left-attaching", 301, Goes::Leaves);
+    }
+
+    #[test]
+    fn an_attach_left_for_an_attached_document_keeps_both() {
+        an_attach_left("chapter:left-attached", 302, Goes::ToAttached);
+    }
+
+    #[test]
+    fn an_attach_left_and_come_back_to_keeps_the_typing() {
+        an_attach_left("chapter:left-and-back", 303, Goes::Back);
+    }
+
+    /// P10b, review round 1: what is typed while an attach is still storing its document is
+    /// stored under that document, counted unsent (the sync engine does not hold the body
+    /// yet), and sent: by its own exchange if the pane stayed, as a closed body if it left,
+    /// without the author opening it again. If they came back, the attach that brought them
+    /// back shows it.
+    #[test]
+    fn typing_during_an_attach_is_stored_counted_and_sent_wherever_the_pane_goes() {
+        let b = Bodies::new();
+        let book = "book-typing";
+        crate::sync::sync_for_test(book);
+        // Over a stored copy, and over none (the seed path).
+        for (stored_first, doc) in [(true, "chapter:typing-adopt"), (false, "chapter:typing-seed")] {
+            for goes in [Goes::Stays, Goes::Leaves, Goes::Back] {
+                let mut typed_at = Vec::new();
+                for at in 0.. {
+                    let (_dir, disk, on_disk) = typed_and_unsent(&b, doc);
+                    if !stored_first {
+                        for key in block_on(disk.list(doc)).unwrap() {
+                            block_on(disk.delete(&key)).unwrap();
+                        }
+                    }
+                    let handle = crate::rinch_backend::create_editor();
+                    let (ran, typed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+                    let moves = {
+                        let (handle, ran, typed) = (handle.clone(), ran.clone(), typed.clone());
+                        move || {
+                            ran.set(true);
+                            // Before the document is in the editor there is nothing to type into.
+                            if handle.is_collaborating() {
+                                handle.set_read_only(false);
+                                assert!(handle.insert_text("During it. "));
+                                typed.set(true);
+                            }
+                            if goes != Goes::Stays {
+                                handle.stop_collaboration();
+                                assert!(claim_surface(311, "note:the-next"));
+                            }
+                            if goes == Goes::Back {
+                                assert!(claim_surface(311, doc));
+                            }
+                        }
+                    };
+                    let backend: Rc<dyn Store> = Rc::new(MovesOn {
+                        inner: disk.clone(),
+                        doc,
+                        at: Cell::new(at),
+                        moves: RefCell::new(Some(Box::new(moves))),
+                    });
+                    use_test_backend(backend.clone());
+                    crate::sync::take_sent_for_test();
+                    attach_body(311, handle.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                    let sent = crate::sync::take_sent_for_test();
+                    let unsent = crate::sync::label_has_unsent(doc);
+                    let case = format!("{doc} {goes:?} at call {at}");
+
+                    if typed.get() {
+                        typed_at.push(at);
+                        let stored = project_rescue(&block_on(on_disk.load()).unwrap().unwrap()).unwrap();
+                        assert!(stored.contains("During it."), "{case}: stored {stored}");
+                        assert!(stored.contains(if stored_first { "Typed and unsent." } else { "Seeded." }), "{case}");
+                        assert!(unsent, "{case}: counted unsent");
+                        let delivered = sent.contains(&format!("DELIVER {doc}"));
+                        if goes == Goes::Stays {
+                            assert!(body_is_open(doc) && crate::sync::is_registered_for_test(doc), "{case}: syncs");
+                        } else {
+                            assert!(delivered, "{case}: delivered as a closed body: {sent:?}");
+                        }
+                    }
+                    if goes == Goes::Back && ran.get() {
+                        // The attach that brought the author back, once it has the lock.
+                        let again = crate::rinch_backend::create_editor();
+                        attach_body(311, again.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                        let shown = shows(&again).expect("attached");
+                        assert!(!typed.get() || shown.contains("During it."), "{case}: shown {shown}");
+                    }
+                    release_surface(311);
+                    crate::sync::forget_unsent_label(doc);
+                    crate::sync::settle_for_test(doc);
+                    if !ran.get() {
+                        break;
+                    }
+                }
+                assert!(typed_at.len() > 1, "{doc} {goes:?}: typed during the attach");
+            }
+        }
+    }
+
+    /// P10b, review round 1: where nothing takes the document's lock (a browser without Web
+    /// Locks), another tab may put a different document in this one's place while an attach
+    /// runs. What was typed into the copy the attach had read is kept aside with that copy,
+    /// never appended to the other document, which stands as that tab stored it; the pane, if
+    /// it is still here, shows that one.
+    #[test]
+    fn typing_into_a_document_replaced_during_its_attach_is_kept_aside() {
+        let b = Bodies::new();
+        let theirs = b.hosted(&b.para("Put here by another tab."));
+        let shown = |bytes: &[u8]| project_rescue(&whole(bytes.to_vec())).unwrap();
+        let doc = "chapter:replaced-meanwhile";
+        for leaves in [false, true] {
+            let mut kept_some = false;
+            for at in 0.. {
+                let (_dir, disk, on_disk) = typed_and_unsent(&b, doc);
+                let handle = crate::rinch_backend::create_editor();
+                let (ran, typed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+                let publishing = Rc::new(Cell::new(false));
+                let moves = {
+                    let (handle, ran, typed, theirs) = (handle.clone(), ran.clone(), typed.clone(), theirs.clone());
+                    let (other_tab, disk, publishing) = (on_disk.clone(), disk.clone(), publishing.clone());
+                    move || {
+                        ran.set(true);
+                        let snapshots = block_on(disk.list(doc)).unwrap();
+                        publishing.set(snapshots.iter().any(|k| k.ends_with("/snapshot") && !k.ends_with("/g0/snapshot")));
+                        if handle.is_collaborating() {
+                            assert!(handle.insert_text("During it. "));
+                            typed.set(true);
+                        }
+                        block_on(other_tab.replace_unlocked(&theirs)).unwrap();
+                        if leaves {
+                            handle.stop_collaboration();
+                            assert!(claim_surface(321, "note:the-next"));
+                        }
+                    }
+                };
+                use_test_backend(Rc::new(MovesOn {
+                    inner: disk.clone(),
+                    doc,
+                    at: Cell::new(at),
+                    moves: RefCell::new(Some(Box::new(moves))),
+                }));
+                assert!(claim_surface(321, doc));
+                block_on(attach_body_inner(321, &handle, doc, "", BodyKind::Chapter)).unwrap();
+                let showing = shows(&handle);
+                release_surface(321);
+                crate::sync::forget_unsent_label(doc);
+                if !ran.get() {
+                    break;
+                }
+                // Two publishes of one document inside each other overwrite or sweep one
+                // another's generation: what the lock is for, and nothing here can undo.
+                if publishing.get() {
+                    continue;
+                }
+                let stored = project_rescue(&block_on(on_disk.load()).unwrap().unwrap()).unwrap();
+                let aside: Vec<String> = block_on(rescued_copies_in(&disk))
+                    .unwrap()
+                    .iter()
+                    .map(|(_, slot)| project_rescue(&block_on(read_rescued_copy_in(&disk, doc, slot)).unwrap().unwrap()).unwrap())
+                    .collect();
+                // Replaced as the publish began, the publish wins: then what was typed is in
+                // the document that stands.
+                if stored.contains("Typed and unsent.") {
+                    assert!(!typed.get() || stored.contains("During it.") || aside.iter().any(|c| c.contains("During it.")),
+                        "at call {at}: stored {stored}, aside {aside:?}");
+                    continue;
+                }
+                assert_eq!(stored, shown(&theirs), "at call {at}: the other tab's document stands as it was stored");
+                if typed.get() {
+                    kept_some = true;
+                    assert!(
+                        aside.iter().any(|c| c.contains("During it.") && c.contains("Typed and unsent.")),
+                        "at call {at}: kept aside: {aside:?}"
+                    );
+                }
+                if !leaves {
+                    assert_eq!(showing, Some(shown(&theirs)), "at call {at}: the pane takes the stored document");
+                }
+            }
+            assert!(kept_some, "replaced at least once after something was typed");
+        }
+    }
+
+    /// The pane's latest attach is the only one that may touch its editor or its session,
+    /// the same document's earlier one included.
+    #[test]
+    fn a_superseded_attach_leaves_the_editor_and_the_session_of_the_one_after_it() {
+        let b = Bodies::new();
+        let doc = "chapter:again";
+        let (_dir, disk, _) = typed_and_unsent(&b, doc);
+        use_test_backend(disk);
+        let handle = crate::rinch_backend::create_editor();
+        assert!(claim_surface(331, doc));
+        let first = claim_on(331, doc).unwrap();
+        let first_sink = block_on(attach_claimed(first, &handle, doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        let session = |claim, sink: &Rc<OutboundSink>| BodySession {
+            doc_id: doc.into(),
+            book_id: "book".into(),
+            kind: BodyKind::Chapter,
+            claim,
+            handle: handle.clone(),
+            sink: sink.clone(),
+        };
+        register_body_session(session(first, &first_sink));
+        assert!(body_is_open(doc) && surface_is_open(331));
+
+        // Away and back: the first session is not this document's editor any more, though it
+        // names the document the surface is bound to.
+        assert!(claim_surface(331, "note:between"));
+        assert!(!body_is_open(doc));
+        assert!(claim_surface(331, doc));
+        let second = claim_on(331, doc).unwrap();
+        assert!(!first.stands() && second.stands());
+        assert!(!body_is_open(doc), "its session was made under the first claim");
+        assert!(surface_is_open(331), "being attached");
+
+        let sink = block_on(attach_claimed(second, &handle, doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        register_body_session(session(second, &sink));
+        // The first attach, run late: before it begins, and as it registers.
+        assert!(block_on(attach_claimed(first, &handle, doc, "", BodyKind::Chapter)).unwrap().is_none());
+        assert!(handle.is_collaborating(), "the editor stays attached");
+        register_body_session(session(first, &first_sink));
+        let current = with_body_session(doc, |s| Rc::ptr_eq(&s.sink, &sink));
+        assert_eq!(current, Some(true), "the second attach's session stands");
+
+        second.attach_ended();
+        assert!(surface_is_open(331));
+        hold_read_only(331, &handle);
+        assert!(!surface_is_open(331), "held read-only: opening it again may do better");
+        release_surface(331);
+        crate::sync::forget_unsent_label(doc);
+    }
+
+    /// An attach that fails leaves an editor with no document behind it. The page must not
+    /// call what is typed there saved, and opening the node again tries again.
+    #[test]
+    fn a_failed_attach_is_said_and_can_be_tried_again() {
+        struct Fails;
+        impl Store for Fails {
+            fn get(&self, _: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+                Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+            }
+            fn put(&self, _: &str, _: &[u8]) -> rinch_storage::StorageFuture<()> {
+                Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+            }
+            fn delete(&self, _: &str) -> rinch_storage::StorageFuture<()> {
+                Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+            }
+            fn list(&self, _: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+                Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+            }
+        }
+        let b = Bodies::new();
+        let doc = "chapter:fails";
+        let (_dir, disk, _) = typed_and_unsent(&b, doc);
+        let handle = crate::rinch_backend::create_editor();
+        let attach =
+            || attach_body(341, handle.clone(), "book".into(), doc.into(), "<p>Served.</p>".into(), BodyKind::Chapter);
+        use_test_backend(Rc::new(Fails));
+        attach();
+        assert!(!surface_is_open(341));
+        assert!(seed_stall(341).is_some());
+        use_test_backend(disk);
+        BODY_RECOVERY.with(|r| r.set(Recovery::NotStarted));
+        attach();
+        assert!(surface_is_open(341) && body_is_open(doc));
+        assert!(seed_stall(341).is_none());
+        release_surface(341);
+    }
+
+    /// P10b, review round 1: whatever a pane shows after a scene, a document or nothing (a
+    /// node with no text, one shown read-only, the pane closed), the scene is a closed body
+    /// from then on: the engine lets go of it and delivers what it holds unsent.
+    #[test]
+    fn a_body_left_for_something_that_registers_none_is_delivered() {
+        let b = Bodies::new();
+        let book = "book-left";
+        crate::sync::sync_for_test(book);
+        let doc = "chapter:left-for-nothing";
+        for (what, leave) in [
+            ("read-only", (|handle: &EditorHandle| hold_read_only(351, handle)) as fn(&EditorHandle)),
+            ("another document", |_| assert!(claim_surface(351, "note:other"))),
+            ("closed", |_| release_surface(351)),
+        ] {
+            let (_dir, disk, _) = typed_and_unsent(&b, doc);
+            use_test_backend(disk);
+            let handle = crate::rinch_backend::create_editor();
+            attach_body(351, handle.clone(), book.into(), doc.into(), String::new(), BodyKind::Chapter);
+            assert!(crate::sync::is_registered_for_test(doc), "{what}: open, its editor's exchange carries it");
+            handle.set_read_only(false);
+            assert!(handle.insert_text("More. "));
+            assert!(crate::sync::label_has_unsent(doc));
+            crate::sync::take_sent_for_test();
+            crate::sync::settle_for_test(doc);
+            crate::sync::deliver_closed(doc, book);
+            assert_eq!(crate::sync::take_sent_for_test(), Vec::<String>::new(), "{what}: not delivered while open");
+            leave(&handle);
+            assert!(!crate::sync::is_registered_for_test(doc), "{what}: the engine let go of it");
+            assert_eq!(crate::sync::take_sent_for_test(), vec![format!("DELIVER {doc}")], "{what}");
+            release_surface(351);
+            crate::sync::forget_unsent_label(doc);
+            crate::sync::settle_for_test(doc);
+        }
+    }
+
+    /// P10b: a closed body's delivery carries its typing 1.5s after its pane left it, which
+    /// may be as the author comes back. A pane that has bound the body (its attach may have
+    /// read the stored copy already, with no session yet) settles it by its own exchange:
+    /// nothing is replaced under it, and its seed stays for that exchange to carry with.
+    #[test]
+    fn a_closed_bodys_carry_leaves_a_body_a_pane_is_opening() {
+        let b = Bodies::new();
+        let canonical = b.canonical();
+        let (seed, seeded) = b.seeded_from(&canonical);
+        let mine = b.edited(&seed, &seeded, &b.para("Written on device A. And more. Mine."));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        use_test_backend(backend.clone());
+        let doc = "chapter:reopening";
+        let store = DocStore::with_backend(backend.clone(), doc);
+        block_on(record_seed_in(&backend, doc, &seed)).unwrap();
+        block_on(store.replace_unlocked(&mine)).unwrap();
+        let line = block_on(store.read_line()).unwrap();
+
+        assert!(claim_surface(221, doc));
+        assert!(!body_is_open(doc), "bound, no session yet");
+        // Past the first look, as if it had bound while the carry waited for the lock.
+        assert_eq!(block_on(carry_closed_body_in(&backend, doc, "book", &canonical)).unwrap(), ClosedCarry::Open);
+        assert_eq!(block_on(carry_closed_body(doc, "book", &canonical)).unwrap(), ClosedCarry::Open);
+        assert_eq!(block_on(store.read_line()).unwrap(), line, "nothing replaced");
+        assert!(block_on(has_seed(doc)), "its seed stays");
+
+        // Let go again: carried.
+        release_surface(221);
+        assert_eq!(block_on(carry_closed_body(doc, "book", &canonical)).unwrap(), ClosedCarry::Carried);
+        crate::sync::forget_unsent_label(doc);
     }
 
     /// Review round 2: the editor's copy is taken after the stored copy has been read, and

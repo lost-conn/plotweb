@@ -25,13 +25,14 @@ pub struct AppStore {
     /// The rescue currently open in the viewer, with its projected text.
     pub rescue_open: Signal<Option<(String, String)>>,
     pub rescue_text: Signal<Option<String>>,
-    /// The body text of the chapter currently loaded in the editor, as `(doc_id, text)`.
+    /// The body text of each chapter loaded in an editor, by body document id: one entry
+    /// per open body (one per pane at most, P10b; `pages::book::panes::note_open_body`).
     ///
     /// The comparison base for a rescued copy. It cannot come from `chapters`: under
     /// local-first that list is projected from the `book:` structure document, which
     /// carries order and titles but no body text. The editor's own content is the only
     /// thing on this device that knows what the chapter currently says.
-    pub open_body: Signal<Option<(String, String)>>,
+    pub open_body: Signal<std::collections::HashMap<String, String>>,
     /// The signed-in account's custom spellcheck words — the ones they told the
     /// editor were not mistakes.
     ///
@@ -123,7 +124,7 @@ impl AppStore {
             rescued: Signal::new(Vec::new()),
             rescue_open: Signal::new(None),
             rescue_text: Signal::new(None),
-            open_body: Signal::new(None),
+            open_body: Signal::new(std::collections::HashMap::new()),
             user_dictionary: Signal::new(Vec::new()),
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),

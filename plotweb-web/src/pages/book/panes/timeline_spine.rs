@@ -44,7 +44,7 @@ use super::super::state::BookState;
 fn spine_memo(state: BookState, store: AppStore) -> Memo<sp::Spine> {
     let last: std::rc::Rc<std::cell::RefCell<sp::Spine>> = Default::default();
     Memo::new(move || {
-        if !matches!(state.active_pane.get(), super::super::BookPane::Timeline) {
+        if !state.all_panes().iter().any(|p| matches!(p.view.get(), super::super::BookPane::Timeline)) {
             return last.borrow().clone();
         }
         let s = current(state, store);
@@ -106,7 +106,7 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
     let tip = e.tip.clone();
     rsx! {
         div {
-            class: {format!("{}{}", class, if state.loaded_chapter_id.get().as_deref() == Some(lit.as_str()) { " is-on" } else { "" })},
+            class: {format!("{}{}", class, if state.focused().scene_loaded.get().as_deref() == Some(lit.as_str()) { " is-on" } else { "" })},
             data-id: {id.clone()},
             role: "button",
             tabindex: "0",
@@ -131,8 +131,9 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
 
 /// Open a note from the spine. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    state.note_return.set(super::super::BookPane::Timeline);
-    super::notes::open_note_row(state, store, id.to_string());
+    let pane = state.focused();
+    pane.note_return.set(super::super::BookPane::Timeline);
+    super::notes::open_note_row(state, store, pane, id.to_string());
 }
 
 fn refs_line(titles: &[String]) -> String {

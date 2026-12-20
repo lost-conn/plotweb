@@ -18,6 +18,7 @@ use super::panes::editor::scroll_to_text_in_editor;
 /// Render a feedback card in the editor sidebar.
 pub(super) fn editor_feedback_item<AR, RF, DF, ARO, RFO, DFO>(
     __scope: &mut RenderScope,
+    surface: u32,
     fb: BetaFeedback,
     scroll_target: Signal<Option<(String, String)>>,
     reply_drafts: Signal<HashMap<String, String>>,
@@ -33,6 +34,8 @@ where
     RFO: Fn() + 'static,
     DFO: Fn() + 'static,
 {
+    // Read only by the web build's scroll (native has no DOM walk).
+    let _ = surface;
     let _fb_id = fb.id.clone();
     let fb_id3 = fb.id.clone();
     let fb_id4 = fb.id.clone();
@@ -99,7 +102,7 @@ where
                     // Web-only: `scroll_to_text_in_editor` walks the DOM editor.
                     crate::web_only! {
                         let closure = wasm_bindgen::closure::Closure::once(move || {
-                            scroll_to_text_in_editor(&data.0, &data.1);
+                            scroll_to_text_in_editor(surface, &data.0, &data.1);
                         });
                         if let Some(w) = crate::platform::window() {
                             w.set_timeout_with_callback_and_timeout_and_arguments_0(
