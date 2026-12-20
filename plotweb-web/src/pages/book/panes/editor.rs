@@ -231,7 +231,9 @@ where
 
     let layout = rsx! {
         div {
-            class: {move || if editor_writing.get() { "editor-layout is-writing" } else { "editor-layout" }},
+            // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
+            // because one is written in.
+            class: {move || if editor_writing.get() && !state.beside() { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 
@@ -449,13 +451,13 @@ where
                         // nowhere else until the content comes out. See
                         // `pages::book::stall`.
                         "unsupported" => "Unsaved — unsupported content".to_string(),
+                        "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+                        "not-read" => super::super::surface::NOT_READ.to_string(),
                         _ => "Unsaved".to_string(),
                     }}
                 }
             }
         }
     };
-    // Its scroll place, which Back from a card chip's note returns to (P8b).
-    super::super::scene_card::remember_editor(&layout);
     layout
 }

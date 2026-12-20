@@ -56,6 +56,9 @@ pub struct AppStore {
     /// account. The durable copy is in local storage (see
     /// [`crate::chrome_settings`]). Defaults on.
     pub chrome_fade_enabled: Signal<bool>,
+    /// Whether a project's page can show panes side by side on **this device** (phase P,
+    /// P10c; see [`crate::panes_settings`]). Off by default until P10f.
+    pub split_panes: Signal<bool>,
     /// Books this build is too old to sync: the server answered `426` for them, so the
     /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
     /// reload. Drives the "needs a newer PlotWeb" banner. See `sync`'s upgrade hold.
@@ -128,6 +131,7 @@ impl AppStore {
             user_dictionary: Signal::new(Vec::new()),
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
+            split_panes: Signal::new(false),
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),

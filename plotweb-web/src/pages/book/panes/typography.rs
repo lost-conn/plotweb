@@ -124,7 +124,12 @@ pub(in crate::pages::book) const MANUSCRIPT_GONE: &str =
 /// Show the open manuscript's typography in the pane (P9c), as it opens: the pane is
 /// that manuscript's until it is opened again.
 pub(in crate::pages::book) fn show_open_manuscripts(state: BookState, store: AppStore) {
-    let root = super::super::open_ms::current(state, store);
+    show_manuscripts(state, store, super::super::open_ms::current(state, store));
+}
+
+/// Show manuscript `root`'s typography ([`show_open_manuscripts`]; the stored layout and
+/// Back name the one they had).
+pub(in crate::pages::book) fn show_manuscripts(state: BookState, store: AppStore, root: Option<String>) {
     state.typography_of.set(root.clone());
     if state.font_status.get().as_deref() == Some(MANUSCRIPT_GONE) {
         state.font_status.set(None);

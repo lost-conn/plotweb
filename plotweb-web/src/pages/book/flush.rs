@@ -140,9 +140,10 @@ pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppSt
 ///
 /// [`super::surface::set_view`] runs this before the pane's view changes, so an exit that
 /// changes what a pane shows needs nothing more. Safe to call when nothing is pending or
-/// no editor is open — it no-ops. The synopsis being typed in the scene card (page-wide,
-/// for the focused pane's scene) is written too.
+/// no editor is open — it no-ops. The synopsis being typed in the pane's scene card is
+/// written too.
 pub(in crate::pages::book) fn flush_surface(state: BookState, store: AppStore, pane: PaneState) {
+    let state = state.at(pane);
     super::scene_card::flush_synopsis(state, store);
     flush_chapter_title(state, store, pane);
     match pane.view.get() {
@@ -168,8 +169,8 @@ pub(in crate::pages::book) fn flush_all(state: BookState, store: AppStore) {
 /// IndexedDB write issued here does not survive the page going. Every pane's.
 pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
     // A synopsis being typed is saved too; its field stays open for the author's return.
-    super::scene_card::save_synopsis_now(state, store);
     for pane in state.all_panes() {
+        super::scene_card::save_synopsis_now(state.at(pane), store);
         flush_chapter_title(state, store, pane);
         if let BookPane::NoteEditor(id) = pane.view.get() {
             flush_note(state, pane, id);
@@ -231,13 +232,20 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
         rinch_core::clear_timeout(h);
         pane.timer.set(None);
     }
-    // The note half of the same veto — see `flush_chapter`.
-    if stall::veto_if_stalled(pane.id, &pane.handle.get(), &state.bid_signal.get(), pane.note_status) {
+    // The note half of the same veto — see `flush_chapter`. Its title and colour are not in
+    // its text: they are written all the same, and so they are while the text is still on
+    // its way (the view moved to the note before it arrived, P10c).
+    if stall::veto_if_stalled(pane.id, &pane.handle.get(), &state.bid_signal.get(), pane.note_status)
+        || pane.loaded.get().as_deref() != Some(note_id.as_str())
+    {
+        flush_heading(state, pane, &note_id);
         return;
     }
     if !claim_write(pane.loaded, pane.dirty, &note_id) {
         return;
     }
+    let typed = pane.text_edited.get();
+    pane.text_edited.set(false);
     let content =
         crate::pages::editor_utils::editor_content_json(&pane.handle.get()).unwrap_or_default();
     let bid = state.bid_signal.get();
@@ -259,6 +267,7 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
     let links = crate::local_project::note_links(&bid, &note_id, &content);
     // These native writes (phase P, P7b) are the save; say only what they came to.
     use crate::local_project::NoteSave;
+    let (heading_edited, indexed) = (title_edit.is_some() || color_edit.is_some(), links == NoteSave::Saved);
     match meta.and(links) {
         NoteSave::Saved => {
             // The project is stored a moment later, in several round trips: until it is,
@@ -293,15 +302,64 @@ pub(in crate::pages::book) fn flush_note(state: BookState, pane: PaneState, note
             );
             pane.note_status.set("queued");
         }
-        // Refused: nothing written; stays dirty for the next save.
+        // Refused while the text is in its own document, where every key put it (a note in
+        // the trash: §19.1 item 10). The text is not what could not be saved, so it holds no
+        // pane open (`stage::stuck`); a changed title or colour stays pending, and is said.
+        NoteSave::Refused if crate::local_store::surface_is_open(pane.id) => {
+            pane.dirty.set(heading_edited || !indexed);
+            pane.note_status.set(match (indexed, heading_edited) {
+                (true, false) => "saved",
+                (true, true) => "heading-refused",
+                (false, _) => "error",
+            });
+        }
+        // Refused, with no document behind the editor: nothing written; stays dirty for the
+        // next save.
         NoteSave::Refused => {
             pane.dirty.set(true);
+            pane.text_edited.set(typed);
             pane.note_status.set("error");
         }
         // The text could not be given its body name: it is kept as a rescued copy, not
         // in the note, and the editor is held read-only. Nothing more to save here.
         NoteSave::Stranded => {
             pane.note_status.set("stranded");
+        }
+    }
+}
+
+/// Write the title and colour typed for note `note_id`, its text not being writable now
+/// (not here yet, or not in its document: [`flush_note`]). Nothing is said of the text: the
+/// save line goes on saying what is wrong with it.
+fn flush_heading(state: BookState, pane: PaneState, note_id: &str) {
+    if !pane.heading_edited() {
+        return;
+    }
+    let bid = state.bid_signal.get();
+    let now = (pane.note_title.get(), pane.note_color.get());
+    let saved = pane.note_heading_saved.get();
+    let (title, color) = heading_edits(&saved, &now.0, now.1.as_deref());
+    let before = crate::local_project::project_heads(&bid);
+    let was = crate::local_project::note_was(&bid, note_id);
+    use crate::local_project::{NoteSave, QueuedNoteSave};
+    match crate::local_project::note_meta(&bid, note_id, title.as_deref(), color.as_deref()) {
+        NoteSave::Saved => {
+            if let (Some(before), Some(was)) = (before, was) {
+                crate::local_project::keep_until_stored(&bid, note_id, &before, QueuedNoteSave::new(title, color, was));
+            }
+        }
+        NoteSave::Waiting => {
+            let was = crate::local_project::Was::one(saved.0, saved.1, None);
+            crate::local_project::queue_note_save(&bid, note_id, QueuedNoteSave::new(title, color, was));
+        }
+        NoteSave::Refused | NoteSave::Stranded => return,
+    }
+    pane.note_heading_saved.set(now);
+    // Pending for its heading alone, the pane has nothing left to write.
+    if !pane.text_edited.get() {
+        pane.dirty.set(false);
+        if pane.note_status.get() == "unsaved" {
+            pane.note_status.set("saved");
         }
     }
 }

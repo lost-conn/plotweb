@@ -188,6 +188,21 @@ pub fn is_offline() -> bool {
     }
 }
 
+/// Whether this device is worked by touch first (a phone, a tablet): giving a text the
+/// keyboard brings one up on the screen there.
+pub fn touch_first() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        window()
+            .and_then(|w| w.match_media("(hover: none) and (pointer: coarse)").ok().flatten())
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// The calendar date `(year, month, day)` at `epoch_secs` (UTC seconds) where this
 /// device is: the browser's time zone, or natively the system's (Unix: `localtime_r`).
 /// `None` where it cannot be told (the caller shows the UTC date).

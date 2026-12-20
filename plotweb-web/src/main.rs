@@ -13,6 +13,7 @@ pub mod scene_card_model;
 pub mod scenes_model;
 pub mod panes_model;
 pub mod chrome_settings;
+pub mod panes_settings;
 pub mod client_id;
 pub mod find;
 pub mod local_book;
@@ -86,6 +87,7 @@ fn app() -> NodeHandle {
     // typing? Same "read before any editor exists" reasoning as spellcheck, just
     // above.
     chrome_settings::hydrate(store);
+    panes_settings::hydrate(store);
 
     // Which books are cut over, as far as this device was last told. Read before the
     // session check, because it decides whether writing on this device can reach the
@@ -97,7 +99,9 @@ fn app() -> NodeHandle {
     // The P10a typing-latency harness, in place of the app (`--features perf-harness`
     // only; `pages::book::perf_panes`).
     #[cfg(feature = "perf-harness")]
-    if let Some(cfg) = crate::pages::book::perf_panes::requested() {
+    if let Some(cfg) = crate::pages::book::perf_panes::requested()
+        && !crate::pages::book::perf_panes::drives_the_page(store, &cfg)
+    {
         return rsx! {
             ThemeProvider {
                 primary_color_fn: Rc::new(|| "teal"),

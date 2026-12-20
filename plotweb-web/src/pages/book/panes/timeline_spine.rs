@@ -36,6 +36,7 @@ use rinch::prelude::*;
 use crate::store::AppStore;
 
 use super::super::spine_layout::{self as sp, Card, Loose, Row, SceneEntry};
+use super::super::stage::{self, How};
 use super::super::state::BookState;
 
 /// The spine, worked out once per change of what it reads. While the timeline is not
@@ -106,16 +107,16 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
     let tip = e.tip.clone();
     rsx! {
         div {
-            class: {format!("{}{}", class, if state.focused().scene_loaded.get().as_deref() == Some(lit.as_str()) { " is-on" } else { "" })},
+            class: {format!("{}{}", class, if super::timeline::is_open_scene(state, &lit) { " is-on" } else { "" })},
             data-id: {id.clone()},
             role: "button",
             tabindex: "0",
             aria-label: {aria.clone()},
             title: {tip.clone()},
-            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a),
+            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
             onkeydown: move |k: &rinch::prelude::KeyEventData| {
                 if k.key == "Enter" || k.is_space() {
-                    super::super::scene_nav::open_from_timeline(state, store, &open_b);
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::held(k.shift || k.ctrl || k.meta));
                     return true;
                 }
                 false
@@ -131,7 +132,8 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
 
 /// Open a note from the spine. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    let pane = state.focused();
+    let view = crate::panes_model::View::Node(id.to_string());
+    let Some(pane) = stage::place(state, store, &view, How::pressed()) else { return };
     pane.note_return.set(super::super::BookPane::Timeline);
     super::notes::open_note_row(state, store, pane, id.to_string());
 }

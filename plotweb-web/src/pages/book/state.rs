@@ -15,6 +15,7 @@ use plotweb_common::{
     ImportChapter, ImportPreviewChapter,
 };
 use rinch_core::Signal;
+use rinch_core::reactive::Owner;
 
 use crate::rinch_backend::EditorHandle;
 
@@ -53,7 +54,7 @@ pub(super) struct SpellMenu {
 /// whether or not spellcheck is switched on — the switch lives in the plugin's
 /// shared state (see `crate::spell::plugin`), so flipping it costs a repaint
 /// rather than the author's undo stack.
-pub(super) fn spellchecked_editor() -> EditorHandle {
+pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHandle {
     let handle = crate::rinch_backend::create_editor();
     crate::spell::plugin::register(&handle);
     // The find panel's highlighter, registered here for exactly the same reason
@@ -61,7 +62,7 @@ pub(super) fn spellchecked_editor() -> EditorHandle {
     // discards the undo history, so both plugins go on before there is any.
     // Distinct `PluginKey`s, so neither displaces the other, and a decoration
     // from each over the same word lands as one span carrying both classes.
-    crate::find::plugin::register(&handle);
+    crate::find::plugin::register(&handle, pane);
     // And the empty-editor prompt, for the same reason: its first non-empty text is what
     // installs it. Nothing shows until `book_page` gives it a text to show.
     handle.set_placeholder(CONTAINER_PLACEHOLDER);
@@ -75,6 +76,74 @@ pub(super) fn spellchecked_editor() -> EditorHandle {
 pub(super) const CONTAINER_PLACEHOLDER: &str =
     "Text before what this contains: an epigraph, an introduction (optional)";
 
+/// What each pane has of its own besides its editor (phase P, P10c): the state of the
+/// views a pane draws, which the page used to hold once because it drew one of each. Two
+/// panes can show two scenes (two cards), two notes (two time fields, two sigil menus),
+/// or History and Typography of two manuscripts.
+///
+/// The fields have the names [`BookState`] gives them: [`BookState::at`] puts a pane's in
+/// their place, so a pane's drawing code reads `state.card` and gets its own.
+#[derive(Clone, Copy)]
+pub(super) struct PaneTools {
+    pub spell_menu: Signal<Option<SpellMenu>>,
+    pub font_settings: Signal<FontSettings>,
+    pub font_status: Signal<Option<String>>,
+    pub typography_of: Signal<Option<String>>,
+    pub history_of: Signal<Option<String>>,
+    pub open_slot: Signal<&'static str>,
+    pub show_feedback_sidebar: Signal<bool>,
+    pub sigil_active: Signal<Option<super::sigils::ActiveSigil>>,
+    pub sigil_caret: Signal<Option<crate::pages::editor_utils::CaretAnchor>>,
+    pub sigil_rows: Signal<Vec<super::sigils::Completion>>,
+    pub sigil_highlight: Signal<usize>,
+    pub time_editing: Signal<Option<String>>,
+    pub time_draft: Signal<String>,
+    pub time_error: Signal<Option<String>>,
+    pub card: super::scene_card::CardState,
+    pub history: super::panes::history::HistoryLists,
+    pub history_preview_commit: Signal<Option<String>>,
+    pub history_preview_chapters: Signal<Vec<Chapter>>,
+    pub history_preview_content: Signal<Option<Chapter>>,
+    pub history_diff: Signal<Option<CommitDiff>>,
+    pub history_aside: Signal<Option<(String, Vec<super::panes::history::AsidePassage>)>>,
+    pub binder_levels_text: Signal<String>,
+    pub status_new_text: Signal<String>,
+    pub status_error: Signal<Option<String>>,
+    pub status_pending: Signal<Option<(String, String)>>,
+}
+
+impl PaneTools {
+    pub fn new() -> Self {
+        PaneTools {
+            spell_menu: Signal::new(None),
+            font_settings: Signal::new(FontSettings::default()),
+            font_status: Signal::new(None),
+            typography_of: Signal::new(None),
+            history_of: Signal::new(None),
+            open_slot: Signal::new(""),
+            show_feedback_sidebar: Signal::new(false),
+            sigil_active: Signal::new(None),
+            sigil_caret: Signal::new(None),
+            sigil_rows: Signal::new(Vec::new()),
+            sigil_highlight: Signal::new(0),
+            time_editing: Signal::new(None),
+            time_draft: Signal::new(String::new()),
+            time_error: Signal::new(None),
+            card: super::scene_card::CardState::new(),
+            history: super::panes::history::HistoryLists::new(),
+            history_preview_commit: Signal::new(None),
+            history_preview_chapters: Signal::new(Vec::new()),
+            history_preview_content: Signal::new(None),
+            history_diff: Signal::new(None),
+            history_aside: Signal::new(None),
+            binder_levels_text: Signal::new(String::new()),
+            status_new_text: Signal::new(String::new()),
+            status_error: Signal::new(None),
+            status_pending: Signal::new(None),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct BookState {
     // ── The panes (phase P, P10b; `docs/phase-p10-panes.md` §2, §7.1) ─
@@ -83,9 +152,54 @@ pub(super) struct BookState {
     pub layout: Signal<crate::panes_model::Layout>,
     /// One [`PaneState`] per pane of the layout (one, while P10b draws one).
     pub panes: Signal<Vec<PaneState>>,
+    /// Split panes are on, on this device, for as long as this page is open
+    /// (`crate::panes_settings`; phase P, P10c). Off: one pane, drawn as the page always
+    /// was, and the stored layout of a page that had several is left as it is.
+    pub split: bool,
+    /// The pane this copy of the page's state speaks for ([`BookState::at`]), if any.
+    pub own: Option<PaneState>,
+    /// The page's scope: what a pane opened from an event makes its signals in
+    /// ([`BookState::make_pane`]).
+    pub owner: PageOwner,
+    /// The panes by when they last had the focus, the latest first: where "beside" opens
+    /// when every pane is in use (§3.2).
+    pub recent: Signal<Vec<crate::panes_model::PaneId>>,
+    /// The pane whose teal line flashes (it already showed what was opened, §8), and a
+    /// number that moves each time so the same pane can flash again.
+    pub flash: Signal<Option<(crate::panes_model::PaneId, u64)>>,
+    /// The width of the whole page, and of the part the panes are drawn in: measured, and
+    /// what every column's width in pixels comes from (§4.1).
+    pub workspace_px: Signal<f32>,
+    pub stage_px: Signal<f32>,
+    /// What the page says about its panes (one was reused, a follow pane was pinned).
+    /// With the pane it is about, when that pane holds text that could not be saved (the
+    /// message then offers the way out: `stage::say_stuck`).
+    pub pane_toast: Signal<Option<(String, Option<crate::panes_model::PaneId>)>>,
+    pub pane_toast_gen: Signal<u64>,
+    /// The History pane whose version the restore dialog is asking about.
+    pub restore_in: Signal<crate::panes_model::PaneId>,
+    /// Until when (a number that moves, see `stage`) only this pane may take the focus
+    /// from the keyboard: an opener has just put it there.
+    pub focus_guard: Signal<Option<(crate::panes_model::PaneId, u64)>>,
+    /// The things opened lately, the latest first: what an empty pane offers (§3.2).
+    pub opened: Signal<Vec<crate::panes_model::View>>,
+    /// The pane whose ⋯ menu is open.
+    pub pane_menu: Signal<Option<crate::panes_model::PaneId>>,
+    /// The stored layout, until the binder is here to check what it names.
+    pub layout_wanted: Signal<Option<crate::panes_model::Layout>>,
+    /// A column handle being dragged.
+    pub resizing: Signal<Option<super::stage::Resizing>>,
     /// Whether the layout may be written over this device's stored record
     /// (`panes_store`), and its pending write.
     pub layout_writes: Signal<super::panes_store::Writes>,
+    /// The stored layout is being put up, a pane at a time (`stage::apply_wanted`): what is
+    /// open where is not known until it is all there, so no pane follows anything yet.
+    pub filling: Signal<bool>,
+    /// The manuscript this device last worked in has been looked for (`open_ms::restore`).
+    pub open_ms_read: Signal<bool>,
+    /// The structure, and whether read-only, that what is open was last opened on (the
+    /// page's own effect keeps it, after opening again whatever was open on another).
+    pub opened_as: Signal<(Option<crate::local_book::Structure>, bool)>,
     pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
     /// True while the author is actively typing in the chapter editor — sidebar,
     /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
@@ -366,6 +480,25 @@ pub(super) struct BookState {
     pub edit_book_cover: Signal<Option<String>>,
 }
 
+/// The scope the book page's signals belong to (itself one of them, so that the page's
+/// state stays `Copy`).
+#[derive(Clone, Copy)]
+pub(super) struct PageOwner(Signal<Option<Owner>>);
+
+impl PageOwner {
+    fn here() -> Self {
+        PageOwner(Signal::new(rinch_core::reactive::current_owner()))
+    }
+
+    /// Run `f` as the page: what it creates lives as long as the page does.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        match rinch_core::untracked(|| self.0.get()) {
+            Some(owner) => owner.run(f),
+            None => f(),
+        }
+    }
+}
+
 impl BookState {
     /// The focused pane: what the tools, Find, the open manuscript and the keyboard
     /// shortcuts act on (§3.1, §3.4). While P10b draws one pane, the only one.
@@ -376,9 +509,69 @@ impl BookState {
         })
     }
 
+    /// The page's state as `pane` has it (P10c): everything a pane keeps for itself (its
+    /// card, its menus, its History, its manuscript) in place of the page's. What draws a
+    /// pane, and what a pane's own controls do, is given this one, so it never asks which
+    /// pane is focused.
+    ///
+    /// The page's own copy is for what is the page's. Reading a pane's field from it reads
+    /// the first pane's: with split panes on, anything that acts for the focused pane says
+    /// `state.at(state.focused())`.
+    pub fn at(&self, pane: PaneState) -> BookState {
+        BookState {
+            own: Some(pane),
+            manuscript: pane.manuscript,
+            spell_menu: pane.tools.spell_menu,
+            font_settings: pane.tools.font_settings,
+            font_status: pane.tools.font_status,
+            typography_of: pane.tools.typography_of,
+            history_of: pane.tools.history_of,
+            open_slot: pane.tools.open_slot,
+            show_feedback_sidebar: pane.tools.show_feedback_sidebar,
+            sigil_active: pane.tools.sigil_active,
+            sigil_caret: pane.tools.sigil_caret,
+            sigil_rows: pane.tools.sigil_rows,
+            sigil_highlight: pane.tools.sigil_highlight,
+            time_editing: pane.tools.time_editing,
+            time_draft: pane.tools.time_draft,
+            time_error: pane.tools.time_error,
+            card: pane.tools.card,
+            history: pane.tools.history,
+            history_preview_commit: pane.tools.history_preview_commit,
+            history_preview_chapters: pane.tools.history_preview_chapters,
+            history_preview_content: pane.tools.history_preview_content,
+            history_diff: pane.tools.history_diff,
+            history_aside: pane.tools.history_aside,
+            binder_levels_text: pane.tools.binder_levels_text,
+            status_new_text: pane.tools.status_new_text,
+            status_error: pane.tools.status_error,
+            status_pending: pane.tools.status_pending,
+            ..*self
+        }
+    }
+
+    /// The pane this state speaks for: its own ([`Self::at`]), else the focused one.
+    pub fn here(&self) -> PaneState {
+        self.own.unwrap_or_else(|| self.focused())
+    }
+
+    /// Make pane `id`, its signals the page's: a pane is opened from an event, in no
+    /// scope, or in that of a row about to be redrawn, and has to live as long as the page
+    /// does (a late answer may still name it after it is closed).
+    pub fn make_pane(&self, id: crate::panes_model::PaneId) -> PaneState {
+        let pane = self.owner.run(|| PaneState::new(id, Signal::new(None)));
+        self.panes.update(|panes| panes.push(pane));
+        pane
+    }
+
     /// Pane `id`, while it exists (a closed pane's id is never given again).
     pub fn pane(&self, id: crate::panes_model::PaneId) -> Option<PaneState> {
         self.panes.with(|panes| panes.iter().find(|p| p.id == id).copied())
+    }
+
+    /// Whether several panes are open side by side.
+    pub fn beside(&self) -> bool {
+        self.split && self.layout.with(|l| l.pane_count()) > 1
     }
 
     /// Every pane, in no particular order.
@@ -404,19 +597,49 @@ impl BookState {
     }
 
     /// The state of `book_id`'s page, opened as `page` ([`crate::open_page::begin`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(book_id: &str, page: u64) -> Self {
+        Self::make(book_id, page, false)
+    }
+
+    /// [`Self::new`], with split panes on or off for as long as the page is open
+    /// (`crate::panes_settings`).
+    pub fn make(book_id: &str, page: u64, split: bool) -> Self {
+        let manuscript = Signal::new(None);
+        // With the switch off the page has one pane and the two are the same signals, as
+        // they were; with it on, each pane has its own (`PaneState::manuscript`).
+        let first = if split { PaneState::new(1, Signal::new(None)) } else { PaneState::new(1, manuscript) };
+        let tools = first.tools;
         Self {
             page,
+            split,
+            own: None,
+            owner: PageOwner::here(),
             // One pane, showing the manuscript view: today's page (§2.4). The layout this
             // device kept is read once the page is built (`panes_store::restore`).
             layout: Signal::new(crate::panes_model::Layout::single(crate::panes_model::View::Manuscript(None))),
-            panes: Signal::new(vec![PaneState::new(1)]),
+            panes: Signal::new(vec![first]),
+            recent: Signal::new(vec![1]),
+            flash: Signal::new(None),
+            workspace_px: Signal::new(0.0),
+            stage_px: Signal::new(0.0),
+            pane_toast: Signal::new(None),
+            pane_toast_gen: Signal::new(0),
+            restore_in: Signal::new(1),
+            focus_guard: Signal::new(None),
+            opened: Signal::new(Vec::new()),
+            pane_menu: Signal::new(None),
+            layout_wanted: Signal::new(None),
+            resizing: Signal::new(None),
             layout_writes: Signal::new(super::panes_store::Writes::NotRead),
+            filling: Signal::new(false),
+            open_ms_read: Signal::new(false),
+            opened_as: Signal::new((None, true)),
             layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),
 
-            spell_menu: Signal::new(None),
+            spell_menu: tools.spell_menu,
 
             find_open: Signal::new(false),
             find_query: Signal::new(String::new()),
@@ -432,7 +655,7 @@ impl BookState {
             find_confirm: Signal::new(false),
 
             bid_signal: Signal::new(book_id.to_string()),
-            manuscript: Signal::new(None),
+            manuscript,
 
             read_only: Signal::new(true),
             load_failed: Signal::new(false),
@@ -440,19 +663,18 @@ impl BookState {
             load_slow: Signal::new(false),
             notes_failed: Signal::new(false),
 
-
-            font_settings: Signal::new(FontSettings::default()),
-            font_status: Signal::new(None),
-            typography_of: Signal::new(None),
-            history_of: Signal::new(None),
-            open_slot: Signal::new(""),
+            font_settings: tools.font_settings,
+            font_status: tools.font_status,
+            typography_of: tools.typography_of,
+            history_of: tools.history_of,
+            open_slot: tools.open_slot,
 
             beta_links: Signal::new(Vec::new()),
             beta_feedback: Signal::new(Vec::new()),
             show_beta_link_modal: Signal::new(false),
             new_beta_reader_name: Signal::new(String::new()),
             new_beta_max_chapter: Signal::new(None),
-            show_feedback_sidebar: Signal::new(false),
+            show_feedback_sidebar: tools.show_feedback_sidebar,
 
             reply_drafts: Signal::new(HashMap::new()),
 
@@ -484,20 +706,20 @@ impl BookState {
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
 
-            sigil_active: Signal::new(None),
-            sigil_caret: Signal::new(None),
-            sigil_rows: Signal::new(Vec::new()),
-            sigil_highlight: Signal::new(0),
+            sigil_active: tools.sigil_active,
+            sigil_caret: tools.sigil_caret,
+            sigil_rows: tools.sigil_rows,
+            sigil_highlight: tools.sigil_highlight,
             sigil_doc: Signal::new(None),
-            time_editing: Signal::new(None),
-            time_draft: Signal::new(String::new()),
-            time_error: Signal::new(None),
+            time_editing: tools.time_editing,
+            time_draft: tools.time_draft,
+            time_error: tools.time_error,
             calendar_name_draft: Signal::new(String::new()),
             calendar_rows: Signal::new(Vec::new()),
             calendar_row_ids: Signal::new(Vec::new()),
             calendar_status: Signal::new(None),
             span_rule_status: Signal::new(None),
-            card: super::scene_card::CardState::new(),
+            card: tools.card,
             notes_filter: Signal::new(super::notes_filter::Filter::default()),
             notes_selected: Signal::new(None),
             timeline_order: Signal::new(Default::default()),
@@ -514,15 +736,15 @@ impl BookState {
             ghost_label: Signal::new(String::new()),
             ghost_color: Signal::new("teal".to_string()),
 
-            history: super::panes::history::HistoryLists::new(),
-            history_preview_commit: Signal::new(None),
-            history_preview_chapters: Signal::new(Vec::new()),
-            history_preview_content: Signal::new(None),
-            history_diff: Signal::new(None),
+            history: tools.history,
+            history_preview_commit: tools.history_preview_commit,
+            history_preview_chapters: tools.history_preview_chapters,
+            history_preview_content: tools.history_preview_content,
+            history_diff: tools.history_diff,
             show_restore_confirm: Signal::new(None),
             restore_error: Signal::new(None),
             restore_busy: Signal::new(false),
-            history_aside: Signal::new(None),
+            history_aside: tools.history_aside,
 
             binder_drag: Signal::new(None),
             binder_drop: Signal::new(None),
@@ -533,7 +755,7 @@ impl BookState {
             binder_trash_open: Signal::new(false),
             binder_renaming: Signal::new(None),
             binder_rename_text: Signal::new(String::new()),
-            binder_levels_text: Signal::new(String::new()),
+            binder_levels_text: tools.binder_levels_text,
             new_ms_open: Signal::new(false),
             new_ms_title: Signal::new(String::new()),
             new_ms_levels: Signal::new(String::new()),
@@ -549,9 +771,9 @@ impl BookState {
             dup_source: Signal::new(String::new()),
             ms_filter: Signal::new(Default::default()),
             ms_filter_open: Signal::new(false),
-            status_new_text: Signal::new(String::new()),
-            status_error: Signal::new(None),
-            status_pending: Signal::new(None),
+            status_new_text: tools.status_new_text,
+            status_error: tools.status_error,
+            status_pending: tools.status_pending,
             timeline_more: Signal::new(None),
 
             show_book_settings_modal: Signal::new(false),

@@ -5,15 +5,17 @@
 //! the same key in the device's local store on the desktop, the layout as
 //! `panes_model::Layout::to_json` writes it (format `v1`). Per device, never synced.
 //!
-//! **P10b ships dark**: the page still opens as it always has, one pane on the manuscript
-//! view, and the record is not applied (what a stored layout shows comes with P10c's
-//! "Split panes" switch). What P10b does is keep the record:
+//! **With "Split panes" off** (`crate::panes_settings`) the page opens as it always has, one
+//! pane on the manuscript view, and the record is not applied, only kept. **With it on**
+//! (P10c) the record is the page's layout: [`super::stage`] puts it up once the binder is
+//! here to check what it names. Either way:
 //!
-//! - it reads it as the page opens and repairs it ([`decide`]); a record it cannot read,
-//!   or one from a later format, is **set aside** under `….unread` (kept, never
+//! - it is read as the page opens and repaired ([`decide`]); a record this build cannot
+//!   read, or one from a later format, is **set aside** under `….unread` (kept, never
 //!   overwritten) and a fresh one written;
-//! - a readable record with more than one pane can only come from a later build: it is
-//!   **left as it is** and this build writes nothing over it this session;
+//! - a readable record this page does not show is **left as it is**, and nothing is written
+//!   over it this session: several panes with the switch off (they come back with it), and,
+//!   with it on, panes stacked in a column, which only a later build makes;
 //! - otherwise the page's layout is written a moment after it changes
 //!   ([`save_soon`], 500ms) and when the page is hidden or left ([`save_now`]);
 //! - and every write first reads what is stored again ([`over`]): a record written since
@@ -48,17 +50,19 @@ pub(super) enum Writes {
 /// What reading the stored record comes to.
 #[derive(Debug, PartialEq)]
 pub(super) enum Loaded {
-    /// Nothing stored, or a one-pane layout (repaired; its repairs listed): this build's
-    /// to write.
+    /// Nothing stored, or a layout this page can show (repaired; its repairs listed): the
+    /// page's to write.
     Ours(Option<Layout>, usize),
-    /// Several panes: a later build's, left alone.
+    /// One this page does not show (several panes with the switch off; panes stacked, a
+    /// later build's): left alone.
     Newer(Layout),
     /// Unreadable, or a later format: kept aside, a fresh record written.
     SetAside,
 }
 
-/// Read a stored record (`None`: nothing stored). Pure, for the host tests.
-pub(super) fn decide(stored: Option<&str>) -> Loaded {
+/// Read a stored record (`None`: nothing stored) for a page with split panes on or off
+/// (`split`). Pure, for the host tests.
+pub(super) fn decide(stored: Option<&str>, split: bool) -> Loaded {
     let Some(text) = stored.filter(|t| !t.trim().is_empty()) else {
         return Loaded::Ours(None, 0);
     };
@@ -66,9 +70,10 @@ pub(super) fn decide(stored: Option<&str>) -> Loaded {
         Stored::SetAside => Loaded::SetAside,
         Stored::Layout(mut layout) => {
             // Only the record's own shape is checked here (caps, ids, a view named twice):
-            // what its views name is checked once a build applies them (P10c).
+            // what its views name is checked once it is put up (`stage::apply_wanted`).
             let repairs = layout.repair(|_| None).len();
-            if layout.pane_count() > 1 {
+            let shown = if split { layout.columns.iter().all(|c| c.panes.len() == 1) } else { layout.pane_count() == 1 };
+            if !shown {
                 Loaded::Newer(layout)
             } else {
                 Loaded::Ours(Some(layout), repairs)
@@ -84,18 +89,19 @@ pub(super) enum Over {
     Write,
     /// The stored record is this one already: nothing to write.
     Same,
-    /// A later build's several panes are stored: leave them, and write nothing more.
+    /// Panes this page does not show are stored ([`Loaded::Newer`]): leave them, and write
+    /// nothing more.
     Hold,
     /// Unreadable or a later format: keep it aside, then write.
     SetAsideThenWrite,
 }
 
 /// Decide a write ([`Over`]). Pure, for the host tests.
-pub(super) fn over(stored: Option<&str>, ours: &str) -> Over {
+pub(super) fn over(stored: Option<&str>, ours: &str, split: bool) -> Over {
     if stored == Some(ours) {
         return Over::Same;
     }
-    match decide(stored) {
+    match decide(stored, split) {
         Loaded::Ours(..) => Over::Write,
         Loaded::Newer(_) => Over::Hold,
         Loaded::SetAside => Over::SetAsideThenWrite,
@@ -130,19 +136,22 @@ pub(super) fn restore(state: BookState) {
 }
 
 fn settle(state: BookState, book: &str, stored: Option<String>) {
-    match decide(stored.as_deref()) {
-        Loaded::Ours(_, repairs) => {
+    match decide(stored.as_deref(), state.split) {
+        Loaded::Ours(layout, repairs) => {
             if repairs > 0 {
                 log::info!("panes: the stored layout of {book} needed {repairs} repair(s)");
+            }
+            // Put up before anything is written over it (`stage::apply_wanted`, which then
+            // allows the writes).
+            if state.split && layout.is_some() {
+                state.layout_wanted.set(layout);
+                return;
             }
             state.layout_writes.set(Writes::Allowed);
             save_soon(state);
         }
         Loaded::Newer(layout) => {
-            log::info!(
-                "panes: {book} has a layout of {} panes from a later PlotWeb; kept, not written over",
-                layout.pane_count()
-            );
+            log::info!("panes: {book} has a layout of {} panes not shown here; kept, not written over", layout.pane_count());
             state.layout_writes.set(Writes::Held);
         }
         Loaded::SetAside => {
@@ -206,11 +215,11 @@ pub(super) fn save_now(state: BookState) {
 }
 
 fn write_over(state: BookState, book: &str, stored: Option<String>, text: &str) {
-    match over(stored.as_deref(), text) {
+    match over(stored.as_deref(), text, state.split) {
         Over::Same => {}
         Over::Write => put(&key(book), text),
         Over::Hold => {
-            log::info!("panes: {book} now has a layout from a later PlotWeb; kept, not written over");
+            log::info!("panes: {book} now has a layout of panes not shown here; kept, not written over");
             if state.live() {
                 state.layout_writes.set(Writes::Held);
             }
@@ -249,14 +258,16 @@ mod tests {
 
     #[test]
     fn nothing_stored_is_ours_to_write() {
-        assert_eq!(decide(None), Loaded::Ours(None, 0));
-        assert_eq!(decide(Some("  ")), Loaded::Ours(None, 0));
+        for split in [false, true] {
+            assert_eq!(decide(None, split), Loaded::Ours(None, 0));
+            assert_eq!(decide(Some("  "), split), Loaded::Ours(None, 0));
+        }
     }
 
     #[test]
     fn a_one_pane_record_is_ours_and_repaired() {
         let layout = Layout::single(View::Timeline);
-        match decide(Some(&layout.to_json())) {
+        match decide(Some(&layout.to_json()), false) {
             Loaded::Ours(Some(read), 0) => assert_eq!(read, layout),
             other => panic!("{other:?}"),
         }
@@ -267,7 +278,15 @@ mod tests {
         let mut layout = Layout::single(View::Manuscript(None));
         let first = layout.focus;
         assert!(matches!(layout.open(View::Timeline, Placement::Right(first)), crate::panes_model::Opened::Placed(_)));
-        assert!(matches!(decide(Some(&layout.to_json())), Loaded::Newer(_)));
+        assert!(matches!(decide(Some(&layout.to_json()), false), Loaded::Newer(_)));
+        // With the switch on they are the page's own, put up and written.
+        assert_eq!(decide(Some(&layout.to_json()), true), Loaded::Ours(Some(layout.clone()), 0));
+        // Stacked ones are a later build's either way.
+        let top = layout.focus;
+        assert!(matches!(layout.open(View::Calendar, Placement::Below(top)), crate::panes_model::Opened::Placed(_)));
+        for split in [false, true] {
+            assert!(matches!(decide(Some(&layout.to_json()), split), Loaded::Newer(_)));
+        }
     }
 
     #[test]
@@ -276,16 +295,18 @@ mod tests {
         let mut later = Layout::single(View::Manuscript(None));
         let first = later.focus;
         later.open(View::Timeline, Placement::Right(first));
-        assert_eq!(over(None, &ours), Over::Write);
-        assert_eq!(over(Some(&ours), &ours), Over::Same);
-        assert_eq!(over(Some(&Layout::single(View::Timeline).to_json()), &ours), Over::Write);
-        assert_eq!(over(Some(&later.to_json()), &ours), Over::Hold);
-        assert_eq!(over(Some(r#"{"v":9}"#), &ours), Over::SetAsideThenWrite);
+        assert_eq!(over(None, &ours, false), Over::Write);
+        assert_eq!(over(Some(&ours), &ours, false), Over::Same);
+        assert_eq!(over(Some(&Layout::single(View::Timeline).to_json()), &ours, false), Over::Write);
+        assert_eq!(over(Some(&later.to_json()), &ours, false), Over::Hold);
+        assert_eq!(over(Some(r#"{"v":9}"#), &ours, false), Over::SetAsideThenWrite);
+        // Two tabs with different layouts and the switch on: the last to change wins.
+        assert_eq!(over(Some(&later.to_json()), &ours, true), Over::Write);
     }
 
     #[test]
     fn an_unreadable_or_later_format_record_is_set_aside() {
-        assert_eq!(decide(Some("{not json")), Loaded::SetAside);
-        assert_eq!(decide(Some(r#"{"v":2,"columns":[]}"#)), Loaded::SetAside);
+        assert_eq!(decide(Some("{not json"), true), Loaded::SetAside);
+        assert_eq!(decide(Some(r#"{"v":2,"columns":[]}"#), true), Loaded::SetAside);
     }
 }

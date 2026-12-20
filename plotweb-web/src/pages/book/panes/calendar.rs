@@ -15,6 +15,7 @@ use plotweb_common::{Calendar, SpanRule};
 use crate::store::AppStore;
 
 use super::super::calendar_form::{self, UnitDraft};
+use super::super::stage;
 use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
@@ -28,20 +29,29 @@ pub(in crate::pages::book) fn book_calendar(store: AppStore) -> Calendar {
 /// before the pane changes (`pages/book/flush.rs`), and the back arrow returns to
 /// whichever pane this was opened from.
 pub(in crate::pages::book) fn open_calendar(state: BookState, store: AppStore) {
-    let pane = state.focused();
+    if state.split {
+        stage::open_tool(state, store, BookPane::Calendar, stage::How::pressed());
+        return;
+    }
+    let pane = state.here();
     let from = pane.view.get();
     // `set_view` writes the pane out first; a calendar some pane shows already is
     // focused there, with its form as the author left it (§8).
     if let crate::panes_model::Opened::Focused(_) = super::super::surface::set_view(state, store, pane, BookPane::Calendar) {
         return;
     }
-    load_form(state, &book_calendar(store));
-    state.calendar_status.set(None);
+    load_form_of(state, store);
     pane.calendar_return.set(match from {
         BookPane::NoteEditor(_) => from,
         _ => BookPane::Timeline,
     });
     store.sidebar_open.set(false);
+}
+
+/// The form as the book's calendar is now, as the screen opens.
+pub(in crate::pages::book) fn load_form_of(state: BookState, store: AppStore) {
+    load_form(state, &book_calendar(store));
+    state.calendar_status.set(None);
 }
 
 fn load_form(state: BookState, calendar: &Calendar) {
@@ -60,6 +70,10 @@ fn row_heading(index: usize) -> String {
 }
 
 fn back(state: BookState, store: AppStore, pane: PaneState) {
+    if state.split {
+        stage::back(state, store, pane);
+        return;
+    }
     super::super::surface::show_in(state, store, pane, pane.calendar_return.get());
 }
 
