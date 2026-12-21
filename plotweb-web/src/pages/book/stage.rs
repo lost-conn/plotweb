@@ -23,7 +23,8 @@ use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::binder_model::Opens;
 use crate::panes_model::{
-    self, Ask, Dir, Drawing, Follow, Layout, MAX_COLUMNS, Opened, PANE_MIN_PX, PaneId, Placement, ROW_MIN_PX, Room, SHORT_PX, View,
+    self, Ask, Dir, Drawing, DropZone, Follow, Layout, MAX_COLUMNS, Opened, PANE_MIN_PX, PaneId, Placement, ROW_MIN_PX, Room,
+    SHORT_PX, View,
 };
 use crate::store::AppStore;
 
@@ -58,6 +59,10 @@ pub(super) enum How {
     Below,
     /// A link or a chip: beside what is being read.
     Beside,
+    /// A new pane right of the focused one (below it if `true`), and nowhere else while
+    /// there is room for it: a drop on a pane's edge, the row menu's "Open in new pane"
+    /// (P10e, §5.1, §5.3). Without room, as a Shift-click (Alt-click).
+    Edge(bool),
 }
 
 impl How {
@@ -495,6 +500,15 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
             surface::focus(state, here.id);
             return Some(here);
         }
+        if let How::Edge(below) = how {
+            let side = room(state, here.id);
+            if (below && side.below) || (!below && side.right) {
+                if let Some(pane) = new_pane(state, store, here.id, below) {
+                    return Some(take(state, here, pane));
+                }
+            }
+            return Some(place_beside(state, store, &layout, here, if below { How::Below } else { How::Right }));
+        }
         Some(place_beside(state, store, &layout, here, how))
     })
 }
@@ -502,8 +516,8 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
 fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneState, how: How) -> PaneState {
     let usable = |id: PaneId| state.pane(id).is_some_and(|p| !cannot_leave(state, store, p));
     let ask = match how {
-        How::Below => Ask::Below,
-        How::Right => Ask::Right,
+        How::Below | How::Edge(true) => Ask::Below,
+        How::Right | How::Edge(false) => Ask::Right,
         How::Beside | How::Click => Ask::Link,
     };
     let to = layout.beside(here.id, ask, room(state, here.id), &state.recent.get(), usable);
@@ -1094,6 +1108,486 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
     super::follow::install(__scope, state, store);
 }
 
+// ── Dropping a row on a pane (P10e, §5.1, §5.2) ──────────────────────────────
+
+/// What is being dragged that a pane can open: a binder row, a manuscript view's card or a
+/// timeline's tick, by the node it opens and how. The same drag moves a row within the
+/// binder; dropped on a pane it opens there and moves nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PaneDrag {
+    pub id: String,
+    pub opens: Opens,
+}
+
+impl PaneDrag {
+    fn view(&self) -> View {
+        match self.opens {
+            Opens::Manuscript => View::Manuscript(Some(self.id.clone())),
+            Opens::Chapter | Opens::Note => View::Node(self.id.clone()),
+        }
+    }
+}
+
+/// A drag of node `id` began (it opens as `opens`): the panes offer their targets while it
+/// lasts. Split panes only.
+pub(super) fn drag_started(state: BookState, id: &str, opens: Opens) {
+    if !state.split {
+        return;
+    }
+    state.pane_drop.set(None);
+    state.pane_drag.set(Some(PaneDrag { id: id.to_string(), opens }));
+}
+
+thread_local! {
+    /// The page whose drags [`hear_drag_ends`]'s one listener ends.
+    static DRAG_PAGE: std::cell::Cell<Option<BookState>> = const { std::cell::Cell::new(None) };
+    static HEARS_DRAG_ENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Every element drag's end, dropped or not, ends this page's drags: the panes' targets,
+/// the binder's and the timeline's. A source's own `ondragend` is not enough: a row or a
+/// card drawn again mid-drag (another device renamed it, say) is a new node, and the
+/// handler went with the old one, leaving the targets over every pane. rinch's listener
+/// lives as long as the thread, so it is registered once, and hears whichever page is
+/// open now (and nothing of a page that has left).
+pub(super) fn hear_drag_ends(state: BookState) {
+    DRAG_PAGE.with(|p| p.set(Some(state)));
+    if HEARS_DRAG_ENDS.with(|h| h.replace(true)) {
+        return;
+    }
+    rinch_core::on_element_drag_end(|| {
+        if let Some(state) = DRAG_PAGE.with(|p| p.get()).filter(|s| s.live()) {
+            every_drag_ended(state);
+        }
+    });
+}
+
+fn every_drag_ended(state: BookState) {
+    fn clear<T: Clone + PartialEq + 'static>(signal: Signal<Option<T>>) {
+        if signal.with(|v| v.is_some()) {
+            signal.set(None);
+        }
+    }
+    untracked(|| {
+        drag_ended(state);
+        clear(state.binder_drag);
+        clear(state.binder_drop);
+        clear(state.timeline_dragging);
+        clear(state.timeline_drop);
+        clear(state.ribbon_dragging);
+        clear(state.ribbon_over);
+        if state.ghost_visible.get() {
+            state.ghost_visible.set(false);
+        }
+    });
+}
+
+/// The drag ended, dropped or not.
+pub(super) fn drag_ended(state: BookState) {
+    if untracked(|| state.pane_drag.get().is_some() || state.pane_drop.get().is_some()) {
+        state.pane_drag.set(None);
+        state.pane_drop.set(None);
+    }
+}
+
+/// The pane showing what is being dragged, if one does: it offers no targets, and a drop
+/// anywhere focuses it (§5.1, §8.1).
+fn drag_shown(state: BookState) -> Option<PaneId> {
+    let view = state.pane_drag.with(|d| d.as_ref().map(PaneDrag::view))?;
+    state.layout.with(|l| l.find(&view))
+}
+
+/// Whether the panes offer drop targets now: something they can open is being dragged and
+/// they are drawn side by side (one drawn at a time: P10f).
+fn dropping(state: BookState) -> bool {
+    state.split && state.pane_drag.with(|d| d.is_some()) && drawn(state) == Drawing::Columns
+}
+
+/// The drag is over pane `id`: which of its targets is under the pointer.
+fn over_pane(state: BookState, id: PaneId) {
+    let ctx = rinch_core::events::get_click_context();
+    let zone = if drag_shown(state).is_some() || ctx.element_width <= 0.0 || ctx.element_height <= 0.0 {
+        None
+    } else {
+        let (fx, fy) = (ctx.relative_x() / ctx.element_width, ctx.relative_y() / ctx.element_height);
+        state.layout.with(|l| l.drop_zone(id, fx, fy, room(state, id)))
+    };
+    if state.pane_drop.get() != Some((id, zone)) {
+        state.pane_drop.set(Some((id, zone)));
+    }
+}
+
+/// Dropped on pane `id`: opened where its target says, or, if a pane shows it already, that
+/// pane focused (§8). Nothing in the binder moves.
+fn dropped_on(state: BookState, store: AppStore, id: PaneId) {
+    let Some(drag) = state.pane_drag.get() else { return };
+    let zone = state.pane_drop.get().filter(|(on, _)| *on == id).and_then(|(_, zone)| zone).unwrap_or(DropZone::Here);
+    drag_ended(state);
+    // The binder's own drop is not this one.
+    state.binder_drag.set(None);
+    state.binder_drop.set(None);
+    store.sidebar_open.set(false);
+    if let Some(shown) = state.layout.with(|l| l.find(&drag.view())) {
+        shown_there(state, shown);
+        return;
+    }
+    if !can_show(state, store, &drag.view()) {
+        // Gone while it was dragged: the opener says why, and the focus stays put.
+        super::binder::open_row(state, store, &drag.id, drag.opens, How::Click);
+        return;
+    }
+    surface::focus(state, id);
+    let how = match zone {
+        DropZone::Right => How::Edge(false),
+        DropZone::Below => How::Edge(true),
+        DropZone::Here => How::Click,
+    };
+    super::binder::open_row(state, store, &drag.id, drag.opens, how);
+}
+
+fn drop_class(state: BookState, id: PaneId) -> String {
+    let mut class = String::from("pane-drop");
+    match drag_shown(state) {
+        Some(shown) if shown == id => class.push_str(" is-open-here"),
+        Some(_) => {}
+        None => match state.pane_drop.get() {
+            Some((on, Some(zone))) if on == id => class.push_str(match zone {
+                DropZone::Right => " is-right",
+                DropZone::Below => " is-below",
+                DropZone::Here => " is-here",
+            }),
+            _ => {}
+        },
+    }
+    class
+}
+
+fn drop_style(state: BookState, size: (f32, f32), id: PaneId) -> String {
+    match rect_of(state, size, id) {
+        Some(r) => format!("left:{}px;top:{}px;width:{}px;height:{}px;", r.left, r.top, r.width, r.height),
+        None => "display:none;".to_string(),
+    }
+}
+
+/// What the author sees over the panes while a row is dragged: each pane's target under
+/// the pointer, or the pane that shows the row already, outlined.
+fn render_drops(__scope: &mut RenderScope, state: BookState, store: AppStore, size: Signal<(f32, f32)>, order: Memo<Vec<PaneId>>) -> NodeHandle {
+    rsx! {
+        div { class: "pane-drops", id: "pane-drops",
+            for id in order.get() {
+                div {
+                    key: {id},
+                    class: {move || drop_class(state, id)},
+                    style: {move || drop_style(state, size.get(), id)},
+                    data-pane: {id.to_string()},
+                    ondragenter: move || over_pane(state, id),
+                    ondragover: move || over_pane(state, id),
+                    ondragleave: move || {
+                        if state.pane_drop.get().is_some_and(|(on, _)| on == id) {
+                            state.pane_drop.set(None);
+                        }
+                    },
+                    ondrop: move || dropped_on(state, store, id),
+                    div { class: "pd-zone" }
+                    if drag_shown(state) == Some(id) {
+                        span { class: "pd-label", "Open here" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── The keyboard (§5.3) ──────────────────────────────────────────────────────
+
+/// The panes' own keys, on both targets (rinch's `on_app_key`, which is asked before the
+/// focused editor): Ctrl+Alt+arrows move the focus, Ctrl+Alt+Shift+→ and ↓ split the
+/// focused pane right and down, Ctrl+Alt+W closes it, Ctrl+Alt+F turns its following of the
+/// scene's POV on or off. Whether the key was the panes'.
+pub(super) fn pane_key(state: BookState, store: AppStore, e: &KeyEventData) -> bool {
+    if e.is_up() {
+        HELD.with(|h| {
+            if h.borrow().as_deref() == Some(e.code.as_str()) {
+                h.borrow_mut().take();
+            }
+        });
+        return false;
+    }
+    if !e.is_down() {
+        return false;
+    }
+    // A repeat only ever repeats the last key pressed, so any other press ends a hold.
+    let held = HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        let held = h.as_deref() == Some(e.code.as_str());
+        if !held {
+            h.take();
+        }
+        held
+    });
+    if !state.split || !e.ctrl || !e.alt || e.meta {
+        return false;
+    }
+    let arrow = match e.key.as_str() {
+        "ArrowLeft" => Some(Dir::Left),
+        "ArrowRight" => Some(Dir::Right),
+        "ArrowUp" => Some(Dir::Up),
+        "ArrowDown" => Some(Dir::Down),
+        _ => None,
+    };
+    let key = match (arrow, e.shift) {
+        (Some(Dir::Right), true) => PaneKey::Split(false),
+        (Some(Dir::Down), true) => PaneKey::Split(true),
+        (Some(dir), false) => PaneKey::Focus(dir),
+        (None, false) => match chord_letter(e) {
+            Some('w') => PaneKey::Close,
+            Some('f') => PaneKey::Follow,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    // Held down, the system repeats the press: one split, close or toggle a press (and
+    // the repeats are taken, so they type nothing). Moving the focus repeats, as arrows do.
+    if held && !matches!(key, PaneKey::Focus(_)) {
+        return true;
+    }
+    let took = untracked(|| match key {
+        PaneKey::Split(below) => split_focused(state, store, below),
+        PaneKey::Focus(dir) => focus_move(state, dir),
+        PaneKey::Close => close_focused(state, store),
+        PaneKey::Follow => toggle_follow(state, store),
+    });
+    if took {
+        HELD.with(|h| *h.borrow_mut() = Some(e.code.clone()));
+    }
+    took
+}
+
+thread_local! {
+    /// The key of the last pane key acted on, until it is let go or another key is pressed.
+    static HELD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum PaneKey {
+    Split(bool),
+    Focus(Dir),
+    Close,
+    Follow,
+}
+
+/// The letter a Ctrl+Alt press is the chord of, if it is one. A Latin layout goes by the
+/// letter the key types (so AZERTY's and Dvorak's W are where their W is); another script
+/// by the key's place (a Russian Ctrl+Alt+W types `ц`). A sign, a digit or a dead key is
+/// AltGr typing, which Windows sends as Ctrl+Alt (AltGr+W is `|` on a Czech layout): not
+/// a chord at all, and left to be typed.
+fn chord_letter(e: &KeyEventData) -> Option<char> {
+    let by_place = || e.code.strip_prefix("Key").filter(|l| l.len() == 1).and_then(|l| l.chars().next()).map(|c| c.to_ascii_lowercase());
+    let mut chars = e.key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
+        (Some(c), None) if c.is_alphabetic() || c.is_control() => by_place(),
+        (Some(_), None) => None,
+        _ if e.key == "Dead" => None,
+        _ => by_place(),
+    }
+}
+
+/// Ctrl+Alt+Shift+→ (↓): Split right (down) on the focused pane, as its strip's button.
+fn split_focused(state: BookState, store: AppStore, below: bool) -> bool {
+    let pane = state.focused();
+    let side = room(state, pane.id);
+    if (below && side.below) || (!below && side.right) {
+        split(state, store, pane, below);
+    } else {
+        let layout = state.layout.get();
+        say(state, format!("{}.", no_room(&layout)));
+    }
+    true
+}
+
+/// Ctrl+Alt+W: the focused pane's Close. Not the only pane's: it has no Close.
+fn close_focused(state: BookState, store: AppStore) -> bool {
+    if state.layout.with(|l| l.pane_count()) < 2 {
+        return false;
+    }
+    close(state, store, state.focused());
+    true
+}
+
+/// Ctrl+Alt+F: the focused pane follows the scene's POV, or stops following.
+fn toggle_follow(state: BookState, store: AppStore) -> bool {
+    let pane = state.focused();
+    if super::follow::of(state, pane.id).is_some() {
+        super::follow::set(state, store, pane, None);
+        say(state, "This pane follows nothing now.".to_string());
+    } else if super::follow::may_follow(state, pane) {
+        super::follow::set(state, store, pane, Some(Follow::Pov));
+    } else {
+        say(state, "This pane shows the scene being written: follow its POV from another pane.".to_string());
+    }
+    true
+}
+
+// ── Presets (§5.4) ───────────────────────────────────────────────────────────
+
+/// Preset `i` of [`panes_model::PRESETS`]: the panes it can keep stay, in reading order, the
+/// focused one among them; the places left are filled by its list, skipping what a kept
+/// pane shows; the rest are closed by the panes' own close, each written out first. A pane
+/// holding text that cannot be written out is kept, and if there are more of those than
+/// places, nothing changes and the page says why.
+pub(super) fn use_preset(state: BookState, store: AppStore, i: usize) {
+    state.presets_open.set(false);
+    if !state.split || i >= panes_model::PRESETS.len() {
+        return;
+    }
+    untracked(|| {
+        let shape = panes_model::PRESETS[i];
+        let focus = state.layout.with(|l| l.focus);
+        // Asking writes each pane out (§7.4: a preset flushes every pane it changes).
+        let stuck: Vec<PaneId> =
+            state.all_panes().into_iter().filter(|p| p.id != focus && cannot_leave(state, store, *p)).map(|p| p.id).collect();
+        let keep = |id: PaneId| stuck.contains(&id);
+        let Some(closes) = state.layout.with(|l| l.preset_closes(shape, keep)) else {
+            say(
+                state,
+                "A pane holds text that could not be saved, so the layout stays as it is. Copy that text first.".to_string(),
+            );
+            return;
+        };
+        // Nothing follows until the preset is up: a follow pane is not moved, nor its
+        // target fetched, for each pane closed on the way.
+        state.filling.set(true);
+        let done = move || {
+            state.filling.set(false);
+            super::panes_store::save_soon(state);
+        };
+        for id in closes {
+            let Some(pane) = state.pane(id) else { continue };
+            if !surface::close(state, store, pane) {
+                // It says why (`say_stuck`); what is closed stays closed.
+                done();
+                return;
+            }
+        }
+        let mut next = state.layout.get();
+        if next.apply_preset(shape, &panes_model::preset_fills(i), keep).is_none() {
+            done();
+            return;
+        }
+        let known: Vec<PaneId> = state.all_panes().iter().map(|p| p.id).collect();
+        let fresh: Vec<(PaneId, View)> =
+            next.panes().filter(|p| !known.contains(&p.id)).map(|p| (p.id, p.view.clone())).collect();
+        // Each new pane starts empty and is filled by the path every open takes; nothing
+        // follows until they are all up, as when the stored layout is put back.
+        let mut blank = next.clone();
+        for p in blank.columns.iter_mut().flat_map(|c| c.panes.iter_mut()) {
+            if fresh.iter().any(|(id, _)| *id == p.id) {
+                p.view = View::Empty;
+            }
+        }
+        let made = rinch_core::batch(|| {
+            let ms = super::open_ms::current(state, store);
+            let made: Vec<PaneState> = fresh
+                .iter()
+                .map(|(id, _)| {
+                    let pane = state.make_pane(*id);
+                    pane.view.set(BookPane::Empty);
+                    pane.manuscript.set(ms.clone());
+                    pane
+                })
+                .collect();
+            state.editor_writing.set(false);
+            state.layout.set(blank);
+            made
+        });
+        for pane in &made {
+            surface::install(state, store, *pane);
+        }
+        for (id, view) in &fresh {
+            if let (false, Some(pane)) = (view.is_empty(), state.pane(*id)) {
+                show_view(state, store, pane, view, Move::Quiet);
+            }
+        }
+        done();
+        keyboard_to(state, focus, !crate::platform::touch_first());
+    });
+}
+
+/// The presets: a row of small drawings of their shapes, over the stage's foot, opened from
+/// the tools strip or the rail.
+pub(super) fn render_presets(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let close = move || state.presets_open.set(false);
+    let current = move || state.layout.with(|l| l.preset());
+    let pop = rsx! {
+        div {
+            class: {move || if sheet(state) { "preset-pop is-rail" } else { "preset-pop" }},
+            id: "preset-pop",
+            role: "group",
+            aria-label: "Layout presets",
+            for (i, name) in panes_model::PRESET_NAMES.iter().copied().enumerate() {
+                div {
+                    key: {name},
+                    class: {move || if current() == Some(i) { "preset is-on" } else { "preset" }},
+                    role: "button",
+                    tabindex: "0",
+                    title: {name},
+                    aria-label: {format!("Layout: {name}")},
+                    aria-pressed: {move || if current() == Some(i) { "true" } else { "false" }},
+                    onclick: move || use_preset(state, store, i),
+                    onkeydown: move |e: &KeyEventData| key_presses(e) && { use_preset(state, store, i); true },
+                    div { class: "preset-shape",
+                        for (c, n) in panes_model::PRESETS[i].iter().copied().enumerate() {
+                            div { key: {c}, class: "preset-col",
+                                for r in 0..n {
+                                    div { key: {r}, class: "preset-cell" }
+                                }
+                            }
+                        }
+                    }
+                    span { class: "preset-name", {name} }
+                }
+            }
+        }
+    };
+    // Escape and a press anywhere else close it, as the binder's ⋯ menu does. Escape gives
+    // the keyboard back to what opened it (the Layout tool, in the strip or the rail).
+    let opener: std::rc::Rc<std::cell::RefCell<Option<NodeHandle>>> = Default::default();
+    let shown = pop.clone();
+    let back_to = opener.clone();
+    let on_escape = rinch_core::push_dismiss_handler_within(&pop, move || {
+        if !state.presets_open.is_alive() || !shown.is_rendered() {
+            return false;
+        }
+        state.presets_open.set(false);
+        if let Some(tool) = back_to.borrow_mut().take().filter(|t| t.is_rendered()) {
+            tool.focus();
+        }
+        true
+    });
+    __scope.on_cleanup(move || drop(on_escape));
+    let backdrop = rsx! { div { class: "preset-backdrop", onclick: close } };
+    backdrop.set_attribute(rinch_core::events::BACKDROP_ATTRIBUTE, "");
+    // The first preset has the keyboard, so the arrows and Tab go on from there.
+    let first = pop.clone();
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live() && state.presets_open.get() {
+                if let Some(on) = first.query_selector(".preset.is-on").or_else(|| first.query_selector(".preset")) {
+                    *opener.borrow_mut() = first.active_element();
+                    on.focus();
+                }
+            }
+        })
+    });
+    rsx! {
+        Fragment {
+            {backdrop}
+            {pop}
+        }
+    }
+}
+
 // ── The drawing ──────────────────────────────────────────────────────────────
 
 /// What a pane draws: one block per kind, so a chapter after a chapter keeps its editor's
@@ -1207,6 +1701,9 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                         true
                     },
                 }
+            }
+            if dropping(state) {
+                {render_drops(__scope, state, store, size, order)}
             }
             if state.resizing.get().is_some() {
                 div {
@@ -1790,6 +2287,97 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
 mod tests {
     use super::*;
 
+    /// A page with split panes on, and pane `n` of `views.len()` columns showing each scene,
+    /// focused on the first.
+    fn page(views: &[&str]) -> (BookState, AppStore) {
+        let state = BookState::make("book-preset-tests", 0, true);
+        let store = AppStore::new();
+        let first = state.focused();
+        let mut layout = state.layout.get();
+        let mut from = first.id;
+        let mut ids = vec![first.id];
+        for _ in 1..views.len() {
+            from = layout.split_right(from).expect("room for a column");
+            ids.push(from);
+        }
+        layout.focus_pane(first.id);
+        state.layout.set(layout);
+        for (i, id) in ids.iter().enumerate() {
+            let pane = if i == 0 { first } else { state.make_pane(*id) };
+            surface::set_view(state, store, pane, BookPane::Editor(views[i].to_string()));
+            pane.loaded.set(Some(views[i].to_string()));
+        }
+        surface::focus(state, first.id);
+        (state, store)
+    }
+
+    #[test]
+    fn a_preset_closes_through_the_panes_own_close_and_writes_each_out_first() {
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        // Typed into the last pane, inside its debounce.
+        let last = state.pane(ids[2]).unwrap();
+        last.dirty.set(true);
+        last.save_status.set("unsaved");
+        use_preset(state, store, 1);
+        assert!(!last.dirty.get(), "its edit was written before it was closed");
+        assert_eq!(last.save_status.get(), "saved");
+        assert!(state.pane(ids[2]).is_none() && state.layout.with(|l| l.pane(ids[2]).is_none()));
+        let kept: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        assert_eq!(kept, vec![ids[0], ids[1]], "the focused pane and the next, in reading order");
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        assert_eq!(state.layout.with(|l| l.preset()), Some(1));
+        assert_eq!(state.panes.with(|p| p.len()), 2, "a PaneState for each pane, and no more");
+    }
+
+    #[test]
+    fn a_preset_makes_its_new_panes_and_fills_them() {
+        let (state, store) = page(&["harbour"]);
+        use_preset(state, store, 3);
+        let panes: Vec<(View, Option<Follow>)> =
+            state.layout.with(|l| l.panes().map(|p| (p.view.clone(), p.follow)).collect());
+        assert_eq!(panes.len(), 3);
+        assert_eq!(panes[0], (View::Node("harbour".into()), None));
+        assert_eq!(panes[1].1, Some(Follow::Pov));
+        assert_eq!(panes[2], (View::Timeline, Some(Follow::When)));
+        let timeline = state.layout.with(|l| l.panes().nth(2).map(|p| p.id)).unwrap();
+        assert_eq!(state.pane(timeline).unwrap().view.get(), BookPane::Timeline, "drawn as it is named");
+        assert_eq!(state.panes.with(|p| p.len()), 3);
+        assert!(!state.filling.get());
+        // Back to one: the two it made are closed, the scene stays focused.
+        use_preset(state, store, 0);
+        assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+        assert_eq!(state.focused().view.get(), BookPane::Editor("harbour".into()));
+    }
+
+    #[test]
+    fn a_pane_holding_text_that_cannot_be_saved_keeps_the_layout() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        let other = state.pane(ids[1]).unwrap();
+        // Typed, and still not written once flushed: its document could not be opened here.
+        other.dirty.set(true);
+        crate::local_store::not_opened_for_test(other.id);
+        assert!(cannot_leave(state, store, other));
+        let before = state.layout.get();
+        use_preset(state, store, 0);
+        assert_eq!(state.layout.get(), before, "nothing changed");
+        assert!(state.pane(other.id).is_some() && other.dirty.get(), "the text is where it was");
+        assert!(state.pane_toast.get().is_some_and(|(t, _)| t.contains("could not be saved")));
+        // With a place for it, it is kept and another goes.
+        let mut three = state.layout.get();
+        let r = three.split_right(other.id).unwrap();
+        three.focus_pane(ids[0]);
+        state.layout.set(three);
+        let extra = state.make_pane(r);
+        surface::set_view(state, store, extra, BookPane::Editor("ford".into()));
+        surface::focus(state, ids[0]);
+        use_preset(state, store, 1);
+        let kept: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        assert_eq!(kept, vec![ids[0], other.id]);
+        crate::local_store::release_surface(other.id);
+    }
+
     fn opened(l: &mut Layout, id: PaneId, name: &str) {
         l.open(View::Node(name.into()), Placement::Here(id));
     }
@@ -1822,5 +2410,123 @@ mod tests {
         }
         assert_eq!(l.pane_count(), 9);
         assert_eq!(no_room(&l), "All nine panes are in use");
+    }
+
+    fn chord(key: &str, code: &str) -> KeyEventData {
+        KeyEventData::new(key, code).with_modifiers(true, false, true, false)
+    }
+
+    fn released(key: &str, code: &str) -> KeyEventData {
+        chord(key, code).with_kind(rinch_core::events::KeyEventKind::Up)
+    }
+
+    #[test]
+    fn altgr_text_is_not_a_pane_key() {
+        // Windows sends AltGr as Ctrl+Alt: on a Czech, Slovak, Hungarian or Croatian layout
+        // AltGr+W types `|` and AltGr+F `[`. They are typing, not the pane's keys.
+        let (state, store) = page(&["harbour", "cliff"]);
+        assert!(!pane_key(state, store, &chord("|", "KeyW")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 2, "no pane closed");
+        assert!(!pane_key(state, store, &chord("[", "KeyF")));
+        assert!(state.layout.with(|l| l.panes().all(|p| p.follow.is_none())), "nothing follows");
+        assert!(!pane_key(state, store, &chord("Dead", "KeyF")), "nor a dead key AltGr makes");
+        // A Latin layout goes by the letter it types (Dvorak's W is where QWERTY has `,`)…
+        assert!(!pane_key(state, store, &chord("z", "KeyW")), "AZERTY's Z, where QWERTY has W");
+        assert!(pane_key(state, store, &chord("w", "Comma")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+        // …another script by the key's place: a Russian Ctrl+Alt+W types `ц`.
+        let (state, store) = page(&["harbour", "cliff"]);
+        assert!(pane_key(state, store, &chord("ц", "KeyW")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+    }
+
+    #[test]
+    fn a_held_pane_key_acts_once_until_it_is_let_go() {
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        // Held: the system repeats the press, and the repeat is taken (it types nothing)
+        // but does nothing.
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 2, "one pane closed, not three");
+        // Let go and pressed again: a fresh press.
+        assert!(!pane_key(state, store, &released("w", "KeyW")));
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+        pane_key(state, store, &released("w", "KeyW"));
+        // A press of another key between (the modifiers again, say) ends the hold too: a
+        // repeat only ever repeats the last key pressed.
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        pane_key(state, store, &KeyEventData::new("Control", "ControlLeft").with_modifiers(true, false, true, false));
+        assert!(pane_key(state, store, &chord("w", "KeyW")));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+        // Follow held down is turned on once, not on and off again.
+        let (state, store) = page(&["harbour", "cliff"]);
+        let other = state.layout.with(|l| l.panes().nth(1).map(|p| p.id)).unwrap();
+        surface::set_view(state, store, state.pane(other).unwrap(), BookPane::Empty);
+        surface::focus(state, other);
+        assert!(pane_key(state, store, &chord("f", "KeyF")));
+        assert!(pane_key(state, store, &chord("f", "KeyF")));
+        assert_eq!(super::super::follow::of(state, other), Some(Follow::Pov));
+    }
+
+    #[test]
+    fn a_drag_ends_on_the_page_even_when_its_source_was_drawn_again() {
+        // The source's own `ondragend` went with it (a rename synced in mid-drag); rinch's
+        // end of every element drag is heard once per page, whichever page is open.
+        let first = BookState::make("book-drag-end", crate::open_page::begin(), true);
+        hear_drag_ends(first);
+        let state = BookState::make("book-drag-end", crate::open_page::begin(), true);
+        hear_drag_ends(state);
+        state.pane_drag.set(Some(PaneDrag { id: "cliff".into(), opens: Opens::Chapter }));
+        state.pane_drop.set(Some((state.focused().id, Some(DropZone::Here))));
+        state.binder_drag.set(Some("cliff".into()));
+        state.timeline_dragging.set(Some("ines".into()));
+        state.ghost_visible.set(true);
+        rinch_core::events::notify_element_drag_ended();
+        assert_eq!(state.pane_drag.get(), None, "the panes offer no targets");
+        assert_eq!(state.pane_drop.get(), None);
+        assert_eq!(state.binder_drag.get(), None, "nor the binder");
+        assert_eq!(state.timeline_dragging.get(), None, "nor the timeline");
+        assert!(!state.ghost_visible.get());
+        // The page left: a drag's end there touches nothing of it.
+        crate::open_page::begin();
+        state.binder_drag.set(Some("cliff".into()));
+        rinch_core::events::notify_element_drag_ended();
+        assert_eq!(state.binder_drag.get(), Some("cliff".into()));
+    }
+
+    #[test]
+    fn a_refused_drop_moves_no_focus() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        // A manuscript deleted on another device while it was dragged.
+        store.binder.set(Some(crate::binder_model::BinderView::default()));
+        state.pane_drag.set(Some(PaneDrag { id: "gone".into(), opens: Opens::Manuscript }));
+        state.pane_drop.set(Some((ids[1], Some(DropZone::Here))));
+        dropped_on(state, store, ids[1]);
+        assert_eq!(state.layout.with(|l| l.focus), ids[0], "the focus stays where it was");
+        assert!(state.pane_toast.get().is_some(), "and the page says why");
+        assert_eq!(state.pane(ids[1]).unwrap().view.get(), BookPane::Editor("cliff".into()));
+    }
+
+    #[test]
+    fn nothing_follows_while_a_preset_is_put_up() {
+        // Following waits for `filling`, so a pane that follows is not moved, nor its
+        // target fetched, for each pane the preset closes on the way.
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _watch = rinch_core::Effect::new(move || {
+            let n = state.layout.with(|l| l.pane_count());
+            log.borrow_mut().push((n, untracked(|| state.filling.get())));
+        });
+        use_preset(state, store, 0);
+        let seen = seen.borrow();
+        assert_eq!(seen.first(), Some(&(3, false)));
+        assert!(seen[1..].iter().all(|(_, filling)| *filling), "every change on the way was made filling: {seen:?}");
+        assert_eq!(seen.last().map(|(n, _)| *n), Some(1));
+        assert!(!state.filling.get(), "and following is back once it is done");
     }
 }

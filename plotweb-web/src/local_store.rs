@@ -1276,6 +1276,12 @@ fn set_seed_stall(surface: SurfaceId, why: Option<NotAttached>) {
     }
 }
 
+/// As if `surface`'s stored document could not be opened: for the page's host tests.
+#[cfg(test)]
+pub(crate) fn not_opened_for_test(surface: SurfaceId) {
+    set_seed_stall(surface, Some(NotAttached::NotOpened("test".into())));
+}
+
 /// Whether the document stored for what `surface` shows could not be opened
 /// ([`NotAttached::NotOpened`]). Reactive.
 pub(crate) fn could_not_open(surface: SurfaceId) -> bool {

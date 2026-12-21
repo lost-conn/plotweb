@@ -412,6 +412,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
     // its reason (§1.6), and a trashed row dragged out is restored.
     let draggable = "true";
     let title_text = if row.title.is_empty() { "Untitled".to_string() } else { row.title.clone() };
+    let more_label = format!("More: {title_text}");
     rsx! {
         div {
             class: {move || row_class(state, store, &row_sig.get())},
@@ -444,6 +445,11 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     ondragstart: move || {
                         state.binder_menu.set(None);
                         state.binder_drag.set(Some(rid.get()));
+                        // The same drag opens the row on a pane (P10e, §5.2); a trashed one
+                        // only comes out of the trash.
+                        if !in_trash {
+                            stage::drag_started(state, &rid.get(), opens);
+                        }
                     },
                     ondragover: move || {
                         let ctx = rinch_core::events::get_click_context();
@@ -465,6 +471,7 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     ondragend: move || {
                         state.binder_drag.set(None);
                         state.binder_drop.set(None);
+                        stage::drag_ended(state);
                     },
                     onclick: move || {
                         if !in_trash {
@@ -521,12 +528,12 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                 span {
                     class: "bmore",
                     title: "More",
-                    onclick: move || {
-                        let r = rid.get();
-                        state.binder_menu.update(|m| {
-                            *m = if m.as_deref() == Some(r.as_str()) { None } else { Some(r) };
-                        });
-                    },
+                    // Its way into the panes is by keyboard too (P10e, §5.3).
+                    role: "button",
+                    tabindex: "0",
+                    aria-label: {more_label.clone()},
+                    onclick: move || toggle_menu(state, &rid.get()),
+                    onkeydown: move |e: &KeyEventData| activates(e) && { toggle_menu(state, &rid.get()); true },
                     {render_tabler_icon(__scope, TablerIcon::Dots, TablerIconStyle::Outline)}
                 }
             }
@@ -536,6 +543,18 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
             }
         }
     }
+}
+
+/// Open row `id`'s ⋯ menu, or close it.
+fn toggle_menu(state: BookState, id: &str) {
+    state.binder_menu.update(|m| {
+        *m = if m.as_deref() == Some(id) { None } else { Some(id.to_string()) };
+    });
+}
+
+/// A menu item's key: Enter or Space is its click.
+fn activates(e: &KeyEventData) -> bool {
+    e.key == "Enter" || e.is_space()
 }
 
 /// The ⋯ menu (§1.2, §1.6, §1.7).
@@ -567,10 +586,49 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     } else {
         "New note inside".to_string()
     };
+    // Every drop on a pane has its way here too (P10e, §5.3): a new pane beside the focused
+    // one while there is room for it, or beside what is being written.
+    let room = if state.split { stage::room(state, state.focused().id) } else { Default::default() };
+    let open_in = move |how: How| {
+        close();
+        open_row(state, store, &rid.get(), opens, how);
+    };
     let menu = rsx! {
         div { class: "bmenu", role: "menu",
             if !is_root {
-                div { class: "bmi", onclick: move || { close(); open_row(state, store, &rid.get(), opens, How::pressed()); }, "Open" }
+                div {
+                    class: "bmi", role: "menuitem", tabindex: "0",
+                    onclick: move || { close(); open_row(state, store, &rid.get(), opens, How::pressed()); },
+                    onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::keyed(e)); true },
+                    "Open"
+                }
+            }
+            if state.split && (room.right || room.below) {
+                div { class: "bmh", "Open in new pane" }
+                if room.right {
+                    div {
+                        class: "bmi sub", role: "menuitem", tabindex: "0", aria-label: "Open in new pane: right",
+                        onclick: move || open_in(How::Edge(false)),
+                        onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Edge(false)); true },
+                        "Right"
+                    }
+                }
+                if room.below {
+                    div {
+                        class: "bmi sub", role: "menuitem", tabindex: "0", aria-label: "Open in new pane: below",
+                        onclick: move || open_in(How::Edge(true)),
+                        onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Edge(true)); true },
+                        "Below"
+                    }
+                }
+            }
+            if state.split {
+                div {
+                    class: "bmi", role: "menuitem", tabindex: "0",
+                    onclick: move || open_in(How::Beside),
+                    onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Beside); true },
+                    "Open beside"
+                }
             }
             div {
                 class: "bmi",

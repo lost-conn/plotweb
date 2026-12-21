@@ -2551,6 +2551,11 @@ pub(super) const BINDER_CSS: &str = r#"
 .brestore { width: auto; padding: 0 6px; font-size: 11px; opacity: .8; }
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
+/* A stop on the keyboard's way (P10e): shown while it has it. */
+.bmore:focus-visible, .bmi:focus-visible {
+    opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px;
+}
+.bmi:focus-visible { outline-offset: -2px; background: var(--pw-hover, rgba(127,127,127,.1)); }
 @media (hover: none) { .bmore { opacity: .8; } }
 .bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {
@@ -3096,6 +3101,46 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane-toast-act { font-weight: 600; white-space: nowrap; cursor: pointer; color: var(--rinch-color-teal-4, #63e6be); }
 .pane-toast-x { cursor: pointer; opacity: .7; }
 .book-workspace > .binder-toast { position: fixed; left: 16px; bottom: 16px; width: 248px; margin: 0; z-index: 250; }
+
+/* ── A row dragged over the panes (P10e, §5.1): each pane's target under the pointer. Over
+   the binder sheet's backdrop, under the sheet itself, whose rows the same drag moves. ── */
+.pane-drops { position: absolute; inset: 0; z-index: 199; }
+.pane-drop { position: absolute; box-sizing: border-box; }
+.pd-zone { position: absolute; pointer-events: none; display: none; box-sizing: border-box; border-radius: 6px; }
+.pane-drop.is-here .pd-zone { display: block; inset: 0; border-radius: 0; box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); }
+.pane-drop.is-right .pd-zone, .pane-drop.is-below .pd-zone {
+    display: block; right: 4px; bottom: 4px;
+    background: var(--pw-wash, rgba(18, 184, 134, .12)); border: 2px solid var(--rinch-color-teal-6);
+}
+.pane-drop.is-right .pd-zone { top: 4px; width: 45%; }
+.pane-drop.is-below .pd-zone { left: 4px; height: 45%; }
+.pane-drop.is-open-here { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); }
+.pd-label {
+    position: absolute; top: 46px; left: 50%; transform: translateX(-50%); pointer-events: none;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--rinch-color-teal-6); color: #fff;
+}
+
+/* ── The layout presets (§5.4) ── */
+.preset-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
+.preset-pop {
+    position: fixed; left: 12px; bottom: 56px; z-index: calc(var(--pw-z-popover) + 1);
+    display: flex; gap: 4px; padding: 6px;
+    border: 1px solid var(--rinch-color-border); border-radius: 8px;
+    background: var(--rinch-color-surface); box-shadow: var(--pw-shadow-2);
+}
+.preset-pop.is-rail { left: 52px; bottom: auto; top: 8px; }
+.preset {
+    display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 64px; padding: 6px 8px;
+    border-radius: var(--pw-radius-sm); cursor: pointer; color: var(--rinch-color-dimmed); font-size: 11px;
+}
+.preset:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.preset:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+.preset.is-on { color: var(--rinch-color-teal-6); }
+.preset-shape { display: flex; gap: 2px; width: 34px; height: 22px; }
+.preset-col { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.preset-cell { flex: 1; border: 1.5px solid currentColor; border-radius: 2px; }
+.preset-name { white-space: nowrap; }
 
 /* ── The tools rail, and the binder as a sheet (§4.1) ── */
 .tools-rail {

@@ -738,6 +738,7 @@ fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     let id = t.id.clone();
     let lit_id = t.id.clone();
     let (open_a, open_b) = (t.id.clone(), t.id.clone());
+    let drag_id = t.id.clone();
     let tip = t.tip.clone();
     let aria = format!("Open scene: {}", t.tip);
     let title = t.title.clone();
@@ -751,6 +752,13 @@ fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
             aria-label: {aria.clone()},
             title: {tip.clone()},
             style: {style.clone()},
+            // Dropped on a pane, the scene opens there (P10e, §5.2): split panes only.
+            draggable: if state.split { "true" } else { "false" },
+            ondragstart: {
+                let id = drag_id.clone();
+                move || super::super::stage::drag_started(state, &id, crate::binder_model::Opens::Chapter)
+            },
+            ondragend: move || super::super::stage::drag_ended(state),
             onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {

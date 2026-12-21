@@ -13,6 +13,8 @@ import {
 } from "./helpers";
 import { menu, row } from "./binder-helpers";
 import {
+  binderUp,
+  preset,
   clickRow,
   closePane,
   crumbOf,
@@ -278,6 +280,49 @@ test("every way of opening what a pane shows focuses that pane", async ({ page }
   await paneCount(page, 4);
   await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
   await oneEditorPerDocument(page);
+
+  // Dropped on a pane (P10e): what is shown offers no targets, its pane says "Open here",
+  // and the drop, on the empty pane's right edge, focuses it.
+  await binderUp(page);
+  const box = (await row(page, "Ines").locator(".brow").boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2 + 6, box.y + box.height / 2, { steps: 2 });
+  const empty = (await pane(page, 1).boundingBox())!;
+  await page.mouse.move(empty.x + empty.width * 0.9, empty.y + empty.height * 0.5, { steps: 8 });
+  await expect(page.locator(".pane-drop.is-open-here")).toHaveCount(1);
+  await expect(page.locator(".pane-drop.is-right, .pane-drop.is-below, .pane-drop.is-here")).toHaveCount(0);
+  await page.mouse.up();
+  await focused(page, 3);
+  await paneCount(page, 4);
+  await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
+  await oneEditorPerDocument(page);
+
+  // A row's ⋯ menu, Open in new pane ▸ Below (three columns: no Right) and Open beside, on
+  // what is shown: the same.
+  await toLeft(page);
+  await binderUp(page);
+  await row(page, "Ines").hover();
+  await row(page, "Ines").locator(".bmore").click();
+  await expect(page.locator("#binder .bmenu .bmi", { hasText: /^Right$/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await menu(page, "Ines", /^Below$/);
+  await focused(page, 3);
+  await toLeft(page);
+  await binderUp(page);
+  await menu(page, "Ines", "Open beside");
+  await focused(page, 3);
+  await paneCount(page, 4);
+
+  // A preset keeps what is shown, and never opens it a second time.
+  await toLeft(page);
+  await preset(page, "Three columns");
+  await paneCount(page, 3);
+  await focused(page, 0);
+  await shows(page, 0, "Harbour");
+  await expect(page.locator(".editor-content[data-surface][data-doc^='note:']")).toHaveCount(1);
+  await oneEditorPerDocument(page);
+  expect(refetched.filter((u) => /\/notes\//.test(u)), "the note was not fetched again").toEqual([]);
 });
 
 test("a tool is opened once for each manuscript, and typing after a focus goes there", async ({ page }) => {
