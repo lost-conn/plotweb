@@ -14,8 +14,8 @@
 //! test at the foot of this file drives random sequences of every operation against it.
 //!
 //! The page draws columns of up to three panes each (P10c columns, P10d stacking; split
-//! panes switched on); the presets are here, with the rule's proof, before they are
-//! reachable (P10e).
+//! panes switched on), and offers the presets and the drop targets on a pane's edges
+//! (P10e: [`Layout::apply_preset`], [`Layout::drop_zone`]).
 
 use serde_json::{Map, Value, json};
 
@@ -189,6 +189,54 @@ pub enum Gone {
 
 /// The four presets (§5.4, Q5 = (a)): the number of panes in each column.
 pub const PRESETS: [&[usize]; 4] = [&[1], &[1, 1], &[1, 2], &[1, 1, 1]];
+
+/// What each preset is called.
+pub const PRESET_NAMES: [&str; 4] = ["Single", "Side by side", "Writing + notes", "Three columns"];
+
+/// What a preset puts in a place none of the panes it keeps takes (§5.4): a view, and what
+/// it follows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub view: View,
+    pub follow: Option<Follow>,
+}
+
+impl Fill {
+    pub const EMPTY: Fill = Fill { view: View::Empty, follow: None };
+
+    /// A pane following the scene's POV (it starts empty: the page shows the POV).
+    pub const POV: Fill = Fill { view: View::Empty, follow: Some(Follow::Pov) };
+
+    /// The timeline, following the scene's place on it.
+    pub const WHEN: Fill = Fill { view: View::Timeline, follow: Some(Follow::When) };
+}
+
+/// The places of preset `i` after the focused pane's, in order (§5.4's table).
+pub fn preset_fills(i: usize) -> Vec<Fill> {
+    match i {
+        0 => vec![],
+        1 => vec![Fill::POV],
+        _ => vec![Fill::POV, Fill::WHEN],
+    }
+}
+
+fn preset_shape_ok(shape: &[usize]) -> bool {
+    !shape.is_empty() && shape.len() <= MAX_COLUMNS && shape.iter().all(|&n| n > 0 && n <= MAX_PER_COLUMN)
+}
+
+/// Where a row dropped on a pane opens (§5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropZone {
+    /// A new pane to its right.
+    Right,
+    /// A new pane below it.
+    Below,
+    /// In it, replacing what it shows.
+    Here,
+}
+
+/// How much of a pane, from its right or its bottom edge, is that edge's drop target.
+pub const EDGE_SHARE: f32 = 0.3;
 
 /// How the layout is drawn at a width (§6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -619,39 +667,65 @@ impl Layout {
         stack.iter().rposition(|v| !v.is_empty() && self.find(v).is_none())
     }
 
-    /// Apply preset `shape` (§5.4): keep every pane it can, in reading order; fill new
-    /// places from `fills`, skipping anything a kept pane (or an earlier fill) shows, else
-    /// `Empty`; close the rest. Returns the ids of the panes closed (the page flushed each
-    /// one first). The focused pane is kept first, so it is never closed.
-    pub fn apply_preset(&mut self, shape: &[usize], fills: &[View]) -> Vec<PaneId> {
-        if shape.is_empty()
-            || shape.len() > MAX_COLUMNS
-            || shape.iter().any(|&n| n == 0 || n > MAX_PER_COLUMN)
-        {
-            return Vec::new();
-        }
-        let mut order: Vec<Pane> = self.columns.iter().flat_map(|c| c.panes.iter().cloned()).collect();
-        // The focused pane takes the first place.
-        if let Some(at) = order.iter().position(|p| p.id == self.focus) {
-            let focused = order.remove(at);
-            order.insert(0, focused);
+    /// Which panes preset `shape` closes (§5.4), or `None` if it cannot be applied: more
+    /// panes must stay than it has places for. Kept, in this order until the places are
+    /// taken: the focused pane, every pane `must_keep` says must stay (it holds text that
+    /// cannot be written out), the panes that show something, then empty ones, each in
+    /// reading order. Only where: nothing changes.
+    pub fn preset_closes(&self, shape: &[usize], must_keep: impl Fn(PaneId) -> bool) -> Option<Vec<PaneId>> {
+        if !preset_shape_ok(shape) {
+            return None;
         }
         let places: usize = shape.iter().sum();
-        let closed: Vec<PaneId> = order.iter().skip(places).map(|p| p.id).collect();
-        order.truncate(places);
+        let rank = |p: &Pane| -> u8 {
+            if p.id == self.focus {
+                0
+            } else if must_keep(p.id) {
+                1
+            } else if !p.view.is_empty() {
+                2
+            } else {
+                3
+            }
+        };
+        let mut ranked: Vec<(u8, usize, PaneId)> = self.panes().enumerate().map(|(i, p)| (rank(p), i, p.id)).collect();
+        if ranked.iter().filter(|(r, _, _)| *r <= 1).count() > places {
+            return None;
+        }
+        // Stable: reading order within each rank.
+        ranked.sort();
+        Some(ranked.into_iter().skip(places).map(|(_, _, id)| id).collect())
+    }
+
+    /// Apply preset `shape` (§5.4): keep the panes [`Layout::preset_closes`] keeps, **in
+    /// reading order**; fill the places after them from `fills`, skipping any fill a kept
+    /// pane (or an earlier fill) shows or follows the same way, else `Empty`; close the
+    /// rest. Every column and every pane of a column gets the same share. Returns the ids
+    /// of the panes closed (the page closes each first, through its own close, so here it
+    /// closes none), or `None` when the preset cannot be applied (nothing changed).
+    pub fn apply_preset(&mut self, shape: &[usize], fills: &[Fill], must_keep: impl Fn(PaneId) -> bool) -> Option<Vec<PaneId>> {
+        let closed = self.preset_closes(shape, must_keep)?;
+        let places: usize = shape.iter().sum();
+        let mut order: Vec<Pane> =
+            self.columns.iter().flat_map(|c| c.panes.iter().cloned()).filter(|p| !closed.contains(&p.id)).collect();
         let mut fill = fills.iter();
         while order.len() < places {
-            let view = loop {
+            let taken = |f: &Fill| {
+                order.iter().any(|p| (!f.view.is_empty() && p.view == f.view) || (f.follow.is_some() && p.follow == f.follow))
+            };
+            let next = loop {
                 match fill.next() {
-                    Some(v) if !v.is_empty() && order.iter().any(|p| &p.view == v) => continue,
-                    Some(v) => break v.clone(),
-                    None => break View::Empty,
+                    Some(f) if taken(f) => continue,
+                    Some(f) => break f.clone(),
+                    None => break Fill::EMPTY,
                 }
             };
             // `mint` counts the panes still in `columns`, closed ones included: no id
             // is given twice.
             let id = self.mint();
-            order.push(Pane::new(id, 1.0, view));
+            let mut pane = Pane::new(id, 1.0, next.view);
+            pane.follow = next.follow;
+            order.push(pane);
         }
         let mut it = order.into_iter();
         self.columns = shape
@@ -670,7 +744,32 @@ impl Layout {
         if self.source.is_some_and(|s| closed.contains(&s)) {
             self.source = None;
         }
-        closed
+        Some(closed)
+    }
+
+    /// Which of [`PRESETS`] the layout is now, if one: its columns hold that many panes.
+    pub fn preset(&self) -> Option<usize> {
+        let shape: Vec<usize> = self.columns.iter().map(|c| c.panes.len()).collect();
+        PRESETS.iter().position(|p| *p == shape.as_slice())
+    }
+
+    /// Where a row dropped at (`fx`, `fy`) of pane `pane` (fractions of its width and
+    /// height, from its top left) opens (§5.1): its right edge (the right 30%) splits right
+    /// while there is room for a column, its bottom edge (the bottom 30%) splits down while
+    /// there is room below it, the right edge winning where the two meet; anywhere else it
+    /// opens in the pane. `room` is what the page has room for ([`Layout::beside`]); the
+    /// caps are checked here as well. `None` for no such pane.
+    pub fn drop_zone(&self, pane: PaneId, fx: f32, fy: f32, room: Room) -> Option<DropZone> {
+        let (c, _) = self.place_of(pane)?;
+        let right = room.right && self.columns.len() < MAX_COLUMNS;
+        let below = room.below && self.columns[c].panes.len() < MAX_PER_COLUMN;
+        Some(if right && fx > 1.0 - EDGE_SHARE {
+            DropZone::Right
+        } else if below && fy > 1.0 - EDGE_SHARE {
+            DropZone::Below
+        } else {
+            DropZone::Here
+        })
     }
 
     /// Repair a stored layout before it is drawn (§2.4): over-cap columns and panes are
@@ -1262,16 +1361,143 @@ mod tests {
 
     #[test]
     fn a_preset_keeps_panes_in_reading_order_and_never_fills_twice() {
+        let none = |_: PaneId| false;
         let mut l = Layout::single(node("scene"));
-        let closed = l.apply_preset(&[1, 2], &[node("scene"), View::Timeline, View::Timeline]);
-        assert!(closed.is_empty());
+        let timeline = Fill { view: View::Timeline, follow: None };
+        let closed = l.apply_preset(&[1, 2], &[Fill { view: node("scene"), follow: None }, timeline.clone(), timeline], none);
+        assert_eq!(closed, Some(vec![]));
         assert_eq!(views(&l), vec![node("scene"), View::Timeline, View::Empty]);
         check(&l);
         let focus = l.focus;
-        let closed = l.apply_preset(&[1], &[]);
+        let closed = l.apply_preset(&[1], &[], none).unwrap();
         assert_eq!(closed.len(), 2);
         assert_eq!(l.focus, focus, "the focused pane is kept");
         check(&l);
+    }
+
+    #[test]
+    fn a_preset_keeps_the_focused_pane_and_the_others_in_reading_order() {
+        let none = |_: PaneId| false;
+        // a | b | c, the focus in c: two columns keep a and c, in that order.
+        let mut l = Layout::single(node("a"));
+        let b = l.split_right(1).unwrap();
+        let c = l.split_right(b).unwrap();
+        l.open(node("b"), Placement::Here(b));
+        l.open(node("c"), Placement::Here(c));
+        l.equal_columns();
+        l.focus_pane(c);
+        assert_eq!(l.preset_closes(PRESETS[1], none), Some(vec![b]));
+        let mut side = l.clone();
+        assert_eq!(side.apply_preset(PRESETS[1], &preset_fills(1), none), Some(vec![b]));
+        assert_eq!(views(&side), vec![node("a"), node("c")], "reading order, not the focused one first");
+        assert_eq!(side.focus, c);
+        check(&side);
+        // Writing + notes from three columns: nothing to close, a stacked under c.
+        let mut notes = l.clone();
+        assert_eq!(notes.apply_preset(PRESETS[2], &preset_fills(2), none), Some(vec![]));
+        assert_eq!(notes.columns.iter().map(|c| c.panes.len()).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(views(&notes), vec![node("a"), node("b"), node("c")]);
+        assert_eq!(notes.preset(), Some(2));
+        check(&notes);
+        // An empty pane goes before one that shows something; a pane holding text that
+        // cannot be written out stays, before either.
+        let mut e = l.clone();
+        e.columns[0].panes[0].view = View::Empty;
+        assert_eq!(e.preset_closes(PRESETS[1], none), Some(vec![1]));
+        assert_eq!(e.preset_closes(PRESETS[1], |id| id == 1), Some(vec![b]));
+        assert_eq!(e.preset_closes(PRESETS[0], |id| id == 1), None, "two must stay, one place");
+        let before = e.clone();
+        assert_eq!(e.apply_preset(PRESETS[0], &[], |id| id == 1), None);
+        assert_eq!(e, before, "refused: nothing changed");
+        // The source closed is no source.
+        l.set_source(b);
+        l.apply_preset(PRESETS[0], &[], none);
+        assert_eq!(l.source, None);
+        assert_eq!(views(&l), vec![node("c")]);
+    }
+
+    #[test]
+    fn a_preset_fills_its_places_and_skips_what_a_kept_pane_shows_or_follows() {
+        let none = |_: PaneId| false;
+        // One scene: side by side adds a POV follow pane; three columns a POV and a timeline
+        // following When.
+        let mut l = Layout::single(node("scene"));
+        l.apply_preset(PRESETS[3], &preset_fills(3), none);
+        let panes: Vec<(View, Option<Follow>)> = l.panes().map(|p| (p.view.clone(), p.follow)).collect();
+        assert_eq!(
+            panes,
+            vec![(node("scene"), None), (View::Empty, Some(Follow::Pov)), (View::Timeline, Some(Follow::When))]
+        );
+        assert_eq!(l.focus, 1, "the focus stays where it was");
+        check(&l);
+        // A kept pane shows the timeline: the place goes to the next fill, else Empty.
+        let mut t = Layout::single(node("scene"));
+        let r = t.split_right(1).unwrap();
+        t.open(View::Timeline, Placement::Here(r));
+        t.focus_pane(1);
+        t.apply_preset(PRESETS[3], &preset_fills(3), none);
+        let panes: Vec<(View, Option<Follow>)> = t.panes().map(|p| (p.view.clone(), p.follow)).collect();
+        assert_eq!(panes, vec![(node("scene"), None), (View::Timeline, None), (View::Empty, Some(Follow::Pov))]);
+        check(&t);
+        // A kept pane follows the POV already: no second one.
+        let mut f = Layout::single(node("scene"));
+        let r = f.split_right(1).unwrap();
+        f.open(node("ines"), Placement::Here(r));
+        f.set_follow(r, Some(Follow::Pov));
+        f.focus_pane(1);
+        f.apply_preset(PRESETS[3], &preset_fills(3), none);
+        let panes: Vec<(View, Option<Follow>)> = f.panes().map(|p| (p.view.clone(), p.follow)).collect();
+        assert_eq!(
+            panes,
+            vec![(node("scene"), None), (node("ines"), Some(Follow::Pov)), (View::Timeline, Some(Follow::When))]
+        );
+        // Only what a kept pane shows is skipped: a POV note open in a kept pane (not
+        // following) still gets its follow pane, which starts empty (its badge points there).
+        let mut n = Layout::single(node("scene"));
+        let r = n.split_right(1).unwrap();
+        n.open(node("ines"), Placement::Here(r));
+        n.focus_pane(1);
+        n.apply_preset(PRESETS[3], &preset_fills(3), none);
+        let panes: Vec<(View, Option<Follow>)> = n.panes().map(|p| (p.view.clone(), p.follow)).collect();
+        assert_eq!(panes[2], (View::Empty, Some(Follow::Pov)));
+        check(&n);
+        // Single: the focused pane alone; an unknown shape is refused.
+        let mut s = f.clone();
+        assert_eq!(s.apply_preset(PRESETS[0], &preset_fills(0), none).map(|c| c.len()), Some(2));
+        assert_eq!(views(&s), vec![node("scene")]);
+        assert_eq!(s.preset(), Some(0));
+        for bad in [&[][..], &[1, 1, 1, 1], &[4], &[0, 1]] {
+            assert_eq!(s.clone().apply_preset(bad, &[], none), None);
+        }
+    }
+
+    #[test]
+    fn the_edges_are_drop_targets_while_there_is_room_and_the_right_one_wins() {
+        let both = Room { right: true, below: true };
+        let l = Layout::single(node("a"));
+        assert_eq!(l.drop_zone(1, 0.5, 0.5, both), Some(DropZone::Here));
+        assert_eq!(l.drop_zone(1, 0.71, 0.2, both), Some(DropZone::Right));
+        assert_eq!(l.drop_zone(1, 0.7, 0.2, both), Some(DropZone::Here), "the right 30% only");
+        assert_eq!(l.drop_zone(1, 0.2, 0.71, both), Some(DropZone::Below));
+        assert_eq!(l.drop_zone(1, 0.9, 0.9, both), Some(DropZone::Right), "the right edge wins the corner");
+        assert_eq!(l.drop_zone(1, 0.9, 0.9, Room { right: false, below: true }), Some(DropZone::Below));
+        assert_eq!(l.drop_zone(1, 0.9, 0.9, Room::default()), Some(DropZone::Here), "no room: replace");
+        assert_eq!(l.drop_zone(99, 0.5, 0.5, both), None);
+        // At the caps no edge is offered, whatever the page has room for.
+        let g = grid();
+        for p in g.panes() {
+            assert_eq!(g.drop_zone(p.id, 0.95, 0.95, both), Some(DropZone::Here));
+        }
+        let mut three = Layout::single(node("a"));
+        let b = three.split_right(1).unwrap();
+        three.split_right(b);
+        assert_eq!(three.drop_zone(1, 0.95, 0.5, both), Some(DropZone::Here), "three columns");
+        assert_eq!(three.drop_zone(1, 0.95, 0.95, both), Some(DropZone::Below), "but room below");
+        let mut col = Layout::single(node("a"));
+        let m = col.split_down(1).unwrap();
+        col.split_down(m);
+        assert_eq!(col.drop_zone(1, 0.5, 0.95, both), Some(DropZone::Here), "three in the column");
+        assert_eq!(col.drop_zone(1, 0.95, 0.95, both), Some(DropZone::Right));
     }
 
     #[test]
@@ -1770,8 +1996,30 @@ mod tests {
                     }
                     8 => {
                         let shape = PRESETS[r.below(PRESETS.len())];
-                        let fills: Vec<View> = (0..4).map(|_| any_view(&mut r)).collect();
-                        l.apply_preset(shape, &fills);
+                        let fills: Vec<Fill> = (0..4)
+                            .map(|_| Fill { view: any_view(&mut r), follow: [None, Some(Follow::Pov), Some(Follow::When)][r.below(3)] })
+                            .collect();
+                        let stuck = r.below(4) as PaneId;
+                        let before = l.clone();
+                        match l.apply_preset(shape, &fills, |id| id % 4 == stuck) {
+                            Some(closed) => {
+                                assert_eq!(l.pane_count(), shape.iter().sum::<usize>(), "seed {seed} step {step}");
+                                assert_eq!(l.focus, before.focus, "seed {seed} step {step}: the focused pane is kept");
+                                for p in before.panes() {
+                                    assert_eq!(closed.contains(&p.id), l.pane(p.id).is_none(), "seed {seed} step {step}");
+                                    if l.pane(p.id).is_some() {
+                                        assert_eq!(l.pane(p.id).unwrap().view, p.view, "seed {seed} step {step}: kept as it was");
+                                    } else {
+                                        assert!(p.id == before.focus || p.id % 4 != stuck, "seed {seed} step {step}: a stuck pane closed");
+                                    }
+                                }
+                                // The kept ones in the order they were.
+                                let kept: Vec<PaneId> = before.panes().map(|p| p.id).filter(|id| l.pane(*id).is_some()).collect();
+                                let now: Vec<PaneId> = l.panes().map(|p| p.id).filter(|id| before.pane(*id).is_some()).collect();
+                                assert_eq!(kept, now, "seed {seed} step {step}: reading order");
+                            }
+                            None => assert_eq!(l, before, "seed {seed} step {step}"),
+                        }
                     }
                     9 => {
                         let dir = [Dir::Left, Dir::Right, Dir::Up, Dir::Down][r.below(4)];

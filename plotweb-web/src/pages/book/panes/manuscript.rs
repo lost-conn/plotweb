@@ -562,10 +562,18 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
     let data_id = tile.id.clone();
     let (id, opens) = (tile.id.clone(), tile.opens);
     let key_id = id.clone();
+    let drag_id = id.clone();
     rsx! {
         div {
             class: {class.clone()},
             data-id: {data_id.clone()},
+            // Dropped on a pane, it opens there (P10e, §5.2): split panes only.
+            draggable: if state.split { "true" } else { "false" },
+            ondragstart: {
+                let id = drag_id.clone();
+                move || super::super::stage::drag_started(state, &id, opens)
+            },
+            ondragend: move || super::super::stage::drag_ended(state),
             tabindex: "0",
             role: "button",
             onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),
@@ -605,10 +613,18 @@ fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, til
     let pill_label = tile.status.as_ref().map(|s| s.label.clone()).unwrap_or_default();
     let counted = tile.counted.clone();
     let key_id = id.clone();
+    let drag_id = id.clone();
     rsx! {
         div {
             class: class,
             data-id: {data_id.clone()},
+            // Dropped on a pane, it opens there (P10e, §5.2): split panes only.
+            draggable: if state.split { "true" } else { "false" },
+            ondragstart: {
+                let id = drag_id.clone();
+                move || super::super::stage::drag_started(state, &id, opens)
+            },
+            ondragend: move || super::super::stage::drag_ended(state),
             tabindex: "0",
             role: "button",
             onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),

@@ -640,17 +640,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
         hide.forget();
     }
 
-    // Ctrl+Alt+Left, Right, Up and Down: the next pane over (§5.3). On both targets through rinch's
-    // own listener, which is asked before the focused editor: its Alt+Left and Ctrl+Left
-    // take the key, and the page's `window` listener above never hears it.
-    rinch_core::on_app_key(move |e| {
-        state.live()
-            && e.is_down()
-            && e.ctrl
-            && e.alt
-            && !e.shift
-            && pane_dir(&e.key).is_some_and(|dir| stage::focus_move(state, dir))
-    });
+    // The panes' keys (§5.3): Ctrl+Alt+Left, Right, Up and Down the next pane over,
+    // Ctrl+Alt+Shift+Right and Down a split, Ctrl+Alt+W a close, Ctrl+Alt+F follow. On both
+    // targets through rinch's own listener, which is asked before the focused editor: its
+    // Alt+Left and Ctrl+Left take the key, and the page's `window` listener above never
+    // hears it.
+    rinch_core::on_app_key(move |e| state.live() && stage::pane_key(state, store, e));
 
     // ── Native (desktop) key shortcuts ──────────────────────────
     // The block above is browser-only (`platform::window()` is `None` and
@@ -936,6 +931,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let tools_rail = move |__scope: &mut RenderScope| {
         render_rail(__scope, state, store, move |tool| match tool {
             RailTool::Binder => toggle_sidebar(),
+            RailTool::Layout => state.presets_open.update(|open| *open = !*open),
             RailTool::Timeline => open_timeline_pane(),
             RailTool::Typography => open_typography_pane(),
             RailTool::NewManuscript => manuscripts::open_new(state, store),
@@ -1160,6 +1156,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     // of icon buttons: these open roughly once a week, unlike the
                     // manuscript above. Sits above the theme/dashboard/logout row.
                     div { class: "ws-tools",
+                        // The layout presets (P10e, §5.4), with split panes on.
+                        if split {
+                            div {
+                                class: "tool",
+                                id: "tool-layout",
+                                role: "button",
+                                tabindex: "0",
+                                data-tip: "Layout",
+                                aria-label: "Layout",
+                                aria-expanded: {move || if state.presets_open.get() { "true" } else { "false" }},
+                                onclick: move || state.presets_open.update(|open| *open = !*open),
+                                onkeydown: move |e: &KeyEventData| (e.key == "Enter" || e.is_space()) && { state.presets_open.update(|open| *open = !*open); true },
+                                {render_tabler_icon(__scope, TablerIcon::LayoutGrid, TablerIconStyle::Outline)}
+                            }
+                        }
                         // Both write to the project, so a book without a binder has neither.
                         if !state.read_only.get() {
                             div {
@@ -1245,6 +1256,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 if split {
                     {binder::render_toast(__scope, state)}
                     {stage::render_toast(__scope, state, store)}
+                    if state.presets_open.get() {
+                        {stage::render_presets(__scope, state, store)}
+                    }
                 }
             }
 
@@ -1285,6 +1299,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RailTool {
     Binder,
+    Layout,
     Timeline,
     Typography,
     NewManuscript,
@@ -1316,6 +1331,7 @@ fn render_rail(
         }
     };
     let binder = button(RailTool::Binder, "Binder", TablerIcon::LayoutSidebar);
+    let layout = button(RailTool::Layout, "Layout", TablerIcon::LayoutGrid);
     let timeline = button(RailTool::Timeline, "Timeline", TablerIcon::Timeline);
     let typography = button(RailTool::Typography, "Typography", TablerIcon::Typography);
     let manuscript = button(RailTool::NewManuscript, "New manuscript", TablerIcon::Books);
@@ -1331,6 +1347,7 @@ fn render_rail(
     rsx! {
         div { class: "tools-rail", id: "tools-rail",
             {binder}
+            {layout}
             div { class: "rail-group", style: {move || writes()},
                 {timeline}
                 {typography}
@@ -1347,16 +1364,6 @@ fn render_rail(
     }
 }
 
-/// The arrow of Ctrl+Alt+Left, Right, Up or Down, for [`stage::focus_move`].
-fn pane_dir(key: &str) -> Option<crate::panes_model::Dir> {
-    match key {
-        "ArrowLeft" => Some(crate::panes_model::Dir::Left),
-        "ArrowRight" => Some(crate::panes_model::Dir::Right),
-        "ArrowUp" => Some(crate::panes_model::Dir::Up),
-        "ArrowDown" => Some(crate::panes_model::Dir::Down),
-        _ => None,
-    }
-}
 
 /// Whether a key was pressed in an editor's text.
 fn in_prose(event: &web_sys::KeyboardEvent) -> bool {

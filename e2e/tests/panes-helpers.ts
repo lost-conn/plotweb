@@ -182,3 +182,18 @@ export async function openWith(
 export async function serverText(page: Page, bookId: string, kind: "chapters" | "notes", id: string): Promise<string> {
   return JSON.stringify(await (await page.request.get(`/api/books/${bookId}/${kind}/${id}`)).json());
 }
+
+/** The Layout tool (P10e): in the tools strip under the binder, or in the rail where the
+ * binder is a sheet. */
+export async function layoutTool(page: Page): Promise<Locator> {
+  await chrome(page);
+  const strip = page.locator("#tool-layout");
+  return (await strip.isVisible()) ? strip : page.locator('#tools-rail [aria-label="Layout"]');
+}
+
+/** Pick preset `name` from the Layout tool. */
+export async function preset(page: Page, name: string) {
+  await (await layoutTool(page)).click();
+  await page.locator(`#preset-pop .preset[aria-label="Layout: ${name}"]`).click();
+  await expect(page.locator("#preset-pop")).toHaveCount(0);
+}

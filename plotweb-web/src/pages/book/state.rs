@@ -189,6 +189,13 @@ pub(super) struct BookState {
     pub opened: Signal<Vec<crate::panes_model::View>>,
     /// The pane whose ⋯ menu is open.
     pub pane_menu: Signal<Option<crate::panes_model::PaneId>>,
+    /// The layout presets are open (§5.4).
+    pub presets_open: Signal<bool>,
+    /// A row, card or tick being dragged, which a pane opens where it is dropped (§5.1),
+    /// and the pane it is over with where on it it would open (`None`: no targets, as a pane
+    /// shows it already).
+    pub pane_drag: Signal<Option<super::stage::PaneDrag>>,
+    pub pane_drop: Signal<Option<(crate::panes_model::PaneId, Option<crate::panes_model::DropZone>)>>,
     /// The stored layout, until the binder is here to check what it names.
     pub layout_wanted: Signal<Option<crate::panes_model::Layout>>,
     /// A handle between columns, or between stacked panes, being dragged.
@@ -635,6 +642,9 @@ impl BookState {
             focus_guard: Signal::new(None),
             opened: Signal::new(Vec::new()),
             pane_menu: Signal::new(None),
+            presets_open: Signal::new(false),
+            pane_drag: Signal::new(None),
+            pane_drop: Signal::new(None),
             layout_wanted: Signal::new(None),
             resizing: Signal::new(None),
             layout_writes: Signal::new(super::panes_store::Writes::NotRead),
