@@ -1,4 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
+import { onePane } from "./panes-helpers";
 import { createNote, openChapter, openTimeline } from "./helpers";
 import { binderBook, menu } from "./binder-helpers";
 
@@ -16,28 +17,28 @@ const BOOK = [
   { title: "Night", paragraphs: ["A scene that did not make it."] },
 ];
 
-const chip = (page: Page, field: string) => page.locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+const chip = (page: Page, field: string) => page.locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
 
 /** Date the open scene from its card's *When*. */
 async function date(page: Page, when: string) {
   await chip(page, "when").locator(".sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
   await expect(chip(page, "when")).toContainText(when);
 }
 
 /** On a phone the card folds to a line: date the scene from its sheet. */
 async function dateOnPhone(page: Page, when: string) {
-  await page.locator("#scene-card-fold").click();
-  const sheet = page.locator("#scene-card-sheet");
+  await page.locator(".sc-fold").click();
+  const sheet = page.locator(".sc-sheet");
   await expect(sheet).toBeVisible();
   await sheet.locator(".sc-chip[data-field=when] .sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
   await expect(sheet.locator(".sc-chip[data-field=when]")).toContainText(when);
   await sheet.locator(".sc-sheet-head .sc-picker-x").click();
   await expect(sheet).toBeHidden();
@@ -47,6 +48,8 @@ const tick = (page: Page, title: string) => page.locator(`#timeline-pane .tl-hit
 
 test("date a scene from its card, see its tick, open it, and come back", async ({ page }) => {
   test.setTimeout(240_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
   await binderBook(page, "The Salt Road", BOOK);
   await openChapter(page, "Dawn");
   await date(page, "1206");
@@ -121,9 +124,9 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await expect(chip(page, "when").locator(".sc-val")).toBeFocused();
   // Its ▾ still edits.
   await chip(page, "when").locator(".sc-edit").click();
-  await expect(page.locator("#scene-card-picker .sc-when input")).toBeFocused();
+  await expect(page.locator(".sc-picker .sc-when input")).toBeFocused();
   await page.keyboard.press("Escape");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
 
   // An excluded scene's When: its tick shows only with "excluded & cut" on, so the chip
   // turns that on rather than opening a timeline without it.
@@ -139,6 +142,8 @@ test("date a scene from its card, see its tick, open it, and come back", async (
 
 test("scenes on one date each keep a tick of their own", async ({ page }) => {
   test.setTimeout(240_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
   await binderBook(page, "Same Day", BOOK.slice(0, 2));
   await openChapter(page, "Dawn");
   await date(page, "1206");
@@ -166,7 +171,7 @@ test("a scene's When can name another scene, and is ticked softly after it", asy
   await date(page, "1206");
   await openChapter(page, "Noon");
   await chip(page, "when").locator(".sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill("after Dawn");
   await input.press("Enter");
   await expect(chip(page, "when")).toContainText("after Dawn");
@@ -181,10 +186,10 @@ test("a scene's When can name another scene, and is ticked softly after it", asy
   // named: "after Daw" is the note "Dawn patrol", not the scene "Dawn".
   await openChapter(page, "Noon");
   await chip(page, "when").locator(".sc-edit").click();
-  const again = page.locator("#scene-card-picker .sc-when input");
+  const again = page.locator(".sc-picker .sc-when input");
   await again.fill("after Daw");
   await again.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
   await expect(chip(page, "when")).toContainText("after Dawn patrol");
   // Placed against a note the timeline does not draw: no tick, so its value edits.
   await expect(chip(page, "when").locator(".sc-val")).toHaveAttribute("aria-label", /^Change When/);
@@ -195,6 +200,8 @@ test.describe("on a phone", () => {
 
   test("scenes are entries on the spine, in their manuscript's colour, and open", async ({ page }) => {
     test.setTimeout(180_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
     await binderBook(page, "Phone Road", BOOK.slice(0, 2));
     await openChapter(page, "Dawn");
     await dateOnPhone(page, "1206");

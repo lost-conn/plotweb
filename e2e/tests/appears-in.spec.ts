@@ -2,6 +2,7 @@ import { test, expect, Page } from "@playwright/test";
 import { createNote, openChapter, openNote, serverNotes, unsentLabels } from "./helpers";
 import { binderBook, menu, row } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
+import { onePane } from "./panes-helpers";
 
 /**
  * Phase P, P8c: a note's "Appears in" (`docs/phase-p8-scene-card.md` §4.1). Every scene
@@ -18,11 +19,11 @@ const BOOK = [
   { title: "Night", paragraphs: ["A scene that did not make it."] },
 ];
 
-const chip = (page: Page, field: string) => page.locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+const chip = (page: Page, field: string) => page.locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
 
 async function pick(page: Page, field: string, choice: string) {
   await chip(page, field).locator(".sc-add").click();
-  const picker = page.locator("#scene-card-picker");
+  const picker = page.locator(".sc-picker");
   await expect(picker).toBeVisible();
   await picker.locator(".sc-opt", { hasText: choice }).first().click();
   await expect(picker).toBeHidden();
@@ -31,11 +32,11 @@ async function pick(page: Page, field: string, choice: string) {
 
 /** On a phone the card folds to a line: set the POV from its sheet. */
 async function pickOnPhone(page: Page, field: string, choice: string) {
-  await page.locator("#scene-card-fold").click();
-  const sheet = page.locator("#scene-card-sheet");
+  await page.locator(".sc-fold").click();
+  const sheet = page.locator(".sc-sheet");
   await expect(sheet).toBeVisible();
   await sheet.locator(`.sc-chip[data-field=${field}] .sc-add`).click();
-  const picker = page.locator("#scene-card-picker");
+  const picker = page.locator(".sc-picker");
   await picker.locator(".sc-opt", { hasText: choice }).first().click();
   await expect(picker).toBeHidden();
   await sheet.locator(".sc-sheet-head .sc-picker-x").click();
@@ -59,27 +60,29 @@ async function settled(page: Page) {
 
 /** Date the open note by typing into its time field (as `notes-calendar.spec.ts`). */
 async function setTime(page: Page, text: string, reads: string) {
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   const input = page.locator("#note-time-editor input");
   await expect(input).toBeVisible();
   await input.fill(text);
   await input.press("Enter");
   await expect(page.locator("#note-time-editor")).toBeHidden();
-  await expect(page.locator("#note-facet-when")).toHaveText(reads);
+  await expect(page.locator("[data-facet=when]")).toHaveText(reads);
 }
 
 /** Date the open scene from its card's *When*. */
 async function dateScene(page: Page, when: string) {
   await chip(page, "when").locator(".sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
   await expect(chip(page, "when")).toContainText(when);
 }
 
 test("a character in two manuscripts, with an excluded and a cut scene, and the counts", async ({ page }) => {
   test.setTimeout(240_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
   const bookId = await binderBook(page, "The Salt Road", BOOK);
   await createNote(page, "Ines Varga");
   await createNote(page, "Tamsin Holt");
@@ -168,6 +171,8 @@ test("a character in two manuscripts, with an excluded and a cut scene, and the 
 
 test("an event lists the scenes during it, by date; a note is placed against notes only", async ({ page }) => {
   test.setTimeout(240_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
   await binderBook(page, "Survey Year", BOOK.slice(0, 3));
   await createNote(page, "Royal Survey");
   await createNote(page, "Rumour");
@@ -204,7 +209,7 @@ test("an event lists the scenes during it, by date; a note is placed against not
   // A note's own time names notes only: the ribbon could not draw one placed against a
   // scene, so a scene's title is refused (the scene card's *When* is where it is offered).
   await openNote(page, "Rumour");
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   const input = page.locator("#note-time-editor input");
   await input.fill("after Noon");
   await input.press("Enter");

@@ -241,9 +241,28 @@ pub const EDGE_SHARE: f32 = 0.3;
 /// How the layout is drawn at a width (§6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drawing {
+    /// Columns of stacked panes, side by side.
     Columns,
+    /// One pane at a time, a tab strip across the top (P10f, §6.2).
     Tabs,
+    /// One pane at a time, a switcher along the bottom: a phone (P10f, §6.3).
     Stops,
+}
+
+impl Drawing {
+    /// Whether one pane is drawn at a time (the focused one), the others kept as they are.
+    pub fn one_at_a_time(self) -> bool {
+        self != Drawing::Columns
+    }
+}
+
+/// How the binder is drawn (§6.4): the sidebar, a sheet from the left beside the tools
+/// rail, or a phone's bottom sheet ([`binder_drawn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinderAs {
+    Sidebar,
+    Sheet,
+    BottomSheet,
 }
 
 impl Pane {
@@ -428,7 +447,26 @@ impl Layout {
     /// wide ([`drawing`]).
     pub fn room_for_column(&self, width: f32) -> bool {
         let n = self.columns.len() + 1;
-        n <= MAX_COLUMNS && drawing_of(width, n) == Drawing::Columns
+        n <= MAX_COLUMNS && drawing_of(width, n, self.pane_count() + 1) == Drawing::Columns
+    }
+
+    /// Where a new pane could go beside pane `from` in a window `width` × `height` (the
+    /// stage's height) (§4.1, §4.2, §6): while the panes are drawn as columns, a column to
+    /// the right if one more still fits as a column, a pane below if `from` is drawn tall
+    /// enough for two. Where they are drawn one at a time (tabs, stops), or would be once
+    /// there are two (under [`TABS_BELOW_PX`]), a new pane is one more tab or stop: only
+    /// the caps limit it (a fourth column, a fourth pane in `from`'s column), and the
+    /// record keeps the shape for when the window is wide again (P10f).
+    ///
+    /// The phone's own rule (only "beside", never a split the author asks for) is the
+    /// page's: this is where there is room, not who may use it.
+    pub fn room(&self, from: PaneId, width: f32, height: f32) -> Room {
+        let Some((c, _)) = self.place_of(from) else { return Room::default() };
+        let caps = Room { right: self.columns.len() < MAX_COLUMNS, below: self.columns[c].panes.len() < MAX_PER_COLUMN };
+        if width < TABS_BELOW_PX || drawing(width, self).one_at_a_time() {
+            return caps;
+        }
+        Room { right: caps.right && self.room_for_column(width), below: caps.below && self.room_for_row(from, height) }
     }
 
     /// Whether pane `pane` can be split down in a stage `height` pixels high: its column
@@ -996,21 +1034,29 @@ fn view_from_json(v: &Value) -> View {
     }
 }
 
-/// How `layout` is drawn in a window `width` pixels wide (§4.1, §6.1): stops on a phone,
-/// columns at 1000px and wider when every column gets at least [`PANE_MIN_PX`] (beside the
-/// binder, or beside the tools rail when the binder is a sheet), tabs otherwise.
+/// How `layout` is drawn in a window `width` pixels wide (§4.1, §6.1): stops on a phone
+/// (up to [`PHONE_MAX_PX`]); tabs under [`TABS_BELOW_PX`] once there are two panes; at
+/// 1000px and wider, columns when every column gets at least [`PANE_MIN_PX`] (beside the
+/// binder, or beside the tools rail when the binder is a sheet), tabs otherwise. One pane
+/// alone is drawn as it always was ([`Drawing::Columns`]) above a phone's width.
+///
+/// Only the drawing depends on the width: the layout is the same at every width, so a
+/// window made narrower, or a tablet turned, flushes, closes and drops nothing (P10f).
 pub fn drawing(width: f32, layout: &Layout) -> Drawing {
-    drawing_of(width, layout.columns.len())
+    drawing_of(width, layout.columns.len(), layout.pane_count())
 }
 
-/// [`drawing`], of a layout with `columns` columns.
-fn drawing_of(width: f32, columns: usize) -> Drawing {
+/// [`drawing`], of a layout with `columns` columns and `panes` panes.
+fn drawing_of(width: f32, columns: usize, panes: usize) -> Drawing {
     if width <= PHONE_MAX_PX {
         return Drawing::Stops;
     }
     let n = columns.max(1) as f32;
+    if panes <= 1 {
+        return Drawing::Columns;
+    }
     if width < TABS_BELOW_PX {
-        return if n <= 1.0 { Drawing::Columns } else { Drawing::Tabs };
+        return Drawing::Tabs;
     }
     let sheet = columns >= MAX_COLUMNS || BINDER_PX + n * PANE_MIN_PX > width;
     let stage = width - if sheet { RAIL_PX } else { BINDER_PX };
@@ -1095,7 +1141,9 @@ pub fn pane_rects(width: f32, height: f32, layout: &Layout) -> Vec<PaneRect> {
 }
 
 /// Whether the binder is a sheet rather than the sidebar (§6.4): on a phone; with three
-/// columns drawn; or when the columns drawn do not fit beside it.
+/// columns drawn; or when the columns drawn do not fit beside it. Tabs draw one pane, so
+/// beside tabs it is the sidebar wherever one 400px pane fits beside it (every width above
+/// a phone's).
 pub fn binder_is_sheet(width: f32, layout: &Layout) -> bool {
     if width <= PHONE_MAX_PX {
         return true;
@@ -1105,6 +1153,47 @@ pub fn binder_is_sheet(width: f32, layout: &Layout) -> bool {
         Drawing::Tabs | Drawing::Stops => 1,
     };
     drawn >= MAX_COLUMNS || BINDER_PX + drawn as f32 * PANE_MIN_PX > width
+}
+
+/// How the binder is drawn (§6.4), from [`binder_is_sheet`]: a sheet on a phone is the
+/// bottom sheet it has always been there (P7c); elsewhere a sheet slides in from the left
+/// beside the tools rail.
+pub fn binder_drawn(width: f32, layout: &Layout) -> BinderAs {
+    match (binder_is_sheet(width, layout), width <= PHONE_MAX_PX) {
+        (false, _) => BinderAs::Sidebar,
+        (true, true) => BinderAs::BottomSheet,
+        (true, false) => BinderAs::Sheet,
+    }
+}
+
+/// Where a row dropped at (`fx`, `fy`) of the pane `pane` lands, as the layout is drawn
+/// (§5.1, P10f): as columns, [`Layout::drop_zone`]. As tabs only the pane in front is a
+/// target, and its right edge is "a new tab after it" while the caps leave room for one
+/// (`room`, [`Layout::room`]: recorded right of it, or below it with three columns); the
+/// rest of it replaces. On a phone a split is never asked for by a drop: the pane in front
+/// is replaced, nothing else (§6.3).
+pub fn drop_zone_drawn(layout: &Layout, drawing: Drawing, pane: PaneId, fx: f32, fy: f32, room: Room) -> Option<DropZone> {
+    layout.pane(pane)?;
+    match drawing {
+        Drawing::Columns => layout.drop_zone(pane, fx, fy, room),
+        Drawing::Tabs => Some(if (room.right || room.below) && fx > 1.0 - EDGE_SHARE { DropZone::Right } else { DropZone::Here }),
+        Drawing::Stops => Some(DropZone::Here),
+    }
+}
+
+/// The tab (or stop) a key on the tab strip moves to (§11, the WAI-ARIA tabs pattern): the
+/// one before or after `at` in reading order, round from either end, or the first or the
+/// last. `None` for any other key, or a tab that is not in `order`.
+pub fn tab_key(order: &[PaneId], at: PaneId, key: &str) -> Option<PaneId> {
+    let i = order.iter().position(|&id| id == at)?;
+    let n = order.len();
+    match key {
+        "ArrowRight" | "ArrowDown" => Some(order[(i + 1) % n]),
+        "ArrowLeft" | "ArrowUp" => Some(order[(i + n - 1) % n]),
+        "Home" => order.first().copied(),
+        "End" => order.last().copied(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1621,6 +1710,141 @@ mod tests {
         assert!(!binder_is_sheet(900.0, &two), "tabs: the sidebar fits beside one pane");
         assert_eq!(drawing(900.0, &one), Drawing::Columns);
         assert_eq!(drawing(390.0, &one), Drawing::Stops);
+    }
+
+    // ── Narrow screens (P10f, §6) ─────────────────────────────────────────────
+
+    /// One pane; two columns; one column of two; three columns; a 3×3 grid.
+    fn shapes() -> [(&'static str, Layout); 5] {
+        let one = Layout::single(node("a"));
+        let mut two = one.clone();
+        two.split_right(1);
+        let mut stacked = one.clone();
+        stacked.split_down(1);
+        let mut three = two.clone();
+        three.split_right(1);
+        [("one", one), ("two", two), ("stacked", stacked), ("three", three), ("grid", grid())]
+    }
+
+    #[test]
+    fn the_drawing_at_each_width() {
+        use Drawing::{Columns as C, Stops as S, Tabs as T};
+        // Widths: 360, 390 (phones), 768 (the last phone width), 769, 900, 999 (tabs once
+        // there are two), 1000, 1075, 1150, 1199, 1244, 1280, 1440.
+        let widths = [360.0, 390.0, 768.0, 769.0, 900.0, 999.0, 1000.0, 1075.0, 1150.0, 1199.0, 1244.0, 1280.0, 1440.0];
+        let want: [(&str, [Drawing; 13]); 5] = [
+            ("one", [S, S, S, C, C, C, C, C, C, C, C, C, C]),
+            ("two", [S, S, S, T, T, T, C, C, C, C, C, C, C]),
+            ("stacked", [S, S, S, T, T, T, C, C, C, C, C, C, C]),
+            ("three", [S, S, S, T, T, T, T, T, T, T, C, C, C]),
+            ("grid", [S, S, S, T, T, T, T, T, T, T, C, C, C]),
+        ];
+        for ((name, layout), (want_name, want)) in shapes().iter().zip(want.iter()) {
+            assert_eq!(name, want_name);
+            for (w, d) in widths.iter().zip(want.iter()) {
+                assert_eq!(drawing(*w, layout), *d, "{name} at {w}px");
+            }
+        }
+    }
+
+    #[test]
+    fn the_binder_sheet_rule_at_each_width() {
+        use BinderAs::{BottomSheet as B, Sheet as H, Sidebar as I};
+        let widths = [360.0, 390.0, 768.0, 769.0, 900.0, 999.0, 1000.0, 1075.0, 1076.0, 1150.0, 1244.0, 1440.0];
+        let want: [(&str, [BinderAs; 12]); 5] = [
+            ("one", [B, B, B, I, I, I, I, I, I, I, I, I]),
+            // Two columns from 1000px: beside the binder from 1076px (276 + 2 × 400).
+            ("two", [B, B, B, I, I, I, H, H, I, I, I, I]),
+            ("stacked", [B, B, B, I, I, I, I, I, I, I, I, I]),
+            // Three columns drawn (from 1244px with the rail): always a sheet. As tabs, the
+            // sidebar fits beside the one pane drawn.
+            ("three", [B, B, B, I, I, I, I, I, I, I, H, H]),
+            ("grid", [B, B, B, I, I, I, I, I, I, I, H, H]),
+        ];
+        for ((name, layout), (_, want)) in shapes().iter().zip(want.iter()) {
+            for (w, b) in widths.iter().zip(want.iter()) {
+                assert_eq!(binder_drawn(*w, layout), *b, "{name} at {w}px");
+                assert_eq!(binder_is_sheet(*w, layout), *b != I, "{name} at {w}px");
+            }
+        }
+    }
+
+    #[test]
+    fn a_width_changes_only_the_drawing() {
+        // The record is read, never written, by the drawing: every shape keeps every pane,
+        // its view and its follow at every width, and stores the same.
+        for (name, layout) in shapes() {
+            let stored = layout.to_json();
+            for w in (300..=1600).step_by(7) {
+                let _ = drawing(w as f32, &layout);
+                let _ = binder_drawn(w as f32, &layout);
+                let _ = layout.room(layout.focus, w as f32, 800.0);
+            }
+            assert_eq!(layout.to_json(), stored, "{name}");
+        }
+    }
+
+    #[test]
+    fn room_one_at_a_time_is_only_the_caps() {
+        let [(_, one), (_, two), _, (_, three), (_, grid)] = shapes();
+        // A tab more, as long as the caps allow; drawn columns as before.
+        assert_eq!(one.room(1, 900.0, 800.0), Room { right: true, below: true }, "one pane under 1000px: the next makes tabs");
+        assert_eq!(two.room(1, 900.0, 800.0), Room { right: true, below: true });
+        assert_eq!(three.room(1, 1150.0, 800.0), Room { right: false, below: true }, "tabs at three columns");
+        assert_eq!(grid.room(1, 900.0, 800.0), Room::default(), "nine is the most");
+        assert_eq!(one.room(1, 390.0, 800.0), Room { right: true, below: true }, "a phone: room for another stop");
+        // Columns: what fits on the stage, as P10c–P10e had it.
+        assert_eq!(two.room(1, 1440.0, 800.0), Room { right: true, below: true });
+        assert_eq!(two.room(1, 1100.0, 800.0), Room { right: false, below: true }, "a third column would be tabs");
+        assert_eq!(two.room(1, 1100.0, 200.0), Room { right: false, below: false }, "too low for two");
+        assert_eq!(one.room(99, 1440.0, 800.0), Room::default(), "no such pane");
+    }
+
+    #[test]
+    fn a_drop_as_tabs_is_a_new_tab_or_this_one_and_on_a_phone_only_this_one() {
+        let [(_, one), (_, two), _, (_, three), (_, grid)] = shapes();
+        let caps = |l: &Layout| l.room(1, 900.0, 800.0);
+        assert_eq!(drop_zone_drawn(&two, Drawing::Tabs, 1, 0.9, 0.9, caps(&two)), Some(DropZone::Right));
+        assert_eq!(drop_zone_drawn(&two, Drawing::Tabs, 1, 0.5, 0.9, caps(&two)), Some(DropZone::Here), "no bottom edge as tabs");
+        assert_eq!(drop_zone_drawn(&three, Drawing::Tabs, 1, 0.9, 0.5, caps(&three)), Some(DropZone::Right), "below it, then");
+        assert_eq!(drop_zone_drawn(&grid, Drawing::Tabs, 1, 0.9, 0.5, caps(&grid)), Some(DropZone::Here), "at nine, no new tab");
+        assert_eq!(drop_zone_drawn(&one, Drawing::Stops, 1, 0.9, 0.9, caps(&one)), Some(DropZone::Here));
+        assert_eq!(drop_zone_drawn(&two, Drawing::Stops, 1, 0.99, 0.99, caps(&two)), Some(DropZone::Here));
+        assert_eq!(drop_zone_drawn(&two, Drawing::Tabs, 99, 0.5, 0.5, caps(&two)), None);
+        assert_eq!(
+            drop_zone_drawn(&two, Drawing::Columns, 1, 0.9, 0.1, Room { right: true, below: true }),
+            two.drop_zone(1, 0.9, 0.1, Room { right: true, below: true })
+        );
+    }
+
+    #[test]
+    fn the_tab_keys_go_round_and_to_either_end() {
+        let order = [4, 2, 7];
+        assert_eq!(tab_key(&order, 4, "ArrowRight"), Some(2));
+        assert_eq!(tab_key(&order, 7, "ArrowRight"), Some(4), "round from the last");
+        assert_eq!(tab_key(&order, 4, "ArrowLeft"), Some(7), "round from the first");
+        assert_eq!(tab_key(&order, 2, "ArrowUp"), Some(4));
+        assert_eq!(tab_key(&order, 2, "ArrowDown"), Some(7));
+        assert_eq!(tab_key(&order, 2, "Home"), Some(4));
+        assert_eq!(tab_key(&order, 2, "End"), Some(7));
+        assert_eq!(tab_key(&order, 2, "Enter"), None);
+        assert_eq!(tab_key(&order, 9, "ArrowRight"), None);
+        assert_eq!(tab_key(&[5], 5, "ArrowRight"), Some(5));
+    }
+
+    #[test]
+    fn a_split_as_tabs_is_the_tab_after_it() {
+        // §6.2: a split from a tab adds a tab after it, whichever way it is recorded.
+        let mut l = Layout::single(node("a"));
+        l.split_right(1);
+        let mut right = l.clone();
+        let new = right.split_right(1).unwrap();
+        let order: Vec<PaneId> = right.panes().map(|p| p.id).collect();
+        assert_eq!(order, vec![1, new, 2]);
+        let mut below = l.clone();
+        let new = below.split_down(1).unwrap();
+        let order: Vec<PaneId> = below.panes().map(|p| p.id).collect();
+        assert_eq!(order, vec![1, new, 2]);
     }
 
     // ── Stacking (P10d, §4.2) ─────────────────────────────────────────────────

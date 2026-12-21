@@ -18,11 +18,11 @@ const BOOK = [
   { title: "Night", paragraphs: ["Nobody spoke."] },
 ];
 
-const cardChip = (page: Page, field: string) => page.locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+const cardChip = (page: Page, field: string) => page.locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
 
 async function pick(page: Page, field: string, choice: string) {
   await cardChip(page, field).locator(".sc-add").click();
-  const picker = page.locator("#scene-card-picker");
+  const picker = page.locator(".sc-picker");
   await expect(picker).toBeVisible();
   await picker.locator(".sc-opt", { hasText: choice }).first().click();
   await expect(picker).toBeHidden();
@@ -30,10 +30,10 @@ async function pick(page: Page, field: string, choice: string) {
 
 async function date(page: Page, when: string) {
   await cardChip(page, "when").locator(".sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
 }
 
 const chip = (page: Page, key: string) => page.locator(`#ms-filter .fchip[data-key="${key}"]`);

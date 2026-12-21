@@ -101,7 +101,7 @@ test("a note opened from the POV chip is heard, sigils too, once the scene's pan
   await clickRow(page, "Harbour");
   await ready(page, 0);
   await setPov(page, 0, "Ines");
-  await pane(page, 0).locator("#scene-card .sc-full .sc-chip[data-field=pov] .sc-val").click();
+  await pane(page, 0).locator(".scene-card .sc-full .sc-chip[data-field=pov] .sc-val").click();
   await paneCount(page, 2);
   await shows(page, 1, "Ines");
   await crumbOf(page, 0).click();
@@ -109,7 +109,7 @@ test("a note opened from the POV chip is heard, sigils too, once the scene's pan
   await shows(page, 0, "Tomas");
   await heard(page, 1, "She knows ");
   await page.keyboard.type("@Har");
-  await expect(page.locator("#sigil-menu .sigil-row").first()).toBeVisible();
+  await expect(page.locator(".sigil-menu .sigil-row").first()).toBeVisible();
 });
 
 test("typing pins a follow pane whose row was renamed", async ({ page }) => {

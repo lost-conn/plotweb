@@ -15,7 +15,7 @@ const BOOK = [
 ];
 
 function sheet(page: Page) {
-  return page.locator("#scene-card-sheet");
+  return page.locator(".sc-sheet");
 }
 
 for (const width of [390, 360]) {
@@ -32,10 +32,10 @@ for (const width of [390, 360]) {
       await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
 
       // One line, the full card hidden; nothing wider than the screen.
-      const fold = page.locator("#scene-card-fold");
+      const fold = page.locator(".sc-fold");
       await expect(fold).toBeVisible();
       await expect(fold).toContainText("+ Scene card");
-      await expect(page.locator("#scene-card > .sc-full")).toBeHidden();
+      await expect(page.locator(".scene-card > .sc-full")).toBeHidden();
       const fb = await fold.boundingBox();
       expect(fb).not.toBeNull();
       expect(fb!.height).toBeLessThan(48);
@@ -51,11 +51,11 @@ for (const width of [390, 360]) {
       // The keyboard is in the sheet (its close button), which keeps Tab inside it.
       await expect(sheet(page).locator(".sc-sheet-head .sc-picker-x")).toBeFocused();
       await expect(sheet(page)).toHaveAttribute("data-trap-focus");
-      await tabStaysIn(page, "#scene-card-sheet");
+      await tabStaysIn(page, ".sc-sheet");
 
       // The POV picker: a full-height sheet with its search field.
       await sheet(page).locator(".sc-chip[data-field=pov] .sc-add").click();
-      const picker = page.locator("#scene-card-picker");
+      const picker = page.locator(".sc-picker");
       await expect(picker).toBeVisible();
       const pb = await picker.boundingBox();
       expect(Math.round(pb!.height)).toBe(800);

@@ -42,6 +42,8 @@
 //! read in columns, top to bottom); the app is signed in, "Split panes" turned on for this
 //! run, a layout of those panes stored, and the project opened. It is the only check that sees what the real page's
 //! columns cost the layout (doc §13's "desktop layout cost"): the grid above has its own.
+//! With `width=` under 1000 the same panes are drawn as tabs (P10f), one at a time, and the
+//! typist types into the one in front.
 //!
 //! `tracks=px|fr`: how the grid's tracks are sized. `px` (the desktop's default) gives
 //! every column and row a definite pixel size, as P10's panes must have (doc §4.1, §17.3);
@@ -896,6 +898,12 @@ mod native {
             // the title, the toolbar and the scene card (in a pane a third of the window
             // high, P10d's 3×3, they take most of it).
             // Panes are read in columns, top to bottom.
+            // Too narrow for columns (P10f, `width=` under 1000): one pane drawn, as tabs,
+            // the binder a sheet beside the tools rail; the pane in front is the first.
+            if n > 1 && cfg.width < 1000.0 {
+                let aside = 44.0;
+                return (aside + (cfg.width - aside) / 2.0, cfg.height * 0.6);
+            }
             let (cols, rows) = super::real_grid(n);
             let aside = if cols >= 3 { 44.0 } else { 276.0 };
             let w = (cfg.width - aside) / cols as f32;

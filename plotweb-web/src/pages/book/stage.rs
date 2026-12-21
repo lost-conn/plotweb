@@ -188,8 +188,15 @@ fn crumb(state: BookState, store: AppStore, view: &View) -> Vec<String> {
 
 /// Where pane `id` is on the stage (§3.3's badge): "left column", "middle column", "right
 /// column"; in a column of several, "top pane of the left column", "lower pane", and so
-/// on; with one column, "top pane".
-pub(super) fn place_name(layout: &Layout, id: PaneId) -> String {
+/// on; with one column, "top pane". Drawn one at a time, "second tab" or "third stop".
+pub(super) fn place_name(layout: &Layout, id: PaneId, drawing: Drawing) -> String {
+    // One at a time, a pane is a tab or a stop: "the second tab" (P10f).
+    if drawing.one_at_a_time() && layout.pane_count() > 1 {
+        let at = layout.panes().position(|p| p.id == id).unwrap_or(0);
+        let nth = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"];
+        let what = if drawing == Drawing::Stops { "stop" } else { "tab" };
+        return format!("{} {what}", nth.get(at).copied().unwrap_or("next"));
+    }
     let (c, r) = layout
         .columns
         .iter()
@@ -376,7 +383,13 @@ pub(super) fn focus_move(state: BookState, dir: Dir) -> bool {
         return false;
     }
     let mut next = state.layout.get();
-    if !next.focus_move(dir, state.stage_h.get()) {
+    // One at a time (tabs, stops), the arrows step through them in reading order (P10f).
+    let moved = if drawn(state).one_at_a_time() {
+        next.focus_step(matches!(dir, Dir::Right | Dir::Down))
+    } else {
+        next.focus_move(dir, state.stage_h.get())
+    };
+    if !moved {
         // No pane on that side: nothing, but not a word's move in the text either.
         return next.pane_count() > 1;
     }
@@ -397,11 +410,20 @@ pub(super) fn toggle_sheet(state: BookState, store: AppStore) -> bool {
     true
 }
 
+/// How the binder is drawn now (§6.4: `panes_model::binder_is_sheet`, the one rule). With
+/// split panes off the page is as it was: the sidebar, a bottom sheet on a phone (CSS).
+pub(super) fn binder_as(state: BookState) -> panes_model::BinderAs {
+    let width = state.workspace_px.get();
+    if !state.split || width <= 0.0 {
+        return panes_model::BinderAs::Sidebar;
+    }
+    state.layout.with(|l| panes_model::binder_drawn(width, l))
+}
+
 /// Whether the binder is a sheet over the panes, opened from the tools rail (§4.1). On a
 /// phone it is the bottom sheet it always was, and there is no rail.
 pub(super) fn sheet(state: BookState) -> bool {
-    let width = state.workspace_px.get();
-    state.split && width > panes_model::PHONE_MAX_PX && state.layout.with(|l| panes_model::binder_is_sheet(width, l))
+    binder_as(state) == panes_model::BinderAs::Sheet
 }
 
 /// The author typed in `pane`, in its text, its title or its card, before anything of it is
@@ -434,19 +456,25 @@ pub(super) fn note_opened(state: BookState, view: &View) {
     });
 }
 
-/// Where a new pane could be drawn beside pane `from` now: a column to the right while one
-/// more is drawn as a column (§4.1), a pane below while its column draws it at least
-/// [`ROW_MIN_PX`] high, each half (§4.2).
+/// Where a new pane could go beside pane `from` now (`Layout::room`): drawn as columns, a
+/// column to the right while one more is drawn as a column (§4.1), a pane below while its
+/// column draws it at least [`ROW_MIN_PX`] high, each half (§4.2); one at a time, one more
+/// tab or stop while the caps allow (P10f).
+fn space(state: BookState, from: PaneId) -> Room {
+    state.layout.with(|l| l.room(from, state.workspace_px.get(), state.stage_h.get()))
+}
+
+/// The splits the author may ask for beside pane `from` (a strip's Split right and Split
+/// down, the keys, a row menu's Open in new pane, an edge drop): [`space`]'s, but none on a
+/// phone, where a pane opens only beside what is being read (§6.3).
 pub(super) fn room(state: BookState, from: PaneId) -> Room {
-    let right = state.layout.with(|l| l.room_for_column(state.workspace_px.get()));
-    let below = drawn(state) == Drawing::Columns && state.layout.with(|l| l.room_for_row(from, state.stage_h.get()));
-    Room { right, below }
+    if drawn(state) == Drawing::Stops { Room::default() } else { space(state, from) }
 }
 
 /// A new, empty pane to the right of `from` (below it if `below`), focused. `None` with no
 /// room for one.
 fn new_pane(state: BookState, store: AppStore, from: PaneId, below: bool) -> Option<PaneState> {
-    let room = room(state, from);
+    let room = space(state, from);
     if !(if below { room.below } else { room.right }) {
         return None;
     }
@@ -500,6 +528,9 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
             surface::focus(state, here.id);
             return Some(here);
         }
+        // On a phone nothing splits: a Shift-, Alt-click or a new pane asked for opens one
+        // more stop, beside what is being read (§6.3).
+        let how = if drawn(state) == Drawing::Stops { How::Beside } else { how };
         if let How::Edge(below) = how {
             let side = room(state, here.id);
             if (below && side.below) || (!below && side.right) {
@@ -520,7 +551,7 @@ fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneSt
         How::Right | How::Edge(false) => Ask::Right,
         How::Beside | How::Click => Ask::Link,
     };
-    let to = layout.beside(here.id, ask, room(state, here.id), &state.recent.get(), usable);
+    let to = layout.beside(here.id, ask, space(state, here.id), &state.recent.get(), usable);
     match to {
         Some(Placement::Here(id)) if id != here.id => {
             let Some(pane) = state.pane(id) else { return here };
@@ -1197,10 +1228,10 @@ fn drag_shown(state: BookState) -> Option<PaneId> {
     state.layout.with(|l| l.find(&view))
 }
 
-/// Whether the panes offer drop targets now: something they can open is being dragged and
-/// they are drawn side by side (one drawn at a time: P10f).
+/// Whether the panes offer drop targets now: something they can open is being dragged. One
+/// at a time (tabs, stops), the pane in front is the one target (P10f).
 fn dropping(state: BookState) -> bool {
-    state.split && state.pane_drag.with(|d| d.is_some()) && drawn(state) == Drawing::Columns
+    state.split && state.pane_drag.with(|d| d.is_some())
 }
 
 /// The drag is over pane `id`: which of its targets is under the pointer.
@@ -1210,7 +1241,7 @@ fn over_pane(state: BookState, id: PaneId) {
         None
     } else {
         let (fx, fy) = (ctx.relative_x() / ctx.element_width, ctx.relative_y() / ctx.element_height);
-        state.layout.with(|l| l.drop_zone(id, fx, fy, room(state, id)))
+        state.layout.with(|l| panes_model::drop_zone_drawn(l, drawn(state), id, fx, fy, room(state, id)))
     };
     if state.pane_drop.get() != Some((id, zone)) {
         state.pane_drop.set(Some((id, zone)));
@@ -1399,6 +1430,8 @@ fn split_focused(state: BookState, store: AppStore, below: bool) -> bool {
     let side = room(state, pane.id);
     if (below && side.below) || (!below && side.right) {
         split(state, store, pane, below);
+    } else if drawn(state) == Drawing::Stops {
+        say(state, PHONE_SPLIT.to_string());
     } else {
         let layout = state.layout.get();
         say(state, format!("{}.", no_room(&layout)));
@@ -1428,6 +1461,9 @@ fn toggle_follow(state: BookState, store: AppStore) -> bool {
     }
     true
 }
+
+/// What a split asked for on a phone says (§6.3).
+const PHONE_SPLIT: &str = "Here a pane opens beside what you are reading: from a link, or a row\u{2019}s Open beside.";
 
 // ── Presets (§5.4) ───────────────────────────────────────────────────────────
 
@@ -1784,16 +1820,21 @@ fn stage_origin(state: BookState) -> (f64, f64) {
     (x as f64, y as f64)
 }
 
+/// Where pane `id` is drawn on a stage `width` × `height`: its place among the columns, or,
+/// drawn one at a time (tabs, stops), the whole stage for the pane in front and nowhere for
+/// the others. `None` for a pane not drawn.
 fn rect_of(state: BookState, (width, height): (f32, f32), id: PaneId) -> Option<panes_model::PaneRect> {
-    if drawn(state) != Drawing::Columns {
-        return None;
+    if drawn(state).one_at_a_time() {
+        let front = state.layout.with(|l| l.focus) == id;
+        return front.then_some(panes_model::PaneRect { id, col: 0, row: 0, left: 0.0, top: 0.0, width, height });
     }
     state.layout.with(|l| panes_model::pane_rects(width, height, l).into_iter().find(|r| r.id == id))
 }
 
-/// A pane's place: its column's cell, at its own top and height (§4.2). With no room for
-/// columns only the focused pane is drawn, the whole stage; the others stay as they are,
-/// mounted and hidden, so nothing is flushed, closed or lost by a window getting narrower.
+/// A pane's place: its column's cell, at its own top and height (§4.2). Drawn one at a time
+/// (tabs, stops: P10f) only the focused pane is drawn, the whole stage; the others stay as
+/// they are, mounted and hidden, so nothing is flushed, closed or lost by a window getting
+/// narrower, and a follow pane is retargeted while it is hidden.
 fn slot_style(state: BookState, size: (f32, f32), id: PaneId) -> String {
     match rect_of(state, size, id) {
         Some(r) => format!(
@@ -1802,7 +1843,6 @@ fn slot_style(state: BookState, size: (f32, f32), id: PaneId) -> String {
             r.top,
             r.height
         ),
-        None if state.layout.with(|l| l.focus) == id => "grid-column:1;grid-row:1;".to_string(),
         None => "display:none;".to_string(),
     }
 }
@@ -1930,7 +1970,9 @@ fn render_pane(__scope: &mut RenderScope, page: BookState, store: AppStore, id: 
         div {
             class: {move || pane_class(state, pane)},
             data-pane: {id.to_string()},
-            role: "region",
+            id: {format!("pane-{id}")},
+            // Drawn one at a time, a pane is the panel of its tab or stop (§11).
+            role: {move || if tabbed(state) { "tabpanel" } else { "region" }},
             tabindex: "-1",
             aria-label: {move || region_label(state, store, pane)},
             aria-current: {move || if state.layout.with(|l| l.focus) == id { "true" } else { "false" }},
@@ -2019,6 +2061,12 @@ fn position(state: BookState, id: PaneId) -> (usize, usize) {
     state.layout.with(|l| (l.panes().position(|p| p.id == id).map_or(1, |i| i + 1), l.pane_count()))
 }
 
+/// Whether the panes are drawn as tabs or stops now, a tab (stop) each: one at a time, and
+/// more than one of them.
+fn tabbed(state: BookState) -> bool {
+    drawn(state).one_at_a_time() && state.layout.with(|l| l.pane_count()) > 1
+}
+
 fn region_label(state: BookState, store: AppStore, pane: PaneState) -> String {
     let title = view_title(state, store, &pane_view(state, pane));
     let (at, of) = position(state, pane.id);
@@ -2065,16 +2113,6 @@ fn key_presses(e: &KeyEventData) -> bool {
 fn render_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
     let id = pane.id;
     let menu_open = move || state.pane_menu.get() == Some(id);
-    let one_at_a_time = move || drawn(state) != Drawing::Columns;
-    // One at a time, the panes are stepped through in reading order.
-    let step = move |forward: bool| {
-        let mut next = state.layout.get();
-        if next.focus_step(forward) {
-            surface::focus(state, next.focus);
-            state.focus_guard.set(None);
-            give_keyboard(state, next.focus, false);
-        }
-    };
     rsx! {
         div { class: "pane-strip",
             if back_to(state, store, pane).is_some() {
@@ -2103,23 +2141,6 @@ fn render_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, pa
             }
             {super::follow::render_badge(__scope, state, store, pane)}
             span { class: "sp" }
-            if one_at_a_time() {
-                div { class: "pane-steps",
-                    div {
-                        class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane before this one",
-                        onclick: move || step(false),
-                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(false); true },
-                        {render_tabler_icon(__scope, TablerIcon::ChevronLeft, TablerIconStyle::Outline)}
-                    }
-                    span { class: "pane-step-of", {move || { let (at, of) = position(state, id); format!("{at} of {of}") }} }
-                    div {
-                        class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane after this one",
-                        onclick: move || step(true),
-                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(true); true },
-                        {render_tabler_icon(__scope, TablerIcon::ChevronRight, TablerIconStyle::Outline)}
-                    }
-                }
-            }
             div { class: "pane-tools",
                 if room(state, id).right {
                     div {
@@ -2255,6 +2276,240 @@ fn open_recent(state: BookState, store: AppStore, view: &View) {
     }
 }
 
+// ── Tabs and stops (§6.2, §6.3) ──────────────────────────────────────────────
+
+/// How long a stop is held down to close it (§6.3).
+const LONG_PRESS_MS: u32 = 550;
+
+/// How far a press may move and still be a long press, not a swipe along the switcher.
+const LONG_PRESS_SLOP_PX: f32 = 10.0;
+
+/// Which switcher [`render_switcher`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Switcher {
+    /// The tab strip across the top (769–999px, or where the columns do not fit).
+    Tabs,
+    /// The phone's switcher along the bottom.
+    Stops,
+}
+
+/// Whether `which` is drawn now: the panes drawn one at a time that way, more than one of
+/// them, and for the stops, not while the author writes (the chrome is away) or a phone's
+/// keyboard is up (§6.3).
+pub(super) fn switcher_shown(state: BookState, which: Switcher) -> bool {
+    let want = match which {
+        Switcher::Tabs => Drawing::Tabs,
+        Switcher::Stops => Drawing::Stops,
+    };
+    state.split
+        && drawn(state) == want
+        && state.layout.with(|l| l.pane_count()) > 1
+        && !(which == Switcher::Stops && (state.editor_writing.get() || state.keyboard_up.get()))
+}
+
+/// Bring pane `id` to the front (its tab or stop pressed): focused, and the keyboard put
+/// in its text (not on a phone, where that would bring up the keyboard for a look).
+fn select_tab(state: BookState, id: PaneId) {
+    surface::focus(state, id);
+    keyboard_to(state, id, !crate::platform::touch_first());
+}
+
+/// After a key moved the selection along the strip: the keyboard on the tab now selected,
+/// once it is drawn (the WAI-ARIA tabs pattern, §11).
+fn keyboard_to_tab(strip: NodeHandle, state: BookState, id: PaneId) {
+    // Now, where the tab is drawn already (a key along the strip), so a second key pressed
+    // at once starts from it; and again once drawn, for a tab the strip is drawing.
+    if let Some(tab) = strip.query_selector(&format!("[data-tab=\"{id}\"]")) {
+        tab.focus();
+    }
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live()
+                && let Some(tab) = strip.query_selector(&format!("[data-tab=\"{id}\"]"))
+            {
+                tab.focus();
+            }
+        })
+    });
+}
+
+/// The tab strip (§6.2) or the phone's switcher (§6.3): one tab per pane, in reading order,
+/// with what it shows, a dot if it follows the scene being written, and (tabs) a close ×.
+/// The focused pane is the selected tab. A `tablist` (§11): ← → (↑ ↓) and Home, End move
+/// along it, Enter puts the keyboard in the pane, Delete closes it. A stop is closed by a
+/// long press.
+pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store: AppStore, which: Switcher) -> NodeHandle {
+    let order = Memo::new(move || in_order(state).iter().map(|p| p.id).collect::<Vec<_>>());
+    // The strip itself, for the key handlers (a signal: they are copied into every tab).
+    let strip_node: Signal<Option<NodeHandle>> = Signal::new(None);
+    let on_key = move |id: PaneId, e: &KeyEventData| -> bool {
+        // Ctrl+Alt+arrows are the panes' own (`pane_key`), Ctrl+Home the browser's.
+        if e.ctrl || e.alt || e.meta {
+            return false;
+        }
+        let order = order.get();
+        if let Some(to) = panes_model::tab_key(&order, id, e.key.as_str()) {
+            surface::focus(state, to);
+            state.focus_guard.set(None);
+            if let Some(strip) = untracked(|| strip_node.get()) {
+                keyboard_to_tab(strip, state, to);
+            }
+            return true;
+        }
+        if key_presses(e) {
+            surface::focus(state, id);
+            keyboard_to(state, id, true);
+            return true;
+        }
+        match e.key.as_str() {
+            "Delete" | "Backspace" => {
+                if let Some(pane) = state.pane(id) {
+                    close(state, store, pane);
+                    let heir = state.layout.with(|l| l.focus);
+                    if let Some(strip) = untracked(|| strip_node.get()) {
+                        keyboard_to_tab(strip, state, heir);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    };
+    let strip = rsx! {
+        div {
+            class: if which == Switcher::Stops { "pane-switch is-stops" } else { "pane-switch is-tabs" },
+            id: if which == Switcher::Stops { "pane-stops" } else { "pane-tabs" },
+            role: "tablist",
+            aria-label: "Panes",
+            aria-orientation: "horizontal",
+            for id in order.get() {
+                div {
+                    key: {id},
+                    class: {move || if state.layout.with(|l| l.focus) == id { "pane-tab-wrap on" } else { "pane-tab-wrap" }},
+                    role: "presentation",
+                    div {
+                        class: "pane-tab",
+                        role: "tab",
+                        id: {format!("pane-tab-{id}")},
+                        data-tab: {id.to_string()},
+                        aria-controls: {format!("pane-{id}")},
+                        aria-selected: {move || if state.layout.with(|l| l.focus) == id { "true" } else { "false" }},
+                        tabindex: {move || if state.layout.with(|l| l.focus) == id { "0" } else { "-1" }},
+                        title: {move || tab_title(state, store, id)},
+                        onclick: move || {
+                            if state.stop_pressed_long.get() == Some(id) {
+                                // The release of the press that closed it.
+                                state.stop_pressed_long.set(None);
+                                return;
+                            }
+                            select_tab(state, id);
+                        },
+                        onmousedown: move || {
+                            if which == Switcher::Stops {
+                                press_stop(state, store, id);
+                            }
+                        },
+                        onmousemove: move || {
+                            let at = rinch_core::events::get_click_context();
+                            if let Some((pressed, (x, y), _)) = state.stop_press.get()
+                                && pressed == id
+                                && ((at.mouse_x - x).abs() > LONG_PRESS_SLOP_PX || (at.mouse_y - y).abs() > LONG_PRESS_SLOP_PX)
+                            {
+                                state.stop_press.set(None);
+                            }
+                        },
+                        onmouseup: move || {
+                            if state.stop_press.get().is_some() {
+                                state.stop_press.set(None);
+                            }
+                        },
+                        onmouseleave: move || {
+                            if state.stop_press.get().is_some() {
+                                state.stop_press.set(None);
+                            }
+                        },
+                        // A phone's own long press opens no menu over the stop: the press
+                        // closes it (above).
+                        oncontextmenu: move || {},
+                        onkeydown: move |e: &KeyEventData| on_key(id, e),
+                        span { class: "pane-tab-title", {move || tab_title(state, store, id)} }
+                        if super::follow::of(state, id).is_some() {
+                            span { class: "pane-tab-follow", role: "img", aria-label: "Following the scene", title: "Following the scene" }
+                        }
+                    }
+                    if which == Switcher::Tabs {
+                        div {
+                            class: "pane-tab-x",
+                            role: "button",
+                            tabindex: "-1",
+                            aria-label: {move || format!("Close {}", tab_title(state, store, id))},
+                            title: "Close",
+                            onclick: move || {
+                                if let Some(pane) = state.pane(id) {
+                                    close(state, store, pane);
+                                }
+                            },
+                            {render_tabler_icon(__scope, TablerIcon::X, TablerIconStyle::Outline)}
+                        }
+                    }
+                }
+            }
+        }
+    };
+    strip_node.set(Some(strip.clone()));
+    // The selected tab in view, as the strip scrolls sideways past the width.
+    let shown = strip.clone();
+    __scope.create_effect(move || {
+        let focus = state.layout.with(|l| l.focus);
+        let shown = shown.clone();
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(0, move || {
+                if state.live()
+                    && let Some(tab) = shown.query_selector(&format!("[data-tab=\"{focus}\"]"))
+                {
+                    tab.scroll_into_view();
+                }
+            })
+        });
+    });
+    strip
+}
+
+/// Whether a phone's keyboard is on the screen: the visual viewport (`seen`) is a quarter or
+/// more shorter than the window (`inner`). Pinch-zoom shrinks it too, by less as a rule;
+/// both put the switcher away, which costs nothing but a moment's reach.
+pub(super) fn keyboard_is_up(inner: f64, seen: f64) -> bool {
+    inner > 0.0 && seen < inner * 0.75
+}
+
+/// What a tab or a stop says: what its pane shows.
+fn tab_title(state: BookState, store: AppStore, id: PaneId) -> String {
+    let view = state.layout.with(|l| l.pane(id).map(|p| p.view.clone())).unwrap_or(View::Empty);
+    view_title(state, store, &view)
+}
+
+/// A press on stop `id` began: held [`LONG_PRESS_MS`] without moving or letting go, it
+/// closes the stop (§6.3). A stop that cannot be closed (its text has nowhere to go) says
+/// so, as its Close does.
+fn press_stop(state: BookState, store: AppStore, id: PaneId) {
+    let at = rinch_core::events::get_click_context();
+    let n = state.stop_press.get().map_or(1, |(_, _, n)| n.wrapping_add(1));
+    state.stop_pressed_long.set(None);
+    state.stop_press.set(Some((id, (at.mouse_x, at.mouse_y), n)));
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(LONG_PRESS_MS, move || {
+            if !state.live() || state.stop_press.get().is_none_or(|(p, _, m)| p != id || m != n) {
+                return;
+            }
+            state.stop_press.set(None);
+            state.stop_pressed_long.set(Some(id));
+            if let Some(pane) = state.pane(id) {
+                close(state, store, pane);
+            }
+        })
+    });
+}
+
 /// The message line at the foot of the stage, said aloud too.
 pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let stuck_pane = move || state.pane_toast.get().and_then(|(_, pane)| pane);
@@ -2265,7 +2520,8 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     };
     rsx! {
         div {
-            class: "pane-toast",
+            // Above a phone's switcher, never over it: found covering the stop it named.
+            class: {move || if switcher_shown(state, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
             role: "status",
             aria-live: "polite",
             style: {move || if state.pane_toast.get().is_some() { "" } else { "display:none;" }},
@@ -2528,5 +2784,76 @@ mod tests {
         assert!(seen[1..].iter().all(|(_, filling)| *filling), "every change on the way was made filling: {seen:?}");
         assert_eq!(seen.last().map(|(n, _)| *n), Some(1));
         assert!(!state.filling.get(), "and following is back once it is done");
+    }
+
+    // ── Tabs and stops (P10f) ──
+
+    #[test]
+    fn a_width_draws_tabs_or_stops_and_loses_nothing() {
+        let (state, _store) = page(&["harbour", "cliff", "ford"]);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        // Typed into, inside its save's delay.
+        let typed = state.pane(ids[2]).unwrap();
+        typed.dirty.set(true);
+        let before = state.layout.with(|l| l.to_json());
+        for (width, tabs, stops) in [(1440.0, false, false), (900.0, true, false), (390.0, false, true), (360.0, false, true), (1440.0, false, false)] {
+            state.workspace_px.set(width);
+            assert_eq!(switcher_shown(state, Switcher::Tabs), tabs, "tabs at {width}px");
+            assert_eq!(switcher_shown(state, Switcher::Stops), stops, "stops at {width}px");
+            assert_eq!(state.layout.with(|l| l.to_json()), before, "the same layout at {width}px");
+            assert_eq!(state.panes.with(|p| p.len()), 3, "every pane kept at {width}px");
+            assert!(typed.dirty.get(), "nothing flushed at {width}px");
+        }
+        // The stops are put away while the author writes or the keyboard is up.
+        state.workspace_px.set(390.0);
+        state.editor_writing.set(true);
+        assert!(!switcher_shown(state, Switcher::Stops));
+        state.editor_writing.set(false);
+        state.keyboard_up.set(true);
+        assert!(!switcher_shown(state, Switcher::Stops));
+        state.keyboard_up.set(false);
+        assert!(switcher_shown(state, Switcher::Stops));
+    }
+
+    #[test]
+    fn one_pane_has_no_switcher() {
+        let (state, _store) = page(&["harbour"]);
+        for width in [390.0, 900.0, 1440.0] {
+            state.workspace_px.set(width);
+            assert!(!switcher_shown(state, Switcher::Tabs) && !switcher_shown(state, Switcher::Stops), "{width}px");
+        }
+    }
+
+    #[test]
+    fn as_tabs_a_split_is_the_tab_after_the_focused_one() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        state.workspace_px.set(900.0);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        assert!(split_focused(state, store, false));
+        let now: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        assert_eq!(now.len(), 3);
+        assert_eq!((now[0], now[2]), (ids[0], ids[1]), "the new one between them");
+        assert_eq!(state.layout.with(|l| l.focus), now[1], "and selected");
+    }
+
+    #[test]
+    fn on_a_phone_a_split_is_never_right_or_below() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        state.workspace_px.set(390.0);
+        let id = state.focused().id;
+        assert_eq!(room(state, id), Room::default(), "no Right or Below in a menu");
+        assert!(split_focused(state, store, false));
+        assert!(split_focused(state, store, true));
+        assert_eq!(state.layout.with(|l| l.pane_count()), 2, "no pane made");
+        assert_eq!(state.pane_toast.get().map(|(t, _)| t), Some(PHONE_SPLIT.to_string()));
+    }
+
+    #[test]
+    fn the_keyboard_is_up_when_the_visible_part_is_a_quarter_shorter() {
+        assert!(keyboard_is_up(800.0, 420.0));
+        assert!(keyboard_is_up(800.0, 599.0));
+        assert!(!keyboard_is_up(800.0, 600.0));
+        assert!(!keyboard_is_up(800.0, 800.0));
+        assert!(!keyboard_is_up(0.0, 0.0), "nothing measured yet");
     }
 }

@@ -1033,7 +1033,8 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
 pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
     rsx! {
         div {
-            class: "binder-toast",
+            // Above a phone's switcher, never over it (P10f).
+            class: {move || if super::stage::switcher_shown(state, super::stage::Switcher::Stops) { "binder-toast above-stops" } else { "binder-toast" }},
             role: "status",
             style: {move || if state.binder_toast.get().is_some() { "" } else { "display:none;" }},
             span { class: "binder-toast-text", {move || state.binder_toast.get().map(|t| t.text).unwrap_or_default()} }
@@ -1216,7 +1217,7 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
         div { class: "binder-banners",
             div {
                 class: "binder-banner",
-                id: "banner-excluded",
+                data-banner: "excluded",
                 style: {move || if shown(|b| *b == Banner::Excluded) { "" } else { "display:none;" }},
                 span { "Excluded: kept in place, but not counted, exported or shown to beta readers. " }
                 span {
@@ -1231,19 +1232,19 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
             }
             div {
                 class: "binder-banner",
-                id: "banner-inside-excluded",
+                data-banner: "inside-excluded",
                 style: {move || if shown(|b| *b == Banner::InsideExcluded) { "" } else { "display:none;" }},
                 "Inside an excluded part: not counted, exported or shown to beta readers."
             }
             div {
                 class: "binder-banner",
-                id: "banner-cut",
+                data-banner: "cut",
                 style: {move || if shown(|b| *b == Banner::Cut) { "" } else { "display:none;" }},
                 "Not in the manuscript. Drag it back into a chapter to restore it."
             }
             div {
                 class: "binder-banner",
-                id: "banner-no-text",
+                data-banner: "no-text",
                 style: {move || if shown(|b| *b == Banner::NoText) { "" } else { "display:none;" }},
                 span { "This has no text of its own yet. " }
                 span {
@@ -1262,7 +1263,7 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
             }
             div {
                 class: "binder-banner hint",
-                id: "banner-beyond-stack",
+                data-banner: "beyond-stack",
                 style: {move || if shown(|b| matches!(b, Banner::BeyondStack(_))) { "" } else { "display:none;" }},
                 span {
                     {move || match banner_now(state, store, pane) {
@@ -1310,7 +1311,6 @@ pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store
     rsx! {
         div {
             class: "binder-children",
-            id: "binder-children",
             style: {move || if children().is_empty() { "display:none;" } else { "" }},
             span { class: "binder-children-label", "Contains" }
             for child in children() {

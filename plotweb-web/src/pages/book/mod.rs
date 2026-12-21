@@ -570,6 +570,27 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 window.add_event_listener_with_callback_and_bool(name, watch.as_ref().unchecked_ref(), true).ok();
             }
             watch.forget();
+
+            // A phone's keyboard on the screen (P10f, §6.3): the visual viewport is much
+            // shorter than the window. The stops' switcher is put away while it is up, and
+            // the chrome comes back when it goes down (the author has stopped typing).
+            if let Some(viewport) = window.visual_viewport() {
+                let resized = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
+                    bail_if_stale!();
+                    let Some(window) = crate::platform::window() else { return };
+                    let inner = window.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let seen = window.visual_viewport().map_or(inner, |v| v.height());
+                    let up = stage::keyboard_is_up(inner, seen);
+                    if state.keyboard_up.get() != up {
+                        state.keyboard_up.set(up);
+                        if !up {
+                            stop_writing();
+                        }
+                    }
+                }) as Box<dyn FnMut(_)>);
+                viewport.add_event_listener_with_callback("resize", resized.as_ref().unchecked_ref()).ok();
+                resized.forget();
+            }
         }
 
         // Pointer move — brings the chrome back, but only when it's a reach for
@@ -968,8 +989,17 @@ pub fn book_page(book_id: String) -> NodeHandle {
         rsx! {
             div { class: "book-main-pane",
                 {topbar}
+                // Drawn one at a time (P10f, §6.2): the tabs above the pane in front.
+                if stage::switcher_shown(state, stage::Switcher::Tabs) {
+                    {stage::render_switcher(__scope, state, store, stage::Switcher::Tabs)}
+                }
                 {stage::render(__scope, state, store, book_id.clone())}
                 {binder::render_move_to(__scope, state, store)}
+                // On a phone (§6.3): the stops along the bottom, away while the author
+                // writes.
+                if stage::switcher_shown(state, stage::Switcher::Stops) {
+                    {stage::render_switcher(__scope, state, store, stage::Switcher::Stops)}
+                }
             }
         }
     } else {
@@ -1158,8 +1188,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     // of icon buttons: these open roughly once a week, unlike the
                     // manuscript above. Sits above the theme/dashboard/logout row.
                     div { class: "ws-tools",
-                        // The layout presets (P10e, §5.4), with split panes on.
-                        if split {
+                        // The layout presets (P10e, §5.4), with split panes on. Not on a
+                        // phone, where a pane opens only beside (§6.3).
+                        if split && stage::binder_as(state) != crate::panes_model::BinderAs::BottomSheet {
                             div {
                                 class: "tool",
                                 id: "tool-layout",

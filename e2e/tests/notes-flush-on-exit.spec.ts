@@ -10,6 +10,7 @@ import {
   registerNewUser,
   serverNotes,
 } from "./helpers";
+import { onePane } from "./panes-helpers";
 
 /**
  * Leaving an edited note must write it, whichever way you leave.
@@ -156,6 +157,9 @@ test("following a rail link straight to another note saves the one being left", 
   // editor's "Notes here" strip use. It is the sharpest case, because the editor model
   // is shared — so this is also where a careless flush would write the outgoing note's
   // text under the *incoming* note's id. Both halves are asserted.
+  // The one-pane page: with split panes on (P10f's default) the link opens Vess beside and
+  // the siege is not left (panes.spec.ts covers what a pane writes as it closes).
+  await onePane(page);
   await registerNewUser(page);
   const bookId = await createBook(page, "Rail Exit");
   // Both notes and the outbound edge are seeded server-side, so the rail has a row to
