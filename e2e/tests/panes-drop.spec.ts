@@ -224,7 +224,24 @@ test("by keyboard alone: split, open right or below, presets, close and follow",
   await paneCount(page, 2);
   await focused(page, 1);
   await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
-  // Ctrl+Alt+W: it goes.
+  // Ctrl+Alt+Shift+↓: an empty pane below the focused one.
+  await page.keyboard.press("Control+Alt+Shift+ArrowDown");
+  await paneCount(page, 3);
+  await focused(page, 2);
+  await expect(pane(page, 2).locator(".pane-empty")).toBeVisible();
+  await expect.poll(async () => (await storedLayout(page, bookId))?.columns[1]?.panes.length).toBe(2);
+  // Ctrl+Alt+W held down: the system repeats it, and one pane goes, not every one.
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Alt");
+  await page.keyboard.down("KeyW");
+  await page.keyboard.down("KeyW");
+  await page.keyboard.down("KeyW");
+  await page.keyboard.up("KeyW");
+  await page.keyboard.up("Alt");
+  await page.keyboard.up("Control");
+  await paneCount(page, 2);
+  await focused(page, 1);
+  // Ctrl+Alt+W again: it goes.
   await page.keyboard.press("Control+Alt+KeyW");
   await paneCount(page, 1);
   await focused(page, 0);
@@ -273,4 +290,78 @@ test("by keyboard alone: split, open right or below, presets, close and follow",
   await page.keyboard.press("Control+Alt+KeyF");
   await expect(pane(page, 2).locator(".pane-badge.is-follow")).toBeVisible();
   await oneEditorPerDocument(page);
+});
+
+test("a row drawn again mid-drag (renamed on another device) still ends the drag", async ({ page }) => {
+  test.setTimeout(180_000);
+  const { bookId, scenes } = await panesProject(page, "Redrawn");
+  await clickRow(page, "Harbour");
+  await alone(page, "Harbour");
+  await carry(page, "Cliff", 0, 0.5, 0.5);
+  await expect(page.locator(".pane-drop.is-here")).toHaveCount(1);
+  // Another device renames Cliff; this page hears it at its next project round, and the
+  // row being dragged is drawn again (its `ondragend` with the old one).
+  const res = await page.request.put(`/api/books/${bookId}/chapters/${scenes[1]}`, { data: { title: "Cliff two" } });
+  expect(res.ok()).toBeTruthy();
+  await expect(row(page, "Cliff two")).toHaveCount(1, { timeout: 60_000 });
+  // Let go over the binder's foot: no pane, no row.
+  const foot = await at(page.locator(".book-sidebar"), 0.5, 0.97);
+  await page.mouse.move(foot.x, foot.y, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.locator("#pane-drops")).toHaveCount(0);
+  // A press reaches the pane again.
+  const mid = await at(pane(page, 0), 0.5, 0.5);
+  const hit = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.className ?? "", mid);
+  expect(String(hit)).not.toContain("pane-drop");
+  await paneCount(page, 1);
+});
+
+test("AltGr text (Windows sends it as Ctrl+Alt) is typed, not taken as a pane key", async ({ page }) => {
+  test.setTimeout(180_000);
+  await panesProject(page, "AltGr");
+  await clickRow(page, "Harbour");
+  await clickRow(page, "Cliff", "Shift");
+  await paneCount(page, 2);
+  await editorOf(page, 1).locator("[data-pm-editor]").click();
+  await focused(page, 1);
+  // A Czech, Slovak, Hungarian or Croatian AltGr+W types `|`, AltGr+F `[`, as Windows
+  // Chrome reports them.
+  await page.evaluate(() => {
+    const target = document.activeElement ?? document.body;
+    for (const [key, code] of [["|", "KeyW"], ["[", "KeyF"]]) {
+      target.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey: true, altKey: true, bubbles: true, cancelable: true }));
+      target.dispatchEvent(new KeyboardEvent("keyup", { key, code, ctrlKey: true, altKey: true, bubbles: true }));
+    }
+  });
+  await page.waitForTimeout(300);
+  await paneCount(page, 2);
+  await expect(pane(page, 1).locator(".pane-badge.is-follow")).toHaveCount(0);
+});
+
+test("the keyboard: a row's ⋯ shows while it has it, and Escape from the presets gives it back", async ({ page }) => {
+  test.setTimeout(180_000);
+  await panesProject(page, "Focus");
+  await clickRow(page, "Harbour");
+  await alone(page, "Harbour");
+  await editorOf(page, 0).locator("[data-pm-editor]").click();
+  await page.keyboard.press("Control+Alt+Shift+ArrowRight");
+  await paneCount(page, 2);
+  // Out of the pointer's way, so only the keyboard can show the ⋯.
+  await page.mouse.move(2, 2);
+  await binderUp(page);
+  const more = row(page, "Cliff").locator(".bmore");
+  await more.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(more).toBeFocused();
+  await expect(more).toHaveCSS("opacity", "1");
+  await returnChrome(page);
+  const tool = await layoutTool(page);
+  await tool.focus();
+  await page.keyboard.press("Enter");
+  // The keyboard is in the presets (on the one in use).
+  await expect(page.locator('#preset-pop .preset[aria-label="Layout: Side by side"]')).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#preset-pop")).toHaveCount(0);
+  await expect(tool).toBeFocused();
 });

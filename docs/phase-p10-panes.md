@@ -2279,20 +2279,38 @@ menu equivalents; `mod.rs` the Layout tool in the tools strip and the rail.
    Split down), and **Open beside** (the chip's order: follow pane, an empty one, right,
    below, the oldest). On every row that opens, roots (manuscripts) included. The menu's
    items, and its ⋯ button, now take the keyboard (Tab, Enter or Space): they did not
-   before, and §5.3 needs a way to every drop without a pointer.
+   before, and §5.3 needs a way to every drop without a pointer. Only Open, Open in new
+   pane and Open beside act on Enter or Space; the menu's other items (rename, move, cut,
+   delete…) are still pointer-only, as before P10e: left as they are. The ⋯ is a Tab stop
+   with the switch off too, shown with a focus ring while it has the keyboard (it was an
+   invisible stop at first: review round 1).
 7. **The keys** are heard through `rinch_core::on_app_key` on **both** targets, as P10d's
    Ctrl+Alt+arrows were (the page's `window` listener is asked after the editor, which
    takes Ctrl+Alt+arrows for itself): Ctrl+Alt+Shift+→ / ↓ split the focused pane (with no
    room, the "no room" message and nothing else), Ctrl+Alt+W closes the focused pane (not
    the only one: the key is then left alone), Ctrl+Alt+F turns the focused pane's POV
    following on, or off if it follows anything (a pane showing the scene being written
-   cannot follow it: a message says so). W and F are matched by `code` (`KeyW`, `KeyF`), so
-   a layout whose Alt+letter types another character still gets them. Ctrl+B is P10c's.
+   cannot follow it: a message says so). Which letter a Ctrl+Alt press is (`chord_letter`,
+   review round 1): the letter it types on a Latin layout (AZERTY's and Dvorak's W are
+   where their W is), the key's place (`code`) for another script (a Russian Ctrl+Alt+W
+   types `ц`), and **no chord at all** for a sign, a digit or a dead key. `code` alone, as
+   first built, was not enough: Windows sends AltGr as Ctrl+Alt, and rinch offers app keys
+   before the editor's AltGr check, so on a Czech, Slovak, Hungarian or Croatian layout
+   AltGr+W (`|`) closed the focused pane and AltGr+F (`[`) toggled following and was
+   swallowed: `[` could not be typed in any pane. The arrows type nothing, so they cannot
+   be AltGr text. A **held** key acts once (rinch's key event does not say whether a press
+   is the system's repeat, rinch #797, so the page goes by fresh presses: a split, close
+   or follow key acts again only once it is let go, or once another key is pressed, since
+   a repeat only ever repeats the last key pressed; the repeats are taken, so they type
+   nothing). The focus moves repeat, as arrows do. GNOME's default Ctrl+Alt+Shift+← / →
+   (move the window to another workspace) takes the split-right key before the page sees
+   it: the spec's choice (§5.3), left as it is; Ctrl+Alt+Shift+↓ and the strip's buttons
+   still split there. Ctrl+B is P10c's.
 8. **The preset control** is not in a pane bar (the page has none: each pane has its own
    strip) but a **Layout** tool (grid icon) in the tools strip under the binder, and in the
    rail where the binder is a sheet; it opens a row of the four presets drawn as small grids,
    the one matching the layout marked (`aria-pressed`). Escape, or a press outside, closes
-   it.
+   it; Escape gives the keyboard back to the tool that opened it (review round 1).
 9. **Which panes a preset keeps.** The focused pane always; then every pane holding text
    that could not be written out (`stage::cannot_leave`: closing it would lose the text);
    then panes showing something, then empty ones; ties in reading order. Those kept stay in
@@ -2307,12 +2325,32 @@ menu equivalents; `mod.rs` the Layout tool in the tools strip and the rail.
     open in a kept pane does not skip it (§5.4: the new follow pane's badge points there).
     A place with nothing left is empty. New panes are made as a stored layout is put back
     (P10c): drawn empty, installed, then each filled through `show_view`, with following
-    held off until all are up, so they open through the one path every view takes and the
-    focus stays where it was. Widths and heights are made equal. The stored layout stays v1.
+    held off from the first pane closed until all are up (review round 1: at first only
+    from after the closes, so a follow pane was moved, and its target fetched, for each
+    pane closed on the way), so they open through the one path every view takes and the
+    focus stays where it was. Widths and heights are made equal, so choosing the preset in
+    use again puts back equal sizes after a resize (left as it is: that is what a preset
+    is). The stored layout stays v1.
 11. **The full grid** (§5.5) is P10d's "All nine panes are in use, so it opened in …'s
     pane"; an edge is not offered then, and a menu's Right / Below are not shown.
 
-12. **The preset buttons** size to their names (found on the desktop by hand: at a fixed
+12. **A drag is ended by the page** (review round 1). Every element drag's end, dropped or
+    cancelled, clears the panes' targets, the binder's drag and the timeline's
+    (`stage::hear_drag_ends`, over rinch's `on_element_drag_end`, which both backends call
+    whatever became of the source; registered once a thread, it ends the drags of
+    whichever page is open and nothing of one that has left). Until then only the
+    source's own `ondragend` ended them, and a source drawn again mid-drag (a binder row
+    or a card is keyed by what it shows, so another device renaming it replaces the node)
+    took that handler with it: the targets stayed over every pane and took every press
+    until the next drag or a reload. The binder's own drag had the same gap from P7c.
+13. **A drop that cannot open** (gone while it was dragged) is refused by the opener, with
+    its message, before the pane it was dropped on is focused: the focus stays put.
+14. **A dropped timeline tick** opens exactly as a click on it does with the switch on
+    (`binder::open_row`, only `How` differing): with split panes a tick's click sets no
+    `scene_return` either, each pane's Back being its own Back stack (`stage::back`, which
+    keeps the timeline's scroll place), so a drop loses nothing a click keeps.
+
+15. **The preset buttons** size to their names (found on the desktop by hand: at a fixed
     70px "Side by side" and "Writing + notes" ran into each other).
 
 ### 21.2 The budget
@@ -2382,7 +2420,48 @@ pacing on battery). All inside the 16 and 25 ms budgets.
   has it, the drop focusing it); Ctrl+Alt+W; typing in a pane, then Ctrl+Alt+← and the
   Layout tool's **Single** (the pane closed, its words on the server); Ctrl+Alt+Shift+→
   and Ctrl+Alt+F (an empty pane following the POV: "Harbour has no POV"). Found there: the
-  preset names overflowing their buttons (§21.1 item 12, fixed; the fix checked in the
+  preset names overflowing their buttons (§21.1 item 15, fixed; the fix checked in the
   browser by the test above, not again on the desktop). Not tried on the desktop: a
   timeline tick dragged, three columns (the window was too narrow for a third), the row
   menu's Open in new pane.
+
+### 21.4 Review round 1
+
+One MUST, one SHOULD and the nits, each with a test that failed first (the e2e ones against
+the client built from the round's base, `c5a6650`):
+
+- **MUST, the targets stuck over the panes** after a drag whose row was drawn again
+  mid-drag: §21.1 item 12. Host `a_drag_ends_on_the_page_even_when_its_source_was_drawn_again`
+  (also: two page opens register one listener, and a page that has left is not touched);
+  e2e `panes-drop` "a row drawn again mid-drag (renamed on another device) still ends the
+  drag" (the reviewer's steps: Cliff carried over a pane, renamed over REST, the redraw
+  waited for, let go over the binder's foot; `#pane-drops` stayed, every press landing on
+  it). On the desktop, by hand (debug build, scratch server and XDG dirs, nested KWin):
+  the same steps, the row redrawn as "Cliff two" under the drag, let go over the binder's
+  foot: no target left, and a press then typed into the editor.
+- **SHOULD, AltGr text taken as a pane key**: §21.1 item 7. Host
+  `altgr_text_is_not_a_pane_key` (`|` and `[` on KeyW/KeyF and a dead key refused; AZERTY's
+  `z` on KeyW refused; Dvorak's `w` on Comma and a Russian `ц` on KeyW taken); e2e
+  "AltGr text (Windows sends it as Ctrl+Alt) is typed, not taken as a pane key".
+- **A held key repeating**: §21.1 item 7 (fresh presses, since rinch does not say which
+  press is a repeat). Host `a_held_pane_key_acts_once_until_it_is_let_go`; the e2e
+  keyboard run holds Ctrl+Alt+W down through two repeats (one pane closed).
+- **The ⋯ as an invisible Tab stop**: `.bmore:focus-visible` (and the menu's items) shown
+  with the focus ring. e2e "the keyboard: a row's ⋯ shows while it has it, …" (opacity 0
+  before).
+- **Escape from the presets** left the keyboard on `<body>`: it goes back to the Layout
+  tool (§21.1 item 8). Same e2e.
+- **Following during a preset's closes**: held off from the first close (§21.1 item 10).
+  Host `nothing_follows_while_a_preset_is_put_up` (every layout change on the way made
+  with `filling` set).
+- **A refused drop moved the focus**: §21.1 item 13. Host `a_refused_drop_moves_no_focus`.
+- **A dropped tick's Back**: nothing to change, §21.1 item 14.
+- **Ctrl+Alt+Shift+↓** is now pressed by the e2e keyboard run (a pane below, stored as a
+  second pane in its column).
+- Left as they are, noted: choosing the preset in use again resets sizes (item 10), the row
+  menu's other items are pointer-only (item 6), GNOME's Ctrl+Alt+Shift+←/→ (item 7).
+
+Results: `plotweb-web` host tests 692 passed. Every `panes*` spec: 72 passed.
+Full suite: 362 passed, 3 failed (the known `cutover-degraded-save:54`,
+`cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped; `npm run test:flips`: 16
+passed, 7 skipped.

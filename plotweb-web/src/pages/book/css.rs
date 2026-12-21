@@ -2551,6 +2551,11 @@ pub(super) const BINDER_CSS: &str = r#"
 .brestore { width: auto; padding: 0 6px; font-size: 11px; opacity: .8; }
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
+/* A stop on the keyboard's way (P10e): shown while it has it. */
+.bmore:focus-visible, .bmi:focus-visible {
+    opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px;
+}
+.bmi:focus-visible { outline-offset: -2px; background: var(--pw-hover, rgba(127,127,127,.1)); }
 @media (hover: none) { .bmore { opacity: .8; } }
 .bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {

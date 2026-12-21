@@ -646,6 +646,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // Alt+Left and Ctrl+Left take the key, and the page's `window` listener above never
     // hears it.
     rinch_core::on_app_key(move |e| state.live() && stage::pane_key(state, store, e));
+    // A drag ends here whatever became of its source (`stage::hear_drag_ends`).
+    stage::hear_drag_ends(state);
 
     // ── Native (desktop) key shortcuts ──────────────────────────
     // The block above is browser-only (`platform::window()` is `None` and
