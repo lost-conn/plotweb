@@ -2655,10 +2655,12 @@ budgets.
   `panes-once.spec.ts`: opening what another pane shows selects its tab (900) or stop
   (390), never a second; the stored layout test turns the switch off explicitly.
   `panes.spec.ts`: the narrow test is the tabs and stops now, and "never set on this
-  device, the switch is on". Every `panes*` spec: 80 passed (one, `panes-attach:269`
-  pane 1 closed, failed once waiting for the sign-up page and passed on the re-run).
-  The specs' selectors moved with the ids (`[data-banner=…]`, `[data-facet=…]`, `.sigil-menu`,
-  `.binder-children`, `.scene-card`, `.sc-*`). Full suite: FULL_SUITE_PLACEHOLDER;
+  device, the switch is on". Every `panes*` spec: 80
+  passed. The specs' selectors moved with the ids (`[data-banner=…]`, `[data-facet=…]`, `.sigil-menu`,
+  `.binder-children`, `.scene-card`, `.sc-*`). Full suite, on
+  one commit in two parts (the machine ran out of memory after test 280 of 390, and the
+  files not reached were run after): 370 passed, 3 failed (the known
+  `cutover-degraded-save:54`, `cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped;
   `npm run test:flips`: 16 passed, 7 skipped.
 - **Desktop**, by hand through the rinch MCP server, 2026-12-21, debug build with
   `debug-mcp` against a scratch server, a fresh device (scratch XDG dirs: nothing stored
