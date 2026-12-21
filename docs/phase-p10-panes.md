@@ -2191,7 +2191,11 @@ Not a measurement of this code; to be run again on mains.
   a P10c record reads as it was, a fourth pane in a column dropped, bad heights repaired),
   `panes_store` (a stacked record is this build's with the switch on, left alone with it
   off), `chrome_zone` (the top of a lower pane reveals). `plotweb-web`: 678 passed;
-  workspace `cargo test`: 939 passed.
+  workspace `cargo test`: 939 passed. Round 1 of review added: a column too low for its
+  panes draws each the same and none at 0px (`row_px`/`pane_rects` under n × 120px with a
+  zero share), focus across to the pane level with it **as drawn** and the upper one on a
+  line between two, and `stage::tests` for the "no room" message (all three, all nine,
+  beside this one); each failed without its fix. `plotweb-web`: 681 passed.
 - **Browser**: new `panes-stack.spec.ts`: a 3×3 grid by Alt- and Shift-click (Split down
   hidden at the cap, every slot a pixel height tiling the stage, the tenth Alt-click
   reusing the oldest with "All nine panes…", Ctrl+Alt+arrows round the grid, typing in the
@@ -2203,7 +2207,14 @@ Not a measurement of this code; to be run again on mains.
   28px, card one line opening as a dialog, toolbar only while focused, whole again when
   the pane below closes). `panes-once.spec.ts` gains Alt-click and Split down;
   `panes.spec.ts`'s Shift-click with three columns now splits below. The strip-reveal check
-  failed with `stage::reaching_for_a_strip` disabled (opacity stayed 0).
+  failed with `stage::reaching_for_a_strip` disabled (opacity stayed 0). Round 1 of review
+  added: a handle drag ended by a move with no button held and by a release elsewhere in
+  the window (failed without the window listeners: the overlay stayed); the card's dialog
+  in a short pane closed, its synopsis kept, when the window is made taller, and not back
+  when it is low again (failed without the fix: `is-open` stayed); and in `panes.spec.ts`
+  three columns in a window too low to stack, "All three panes are in use, so it opened
+  in Tomas's pane." again. Full suite after round 1: 354 passed, the same 3 known failures,
+  17 skipped.
   Full suite: 354 passed, 3 failed (the known `cutover-degraded-save:54`,
   `cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped; `npm run test:flips`: 16
   passed, 7 skipped.
