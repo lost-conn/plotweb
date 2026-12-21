@@ -294,13 +294,35 @@ test("on a phone: the binder sheet over the stop in front, a POV chip jumps to i
   await selected(stops(page), page, 2);
   await expect(stops(page)).toHaveCount(3);
 
-  // A long press closes a stop; a tap only selects.
-  const tomas = (await stops(page).nth(2).boundingBox())!;
-  await page.mouse.move(tomas.x + tomas.width / 2, tomas.y + tomas.height / 2);
-  await page.mouse.down();
-  await page.waitForTimeout(900);
-  await page.mouse.up();
+  // A long press closes a stop; a tap only selects. The pointer was last on another stop,
+  // and the finger lands with no move first, then trembles: the leave of that other stop
+  // comes after the press, and must not call it off (found on the desktop, by hand).
+  const harbour = (await stops(page).nth(0).boundingBox())!;
+  await page.mouse.move(harbour.x + harbour.width / 2, harbour.y + harbour.height / 2);
+  const finger = (type: string, dx = 0) =>
+    stops(page).nth(2).evaluate(
+      (el, [type, dx]) => {
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(
+          new PointerEvent(type as string, {
+            bubbles: true, cancelable: true, composed: true, isPrimary: true,
+            pointerId: 71, pointerType: "touch", button: type === "pointermove" ? -1 : 0,
+            buttons: type === "pointerup" ? 0 : 1,
+            clientX: r.x + r.width / 2 + (dx as number), clientY: r.y + r.height / 2,
+          }),
+        );
+      },
+      [type, dx] as [string, number],
+    );
+  await finger("pointerdown");
+  await finger("pointermove", 2);
   await expect(stops(page)).toHaveText(["Harbour", "Ines"]);
+  // The finger lifts where the stop was: nothing more.
+  await page.evaluate(() =>
+    document.body.dispatchEvent(
+      new PointerEvent("pointerup", { bubbles: true, isPrimary: true, pointerId: 71, pointerType: "touch", clientX: 5, clientY: 300 }),
+    ),
+  );
   await paneCount(page, 2);
   await stops(page).nth(1).click();
   await selected(stops(page), page, 1);

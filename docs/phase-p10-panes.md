@@ -2523,7 +2523,10 @@ phone and, on the web, hears the visual viewport for the soft keyboard. `state.r
 5. **Stops** (`#pane-stops`, along the bottom, 52px): four to the screen, the rest
    scrolled to; a tap switches; **a long press (550 ms, within 10px) closes** a stop, the
    tap that ends it doing nothing more (a stop that cannot be closed says so, as Close
-   does); the browser's own long-press menu is not shown over it. **Hidden while the
+   does); the browser's own long-press menu is not shown over it. Only the
+   pressed stop's own leave calls the press off: a finger lands with no move first, and
+   the leave of the stop the pointer was on last comes after it (found on the desktop:
+   the long press only selected). **Hidden while the
    author writes** (`editor_writing`, which only a scene's editor sets; a note's editor
    keeps the chrome as it always has) **or while the soft keyboard is up** (web: the
    visual viewport a quarter or more shorter than the window, `keyboard_is_up`; the
@@ -2583,13 +2586,49 @@ phone and, on the web, hears the visual viewport for the soft keyboard. `state.r
     where the default changes what is on the screen (a tool opening beside, a restored
     layout putting up the last view, the sheet's binder on a phone) the spec now follows
     the page rather than the old one-pane path.
-14. **The desktop by hand**: the `perf-harness` page (`page=real`) learns `width=` under
+14. **The perf harness**: the `perf-harness` page (`page=real`) learns `width=` under
     1000: the panes are drawn as tabs and the typist types into the one in front (a
     harness-only change).
 
 ### 22.2 The budget
 
-BUDGET_PLACEHOLDER
+Release builds, this machine, 2026-12-21, as §17.8 runs them (1,200 keys a run at 10 a
+second, 5,000-word scenes, another device typing into the last two panes from N = 3).
+**On mains, power profile `performance`** (read just before and after every desktop run:
+adapter online each time; the battery was charging, 41 to 89%); one-minute load 0.2 to 1.4
+before each. The build measured is the commit before the one-line `onmouseleave` fix of
+item 5.
+
+**The book page itself** (`page=real`), desktop, milliseconds from the key to the frame
+presented; the tabs in a 900×1000 window, the rest at 1920×1080:
+
+| Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
+|---|---|---|---|---|---|---|---|
+| **tabs**, 3 panes, run 1 | 3.2 | **4.1** | 4.4 | 5.5 | 1.0 / 1.4 | 2 / 2 / 4 | 3 / 3 / 7 |
+| **tabs**, 3 panes, run 2 | 3.2 | **4.2** | 4.5 | 5.2 | 1.0 / 1.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| **tabs**, 9 panes, one run | 4.5 | **5.5** | 6.0 | 6.9 | 2.0 / 2.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3×3 (nine panes), run 1 | 4.8 | **6.0** | 6.7 | 10.8 | 1.6 / 2.3 | 2 / 2 / 6 | 3 / 3 / 9 |
+| 3×3, run 2 | 4.9 | **5.8** | 6.3 | 11.9 | 1.7 / 2.2 | 2 / 2 / 2 | 3 / 3 / 5 |
+| 3 columns, run 1 | 4.0 | **4.7** | 5.2 | 6.0 | 1.2 / 1.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 2 | 3.6 | **4.3** | 4.9 | 5.4 | 1.1 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.0 | 3.5 | 3.9 | 4.6 | 0.9 / 1.1 | 2 / 2 / 4 | 3 / 3 / 7 |
+
+The grids are where §21.2 had them. Tabs draw one pane but keep the others mounted, so
+their cost still grows with the panes there are (nine tabs lay out in 2.0 ms against three's
+1.0), without shaping more than the paragraph typed in. On the server afterwards, in the
+three runs looked at (3 columns, 3×3, nine tabs): the sentences typed, and the scenes the
+other device typed into longer by its words.
+
+**The harness's own grid**, desktop, one run each: N = 1 / 3 / 6 / 9 p95 **3.3 / 4.0 / 4.5
+/ 5.2**, `shape_measure_ifc` p95 2 at every N (§21.2: 3.8 / 4.1 / 5.0 / 5.0).
+
+**Web** (`npm run test:perf`, on mains, two runs each), p95 for N = 1 / 3 / 6 / 9: 3.4,
+3.2 / 3.5, 3.7 / 3.9, 3.8 / 4.0, 3.6 (§21.2: 3.3 to 3.9). N = 1 and 3 are a second take,
+with the `onmouseleave` fix in: in the first, the machine ran out of memory during N = 1
+run 2 (the kernel's OOM killer at 14:23, load average 312; dozens of `node` processes this
+harness does not start), which gave that run a p95 of 97.6 and a stall of 74.6 s; the
+others of the first take read 3.8 and 4.2, 4.4. All else is inside the 16 and 25 ms
+budgets.
 
 ### 22.3 Tests
 
@@ -2610,14 +2649,15 @@ BUDGET_PLACEHOLDER
   (→, Home, End, Enter, Delete, Ctrl+Alt+→; the wrap is the host test's) and its ×; as tabs a follow pane retargeted
   while its tab is hidden, a preset and an edge drop making tabs; on a phone the binder
   sheet over the stop in front, a POV chip jumping to the stop that shows its note, a
-  long press closing a stop, the message line above the stops (failed first: it covered
+  long press closing a stop, begun by a finger while the pointer was last on another
+  (failed first), the message line above the stops (failed first: it covered
   the stop); more than four stops scrolling sideways with the one in front in view.
   `panes-once.spec.ts`: opening what another pane shows selects its tab (900) or stop
   (390), never a second; the stored layout test turns the switch off explicitly.
   `panes.spec.ts`: the narrow test is the tabs and stops now, and "never set on this
   device, the switch is on". Every `panes*` spec: 80 passed (one, `panes-attach:269`
   pane 1 closed, failed once waiting for the sign-up page and passed on the re-run).
-  The ids' moves in 22 specs (`[data-banner=…]`, `[data-facet=…]`, `.sigil-menu`,
+  The specs' selectors moved with the ids (`[data-banner=…]`, `[data-facet=…]`, `.sigil-menu`,
   `.binder-children`, `.scene-card`, `.sc-*`). Full suite: FULL_SUITE_PLACEHOLDER;
   `npm run test:flips`: 16 passed, 7 skipped.
 - **Desktop**, by hand through the rinch MCP server, 2026-12-21, debug build with
@@ -2630,9 +2670,10 @@ BUDGET_PLACEHOLDER
   tab; a tab's × closed it; widened to 1200 (two columns again, nothing lost); narrowed to
   390 (stops along the bottom, a tap switching, a long press closing one, the release
   doing nothing more; the ≡ binder sheet over the stop; a Shift-click in it opening a stop
-  beside); both scenes' words on the server. Seen there: a press whose pointer jumped
-  straight to a stop from elsewhere (the MCP's synthetic press, no move first) selected it
-  rather than closing it on the first try, as a jump of more than 10px counts as a drag;
-  a real pointer moves there first. Not tried on the desktop: the strip's arrow keys
-  (the keyboard goes into the pane on a press; the browser test covers them), presets and
-  drops as tabs.
+  beside); both scenes' words on the server. Found there: a long press on a stop
+  with the pointer last on another one only selected it (item 5), fixed, and the same press
+  tried again on a build with the fix, where it closed the stop; in that second pass, at
+  900, a binder row dropped on the front pane's right edge (the target drawn, a new tab
+  after it) and the preset Side by side (three tabs to two). Not tried on the desktop: the
+  strip's own arrow keys (the keyboard goes into the pane on a press; the browser test
+  covers them), a follow pane as a tab, a real touch screen.

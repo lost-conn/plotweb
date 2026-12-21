@@ -2423,8 +2423,10 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
                                 state.stop_press.set(None);
                             }
                         },
+                        // Only the pressed stop's own: a press that lands with no move first
+                        // (a touch) is followed by the leave of the stop the pointer was on.
                         onmouseleave: move || {
-                            if state.stop_press.get().is_some() {
+                            if state.stop_press.get().is_some_and(|(pressed, _, _)| pressed == id) {
                                 state.stop_press.set(None);
                             }
                         },
