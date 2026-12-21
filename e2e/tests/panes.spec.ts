@@ -101,19 +101,33 @@ test("split, open beside, close, and the same thing never twice", async ({ page 
   await shows(page, 1, "Ines");
   await oneEditorPerDocument(page);
 
-  // Three columns: no room for a fourth, so a pane of its own below the one the author is
-  // in (P10d; all nine in use: panes-stack.spec.ts).
+  // Three columns in a window too low for a pane below: all three in use, so the one the
+  // author was in longest ago, and it says so.
+  const stageH = (await page.locator("#pane-stage").boundingBox())!.height;
+  await page.setViewportSize({ width: 1440, height: 900 - stageH + 200 });
+  await expect.poll(async () => (await page.locator("#pane-stage").boundingBox())!.height).toBeLessThan(240);
   await clickRow(page, "Cliff", "Shift");
   await expect(page.locator(".book-sidebar")).toBeHidden();
-  await paneCount(page, 4);
+  await paneCount(page, 3);
   await shows(page, 2, "Cliff");
   await focused(page, 2);
+  await expect(page.locator(".pane-toast")).toContainText("All three panes are in use, so it opened in Tomas\u2019s pane.");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(page.locator(".pane-toast")).toBeHidden();
+
+  // Three columns: no room for a fourth, so a pane of its own below the one the author is
+  // in (P10d; all nine in use: panes-stack.spec.ts).
+  await clickRow(page, "Tomas", "Shift");
+  await expect(page.locator(".book-sidebar")).toBeHidden();
+  await paneCount(page, 4);
+  await shows(page, 3, "Tomas");
+  await focused(page, 3);
   await expect(page.locator(".pane-toast")).toBeHidden();
 
   // Close: the space and the focus go to the pane above; a column's to its neighbour.
-  await closePane(page, 2);
+  await closePane(page, 3);
   await paneCount(page, 3);
-  await focused(page, 1);
+  await focused(page, 2);
   await closePane(page, 2);
   await paneCount(page, 2);
   await focused(page, 1);

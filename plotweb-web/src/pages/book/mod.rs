@@ -585,6 +585,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
         // pointer motion.
         let mousemove = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
             bail_if_stale!();
+            // A handle drag whose release was never heard (let go outside the window):
+            // the first move with no button held ends it.
+            if event.buttons() == 0 {
+                stage::end_resize(state);
+            }
             if !editor_writing.get() {
                 return;
             }
@@ -604,6 +609,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref()).ok();
         mousemove.forget();
+        // A handle drag ends at the release wherever it lands, outside the drag overlay
+        // too (a browser sends a release outside the window to it, from a press inside).
+        let mouseup = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::MouseEvent| {
+            bail_if_stale!();
+            stage::end_resize(state);
+        }) as Box<dyn FnMut(_)>);
+        window.add_event_listener_with_callback_and_bool("mouseup", mouseup.as_ref().unchecked_ref(), true).ok();
+        mouseup.forget();
 
         // The page going away (a reload, a closed tab, another site) or out of sight
         // (a phone switching apps, which may then kill it without `pagehide`): write

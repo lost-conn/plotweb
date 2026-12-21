@@ -1248,6 +1248,18 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             *last = now;
         }
     });
+    // Off a phone the sheet is only the folded card's dialog, in a short pane (P10d): a
+    // pane that is short no more shows the whole card, and the dialog closes, keeping what
+    // was typed in it, so it never waits hidden to come back when the pane is short again.
+    __scope.create_effect(move || {
+        let wide = state.split && state.workspace_px.get() > crate::panes_model::PHONE_MAX_PX;
+        if wide && state.card.sheet.get() && !super::stage::is_short(state, state.here().id) {
+            untracked(|| {
+                flush_synopsis(state, store);
+                state.card.sheet.set(false);
+            });
+        }
+    });
     rsx! {
         Fragment {
         div {

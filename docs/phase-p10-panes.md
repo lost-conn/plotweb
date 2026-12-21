@@ -2086,25 +2086,48 @@ panes, the row handles, Split down, Alt-click (`How::Below`) and the short pane
    card is Alt-click, as Shift+Enter is Shift-click. So with three columns a Shift-click or a
    chip now opens **below** the pane the author is in, where P10c reused a pane; the message
    "All nine panes are in use, so it opened in …'s pane." comes once nothing can be split
-   ("All three…" only where three single columns are too low to stack).
+   ("All three…" only where three single columns are too low to stack). A modifier asks for
+   a pane of its own, so Alt on a link or a chip skips the follow pane as Shift does there
+   (it is not made to keep the plain chip's order: the follow pane first would turn an
+   Alt-click into a plain one whenever a pane follows). Where the pane asked from has no
+   room beside it the message says so ("There is no room for another pane beside this
+   one"): another column may still have room below, and a new pane opens only beside the
+   one it was asked from, never in a column the author is not in (round 1 of review).
 3. **Room below** is the stage's own height: a pane can be split down while it is drawn at
    least 240px high (two of `ROW_MIN_PX`), in a column of fewer than three, with the panes
    drawn as columns. Split down is hidden otherwise, as Split right is (§4.3).
 4. **Ctrl+Alt+← and →** go to the pane in the next column **level with the middle** of the
    focused one (by the shares; on a line between two, the upper), not to the same row
-   number. ↑ and ↓ move within the column. Where the panes are drawn one at a time (§19.2)
+   number. ↑ and ↓ move within the column. Level by the heights **as drawn** (`row_px`),
+   so a share drawn at the 120px minimum counts as 120px; by the shares only before the
+   stage is measured. Where the panes are drawn one at a time (§19.2)
    the strip's ‹ › step through all of them in reading order (columns, top to bottom).
 5. **Row handles**: 6px, `ROW_MIN_PX` = 120px, a press twice within 400ms makes the column's
    panes equal, ↑ and ↓ on a focused handle move it 32px. A pane stored with no share (or
    less than 120px of the column) is drawn at 120px while the column has room for that.
+   **When it has not** (a column of n panes in a stage under n × 120px: a window made low
+   after rows were dragged to the minimum, or a repaired `[0, 0, 1]` column) every pane of
+   that column is drawn the same height, whatever its share, so none is ever drawn at 0px
+   and the focused pane, where typing goes, is always seen (`share_px`; round 1 of review:
+   it used to hand out the raw shares, `[150, 75, 75]` at 300px and two panes at 0px for
+   `[0, 0, 1]`). The shares are kept, and are drawn again once the window is taller.
+   A handle drag ends at its release wherever it is heard: on the drag overlay, at a
+   `mouseup` anywhere in the window (web; a browser sends a release outside the window to
+   the page that had the press), at the first move with no button held (web: a release
+   never heard), and on the desktop when the pointer leaves the window (the overlay covers
+   it, so a release outside may reach no element).
 6. **The short pane** (under `SHORT_PX` = 260px, and only stacked: a column's only pane is
    never short): `is-short` on the pane. Its strip is one 28px line with smaller buttons;
    its toolbar is `display: none` while another pane has the focus (beside, unfolded, it is
    only made invisible, so the prose never moves; a short pane gives the room back, and its
-   prose moves down by the toolbar when it is focused); its scene card is the phone's one
-   line (`.sc-fold`). Pressed, that line opens the card **over the page**, centred, the
-   phone's sheet drawn as a dialog (`.sc-sheet.is-open`), closed by its ✕, Escape or the
-   backdrop. The editor's own title and save line are left as they are.
+   prose moves when it is focused: in the review's probe it moved **up** 18.8px, not down
+   as this item first said);
+   its scene card is the phone's one line (`.sc-fold`). Pressed, that line opens the card
+   **over the page**, centred, the phone's sheet drawn as a dialog (`.sc-sheet.is-open`),
+   closed by its ✕, Escape or the backdrop, and closed by itself, keeping a synopsis being
+   typed (`flush_synopsis`), once the pane is short no more (it draws the whole card again;
+   off a phone the dialog would otherwise stay open hidden and come back when the pane was
+   next short). The editor's own title and save line are left as they are.
 7. **The follow badge** names a stacked pane by its place: "… is open in the top pane of
    the left column", "the bottom pane" with one column; a column's only pane is still "the
    left column".
@@ -2112,7 +2135,9 @@ panes, the row handles, Split down, Alt-click (`How::Below`) and the short pane
    for a pointer at the window's top 160px or its edges (`chrome_zone`), so a stacked
    pane's strip, in the middle of the window, could not be reached without Escape. Now the
    top 64px of any pane drawn counts too (`chrome_zone::at_a_pane_top`,
-   `stage::reaching_for_a_strip`, web and desktop). Found on the desktop by hand.
+   `stage::reaching_for_a_strip`, web and desktop). Found on the desktop by hand. The
+   stage's place is measured at the move on the web (`getBoundingClientRect`, as it can
+   move without changing size), and taken from the last layout pass on the desktop.
 9. **Old records load as they were**: the format stays `v1` (it always had `h`), a P10c
    record of single-pane columns reads unchanged, and a stacked one is now the page's (P10c
    left it alone, so a downgrade to P10c leaves this build's record untouched).

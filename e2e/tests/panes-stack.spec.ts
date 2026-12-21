@@ -216,6 +216,30 @@ test("a row handle resizes the panes it lies between, never under the minimum", 
   await page.reload();
   await shows(page, 1, "Ines");
   await expect.poll(async () => Math.round((await box(page, 0)).height)).toBe(152);
+
+  // A drag let go outside the window: its release may never be heard here, and the first
+  // move with no button held ends it. A release heard anywhere in the window ends it too.
+  const drag = page.locator(".pane-drag");
+  const g3 = (await grip.boundingBox())!;
+  await page.mouse.move(g3.x + 20, g3.y + 3);
+  await page.mouse.down();
+  await page.mouse.move(g3.x + 20, g3.y + 43, { steps: 4 });
+  await expect(drag).toHaveCount(1);
+  await page.evaluate(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 5, clientY: 5, buttons: 0 })));
+  await expect(drag).toHaveCount(0);
+  await page.mouse.up();
+  await page.waitForTimeout(500);
+  const g4 = (await grip.boundingBox())!;
+  await page.mouse.move(g4.x + 20, g4.y + 3);
+  await page.mouse.down();
+  await page.mouse.move(g4.x + 20, g4.y + 23, { steps: 4 });
+  await expect(drag).toHaveCount(1);
+  await page.evaluate(() => window.dispatchEvent(new MouseEvent("mouseup", { clientX: 5, clientY: 5 })));
+  await expect(drag).toHaveCount(0);
+  const held = Math.round((await box(page, 0)).height);
+  await page.mouse.move(g4.x + 20, g4.y + 200, { steps: 4 });
+  expect(Math.round((await box(page, 0)).height), "a move after the drag ended moves nothing").toBe(held);
+  await page.mouse.up();
 });
 
 test("a short pane folds: its card one line, its toolbar only while focused, its strip 28px", async ({ page }) => {
@@ -261,6 +285,23 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
   await expect(sheet).toBeVisible();
   await expect(sheet.locator(".sc-chip[data-field=pov]")).toContainText("Ines");
   await sheet.locator(".sc-picker-x").click();
+  await expect(sheet).toBeHidden();
+
+  // Open, a synopsis half typed, and the window made taller: short no more, the pane draws
+  // the whole card, so the dialog closes and keeps what was typed. Made low again, it does
+  // not come back unasked.
+  await fold.click();
+  await expect(sheet).toBeVisible();
+  await sheet.locator(".sc-syn").click();
+  await expect(sheet.locator(".sc-syn-input")).toBeFocused();
+  await page.keyboard.type("Two stones missing.");
+  await page.setViewportSize({ width: 1440, height: 1300 });
+  await expect(cliff).not.toHaveClass(/\bis-short\b/);
+  await expect(sheet).not.toHaveClass(/\bis-open\b/);
+  await expect(cliff.locator("#scene-card .sc-full .sc-syn")).toHaveText("Two stones missing.");
+  await page.setViewportSize({ width: 1440, height: 760 });
+  await expect(cliff).toHaveClass(/\bis-short\b/);
+  await expect(sheet).not.toHaveClass(/\bis-open\b/);
   await expect(sheet).toBeHidden();
 
   // The empty pane below it closed, its height back: the whole card again, the strip as

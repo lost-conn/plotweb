@@ -461,14 +461,15 @@ impl Layout {
     }
 
     /// Move the focus to the neighbouring pane in `dir`, if there is one. Across columns,
-    /// the pane level with the middle of the focused one.
-    pub fn focus_move(&mut self, dir: Dir) -> bool {
+    /// the pane level with the middle of the focused one as the panes are drawn on a stage
+    /// `height` pixels high ([`row_px`]; by the shares while the height is not known).
+    pub fn focus_move(&mut self, dir: Dir, height: f32) -> bool {
         let Some((c, r)) = self.place_of(self.focus) else { return false };
         let to = match dir {
             Dir::Up if r > 0 => Some((c, r - 1)),
             Dir::Down if r + 1 < self.columns[c].panes.len() => Some((c, r + 1)),
-            Dir::Left if c > 0 => Some((c - 1, self.level_with(c, r, c - 1))),
-            Dir::Right if c + 1 < self.columns.len() => Some((c + 1, self.level_with(c, r, c + 1))),
+            Dir::Left if c > 0 => Some((c - 1, self.level_with(c, r, c - 1, height))),
+            Dir::Right if c + 1 < self.columns.len() => Some((c + 1, self.level_with(c, r, c + 1, height))),
             _ => None,
         };
         let Some((c, r)) = to else { return false };
@@ -476,14 +477,17 @@ impl Layout {
         true
     }
 
-    /// The row of column `to` level with the middle of pane (`c`, `r`), by the shares.
-    fn level_with(&self, c: usize, r: usize, to: usize) -> usize {
-        let above: f32 = self.columns[c].panes[..r].iter().map(|p| p.height).sum();
-        let middle = above + self.columns[c].panes[r].height / 2.0;
+    /// The row of column `to` level with the middle of pane (`c`, `r`), as drawn.
+    fn level_with(&self, c: usize, r: usize, to: usize, height: f32) -> usize {
+        let drawn = |column: &Column| -> Vec<f32> {
+            if height > 0.0 { row_px(height, column) } else { column.panes.iter().map(|p| p.height).collect() }
+        };
+        let from = drawn(&self.columns[c]);
+        let middle = from[..r].iter().sum::<f32>() + from[r] / 2.0;
         let mut top = 0.0;
-        let rows = &self.columns[to].panes;
-        for (i, p) in rows.iter().enumerate() {
-            top += p.height;
+        let rows = drawn(&self.columns[to]);
+        for (i, h) in rows.iter().enumerate() {
+            top += h;
             // On a line between two, the upper one.
             if middle <= top + 1e-4 {
                 return i;
@@ -931,12 +935,16 @@ pub fn row_px(height: f32, column: &Column) -> Vec<f32> {
 }
 
 /// `total` pixels shared out by `shares` in whole pixels that sum to it exactly, each at
-/// least `min` while `total` holds that many.
+/// least `min` while `total` holds that many. When it does not, every one is given the
+/// same: a share of nothing (a repaired column, or rows dragged to the minimum in a taller
+/// window) is never drawn at nothing, so a focused pane is always seen (§20.1).
 fn share_px(total: f32, shares: &[f32], min: f32) -> Vec<f32> {
     let n = shares.len();
     let whole = total.max(0.0).floor();
     let mut px: Vec<f32> = shares.iter().map(|s| whole * s).collect();
-    if whole >= n as f32 * min {
+    if whole < n as f32 * min {
+        px = vec![whole / n as f32; n];
+    } else {
         let mut held = vec![false; n];
         // Each pass holds at least one more at the minimum, so `n` passes settle it.
         for _ in 0..n {
@@ -1272,12 +1280,12 @@ mod tests {
         let b = l.split_right(1).unwrap();
         let c = l.split_down(b).unwrap();
         assert_eq!(l.focus, c);
-        assert!(l.focus_move(Dir::Up));
+        assert!(l.focus_move(Dir::Up, 0.0));
         assert_eq!(l.focus, b);
-        assert!(l.focus_move(Dir::Left));
+        assert!(l.focus_move(Dir::Left, 0.0));
         assert_eq!(l.focus, 1);
-        assert!(!l.focus_move(Dir::Left));
-        assert!(l.focus_move(Dir::Right));
+        assert!(!l.focus_move(Dir::Left, 0.0));
+        assert!(l.focus_move(Dir::Right, 0.0));
         assert_eq!(l.focus, b);
     }
 
@@ -1473,8 +1481,9 @@ mod tests {
         // Halving twice: a quarter of 780 is 195; of 400, 100, too low.
         assert_eq!(row_px(780.0, &l.columns[0]), vec![390.0, 195.0, 195.0]);
         assert_eq!(row_px(400.0, &l.columns[0]), vec![160.0, 120.0, 120.0]);
-        // Too low for three at the minimum: their shares, as they come.
-        assert_eq!(row_px(300.0, &l.columns[0]), vec![150.0, 75.0, 75.0]);
+        // Too low for three at the minimum: the same for each, whatever the shares.
+        assert_eq!(row_px(300.0, &l.columns[0]), vec![100.0, 100.0, 100.0]);
+        assert_eq!(row_px(359.0, &l.columns[0]), vec![120.0, 120.0, 119.0]);
         for h in [0.0, 1.0, 359.5, 900.0, 1079.9] {
             let px = row_px(h, &l.columns[0]);
             assert_eq!(px.iter().sum::<f32>(), h.floor(), "{px:?}");
@@ -1552,19 +1561,19 @@ mod tests {
         let mut l = grid();
         let ids: Vec<PaneId> = l.panes().map(|p| p.id).collect();
         l.focus_pane(ids[0]);
-        assert!(!l.focus_move(Dir::Up));
-        assert!(l.focus_move(Dir::Down));
+        assert!(!l.focus_move(Dir::Up, 900.0));
+        assert!(l.focus_move(Dir::Down, 900.0));
         assert_eq!(l.focus, ids[1]);
-        assert!(l.focus_move(Dir::Down));
-        assert!(!l.focus_move(Dir::Down));
-        assert!(l.focus_move(Dir::Right));
+        assert!(l.focus_move(Dir::Down, 900.0));
+        assert!(!l.focus_move(Dir::Down, 900.0));
+        assert!(l.focus_move(Dir::Right, 900.0));
         assert_eq!(l.focus, ids[5], "the bottom of the middle column");
         // Level with the middle of the pane, not its index: the right column is one pane.
         l.close(ids[6]);
         l.close(ids[7]);
-        assert!(l.focus_move(Dir::Right));
+        assert!(l.focus_move(Dir::Right, 900.0));
         assert_eq!(l.focus, ids[8]);
-        assert!(l.focus_move(Dir::Left));
+        assert!(l.focus_move(Dir::Left, 900.0));
         assert_eq!(l.focus, ids[4], "the middle one is level with the middle of the whole column");
         // Reading order, for one pane at a time.
         l.focus_pane(ids[0]);
@@ -1574,6 +1583,61 @@ mod tests {
         let last = l.panes().last().unwrap().id;
         l.focus_pane(last);
         assert!(!l.focus_step(true));
+    }
+
+    #[test]
+    fn a_column_too_low_for_its_panes_draws_each_the_same_and_none_at_nothing() {
+        // A repaired column ([0, 0, 1]), or rows dragged to the minimum, in a low window.
+        let mut l = grid();
+        for (r, h) in [0.0, 0.0, 1.0].into_iter().enumerate() {
+            l.columns[1].panes[r].height = h;
+        }
+        l.focus_pane(l.columns[1].panes[0].id);
+        for height in [359.0, 300.0, 200.0, 3.0] {
+            let rows = row_px(height, &l.columns[1]);
+            assert_eq!(rows.iter().sum::<f32>(), height, "{rows:?}");
+            assert!(rows.iter().all(|h| *h >= (height / 3.0).floor()), "{height}: {rows:?}");
+            let rects = pane_rects(1920.0, height, &l);
+            let focused = rects.iter().find(|r| r.id == l.focus).unwrap();
+            assert!(focused.height > 0.0, "the focused pane is seen at {height}px: {rects:?}");
+            assert!(rects.iter().all(|r| r.height > 0.0), "{rects:?}");
+        }
+        assert_eq!(row_px(300.0, &l.columns[1]), vec![100.0, 100.0, 100.0]);
+        // Tall enough again: the minimum, and the rest to the one with the share.
+        assert_eq!(row_px(360.0, &l.columns[1]), vec![120.0, 120.0, 120.0]);
+        assert_eq!(row_px(900.0, &l.columns[1]), vec![120.0, 120.0, 660.0]);
+    }
+
+    #[test]
+    fn across_columns_the_focus_goes_level_with_the_pane_as_drawn_and_on_a_line_to_the_upper() {
+        let mut l = Layout::single(node("a"));
+        let b = l.split_right(1).unwrap();
+        l.split_down(1).unwrap();
+        let d = l.split_down(b).unwrap();
+        let e = l.split_down(d).unwrap();
+        // Right: two shares of a tenth are drawn at the minimum, 120px each.
+        for (r, h) in [0.1, 0.1, 0.8].into_iter().enumerate() {
+            l.columns[1].panes[r].height = h;
+        }
+        check(&l);
+        // The middle of the top left pane is 225px down: in the second right pane as drawn
+        // (120..240), though by the shares (90..180) it would be the third.
+        l.focus_pane(1);
+        assert!(l.focus_move(Dir::Right, 900.0));
+        assert_eq!(l.focus, d);
+        l.focus_pane(1);
+        assert!(l.focus_move(Dir::Right, 0.0));
+        assert_eq!(l.focus, e, "no height known: by the shares");
+        // A middle on the line between two: the upper one.
+        let mut t = Layout::single(node("a"));
+        let r = t.split_right(1).unwrap();
+        let below = t.split_down(r).unwrap();
+        t.focus_pane(1);
+        assert!(t.focus_move(Dir::Right, 900.0));
+        assert_eq!(t.focus, r, "450px is the line between 0..450 and 450..900");
+        t.focus_pane(below);
+        assert!(t.focus_move(Dir::Left, 900.0));
+        assert_eq!(t.focus, 1);
     }
 
     #[test]
@@ -1711,7 +1775,7 @@ mod tests {
                     }
                     9 => {
                         let dir = [Dir::Left, Dir::Right, Dir::Up, Dir::Down][r.below(4)];
-                        l.focus_move(dir);
+                        l.focus_move(dir, 900.0);
                         let c = r.below(3);
                         l.resize_column(c, r.below(100) as f32 / 100.0, 0.1);
                         l.resize_row(c, r.below(3), r.below(100) as f32 / 100.0, 0.1);

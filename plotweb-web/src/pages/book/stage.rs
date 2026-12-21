@@ -371,7 +371,7 @@ pub(super) fn focus_move(state: BookState, dir: Dir) -> bool {
         return false;
     }
     let mut next = state.layout.get();
-    if !next.focus_move(dir) {
+    if !next.focus_move(dir, state.stage_h.get()) {
         // No pane on that side: nothing, but not a word's move in the text either.
         return next.pane_count() > 1;
     }
@@ -537,7 +537,9 @@ fn no_room(layout: &Layout) -> String {
         let words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
         format!("All {} panes are in use", words.get(n.wrapping_sub(1)).copied().unwrap_or("the"))
     } else {
-        "There is no room for another pane".to_string()
+        // Another column may have room below (§20.1): a new pane opens only beside the
+        // one it was asked from.
+        "There is no room for another pane beside this one".to_string()
     }
 }
 
@@ -1215,7 +1217,14 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                         let now = if r.row.is_some() { at.mouse_y } else { at.mouse_x } as f64;
                         resize(state, size.get(), Grip { col: r.col, row: r.row }, r.start_px + (now - r.start) as f32);
                     },
-                    onmouseup: move || state.resizing.set(None),
+                    onmouseup: move || end_resize(state),
+                    // Desktop: the overlay covers the window, so leaving it is leaving the
+                    // window, where a release may never be heard (web: `mod.rs`'s window
+                    // `mouseup`, and a move with no button held).
+                    onmouseleave: move || {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        end_resize(state);
+                    },
                 }
             }
         }
@@ -1255,14 +1264,27 @@ pub(super) fn reaching_for_a_strip(state: BookState, x: f64, y: f64) -> bool {
     if drawn(state) != Drawing::Columns {
         return false;
     }
-    let (sx, sy) = state.stage_at.get();
+    let (sx, sy) = stage_origin(state);
     let size = (state.stage_px.get(), state.stage_h.get());
     let rects = state.layout.with(|l| panes_model::pane_rects(size.0, size.1, l));
     super::chrome_zone::at_a_pane_top(
         x,
         y,
-        rects.iter().map(|r| ((sx + r.left) as f64, (sy + r.top) as f64, r.width as f64)),
+        rects.iter().map(|r| (sx + r.left as f64, sy + r.top as f64, r.width as f64)),
     )
+}
+
+/// Where the stage's top left corner is in the window now: measured at the moment on the
+/// web (the stage can move without changing size, and the bounds signal hears some moves
+/// only once they end), from the last layout pass on desktop, which runs before every
+/// event is handled.
+fn stage_origin(state: BookState) -> (f64, f64) {
+    if let Some(stage) = crate::platform::document().and_then(|d| d.get_element_by_id("pane-stage")) {
+        let at = stage.get_bounding_client_rect();
+        return (at.left(), at.top());
+    }
+    let (x, y) = state.stage_at.get();
+    (x as f64, y as f64)
 }
 
 fn rect_of(state: BookState, (width, height): (f32, f32), id: PaneId) -> Option<panes_model::PaneRect> {
@@ -1366,6 +1388,14 @@ fn start_resize(state: BookState, size: (f32, f32), grip: Grip) {
     let at = rinch_core::events::get_click_context();
     let start = if grip.row.is_some() { at.mouse_y } else { at.mouse_x } as f64;
     state.resizing.set(Some(Resizing { col: grip.col, row: grip.row, start, start_px }));
+}
+
+/// A handle drag ends: at the release, wherever it is heard, or at the first move with no
+/// button held (a release outside the window, never heard).
+pub(super) fn end_resize(state: BookState) {
+    if untracked(|| state.resizing.get().is_some()) {
+        state.resizing.set(None);
+    }
 }
 
 /// What handle `grip` moves drawn `px` wide (or high), the one after it taking the
@@ -1753,5 +1783,44 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
             }
             span { class: "pane-toast-x", role: "button", aria-label: "Dismiss", onclick: move || state.pane_toast.set(None), "\u{2715}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opened(l: &mut Layout, id: PaneId, name: &str) {
+        l.open(View::Node(name.into()), Placement::Here(id));
+    }
+
+    #[test]
+    fn a_pane_taken_for_want_of_room_says_whether_every_pane_is_in_use() {
+        // Three columns of one pane each, in a window too low for one below: all in use.
+        let mut l = Layout::single(View::Node("a".into()));
+        let b = l.split_right(1).unwrap();
+        let c = l.split_right(b).unwrap();
+        opened(&mut l, b, "b");
+        opened(&mut l, c, "c");
+        assert_eq!(no_room(&l), "All three panes are in use");
+        // One stacked, the others not: another column may have room below, so not "all".
+        let d = l.split_down(c).unwrap();
+        opened(&mut l, d, "d");
+        assert_eq!(no_room(&l), "There is no room for another pane beside this one");
+        // Two columns in a window too narrow for a third.
+        let mut two = Layout::single(View::Node("a".into()));
+        let r = two.split_right(1).unwrap();
+        opened(&mut two, r, "r");
+        assert_eq!(no_room(&two), "There is no room for another pane beside this one");
+        // Nine.
+        for top in [1, b, c] {
+            while l.columns.iter().find(|col| col.panes.iter().any(|p| p.id == top)).unwrap().panes.len() < 3 {
+                let last = l.columns.iter().find(|col| col.panes.iter().any(|p| p.id == top)).unwrap().panes.last().unwrap().id;
+                let n = l.split_down(last).unwrap();
+                opened(&mut l, n, &format!("x{n}"));
+            }
+        }
+        assert_eq!(l.pane_count(), 9);
+        assert_eq!(no_room(&l), "All nine panes are in use");
     }
 }
