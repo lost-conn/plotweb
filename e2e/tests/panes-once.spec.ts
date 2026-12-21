@@ -219,11 +219,14 @@ test("every way of opening what a pane shows focuses that pane", async ({ page }
     if (r.method() === "GET" && /\/(chapters|notes)\/[0-9a-f-]{36}$/.test(r.url())) refetched.push(r.url());
   });
 
-  // A binder row, plain and with Shift, and by keyboard.
+  // A binder row, plain, with Shift and with Alt (P10d: below), and by keyboard.
   await clickRow(page, "Ines");
   await still(page, 1);
   await toLeft(page);
   await clickRow(page, "Ines", "Shift");
+  await still(page, 1);
+  await toLeft(page);
+  await clickRow(page, "Ines", "Alt");
   await still(page, 1);
   await toLeft(page);
 
@@ -258,6 +261,21 @@ test("every way of opening what a pane shows focuses that pane", async ({ page }
   await focused(page, 0);
   await clickRow(page, "Ines");
   await focused(page, 2);
+  await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
+  await oneEditorPerDocument(page);
+
+  // Split down (P10d): the same, below. An Alt-click or a manuscript card on what is shown
+  // only focuses it; the new pane stays empty.
+  await pane(page, 0).locator(".ps-split-down").click();
+  await paneCount(page, 4);
+  await focused(page, 1);
+  await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
+  await expect(pane(page, 1).locator(".is-recent", { hasText: /^(Harbour|Ines)$/ })).toHaveCount(0);
+  await clickRow(page, "Harbour", "Alt");
+  await focused(page, 0);
+  await clickRow(page, "Ines", "Alt");
+  await focused(page, 3);
+  await paneCount(page, 4);
   await expect(pane(page, 1).locator(".pane-empty")).toBeVisible();
   await oneEditorPerDocument(page);
 });

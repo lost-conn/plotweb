@@ -1934,7 +1934,7 @@ a moment ago) opens nothing: no pane is made for it, and the message says so.
 A layout of several panes with the switch **off** is left as it is and not written over;
 it returns when the switch is on again. With it **on**, two tabs of one project each keep
 their own panes, and the last to change writes the record. A layout with stacked panes (a
-later build's) is left alone. A pane whose note is gone is empty and says why; a project
+later build's) is left alone (P10d, §20, reads it as its own). A pane whose note is gone is empty and says why; a project
 the account cannot open is never drawn, and its record is not touched.
 
 ### 19.4 What was safe only because there was one pane
@@ -2019,8 +2019,7 @@ against 3.8, and the two runs differ by as much; all of it is inside the 16 and 
 budgets.
 
 To run the real page: §17.8's desktop steps with `;page=real` added to
-`PLOTWEB_PERF_PANES` and `n` from 1 to 3. P10d's grid needs its rows adding to
-`perf_panes::real::open_columns`.
+`PLOTWEB_PERF_PANES` and `n` from 1 to 3 (P10d added the rows: `n` up to 9, §20.3).
 
 ### 19.6 Tests
 
@@ -2055,3 +2054,179 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
 - **Not tried**: a real input method (the composition spec drives Chrome's own events), and
   Firefox. On the desktop an unfinished composition is dropped when its editor loses the
   keyboard, which is rinch's rule for every editor.
+
+---
+
+## 20. As built (P10d)
+
+Stacking, behind the same switch (Settings → This device → **Split panes**, off by default).
+With it off nothing of this section runs.
+
+**Code.** `panes_model.rs` gained the rows in pixels (`row_px`, beside `column_px`, both from
+one `share_px`), every pane's place on the stage (`pane_rects`), `room_for_row`, `Ask` and
+`Room` for `beside`, a focus that moves across to the pane level with it and steps in reading
+order (`focus_step`), and `take_heights` / `equal_rows`; `stage.rs` the drawing of stacked
+panes, the row handles, Split down, Alt-click (`How::Below`) and the short pane
+(`stage::is_short`); `panes_store.rs` takes stacked records as the page's own.
+
+### 20.1 What differs from the spec, or was chosen where it was silent
+
+1. **How stacked panes are drawn.** The columns stay the grid's pixel tracks (§19.5's
+   measured drawing); the panes of a column share its one cell, each `align-self: start`
+   with its own `margin-top` and `height` in whole pixels (`pane_rects`). Never a row track
+   left to the layout engine, never `fr` or `auto`. A grid of row lines for every column's
+   boundaries would have needed spans; this needs none, and nothing about it is measured
+   from content.
+2. **Where an Alt-click and a Shift-click go.** Each asks for a pane of its own (§19.1 item
+   3): an empty pane first, then a split, then the pane the author was in longest ago. A
+   Shift-click splits right, else **down** (no room for a fourth column); an Alt-click down,
+   else right (its column full, or its pane too low for two halves of 120px). A link or a
+   chip ("beside"): the follow pane, an empty one, right, below, then the oldest (§3.2's
+   order, the mockup's `open`). Alt with Shift held is Alt. Alt with Enter on a row or a
+   card is Alt-click, as Shift+Enter is Shift-click. So with three columns a Shift-click or a
+   chip now opens **below** the pane the author is in, where P10c reused a pane; the message
+   "All nine panes are in use, so it opened in …'s pane." comes once nothing can be split
+   ("All three…" only where three single columns are too low to stack). A modifier asks for
+   a pane of its own, so Alt on a link or a chip skips the follow pane as Shift does there
+   (it is not made to keep the plain chip's order: the follow pane first would turn an
+   Alt-click into a plain one whenever a pane follows). Where the pane asked from has no
+   room beside it the message says so ("There is no room for another pane beside this
+   one"): another column may still have room below, and a new pane opens only beside the
+   one it was asked from, never in a column the author is not in (round 1 of review).
+3. **Room below** is the stage's own height: a pane can be split down while it is drawn at
+   least 240px high (two of `ROW_MIN_PX`), in a column of fewer than three, with the panes
+   drawn as columns. Split down is hidden otherwise, as Split right is (§4.3).
+4. **Ctrl+Alt+← and →** go to the pane in the next column **level with the middle** of the
+   focused one (by the shares; on a line between two, the upper), not to the same row
+   number. ↑ and ↓ move within the column. Level by the heights **as drawn** (`row_px`),
+   so a share drawn at the 120px minimum counts as 120px; by the shares only before the
+   stage is measured. Where the panes are drawn one at a time (§19.2)
+   the strip's ‹ › step through all of them in reading order (columns, top to bottom).
+5. **Row handles**: 6px, `ROW_MIN_PX` = 120px, a press twice within 400ms makes the column's
+   panes equal, ↑ and ↓ on a focused handle move it 32px. A pane stored with no share (or
+   less than 120px of the column) is drawn at 120px while the column has room for that.
+   **When it has not** (a column of n panes in a stage under n × 120px: a window made low
+   after rows were dragged to the minimum, or a repaired `[0, 0, 1]` column) every pane of
+   that column is drawn the same height, whatever its share, so none is ever drawn at 0px
+   and the focused pane, where typing goes, is always seen (`share_px`; round 1 of review:
+   it used to hand out the raw shares, `[150, 75, 75]` at 300px and two panes at 0px for
+   `[0, 0, 1]`). The shares are kept, and are drawn again once the window is taller.
+   A handle drag ends at its release wherever it is heard: on the drag overlay, at a
+   `mouseup` anywhere in the window (web; a browser sends a release outside the window to
+   the page that had the press), at the first move with no button held (web: a release
+   never heard), and on the desktop when the pointer leaves the window (the overlay covers
+   it, so a release outside may reach no element).
+6. **The short pane** (under `SHORT_PX` = 260px, and only stacked: a column's only pane is
+   never short): `is-short` on the pane. Its strip is one 28px line with smaller buttons;
+   its toolbar is `display: none` while another pane has the focus (beside, unfolded, it is
+   only made invisible, so the prose never moves; a short pane gives the room back, and its
+   prose moves when it is focused: in the review's probe it moved **up** 18.8px, not down
+   as this item first said);
+   its scene card is the phone's one line (`.sc-fold`). Pressed, that line opens the card
+   **over the page**, centred, the phone's sheet drawn as a dialog (`.sc-sheet.is-open`),
+   closed by its ✕, Escape or the backdrop, and closed by itself, keeping a synopsis being
+   typed (`flush_synopsis`), once the pane is short no more (it draws the whole card again;
+   off a phone the dialog would otherwise stay open hidden and come back when the pane was
+   next short). The editor's own title and save line are left as they are.
+7. **The follow badge** names a stacked pane by its place: "… is open in the top pane of
+   the left column", "the bottom pane" with one column; a column's only pane is still "the
+   left column".
+8. **Reaching for a lower pane's strip.** While typing fades the chrome, it came back only
+   for a pointer at the window's top 160px or its edges (`chrome_zone`), so a stacked
+   pane's strip, in the middle of the window, could not be reached without Escape. Now the
+   top 64px of any pane drawn counts too (`chrome_zone::at_a_pane_top`,
+   `stage::reaching_for_a_strip`, web and desktop). Found on the desktop by hand. The
+   stage's place is measured at the move on the web (`getBoundingClientRect`, as it can
+   move without changing size), and taken from the last layout pass on the desktop.
+9. **Old records load as they were**: the format stays `v1` (it always had `h`), a P10c
+   record of single-pane columns reads unchanged, and a stacked one is now the page's (P10c
+   left it alone, so a downgrade to P10c leaves this build's record untouched).
+
+### 20.2 The budget
+
+Release builds, this machine, 2026-12-20/21, as §17.8 runs them. **On battery, power profile
+`power-saver`** (each result file records it), not on mains as §17.8 asks: the latencies
+below are not comparable with §19.5's, and should be run again on mains before P10f. The
+counters (layout time, `shape_measure_ifc`, `taffy_measure_calls`) do not depend on power.
+
+**The book page itself** (`page=real`), desktop, 1920×1080, milliseconds from the key to
+the frame presented, 1,200 keys a run, another device typing into the last two panes from
+N = 3:
+
+| Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
+|---|---|---|---|---|---|---|---|
+| 3×3 (nine panes), run 1 | 7.0 | **8.7** | 9.7 | 11.7 | 2.3 / 3.3 | 2 / 2 / 2 | 3 / 3 / 5 |
+| 3×3, run 2 | 5.9 | **7.4** | 8.3 | 18.0 | 2.1 / 2.8 | 2 / 2 / 2 | 3 / 3 / 5 |
+| 3 columns | 5.7 | 6.6 | 7.1 | 11.4 | 1.8 / 2.2 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.5 | 4.2 | 4.7 | 5.4 | 1.0 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
+
+A keystroke in a 3×3 grid still measures its own paragraph and nothing else's (two
+measures, three taffy calls, as with three columns and one pane): the rows' pixel heights
+keep the other eight panes out of it. Nine panes cost about 2 ms more than one, layout
+about 1 ms of it. `perf_panes::real` now lays out `n` up to 9 as the grid it would be
+(`real_grid`: up to three columns, then rows) and clicks lower in a stacked pane (a pane a
+third of the window high is mostly strip, title, toolbar and scene card); the first 3×3
+run, clicking where the 3-column runs did, typed into the scene card and measured nothing,
+and is not counted.
+
+**The harness's own grid**, desktop, one run each: N = 1 / 3 / 6 / 9 p95 **5.1 / 5.9 /
+6.6 / 9.3**, `shape_measure_ifc` p95 2 at every N. A first N = 9 run (p95 229) and a first
+real 1-pane run (p95 294) waited 190–200 ms in `present` on most keys from the middle of
+the run on, with style, layout and paint as small as in every other run; each was run
+again, as above. That is the nested compositor on battery, not the page.
+
+**Web** (`npm run test:perf`, two runs each): p95 25.8, 33.2 / 24.5, 23.7 / 34.4, 25.2 /
+34.9, 34.7 for N = 1 / 3 / 6 / 9, against §19.5's 4.0 to 7.9. The harness's web grid draws
+nothing of P10d's (it is its own page), and N = 1 is as slow as N = 9: the key waits ~20 ms
+for its frame (`split.toFrame` p50 20.1 at N = 1), the browser's frame pacing on battery.
+Not a measurement of this code; to be run again on mains.
+
+### 20.3 Tests
+
+- **Host**: `panes_model` (a column holds three and each split halves the one split;
+  closing within a column gives the height to the pane above, or below for the top; rows
+  are whole pixels that fill the column above the minimum; every pane has a definite place
+  and the places tile the stage; room below only for a pane tall enough for two; Shift- and
+  Alt-click order; focus up, down and across to the pane level with it; repair keeps rows,
+  a P10c record reads as it was, a fourth pane in a column dropped, bad heights repaired),
+  `panes_store` (a stacked record is this build's with the switch on, left alone with it
+  off), `chrome_zone` (the top of a lower pane reveals). `plotweb-web`: 678 passed;
+  workspace `cargo test`: 939 passed. Round 1 of review added: a column too low for its
+  panes draws each the same and none at 0px (`row_px`/`pane_rects` under n × 120px with a
+  zero share), focus across to the pane level with it **as drawn** and the upper one on a
+  line between two, and `stage::tests` for the "no room" message (all three, all nine,
+  beside this one); each failed without its fix. `plotweb-web`: 681 passed.
+- **Browser**: new `panes-stack.spec.ts`: a 3×3 grid by Alt- and Shift-click (Split down
+  hidden at the cap, every slot a pixel height tiling the stage, the tenth Alt-click
+  reusing the oldest with "All nine panes…", Ctrl+Alt+arrows round the grid, typing in the
+  bottom right reaching the server, a lower pane's strip reached while the chrome is faded,
+  the middle of a column closed straight after typing with its text on the server and its
+  height to the pane above, a note pane closed inside its save, the top pane closed,
+  nothing unsent, the layout stored as 2·2·2 and back after a reload); a row handle dragged
+  (never under 120px, ↓ moves it 32px, kept after a reload); a short pane folding (strip
+  28px, card one line opening as a dialog, toolbar only while focused, whole again when
+  the pane below closes). `panes-once.spec.ts` gains Alt-click and Split down;
+  `panes.spec.ts`'s Shift-click with three columns now splits below. The strip-reveal check
+  failed with `stage::reaching_for_a_strip` disabled (opacity stayed 0). Round 1 of review
+  added: a handle drag ended by a move with no button held and by a release elsewhere in
+  the window (failed without the window listeners: the overlay stayed); the card's dialog
+  in a short pane closed, its synopsis kept, when the window is made taller, and not back
+  when it is low again (failed without the fix: `is-open` stayed); and in `panes.spec.ts`
+  three columns in a window too low to stack, "All three panes are in use, so it opened
+  in Tomas's pane." again. Full suite after round 1: 354 passed, the same 3 known failures,
+  17 skipped.
+  Full suite: 354 passed, 3 failed (the known `cutover-degraded-save:54`,
+  `cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped; `npm run test:flips`: 16
+  passed, 7 skipped.
+- **Desktop**, by hand through the rinch MCP server, 2026-12-20, debug build against a
+  scratch server, five scenes of 5,600 words: Alt-click below, Shift-click right, to three
+  columns; Split down to a 3×3 grid; typing in a lower pane and closing it (its text on the
+  server, its height to the pane above); a row handle dragged until the pane above folded
+  (28px strip, one-line card, prose shown); Ctrl+Alt+↑; the app closed and started again
+  with its eight panes back (drawn one at a time in the narrower window). Found there: a
+  lower pane's strip could not be reached while typing faded the chrome (§20.1 item 8,
+  fixed; the fix itself was checked in the browser, not again on the desktop). Not tried on
+  the desktop: the card's dialog from a folded pane, Alt+Enter on a row.
+- **Seen, not changed**: a pane a third of a 1080px window high but over 260px is not
+  short, and its prose has almost no room under the strip, title, card and toolbar (§6's
+  threshold; a later slice may want it higher, or the card folded sooner).

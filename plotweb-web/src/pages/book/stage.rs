@@ -22,7 +22,9 @@ use rinch_core::untracked;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 
 use crate::binder_model::Opens;
-use crate::panes_model::{self, Dir, Drawing, Follow, Layout, MAX_COLUMNS, Opened, PANE_MIN_PX, PaneId, Placement, View};
+use crate::panes_model::{
+    self, Ask, Dir, Drawing, Follow, Layout, MAX_COLUMNS, Opened, PANE_MIN_PX, PaneId, Placement, ROW_MIN_PX, Room, SHORT_PX, View,
+};
 use crate::store::AppStore;
 
 use super::BookPane;
@@ -52,6 +54,8 @@ pub(super) enum How {
     Click,
     /// Shift (or Ctrl, or Cmd) held: in a pane of its own to the right.
     Right,
+    /// Alt held: in a pane of its own below (P10d).
+    Below,
     /// A link or a chip: beside what is being read.
     Beside,
 }
@@ -61,7 +65,12 @@ impl How {
     /// [`How::Click`]. Only inside an `onclick`; a key handler passes its own event's.
     pub fn pressed() -> How {
         let m = rinch_core::events::get_click_context().modifiers;
-        How::held(m.shift || m.ctrl || m.meta)
+        How::held(m.shift || m.ctrl || m.meta, m.alt)
+    }
+
+    /// What a key press on an opener asked for (Enter with Shift, or with Alt).
+    pub fn keyed(e: &KeyEventData) -> How {
+        How::held(e.shift || e.ctrl || e.meta, e.alt)
     }
 
     /// The same for a press that opens beside.
@@ -72,8 +81,16 @@ impl How {
         }
     }
 
-    pub fn held(modified: bool) -> How {
-        if modified { How::Right } else { How::Click }
+    /// Shift, Ctrl or Cmd (`modified`) ask for a pane to the right, Alt for one below; Alt
+    /// wins when both are held, as it is the rarer reach.
+    pub fn held(modified: bool, alt: bool) -> How {
+        if alt {
+            How::Below
+        } else if modified {
+            How::Right
+        } else {
+            How::Click
+        }
     }
 }
 
@@ -86,11 +103,14 @@ pub(super) struct BackEntry {
     pub across: f64,
 }
 
-/// A column handle being dragged (§4.1).
+/// A handle being dragged: between columns (§4.1), or between the panes of column `col`
+/// below pane `row` (§4.2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Resizing {
     col: usize,
-    start_x: f64,
+    row: Option<usize>,
+    /// Where the pointer was pressed, across (x) for a column, down (y) for a row.
+    start: f64,
     start_px: f32,
 }
 
@@ -161,13 +181,31 @@ fn crumb(state: BookState, store: AppStore, view: &View) -> Vec<String> {
     above.into_iter().chain([own]).collect()
 }
 
-/// Where pane `id` is on the stage: "left", "middle", "right" (§3.3's badge).
-pub(super) fn place_name(layout: &Layout, id: PaneId) -> &'static str {
-    let at = layout.columns.iter().position(|c| c.panes.iter().any(|p| p.id == id)).unwrap_or(0);
-    match (layout.columns.len(), at) {
+/// Where pane `id` is on the stage (§3.3's badge): "left column", "middle column", "right
+/// column"; in a column of several, "top pane of the left column", "lower pane", and so
+/// on; with one column, "top pane".
+pub(super) fn place_name(layout: &Layout, id: PaneId) -> String {
+    let (c, r) = layout
+        .columns
+        .iter()
+        .enumerate()
+        .find_map(|(c, col)| col.panes.iter().position(|p| p.id == id).map(|r| (c, r)))
+        .unwrap_or((0, 0));
+    let column = match (layout.columns.len(), c) {
         (_, 0) => "left",
         (3, 1) => "middle",
         _ => "right",
+    };
+    let rows = layout.columns.get(c).map_or(1, |col| col.panes.len());
+    let row = match (rows, r) {
+        (_, 0) => "top",
+        (3, 1) => "middle",
+        _ => "bottom",
+    };
+    match (layout.columns.len(), rows) {
+        (_, 1) => format!("{column} column"),
+        (1, _) => format!("{row} pane"),
+        _ => format!("{row} pane of the {column} column"),
     }
 }
 
@@ -327,13 +365,13 @@ fn pressed_in(state: BookState, pane: PaneState) {
     });
 }
 
-/// Ctrl+Alt+Left and Right (§5.3): the neighbouring pane. `true` if there was one.
+/// Ctrl+Alt+Left, Right, Up and Down (§5.3): the neighbouring pane. `true` if there was one.
 pub(super) fn focus_move(state: BookState, dir: Dir) -> bool {
     if !state.split {
         return false;
     }
     let mut next = state.layout.get();
-    if !next.focus_move(dir) {
+    if !next.focus_move(dir, state.stage_h.get()) {
         // No pane on that side: nothing, but not a word's move in the text either.
         return next.pane_count() > 1;
     }
@@ -391,13 +429,24 @@ pub(super) fn note_opened(state: BookState, view: &View) {
     });
 }
 
-/// A new, empty pane to the right of `from`, focused. `None` with no room for a column.
-fn new_pane(state: BookState, store: AppStore, from: PaneId) -> Option<PaneState> {
-    if !state.layout.with(|l| l.room_for_column(state.workspace_px.get())) {
+/// Where a new pane could be drawn beside pane `from` now: a column to the right while one
+/// more is drawn as a column (§4.1), a pane below while its column draws it at least
+/// [`ROW_MIN_PX`] high, each half (§4.2).
+pub(super) fn room(state: BookState, from: PaneId) -> Room {
+    let right = state.layout.with(|l| l.room_for_column(state.workspace_px.get()));
+    let below = drawn(state) == Drawing::Columns && state.layout.with(|l| l.room_for_row(from, state.stage_h.get()));
+    Room { right, below }
+}
+
+/// A new, empty pane to the right of `from` (below it if `below`), focused. `None` with no
+/// room for one.
+fn new_pane(state: BookState, store: AppStore, from: PaneId, below: bool) -> Option<PaneState> {
+    let room = room(state, from);
+    if !(if below { room.below } else { room.right }) {
         return None;
     }
     let mut next = state.layout.get();
-    let id = next.split_right(from)?;
+    let id = if below { next.split_down(from)? } else { next.split_right(from)? };
     let pane = rinch_core::batch(|| {
         let pane = state.make_pane(id);
         pane.view.set(BookPane::Empty);
@@ -452,28 +501,45 @@ pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) ->
 
 fn place_beside(state: BookState, store: AppStore, layout: &Layout, here: PaneState, how: How) -> PaneState {
     let usable = |id: PaneId| state.pane(id).is_some_and(|p| !cannot_leave(state, store, p));
-    let room = layout.room_for_column(state.workspace_px.get());
-    let to = layout.beside(here.id, how == How::Beside, room, &state.recent.get(), usable);
+    let ask = match how {
+        How::Below => Ask::Below,
+        How::Right => Ask::Right,
+        How::Beside | How::Click => Ask::Link,
+    };
+    let to = layout.beside(here.id, ask, room(state, here.id), &state.recent.get(), usable);
     match to {
         Some(Placement::Here(id)) if id != here.id => {
             let Some(pane) = state.pane(id) else { return here };
             // Someone's pane, taken for want of room: say whose.
-            if let Some(shown) = layout.pane(id).filter(|p| !p.view.is_empty() && !(how == How::Beside && p.follow.is_some())) {
+            if let Some(shown) = layout.pane(id).filter(|p| !p.view.is_empty() && !(ask == Ask::Link && p.follow.is_some())) {
                 let name = view_title(state, store, &shown.view);
-                let why = if layout.columns.len() >= MAX_COLUMNS {
-                    "All three panes are in use"
-                } else {
-                    "There is no room for another pane"
-                };
-                say(state, format!("{why}, so it opened in {}.", whose_pane(&name)));
+                say(state, format!("{}, so it opened in {}.", no_room(layout), whose_pane(&name)));
             }
             take(state, here, pane)
         }
-        Some(Placement::Right(from)) => match new_pane(state, store, from) {
-            Some(pane) => take(state, here, pane),
-            None => here,
-        },
+        Some(Placement::Right(from) | Placement::Below(from)) => {
+            match new_pane(state, store, from, matches!(to, Some(Placement::Below(_)))) {
+                Some(pane) => take(state, here, pane),
+                None => here,
+            }
+        }
         _ => take(state, here, here),
+    }
+}
+
+/// Why something opened in a pane that showed something else (§3.2): every pane the stage
+/// can hold is there, or the window has no room for another.
+fn no_room(layout: &Layout) -> String {
+    let n = layout.pane_count();
+    let full = layout.columns.len() >= MAX_COLUMNS
+        && (n >= MAX_COLUMNS * panes_model::MAX_PER_COLUMN || layout.columns.iter().all(|c| c.panes.len() == 1));
+    if full {
+        let words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+        format!("All {} panes are in use", words.get(n.wrapping_sub(1)).copied().unwrap_or("the"))
+    } else {
+        // Another column may have room below (§20.1): a new pane opens only beside the
+        // one it was asked from.
+        "There is no room for another pane beside this one".to_string()
     }
 }
 
@@ -491,9 +557,9 @@ fn take(state: BookState, here: PaneState, pane: PaneState) -> PaneState {
     pane
 }
 
-/// A pane's Split right (§3.2): a new empty pane beside it.
-pub(super) fn split(state: BookState, store: AppStore, pane: PaneState) {
-    if let Some(new) = new_pane(state, store, pane.id) {
+/// A pane's Split right, or Split down (`below`) (§3.2, §4.2): a new empty pane beside it.
+pub(super) fn split(state: BookState, store: AppStore, pane: PaneState, below: bool) {
+    if let Some(new) = new_pane(state, store, pane.id, below) {
         keyboard_to(state, new.id, false);
     }
 }
@@ -1066,81 +1132,99 @@ fn in_order(state: BookState) -> Vec<PaneState> {
     order.into_iter().filter_map(|id| state.pane(id)).collect()
 }
 
-/// The stage: every pane, its place in definite pixels (§4.1).
+/// The stage: every pane, its place in definite pixels (§4.1, §4.2).
 ///
 /// The pixels are the stage's own measured size shared out by the record
-/// ([`panes_model::column_px`]), written again whenever it is measured anew: the window, the
-/// binder turning into a sheet or back, a handle. Never a track or a flex share left to the
-/// layout engine: on the desktop that makes every keystroke measure the whole pane again
-/// (§17.3).
+/// ([`panes_model::pane_rects`]: each column's width, each pane's height in its column),
+/// written again whenever it is measured anew: the window, the binder turning into a sheet
+/// or back, a handle. Never a track or a flex share left to the layout engine: on the
+/// desktop that makes every keystroke measure the whole pane again (§17.3). The columns are
+/// the grid's pixel tracks; the panes of a column share its one cell, each at its own top
+/// and height.
 pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, book_id: String) -> NodeHandle {
     let size: Signal<(f32, f32)> = Signal::new((0.0, 0.0));
-    let pressed: Signal<Option<usize>> = Signal::new(None);
+    let pressed: Signal<Option<Grip>> = Signal::new(None);
     let order = Memo::new(move || in_order(state).iter().map(|p| p.id).collect::<Vec<_>>());
+    // A handle pressed twice: the panes it lies between made equal (rinch has no
+    // double-click event).
+    let press = move |grip: Grip| -> bool {
+        if pressed.get() == Some(grip) {
+            pressed.set(None);
+            state.resizing.set(None);
+            state.layout.update(|l| match grip.row {
+                None => l.equal_columns(),
+                Some(_) => l.equal_rows(grip.col),
+            });
+            super::panes_store::save_soon(state);
+            return false;
+        }
+        pressed.set(Some(grip));
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(DOUBLE_PRESS_MS, move || {
+                if state.live() {
+                    pressed.set(None);
+                }
+            })
+        });
+        true
+    };
     let stage = rsx! {
         div { class: "pane-stage", id: "pane-stage",
             style: {move || stage_style(state, size.get())},
             for id in order.get() {
                 div {
                     key: {id},
-                    class: "pane-slot",
-                    style: {move || slot_style(state, id)},
+                    class: {move || slot_class(state, id)},
+                    style: {move || slot_style(state, size.get(), id)},
                     {render_pane(__scope, state, store, id, book_id.clone())}
                 }
             }
-            for i in grips(state) {
+            for grip in grips(state) {
                 div {
-                    key: {i},
-                    class: "pane-grip",
+                    key: {grip.key()},
+                    class: if grip.row.is_some() { "pane-grip is-row" } else { "pane-grip" },
                     role: "separator",
-                    aria-orientation: "vertical",
-                    aria-label: "Resize the panes beside this line",
+                    aria-orientation: if grip.row.is_some() { "horizontal" } else { "vertical" },
+                    aria-label: if grip.row.is_some() { "Resize the panes above and below this line" } else { "Resize the panes beside this line" },
                     tabindex: "0",
-                    style: {move || format!("left:{}px;", grip_px(state, size.get().0, i))},
+                    style: {move || grip_style(state, size.get(), grip)},
                     onmousedown: move || {
-                        // Pressed twice: equal columns (rinch has no double-click event).
-                        if pressed.get() == Some(i) {
-                            pressed.set(None);
-                            state.resizing.set(None);
-                            state.layout.update(|l| l.equal_columns());
-                            super::panes_store::save_soon(state);
-                            return;
+                        if press(grip) {
+                            start_resize(state, size.get(), grip);
                         }
-                        pressed.set(Some(i));
-                        rinch_core::reactive::unowned(|| {
-                            rinch_core::set_timeout(DOUBLE_PRESS_MS, move || {
-                                if state.live() {
-                                    pressed.set(None);
-                                }
-                            })
-                        });
-                        start_resize(state, size.get().0, i);
                     },
                     onkeydown: move |e: &KeyEventData| {
-                        let by = match e.key.as_str() {
-                            "ArrowLeft" => -32.0,
-                            "ArrowRight" => 32.0,
+                        let by = match (e.key.as_str(), grip.row.is_some()) {
+                            ("ArrowLeft", false) | ("ArrowUp", true) => -32.0,
+                            ("ArrowRight", false) | ("ArrowDown", true) => 32.0,
                             _ => return false,
                         };
                         if e.ctrl || e.alt {
                             return false;
                         }
-                        let stage = size.get().0;
-                        let now = state.layout.with(|l| panes_model::column_px(stage, l)).get(i).copied().unwrap_or(0.0);
-                        resize(state, stage, i, now + by);
+                        let now = grip_px(state, size.get(), grip).unwrap_or(0.0);
+                        resize(state, size.get(), grip, now + by);
                         true
                     },
                 }
             }
             if state.resizing.get().is_some() {
                 div {
-                    class: "pane-drag",
+                    class: {move || if state.resizing.get().is_some_and(|r| r.row.is_some()) { "pane-drag is-row" } else { "pane-drag" }},
                     onmousemove: move || {
                         let Some(r) = state.resizing.get() else { return };
-                        let x = rinch_core::events::get_click_context().mouse_x as f64;
-                        resize(state, size.get().0, r.col, r.start_px + (x - r.start_x) as f32);
+                        let at = rinch_core::events::get_click_context();
+                        let now = if r.row.is_some() { at.mouse_y } else { at.mouse_x } as f64;
+                        resize(state, size.get(), Grip { col: r.col, row: r.row }, r.start_px + (now - r.start) as f32);
                     },
-                    onmouseup: move || state.resizing.set(None),
+                    onmouseup: move || end_resize(state),
+                    // Desktop: the overlay covers the window, so leaving it is leaving the
+                    // window, where a release may never be heard (web: `mod.rs`'s window
+                    // `mouseup`, and a move with no button held).
+                    onmouseleave: move || {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        end_resize(state);
+                    },
                 }
             }
         }
@@ -1152,6 +1236,8 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         if b.width > 0.0 && b.height > 0.0 {
             size.set_if_changed((b.width.floor(), b.height.floor()));
             state.stage_px.set_if_changed(b.width.floor());
+            state.stage_h.set_if_changed(b.height.floor());
+            state.stage_at.set_if_changed((b.x, b.y));
         }
     });
     stage
@@ -1171,42 +1257,165 @@ fn stage_style(state: BookState, (width, height): (f32, f32)) -> String {
     format!("grid-template-columns:{};grid-template-rows:{height}px;", tracks.join(" "))
 }
 
-/// With no room for columns only the focused pane is drawn; the others stay as they are,
-/// mounted and hidden, so nothing is flushed, closed or lost by a window getting narrower.
-fn slot_style(state: BookState, id: PaneId) -> &'static str {
-    let here = state.layout.with(|l| l.focus) == id;
-    if drawn(state) == Drawing::Columns || here { "" } else { "display:none;" }
+/// Where pane `id` is drawn, when the panes are drawn as columns.
+/// Is a pointer at `(x, y)` in the window reaching for a pane's strip (P10d): the top of
+/// any pane drawn, a stacked one's included, while the chrome is faded for writing.
+pub(super) fn reaching_for_a_strip(state: BookState, x: f64, y: f64) -> bool {
+    if drawn(state) != Drawing::Columns {
+        return false;
+    }
+    let (sx, sy) = stage_origin(state);
+    let size = (state.stage_px.get(), state.stage_h.get());
+    let rects = state.layout.with(|l| panes_model::pane_rects(size.0, size.1, l));
+    super::chrome_zone::at_a_pane_top(
+        x,
+        y,
+        rects.iter().map(|r| (sx + r.left as f64, sy + r.top as f64, r.width as f64)),
+    )
 }
 
-/// The gaps between the columns, when they are drawn.
-fn grips(state: BookState) -> Vec<usize> {
+/// Where the stage's top left corner is in the window now: measured at the moment on the
+/// web (the stage can move without changing size, and the bounds signal hears some moves
+/// only once they end), from the last layout pass on desktop, which runs before every
+/// event is handled.
+fn stage_origin(state: BookState) -> (f64, f64) {
+    if let Some(stage) = crate::platform::document().and_then(|d| d.get_element_by_id("pane-stage")) {
+        let at = stage.get_bounding_client_rect();
+        return (at.left(), at.top());
+    }
+    let (x, y) = state.stage_at.get();
+    (x as f64, y as f64)
+}
+
+fn rect_of(state: BookState, (width, height): (f32, f32), id: PaneId) -> Option<panes_model::PaneRect> {
+    if drawn(state) != Drawing::Columns {
+        return None;
+    }
+    state.layout.with(|l| panes_model::pane_rects(width, height, l).into_iter().find(|r| r.id == id))
+}
+
+/// A pane's place: its column's cell, at its own top and height (§4.2). With no room for
+/// columns only the focused pane is drawn, the whole stage; the others stay as they are,
+/// mounted and hidden, so nothing is flushed, closed or lost by a window getting narrower.
+fn slot_style(state: BookState, size: (f32, f32), id: PaneId) -> String {
+    match rect_of(state, size, id) {
+        Some(r) => format!(
+            "grid-column:{};grid-row:1;align-self:start;margin-top:{}px;height:{}px;",
+            r.col + 1,
+            r.top,
+            r.height
+        ),
+        None if state.layout.with(|l| l.focus) == id => "grid-column:1;grid-row:1;".to_string(),
+        None => "display:none;".to_string(),
+    }
+}
+
+/// The lines between panes: one on the left of every column but the first, one above every
+/// pane below another.
+fn slot_class(state: BookState, id: PaneId) -> String {
+    let at = state.layout.with(|l| {
+        l.columns.iter().enumerate().find_map(|(c, col)| col.panes.iter().position(|p| p.id == id).map(|r| (c, r)))
+    });
+    let mut class = String::from("pane-slot");
+    if drawn(state) == Drawing::Columns
+        && let Some((c, r)) = at
+    {
+        if c > 0 {
+            class.push_str(" after-col");
+        }
+        if r > 0 {
+            class.push_str(" below");
+        }
+    }
+    class
+}
+
+/// A handle: between column `col` and the next (`row` none), or between pane `row` of
+/// column `col` and the pane below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grip {
+    col: usize,
+    row: Option<usize>,
+}
+
+impl Grip {
+    fn key(&self) -> usize {
+        self.col * 8 + self.row.map_or(0, |r| r + 1)
+    }
+}
+
+/// The handles, when the panes are drawn as columns.
+fn grips(state: BookState) -> Vec<Grip> {
     if drawn(state) != Drawing::Columns {
         return Vec::new();
     }
-    (0..state.layout.with(|l| l.columns.len()).saturating_sub(1)).collect()
+    state.layout.with(|l| {
+        let n = l.columns.len();
+        let between = (0..n.saturating_sub(1)).map(|col| Grip { col, row: None });
+        let rows = l
+            .columns
+            .iter()
+            .enumerate()
+            .flat_map(|(col, c)| (0..c.panes.len().saturating_sub(1)).map(move |r| Grip { col, row: Some(r) }));
+        between.chain(rows).collect()
+    })
 }
 
-fn grip_px(state: BookState, stage: f32, i: usize) -> f32 {
-    let px = state.layout.with(|l| panes_model::column_px(stage, l));
-    px.iter().take(i + 1).sum::<f32>() - 3.0
+/// The size of what handle `grip` moves: its column's width, or its pane's height.
+fn grip_px(state: BookState, (width, height): (f32, f32), grip: Grip) -> Option<f32> {
+    state.layout.with(|l| match grip.row {
+        None => panes_model::column_px(width, l).get(grip.col).copied(),
+        Some(row) => l.columns.get(grip.col).and_then(|c| panes_model::row_px(height, c).get(row).copied()),
+    })
 }
 
-fn start_resize(state: BookState, stage: f32, col: usize) {
-    let px = state.layout.with(|l| panes_model::column_px(stage, l));
-    let Some(start_px) = px.get(col).copied() else { return };
-    let start_x = rinch_core::events::get_click_context().mouse_x as f64;
-    state.resizing.set(Some(Resizing { col, start_x, start_px }));
+fn grip_style(state: BookState, (width, height): (f32, f32), grip: Grip) -> String {
+    let rects = state.layout.with(|l| panes_model::pane_rects(width, height, l));
+    match grip.row {
+        None => {
+            let px = state.layout.with(|l| panes_model::column_px(width, l));
+            format!("left:{}px;", px.iter().take(grip.col + 1).sum::<f32>() - 3.0)
+        }
+        Some(row) => match rects.iter().find(|r| r.col == grip.col && r.row == row) {
+            Some(r) => format!("left:{}px;width:{}px;top:{}px;", r.left, r.width, r.top + r.height - 3.0),
+            None => "display:none;".to_string(),
+        },
+    }
 }
 
-/// Column `col` drawn `px` wide, the one on its right taking the difference.
-fn resize(state: BookState, stage: f32, col: usize, px: f32) {
-    if stage <= 0.0 {
+fn start_resize(state: BookState, size: (f32, f32), grip: Grip) {
+    let Some(start_px) = grip_px(state, size, grip) else { return };
+    let at = rinch_core::events::get_click_context();
+    let start = if grip.row.is_some() { at.mouse_y } else { at.mouse_x } as f64;
+    state.resizing.set(Some(Resizing { col: grip.col, row: grip.row, start, start_px }));
+}
+
+/// A handle drag ends: at the release, wherever it is heard, or at the first move with no
+/// button held (a release outside the window, never heard).
+pub(super) fn end_resize(state: BookState) {
+    if untracked(|| state.resizing.get().is_some()) {
+        state.resizing.set(None);
+    }
+}
+
+/// What handle `grip` moves drawn `px` wide (or high), the one after it taking the
+/// difference, neither under its minimum ([`PANE_MIN_PX`], [`ROW_MIN_PX`]).
+fn resize(state: BookState, (width, height): (f32, f32), grip: Grip, px: f32) {
+    let whole = if grip.row.is_some() { height } else { width };
+    if whole <= 0.0 {
         return;
     }
-    state.layout.update(|l| {
-        let drawn = panes_model::column_px(stage, l);
-        l.take_widths(&drawn);
-        l.resize_column(col, px / stage, PANE_MIN_PX / stage);
+    state.layout.update(|l| match grip.row {
+        None => {
+            let drawn = panes_model::column_px(width, l);
+            l.take_widths(&drawn);
+            l.resize_column(grip.col, px / whole, PANE_MIN_PX / whole);
+        }
+        Some(row) => {
+            let Some(drawn) = l.columns.get(grip.col).map(|c| panes_model::row_px(height, c)) else { return };
+            l.take_heights(grip.col, &drawn);
+            l.resize_row(grip.col, row, px / whole, ROW_MIN_PX / whole);
+        }
     });
     super::panes_store::save_soon(state);
 }
@@ -1267,6 +1476,9 @@ fn pane_class(state: BookState, pane: PaneState) -> String {
     if state.stage_px.get() > 0.0 && column_width(state, pane.id) < NARROW_PX {
         class.push_str(" is-narrow");
     }
+    if is_short(state, pane.id) {
+        class.push_str(" is-short");
+    }
     // Two names for one animation, so a second flash in a row runs again.
     if let Some((id, n)) = state.flash.get()
         && id == pane.id
@@ -1288,6 +1500,21 @@ fn column_width(state: BookState, id: PaneId) -> f32 {
     state.layout.with(|l| {
         let at = l.columns.iter().position(|c| c.panes.iter().any(|p| p.id == id)).unwrap_or(0);
         panes_model::column_px(stage, l).get(at).copied().unwrap_or(stage)
+    })
+}
+
+/// Whether pane `id` is drawn under [`SHORT_PX`] high, stacked in a column (§4.2): it
+/// folds. Only where the panes are drawn as columns: one drawn alone has the whole stage.
+pub(super) fn is_short(state: BookState, id: PaneId) -> bool {
+    let height = state.stage_h.get();
+    if height <= 0.0 || drawn(state) != Drawing::Columns {
+        return false;
+    }
+    state.layout.with(|l| {
+        l.columns.iter().find(|c| c.panes.iter().any(|p| p.id == id)).is_some_and(|c| {
+            let at = c.panes.iter().position(|p| p.id == id).unwrap_or(0);
+            c.panes.len() > 1 && panes_model::row_px(height, c).get(at).is_some_and(|h| *h < SHORT_PX)
+        })
     })
 }
 
@@ -1342,8 +1569,14 @@ fn render_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, pa
     let id = pane.id;
     let menu_open = move || state.pane_menu.get() == Some(id);
     let one_at_a_time = move || drawn(state) != Drawing::Columns;
-    let step = move |dir: Dir| {
-        focus_move(state, dir);
+    // One at a time, the panes are stepped through in reading order.
+    let step = move |forward: bool| {
+        let mut next = state.layout.get();
+        if next.focus_step(forward) {
+            surface::focus(state, next.focus);
+            state.focus_guard.set(None);
+            give_keyboard(state, next.focus, false);
+        }
     };
     rsx! {
         div { class: "pane-strip",
@@ -1377,26 +1610,34 @@ fn render_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, pa
                 div { class: "pane-steps",
                     div {
                         class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane before this one",
-                        onclick: move || step(Dir::Left),
-                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(Dir::Left); true },
+                        onclick: move || step(false),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(false); true },
                         {render_tabler_icon(__scope, TablerIcon::ChevronLeft, TablerIconStyle::Outline)}
                     }
                     span { class: "pane-step-of", {move || { let (at, of) = position(state, id); format!("{at} of {of}") }} }
                     div {
                         class: "ps-btn", role: "button", tabindex: "0", aria-label: "The pane after this one",
-                        onclick: move || step(Dir::Right),
-                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(Dir::Right); true },
+                        onclick: move || step(true),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { step(true); true },
                         {render_tabler_icon(__scope, TablerIcon::ChevronRight, TablerIconStyle::Outline)}
                     }
                 }
             }
             div { class: "pane-tools",
-                if state.layout.with(|l| l.room_for_column(state.workspace_px.get())) {
+                if room(state, id).right {
                     div {
                         class: "ps-btn ps-split", role: "button", tabindex: "0", aria-label: "Split right", title: "Split right",
-                        onclick: move || split(state, store, pane),
-                        onkeydown: move |e: &KeyEventData| key_presses(e) && { split(state, store, pane); true },
+                        onclick: move || split(state, store, pane, false),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { split(state, store, pane, false); true },
                         {render_tabler_icon(__scope, TablerIcon::LayoutColumns, TablerIconStyle::Outline)}
+                    }
+                }
+                if room(state, id).below {
+                    div {
+                        class: "ps-btn ps-split-down", role: "button", tabindex: "0", aria-label: "Split down", title: "Split down",
+                        onclick: move || split(state, store, pane, true),
+                        onkeydown: move |e: &KeyEventData| key_presses(e) && { split(state, store, pane, true); true },
+                        {render_tabler_icon(__scope, TablerIcon::LayoutRows, TablerIconStyle::Outline)}
                     }
                 }
                 div {
@@ -1542,5 +1783,44 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
             }
             span { class: "pane-toast-x", role: "button", aria-label: "Dismiss", onclick: move || state.pane_toast.set(None), "\u{2715}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opened(l: &mut Layout, id: PaneId, name: &str) {
+        l.open(View::Node(name.into()), Placement::Here(id));
+    }
+
+    #[test]
+    fn a_pane_taken_for_want_of_room_says_whether_every_pane_is_in_use() {
+        // Three columns of one pane each, in a window too low for one below: all in use.
+        let mut l = Layout::single(View::Node("a".into()));
+        let b = l.split_right(1).unwrap();
+        let c = l.split_right(b).unwrap();
+        opened(&mut l, b, "b");
+        opened(&mut l, c, "c");
+        assert_eq!(no_room(&l), "All three panes are in use");
+        // One stacked, the others not: another column may have room below, so not "all".
+        let d = l.split_down(c).unwrap();
+        opened(&mut l, d, "d");
+        assert_eq!(no_room(&l), "There is no room for another pane beside this one");
+        // Two columns in a window too narrow for a third.
+        let mut two = Layout::single(View::Node("a".into()));
+        let r = two.split_right(1).unwrap();
+        opened(&mut two, r, "r");
+        assert_eq!(no_room(&two), "There is no room for another pane beside this one");
+        // Nine.
+        for top in [1, b, c] {
+            while l.columns.iter().find(|col| col.panes.iter().any(|p| p.id == top)).unwrap().panes.len() < 3 {
+                let last = l.columns.iter().find(|col| col.panes.iter().any(|p| p.id == top)).unwrap().panes.last().unwrap().id;
+                let n = l.split_down(last).unwrap();
+                opened(&mut l, n, &format!("x{n}"));
+            }
+        }
+        assert_eq!(l.pane_count(), 9);
+        assert_eq!(no_room(&l), "All nine panes are in use");
     }
 }

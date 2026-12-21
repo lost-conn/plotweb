@@ -171,6 +171,10 @@ pub(super) struct BookState {
     /// what every column's width in pixels comes from (§4.1).
     pub workspace_px: Signal<f32>,
     pub stage_px: Signal<f32>,
+    /// The stage's height: what every stacked pane's height in pixels comes from (§4.2).
+    pub stage_h: Signal<f32>,
+    /// Where the stage is in the window, for a pointer reaching for a lower pane's strip.
+    pub stage_at: Signal<(f32, f32)>,
     /// What the page says about its panes (one was reused, a follow pane was pinned).
     /// With the pane it is about, when that pane holds text that could not be saved (the
     /// message then offers the way out: `stage::say_stuck`).
@@ -187,7 +191,7 @@ pub(super) struct BookState {
     pub pane_menu: Signal<Option<crate::panes_model::PaneId>>,
     /// The stored layout, until the binder is here to check what it names.
     pub layout_wanted: Signal<Option<crate::panes_model::Layout>>,
-    /// A column handle being dragged.
+    /// A handle between columns, or between stacked panes, being dragged.
     pub resizing: Signal<Option<super::stage::Resizing>>,
     /// Whether the layout may be written over this device's stored record
     /// (`panes_store`), and its pending write.
@@ -623,6 +627,8 @@ impl BookState {
             flash: Signal::new(None),
             workspace_px: Signal::new(0.0),
             stage_px: Signal::new(0.0),
+            stage_h: Signal::new(0.0),
+            stage_at: Signal::new((0.0, 0.0)),
             pane_toast: Signal::new(None),
             pane_toast_gen: Signal::new(0),
             restore_in: Signal::new(1),

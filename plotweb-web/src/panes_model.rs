@@ -13,8 +13,9 @@
 //! ([`Opened::Focused`]). [`View::Empty`] is the only view that may repeat. The property
 //! test at the foot of this file drives random sequences of every operation against it.
 //!
-//! The page draws columns of one pane each (P10c, split panes switched on); stacking and
-//! the presets are here, with the rule's proof, before either is reachable (P10d, P10e).
+//! The page draws columns of up to three panes each (P10c columns, P10d stacking; split
+//! panes switched on); the presets are here, with the rule's proof, before they are
+//! reachable (P10e).
 
 use serde_json::{Map, Value, json};
 
@@ -35,6 +36,11 @@ pub const BINDER_PX: f32 = 276.0;
 pub const RAIL_PX: f32 = 44.0;
 pub const PHONE_MAX_PX: f32 = 768.0;
 pub const TABS_BELOW_PX: f32 = 1000.0;
+
+/// The lowest a stacked pane is drawn (§4.2), and the height under which it folds: its
+/// scene card one line, its toolbar only while focused, its strip one 28px line.
+pub const ROW_MIN_PX: f32 = 120.0;
+pub const SHORT_PX: f32 = 260.0;
 
 /// What a pane shows (§2.2).
 ///
@@ -113,6 +119,26 @@ pub enum Placement {
     Right(PaneId),
     /// In a new pane below this one (Alt-click).
     Below(PaneId),
+}
+
+/// What [`Layout::beside`] is asked for (§3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// A link, a chip or a tool: the follow pane first, never the pane it is asked from.
+    Link,
+    /// A Shift-click: a pane of its own, to the right before below.
+    Right,
+    /// An Alt-click: a pane of its own, below before to the right.
+    Below,
+}
+
+/// Where a new pane could be drawn beside the one something is asked from: a column to its
+/// right, a pane below it. The page knows its size ([`Layout::room_for_column`],
+/// [`Layout::room_for_row`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub right: bool,
+    pub below: bool,
 }
 
 /// What [`Layout::open`] did.
@@ -286,27 +312,27 @@ impl Layout {
         Opened::Placed(target)
     }
 
-    /// Where something opened beside `from` goes (§3.2). `link`: a link, a chip or a tool
-    /// asked for it, which the follow pane is for first (and which never lands on `from`);
-    /// else it was a Shift-click, which an empty `from` can take itself.
+    /// Where something opened beside `from` goes (§3.2), asked for by `ask`.
     ///
-    /// The follow pane (for a link), else a pane that shows nothing, else a new column to
-    /// the right if there is room for one (`may_split`: the page knows its width,
-    /// [`Layout::room_for_column`]), else the other pane the author was in longest ago
-    /// (`recent`, the latest first; one never focused counts as longest), else `from`
-    /// itself, the only pane. A pane `usable` says no to is never given: it holds text that
-    /// cannot be written out. Stacking joins in P10d.
+    /// For a link, the follow pane; else a pane that shows nothing (a link never lands on
+    /// `from`, a Shift- or Alt-click may: it asked for a pane of its own); else a new pane
+    /// where there is room (`room`, which the page knows from its size): a column to the
+    /// right, then a pane below `from` (an Alt-click: below first); else the other pane the
+    /// author was in longest ago (`recent`, the latest first; one never focused counts as
+    /// longest), else `from` itself, the only pane. A pane `usable` says no to is never
+    /// given: it holds text that cannot be written out.
     ///
     /// Only where: nothing changes. `None` if there is nowhere (or `from` is no pane).
     pub fn beside(
         &self,
         from: PaneId,
-        link: bool,
-        may_split: bool,
+        ask: Ask,
+        room: Room,
         recent: &[PaneId],
         usable: impl Fn(PaneId) -> bool,
     ) -> Option<Placement> {
         self.pane(from)?;
+        let link = ask == Ask::Link;
         // `usable` writes a pane's text out: asked only of one about to be taken.
         let others = || self.panes().filter(|p| p.id != from);
         if link && let Some(f) = others().find(|p| p.follow.is_some() && usable(p.id)) {
@@ -315,11 +341,15 @@ impl Layout {
         if let Some(empty) = self.panes().find(|p| p.view.is_empty() && !(link && p.id == from)) {
             return Some(Placement::Here(empty.id));
         }
-        if may_split && self.columns.len() < MAX_COLUMNS {
-            return Some(Placement::Right(from));
+        let right = (room.right && self.columns.len() < MAX_COLUMNS).then_some(Placement::Right(from));
+        let below = (room.below && self.place_of(from).is_some_and(|(c, _)| self.columns[c].panes.len() < MAX_PER_COLUMN))
+            .then_some(Placement::Below(from));
+        let split = if ask == Ask::Below { below.or(right) } else { right.or(below) };
+        if split.is_some() {
+            return split;
         }
         let since = |id: PaneId| recent.iter().position(|&r| r == id).unwrap_or(usize::MAX);
-        // The last one wins a tie: the one furthest right.
+        // The last one wins a tie: the one furthest right, lowest.
         if let Some(old) = others().filter(|p| usable(p.id)).max_by_key(|p| since(p.id)) {
             return Some(Placement::Here(old.id));
         }
@@ -351,6 +381,15 @@ impl Layout {
     pub fn room_for_column(&self, width: f32) -> bool {
         let n = self.columns.len() + 1;
         n <= MAX_COLUMNS && drawing_of(width, n) == Drawing::Columns
+    }
+
+    /// Whether pane `pane` can be split down in a stage `height` pixels high: its column
+    /// has fewer than three panes, and the pane is drawn tall enough ([`row_px`]) for two
+    /// of at least [`ROW_MIN_PX`].
+    pub fn room_for_row(&self, pane: PaneId, height: f32) -> bool {
+        let Some((c, r)) = self.place_of(pane) else { return false };
+        let column = &self.columns[c];
+        column.panes.len() < MAX_PER_COLUMN && row_px(height, column).get(r).is_some_and(|h| *h >= 2.0 * ROW_MIN_PX)
     }
 
     /// A new empty pane in a column to the right of `pane`'s, taking half its column's
@@ -421,20 +460,55 @@ impl Layout {
         true
     }
 
-    /// Move the focus to the neighbouring pane in `dir`, if there is one.
-    pub fn focus_move(&mut self, dir: Dir) -> bool {
+    /// Move the focus to the neighbouring pane in `dir`, if there is one. Across columns,
+    /// the pane level with the middle of the focused one as the panes are drawn on a stage
+    /// `height` pixels high ([`row_px`]; by the shares while the height is not known).
+    pub fn focus_move(&mut self, dir: Dir, height: f32) -> bool {
         let Some((c, r)) = self.place_of(self.focus) else { return false };
         let to = match dir {
             Dir::Up if r > 0 => Some((c, r - 1)),
             Dir::Down if r + 1 < self.columns[c].panes.len() => Some((c, r + 1)),
-            Dir::Left if c > 0 => Some((c - 1, r)),
-            Dir::Right if c + 1 < self.columns.len() => Some((c + 1, r)),
+            Dir::Left if c > 0 => Some((c - 1, self.level_with(c, r, c - 1, height))),
+            Dir::Right if c + 1 < self.columns.len() => Some((c + 1, self.level_with(c, r, c + 1, height))),
             _ => None,
         };
         let Some((c, r)) = to else { return false };
-        let col = &self.columns[c];
-        self.focus = col.panes[r.min(col.panes.len() - 1)].id;
+        self.focus = self.columns[c].panes[r].id;
         true
+    }
+
+    /// The row of column `to` level with the middle of pane (`c`, `r`), as drawn.
+    fn level_with(&self, c: usize, r: usize, to: usize, height: f32) -> usize {
+        let drawn = |column: &Column| -> Vec<f32> {
+            if height > 0.0 { row_px(height, column) } else { column.panes.iter().map(|p| p.height).collect() }
+        };
+        let from = drawn(&self.columns[c]);
+        let middle = from[..r].iter().sum::<f32>() + from[r] / 2.0;
+        let mut top = 0.0;
+        let rows = drawn(&self.columns[to]);
+        for (i, h) in rows.iter().enumerate() {
+            top += h;
+            // On a line between two, the upper one.
+            if middle <= top + 1e-4 {
+                return i;
+            }
+        }
+        rows.len() - 1
+    }
+
+    /// The next pane in reading order (the previous one if not `forward`), focused: how the
+    /// panes are stepped through when only one is drawn at a time. `false` at either end.
+    pub fn focus_step(&mut self, forward: bool) -> bool {
+        let ids: Vec<PaneId> = self.panes().map(|p| p.id).collect();
+        let Some(at) = ids.iter().position(|&id| id == self.focus) else { return false };
+        let next = if forward { at.checked_add(1) } else { at.checked_sub(1) };
+        match next.and_then(|i| ids.get(i)) {
+            Some(&id) => {
+                self.focus = id;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Set column `col`'s share to `width`, taking the difference from its right
@@ -484,6 +558,27 @@ impl Layout {
         column.panes[row].height = h;
         column.panes[other].height = pair - h;
         true
+    }
+
+    /// Take column `col`'s pane shares from the heights they are drawn at ([`row_px`]):
+    /// what a row handle starts from.
+    pub fn take_heights(&mut self, col: usize, px: &[f32]) {
+        let whole: f32 = px.iter().sum();
+        let Some(column) = self.columns.get_mut(col) else { return };
+        if px.len() != column.panes.len() || whole <= 0.0 {
+            return;
+        }
+        for (pane, h) in column.panes.iter_mut().zip(px) {
+            pane.height = h / whole;
+        }
+    }
+
+    /// Every pane of column `col` the same height (a double press on a row handle).
+    pub fn equal_rows(&mut self, col: usize) {
+        if let Some(column) = self.columns.get_mut(col) {
+            let share = 1.0 / column.panes.len().max(1) as f32;
+            column.panes.iter_mut().for_each(|p| p.height = share);
+        }
     }
 
     /// Turn following on or off for `pane`.
@@ -828,20 +923,38 @@ fn drawing_of(width: f32, columns: usize) -> Drawing {
 /// share, but none under [`PANE_MIN_PX`] while the stage has room for that (halving a
 /// column twice makes a share too small for one; the others give what it lacks).
 pub fn column_px(stage: f32, layout: &Layout) -> Vec<f32> {
-    let n = layout.columns.len();
-    let whole = stage.max(0.0).floor();
-    let mut px: Vec<f32> = layout.columns.iter().map(|c| whole * c.width).collect();
-    if whole >= n as f32 * PANE_MIN_PX {
+    let shares: Vec<f32> = layout.columns.iter().map(|c| c.width).collect();
+    share_px(stage, &shares, PANE_MIN_PX)
+}
+
+/// The height of each pane of `column` in a stage `height` pixels high, the same way
+/// (§4.2): whole pixels filling the column, none under [`ROW_MIN_PX`] while there is room.
+pub fn row_px(height: f32, column: &Column) -> Vec<f32> {
+    let shares: Vec<f32> = column.panes.iter().map(|p| p.height).collect();
+    share_px(height, &shares, ROW_MIN_PX)
+}
+
+/// `total` pixels shared out by `shares` in whole pixels that sum to it exactly, each at
+/// least `min` while `total` holds that many. When it does not, every one is given the
+/// same: a share of nothing (a repaired column, or rows dragged to the minimum in a taller
+/// window) is never drawn at nothing, so a focused pane is always seen (§20.1).
+fn share_px(total: f32, shares: &[f32], min: f32) -> Vec<f32> {
+    let n = shares.len();
+    let whole = total.max(0.0).floor();
+    let mut px: Vec<f32> = shares.iter().map(|s| whole * s).collect();
+    if whole < n as f32 * min {
+        px = vec![whole / n as f32; n];
+    } else {
         let mut held = vec![false; n];
         // Each pass holds at least one more at the minimum, so `n` passes settle it.
         for _ in 0..n {
             for i in 0..n {
-                held[i] |= px[i] < PANE_MIN_PX;
+                held[i] |= px[i] < min;
             }
-            let room = whole - PANE_MIN_PX * held.iter().filter(|h| **h).count() as f32;
-            let shares: f32 = (0..n).filter(|&i| !held[i]).map(|i| layout.columns[i].width).sum();
+            let room = whole - min * held.iter().filter(|h| **h).count() as f32;
+            let free: f32 = (0..n).filter(|&i| !held[i]).map(|i| shares[i]).sum();
             for i in 0..n {
-                px[i] = if held[i] { PANE_MIN_PX } else { room * layout.columns[i].width / shares };
+                px[i] = if held[i] { min } else { room * shares[i] / free };
             }
         }
     }
@@ -851,6 +964,35 @@ pub fn column_px(stage: f32, layout: &Layout) -> Vec<f32> {
         left -= *w;
     }
     px
+}
+
+/// Where a pane is drawn on the stage, in whole pixels ([`pane_rects`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneRect {
+    pub id: PaneId,
+    pub col: usize,
+    pub row: usize,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Where each pane is drawn on a stage `width` × `height` pixels, in reading order: every
+/// pane a definite size ([`column_px`], [`row_px`]), the panes of a column filling it.
+pub fn pane_rects(width: f32, height: f32, layout: &Layout) -> Vec<PaneRect> {
+    let widths = column_px(width, layout);
+    let mut out = Vec::new();
+    let mut left = 0.0;
+    for (col, (column, w)) in layout.columns.iter().zip(widths).enumerate() {
+        let mut top = 0.0;
+        for (row, (pane, h)) in column.panes.iter().zip(row_px(height, column)).enumerate() {
+            out.push(PaneRect { id: pane.id, col, row, left, top, width: w, height: h });
+            top += h;
+        }
+        left += w;
+    }
+    out
 }
 
 /// Whether the binder is a sheet rather than the sidebar (§6.4): on a phone; with three
@@ -872,6 +1014,11 @@ mod tests {
 
     fn node(s: &str) -> View {
         View::Node(s.into())
+    }
+
+    /// Room for a column only, as P10c had.
+    fn cols(right: bool) -> Room {
+        Room { right, below: false }
     }
 
     fn views(l: &Layout) -> Vec<View> {
@@ -965,41 +1112,41 @@ mod tests {
         let mut l = Layout::single(node("a"));
         let f = l.split_right(1).unwrap();
         // One that shows nothing is taken before a new one is made.
-        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Here(f)));
-        assert_eq!(l.beside(1, false, true, &[], all), Some(Placement::Here(f)));
-        assert_eq!(l.beside(f, true, true, &[], all), Some(Placement::Right(f)), "a link never lands on its own pane");
-        assert_eq!(l.beside(f, false, true, &[], all), Some(Placement::Here(f)), "a Shift-click from it does");
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, Ask::Right, cols(true), &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(f, Ask::Link, cols(true), &[], all), Some(Placement::Right(f)), "a link never lands on its own pane");
+        assert_eq!(l.beside(f, Ask::Right, cols(true), &[], all), Some(Placement::Here(f)), "a Shift-click from it does");
         l.set_follow(f, Some(Follow::Pov));
-        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[], all), Some(Placement::Here(f)));
         assert_eq!(l.open(node("b"), Placement::Here(f)), Opened::Placed(f));
         assert_eq!(l.pane(f).unwrap().follow, None, "opening into a follow pane pins it");
         // No follow pane: a split right, while there is room.
-        assert_eq!(l.beside(1, true, true, &[], all), Some(Placement::Right(1)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[], all), Some(Placement::Right(1)));
         // No room: the other pane the author was in longest ago.
-        assert_eq!(l.beside(1, true, false, &[1, f], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, Ask::Link, cols(false), &[1, f], all), Some(Placement::Here(f)));
         let third = l.split_right(f).unwrap();
         assert_eq!(l.open(node("c"), Placement::Here(third)), Opened::Placed(third));
-        assert_eq!(l.beside(1, true, true, &[1, f, third], all), Some(Placement::Here(third)), "three columns: none more");
-        assert_eq!(l.beside(1, true, true, &[third, 1, f], all), Some(Placement::Here(f)));
-        assert_eq!(l.beside(1, true, true, &[1, f], all), Some(Placement::Here(third)), "never focused: longest");
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[1, f, third], all), Some(Placement::Here(third)), "three columns: none more");
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[third, 1, f], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[1, f], all), Some(Placement::Here(third)), "never focused: longest");
         // Never one holding text that cannot be written out, a follow pane neither.
-        assert_eq!(l.beside(1, true, true, &[third, 1, f], |p| p != f), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[third, 1, f], |p| p != f), Some(Placement::Here(third)));
         l.set_follow(f, Some(Follow::Pov));
-        assert_eq!(l.beside(1, true, true, &[f, third, 1], |p| p != f), Some(Placement::Here(third)));
-        assert_eq!(l.beside(1, true, true, &[], |_| false), None, "nowhere");
-        assert_eq!(l.beside(99, true, true, &[], all), None);
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[f, third, 1], |p| p != f), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[], |_| false), None, "nowhere");
+        assert_eq!(l.beside(99, Ask::Link, cols(true), &[], all), None);
         // A Shift-click is for a pane of its own: the follow pane is one like any other.
         l.set_follow(f, None);
         l.set_follow(third, Some(Follow::Pov));
-        assert_eq!(l.beside(1, true, true, &[third, 1, f], all), Some(Placement::Here(third)));
-        assert_eq!(l.beside(1, false, true, &[third, 1, f], all), Some(Placement::Here(f)));
+        assert_eq!(l.beside(1, Ask::Link, cols(true), &[third, 1, f], all), Some(Placement::Here(third)));
+        assert_eq!(l.beside(1, Ask::Right, cols(true), &[third, 1, f], all), Some(Placement::Here(f)));
         l.set_follow(third, None);
         l.set_follow(f, Some(Follow::Pov));
         // From the follow pane itself: not in it.
-        assert_eq!(l.beside(f, true, true, &[f, 1, third], all), Some(Placement::Here(third)));
+        assert_eq!(l.beside(f, Ask::Link, cols(true), &[f, 1, third], all), Some(Placement::Here(third)));
         // The only pane, and no room: where the author is.
         let one = Layout::single(node("a"));
-        assert_eq!(one.beside(1, true, false, &[1], all), Some(Placement::Here(1)));
+        assert_eq!(one.beside(1, Ask::Link, cols(false), &[1], all), Some(Placement::Here(1)));
         check(&l);
     }
 
@@ -1133,12 +1280,12 @@ mod tests {
         let b = l.split_right(1).unwrap();
         let c = l.split_down(b).unwrap();
         assert_eq!(l.focus, c);
-        assert!(l.focus_move(Dir::Up));
+        assert!(l.focus_move(Dir::Up, 0.0));
         assert_eq!(l.focus, b);
-        assert!(l.focus_move(Dir::Left));
+        assert!(l.focus_move(Dir::Left, 0.0));
         assert_eq!(l.focus, 1);
-        assert!(!l.focus_move(Dir::Left));
-        assert!(l.focus_move(Dir::Right));
+        assert!(!l.focus_move(Dir::Left, 0.0));
+        assert!(l.focus_move(Dir::Right, 0.0));
         assert_eq!(l.focus, b);
     }
 
@@ -1250,6 +1397,281 @@ mod tests {
         assert_eq!(drawing(390.0, &one), Drawing::Stops);
     }
 
+    // ── Stacking (P10d, §4.2) ─────────────────────────────────────────────────
+
+    /// A 3×3 grid, its panes 1–9 in reading order, each showing `n1`…`n9`.
+    fn grid() -> Layout {
+        let mut l = Layout::single(View::Empty);
+        let b = l.split_right(1).unwrap();
+        let c = l.split_right(b).unwrap();
+        for top in [1, b, c] {
+            let mid = l.split_down(top).unwrap();
+            l.split_down(mid).unwrap();
+        }
+        let ids: Vec<PaneId> = l.panes().map(|p| p.id).collect();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(l.open(node(&format!("n{}", i + 1)), Placement::Here(*id)), Opened::Placed(*id));
+        }
+        l.equal_columns();
+        for c in 0..3 {
+            l.equal_rows(c);
+        }
+        check(&l);
+        l
+    }
+
+    fn heights(l: &Layout, col: usize) -> Vec<f32> {
+        l.columns[col].panes.iter().map(|p| p.height).collect()
+    }
+
+    #[test]
+    fn a_column_holds_three_panes_and_each_split_halves_the_one_split() {
+        let mut l = Layout::single(node("a"));
+        let b = l.split_down(1).unwrap();
+        assert_eq!(heights(&l, 0), vec![0.5, 0.5]);
+        assert_eq!(l.focus, b, "the new pane is focused");
+        assert_eq!(l.pane(b).unwrap().view, View::Empty);
+        let c = l.split_down(1).unwrap();
+        assert_eq!(heights(&l, 0), vec![0.25, 0.25, 0.5]);
+        assert_eq!(l.panes().map(|p| p.id).collect::<Vec<_>>(), vec![1, c, b], "inserted below the one split");
+        assert_eq!(l.split_down(b), None, "a fourth pane in a column is refused");
+        // The other columns have their own three.
+        let r = l.split_right(b).unwrap();
+        assert!(l.split_down(r).is_some() && l.split_down(r).is_some());
+        assert_eq!(l.split_down(r), None);
+        assert_eq!(l.pane_count(), 6);
+        check(&l);
+        let full = grid();
+        assert_eq!(full.pane_count(), 9);
+        assert!(full.panes().all(|p| { let mut g = full.clone(); g.split_down(p.id).is_none() && g.split_right(p.id).is_none() }));
+    }
+
+    #[test]
+    fn closing_within_a_column_gives_the_height_above_or_below_for_the_top() {
+        let mut l = grid();
+        let col = |l: &Layout| l.columns[0].panes.iter().map(|p| p.id).collect::<Vec<_>>();
+        let [top, mid, low] = col(&l)[..] else { panic!() };
+        l.resize_row(0, 0, 0.5, 0.1);
+        let before = heights(&l, 0);
+        // The middle one: its height goes up.
+        l.focus_pane(mid);
+        assert!(l.close(mid));
+        assert_eq!(col(&l), vec![top, low]);
+        assert!((l.pane(top).unwrap().height - (before[0] + before[1])).abs() < 1e-6);
+        assert_eq!(l.focus, top, "the pane that took the space takes the focus");
+        // The top one: down.
+        assert!(l.close(top));
+        assert_eq!(col(&l), vec![low]);
+        assert!((l.pane(low).unwrap().height - 1.0).abs() < 1e-6);
+        assert_eq!(l.columns.len(), 3, "the column stays while it holds a pane");
+        check(&l);
+        // The last of a column: the column goes, its width to the left.
+        let w = (l.columns[0].width, l.columns[1].width);
+        assert!(l.close(low));
+        assert_eq!(l.columns.len(), 2);
+        assert!((l.columns[0].width - (w.0 + w.1)).abs() < 1e-6);
+        check(&l);
+    }
+
+    #[test]
+    fn rows_are_whole_pixels_that_fill_the_column_above_the_minimum() {
+        let mut l = Layout::single(node("a"));
+        let b = l.split_down(1).unwrap();
+        l.split_down(b);
+        // Halving twice: a quarter of 780 is 195; of 400, 100, too low.
+        assert_eq!(row_px(780.0, &l.columns[0]), vec![390.0, 195.0, 195.0]);
+        assert_eq!(row_px(400.0, &l.columns[0]), vec![160.0, 120.0, 120.0]);
+        // Too low for three at the minimum: the same for each, whatever the shares.
+        assert_eq!(row_px(300.0, &l.columns[0]), vec![100.0, 100.0, 100.0]);
+        assert_eq!(row_px(359.0, &l.columns[0]), vec![120.0, 120.0, 119.0]);
+        for h in [0.0, 1.0, 359.5, 900.0, 1079.9] {
+            let px = row_px(h, &l.columns[0]);
+            assert_eq!(px.iter().sum::<f32>(), h.floor(), "{px:?}");
+            assert!(px.iter().all(|r| r.fract() == 0.0 && *r >= 0.0));
+        }
+        l.take_heights(0, &[160.0, 120.0, 120.0]);
+        assert_eq!(row_px(400.0, &l.columns[0]), vec![160.0, 120.0, 120.0], "taken back as drawn: no jump");
+        l.equal_rows(0);
+        assert_eq!(row_px(900.0, &l.columns[0]), vec![300.0, 300.0, 300.0]);
+        check(&l);
+    }
+
+    #[test]
+    fn every_pane_has_a_definite_place_and_the_places_tile_the_stage() {
+        let l = grid();
+        let rects = pane_rects(1920.0, 1000.0, &l);
+        assert_eq!(rects.len(), 9);
+        assert_eq!(rects.iter().map(|r| r.id).collect::<Vec<_>>(), l.panes().map(|p| p.id).collect::<Vec<_>>());
+        let area: f32 = rects.iter().map(|r| r.width * r.height).sum();
+        assert_eq!(area, 1920.0 * 1000.0, "no gap, no overlap");
+        for r in &rects {
+            assert!([r.left, r.top, r.width, r.height].iter().all(|v| v.fract() == 0.0));
+            assert_eq!(r.left, column_px(1920.0, &l)[..r.col].iter().sum::<f32>());
+        }
+        assert_eq!((rects[4].col, rects[4].row), (1, 1));
+        assert_eq!((rects[4].top, rects[4].height), (333.0, 333.0));
+        assert_eq!(rects[2].top + rects[2].height, 1000.0);
+    }
+
+    #[test]
+    fn there_is_room_below_only_for_a_pane_tall_enough_for_two() {
+        let mut l = Layout::single(node("a"));
+        assert!(l.room_for_row(1, 240.0));
+        assert!(!l.room_for_row(1, 239.0));
+        let b = l.split_down(1).unwrap();
+        assert!(l.room_for_row(1, 600.0) && !l.room_for_row(1, 400.0));
+        l.split_down(b);
+        assert!(!l.room_for_row(1, 4000.0), "three is the most");
+        assert!(!l.room_for_row(99, 4000.0));
+    }
+
+    #[test]
+    fn a_shift_click_goes_right_then_below_and_an_alt_click_below_then_right() {
+        let all = |_: PaneId| true;
+        let both = Room { right: true, below: true };
+        let mut l = Layout::single(node("a"));
+        assert_eq!(l.beside(1, Ask::Right, both, &[], all), Some(Placement::Right(1)));
+        assert_eq!(l.beside(1, Ask::Below, both, &[], all), Some(Placement::Below(1)));
+        assert_eq!(l.beside(1, Ask::Link, both, &[], all), Some(Placement::Right(1)));
+        let below_only = Room { right: false, below: true };
+        assert_eq!(l.beside(1, Ask::Right, below_only, &[], all), Some(Placement::Below(1)));
+        assert_eq!(l.beside(1, Ask::Link, below_only, &[], all), Some(Placement::Below(1)), "a link: right, else below");
+        assert_eq!(l.beside(1, Ask::Below, cols(true), &[], all), Some(Placement::Right(1)), "no room below: right");
+        // An empty pane is taken first, by an Alt-click too.
+        let e = l.split_right(1).unwrap();
+        assert_eq!(l.beside(1, Ask::Below, both, &[], all), Some(Placement::Here(e)));
+        assert_eq!(l.open(node("b"), Placement::Here(e)), Opened::Placed(e));
+        // A full column has no room below, whatever the page says.
+        let m = l.split_down(1).unwrap();
+        let n = l.split_down(m).unwrap();
+        for id in [m, n] {
+            l.open(node(&format!("x{id}")), Placement::Here(id));
+        }
+        assert_eq!(l.beside(1, Ask::Below, Room { right: false, below: true }, &[1, m, n, e], all), Some(Placement::Here(e)));
+        // Nine: the one the author was in longest ago.
+        let g = grid();
+        let ids: Vec<PaneId> = g.panes().map(|p| p.id).collect();
+        for ask in [Ask::Link, Ask::Right, Ask::Below] {
+            assert_eq!(g.beside(ids[0], ask, both, &ids, all), Some(Placement::Here(ids[8])));
+        }
+    }
+
+    #[test]
+    fn the_focus_moves_up_and_down_a_column_and_across_to_the_pane_level_with_it() {
+        let mut l = grid();
+        let ids: Vec<PaneId> = l.panes().map(|p| p.id).collect();
+        l.focus_pane(ids[0]);
+        assert!(!l.focus_move(Dir::Up, 900.0));
+        assert!(l.focus_move(Dir::Down, 900.0));
+        assert_eq!(l.focus, ids[1]);
+        assert!(l.focus_move(Dir::Down, 900.0));
+        assert!(!l.focus_move(Dir::Down, 900.0));
+        assert!(l.focus_move(Dir::Right, 900.0));
+        assert_eq!(l.focus, ids[5], "the bottom of the middle column");
+        // Level with the middle of the pane, not its index: the right column is one pane.
+        l.close(ids[6]);
+        l.close(ids[7]);
+        assert!(l.focus_move(Dir::Right, 900.0));
+        assert_eq!(l.focus, ids[8]);
+        assert!(l.focus_move(Dir::Left, 900.0));
+        assert_eq!(l.focus, ids[4], "the middle one is level with the middle of the whole column");
+        // Reading order, for one pane at a time.
+        l.focus_pane(ids[0]);
+        assert!(!l.focus_step(false));
+        assert!(l.focus_step(true));
+        assert_eq!(l.focus, ids[1]);
+        let last = l.panes().last().unwrap().id;
+        l.focus_pane(last);
+        assert!(!l.focus_step(true));
+    }
+
+    #[test]
+    fn a_column_too_low_for_its_panes_draws_each_the_same_and_none_at_nothing() {
+        // A repaired column ([0, 0, 1]), or rows dragged to the minimum, in a low window.
+        let mut l = grid();
+        for (r, h) in [0.0, 0.0, 1.0].into_iter().enumerate() {
+            l.columns[1].panes[r].height = h;
+        }
+        l.focus_pane(l.columns[1].panes[0].id);
+        for height in [359.0, 300.0, 200.0, 3.0] {
+            let rows = row_px(height, &l.columns[1]);
+            assert_eq!(rows.iter().sum::<f32>(), height, "{rows:?}");
+            assert!(rows.iter().all(|h| *h >= (height / 3.0).floor()), "{height}: {rows:?}");
+            let rects = pane_rects(1920.0, height, &l);
+            let focused = rects.iter().find(|r| r.id == l.focus).unwrap();
+            assert!(focused.height > 0.0, "the focused pane is seen at {height}px: {rects:?}");
+            assert!(rects.iter().all(|r| r.height > 0.0), "{rects:?}");
+        }
+        assert_eq!(row_px(300.0, &l.columns[1]), vec![100.0, 100.0, 100.0]);
+        // Tall enough again: the minimum, and the rest to the one with the share.
+        assert_eq!(row_px(360.0, &l.columns[1]), vec![120.0, 120.0, 120.0]);
+        assert_eq!(row_px(900.0, &l.columns[1]), vec![120.0, 120.0, 660.0]);
+    }
+
+    #[test]
+    fn across_columns_the_focus_goes_level_with_the_pane_as_drawn_and_on_a_line_to_the_upper() {
+        let mut l = Layout::single(node("a"));
+        let b = l.split_right(1).unwrap();
+        l.split_down(1).unwrap();
+        let d = l.split_down(b).unwrap();
+        let e = l.split_down(d).unwrap();
+        // Right: two shares of a tenth are drawn at the minimum, 120px each.
+        for (r, h) in [0.1, 0.1, 0.8].into_iter().enumerate() {
+            l.columns[1].panes[r].height = h;
+        }
+        check(&l);
+        // The middle of the top left pane is 225px down: in the second right pane as drawn
+        // (120..240), though by the shares (90..180) it would be the third.
+        l.focus_pane(1);
+        assert!(l.focus_move(Dir::Right, 900.0));
+        assert_eq!(l.focus, d);
+        l.focus_pane(1);
+        assert!(l.focus_move(Dir::Right, 0.0));
+        assert_eq!(l.focus, e, "no height known: by the shares");
+        // A middle on the line between two: the upper one.
+        let mut t = Layout::single(node("a"));
+        let r = t.split_right(1).unwrap();
+        let below = t.split_down(r).unwrap();
+        t.focus_pane(1);
+        assert!(t.focus_move(Dir::Right, 900.0));
+        assert_eq!(t.focus, r, "450px is the line between 0..450 and 450..900");
+        t.focus_pane(below);
+        assert!(t.focus_move(Dir::Left, 900.0));
+        assert_eq!(t.focus, 1);
+    }
+
+    #[test]
+    fn repair_keeps_the_rows_and_a_column_layout_stored_before_them_reads_as_it_was() {
+        // As P10c stored it: one pane a column, each `h` 1.
+        let p10c = r#"{"v":1,"focus":2,"source":1,"next":3,"columns":[{"w":0.5,"panes":[{"id":1,"h":1,"view":{"node":"a"}}]},{"w":0.5,"panes":[{"id":2,"h":1,"view":"timeline"}]}]}"#;
+        let Stored::Layout(mut l) = Layout::from_json(p10c) else { panic!("readable") };
+        assert!(l.repair(|_| None).is_empty());
+        check(&l);
+        assert_eq!(l.pane_count(), 2);
+        assert_eq!((l.focus, l.source), (2, Some(1)));
+        // Rows: kept in order through a write and a read; over three dropped from the end;
+        // heights that do not sum, or are no number, shared again.
+        let mut g = grid();
+        g.resize_row(1, 0, 0.6, 0.1);
+        let Stored::Layout(back) = Layout::from_json(&g.to_json()) else { panic!() };
+        assert_eq!(back, g);
+        let mut v: Value = serde_json::from_str(&g.to_json()).unwrap();
+        v["columns"][0]["panes"].as_array_mut().unwrap().push(json!({"id": 40, "h": 0.5, "view": {"node": "z"}}));
+        v["columns"][1]["panes"][0]["h"] = json!(-3);
+        v["columns"][1]["panes"][1]["h"] = json!("tall");
+        v["columns"][2]["panes"][0]["h"] = json!(5);
+        let Stored::Layout(mut r) = Layout::from_json(&v.to_string()) else { panic!() };
+        r.repair(|_| None);
+        check(&r);
+        assert_eq!(r.columns[0].panes.len(), 3);
+        assert_eq!(r.columns[0].panes[0].view, node("n1"));
+        assert!(r.pane(40).is_none(), "the fourth of a column is dropped");
+        assert_eq!(heights(&r, 1)[..2], [0.0, 0.0], "no height: none");
+        assert!((heights(&r, 1)[2] - 1.0).abs() < 1e-6);
+        // Drawn, a pane with no share is still the minimum high.
+        assert_eq!(row_px(900.0, &r.columns[1]), vec![120.0, 120.0, 660.0]);
+    }
+
     // ── §8.3's property test: no operation sequence ever places a view twice ──────
 
     /// A small seeded generator (xorshift64*): the sequences are reproducible from the
@@ -1310,7 +1732,7 @@ mod tests {
                             2 => Placement::Below(p),
                             _ => {
                                 let recent: Vec<PaneId> = (0..3).map(|_| any_pane(&l, &mut r)).collect();
-                                l.beside(p, r.below(2) == 0, r.below(2) == 0, &recent, |_| true).unwrap_or(Placement::Here(p))
+                                l.beside(p, [Ask::Link, Ask::Right, Ask::Below][r.below(3)], Room { right: r.below(2) == 0, below: r.below(2) == 0 }, &recent, |_| true).unwrap_or(Placement::Here(p))
                             }
                         };
                         let shown = before.find(&view);
@@ -1353,7 +1775,7 @@ mod tests {
                     }
                     9 => {
                         let dir = [Dir::Left, Dir::Right, Dir::Up, Dir::Down][r.below(4)];
-                        l.focus_move(dir);
+                        l.focus_move(dir, 900.0);
                         let c = r.below(3);
                         l.resize_column(c, r.below(100) as f32 / 100.0, 0.1);
                         l.resize_row(c, r.below(3), r.below(100) as f32 / 100.0, 0.1);

@@ -215,7 +215,7 @@ fn badge(state: BookState, store: AppStore, pane: PaneState) -> Option<Badge> {
                     View::Timeline => "The timeline".to_string(),
                     view => format!("{} {}", capital(field), stage::view_title(state, store, &view)),
                 };
-                Some(Badge { text: format!("{what} is open in the {place} column"), to: Some(other), add: None })
+                Some(Badge { text: format!("{what} is open in the {place}"), to: Some(other), add: None })
             }
             // Its tick is behind "excluded & cut", which is the author's to turn on.
             _ if follow == Follow::When

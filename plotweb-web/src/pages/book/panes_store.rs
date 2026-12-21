@@ -14,8 +14,10 @@
 //!   read, or one from a later format, is **set aside** under `….unread` (kept, never
 //!   overwritten) and a fresh one written;
 //! - a readable record this page does not show is **left as it is**, and nothing is written
-//!   over it this session: several panes with the switch off (they come back with it), and,
-//!   with it on, panes stacked in a column, which only a later build makes;
+//!   over it this session: several panes with the switch off (they come back with it);
+//!   with it on every readable record is the page's (columns since P10c, panes stacked in
+//!   them since P10d; a P10c build left a stacked record alone, so one written here survives
+//!   a downgrade);
 //! - otherwise the page's layout is written a moment after it changes
 //!   ([`save_soon`], 500ms) and when the page is hidden or left ([`save_now`]);
 //! - and every write first reads what is stored again ([`over`]): a record written since
@@ -53,8 +55,7 @@ pub(super) enum Loaded {
     /// Nothing stored, or a layout this page can show (repaired; its repairs listed): the
     /// page's to write.
     Ours(Option<Layout>, usize),
-    /// One this page does not show (several panes with the switch off; panes stacked, a
-    /// later build's): left alone.
+    /// One this page does not show (several panes with the switch off): left alone.
     Newer(Layout),
     /// Unreadable, or a later format: kept aside, a fresh record written.
     SetAside,
@@ -72,7 +73,7 @@ pub(super) fn decide(stored: Option<&str>, split: bool) -> Loaded {
             // Only the record's own shape is checked here (caps, ids, a view named twice):
             // what its views name is checked once it is put up (`stage::apply_wanted`).
             let repairs = layout.repair(|_| None).len();
-            let shown = if split { layout.columns.iter().all(|c| c.panes.len() == 1) } else { layout.pane_count() == 1 };
+            let shown = split || layout.pane_count() == 1;
             if !shown {
                 Loaded::Newer(layout)
             } else {
@@ -274,19 +275,18 @@ mod tests {
     }
 
     #[test]
-    fn a_later_builds_several_panes_are_left_alone() {
+    fn several_panes_are_left_alone_only_with_the_switch_off() {
         let mut layout = Layout::single(View::Manuscript(None));
         let first = layout.focus;
         assert!(matches!(layout.open(View::Timeline, Placement::Right(first)), crate::panes_model::Opened::Placed(_)));
         assert!(matches!(decide(Some(&layout.to_json()), false), Loaded::Newer(_)));
         // With the switch on they are the page's own, put up and written.
         assert_eq!(decide(Some(&layout.to_json()), true), Loaded::Ours(Some(layout.clone()), 0));
-        // Stacked ones are a later build's either way.
+        // Stacked ones too (P10d): left alone only with the switch off.
         let top = layout.focus;
         assert!(matches!(layout.open(View::Calendar, Placement::Below(top)), crate::panes_model::Opened::Placed(_)));
-        for split in [false, true] {
-            assert!(matches!(decide(Some(&layout.to_json()), split), Loaded::Newer(_)));
-        }
+        assert!(matches!(decide(Some(&layout.to_json()), false), Loaded::Newer(_)));
+        assert_eq!(decide(Some(&layout.to_json()), true), Loaded::Ours(Some(layout.clone()), 0));
     }
 
     #[test]

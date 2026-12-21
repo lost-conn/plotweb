@@ -15,7 +15,7 @@ export async function splitPanes(page: Page) {
   }, SWITCH);
 }
 
-/** Pane `n`, in reading order (0 is the leftmost). */
+/** Pane `n`, in reading order (0 is the leftmost; a column's panes top to bottom). */
 export function pane(page: Page, n: number): Locator {
   return page.locator(".pane").nth(n);
 }
@@ -53,8 +53,8 @@ export async function binderUp(page: Page) {
   await expect(bar).toBeVisible();
 }
 
-/** Click the binder row titled `title`, `held` with a key. */
-export async function clickRow(page: Page, title: string, held?: "Shift" | "Control") {
+/** Click the binder row titled `title`, `held` with a key (Alt: a pane below, P10d). */
+export async function clickRow(page: Page, title: string, held?: "Shift" | "Control" | "Alt") {
   await binderUp(page);
   await row(page, title).locator(".brow").click(held ? { modifiers: [held] } : {});
 }

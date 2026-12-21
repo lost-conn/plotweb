@@ -2883,7 +2883,8 @@ pub(super) const STAGE_CSS: &str = r#"
     pointer-events: none;
     z-index: 5;
 }
-.pane-slot + .pane-slot .pane { border-left: 1px solid var(--rinch-color-border); }
+.pane-slot.after-col .pane { border-left: 1px solid var(--rinch-color-border); }
+.pane-slot.below .pane { border-top: 1px solid var(--rinch-color-border); }
 .pane-body {
     flex: 1;
     min-height: 0;
@@ -3020,7 +3021,50 @@ pub(super) const STAGE_CSS: &str = r#"
     cursor: col-resize;
 }
 .pane-grip:hover, .pane-grip:focus-visible { background: var(--rinch-color-teal-6); opacity: .5; outline: none; }
+.pane-grip.is-row { bottom: auto; height: 6px; cursor: row-resize; }
 .pane-drag { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 400; cursor: col-resize; }
+.pane-drag.is-row { cursor: row-resize; }
+
+/* ── A short stacked pane folds (§4.2): its strip one 28px line, its toolbar only while it
+   is focused, its scene card the one line a phone shows; pressed, the card opens over the
+   page ── */
+.pane.is-short .pane-strip { height: 28px; padding-left: 10px; font-size: 12px; }
+.pane.is-short .ps-btn { width: 22px; height: 22px; }
+.pane.is-short .ps-btn svg { width: 14px; height: 14px; }
+.pane.is-short .pane-menu { top: 26px; }
+.pane.is-short.off .toolbar { display: none; }
+/* What is left of the editor's chrome, kept to one short line each: the prose needs the room.
+   The save line goes while another pane has the focus (the strip's dot still says it). */
+.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; }
+.pane.is-short .editor-title-input input { font-size: 14px; padding-top: 0; padding-bottom: 0; }
+.pane.is-short .editor-title-read { font-size: 14px; padding-top: 0; padding-bottom: 0; }
+.pane.is-short .toolbar { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: 34px; }
+.pane.is-short .editor-content { padding-top: 10px; padding-bottom: 10px; }
+.pane.is-short .editor-footer { padding: 0 24px 2px; }
+.pane.is-short.off .editor-footer { display: none; }
+.pane.is-short .scene-card { padding-top: 2px; padding-bottom: 2px; }
+.pane.is-short .scene-card > .sc-full { display: none; }
+.pane.is-short .sc-fold {
+    display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
+    font-size: 12.5px; cursor: pointer; min-height: 24px; white-space: nowrap;
+}
+.pane.is-short .sc-fold-part { overflow: hidden; text-overflow: ellipsis; }
+.pane.is-short .sc-fold-part em { font-style: normal; color: var(--rinch-color-placeholder); margin-right: 4px; }
+.pane.is-short .sc-fold-part + .sc-fold-part::before { content: "\b7"; margin-right: 8px; color: var(--rinch-color-placeholder); }
+.pane.is-short .sc-fold-empty { color: var(--rinch-color-placeholder); }
+.pane.is-short .sc-fold-more { margin-left: auto; color: var(--rinch-color-placeholder); font-size: 11px; }
+@media (min-width: 769px) {
+    .pane.is-short .sc-sheet-backdrop.is-open {
+        display: block !important; position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 250;
+    }
+    .pane.is-short .sc-sheet.is-open {
+        display: flex !important; flex-direction: column; position: fixed; z-index: 251;
+        top: 50%; left: 50%; transform: translate(-50%, -50%); width: 480px; max-width: calc(100vw - 32px);
+        max-height: 70vh; overflow-y: auto; background: var(--rinch-color-body);
+        border: 1px solid var(--rinch-color-border); border-radius: 10px; box-shadow: var(--pw-shadow-2);
+    }
+    .pane.is-short .sc-sheet .sc-full { padding: 10px 14px 16px; }
+}
 
 /* ── An empty pane ── */
 .pane-empty { flex: 1; overflow-y: auto; padding: 48px 24px; max-width: 420px; width: 100%; margin: 0 auto; box-sizing: border-box; }
