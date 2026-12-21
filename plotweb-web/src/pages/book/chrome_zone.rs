@@ -61,9 +61,32 @@ pub fn in_reveal_zone(x: f64, y: f64, viewport_w: f64) -> bool {
     left || top || right
 }
 
+/// How far below a stacked pane's top edge a pointer counts as reaching for that pane's
+/// strip and the editor's own header under it (P10d). A pane lower in a column has its
+/// strip in the middle of the window, which the top band never reaches.
+pub const PANE_TOP_ZONE_PX: f64 = 64.0;
+
+/// Is `(x, y)` within [`PANE_TOP_ZONE_PX`] under the top edge of one of `panes`, each
+/// `(left, top, width)` in viewport coordinates?
+pub fn at_a_pane_top(x: f64, y: f64, panes: impl IntoIterator<Item = (f64, f64, f64)>) -> bool {
+    panes
+        .into_iter()
+        .any(|(left, top, width)| x >= left && x <= left + width && y >= top && y <= top + PANE_TOP_ZONE_PX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_top_of_a_pane_lower_in_its_column_reveals() {
+        let panes = [(300.0, 0.0, 400.0), (300.0, 500.0, 400.0)];
+        assert!(at_a_pane_top(500.0, 520.0, panes));
+        assert!(at_a_pane_top(500.0, 500.0 + PANE_TOP_ZONE_PX, panes));
+        assert!(!at_a_pane_top(500.0, 501.0 + PANE_TOP_ZONE_PX, panes));
+        assert!(!at_a_pane_top(250.0, 520.0, panes), "not beside the pane");
+        assert!(!at_a_pane_top(500.0, 300.0, panes), "the prose of the pane above");
+    }
 
     const VW: f64 = 1440.0;
 

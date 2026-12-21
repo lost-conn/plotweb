@@ -116,7 +116,7 @@ fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore
             onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
             onkeydown: move |k: &rinch::prelude::KeyEventData| {
                 if k.key == "Enter" || k.is_space() {
-                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::held(k.shift || k.ctrl || k.meta));
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::keyed(k));
                     return true;
                 }
                 false

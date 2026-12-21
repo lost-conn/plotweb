@@ -754,7 +754,7 @@ fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, 
             onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::held(e.shift || e.ctrl || e.meta));
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::keyed(e));
                     return true;
                 }
                 false
@@ -1005,7 +1005,7 @@ fn ms_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, r: 
             onclick: move || super::super::binder::open_row(state, store, &a, crate::binder_model::Opens::Manuscript, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript, How::held(e.shift || e.ctrl || e.meta));
+                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript, How::keyed(e));
                     return true;
                 }
                 false

@@ -571,7 +571,7 @@ fn render_heading(__scope: &mut RenderScope, state: BookState, store: AppStore, 
             onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &key_id, opens, How::held(e.shift || e.ctrl || e.meta));
+                    super::super::binder::open_row(state, store, &key_id, opens, How::keyed(e));
                     return true;
                 }
                 false
@@ -614,7 +614,7 @@ fn render_tile(__scope: &mut RenderScope, state: BookState, store: AppStore, til
             onclick: move || super::super::binder::open_row(state, store, &id, opens, How::pressed()),
             onkeydown: move |e: &rinch::prelude::KeyEventData| {
                 if e.key == "Enter" || e.is_space() {
-                    super::super::binder::open_row(state, store, &key_id, opens, How::held(e.shift || e.ctrl || e.meta));
+                    super::super::binder::open_row(state, store, &key_id, opens, How::keyed(e));
                     return true;
                 }
                 false

@@ -37,9 +37,10 @@
 //! dev server holding real books, it does nothing.
 //!
 //! `page=real` (desktop, P10c): no grid of the harness's own. The same typist drives **the
-//! book page itself**, split into `n` columns (1 to 3), each on one of the book's scenes:
-//! the app is signed in, "Split panes" turned on for this run, a layout of those columns
-//! stored, and the project opened. It is the only check that sees what the real page's
+//! book page itself**, split into `n` panes, each on one of the book's scenes: `n` columns
+//! up to 3, and past that three columns of `n / 3` panes stacked (P10d: 9 is the 3×3 grid,
+//! read in columns, top to bottom); the app is signed in, "Split panes" turned on for this
+//! run, a layout of those panes stored, and the project opened. It is the only check that sees what the real page's
 //! columns cost the layout (doc §13's "desktop layout cost"): the grid above has its own.
 //!
 //! `tracks=px|fr`: how the grid's tracks are sized. `px` (the desktop's default) gives
@@ -303,15 +304,21 @@ mod real {
         });
     }
 
-    /// Store a layout of one scene a column, then open the project on it.
+    /// Store a layout of one scene a pane ([`super::real_grid`]), then open the project on it.
     fn open_columns(store: AppStore, cfg: Config, chapters: &[Chapter], started: f64) {
         let scenes: Vec<String> = cfg.panes.iter().filter_map(|&i| chapters.get(i)).map(|c| c.id.clone()).collect();
         let n = scenes.len().max(1);
+        let (cols, rows) = super::real_grid(n);
         let columns: Vec<serde_json::Value> = scenes
-            .iter()
+            .chunks(rows)
             .enumerate()
-            .map(|(i, id)| {
-                serde_json::json!({ "w": 1.0 / n as f64, "panes": [{ "id": i + 1, "h": 1, "view": { "node": id } }] })
+            .map(|(c, ids)| {
+                let panes: Vec<serde_json::Value> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(r, id)| serde_json::json!({ "id": c * rows + r + 1, "h": 1.0 / ids.len() as f64, "view": { "node": id } }))
+                    .collect();
+                serde_json::json!({ "w": 1.0 / cols as f64, "panes": panes })
             })
             .collect();
         let layout = serde_json::json!({ "v": 1, "focus": 1, "source": 1, "next": n + 1, "columns": columns });
@@ -351,6 +358,14 @@ mod real {
             log::error!("p10a: the page's columns never opened");
         }
     }
+}
+
+/// `page=real`'s grid for `n` panes: (columns, panes a column). A column each up to three,
+/// then three columns stacked: 9 is 3×3.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn real_grid(n: usize) -> (usize, usize) {
+    let cols = n.clamp(1, 3);
+    (cols, n.div_ceil(cols).max(1))
 }
 
 /// The harness page (inside the app's theme, in place of the app shell).
@@ -877,11 +892,18 @@ mod native {
         let n = cfg.panes.len();
         let cols = n.clamp(1, 3);
         if cfg.real {
-            // Past the binder, or the rail that takes its place; down past the strip, the
-            // title, the toolbar and the scene card, into the prose.
-            let aside = if n >= 3 { 44.0 } else { 276.0 };
+            // Past the binder, or the rail that takes its place; into the prose, past the strip,
+            // the title, the toolbar and the scene card (in a pane a third of the window
+            // high, P10d's 3×3, they take most of it).
+            // Panes are read in columns, top to bottom.
+            let (cols, rows) = super::real_grid(n);
+            let aside = if cols >= 3 { 44.0 } else { 276.0 };
             let w = (cfg.width - aside) / cols as f32;
-            return (aside + k as f32 * w + w / 2.0, cfg.height * 0.6);
+            let h = cfg.height / rows as f32;
+            let (c, r) = ((k / rows) as f32, (k % rows) as f32);
+            // One pane a column: well into it. Stacked: low, above the save line.
+            let down = if rows > 1 { h - 70.0 } else { h * 0.6 };
+            return (aside + c * w + w / 2.0, r * h + down);
         }
         let rows = n.div_ceil(3).max(1);
         let (w, h) = (cfg.width / cols as f32, cfg.height / rows as f32);

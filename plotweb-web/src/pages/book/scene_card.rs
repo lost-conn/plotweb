@@ -1288,12 +1288,13 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             }
         }
         div {
-            class: "sc-sheet-backdrop",
+            // `is-open`: what a short stacked pane draws it over the page by (P10d).
+            class: {move || if state.card.sheet.get() && card().is_some() { "sc-sheet-backdrop is-open" } else { "sc-sheet-backdrop" }},
             style: {move || if state.card.sheet.get() && card().is_some() { "" } else { "display:none;" }},
             onclick: move || close_sheet(),
         }
         div {
-            class: "sc-sheet",
+            class: {move || if state.card.sheet.get() && card().is_some() { "sc-sheet is-open" } else { "sc-sheet" }},
             id: "scene-card-sheet",
             role: "dialog",
             aria-modal: "true",

@@ -597,7 +597,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
             else {
                 return;
             };
-            if chrome_zone::in_reveal_zone(event.client_x() as f64, event.client_y() as f64, viewport_w) {
+            let (x, y) = (event.client_x() as f64, event.client_y() as f64);
+            if chrome_zone::in_reveal_zone(x, y, viewport_w) || stage::reaching_for_a_strip(state, x, y) {
                 stop_writing();
             }
         }) as Box<dyn FnMut(_)>);
@@ -626,7 +627,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         hide.forget();
     }
 
-    // Ctrl+Alt+Left and Right: the next pane over (§5.3). On both targets through rinch's
+    // Ctrl+Alt+Left, Right, Up and Down: the next pane over (§5.3). On both targets through rinch's
     // own listener, which is asked before the focused editor: its Alt+Left and Ctrl+Left
     // take the key, and the page's `window` listener above never hears it.
     rinch_core::on_app_key(move |e| {
@@ -1053,7 +1054,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             ctx.mouse_x as f64,
                             ctx.mouse_y as f64,
                             ctx.viewport_width as f64,
-                        ) {
+                        ) || stage::reaching_for_a_strip(state, ctx.mouse_x as f64, ctx.mouse_y as f64)
+                        {
                             stop_writing();
                         }
                     }
@@ -1332,11 +1334,13 @@ fn render_rail(
     }
 }
 
-/// The arrow of Ctrl+Alt+Left or Right, for [`stage::focus_move`].
+/// The arrow of Ctrl+Alt+Left, Right, Up or Down, for [`stage::focus_move`].
 fn pane_dir(key: &str) -> Option<crate::panes_model::Dir> {
     match key {
         "ArrowLeft" => Some(crate::panes_model::Dir::Left),
         "ArrowRight" => Some(crate::panes_model::Dir::Right),
+        "ArrowUp" => Some(crate::panes_model::Dir::Up),
+        "ArrowDown" => Some(crate::panes_model::Dir::Down),
         _ => None,
     }
 }

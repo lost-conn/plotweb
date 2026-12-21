@@ -746,7 +746,7 @@ pub fn settings_page() -> NodeHandle {
                         }
                         Switch {
                             label: "Split panes",
-                            description: "Show up to three panes side by side in a project: the scene you are writing beside its notes, the timeline or another scene. Shift-click something to open it in a new pane.",
+                            description: "Show up to three columns of panes, up to three high, in a project: the scene you are writing beside its notes, the timeline or another scene. Shift-click something to open it in a new pane beside, Alt-click to open it below.",
                             checked_fn: move || store.split_panes.get(),
                             onchange: move || {
                                 let next = !store.split_panes.get();
