@@ -17,6 +17,7 @@ use crate::store::{AppStore, Route};
 mod binder;
 mod calendar_form;
 mod chrome_zone;
+mod composing;
 mod css;
 mod feedback;
 mod flush;
@@ -550,27 +551,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
 
-        // Every editor of the page types through one hidden field of the engine's, which
-        // keeps the browser's focus when the author presses from one editor into another. A
-        // word still being composed (an input method's) would go over with it, into the other
-        // pane's document, or leave that editor deaf to the keys. So it ends where it was
-        // written, before the press is anything else's.
-        if state.split {
-            let composing = std::rc::Rc::new(std::cell::Cell::new(false));
-            let watch = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
-                bail_if_stale!();
-                match event.type_().as_str() {
-                    "compositionstart" => composing.set(true),
-                    "compositionend" => composing.set(false),
-                    _ if composing.get() => stage::end_composition(state, &event),
-                    _ => {}
-                }
-            }) as Box<dyn FnMut(_)>);
-            for name in ["compositionstart", "compositionend", "pointerdown"] {
-                window.add_event_listener_with_callback_and_bool(name, watch.as_ref().unchecked_ref(), true).ok();
-            }
-            watch.forget();
+        // A word being composed is written where it was begun, before a press is anything
+        // else's.
+        composing::watch(state);
 
+        if state.split {
             // A phone's keyboard on the screen (P10f, §6.3): the visual viewport is much
             // shorter than the window. The stops' switcher is put away while it is up, and
             // the chrome comes back when it goes down (the author has stopped typing).
