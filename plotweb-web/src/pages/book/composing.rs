@@ -17,8 +17,10 @@
 //! and before a pane is written out ([`end_in`], from `flush`): the word is then an edit
 //! like any other, in the document it was written in.
 //!
-//! Web only. On the desktop the engine owns the composition and shows no way to end one
-//! with its text kept.
+//! On the desktop the engine does the first of these itself: a press, the keyboard leaving
+//! the editor or the window, and the window's close button all write the word where it was
+//! begun before the page hears of them. The second is the page's on both platforms: a pane
+//! that changes for any other reason (a shortcut, a layout) ends it here.
 
 use std::cell::Cell;
 
@@ -77,12 +79,22 @@ pub(super) fn end_in(pane: PaneState) {
 }
 
 fn end(pane: PaneState, keep_keyboard: bool) {
+    // Only the web: nothing on the desktop tells the page of a composition.
+    if cfg!(not(target_arch = "wasm32")) {
+        pane.handle.get().finish_composition();
+        return;
+    }
     if !COMPOSING.with(|c| c.get()) || !engine_has_keyboard() {
         return;
     }
     // The browser ends a composition when its field loses the focus, and the engine lets
     // go only of the editor it is typing for: for any other pane's this does nothing.
     let handle = pane.handle.get();
+    if keep_keyboard && handle.finish_composition() {
+        COMPOSING.with(|c| c.set(false));
+        return;
+    }
+    // To another pane, or a composition with no text yet, which the engine does not count.
     handle.blur();
     if engine_has_keyboard() {
         return;
