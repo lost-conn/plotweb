@@ -601,17 +601,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
         }
 
-        // Pointer move — brings the chrome back, but only when it's a reach for
-        // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the
-        // left edge (the sidebar), a band across the top (topbar/toolbar/"Notes
-        // here"), a strip down the right edge (the feedback rail). A move that
-        // stays over the prose — which is most of them, while reading back what
-        // was just typed, or on the way to a line — is a no-op. Only acts
-        // while collapsed (the `editor_writing.get()` check), so a mousemove
-        // while the chrome is already showing is a no-op rather than a signal
-        // write on every pixel of cursor travel. A layout shift from the
-        // collapse itself never fires this — `mousemove` only follows real
-        // pointer motion.
         // A tap's `mousemove` does not say it was a finger's; the pointer event before it does.
         let finger_last = std::rc::Rc::new(std::cell::Cell::new(false));
         let kind = wasm_bindgen::closure::Closure::wrap(Box::new({
@@ -626,6 +615,18 @@ pub fn book_page(book_id: String) -> NodeHandle {
             window.add_event_listener_with_callback_and_bool(name, kind.as_ref().unchecked_ref(), true).ok();
         }
         kind.forget();
+
+        // Pointer move — brings the chrome back, but only when it's a reach for
+        // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the
+        // left edge (the sidebar), a band across the top (topbar/toolbar/"Notes
+        // here"), a strip down the right edge (the feedback rail). A move that
+        // stays over the prose — which is most of them, while reading back what
+        // was just typed, or on the way to a line — is a no-op. Only acts
+        // while collapsed (the `editor_writing.get()` check), so a mousemove
+        // while the chrome is already showing is a no-op rather than a signal
+        // write on every pixel of cursor travel. A layout shift from the
+        // collapse itself never fires this — `mousemove` only follows real
+        // pointer motion.
         let mousemove = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
             bail_if_stale!();
             // A handle drag whose release was never heard (let go outside the window):

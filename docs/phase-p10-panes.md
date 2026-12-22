@@ -2142,6 +2142,10 @@ panes, the row handles, Split down, Alt-click (`How::Below`) and the short pane
    `stage::reaching_for_a_strip`, web and desktop). Found on the desktop by hand. The
    stage's place is measured at the move on the web (`getBoundingClientRect`, as it can
    move without changing size), and taken from the last layout pass on the desktop.
+   Since the small-fixes PR after P10f, a pointer over a lone pane's text is not reaching:
+   there the chrome takes its room back and moved the line from under a press. It counts
+   again pushed past the window's edge (`chrome_zone::is_reaching`). Panes side by side,
+   whose chrome fades in place, and a finger's tap are as before.
 9. **Old records load as they were**: the format stays `v1` (it always had `h`), a P10c
    record of single-pane columns reads unchanged, and a stacked one is now the page's (P10c
    left it alone, so a downgrade to P10c leaves this build's record untouched).
