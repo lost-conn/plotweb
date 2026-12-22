@@ -245,6 +245,71 @@ test("author reply: Enter sends, Shift+Enter inserts a newline", async ({ page }
   await expect(item.locator(".feedback-reply-input textarea")).toHaveValue("");
 });
 
+test("two readers of one manuscript: each hears only their own comments live, the author both", async ({
+  page,
+  browser,
+}) => {
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Two Readers Novel");
+  await importChapters(page, bookId, [{ title: "Chapter One", paragraphs: [PROSE] }]);
+  const tokens = { Mara: await createBetaLink(page, bookId, "Mara"), Jon: await createBetaLink(page, bookId, "Jon") };
+  const view = (await (await page.request.get(`/api/beta/${tokens.Mara}`)).json()) as {
+    chapters: Array<{ id: string }>;
+  };
+  const post = async (who: "Mara" | "Jon", quote: string, comment: string) => {
+    const r = await page.request.post(`/api/beta/${tokens[who]}/feedback`, {
+      data: { chapter_id: view.chapters[0].id, selected_text: quote, context_block: PROSE, comment },
+    });
+    expect(r.status()).toBe(201);
+    return ((await r.json()) as { id: string }).id;
+  };
+
+  /** Open `path` in `p` and collect what its feedback socket is sent, once it is open. */
+  const listen = async (p: Page, path: string) => {
+    const frames: string[] = [];
+    const open = p.waitForEvent("websocket", (ws) => ws.url().includes("/feedback/ws"));
+    await p.goto(path);
+    (await open).on("framereceived", (f) => frames.push(String(f.payload)));
+    return frames;
+  };
+  const contexts = [await browser.newContext(), await browser.newContext()];
+  try {
+    const [mara, jon] = [await contexts[0].newPage(), await contexts[1].newPage()];
+    const heard = {
+      author: await listen(page, `/project/${bookId}`),
+      mara: await listen(mara, `/read/${tokens.Mara}`),
+      jon: await listen(jon, `/read/${tokens.Jon}`),
+    };
+    for (const reader of [mara, jon]) {
+      await reader.locator(".reader-topbar .rinch-action-icon").first().click();
+      await reader.locator(".reader-chapter-item", { hasText: "Chapter One" }).click();
+      await expect(reader.locator("#reader-content")).toContainText(TARGET_PHRASE);
+    }
+
+    // Mara's comment and the author's answer, then Jon's: once Jon has heard his own,
+    // anything of Mara's sent to him would have arrived before it.
+    const id = await post("Mara", TARGET_PHRASE, "Only for the author.");
+    const answer = await page.request.post(`/api/books/${bookId}/feedback/${id}/replies`, {
+      data: { content: "Between us." },
+    });
+    expect(answer.ok()).toBeTruthy();
+    await post("Jon", "single word", "Mine.");
+
+    await expect.poll(() => heard.jon.join()).toContain("Mine.");
+    await expect.poll(() => heard.mara.join()).toContain("Between us.");
+    await expect.poll(() => heard.author.join()).toContain("Mine.");
+    expect(heard.author.join()).toContain("Only for the author.");
+    expect(heard.jon.join()).not.toMatch(/Mara|Only for the author|Between us/);
+    expect(heard.mara.join()).not.toMatch(/Jon|Mine\./);
+
+    // On the page: a mark under each reader's own quote only.
+    await expect(jon.locator("mark.rd-mark")).toHaveText(["single word"]);
+    await expect(mara.locator("mark.rd-mark")).toHaveText([TARGET_PHRASE]);
+  } finally {
+    for (const c of contexts) await c.close();
+  }
+});
+
 /** One MCP `tools/call` from inside the page, with only the bearer token (no cookie). */
 async function mcpCall(page: Page, token: string, name: string, args: Record<string, unknown>) {
   return page.evaluate(
