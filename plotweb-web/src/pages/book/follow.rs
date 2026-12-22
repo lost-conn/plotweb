@@ -210,7 +210,7 @@ fn badge(state: BookState, store: AppStore, pane: PaneState) -> Option<Badge> {
         Target::Gone(name) => plain(format!("{field} of {scene}: {name}")),
         Target::View(view) => match state.layout.with(|l| l.find(&view)) {
             Some(other) if other != pane.id => {
-                let place = state.layout.with(|l| stage::place_name(l, other));
+                let place = state.layout.with(|l| stage::place_name(l, other, stage::drawn(state)));
                 let what = match view {
                     View::Timeline => "The timeline".to_string(),
                     view => format!("{} {}", capital(field), stage::view_title(state, store, &view)),

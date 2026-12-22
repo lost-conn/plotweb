@@ -27,12 +27,32 @@ use super::state::{BookState, PaneState};
 thread_local! {
     /// A composition is under way, in an editor or any other field.
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
+    /// The page is taking the keyboard from an editor ([`letting_go`]).
+    static LETTING_GO: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, which takes the keyboard from an editor. A word left half composed is written as
+/// it goes: an edit, saved like any other, but not the author writing on. They have pressed
+/// something outside the pane, or gone to another, and neither the chrome nor the pane in front may
+/// change under that ([`let_go`]).
+pub(super) fn letting_go(f: impl FnOnce()) {
+    let before = LETTING_GO.with(|l| l.replace(true));
+    f();
+    LETTING_GO.with(|l| l.set(before));
+}
+
+/// Whether the edit being heard is the end of a word the page itself ended.
+pub(super) fn let_go() -> bool {
+    LETTING_GO.with(|l| l.get())
 }
 
 /// Follow the page's compositions, and end one before a press does anything else. On the
 /// window's capture phase: the engine listens on the document, so it hears the press after.
 pub(super) fn watch(state: BookState) {
     use wasm_bindgen::JsCast;
+    // The last page's listener stopped hearing as that page closed: a composition that ended
+    // with it, or after it, would still count as under way here.
+    COMPOSING.with(|c| c.set(false));
     let Some(window) = crate::platform::window() else { return };
     let watch = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
         // Never taken off the window, so it outlives this page (see `book_page`).
@@ -65,15 +85,21 @@ fn pressed(state: BookState, press: &web_sys::Event) {
         .and_then(|el| el.closest("[data-pane]").ok().flatten())
         .and_then(|el| el.get_attribute("data-pane"));
     for pane in state.all_panes() {
-        let elsewhere = pressed.as_ref().is_some_and(|id| *id != pane.id.to_string());
-        end(pane, !elsewhere);
+        let here = pressed.as_ref().is_some_and(|id| *id == pane.id.to_string());
+        let word = || end(pane, here || pressed.is_none());
+        // In the word's own pane the author writes on; anywhere else they have left it.
+        if here {
+            word();
+        } else {
+            letting_go(word);
+        }
     }
 }
 
 /// End the composition under way in `pane`'s editor, if there is one: its word is written
 /// into the document the editor holds now. Another pane's, or another field's, goes on.
 pub(super) fn end_in(pane: PaneState) {
-    end(pane, true);
+    letting_go(|| end(pane, true));
 }
 
 fn end(pane: PaneState, keep_keyboard: bool) {
@@ -99,4 +125,17 @@ fn engine_has_keyboard() -> bool {
     crate::platform::document()
         .and_then(|d| d.active_element())
         .is_some_and(|el| el.has_attribute("data-pm-capture"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_does_not_start_with_the_last_ones_composition() {
+        // Left behind by a page closed with a word half composed in its title field.
+        COMPOSING.with(|c| c.set(true));
+        watch(BookState::make("composing-tests", 0, true));
+        assert!(!COMPOSING.with(|c| c.get()));
+    }
 }

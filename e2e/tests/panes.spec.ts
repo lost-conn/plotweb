@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { login, logout, noteRow, openSettings, serverNotes, unsentLabels } from "./helpers";
+import { createBook, importChapters, login, logout, noteRow, openSettings, registerNewUser, serverNotes, unsentLabels } from "./helpers";
 import { chrome, menu, row } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
 import {
@@ -58,6 +58,22 @@ test("the switch: off the page is as it was, on it opens one pane with no strip"
   await page.goto(`/project/${bookId}`);
   await paneCount(page, 1);
   await expect(page.locator(".pane-strip")).toHaveCount(0);
+});
+
+test("never set on this device, the switch is on (P10f)", async ({ page }) => {
+  // No `splitPanes`: nothing stored for the switch.
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Default on");
+  await importChapters(page, bookId, [{ title: "Harbour", paragraphs: ["Harbour text."] }]);
+  await page.goto(`/project/${bookId}`);
+  expect(await page.evaluate((k) => localStorage.getItem(k), SWITCH)).toBeNull();
+  await clickRow(page, "Harbour");
+  await paneCount(page, 1);
+  await expect(page.locator(".pane-stage")).toHaveCount(1);
+  await expect(page.locator(".pane .editor-content[data-surface]")).toContainText("Harbour text.");
+  // And the panes' own keys: a split.
+  await page.keyboard.press("Control+Alt+Shift+ArrowRight");
+  await paneCount(page, 2);
 });
 
 test("split, open beside, close, and the same thing never twice", async ({ page }) => {
@@ -409,20 +425,24 @@ test("too narrow for the columns: one pane at a time, every one within reach, no
   await clickRow(page, "Cliff", "Shift");
   for (const n of [0, 1, 2]) await ready(page, n);
   await typeIn(page, 0, " Before.");
-  for (const width of [900, 390]) {
+  // As tabs (P10f, §6.2), then as a phone's stops (§6.3): every pane one press away.
+  for (const [width, strip] of [
+    [900, "#pane-tabs"],
+    [390, "#pane-stops"],
+  ] as const) {
     await page.setViewportSize({ width, height: 800 });
     await expect(page.locator(".pane:visible")).toHaveCount(1);
     await expect(pane(page, 0)).toBeVisible();
     await chrome(page);
-    const steps = pane(page, 0).locator(".pane-steps");
-    await expect(steps).toContainText("1 of 3");
-    await steps.locator(".ps-btn").last().click();
+    const tabs = page.locator(`${strip} [role=tab]`);
+    await expect(tabs).toHaveCount(3);
+    await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
+    await tabs.nth(1).click();
     await expect(pane(page, 1)).toBeVisible();
     await expect(pane(page, 1)).toContainText("Ines");
-    await pane(page, 1).locator(".pane-steps .ps-btn").last().click();
+    await tabs.nth(2).click();
     await expect(editorOf(page, 2)).toContainText("Cliff text.");
-    await pane(page, 2).locator(".pane-steps .ps-btn").first().click();
-    await pane(page, 1).locator(".pane-steps .ps-btn").first().click();
+    await tabs.nth(0).click();
     await typeIn(page, 0, ` At ${width}.`);
     await chrome(page);
   }

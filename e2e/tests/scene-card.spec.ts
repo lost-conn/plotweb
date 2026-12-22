@@ -1,6 +1,7 @@
 import { test, expect, Browser, Page } from "@playwright/test";
 import { createBook, createNote, importChapters, openChapter, registerNewUser, renameNote, seedLongChapter } from "./helpers";
 import { binderBook, menu, row } from "./binder-helpers";
+import { onePane } from "./panes-helpers";
 
 /**
  * Phase P, P8b: the scene card in the manuscript editor (`docs/phase-p8-scene-card.md`
@@ -14,7 +15,7 @@ const BOOK = [
 ];
 
 function card(page: Page) {
-  return page.locator("#scene-card");
+  return page.locator(".scene-card");
 }
 
 function chip(page: Page, field: string) {
@@ -22,7 +23,7 @@ function chip(page: Page, field: string) {
 }
 
 function picker(page: Page) {
-  return page.locator("#scene-card-picker");
+  return page.locator(".sc-picker");
 }
 
 /** Open the empty `field`'s picker from its "+" chip (for the cast, "+ With"), then
@@ -215,6 +216,8 @@ test("the agent can read a card and cannot write one", async ({ page }) => {
 
 test("a POV chip opens its note, and Back returns to the scene at the same place", async ({ page }) => {
   test.setTimeout(180_000);
+  // The one-pane page's Back (with split panes on, the chip opens the note beside: panes-once.spec.ts).
+  await onePane(page);
   const bookId = await binderBook(page, "Long Road", []);
   await seedLongChapter(page, bookId, "The Long Chapter", 80);
   await page.goto(`/project/${bookId}`);
@@ -252,7 +255,7 @@ test("a trashed POV note shows in the trash, and Restore brings it back", async 
   // Its value opens nothing; its ▾ offers Restore.
   await chip(page, "pov").locator(".sc-edit").click();
   await expect(picker(page).locator(".sc-picker-gone")).toContainText("is in the trash");
-  await picker(page).locator("#scene-card-restore").click();
+  await picker(page).locator(".sc-restore").click();
   await expect(picker(page)).toBeHidden();
   await expect(chip(page, "pov")).not.toContainText("in the trash");
   await expect(chip(page, "pov")).toContainText("Ines Varga");
@@ -413,7 +416,7 @@ test("the card works from the keyboard; Escape puts the synopsis back", async ({
   await expect(picker(page)).toBeVisible();
   await expect(picker(page).locator(".sc-opt").first()).toBeFocused();
   await expect(picker(page)).toHaveAttribute("data-trap-focus");
-  await tabStaysIn(page, "#scene-card-picker");
+  await tabStaysIn(page, ".sc-picker");
   await page.keyboard.press("Escape");
   await expect(picker(page)).toBeHidden();
   await expect(picker(page)).not.toHaveAttribute("data-trap-focus");

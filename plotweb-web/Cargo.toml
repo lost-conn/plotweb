@@ -1,6 +1,6 @@
 [package]
 name = "plotweb-web"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -78,6 +78,7 @@ web-sys = { version = "0.3", features = [
     "File", "FileList", "FileReader", "Blob", "FormData", "Url", "HtmlAnchorElement",
     "ClipboardEvent", "DataTransfer", "DragEvent",
     "Storage", # localStorage for the Automerge persistence spike
+    "VisualViewport", # a phone's keyboard on the screen (P10f: the stops' switcher)
 ] }
 
 serde = { version = "1", features = ["derive"] }

@@ -29,7 +29,7 @@ async function text(page: Page, bookId: string, ms: string): Promise<string> {
 }
 
 const sheet = (page: Page) => page.locator(".pw-sheet-body:visible");
-const chip = (page: Page, field: string) => page.locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+const chip = (page: Page, field: string) => page.locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
 const tick = (page: Page, title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
 /** Every binder row titled `title`, in binder order. */
 const rows = (page: Page, title: string) =>
@@ -54,11 +54,11 @@ test("a draft is a copy: edit it and the original stays; Ines Varga appears in b
   await createNote(page, "Ines Varga");
   await openDawn(page);
   await chip(page, "pov").locator(".sc-add").click();
-  await page.locator("#scene-card-picker .sc-opt", { hasText: "Ines Varga" }).first().click();
+  await page.locator(".sc-picker .sc-opt", { hasText: "Ines Varga" }).first().click();
   await expect(chip(page, "pov").filter({ hasText: "Ines Varga" })).toBeVisible();
   await chip(page, "when").locator(".sc-add").click();
-  await page.locator("#scene-card-picker .sc-when input").fill("1206");
-  await page.locator("#scene-card-picker .sc-when input").press("Enter");
+  await page.locator(".sc-picker .sc-when input").fill("1206");
+  await page.locator(".sc-picker .sc-when input").press("Enter");
   await expect(chip(page, "when")).toContainText("1206");
   const primary = (await manuscripts(page, bookId))[0].id;
 

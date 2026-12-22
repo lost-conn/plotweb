@@ -7,12 +7,20 @@ import { chrome, row } from "./binder-helpers";
 /** The per-device "Split panes" switch (`plotweb-web/src/panes_settings.rs`). */
 export const SWITCH = "panes/v1/split";
 
-/** Turn split panes on for this browser, before the app reads the switch. Left alone once
- * the page has one, so a spec can turn it off. */
+/** Turn split panes on for this browser, before the app reads the switch (on by default
+ * since P10f: this says so, for a device that has never been told). Left alone once the
+ * page has one, so a spec can turn it off. */
 export async function splitPanes(page: Page) {
   await page.addInitScript((key) => {
     if (localStorage.getItem(key) === null) localStorage.setItem(key, "1");
   }, SWITCH);
+}
+
+/** Turn split panes off for this browser (on by default since P10f), for a spec of the page
+ * as it is with the switch off: one pane, whose Back returns from a scene opened from a note
+ * or the timeline to where it was opened from. */
+export async function onePane(page: Page) {
+  await page.addInitScript((key) => localStorage.setItem(key, "0"), SWITCH);
 }
 
 /** Pane `n`, in reading order (0 is the leftmost; a column's panes top to bottom). */
@@ -138,9 +146,9 @@ export async function panesProject(page: Page, name: string, opts: { width?: num
 /** Give the scene in pane `n` this POV (or setting), through its card. */
 export async function setPov(page: Page, n: number, note: string, field: "pov" | "setting" = "pov") {
   await chrome(page);
-  const chip = pane(page, n).locator(`#scene-card .sc-full .sc-chip[data-field=${field}]`);
+  const chip = pane(page, n).locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
   await chip.locator(".sc-add").click();
-  const picker = pane(page, n).locator("#scene-card-picker");
+  const picker = pane(page, n).locator(".sc-picker");
   await expect(picker).toBeVisible();
   await picker.locator(".sc-opt", { hasText: note }).first().click();
   await expect(picker).toBeHidden();
@@ -150,12 +158,12 @@ export async function setPov(page: Page, n: number, note: string, field: "pov" |
 /** Date the scene in pane `n` through its card. */
 export async function setWhen(page: Page, n: number, when: string) {
   await chrome(page);
-  const chip = pane(page, n).locator("#scene-card .sc-full .sc-chip[data-field=when]");
+  const chip = pane(page, n).locator(".scene-card .sc-full .sc-chip[data-field=when]");
   await chip.locator(".sc-add").click();
-  const input = pane(page, n).locator("#scene-card-picker .sc-when input");
+  const input = pane(page, n).locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(pane(page, n).locator("#scene-card-picker")).toBeHidden();
+  await expect(pane(page, n).locator(".sc-picker")).toBeHidden();
   await expect(chip).toContainText(when);
 }
 

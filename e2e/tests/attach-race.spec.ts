@@ -352,16 +352,21 @@ test("nothing is typed into what a scene's fetched text is about to replace", as
       await new Promise<void>((go) => held.push(go));
       await route.continue();
     });
-  // The page's first scene: an empty editor with nothing behind it. Then over another scene.
+  // The page's first scene: an empty editor with nothing behind it, opened by the page's
+  // stored layout as it loads (split panes are on by default since P10f, and the layout
+  // left with Harbour in its pane). Then over another scene, opened by its row.
   for (const before of ["nothing", "Cliff"]) {
-    await page.reload();
-    if (before === "Cliff") {
+    if (before === "nothing") {
+      await hold();
+      await page.reload();
+    } else {
+      await page.reload();
       await openChapter(page, "Cliff");
       await expect(editor(page)).toContainText("Cliff text.");
       await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+      await hold();
+      await openChapter(page, "Harbour");
     }
-    await hold();
-    await openChapter(page, "Harbour");
     await expect.poll(() => held.length).toBe(1);
     await editor(page).locator("[data-pm-editor]").click();
     await page.keyboard.type("Typed early.");

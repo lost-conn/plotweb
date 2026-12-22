@@ -265,8 +265,8 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
   // The strip: one 28px line.
   expect(Math.round((await cliff.locator(".pane-strip").boundingBox())!.height)).toBe(28);
   // The card: its one line, which says what the card holds; the full card is not drawn.
-  await expect(cliff.locator("#scene-card .sc-full")).toBeHidden();
-  const fold = cliff.locator("#scene-card-fold");
+  await expect(cliff.locator(".scene-card .sc-full")).toBeHidden();
+  const fold = cliff.locator(".sc-fold");
   await expect(fold).toBeVisible();
   await expect(fold).toContainText("Ines");
   // Not focused: no toolbar, not even its room (a pane beside keeps that). Focused: its toolbar.
@@ -281,7 +281,7 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
 
   // Pressed, the card opens over the page, and closes again.
   await fold.click();
-  const sheet = cliff.locator("#scene-card-sheet");
+  const sheet = cliff.locator(".sc-sheet");
   await expect(sheet).toBeVisible();
   await expect(sheet.locator(".sc-chip[data-field=pov]")).toContainText("Ines");
   await sheet.locator(".sc-picker-x").click();
@@ -298,7 +298,7 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
   await page.setViewportSize({ width: 1440, height: 1300 });
   await expect(cliff).not.toHaveClass(/\bis-short\b/);
   await expect(sheet).not.toHaveClass(/\bis-open\b/);
-  await expect(cliff.locator("#scene-card .sc-full .sc-syn")).toHaveText("Two stones missing.");
+  await expect(cliff.locator(".scene-card .sc-full .sc-syn")).toHaveText("Two stones missing.");
   await page.setViewportSize({ width: 1440, height: 760 });
   await expect(cliff).toHaveClass(/\bis-short\b/);
   await expect(sheet).not.toHaveClass(/\bis-open\b/);
@@ -309,7 +309,7 @@ test("a short pane folds: its card one line, its toolbar only while focused, its
   await closePane(page, 1);
   await paneCount(page, 2);
   await expect(cliff).not.toHaveClass(/\bis-short\b/);
-  await expect(cliff.locator("#scene-card .sc-full")).toBeVisible();
+  await expect(cliff.locator(".scene-card .sc-full")).toBeVisible();
   await expect(fold).toBeHidden();
   expect(Math.round((await cliff.locator(".pane-strip").boundingBox())!.height)).toBe(38);
   await expect(editorOf(page, 0)).toContainText("Folded.");

@@ -191,6 +191,14 @@ pub(super) struct BookState {
     pub pane_menu: Signal<Option<crate::panes_model::PaneId>>,
     /// The layout presets are open (§5.4).
     pub presets_open: Signal<bool>,
+    /// A phone's keyboard on the screen is up (web: the visual viewport is much shorter
+    /// than the window): the stops' switcher is put away meanwhile (P10f, §6.3).
+    pub keyboard_up: Signal<bool>,
+    /// The stop being pressed, for a long press closing it (§6.3): the stop, where the
+    /// press began, and a number that moves with each press.
+    pub stop_press: Signal<Option<(crate::panes_model::PaneId, (f32, f32), u64)>>,
+    /// The stop a long press has just closed: the click that ends that press is not a tap.
+    pub stop_pressed_long: Signal<Option<crate::panes_model::PaneId>>,
     /// A row, card or tick being dragged, which a pane opens where it is dropped (§5.1),
     /// and the pane it is over with where on it it would open (`None`: no targets, as a pane
     /// shows it already).
@@ -643,6 +651,9 @@ impl BookState {
             opened: Signal::new(Vec::new()),
             pane_menu: Signal::new(None),
             presets_open: Signal::new(false),
+            keyboard_up: Signal::new(false),
+            stop_press: Signal::new(None),
+            stop_pressed_long: Signal::new(None),
             pane_drag: Signal::new(None),
             pane_drop: Signal::new(None),
             layout_wanted: Signal::new(None),

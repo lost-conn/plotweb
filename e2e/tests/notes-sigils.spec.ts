@@ -40,15 +40,17 @@ async function typeInNote(page: Page, text: string) {
   await page.keyboard.type(text);
 }
 
-/** Leave the note editor by the back arrow in its topbar, an exit that saves the note. */
+/** Leave the note editor by the back arrow in its topbar, an exit that saves the note. Back
+ * goes to what the pane showed before (with split panes on, P10f's default) or to the
+ * manuscript (off): either way the note is left. */
 async function leaveNote(page: Page) {
   await page.locator(".note-editor-topbar-left .rinch-action-icon").first().click();
-  await expect(page.locator("#manuscript-view")).toBeVisible();
+  await expect(page.locator(".note-editor-pane:visible")).toHaveCount(0);
 }
 
 /** The menu rows currently offered, as `label` strings. */
 function menuLabels(page: Page) {
-  return page.locator("#sigil-menu .sigil-row .sigil-row-label");
+  return page.locator(".sigil-menu .sigil-row .sigil-row-label");
 }
 
 test("sigils complete over real data and the rail shows both directions", async ({
@@ -67,7 +69,7 @@ test("sigils complete over real data and the rail shows both directions", async 
   // Mark Vess as an entity through the facet strip. The strip patches only
   // `is_entity`; every other facet is left absent, meaning "leave alone".
   await openNote(page, "Vess");
-  const entityFacet = page.locator("#note-facet-entity");
+  const entityFacet = page.locator("[data-facet=entity]");
   await expect(entityFacet).toBeVisible();
   await expect(entityFacet).not.toHaveClass(/is-on/);
   await entityFacet.click();
@@ -82,7 +84,7 @@ test("sigils complete over real data and the rail shows both directions", async 
   await openNote(page, "The siege");
   await typeInNote(page, "Held by $Ve");
 
-  const menu = page.locator("#sigil-menu");
+  const menu = page.locator(".sigil-menu");
   await expect(menu).toBeVisible();
   // Vess (entity) and the create-new row. "Vestibule lore" is lore, so `$` — which
   // is participation — must not offer it.
@@ -99,7 +101,7 @@ test("sigils complete over real data and the rail shows both directions", async 
   expect(menuBox!.y).toBeGreaterThan(editorBox!.y);
 
   // Choosing inserts the real token.
-  await page.locator("#sigil-menu .sigil-row", { hasText: "Vess" }).first().click();
+  await page.locator(".sigil-menu .sigil-row", { hasText: "Vess" }).first().click();
   await expect(menu).toBeHidden();
   await expect(page.locator(NOTE_EDITOR)).toContainText("$Vess");
 
@@ -108,9 +110,9 @@ test("sigils complete over real data and the rail shows both directions", async 
   await expect(menu).toBeVisible();
   await expect(menuLabels(page).first()).toHaveText("Three Doors");
   await expect(
-    page.locator("#sigil-menu .sigil-row").first().locator(".sigil-row-kind"),
+    page.locator(".sigil-menu .sigil-row").first().locator(".sigil-row-kind"),
   ).toHaveText("chapter");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   // A token cannot hold a space, so the title's space is written as a hyphen and
   // folded back when the edge is derived.
   await expect(page.locator(NOTE_EDITOR)).toContainText("@Three-Doors");
@@ -140,7 +142,8 @@ test("sigils complete over real data and the rail shows both directions", async 
 
   // The backlink opens the note it names.
   await inbound.locator(".note-rail-row").first().click();
-  await expect(page.locator(".note-editor-topbar-left")).toContainText("The siege");
+  // In this pane, or beside it with split panes on.
+  await expect(page.locator(".note-editor-topbar-left").filter({ hasText: "The siege" })).toHaveCount(1);
 });
 
 test("the completion list can be chosen by touch on a phone", async ({ page }) => {
@@ -153,8 +156,8 @@ test("the completion list can be chosen by touch on a phone", async ({ page }) =
   await createNote(page, "The siege");
 
   await openNote(page, "Vess");
-  await page.locator("#note-facet-entity").click();
-  await expect(page.locator("#note-facet-entity")).toHaveClass(/is-on/);
+  await page.locator("[data-facet=entity]").click();
+  await expect(page.locator("[data-facet=entity]")).toHaveClass(/is-on/);
 
   // Narrow only once the note is open: getting there is not what is under test.
   await openNote(page, "The siege");
@@ -166,12 +169,12 @@ test("the completion list can be chosen by touch on a phone", async ({ page }) =
   expect(railBox!.y).toBeGreaterThan(bodyBox!.y);
 
   await typeInNote(page, "Held by $Ve");
-  await expect(page.locator("#sigil-menu")).toBeVisible();
+  await expect(page.locator(".sigil-menu")).toBeVisible();
   await expect(menuLabels(page).first()).toHaveText("Vess");
 
   // Tap the first row with genuine touch events.
   const session = await page.context().newCDPSession(page);
-  const row = await page.locator("#sigil-menu .sigil-row").first().boundingBox();
+  const row = await page.locator(".sigil-menu .sigil-row").first().boundingBox();
   const x = row!.x + row!.width / 2;
   const y = row!.y + row!.height / 2;
   await session.send("Input.dispatchTouchEvent", {
@@ -180,7 +183,7 @@ test("the completion list can be chosen by touch on a phone", async ({ page }) =
   });
   await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
 
-  await expect(page.locator("#sigil-menu")).toBeHidden();
+  await expect(page.locator(".sigil-menu")).toBeHidden();
   await expect(page.locator(NOTE_EDITOR)).toContainText("$Vess");
 });
 
@@ -198,7 +201,7 @@ test("a chapter shows which notes say it dramatises them", async ({ page }) => {
 
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await leaveNote(page);
 
   // Reload so the strip is fed from the stored index, not just what this tab happened to
@@ -236,7 +239,7 @@ test("a reload straight after leaving the note still shows what it dramatises", 
 
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await leaveNote(page);
   // Long enough for the backstop too: the server's quiet period and the next sync poll.
   await reloadAndAwaitStrip(page, bookId, 60_000);
@@ -269,7 +272,7 @@ test("a reload before the note's save is stored makes the save again from this d
   await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await leaveNote(page);
   await reloadAndAwaitStrip(page, bookId, 15_000);
 });
@@ -288,7 +291,7 @@ test("a reload while the note is still being written keeps its save", async ({ p
   await page.route((url) => url.pathname.includes("/sync/"), (route) => route.abort());
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await reloadAndAwaitStrip(page, bookId, 15_000);
 });
 
@@ -358,7 +361,7 @@ test("a device that never got the note's index still sees what it dramatises", a
   await page.route((url) => url.pathname.includes("/sync/project:"), (route) => route.abort());
   await openNote(page, "The siege");
   await typeInNote(page, "dramatised in @Three-Doors");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await leaveNote(page);
   // The text has reached the server; the index has not been sent.
   await expect

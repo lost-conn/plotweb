@@ -173,7 +173,7 @@ fn focus_synopsis_line(state: BookState) {
             if !state.live() {
                 return;
             }
-            let id = if state.card.sheet.get() { "#scene-card-syn-sheet" } else { "#scene-card-syn" };
+            let id = if state.card.sheet.get() { ".sc-syn[data-syn=sheet]" } else { ".sc-syn[data-syn=card]" };
             if let Some(el) = in_pane(state, id) {
                 el.focus();
             }
@@ -397,7 +397,7 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
 pub(super) fn focus_when(state: BookState) {
     super::scene_nav::focus_once_drawn(state, move || {
         let mut found = false;
-        for selector in ["#scene-card-fold", "#scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
+        for selector in [".sc-fold", ".scene-card .sc-full .sc-chip[data-field=when] [tabindex=\"0\"]"] {
             if let Some(el) = in_pane(state, selector) {
                 el.focus();
                 found = true;
@@ -435,7 +435,7 @@ pub(super) fn open_picker(state: BookState, store: AppStore, id: &str, field: Fi
             if !state.live() {
                 return;
             }
-            let picker = in_pane(state, "#scene-card-picker");
+            let picker = in_pane(state, ".sc-picker");
             if let Some(el) = picker.and_then(|p| p.query_selector("input").or_else(|| p.query_selector(".sc-opt"))) {
                 el.focus();
             }
@@ -478,7 +478,7 @@ fn focus_in_card(state: BookState, selectors: Vec<String>) {
             if !state.live() {
                 return;
             }
-            let scope = if state.card.sheet.get() { "#scene-card-sheet" } else { "#scene-card" };
+            let scope = if state.card.sheet.get() { ".sc-sheet" } else { ".scene-card" };
             let el = in_pane(state, scope).and_then(|scope| selectors.iter().find_map(|sel| scope.query_selector(sel)));
             if let Some(el) = el {
                 el.focus();
@@ -720,7 +720,6 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
             }
             div {
                 class: "sc-picker",
-                id: "scene-card-picker",
                 role: "dialog",
                 aria-modal: "true",
                 aria-label: {move || picker_title(state)},
@@ -760,8 +759,7 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                             }}
                         }
                         span {
-                            class: "sc-picker-act",
-                            id: "scene-card-restore",
+                            class: "sc-picker-act sc-restore",
                             tabindex: "0",
                             role: "button",
                             onclick: move || restore_target(state, store),
@@ -826,7 +824,6 @@ pub(super) fn render_picker(__scope: &mut RenderScope, state: BookState, store: 
                 if can_remove() {
                     div {
                         class: "sc-opt sc-remove",
-                        id: "scene-card-remove",
                         tabindex: "0",
                         role: "button",
                         onclick: move || remove(state, store),
@@ -1138,7 +1135,7 @@ fn render_full(__scope: &mut RenderScope, state: BookState, store: AppStore, in_
                         Some(c) if c.editable => "sc-syn empty",
                         _ => "sc-syn empty read",
                     }},
-                    id: if in_sheet { "scene-card-syn-sheet" } else { "scene-card-syn" },
+                    data-syn: if in_sheet { "sheet" } else { "card" },
                     tabindex: {move || if card().is_some_and(|c| c.editable) { "0" } else { "-1" }},
                     role: "button",
                     aria-label: {move || match card() {
@@ -1232,7 +1229,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
     let close_sheet = move || {
         flush_synopsis(state, store);
         state.card.sheet.set(false);
-        focus_id(state, "#scene-card-fold");
+        focus_id(state, ".sc-fold");
     };
     // Another node opened: a picker or sheet left open for the last one closes (not
     // to come back when that node is opened again).
@@ -1264,12 +1261,10 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         Fragment {
         div {
             class: "scene-card",
-            id: "scene-card",
             style: {move || if card().is_some() { "" } else { "display:none;" }},
             {render_full(__scope, state, store, false)}
             div {
                 class: "sc-fold",
-                id: "scene-card-fold",
                 tabindex: "0",
                 role: "button",
                 aria-label: "Open the scene card",
@@ -1307,7 +1302,6 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         }
         div {
             class: {move || if state.card.sheet.get() && card().is_some() { "sc-sheet is-open" } else { "sc-sheet" }},
-            id: "scene-card-sheet",
             role: "dialog",
             aria-modal: "true",
             aria-label: "Scene card",

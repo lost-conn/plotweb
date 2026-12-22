@@ -1,6 +1,7 @@
 import { test, expect, Page } from "@playwright/test";
 import { openChapter, openTimeline } from "./helpers";
 import { binderBook } from "./binder-helpers";
+import { onePane } from "./panes-helpers";
 
 /**
  * Phase P, P8d: a manuscript row on the timeline stops at five lines of scene ticks; the
@@ -13,15 +14,17 @@ const TITLES = ["One", "Two", "Three", "Four", "Five", "Six", "Seven"];
 const BOOK = TITLES.map((title) => ({ title, paragraphs: [`Scene ${title}.`] }));
 
 async function date(page: Page, when: string) {
-  await page.locator("#scene-card .sc-full .sc-chip[data-field=when] .sc-add").click();
-  const input = page.locator("#scene-card-picker .sc-when input");
+  await page.locator(".scene-card .sc-full .sc-chip[data-field=when] .sc-add").click();
+  const input = page.locator(".sc-picker .sc-when input");
   await input.fill(when);
   await input.press("Enter");
-  await expect(page.locator("#scene-card-picker")).toBeHidden();
+  await expect(page.locator(".sc-picker")).toBeHidden();
 }
 
 test("seven scenes on one date: five ticks and a +2 that lists the other two", async ({ page }) => {
   test.setTimeout(300_000);
+  // The one-pane page's Back (with split panes on, a scene opens beside: panes-once.spec.ts).
+  await onePane(page);
   await binderBook(page, "The Salt Road", BOOK);
   for (const t of TITLES) {
     await openChapter(page, t);

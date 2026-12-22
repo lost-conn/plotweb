@@ -2950,8 +2950,7 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane-badge.is-trash { color: var(--rinch-color-red-6, #e03131); flex: none; }
 .pane-badge.is-link, .pane-badge-add { cursor: pointer; }
 .pane-badge-add { flex: none; font-size: 11.5px; font-weight: 600; color: var(--rinch-color-teal-6); }
-.pane-tools, .pane-steps { display: flex; align-items: center; flex: none; }
-.pane-step-of { font-size: 12px; padding: 0 4px; white-space: nowrap; }
+.pane-tools { display: flex; align-items: center; flex: none; }
 .ps-btn {
     width: 28px;
     height: 28px;
@@ -3198,4 +3197,74 @@ pub(super) const STAGE_CSS: &str = r#"
 
 /* ── The binder's other rows that a pane shows (§3.4) ── */
 .brow-wrap.beside { background: var(--pw-hairline); }
+
+/* ── One pane at a time (P10f, §6.2, §6.3): the tab strip across the top, the phone's stops
+   along the bottom. A tab per pane in reading order, the focused one selected; both scroll
+   sideways past the width ── */
+.pane-switch {
+    display: flex;
+    flex: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    background: var(--pw-color-deep);
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+}
+.pane-switch.is-tabs { height: 36px; border-bottom: 1px solid var(--rinch-color-border); padding: 0 6px; gap: 2px; }
+/* Clear of a phone's own bar at the foot of the screen, as the bottom sheets are. */
+.pane-switch.is-stops {
+    height: 52px;
+    height: calc(52px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    box-sizing: border-box;
+    border-top: 1px solid var(--rinch-color-border);
+}
+.pane-tab-wrap { position: relative; display: flex; align-items: center; flex: none; min-width: 0; }
+.pane-switch.is-tabs .pane-tab-wrap { max-width: 220px; border-radius: 6px 6px 0 0; margin-top: 4px; }
+.pane-switch.is-tabs .pane-tab-wrap.on {
+    background: var(--rinch-color-body);
+    box-shadow: inset 0 2px 0 var(--rinch-color-teal-6);
+}
+/* More than four stops: the rest past the edge, to be scrolled to (§6.3). */
+.pane-switch.is-stops .pane-tab-wrap { flex: 0 0 25%; max-width: 25%; justify-content: center; }
+.pane-switch.is-stops .pane-tab-wrap.on { box-shadow: inset 0 3px 0 var(--rinch-color-teal-6); background: var(--rinch-color-body); }
+.pane-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 100%;
+    padding: 0 6px 0 12px;
+    font-size: 13px;
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+    outline: none;
+    box-sizing: border-box;
+}
+.pane-switch.is-stops .pane-tab { justify-content: center; width: 100%; padding: 0 8px; font-size: 12.5px; }
+.pane-tab-wrap.on .pane-tab { color: var(--rinch-color-text); font-weight: 600; }
+.pane-tab:focus-visible { box-shadow: var(--pw-focus-ring); border-radius: 4px; }
+.pane-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+/* The message lines sit above a phone's switcher, never over a stop. */
+.pane-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 24px); }
+.book-workspace > .binder-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+.pane-tab-follow { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--rinch-color-teal-6); }
+.pane-tab-x {
+    width: 22px;
+    height: 22px;
+    margin-right: 4px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--pw-radius-sm);
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+}
+.pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.pane-tab-x svg { width: 14px; height: 14px; }
+.has-panes.is-writing .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
+.pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

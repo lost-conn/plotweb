@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { createBetaLink } from "./helpers";
+import { binderReady, createBetaLink, openSheet } from "./helpers";
 import { row, setLevels } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, pieces, select } from "./reader-helpers";
 
@@ -196,6 +196,11 @@ for (const width of [390, 360]) {
     // The settings, on the same phone.
     await page.setViewportSize({ width, height: 780 });
     await page.goto(`/project/${bookId}`);
+    // The project opens on what was last open (the Beta readers page, with split panes on
+    // by default since P10f): the manuscript's settings are its row's.
+    await binderReady(page);
+    await openSheet(page);
+    await row(page, BOOK).locator(".brow").click();
     await expect(page.locator("#page-level")).toBeVisible({ timeout: 30_000 });
     for (const el of await page.locator("#reader-pages > *").all()) {
       const b = (await el.boundingBox())!;

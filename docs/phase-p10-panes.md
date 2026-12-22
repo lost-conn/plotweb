@@ -591,8 +591,8 @@ The thresholds are those of the mockup (`@media (max-width:1000px)` tabs) and to
 sheet (`css.rs:1925`). The layout record is the same at every width; only the drawing
 changes, so rotating a tablet or narrowing a window never loses a pane.
 
-**Until P10f** the two lower rows are drawn as one pane at a time with "‹ 2 of 3 ›" in its
-strip (§19.2).
+Until P10f the two lower rows were drawn as one pane at a time with "‹ 2 of 3 ›" in its
+strip (§19.2); P10f draws them as below (§22).
 
 ### 6.2 Tabs
 
@@ -925,6 +925,8 @@ panes stay live.
 - **Rollout** (Q9): P10c–P10e ship behind a **per-device switch**, Settings → This device →
   "Split panes", off by default; with it off the page is today's page (one pane, no split
   controls). P10f turns it on by default (the switch stays, so a device can turn it off).
+  **As built (P10f, §22):** on unless this device stored "off": a device that never touched
+  the switch gets panes, one that turned it off keeps it off.
   With one pane, every slice is byte-for-byte today's page, so the existing e2e suite is
   the parity proof.
 - Releases: P10a nothing; P10b can go out alone (it changes no behaviour and is the
@@ -1903,7 +1905,7 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
     worked (`platform::touch_first`) only the pane is focused, as a text would bring up the
     keyboard on the screen.
 
-### 19.2 Where the columns do not fit (until P10f)
+### 19.2 Where the columns do not fit (until P10f; replaced by §22's tabs and stops)
 
 §6's tabs and phone switcher are P10f's. Until then, when the columns do not fit (a window
 under 1000px, three columns under 1244px with the rail, a phone), **only the focused pane is drawn, the
@@ -2467,3 +2469,295 @@ Results: `plotweb-web` host tests 692 passed. Every `panes*` spec: 72 passed.
 Full suite: 362 passed, 3 failed (the known `cutover-degraded-save:54`,
 `cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped; `npm run test:flips`: 16
 passed, 7 skipped.
+
+
+---
+
+## 22. As built (P10f)
+
+Narrow screens, the switch on by default, and the ids. **Split panes is on** for every
+device that has not turned it off (Settings → This device keeps the switch); one layout is
+drawn as columns, as tabs or as a phone's stops, by the width alone.
+
+**Code.** `panes_settings.rs`: `is_on` (only a stored `"0"` is off). `panes_model.rs`:
+`drawing` (now: more than one pane under 1000px is tabs, a stacked single column included),
+`Drawing::one_at_a_time`, `Layout::room` (the splits the record allows as it is drawn),
+`BinderAs` and `binder_drawn` over `binder_is_sheet`, `drop_zone_drawn`, `tab_key`.
+`stage.rs`: the switcher (`Switcher`, `switcher_shown`, `render_switcher`, `select_tab`,
+`press_stop`, `keyboard_is_up`), `binder_as`, `room` against `space`, and the one-at-a-time
+paths of `place`, `focus_move`, `over_pane`, `split_focused`, `rect_of` and `place_name`.
+`mod.rs` draws the tabs above the stage and the stops below it, hides the Layout tool on a
+phone and, on the web, hears the visual viewport for the soft keyboard. `state.rs`:
+`keyboard_up`, `stop_press`, `stop_pressed_long`. The "‹ 2 of 3 ›" steps (§19.2) are gone.
+
+### 22.1 What differs from the spec, or was chosen where it was silent
+
+1. **The switch, on by default.** `localStorage["panes/v1/split"]` (web) and the device
+   store's key of the same name (desktop) were written `"1"` or `"0"` and only ever by the
+   switch, so "never set" is a missing key: on. A device that turned it off has `"0"` and
+   stays off; anything else (an empty or unknown value) reads as on. On the desktop it
+   is in the device's store, which is asked through an async call but answered before
+   `hydrate` returns: natively a store read is a file read, done by the first poll
+   (`local_store::spawn`), so no project can open ahead of the setting (host
+   `the_desktop_knows_the_switch_as_soon_as_it_has_been_read`; this section said
+   otherwise before the review).
+2. **Which width draws what** (`panes_model::drawing`): one pane is always drawn as itself
+   above a phone's width; at ≤ 768px the panes are stops; under 1000px, two panes or more
+   are tabs **whatever their shape** (a column of stacked panes too, which P10d drew as a
+   column under 1000px: §6.1's table says tabs, and a 900px window has no room for a
+   stack's 260px rows beside the binder anyway); at 1000px and over, tabs where the columns
+   do not fit (§4.1), else columns. The binder's form is `binder_drawn` (sidebar, sheet,
+   bottom sheet), from `binder_is_sheet` as §6.4 says; the page asks it in one place
+   (`stage::binder_as`).
+3. **A width change only redraws.** The layout record, every `PaneState`, every editor and
+   its unsaved text stay as they are when the window narrows or a tablet turns
+   (host `a_width_draws_tabs_or_stops_and_loses_nothing`, `a_width_changes_only_the_drawing`;
+   e2e at 1280 → 900 → 390 → 360 → 1280). The panes not in front stay mounted and hidden,
+   so a follow pane is retargeted while hidden and shows its new note when selected.
+4. **Tabs** (`#pane-tabs`, above the stage): a tab per pane in reading order, saying what
+   the pane shows (the crumb's last part, or the tool's name), a dot for a follow pane, a
+   close ×. Pressing a tab focuses its pane and puts the keyboard in its text (not on a
+   touch-first device). The pane's own strip stays (crumb, Back, ⋯, splits), so every
+   pane action is where it was. **A split from a tab is the tab after it**: the record
+   gets a column to the right while there are fewer than three, else a pane below
+   (`Layout::room` gives the caps only, one at a time: the stage's pixels do not matter
+   when one pane is drawn). The strip scrolls sideways and keeps the selected tab in view.
+   It fades while the author writes, as the pane strips do.
+5. **Stops** (`#pane-stops`, along the bottom, 52px): four to the screen, the rest
+   scrolled to; a tap switches; **a long press (550 ms, within 10px) closes** a stop, the
+   tap that ends it doing nothing more (a stop that cannot be closed says so, as Close
+   does); the browser's own long-press menu is not shown over it. Only the
+   pressed stop's own leave calls the press off: a finger lands with no move first, and
+   the leave of the stop the pointer was on last comes after it (found on the desktop:
+   the long press only selected). **Hidden while the
+   author writes** (`editor_writing`, which only a scene's editor sets; a note's editor
+   keeps the chrome as it always has) **or while the soft keyboard is up** (web: the
+   visual viewport a quarter or more shorter than the window, `keyboard_is_up`; the
+   keyboard going down also ends writing mode, so the stops come back with the chrome).
+   The desktop has no soft keyboard.
+6. **Splitting on a phone is only "Open beside"** (§6.3). `stage::room` is none there, so
+   no Split right/down in a strip, no Right/Below in a row's Open in new pane ▸, no edge
+   targets; a Shift-, Alt- or edge-opened row opens a stop beside (`How::Beside`); the
+   split keys say "Here a pane opens beside what you are reading: from a link, or a row's
+   Open beside." A stop opened beside is placed after the stop it was opened from. The POV
+   chip (in the card's sheet on a phone) and every other opener jump to the stop that
+   shows what they name, never making a second. The phone's layout is the same record as
+   the wider screens' (the spec's "the layout is the phone's own" is met per device, as
+   every layout is).
+7. **Edge drops one at a time** (`drop_zone_drawn`): as tabs only the pane in front is a
+   target; its right edge (the outer `EDGE_SHARE`) is **a new tab after it** while the
+   caps leave room for one, the rest replaces it. On a phone a drop only replaces the stop
+   in front. A drop on what some pane shows still only focuses it ("Open here").
+8. **Presets** keep working as tabs (they change the record; the tabs are what it now
+   holds). On a phone the Layout tool is hidden (a preset is splits, which a phone does
+   not have); a layout made wider is drawn as stops.
+9. **Keys.** Ctrl+Alt+arrows step through the panes in reading order when one is drawn
+   at a time (any arrow: ← ↑ back, → ↓ on). On the strip (§11, the WAI-ARIA tabs pattern):
+   ← → ↑ ↓ move along it with wrap and select as they go, Home and End go to either end,
+   Enter or Space puts the keyboard in the pane, Delete or Backspace closes the tab; the
+   selected tab is the strip's one Tab stop (roving `tabindex`). Ctrl+Alt+W still closes
+   the focused pane.
+10. **Accessibility.** The strip is a `tablist` labelled "Panes", each tab a `tab` with
+    `aria-selected` and `aria-controls` naming its pane (`id="pane-{id}"`), and each pane
+    a `tabpanel` while drawn as a tab or stop (a `region`, as before, otherwise), keeping
+    its spoken name. A follow pane's badge says "the second tab" or "the third stop" in
+    place of "the right pane" one at a time.
+11. **The message line sits above the stops** (found by the phone spec: the split
+    message covered the stop it was about, and a press there landed on the message), and
+    the binder's own toast likewise.
+12. **The ids.** Two panes showing the same kind of view repeated its element ids. Done:
+    the scene card's (`#scene-card`, `-fold`, `-sheet`, `-picker`, `-restore`, `-remove`,
+    `-syn`, `-syn-sheet` are now the classes `.scene-card`, `.sc-fold`, `.sc-sheet`,
+    `.sc-picker`, `.sc-restore`, `.sc-remove` and `.sc-syn[data-syn=card|sheet]`), the
+    binder banners (`[data-banner=excluded|inside-excluded|cut|no-text|beyond-stack]`),
+    the note facets (`[data-facet=event|entity|pin|when]`), `.sigil-menu` and
+    `.binder-children`, the specs moved with them. Left, with reasons:
+    `#editor-main` and `#note-editor-main` (the editor's whole typography, some 40 rules
+    in `editor_utils.rs`, hangs off the id's weight, and 166 selectors in the specs; as a
+    class each rule would lose to rinch's own `[data-pm-editor]` rules of equal weight),
+    and the ids inside a tool view (`#timeline-pane`, `#manuscript-view`, `#notes-timeline`,
+    `#status-list`, …), which repeat only when two manuscripts' tools are open at once.
+    No code looks any of these up outside its pane (each lookup starts at the pane's root,
+    §19.4), and no ARIA attribute refers to one, so what is left repeats harmlessly; a
+    later change can rename the two editor ids with their rules.
+13. **Specs that test the one-pane page now say so.** With the switch on by default a
+    link, a chip, a tick or a tool opens **beside** the scene (§3, §19), so a spec whose
+    subject is the one-pane page's own Back (the POV chip's return to the scene, a timeline
+    tick's Back, a rail link followed in place, a reopen into the last manuscript) turns
+    the switch off first (`panes-helpers.ts`, `onePane`), and says why; the panes specs
+    cover the same paths with the switch on. Every other spec runs with the default, and
+    where the default changes what is on the screen (a tool opening beside, a restored
+    layout putting up the last view, the sheet's binder on a phone) the spec now follows
+    the page rather than the old one-pane path.
+14. **The perf harness**: the `perf-harness` page (`page=real`) learns `width=` under
+    1000: the panes are drawn as tabs and the typist types into the one in front (a
+    harness-only change).
+
+### 22.2 The budget
+
+Release builds, this machine, 2026-12-21, as §17.8 runs them (1,200 keys a run at 10 a
+second, 5,000-word scenes, another device typing into the last two panes from N = 3).
+**On mains, power profile `performance`** (read just before and after every desktop run:
+adapter online each time; the battery was charging, 41 to 89%); one-minute load 0.2 to 1.4
+before each. The build measured is the commit before the one-line `onmouseleave` fix of
+item 5.
+
+**The book page itself** (`page=real`), desktop, milliseconds from the key to the frame
+presented; the tabs in a 900×1000 window, the rest at 1920×1080:
+
+| Run | p50 | p95 | p99 | max | layout p50 / p95 | `shape_measure_ifc` p50 / p95 / max | `taffy_measure_calls` p50 / p95 / max |
+|---|---|---|---|---|---|---|---|
+| **tabs**, 3 panes, run 1 | 3.2 | **4.1** | 4.4 | 5.5 | 1.0 / 1.4 | 2 / 2 / 4 | 3 / 3 / 7 |
+| **tabs**, 3 panes, run 2 | 3.2 | **4.2** | 4.5 | 5.2 | 1.0 / 1.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| **tabs**, 9 panes, one run | 4.5 | **5.5** | 6.0 | 6.9 | 2.0 / 2.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3×3 (nine panes), run 1 | 4.8 | **6.0** | 6.7 | 10.8 | 1.6 / 2.3 | 2 / 2 / 6 | 3 / 3 / 9 |
+| 3×3, run 2 | 4.9 | **5.8** | 6.3 | 11.9 | 1.7 / 2.2 | 2 / 2 / 2 | 3 / 3 / 5 |
+| 3 columns, run 1 | 4.0 | **4.7** | 5.2 | 6.0 | 1.2 / 1.5 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 3 columns, run 2 | 3.6 | **4.3** | 4.9 | 5.4 | 1.1 / 1.3 | 2 / 2 / 4 | 3 / 3 / 7 |
+| 1 pane, switch on | 3.0 | 3.5 | 3.9 | 4.6 | 0.9 / 1.1 | 2 / 2 / 4 | 3 / 3 / 7 |
+
+The grids are where §21.2 had them. Tabs draw one pane but keep the others mounted, so
+their cost still grows with the panes there are (nine tabs lay out in 2.0 ms against three's
+1.0), without shaping more than the paragraph typed in. On the server afterwards, in the
+three runs looked at (3 columns, 3×3, nine tabs): the sentences typed, and the scenes the
+other device typed into longer by its words.
+
+**The harness's own grid**, desktop, one run each: N = 1 / 3 / 6 / 9 p95 **3.3 / 4.0 / 4.5
+/ 5.2**, `shape_measure_ifc` p95 2 at every N (§21.2: 3.8 / 4.1 / 5.0 / 5.0).
+
+**Web** (`npm run test:perf`, on mains, two runs each), p95 for N = 1 / 3 / 6 / 9: 3.4,
+3.2 / 3.5, 3.7 / 3.9, 3.8 / 4.0, 3.6 (§21.2: 3.3 to 3.9). N = 1 and 3 are a second take,
+with the `onmouseleave` fix in: in the first, the machine ran out of memory during N = 1
+run 2 (the kernel's OOM killer at 14:23, load average 312; dozens of `node` processes this
+harness does not start), which gave that run a p95 of 97.6 and a stall of 74.6 s; the
+others of the first take read 3.8 and 4.2, 4.4. All else is inside the 16 and 25 ms
+budgets.
+
+### 22.3 Tests
+
+- **Host**: `panes_settings` (`on_unless_this_device_turned_it_off`); `panes_model`
+  (`the_drawing_at_each_width`, 360 to 1440px, either side of each breakpoint and of
+  where columns stop fitting; `the_binder_sheet_rule_at_each_width`;
+  `a_width_changes_only_the_drawing`; `room_one_at_a_time_is_only_the_caps`;
+  `a_drop_as_tabs_is_a_new_tab_or_this_one_and_on_a_phone_only_this_one`;
+  `the_tab_keys_go_round_and_to_either_end`; `a_split_as_tabs_is_the_tab_after_it`);
+  `stage::tests` (`a_width_draws_tabs_or_stops_and_loses_nothing`,
+  `one_pane_has_no_switcher`, `as_tabs_a_split_is_the_tab_after_the_focused_one`,
+  `on_a_phone_a_split_is_never_right_or_below`,
+  `the_keyboard_is_up_when_the_visible_part_is_a_quarter_shorter`). `plotweb-web`: 705
+  passed. Nothing outside `plotweb-web` changed, so the workspace's tests were not re-run.
+- **Browser**: new `panes-narrow.spec.ts` (at 1280, 900, 390 and 360): one layout as
+  columns, tabs and stops, switching keeping unsaved text and the width losing nothing (the
+  text on the server afterwards); as tabs a split is the tab after it, the strip's keys
+  (→, Home, End, Enter, Delete, Ctrl+Alt+→; the wrap is the host test's) and its ×; as tabs a follow pane retargeted
+  while its tab is hidden, a preset and an edge drop making tabs; on a phone the binder
+  sheet over the stop in front, a POV chip jumping to the stop that shows its note, a
+  long press closing a stop, begun by a finger while the pointer was last on another
+  (failed first), the message line above the stops (failed first: it covered
+  the stop); more than four stops scrolling sideways with the one in front in view.
+  `panes-once.spec.ts`: opening what another pane shows selects its tab (900) or stop
+  (390), never a second; the stored layout test turns the switch off explicitly.
+  `panes.spec.ts`: the narrow test is the tabs and stops now, and "never set on this
+  device, the switch is on". Every `panes*` spec: 80
+  passed. The specs' selectors moved with the ids (`[data-banner=…]`, `[data-facet=…]`, `.sigil-menu`,
+  `.binder-children`, `.scene-card`, `.sc-*`). Full suite, on
+  one commit in two parts (the machine ran out of memory after test 280 of 390, and the
+  files not reached were run after): 370 passed, 3 failed (the known
+  `cutover-degraded-save:54`, `cutover-inline-atoms:103`, `text-alignment:78`), 17 skipped;
+  `npm run test:flips`: 16 passed, 7 skipped.
+- **Desktop**, by hand through the rinch MCP server, 2026-12-21, debug build with
+  `debug-mcp` against a scratch server, a fresh device (scratch XDG dirs: nothing stored
+  for the switch), a nested KWin at 1200×800, the window resized live by a KWin script:
+  the switch on by default (Shift-click opened a column); typed into the right pane, then
+  the window narrowed to 900 (two tabs, the text there, the binder still a sidebar);
+  a tab pressed put the keyboard in its scene (typed there); Ctrl+Alt+Shift+→ made a tab
+  after it (an empty pane, no Split right at the cap); Ctrl+Alt+→ stepped to the next
+  tab; a tab's × closed it; widened to 1200 (two columns again, nothing lost); narrowed to
+  390 (stops along the bottom, a tap switching, a long press closing one, the release
+  doing nothing more; the ≡ binder sheet over the stop; a Shift-click in it opening a stop
+  beside); both scenes' words on the server. Found there: a long press on a stop
+  with the pointer last on another one only selected it (item 5), fixed, and the same press
+  tried again on a build with the fix, where it closed the stop; in that second pass, at
+  900, a binder row dropped on the front pane's right edge (the target drawn, a new tab
+  after it) and the preset Side by side (three tabs to two). Not tried on the desktop: the
+  strip's own arrow keys (the keyboard goes into the pane on a press; the browser test
+  covers them), a follow pane as a tab, a real touch screen.
+
+### 22.4 Review round 1
+
+Each fault below was made to fail first in the browser, on the reviewed build
+(`panes-narrow-more.spec.ts`), then fixed.
+
+1. **The keyboard goes with the front.** As stops, Ctrl+Alt+arrows brought another pane to
+   the front and left the keyboard in the one now hidden, which the next key typed into and
+   pulled back. Two rules now. A key that moves the front gives the new pane the keyboard,
+   on a phone too (`focus_move`, Enter on the strip: `keyboard_after_press`); only a press
+   is kept from bringing a phone's keyboard up (`keyboard_to`, now by `touch_first`, so a
+   narrow window with a mouse gets the keyboard as the tabs do). And one at a time, **a pane
+   not in front never keeps the keyboard**, whatever brought the other forward: a tap, a
+   key, an open, a split, a close, a preset, a narrower window (`hidden_panes_let_go`, one
+   effect on which pane is in front).
+2. **A press on a stop ends wherever it ends.** A touch the browser takes over
+   (`pointercancel`: a swipe, a system gesture) or lets go off the stop with no move first
+   left the long press running, and the stop closed under nobody's finger. On the web the
+   window hears every release and cancel, once per thread for whichever page is open
+   (`hear_stop_releases`, beside `hear_drag_ends`). The desktop hears a mouse's release or
+   leave on the stop; a cancelled touch on a desktop touch screen is not reported to an
+   element by rinch, so there the long press can still run out (no touch screen to try).
+3. **A long press on another stop goes back** to the pane that was in front as the press
+   began, with the keyboard where there is one: a mouse's click selects the stop at the
+   press, and its neighbour used to be what was left in front. The stop in front, held,
+   gives way to its neighbour as with any close (`close_pressed`).
+4. **A tab's × leaves the keyboard where it is** (`data-nofocus`): closing a tab behind the
+   one being written in dropped it to the page.
+5. **The safe area.** The stops are 52px **and** `env(safe-area-inset-bottom)`, both
+   message lines above them move with it, and the stage is measured, so it is shorter by
+   as much (tested with a 34px inset).
+6. **A stop pressed with a word half composed.** The press ends the word in its own scene,
+   which counted as writing, which put the stops away from under the press: the tap was
+   lost. #140 (merged here) ends the word at every press and by itself is enough for the
+   tabs, which only fade; on a phone the tap was still lost, since the scene is in front as
+   the word ends. So an edit the page itself ends as the author leaves a pane is saved like
+   any other, but is not the author writing on: it neither hides the chrome nor brings its
+   pane to the front (`composing::letting_go`, also round `hidden_panes_let_go`, which runs
+   after #140 has given that scene the keyboard back). A press inside the word's own pane
+   stays as #140 left it. `composing::watch` starts with no composition under way: one
+   ended with the last page (its title field) was still counted.
+7. **Smaller.** Pinch zoom is no keyboard (`keyboard_is_up` counts the viewport's scale). A
+   refused long press no longer swallows the next click (`stop_released`). Only the main
+   button is a long press. Two stale comments. On Linux a middle click on a tab's ×, which
+   leaves the keyboard in the scene (item 4), pasted the selection there: refused
+   (`hear_stop_releases`; found by the full suite).
+
+**Noted, not changed.** The × of a tab is inside the `tablist` without being a tab, which
+ARIA does not allow for; it is out of the Tab order, and Delete on the tab does the same.
+
+**Asked, and answered.** The desktop's switch: no race (§22.1, item 1). The two
+`appears-in` tests that ran out their four minutes with the switch on: the tests' own
+assumption, not a fault. They press the *editor's* Back to return to the note, and with the
+switch on the entry opened its scene **beside** the note, which never left; that Back is
+not drawn (a strip has its own), so the click waited for it until the limit. The same path
+with panes is in `panes-once.spec.ts` ("every way of opening…"). Tried now with the
+default on, and right without a change: the phone spine's Back; a card and a tick dropped
+with one pane open; 1000px and 768px crossed with a sigil menu open and in the middle of a
+drag.
+
+**Found, older than this slice, left.** A touch in the text while the chrome is faded, near enough to
+an edge to bring it back (56px at the sides, 160px at the top), moves the text down under the finger
+before the tap is heard, and the caret lands on another line (seen on `main`, one pane). Choosing a sigil menu's row with the mouse drops
+the keyboard (the next word typed goes nowhere until the text is clicked), at any width; and
+the menu, opened at the caret, is not held to the window's right edge.
+
+**Results**, on `3b6699d` (this round's last code commit, `main` with #140 merged in):
+
+- `plotweb-web` host tests: 709 passed. Full e2e suite with split panes on, in one run: 394
+  passed, 3 failed (the known `cutover-degraded-save:54`, `cutover-inline-atoms:103`,
+  `text-alignment:78`), 17 skipped. `npm run test:flips`: 16 passed, 7 skipped.
+- Desktop by hand (as §22.3), at 390: a pane key, then typing, went to the pane now in
+  front; a long press on another stop closed it and typing went on in the one in front
+  before; the stops are still 52px high. At 900, on the round's first commit (the × has not
+  changed since on the desktop): a tab behind closed by its ×, and typing went on.
+- The keystroke path was touched (one flag read at each edit), so the desktop page was
+  measured again, one run each, on mains, profile `performance`, p50 / p95 / p99 / max:
+  3 columns 3.5 / **4.2** / 4.5 / 5.0; 3×3 4.7 / **5.7** / 6.2 / 11.3; tabs, 3 panes
+  3.1 / **4.1** / 4.7 / 5.7. As §22.2, shaping too. The web was not measured again.
