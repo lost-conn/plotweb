@@ -305,13 +305,13 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = 3d63dd4…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = 9747a87…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `3d63dd4` is two commits on top of f9e7389 (a merge whose tree is exactly
+  `9747a87` is three commits on top of f9e7389 (a merge whose tree is exactly
   upstream `main`, 01d6512): `EditorHandle::finish_composition`, on the fork's
   branch `fix/editor-finish-composition` until it is merged into `plotweb`, when
   the pin moves to that merge. Our PRs
@@ -328,7 +328,7 @@ source.
   5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
   stores an explicit `text_align: left` instead of leaving it unset. f9e7389 →
-  3d63dd4 leaves both crates untouched. Server and
+  9747a87 leaves both crates untouched. Server and
   SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.
