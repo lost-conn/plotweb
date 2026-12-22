@@ -2747,3 +2747,17 @@ an edge to bring it back (56px at the sides, 160px at the top), moves the text d
 before the tap is heard, and the caret lands on another line (seen on `main`, one pane). Choosing a sigil menu's row with the mouse drops
 the keyboard (the next word typed goes nowhere until the text is clicked), at any width; and
 the menu, opened at the caret, is not held to the window's right edge.
+
+**Results**, on `3b6699d` (this round's last code commit, `main` with #140 merged in):
+
+- `plotweb-web` host tests: 709 passed. Full e2e suite with split panes on, in one run: 394
+  passed, 3 failed (the known `cutover-degraded-save:54`, `cutover-inline-atoms:103`,
+  `text-alignment:78`), 17 skipped. `npm run test:flips`: 16 passed, 7 skipped.
+- Desktop by hand (as §22.3), at 390: a pane key, then typing, went to the pane now in
+  front; a long press on another stop closed it and typing went on in the one in front
+  before; the stops are still 52px high. At 900, on the round's first commit (the × has not
+  changed since on the desktop): a tab behind closed by its ×, and typing went on.
+- The keystroke path was touched (one flag read at each edit), so the desktop page was
+  measured again, one run each, on mains, profile `performance`, p50 / p95 / p99 / max:
+  3 columns 3.5 / **4.2** / 4.5 / 5.0; 3×3 4.7 / **5.7** / 6.2 / 11.3; tabs, 3 panes
+  3.1 / **4.1** / 4.7 / 5.7. As §22.2, shaping too. The web was not measured again.
