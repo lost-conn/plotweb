@@ -142,6 +142,39 @@ fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     true
 }
 
+/// `left`/`top` for the completion list under a caret at `(x, y)` on a line `line` high,
+/// kept inside `window` (width, height; `None` where the host cannot say).
+///
+/// Where the widest list would not fit to the right of the caret, the list ends at the
+/// window's edge instead, and is at least wide enough to reach back to the caret: it needs
+/// no measuring, so it never shows in the wrong place first. Its height is an estimate, as
+/// the spelling menu's is; where that does not fit under the line the list goes above it, if
+/// there is more room there.
+fn sigil_menu_place(x: f32, y: f32, line: f32, window: Option<(f32, f32)>, rows: usize) -> String {
+    /// `.sigil-menu`'s `min-width` and `max-width`.
+    const MIN: f32 = 200.0;
+    const MAX: f32 = 320.0;
+    const GAP: f32 = 8.0;
+    const ROW: f32 = 36.0;
+    let under = y + line;
+    let Some((w, h)) = window.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
+        return format!("left:{}px; top:{}px;", x.round(), under.round());
+    };
+    let across = if x + MAX + GAP <= w {
+        format!("left:{}px;", x.max(GAP).round())
+    } else {
+        let back_to_caret = (w - GAP - x).clamp(MIN, MAX).min(w - 2.0 * GAP);
+        format!("left:auto; right:{GAP}px; min-width:{}px;", back_to_caret.round())
+    };
+    let tall = rows as f32 * ROW + 10.0;
+    let down = if under + tall + GAP > h && y > h - under {
+        format!("top:auto; bottom:{}px;", (h - y).round())
+    } else {
+        format!("top:{}px;", under.round())
+    };
+    format!("{across} {down}")
+}
+
 /// The completion list.
 ///
 /// Positioned `fixed` at the caret, which rinch can report (see
@@ -153,6 +186,9 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
     rsx! {
         div {
             class: "sigil-menu",
+            // A row takes the press, not the keyboard: the author types on after the link.
+            // Without this the pane, which can hold the keyboard itself, takes it.
+            data-nofocus: "true",
             style: {move || {
                 let Some(caret) = state.sigil_caret.get() else {
                     return "display:none;".to_string();
@@ -167,7 +203,8 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
                 // fills the block's bounds in, re-runs this and snaps the menu onto the
                 // caret rather than leaving it at the viewport origin.
                 let (x, y) = editor_utils::caret_viewport_point(&caret, &doc);
-                format!("left:{}px; top:{}px;", x.round(), (y + caret.height).round())
+                let window = NodeHandle::new(rinch_core::dom::NodeId(caret.block), doc).viewport_size();
+                sigil_menu_place(x, y, caret.height, window, state.sigil_rows.get().len())
             }},
             for (i, row) in state.sigil_rows.get().into_iter().enumerate() {
                 div {
@@ -1016,5 +1053,22 @@ where
 
             {sigil_menu(__scope, state, book_id)}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_completion_list_stays_in_the_window() {
+        let at = |x, y, rows| sigil_menu_place(x, y, 28.0, Some((1000.0, 800.0)), rows);
+        assert_eq!(at(300.0, 100.0, 3), "left:300px; top:128px;");
+        // Too near the right edge for the widest list: held to it, reaching back to the caret.
+        assert_eq!(at(700.0, 100.0, 3), "left:auto; right:8px; min-width:292px; top:128px;");
+        assert_eq!(at(980.0, 100.0, 3), "left:auto; right:8px; min-width:200px; top:128px;");
+        // No room under the line: above it.
+        assert_eq!(at(300.0, 750.0, 3), "left:300px; top:auto; bottom:50px;");
+        assert_eq!(sigil_menu_place(30.0, 5.0, 28.0, None, 3), "left:30px; top:33px;");
     }
 }
