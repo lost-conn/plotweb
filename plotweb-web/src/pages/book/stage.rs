@@ -344,21 +344,6 @@ fn took_keyboard(state: BookState, pane: PaneState) {
     untracked(|| surface::focus(state, pane.id));
 }
 
-/// A press in a pane while a word is being composed in another: that one's editor gives the
-/// keyboard up, which ends the composition into its own document.
-pub(super) fn end_composition(state: BookState, press: &web_sys::Event) {
-    use wasm_bindgen::JsCast;
-    let pressed = press
-        .target()
-        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-        .and_then(|el| el.closest("[data-pane]").ok().flatten())
-        .and_then(|el| el.get_attribute("data-pane"));
-    let Some(pressed) = pressed else { return };
-    for pane in state.all_panes().into_iter().filter(|p| p.id.to_string() != pressed) {
-        pane.handle.get().blur();
-    }
-}
-
 /// A press in `pane` (§3.1): it is focused before the press does anything else.
 fn pressed_in(state: BookState, pane: PaneState) {
     untracked(|| {
