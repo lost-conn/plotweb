@@ -1978,7 +1978,9 @@ the account cannot open is never drawn, and its record is not touched.
   editor, as the engine types for all of them through one field: it could have been
   committed there, and where the browser does not end it on a press (DevTools' own input;
   no real input method was tried) that editor took no keys at all. A press in another pane
-  now ends it first, where it was written (`stage::end_composition`; `panes-ime.spec.ts`).
+  now ends it first, where it was written (`panes-ime.spec.ts`). Since 2026-12-21 so does
+  any press, with one pane too, and any change of what the pane shows
+  (`pages/book/composing.rs`; `composing-leave.spec.ts`).
   The panes' own keys do nothing while a word is being composed. On the desktop rinch drops
   an unfinished composition when its editor loses the keyboard, as with one pane.
 - Closing a pane, or a page with several, left its surface bound and its document counted as

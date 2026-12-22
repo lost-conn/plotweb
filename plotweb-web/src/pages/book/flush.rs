@@ -144,6 +144,8 @@ pub(in crate::pages::book) fn flush_chapter_title(state: BookState, store: AppSt
 /// written too.
 pub(in crate::pages::book) fn flush_surface(state: BookState, store: AppStore, pane: PaneState) {
     let state = state.at(pane);
+    // First: a word still being composed is an edit of what the pane shows now.
+    super::composing::end_in(pane);
     super::scene_card::flush_synopsis(state, store);
     flush_chapter_title(state, store, pane);
     match pane.view.get() {
@@ -170,6 +172,8 @@ pub(in crate::pages::book) fn flush_all(state: BookState, store: AppStore) {
 pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
     // A synopsis being typed is saved too; its field stays open for the author's return.
     for pane in state.all_panes() {
+        // A word half composed as the author switches apps goes into its document too.
+        super::composing::end_in(pane);
         super::scene_card::save_synopsis_now(state.at(pane), store);
         flush_chapter_title(state, store, pane);
         if let BookPane::NoteEditor(id) = pane.view.get() {
