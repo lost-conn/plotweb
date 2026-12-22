@@ -802,15 +802,13 @@ pub async fn ws_author_feedback(
         .into_response()
 }
 
-/// The channel a reader's socket on link `token` hears: its manuscript's
-/// (`ws::reader_channel`, P9a), so a reader never hears of another manuscript's
-/// feedback. `None` for a link that cannot be opened (unknown, deactivated, or its
-/// manuscript paused): the socket is closed at once.
+/// The channel a reader's socket on link `token` hears: that link's own
+/// (`ws::reader_channel`), so a reader never hears of another reader's feedback. `None`
+/// for a link that cannot be opened (unknown, deactivated, or its manuscript paused):
+/// the socket is closed at once.
 pub async fn reader_socket_channel(state: &AppState, token: &str) -> Option<String> {
     let link = crate::routes::beta::open_link(state, token).await.ok()?;
-    let book_id = link.string("book_id")?;
-    let root = link.string("manuscript_id")?;
-    Some(crate::ws::reader_channel(&book_id, &root))
+    Some(crate::ws::reader_channel(&link.string("uuid")?))
 }
 
 /// WebSocket endpoint for reader feedback (public, token-based).
@@ -825,7 +823,7 @@ pub async fn ws_reader_feedback(
 
 /// Relay every message on `channels` to the socket until it closes. A reader's socket
 /// (`reader` = its link's token) is closed at the first keepalive after its link stops
-/// opening on the same channel (deactivated, deleted, its manuscript trashed or moved).
+/// opening (deactivated, deleted, its manuscript trashed).
 async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, channels: Vec<String>, reader: Option<String>) {
     let Some(first) = channels.first().cloned() else {
         return;

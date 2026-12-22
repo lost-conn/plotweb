@@ -963,9 +963,7 @@ pub async fn reader_create_feedback(
 
     let comment = req.comment.trim().to_string();
 
-    // The link's readers (its manuscript, which the section was just checked against).
-    let readers = manuscript_of(&link);
-    broadcast_for(&state, &book_id, Some(&readers), false, &WsMessage::NewFeedback(BetaFeedback {
+    broadcast_for(&state, &book_id, Some(&link_id), false, &WsMessage::NewFeedback(BetaFeedback {
         id: id.clone(),
         link_id: link_id.clone(),
         chapter_id: req.chapter_id.clone(),
@@ -1046,8 +1044,6 @@ pub async fn reader_reply_to_feedback(
     if owned.is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "feedback not found" })));
     }
-    // The thread is this link's: its readers hear the reply.
-    let readers = manuscript_of(&link);
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1064,7 +1060,7 @@ pub async fn reader_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    broadcast_for(&state, &book_id, Some(&readers), false, &WsMessage::NewReply {
+    broadcast_for(&state, &book_id, Some(&link_id), false, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1135,8 +1131,7 @@ pub async fn resolve_feedback(
         ))
         .await;
 
-    let readers = thread_readers(&state, &book_id, &fb).await;
-    broadcast_for(&state, &book_id, readers.as_deref(), row_is_agent(&fb), &WsMessage::FeedbackResolved {
+    broadcast_for(&state, &book_id, thread_link(&fb).as_deref(), row_is_agent(&fb), &WsMessage::FeedbackResolved {
         feedback_id: feedback_id.clone(),
         resolved,
     });
@@ -1171,13 +1166,10 @@ pub async fn delete_feedback(
             .await;
     }
 
-    // An id that was never an agent's goes out as before (to its section's readers
-    // when it was a row); an agent comment's id is news only to the author.
-    let readers = match &fb {
-        Some(fb) => thread_readers(&state, &book_id, fb).await,
-        None => None,
-    };
-    broadcast_for(&state, &book_id, readers.as_deref(), agent, &WsMessage::FeedbackDeleted {
+    // An id that was never an agent's goes to the author (and its thread's link when it
+    // was a row); an agent comment's id is news only to the author's own channel.
+    let link = fb.as_ref().and_then(thread_link);
+    broadcast_for(&state, &book_id, link.as_deref(), agent, &WsMessage::FeedbackDeleted {
         feedback_id: feedback_id.clone(),
     });
 
@@ -1226,8 +1218,7 @@ pub async fn author_reply_to_feedback(
 
     let reply_content = req.content.trim().to_string();
 
-    let readers = thread_readers(&state, &book_id, &fb).await;
-    broadcast_for(&state, &book_id, readers.as_deref(), agent, &WsMessage::NewReply {
+    broadcast_for(&state, &book_id, thread_link(&fb).as_deref(), agent, &WsMessage::NewReply {
         feedback_id: feedback_id.clone(),
         reply: BetaFeedbackReply {
             id: id.clone(),
@@ -1520,15 +1511,14 @@ pub(crate) fn row_is_agent(row: &crate::rhype::RhypeObject) -> bool {
 }
 
 /// Send a feedback event to the right audience: for reader feedback, the book's
-/// shared channel (the author) and the channel of the readers of the thread's link
-/// (`readers`: its manuscript's root, [`thread_readers`]); for anything touching an
-/// agent's comment, the author's channel alone — readers must never learn about those,
-/// not even by id.
+/// shared channel (the author) and the channel of the link the thread was begun on
+/// (`link_id`, [`thread_link`]); for anything touching an agent's comment, the author's
+/// channel alone — readers must never learn about those, not even by id.
 ///
-/// A thread's events follow its link (P9a review), never the manuscript that holds its
-/// section now: a scene moved to another manuscript, the notes or the trash keeps its
-/// thread with the readers it began with, and is never shown to another manuscript's.
-pub(crate) fn broadcast_for(state: &AppState, book_id: &str, readers: Option<&str>, author_only: bool, msg: &WsMessage) {
+/// Never wider than the link: the other readers of a manuscript are other people. A
+/// thread's events follow its link wherever its section goes (another manuscript, the
+/// notes, the trash).
+pub(crate) fn broadcast_for(state: &AppState, book_id: &str, link_id: Option<&str>, author_only: bool, msg: &WsMessage) {
     if author_only {
         state
             .broadcaster
@@ -1536,33 +1526,18 @@ pub(crate) fn broadcast_for(state: &AppState, book_id: &str, readers: Option<&st
         return;
     }
     state.broadcaster.broadcast(book_id, msg);
-    if let Some(root) = readers {
-        state.broadcaster.broadcast(&crate::ws::reader_channel(book_id, root), msg);
+    if let Some(link_id) = link_id {
+        state.broadcaster.broadcast(&crate::ws::reader_channel(link_id), msg);
     }
 }
 
-/// The readers a feedback row's thread belongs to: the manuscript root its link reads
-/// (an empty field: the stored primary; never paused here, a paused link's sockets are
-/// closed anyway). `None` for an agent's row, a row with no link, or a link gone.
-pub(crate) async fn thread_readers(state: &AppState, book_id: &str, row: &crate::rhype::RhypeObject) -> Option<String> {
+/// The link a feedback row's thread was begun on. `None` for an agent's row or a row
+/// with no link.
+fn thread_link(row: &crate::rhype::RhypeObject) -> Option<String> {
     if row_is_agent(row) {
         return None;
     }
-    let link_id = row.string("link_id").filter(|l| !l.is_empty())?;
-    let link = state
-        .rhype
-        .find_one(format!(
-            "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
-            quote(&link_id),
-            quote(book_id)
-        ))
-        .await
-        .ok()
-        .flatten()?;
-    match crate::beta_frozen::link_root(state, book_id, &manuscript_of(&link), true).await {
-        crate::beta_frozen::LinkRoot::Reads(root) => Some(root),
-        crate::beta_frozen::LinkRoot::Paused => None,
-    }
+    row.string("link_id").filter(|l| !l.is_empty())
 }
 
 /// Every piece of feedback on a book the author sees: each beta reader's, plus the
