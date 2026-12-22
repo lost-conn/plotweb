@@ -25,7 +25,10 @@ pub fn is_on(stored: Option<&[u8]>) -> bool {
     stored != Some(b"0".as_slice())
 }
 
-/// Read the switch off this device into `store.split_panes` ([`is_on`]).
+/// Read the switch off this device into `store.split_panes` ([`is_on`]), before this
+/// returns: the first project drawn asks for it. On the desktop too, though it reads the
+/// device's store: natively that is a file read done by the first poll
+/// (`local_store::spawn`), never a wait.
 pub fn hydrate(store: AppStore) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -63,6 +66,19 @@ pub fn persist(enabled: bool) {
 #[cfg(test)]
 mod tests {
     use super::is_on;
+
+    /// The desktop has no `localStorage`: a device that turned split panes off must not open
+    /// its first project with them because the answer came after the page.
+    #[test]
+    fn the_desktop_knows_the_switch_as_soon_as_it_has_been_read() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::local_store::use_test_backend(std::rc::Rc::new(rinch_storage::FsStore::open(dir.path()).unwrap()));
+        super::persist(false);
+        let store = crate::store::AppStore::new();
+        assert!(store.split_panes.get(), "on until this device says otherwise");
+        super::hydrate(store);
+        assert!(!store.split_panes.get(), "read by the time `hydrate` returns");
+    }
 
     #[test]
     fn on_unless_this_device_turned_it_off() {

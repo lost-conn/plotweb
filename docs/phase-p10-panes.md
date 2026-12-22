@@ -2493,11 +2493,12 @@ phone and, on the web, hears the visual viewport for the soft keyboard. `state.r
 1. **The switch, on by default.** `localStorage["panes/v1/split"]` (web) and the device
    store's key of the same name (desktop) were written `"1"` or `"0"` and only ever by the
    switch, so "never set" is a missing key: on. A device that turned it off has `"0"` and
-   stays off; anything else (an empty or unknown value) reads as on. On the desktop the
-   store is read asynchronously, so a project opened in the first moments after start, on
-   a device that turned the switch off, could open with panes and then lose them when the
-   value lands; the switch is read as a project opens, as before (§19), so in practice the
-   value is there first. Not seen by hand.
+   stays off; anything else (an empty or unknown value) reads as on. On the desktop it
+   is in the device's store, which is asked through an async call but answered before
+   `hydrate` returns: natively a store read is a file read, done by the first poll
+   (`local_store::spawn`), so no project can open ahead of the setting (host
+   `the_desktop_knows_the_switch_as_soon_as_it_has_been_read`; this section said
+   otherwise before the review).
 2. **Which width draws what** (`panes_model::drawing`): one pane is always drawn as itself
    above a phone's width; at ≤ 768px the panes are stops; under 1000px, two panes or more
    are tabs **whatever their shape** (a column of stacked panes too, which P10d drew as a
@@ -2679,3 +2680,68 @@ budgets.
   after it) and the preset Side by side (three tabs to two). Not tried on the desktop: the
   strip's own arrow keys (the keyboard goes into the pane on a press; the browser test
   covers them), a follow pane as a tab, a real touch screen.
+
+### 22.4 Review round 1
+
+Each fault below was made to fail first in the browser, on the reviewed build
+(`panes-narrow-more.spec.ts`), then fixed.
+
+1. **The keyboard goes with the front.** As stops, Ctrl+Alt+arrows brought another pane to
+   the front and left the keyboard in the one now hidden, which the next key typed into and
+   pulled back. Two rules now. A key that moves the front gives the new pane the keyboard,
+   on a phone too (`focus_move`, Enter on the strip: `keyboard_after_press`); only a press
+   is kept from bringing a phone's keyboard up (`keyboard_to`, now by `touch_first`, so a
+   narrow window with a mouse gets the keyboard as the tabs do). And one at a time, **a pane
+   not in front never keeps the keyboard**, whatever brought the other forward: a tap, a
+   key, an open, a split, a close, a preset, a narrower window (`hidden_panes_let_go`, one
+   effect on which pane is in front).
+2. **A press on a stop ends wherever it ends.** A touch the browser takes over
+   (`pointercancel`: a swipe, a system gesture) or lets go off the stop with no move first
+   left the long press running, and the stop closed under nobody's finger. On the web the
+   window hears every release and cancel, once per thread for whichever page is open
+   (`hear_stop_releases`, beside `hear_drag_ends`). The desktop hears a mouse's release or
+   leave on the stop; a cancelled touch on a desktop touch screen is not reported to an
+   element by rinch, so there the long press can still run out (no touch screen to try).
+3. **A long press on another stop goes back** to the pane that was in front as the press
+   began, with the keyboard where there is one: a mouse's click selects the stop at the
+   press, and its neighbour used to be what was left in front. The stop in front, held,
+   gives way to its neighbour as with any close (`close_pressed`).
+4. **A tab's × leaves the keyboard where it is** (`data-nofocus`): closing a tab behind the
+   one being written in dropped it to the page.
+5. **The safe area.** The stops are 52px **and** `env(safe-area-inset-bottom)`, both
+   message lines above them move with it, and the stage is measured, so it is shorter by
+   as much (tested with a 34px inset).
+6. **A stop pressed with a word half composed.** The press took the browser's focus, which
+   ended the word into the scene, which counted as writing, which put the stops away from
+   under the press: the tap was lost. A press on the strip no longer takes the keyboard
+   itself (`data-nofocus`); the pane left behind lets go of it (item 1), its word ends in
+   its own scene, and text arriving in a pane behind the one in front neither brings that
+   pane back nor counts as writing (`stage::behind`). Nothing was needed in rinch.
+   Nothing here ends a composition: that is `stage::end_composition`'s, which PR #140
+   replaces (`composing.rs`, a word ended at every press, before the page hears it). **To
+   check when the two meet**: #140 ends the word while its scene is still in front, so by
+   reading it counts as writing again and may put the stops away before the tap is heard
+   (390px; the tabs only fade). If the test "a tab or stop pressed with a word half
+   composed…" says so, keep the stops mounted and hidden while the author writes, instead
+   of taking them out. #140 also gives the keyboard back to that scene just before the
+   switch; `hidden_panes_let_go` runs after it, on the switch itself.
+7. **Smaller.** Pinch zoom is no keyboard (`keyboard_is_up` counts the viewport's scale). A
+   refused long press no longer swallows the next click (`stop_released`). Only the main
+   button is a long press. Two stale comments.
+
+**Noted, not changed.** The × of a tab is inside the `tablist` without being a tab, which
+ARIA does not allow for; it is out of the Tab order, and Delete on the tab does the same.
+
+**Asked, and answered.** The desktop's switch: no race (§22.1, item 1). The two
+`appears-in` tests that ran out their four minutes with the switch on: the tests' own
+assumption, not a fault. They press the *editor's* Back to return to the note, and with the
+switch on the entry opened its scene **beside** the note, which never left; that Back is
+not drawn (a strip has its own), so the click waited for it until the limit. The same path
+with panes is in `panes-once.spec.ts` ("every way of opening…"). Tried now with the
+default on, and right without a change: the phone spine's Back; a card and a tick dropped
+with one pane open; 1000px and 768px crossed with a sigil menu open and in the middle of a
+drag.
+
+**Found, older than this slice, left.** Choosing a sigil menu's row with the mouse drops
+the keyboard (the next word typed goes nowhere until the text is clicked), at any width; and
+the menu, opened at the caret, is not held to the window's right edge.

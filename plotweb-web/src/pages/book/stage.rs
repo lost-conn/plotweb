@@ -312,7 +312,18 @@ pub(super) fn shown_there(state: BookState, id: PaneId) {
 /// The browser still has that press to finish: it gives the keyboard to what was pressed,
 /// in the pane just left, and that focus must not take the focus back. So until it is
 /// over only `id` may take the focus from the keyboard ([`took_keyboard`]).
+///
+/// Not on a phone, where opening or looking at something would bring its keyboard up.
 pub(super) fn keyboard_to(state: BookState, id: PaneId, into_text: bool) {
+    if drawn(state) == Drawing::Stops && crate::platform::touch_first() {
+        return;
+    }
+    keyboard_after_press(state, id, into_text);
+}
+
+/// [`keyboard_to`], wherever the panes are drawn: asked for with a key, so there is a
+/// keyboard to go on with.
+fn keyboard_after_press(state: BookState, id: PaneId, into_text: bool) {
     let guard = state.focus_guard.get().map_or(1, |(_, n)| n.wrapping_add(1));
     state.focus_guard.set(Some((id, guard)));
     rinch_core::reactive::unowned(|| {
@@ -329,18 +340,30 @@ pub(super) fn keyboard_to(state: BookState, id: PaneId, into_text: bool) {
     });
 }
 
-/// [`keyboard_to`], now.
+/// The keyboard to pane `id`, now.
 fn give_keyboard(state: BookState, id: PaneId, into_text: bool) {
-    // On a phone this would bring up the keyboard for opening something.
-    if drawn(state) == Drawing::Stops {
-        return;
-    }
     let Some(pane) = state.pane(id) else { return };
     if into_text && pane.node().is_some() && pane.node() == pane.loaded.get() {
         pane.handle.get().focus();
     } else if let Some(root) = pane.root.get() {
         root.focus();
     }
+}
+
+/// Drawn one at a time (tabs, stops), a pane that is not in front never keeps the keyboard,
+/// however another came to the front (a tap, a key, an open, a close, a preset, a narrower
+/// window): what is typed next would go into text nobody sees. A word still being composed
+/// ends into its own document as its editor lets go.
+fn hidden_panes_let_go(__scope: &mut RenderScope, state: BookState) {
+    let front = Memo::new(move || drawn(state).one_at_a_time().then(|| state.layout.with(|l| l.focus)));
+    __scope.create_effect(move || {
+        let Some(front) = front.get() else { return };
+        untracked(|| {
+            for pane in state.all_panes().into_iter().filter(|p| p.id != front) {
+                pane.handle.get().blur();
+            }
+        });
+    });
 }
 
 /// The keyboard arrived in `pane` (Tab, a click, a screen reader): it is the focused one.
@@ -426,9 +449,16 @@ pub(super) fn sheet(state: BookState) -> bool {
     binder_as(state) == panes_model::BinderAs::Sheet
 }
 
+/// Whether `pane` is behind the one in front: drawn as tabs or stops, and not the focused one.
+pub(super) fn behind(state: BookState, pane: PaneState) -> bool {
+    state.split && drawn(state).one_at_a_time() && state.layout.with(|l| l.focus) != pane.id
+}
+
 /// The author typed in `pane`, in its text, its title or its card, before anything of it is
 /// saved: the pane stops following (§3.3), so nothing retargets it under what is being
-/// written, and it is the focused one, however the keyboard got there.
+/// written, and it is the focused one, however the keyboard got there. One at a time, a pane
+/// not in front has no keyboard ([`hidden_panes_let_go`]): text arriving in it is the end of
+/// a word that was being composed as the author went to another tab, and stays behind.
 pub(super) fn author_typed(state: BookState, store: AppStore, pane: PaneState) {
     if !state.split {
         return;
@@ -436,7 +466,7 @@ pub(super) fn author_typed(state: BookState, store: AppStore, pane: PaneState) {
     untracked(|| {
         super::follow::pin(state, store, pane);
         // Not for Find's walk: its replacements are made in whatever pane shows a scene.
-        if state.find_busy.get().is_none() {
+        if state.find_busy.get().is_none() && !behind(state, pane) {
             surface::focus(state, pane.id);
         }
     });
@@ -1116,6 +1146,7 @@ pub(super) fn install(__scope: &mut RenderScope, state: BookState, store: AppSto
             }
         });
     });
+    hidden_panes_let_go(__scope, state);
     // The open manuscript is the focused pane's, while it shows something that is one's
     // (§3.4): a note, the timeline and the calendar leave it as it was.
     __scope.create_effect(move || {
@@ -1170,8 +1201,9 @@ pub(super) fn drag_started(state: BookState, id: &str, opens: Opens) {
 }
 
 thread_local! {
-    /// The page whose drags [`hear_drag_ends`]'s one listener ends.
-    static DRAG_PAGE: std::cell::Cell<Option<BookState>> = const { std::cell::Cell::new(None) };
+    /// The page whose drags, and presses on a stop, the one listener of each ends
+    /// ([`hear_drag_ends`], [`hear_stop_releases`]).
+    static OPEN_PAGE: std::cell::Cell<Option<BookState>> = const { std::cell::Cell::new(None) };
     static HEARS_DRAG_ENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1182,12 +1214,14 @@ thread_local! {
 /// lives as long as the thread, so it is registered once, and hears whichever page is
 /// open now (and nothing of a page that has left).
 pub(super) fn hear_drag_ends(state: BookState) {
-    DRAG_PAGE.with(|p| p.set(Some(state)));
+    OPEN_PAGE.with(|p| p.set(Some(state)));
     if HEARS_DRAG_ENDS.with(|h| h.replace(true)) {
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    hear_stop_releases();
     rinch_core::on_element_drag_end(|| {
-        if let Some(state) = DRAG_PAGE.with(|p| p.get()).filter(|s| s.live()) {
+        if let Some(state) = OPEN_PAGE.with(|p| p.get()).filter(|s| s.live()) {
             every_drag_ended(state);
         }
     });
@@ -1783,14 +1817,13 @@ fn stage_style(state: BookState, (width, height): (f32, f32)) -> String {
     }
     let tracks = match drawn(state) {
         Drawing::Columns => state.layout.with(|l| panes_model::column_px(width, l)),
-        // One pane at a time until P10f: the focused one, the whole width (§19).
+        // One pane at a time: the focused one, the whole width (§6.2, §6.3).
         Drawing::Tabs | Drawing::Stops => vec![width],
     };
     let tracks: Vec<String> = tracks.iter().map(|w| format!("{w}px")).collect();
     format!("grid-template-columns:{};grid-template-rows:{height}px;", tracks.join(" "))
 }
 
-/// Where pane `id` is drawn, when the panes are drawn as columns.
 /// Is a pointer at `(x, y)` in the window reaching for a pane's strip (P10d): the top of
 /// any pane drawn, a stacked one's included, while the chrome is faded for writing.
 pub(super) fn reaching_for_a_strip(state: BookState, x: f64, y: f64) -> bool {
@@ -2358,7 +2391,7 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
         }
         if key_presses(e) {
             surface::focus(state, id);
-            keyboard_to(state, id, true);
+            keyboard_after_press(state, id, true);
             return true;
         }
         match e.key.as_str() {
@@ -2392,6 +2425,11 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
                         role: "tab",
                         id: {format!("pane-tab-{id}")},
                         data-tab: {id.to_string()},
+                        // A press does not take the keyboard itself: `select_tab` says where
+                        // it goes. Taken at the press, it would end a word being composed in
+                        // the pane in front, which counts as writing and puts the stops
+                        // away from under the press.
+                        data-nofocus: "true",
                         aria-controls: {format!("pane-{id}")},
                         aria-selected: {move || if state.layout.with(|l| l.focus) == id { "true" } else { "false" }},
                         tabindex: {move || if state.layout.with(|l| l.focus) == id { "0" } else { "-1" }},
@@ -2418,11 +2456,7 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
                                 state.stop_press.set(None);
                             }
                         },
-                        onmouseup: move || {
-                            if state.stop_press.get().is_some() {
-                                state.stop_press.set(None);
-                            }
-                        },
+                        onmouseup: move || stop_released(state),
                         // Only the pressed stop's own: a press that lands with no move first
                         // (a touch) is followed by the leave of the stop the pointer was on.
                         onmouseleave: move || {
@@ -2443,6 +2477,9 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
                         div {
                             class: "pane-tab-x",
                             role: "button",
+                            // The press leaves the keyboard where it is: closing a tab
+                            // behind the one being written in must not take it away.
+                            data-nofocus: "true",
                             tabindex: "-1",
                             aria-label: {move || format!("Close {}", tab_title(state, store, id))},
                             title: "Close",
@@ -2478,10 +2515,10 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
 }
 
 /// Whether a phone's keyboard is on the screen: the visual viewport (`seen`) is a quarter or
-/// more shorter than the window (`inner`). Pinch-zoom shrinks it too, by less as a rule;
-/// both put the switcher away, which costs nothing but a moment's reach.
-pub(super) fn keyboard_is_up(inner: f64, seen: f64) -> bool {
-    inner > 0.0 && seen < inner * 0.75
+/// more shorter than the window (`inner`), in the window's own pixels: pinch zoom (`scale`)
+/// shows less of the page at a time and is no keyboard.
+pub(super) fn keyboard_is_up(inner: f64, seen: f64, scale: f64) -> bool {
+    inner > 0.0 && seen * scale < inner * 0.75
 }
 
 /// What a tab or a stop says: what its pane shows.
@@ -2491,10 +2528,15 @@ fn tab_title(state: BookState, store: AppStore, id: PaneId) -> String {
 }
 
 /// A press on stop `id` began: held [`LONG_PRESS_MS`] without moving or letting go, it
-/// closes the stop (§6.3). A stop that cannot be closed (its text has nowhere to go) says
-/// so, as its Close does.
+/// closes the stop (§6.3), and the pane that was in front as it began is in front again (a
+/// mouse's click, at the press, selects the stop first). A stop that cannot be closed (its
+/// text has nowhere to go) says so, as its Close does. The main button only.
 fn press_stop(state: BookState, store: AppStore, id: PaneId) {
     let at = rinch_core::events::get_click_context();
+    if at.button != rinch_core::events::MouseButton::Left {
+        return;
+    }
+    let front = state.layout.with(|l| l.focus);
     let n = state.stop_press.get().map_or(1, |(_, _, n)| n.wrapping_add(1));
     state.stop_pressed_long.set(None);
     state.stop_press.set(Some((id, (at.mouse_x, at.mouse_y), n)));
@@ -2505,11 +2547,58 @@ fn press_stop(state: BookState, store: AppStore, id: PaneId) {
             }
             state.stop_press.set(None);
             state.stop_pressed_long.set(Some(id));
-            if let Some(pane) = state.pane(id) {
-                close(state, store, pane);
-            }
+            close_pressed(state, store, id, front);
         })
     });
+}
+
+/// Close stop `id`, held down, and go back to `front`, the pane that was in front before.
+fn close_pressed(state: BookState, store: AppStore, id: PaneId, front: PaneId) {
+    let Some(pane) = state.pane(id) else { return };
+    let back = front != id && state.pane(front).is_some();
+    if back && state.layout.with(|l| l.focus) == id {
+        surface::focus(state, front);
+    }
+    close(state, store, pane);
+    if back && state.layout.with(|l| l.focus) == front {
+        // The press had the keyboard, on a stop that is gone.
+        write_on_in(state, front);
+    }
+}
+
+/// The press on a stop is over: let go, or taken over by the browser for a swipe or a
+/// system gesture. The click a release still ends in is asked about first ([`press_stop`]).
+fn stop_released(state: BookState) {
+    untracked(|| {
+        state.stop_press.set_if_changed(None);
+        if state.stop_pressed_long.get().is_some() {
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(0, move || {
+                    if state.live() {
+                        state.stop_pressed_long.set(None);
+                    }
+                })
+            });
+        }
+    });
+}
+
+/// Web: hear every release and every cancelled touch, wherever it ends: a stop hears only
+/// those over it, and no cancel. On the window for as long as the thread lives, so added
+/// once ([`hear_drag_ends`]), for whichever page is open.
+#[cfg(target_arch = "wasm32")]
+fn hear_stop_releases() {
+    use wasm_bindgen::JsCast;
+    let Some(window) = crate::platform::window() else { return };
+    let ended = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
+        if let Some(state) = OPEN_PAGE.with(|p| p.get()).filter(|s| s.live()) {
+            stop_released(state);
+        }
+    }) as Box<dyn FnMut(_)>);
+    for name in ["pointerup", "pointercancel"] {
+        window.add_event_listener_with_callback_and_bool(name, ended.as_ref().unchecked_ref(), true).ok();
+    }
+    ended.forget();
 }
 
 /// The message line at the foot of the stage, said aloud too.
@@ -2852,10 +2941,41 @@ mod tests {
 
     #[test]
     fn the_keyboard_is_up_when_the_visible_part_is_a_quarter_shorter() {
-        assert!(keyboard_is_up(800.0, 420.0));
-        assert!(keyboard_is_up(800.0, 599.0));
-        assert!(!keyboard_is_up(800.0, 600.0));
-        assert!(!keyboard_is_up(800.0, 800.0));
-        assert!(!keyboard_is_up(0.0, 0.0), "nothing measured yet");
+        assert!(keyboard_is_up(800.0, 420.0, 1.0));
+        assert!(keyboard_is_up(800.0, 599.0, 1.0));
+        assert!(!keyboard_is_up(800.0, 600.0, 1.0));
+        assert!(!keyboard_is_up(800.0, 800.0, 1.0));
+        assert!(!keyboard_is_up(0.0, 0.0, 1.0), "nothing measured yet");
+        // Zoomed in to twice the size: half the page is seen, and no keyboard is up.
+        assert!(!keyboard_is_up(800.0, 400.0, 2.0));
+        assert!(keyboard_is_up(800.0, 210.0, 2.0), "one is, zoomed in or not");
+    }
+
+    #[test]
+    fn text_that_arrives_late_in_a_hidden_pane_leaves_the_tab_in_front() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        for (width, front) in [(390.0, ids[1]), (900.0, ids[1]), (1600.0, ids[0])] {
+            state.workspace_px.set(width);
+            surface::focus(state, ids[1]);
+            // As tabs or stops: the end of a word being composed as the author left. Side by
+            // side, typing says where the author is.
+            author_typed(state, store, state.pane(ids[0]).unwrap());
+            assert_eq!(state.layout.with(|l| l.focus), front, "at {width}px");
+        }
+    }
+
+    #[test]
+    fn a_stop_held_down_closes_and_the_one_in_front_before_is_in_front_again() {
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        state.workspace_px.set(390.0);
+        let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        // A mouse's click selected the stop as the press began.
+        surface::focus(state, ids[2]);
+        close_pressed(state, store, ids[2], ids[0]);
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.focus)), (2, ids[0]));
+        // The stop in front itself: its neighbour, as with any close.
+        close_pressed(state, store, ids[0], ids[0]);
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.focus)), (1, ids[1]));
     }
 }

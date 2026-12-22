@@ -579,8 +579,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     bail_if_stale!();
                     let Some(window) = crate::platform::window() else { return };
                     let inner = window.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let seen = window.visual_viewport().map_or(inner, |v| v.height());
-                    let up = stage::keyboard_is_up(inner, seen);
+                    let (seen, scale) = window.visual_viewport().map_or((inner, 1.0), |v| (v.height(), v.scale()));
+                    let up = stage::keyboard_is_up(inner, seen, scale);
                     if state.keyboard_up.get() != up {
                         state.keyboard_up.set(up);
                         if !up {

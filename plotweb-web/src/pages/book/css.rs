@@ -3213,7 +3213,14 @@ pub(super) const STAGE_CSS: &str = r#"
     -webkit-touch-callout: none;
 }
 .pane-switch.is-tabs { height: 36px; border-bottom: 1px solid var(--rinch-color-border); padding: 0 6px; gap: 2px; }
-.pane-switch.is-stops { height: 52px; border-top: 1px solid var(--rinch-color-border); }
+/* Clear of a phone's own bar at the foot of the screen, as the bottom sheets are. */
+.pane-switch.is-stops {
+    height: 52px;
+    height: calc(52px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    box-sizing: border-box;
+    border-top: 1px solid var(--rinch-color-border);
+}
 .pane-tab-wrap { position: relative; display: flex; align-items: center; flex: none; min-width: 0; }
 .pane-switch.is-tabs .pane-tab-wrap { max-width: 220px; border-radius: 6px 6px 0 0; margin-top: 4px; }
 .pane-switch.is-tabs .pane-tab-wrap.on {
@@ -3241,8 +3248,8 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane-tab:focus-visible { box-shadow: var(--pw-focus-ring); border-radius: 4px; }
 .pane-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
 /* The message lines sit above a phone's switcher, never over a stop. */
-.pane-toast.above-stops { bottom: 64px; max-width: calc(100vw - 24px); }
-.book-workspace > .binder-toast.above-stops { bottom: 64px; }
+.pane-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 24px); }
+.book-workspace > .binder-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
 .pane-tab-follow { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--rinch-color-teal-6); }
 .pane-tab-x {
     width: 22px;
