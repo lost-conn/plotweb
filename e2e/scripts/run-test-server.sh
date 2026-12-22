@@ -16,14 +16,29 @@ cd "$REPO_ROOT"
 # change is invisible to the whole suite, so specs written to catch a client bug pass
 # against the client that still has it. That is not a hypothetical — it hid the fix for
 # the double-writer bug for two runs, and would have hidden the bug itself.
-NEWER=""
-if [[ -f plotweb-web/dist/index.html ]]; then
-  NEWER="$(find plotweb-web/src plotweb-web/index.html plotweb-web/Cargo.toml \
-    crates -newer plotweb-web/dist/index.html -print -quit 2>/dev/null || true)"
+#
+# `PLOTWEB_E2E_PERF=1` (`npm run test:perf`, e2e/perf/) serves a release build with the
+# P10a harness compiled in (`--features perf-harness`) from its own `dist-perf/`, so the
+# suite's `dist/` never carries it.
+DIST="dist"
+TRUNK_ARGS=()
+if [[ -n "${PLOTWEB_E2E_PERF:-}" ]]; then
+  DIST="dist-perf"
+  TRUNK_ARGS=(--release --features perf-harness --dist dist-perf)
 fi
-if [[ ! -f plotweb-web/dist/index.html || -n "$NEWER" ]]; then
-  echo "[e2e] building frontend (trunk build)…"
-  (cd plotweb-web && trunk build)
+NEWER=""
+if [[ -f "plotweb-web/${DIST}/index.html" ]]; then
+  NEWER="$(find plotweb-web/src plotweb-web/index.html plotweb-web/Cargo.toml \
+    crates -newer "plotweb-web/${DIST}/index.html" -print -quit 2>/dev/null || true)"
+fi
+if [[ ! -f "plotweb-web/${DIST}/index.html" || -n "$NEWER" ]]; then
+  # `${a[@]+"${a[@]}"}`: an empty array under `set -u` aborts bash before 4.4.
+  echo "[e2e] building frontend (trunk build ${TRUNK_ARGS[*]+${TRUNK_ARGS[*]}})…"
+  (cd plotweb-web && trunk build ${TRUNK_ARGS[@]+"${TRUNK_ARGS[@]}"})
+fi
+if [[ -n "${PLOTWEB_E2E_PERF:-}" ]]; then
+  # Served as /p10a-harness.txt: how the perf specs tell this build from `dist/`.
+  echo perf-harness > "plotweb-web/${DIST}/p10a-harness.txt"
 fi
 
 echo "[e2e] building server…"
@@ -36,7 +51,7 @@ trap 'rm -rf "$E2E_STATE"' EXIT
 export DATABASE_URL="sqlite:${E2E_STATE}/plotweb.db"
 export DATA_DIR="${E2E_STATE}/books"
 export RHYPEDB_DATA_DIR="${E2E_STATE}/rhypedb"
-export DIST_DIR="${REPO_ROOT}/plotweb-web/dist"
+export DIST_DIR="${REPO_ROOT}/plotweb-web/${DIST}"
 # The canonical CRDT store belongs in the throwaway state too. Left unset it defaults
 # to `data/crdt` under the repo, so runs would inherit each other's canonical documents
 # — which for sync tests is the difference between a fresh device and one that has
@@ -48,7 +63,10 @@ export PLOTWEB_CRDT_DIR="${E2E_STATE}/crdt"
 # three variables is set, whatever this shell happens to export.
 unset PLOTWEB_CUTOVER_BOOKS PLOTWEB_PROJECTS_BOOKS PLOTWEB_BINDER_BOOKS PLOTWEB_F6
 case "${PLOTWEB_E2E_MODE:-}" in
-  "") ;;
+  "")
+    # Makes a second manuscript in one step (tests/legacy-device.ts; the UI can too since P9d).
+    cargo build -p plotweb-crdt --example legacy_edit
+    ;;
   flips)
     # `npm run test:flips`: books are moved between their old document and their project,
     # and the binder switched off, through two files in the state dir, re-read when they

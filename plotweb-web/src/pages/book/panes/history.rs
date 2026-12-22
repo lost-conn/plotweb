@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::api;
 
 use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 
 /// One passage a restore kept aside (`GET …/history/{cp}/aside`, phase P, P5): text
 /// that was outside the manuscript when a version was restored over it. Read-only.
@@ -91,6 +91,12 @@ fn has_more(page_len: usize) -> bool {
     page_len >= PAGE
 }
 
+/// What History says over the versions of a manuscript in the trash (P9d).
+fn in_trash_text(title: &str) -> String {
+    let what = if title.trim().is_empty() { "This manuscript" } else { title };
+    format!("{what} is in the trash. Its versions can be read here; restore it from the trash to restore one.")
+}
+
 /// The divider above the archive: the day version history began.
 fn divider_label(started_at: &str) -> String {
     format!("Before {}", started_at.get(..10).unwrap_or(started_at))
@@ -112,6 +118,9 @@ pub struct HistoryLists {
     archive_more: Signal<bool>,
     /// The author asked to see the archive.
     archive_shown: Signal<bool>,
+    /// The manuscript these versions are of (phase P, P9c, §2.7), as every history request
+    /// names it: `None` for a project with one (its requests unchanged).
+    pub ms: Signal<Option<String>>,
 }
 
 impl HistoryLists {
@@ -123,36 +132,75 @@ impl HistoryLists {
             archive: Signal::new(Vec::new()),
             archive_more: Signal::new(false),
             archive_shown: Signal::new(false),
+            ms: Signal::new(None),
         }
     }
 
-    /// Fetch the first page of recent versions and when history began; the archive
-    /// collapses again.
-    pub fn reload(self, bid: &str) {
+    /// `manuscript=` for the manuscript these versions are of, after `sep`.
+    pub fn q(self, sep: char) -> String {
+        super::super::open_ms::query(self.ms.get().as_deref(), sep)
+    }
+
+    /// Whether an answer asked for manuscript `asked` still belongs in these lists: the
+    /// pane may have been opened for another meanwhile, whose lists it must not land in.
+    fn still_for(self, asked: &Option<String>) -> bool {
+        self.ms.get() == *asked
+    }
+
+    /// Fetch the first page of recent versions of manuscript `ms` (`None`: the only one)
+    /// and when history began; the archive collapses again.
+    pub fn reload(self, bid: &str, ms: Option<String>) {
+        if self.ms.get() != ms {
+            self.recent.set(Vec::new());
+            self.started.set(None);
+        }
+        self.ms.set(ms.clone());
+        let q = self.q('&');
         self.archive.set(Vec::new());
         self.archive_more.set(false);
         self.archive_shown.set(false);
+        let asked = ms.clone();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}"),
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}{q}"),
             move |result| {
                 if let Ok(list) = result {
-                    self.recent_more.set(has_more(list.len()));
-                    self.recent.set(list);
+                    self.land_recent(&asked, list);
                 }
             },
         );
-        api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start"), move |result| {
+        let q = self.q('?');
+        api::get::<HistoryStart>(&format!("/api/books/{bid}/history-start{q}"), move |result| {
+            if !self.still_for(&ms) {
+                return;
+            }
             if let Ok(start) = result {
                 self.started.set(start.started_at);
             }
         });
     }
 
+    /// The first page of versions asked for manuscript `asked` has come: shown only if
+    /// the pane is still that manuscript's (an answer for one it no longer shows is
+    /// dropped, never shown under another's title). Whether it was shown.
+    fn land_recent(self, asked: &Option<String>, list: Vec<CommitInfo>) -> bool {
+        if !self.still_for(asked) {
+            return false;
+        }
+        self.recent_more.set(has_more(list.len()));
+        self.recent.set(list);
+        true
+    }
+
     fn load_more_recent(self, bid: &str) {
         let offset = self.recent.get().len();
+        let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}"),
+            &format!("/api/books/{bid}/history?archived=false&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.recent_more.set(has_more(more.len()));
                     self.recent.update(|list| list.extend(more));
@@ -164,9 +212,14 @@ impl HistoryLists {
     fn load_archive(self, bid: &str) {
         self.archive_shown.set(true);
         let offset = self.archive.get().len();
+        let q = self.q('&');
+        let asked = self.ms.get();
         api::get::<Vec<CommitInfo>>(
-            &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}"),
+            &format!("/api/books/{bid}/history?archived=true&limit={PAGE}&offset={offset}{q}"),
             move |result| {
+                if !self.still_for(&asked) {
+                    return;
+                }
                 if let Ok(more) = result {
                     self.archive_more.set(has_more(more.len()));
                     self.archive.update(|list| list.extend(more));
@@ -176,16 +229,19 @@ impl HistoryLists {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_history_commit(
     __scope: &mut RenderScope,
+    history: HistoryLists,
     commit: CommitInfo,
     preview_commit: Signal<Option<String>>,
     preview_chapters: Signal<Vec<Chapter>>,
     preview_content: Signal<Option<Chapter>>,
-    show_restore_confirm: Signal<Option<String>>,
+    restore: impl Fn(String) + Copy + 'static,
     bid_signal: Signal<String>,
     history_diff: Signal<Option<CommitDiff>>,
     history_aside: Signal<Option<(String, Vec<AsidePassage>)>>,
+    restorable: Memo<bool>,
 ) -> NodeHandle {
     let oid_signal = Signal::new(commit.oid.clone());
     // A checkpoint's id (`cp-…`) means nothing to an author; a git hash is how the
@@ -230,8 +286,9 @@ fn render_history_commit(
                                 history_diff.set(None);
                                 let oid2 = oid.clone();
                                 let bid2 = bid.clone();
+                                let q = history.q('?');
                                 api::get::<Vec<Chapter>>(
-                                    &format!("/api/books/{}/history/{}/chapters", bid, oid),
+                                    &format!("/api/books/{}/history/{}/chapters{q}", bid, oid),
                                     move |result| {
                                         if let Ok(chapters) = result {
                                             preview_chapters.set(chapters);
@@ -243,7 +300,7 @@ fn render_history_commit(
                                 if crate::local_book::is_project(&bid2) && plotweb_common::is_checkpoint_id(&oid2) {
                                     let cp = oid2.clone();
                                     api::get::<Vec<AsidePassage>>(
-                                        &format!("/api/books/{}/history/{}/aside", bid2, oid2),
+                                        &format!("/api/books/{}/history/{}/aside{}", bid2, oid2, history.q('?')),
                                         move |result| {
                                             if let Ok(passages) = result {
                                                 history_aside.set(Some((cp, passages)));
@@ -252,7 +309,7 @@ fn render_history_commit(
                                     );
                                 }
                                 api::get::<CommitDiff>(
-                                    &format!("/api/books/{}/history/{}/diff", bid2, oid2),
+                                    &format!("/api/books/{}/history/{}/diff{q}", bid2, oid2),
                                     move |result| {
                                         if let Ok(diff) = result {
                                             history_diff.set(Some(diff));
@@ -263,14 +320,16 @@ fn render_history_commit(
                         },
                         {move || if is_expanded() { "Hide" } else { "Preview" }}
                     }
-                    Button {
-                        variant: "light",
-                        size: "xs",
-                        color: "blue",
-                        onclick: move || {
-                            show_restore_confirm.set(Some(oid_signal.get()));
-                        },
-                        "Restore"
+                    if restorable.get() {
+                        Button {
+                            variant: "light",
+                            size: "xs",
+                            color: "blue",
+                            onclick: move || {
+                                restore(oid_signal.get());
+                            },
+                            "Restore"
+                        }
                     }
                 }
             }
@@ -294,6 +353,7 @@ fn render_history_commit(
                     for ch in preview_chapters.get() {
                         {render_history_chapter_preview(
                             __scope,
+                            history,
                             ch.clone(),
                             preview_content,
                             bid_signal,
@@ -380,6 +440,7 @@ fn history_preview_node(
 
 fn render_history_chapter_preview(
     __scope: &mut RenderScope,
+    history: HistoryLists,
     chapter: Chapter,
     preview_content: Signal<Option<Chapter>>,
     bid_signal: Signal<String>,
@@ -415,7 +476,7 @@ fn render_history_chapter_preview(
                         let ch_id = cid_signal.get();
                         if let Some(commit) = preview_commit.get() {
                             api::get::<Chapter>(
-                                &format!("/api/books/{}/history/{}/chapters/{}", bid, commit, ch_id),
+                                &format!("/api/books/{}/history/{}/chapters/{}{}", bid, commit, ch_id, history.q('?')),
                                 move |result| {
                                 // Closed, or the page left, meanwhile.
                                 if !preview_el.is_alive() {
@@ -452,9 +513,14 @@ fn render_history_chapter_preview(
 }
 
 /// Render the History pane (CSS toggle, always in DOM).
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
+pub(in crate::pages::book) fn render(
+    __scope: &mut RenderScope,
+    state: BookState,
+    store: crate::store::AppStore,
+    pane: PaneState,
+) -> NodeHandle {
+    let active_pane = pane.view;
     let BookState {
-        active_pane,
         history,
         history_preview_commit,
         history_preview_chapters,
@@ -465,6 +531,10 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         history_aside,
         ..
     } = state;
+    let restore = move |version: String| {
+        state.restore_in.set(pane.id);
+        show_restore_confirm.set(Some(version));
+    };
     let HistoryLists {
         recent,
         recent_more,
@@ -472,7 +542,12 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         archive,
         archive_more,
         archive_shown,
+        ms,
     } = history;
+    // Its versions can be restored unless they are of a manuscript now in the trash.
+    let restorable = Memo::new(move || {
+        ms.get().is_none_or(|root| store.binder.with(|b| b.as_ref().is_none_or(|v| v.is_manuscript(&root))))
+    });
     rsx! {
         div {
             class: "book-main-scroll",
@@ -487,6 +562,33 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 Text { size: "sm", color: "dimmed",
                     "Browse previous versions of your book. You can preview any version and restore it if needed."
                 }
+                // A manuscript in the trash keeps its versions, read-only (P9d, §3.2): the
+                // server refuses a restore onto it.
+                if !restorable.get() {
+                    Space { h: "xs" }
+                    div { class: "history-of", id: "history-trashed",
+                        Text { size: "sm",
+                            {move || {
+                                let root = ms.get().unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                in_trash_text(&title)
+                            }}
+                        }
+                    }
+                }
+                // Whose versions, once there are several manuscripts (P9c, §2.7).
+                if ms.get().is_some() {
+                    Space { h: "xs" }
+                    div { class: "history-of", id: "history-of",
+                        Text { size: "sm",
+                            {move || {
+                                let root = ms.get().unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                format!("Versions of {title}.")
+                            }}
+                        }
+                    }
+                }
                 Space { h: "md" }
 
                 if recent.get().is_empty() && started.get().is_none() {
@@ -496,14 +598,16 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 for commit in recent.get() {
                     {render_history_commit(
                         __scope,
+                        history,
                         commit.clone(),
                         history_preview_commit,
                         history_preview_chapters,
                         history_preview_content,
-                        show_restore_confirm,
+                        restore,
                         bid_signal,
                         history_diff,
                         history_aside,
+                        restorable,
                     )}
                 }
 
@@ -547,14 +651,16 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     for commit in archive.get() {
                         {render_history_commit(
                             __scope,
+                            history,
                             commit.clone(),
                             history_preview_commit,
                             history_preview_chapters,
                             history_preview_content,
-                            show_restore_confirm,
+                            restore,
                             bid_signal,
                             history_diff,
                             history_aside,
+                            restorable,
                         )}
                     }
 
@@ -596,5 +702,40 @@ mod tests {
         assert!(!has_more(0));
         assert!(!has_more(PAGE - 1));
         assert!(has_more(PAGE));
+    }
+
+    fn commit(oid: &str) -> CommitInfo {
+        CommitInfo { oid: oid.into(), message: String::new(), created_at: String::new(), archived: false }
+    }
+
+    /// P9c review gap: an answer for a manuscript the pane no longer shows is dropped.
+    /// The pane was opened for Tidewater, then for The Salt Road before Tidewater's list
+    /// came: Tidewater's never lands under The Salt Road's title.
+    #[test]
+    fn a_late_answer_for_a_manuscript_no_longer_shown_is_dropped() {
+        let lists = HistoryLists::new();
+        let tide = Some("ms2".to_string());
+        let salt = Some("b".to_string());
+        lists.ms.set(tide.clone());
+        lists.ms.set(salt.clone());
+        assert!(!lists.land_recent(&tide, vec![commit("cp-tide")]));
+        assert!(lists.recent.get().is_empty());
+        assert!(lists.land_recent(&salt, vec![commit("cp-salt")]));
+        assert_eq!(lists.recent.get()[0].oid, "cp-salt");
+        // The only manuscript (no name) is a manuscript of its own here too.
+        assert!(!lists.land_recent(&None, vec![commit("cp-none")]));
+        assert_eq!(lists.recent.get()[0].oid, "cp-salt");
+    }
+
+    #[test]
+    fn a_trashed_manuscripts_history_says_how_to_restore_a_version() {
+        assert_eq!(
+            in_trash_text("Tidewater"),
+            "Tidewater is in the trash. Its versions can be read here; restore it from the trash to restore one."
+        );
+        assert_eq!(
+            in_trash_text("  "),
+            "This manuscript is in the trash. Its versions can be read here; restore it from the trash to restore one."
+        );
     }
 }

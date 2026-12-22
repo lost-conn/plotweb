@@ -159,19 +159,48 @@ impl ChipState {
     }
 }
 
-/// The whole filter: the chips that are saying something.
-///
-/// Only non-[`ChipState::Off`] terms are stored, keyed by [`Term::key`], so the chip row
-/// can be rebuilt from whatever tags currently exist without disturbing the state of the
-/// chips that survive — and a tag that vanishes from every body simply stops being
-/// offered rather than silently narrowing the view forever.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Filter {
-    set: Vec<(Term, ChipState)>,
+/// A thing a chip can filter on: the notes filter's [`Term`], or the manuscript
+/// filter's scene terms (`crate::binder_model::SceneTerm`, P8d). The chips, their three
+/// states and the rule that combines them ([`ChipFilter::matches_by`]) are the same for
+/// both; only what a term holds differs.
+pub trait ChipTerm: Clone + PartialEq {
+    /// Stable identity, so a chip keeps its state when the chip row is rebuilt.
+    fn key(&self) -> String;
+    /// How the chip reads.
+    fn label(&self) -> String;
 }
 
-impl Filter {
-    pub fn state_of(&self, term: &Term) -> ChipState {
+impl ChipTerm for Term {
+    fn key(&self) -> String {
+        Term::key(self)
+    }
+    fn label(&self) -> String {
+        Term::label(self)
+    }
+}
+
+/// The whole notes filter.
+pub type Filter = ChipFilter<Term>;
+
+/// The whole filter: the chips that are saying something.
+///
+/// Only non-[`ChipState::Off`] terms are stored, keyed by [`ChipTerm::key`], so the chip
+/// row can be rebuilt from whatever tags currently exist without disturbing the state of
+/// the chips that survive — and a tag that vanishes from every body simply stops being
+/// offered rather than silently narrowing the view forever.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChipFilter<T> {
+    set: Vec<(T, ChipState)>,
+}
+
+impl<T> Default for ChipFilter<T> {
+    fn default() -> Self {
+        ChipFilter { set: Vec::new() }
+    }
+}
+
+impl<T: ChipTerm> ChipFilter<T> {
+    pub fn state_of(&self, term: &T) -> ChipState {
         let key = term.key();
         self.set
             .iter()
@@ -183,15 +212,15 @@ impl Filter {
     /// The filter that results from clicking `term`'s chip. Returns a new value rather
     /// than mutating, because the caller holds it in a `Signal` and a signal is only
     /// updated by being set.
-    pub fn cycled(&self, term: &Term) -> Filter {
+    pub fn cycled(&self, term: &T) -> Self {
         let next = self.state_of(term).next();
         let key = term.key();
-        let mut set: Vec<(Term, ChipState)> =
+        let mut set: Vec<(T, ChipState)> =
             self.set.iter().filter(|(t, _)| t.key() != key).cloned().collect();
         if next != ChipState::Off {
             set.push((term.clone(), next));
         }
-        Filter { set }
+        ChipFilter { set }
     }
 
     /// Nothing is being asked, so every note passes and no row is dimmed.
@@ -199,13 +228,13 @@ impl Filter {
         self.set.is_empty()
     }
 
-    pub fn cleared() -> Filter {
-        Filter::default()
+    pub fn cleared() -> Self {
+        Self::default()
     }
 
     /// Terms in a given state, in the order they were switched on — used for the
     /// filter bar's plain-language summary.
-    pub fn terms_in(&self, state: ChipState) -> Vec<&Term> {
+    pub fn terms_in(&self, state: ChipState) -> Vec<&T> {
         self.set
             .iter()
             .filter(|(_, s)| *s == state)
@@ -213,34 +242,43 @@ impl Filter {
             .collect()
     }
 
-    /// The rule, and the only place it lives.
+    /// The rule, and the only place it lives (the notes filter's [`Filter::matches`]
+    /// and the manuscript filter both ask it): `holds` says whether the thing being
+    /// tested holds a term.
     ///
     /// Every `must` holds, no `without` holds, and — if the OR group has any members at
     /// all — at least one of them holds. An empty group is not a demand: that is what
     /// keeps "off" and "any of" from meaning the same thing (see the module header).
-    pub fn matches(&self, note: &Note) -> bool {
+    pub fn matches_by(&self, holds: impl Fn(&T) -> bool) -> bool {
         let mut any_of_seen = false;
         let mut any_of_hit = false;
         for (term, state) in &self.set {
             match state {
                 ChipState::Off => {}
                 ChipState::Must => {
-                    if !term.held_by(note) {
+                    if !holds(term) {
                         return false;
                     }
                 }
                 ChipState::Without => {
-                    if term.held_by(note) {
+                    if holds(term) {
                         return false;
                     }
                 }
                 ChipState::AnyOf => {
                     any_of_seen = true;
-                    any_of_hit |= term.held_by(note);
+                    any_of_hit |= holds(term);
                 }
             }
         }
         !any_of_seen || any_of_hit
+    }
+}
+
+impl ChipFilter<Term> {
+    /// Whether `note` passes the notes filter ([`ChipFilter::matches_by`]).
+    pub fn matches(&self, note: &Note) -> bool {
+        self.matches_by(|term| term.held_by(note))
     }
 }
 

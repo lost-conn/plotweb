@@ -7,7 +7,7 @@ use crate::fonts;
 use crate::store::AppStore;
 
 use super::super::BookPane;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 
 const SPACING_OPTIONS: &[(f64, &str)] = &[
     (0.0, "None"),
@@ -74,22 +74,70 @@ fn filtered_fonts(category: &str, query: &str) -> Vec<fonts::FontInfo> {
 /// Persist font settings: the signal, the current book, and the project (which syncs
 /// them). `load_book_fonts` is a documented no-op on native (glyph registration is
 /// Phase 3), so the choice round-trips and saves but the desktop glyphs won't change yet.
-pub(super) fn save_font_settings(
-    fs: FontSettings,
-    font_settings: Signal<FontSettings>,
-    store: AppStore,
-    bid_signal: Signal<String>,
-    font_status: Signal<Option<String>>,
-) {
-    fonts::load_book_fonts(&fs);
-    font_settings.set(fs.clone());
-    let made = crate::local_project::set_font_settings(&bid_signal.get(), &fs);
-    store.current_book.update(|book| {
-        if let Some(b) = book {
-            b.font_settings = Some(fs);
+///
+/// The open manuscript's (P9c, §2.4): the primary's is the book's, as before; another's
+/// is written to that manuscript alone (`MetaEdit.manuscript`) and read back from the
+/// project.
+pub(super) fn save_font_settings(fs: FontSettings, state: BookState, store: AppStore) {
+    let BookState { font_settings, bid_signal, font_status, .. } = state;
+    // The manuscript the pane was opened for, never whichever is open by now; one that is
+    // no longer live (trashed elsewhere meanwhile) takes nothing, and nothing goes to
+    // another in its place.
+    let target = match font_write_target(store, state.typography_of.get().as_deref()) {
+        Ok(target) => target,
+        Err(why) => {
+            font_status.set(Some(why.to_string()));
+            return;
         }
-    });
+    };
+    // This choice with every manuscript's (P9c): never unloading another's.
+    let mut all = super::super::open_ms::all_fonts(store);
+    all.push(fs.clone());
+    fonts::load_fonts(&all);
+    font_settings.set(fs.clone());
+    let made = crate::local_project::set_font_settings(&bid_signal.get(), &fs, target.as_deref());
+    if target.is_none() {
+        store.current_book.update(|book| {
+            if let Some(b) = book {
+                b.font_settings = Some(fs);
+            }
+        });
+    }
     font_status.set(super::calendar::native_status(made));
+}
+
+/// Where a typography change made in the pane opened for manuscript `root` is written:
+/// `Ok(None)` the book's (the primary's, or no binder), `Ok(Some(root))` that manuscript's
+/// own; refused once `root` is no longer a live manuscript, and never written to another
+/// in its place (P9c review).
+fn font_write_target(store: AppStore, root: Option<&str>) -> Result<Option<String>, &'static str> {
+    if super::super::open_ms::gone(store, root) {
+        return Err(MANUSCRIPT_GONE);
+    }
+    Ok(super::super::open_ms::fonts_target(store, root))
+}
+
+/// What a change says when the manuscript the pane was opened for has left the project.
+pub(in crate::pages::book) const MANUSCRIPT_GONE: &str =
+    "Not saved: this manuscript is no longer in the project. Open Typography again from the one you want.";
+
+/// Show the open manuscript's typography in the pane (P9c), as it opens: the pane is
+/// that manuscript's until it is opened again.
+pub(in crate::pages::book) fn show_open_manuscripts(state: BookState, store: AppStore) {
+    show_manuscripts(state, store, super::super::open_ms::current(state, store));
+}
+
+/// Show manuscript `root`'s typography ([`show_open_manuscripts`]; the stored layout and
+/// Back name the one they had).
+pub(in crate::pages::book) fn show_manuscripts(state: BookState, store: AppStore, root: Option<String>) {
+    state.typography_of.set(root.clone());
+    if state.font_status.get().as_deref() == Some(MANUSCRIPT_GONE) {
+        state.font_status.set(None);
+    }
+    let fs = super::super::open_ms::fonts_of(store, root.as_deref());
+    // Every manuscript's stay loaded (the page's set, P9c).
+    fonts::load_fonts(&super::super::open_ms::all_fonts(store));
+    state.font_settings.set(fs);
 }
 
 /// One searchable font dropdown for a single slot — fully reactive rsx, so it
@@ -103,12 +151,10 @@ fn font_picker(
     slot_name: &'static str,
     default_family: &'static str,
     category: &'static str,
-    font_settings: Signal<FontSettings>,
+    state: BookState,
     store: AppStore,
-    bid_signal: Signal<String>,
-    font_status: Signal<Option<String>>,
-    open_slot: Signal<&'static str>,
 ) -> NodeHandle {
+    let BookState { font_settings, open_slot, .. } = state;
     let query = Signal::new(slot_family(&font_settings.get(), slot_name));
     // Keep the input in sync when `font_settings` changes externally (book load,
     // reset). `set_if_changed` no-ops on the initial run and while the user types
@@ -125,7 +171,7 @@ fn font_picker(
         let mut fs = font_settings.get();
         let value = if family.is_empty() { None } else { Some(family.clone()) };
         set_slot(&mut fs, slot_name, value);
-        save_font_settings(fs, font_settings, store, bid_signal, font_status);
+        save_font_settings(fs, state, store);
         query.set(family);
         open_slot.set("");
     };
@@ -214,8 +260,10 @@ pub(in crate::pages::book) fn render(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
 ) -> NodeHandle {
-    let BookState { active_pane, font_settings, bid_signal, font_status, open_slot, .. } = state;
+    let active_pane = pane.view;
+    let BookState { font_settings, bid_signal, font_status, .. } = state;
     rsx! {
         div {
             class: "book-main-scroll",
@@ -223,6 +271,18 @@ pub(in crate::pages::book) fn render(
 
             div { class: "chapters-pane",
                 Title { order: 3, "Typography" }
+                // Whose typography, once there are several manuscripts (P9c, §2.4).
+                if store.binder.with(|b| b.as_ref().is_some_and(|v| v.several())) {
+                    div { class: "typography-of", id: "typography-of",
+                        Text { size: "sm", color: "dimmed",
+                            {move || {
+                                let root = state.typography_of.get().unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                format!("The typography of {title}.")
+                            }}
+                        }
+                    }
+                }
                 span { class: "typography-status", id: "typography-status",
                     {move || super::calendar::status_text(store, &bid_signal.get(), font_status.get())}
                 }
@@ -232,17 +292,17 @@ pub(in crate::pages::book) fn render(
                     Space { h: "xs" }
                     div { class: "font-selector-grid", id: "font-selector-grid",
                         span { class: "font-selector-label", "Heading 1" }
-                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "h1", "Macondo Swash Caps", "", state, store)}
                         span { class: "font-selector-label", "Heading 2" }
-                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "h2", "Macondo Swash Caps", "", state, store)}
                         span { class: "font-selector-label", "Heading 3+" }
-                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "h3", "Macondo Swash Caps", "", state, store)}
                         span { class: "font-selector-label", "Body Text" }
-                        {font_picker(__scope, "body", "Playwrite DE Grund", "", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "body", "Playwrite DE Grund", "", state, store)}
                         span { class: "font-selector-label", "Blockquote" }
-                        {font_picker(__scope, "quote", "inherit", "", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "quote", "inherit", "", state, store)}
                         span { class: "font-selector-label", "Code" }
-                        {font_picker(__scope, "code", "monospace", "monospace", font_settings, store, bid_signal, font_status, open_slot)}
+                        {font_picker(__scope, "code", "monospace", "monospace", state, store)}
                     }
                     Space { h: "lg" }
                     Text { weight: "600", size: "sm", "Spacing" }
@@ -254,7 +314,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_spacing = if (val - 8.0).abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
+                                save_font_settings(fs, state, store);
                             })}
                         span { class: "font-selector-label", "Body Indent" }
                         {typo_select(__scope, "pw-paragraph-indent", INDENT_OPTIONS,
@@ -262,7 +322,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.paragraph_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
+                                save_font_settings(fs, state, store);
                             })}
                         span { class: "font-selector-label", "Heading Indent" }
                         {typo_select(__scope, "pw-heading-indent", INDENT_OPTIONS,
@@ -270,7 +330,7 @@ pub(in crate::pages::book) fn render(
                             move |val: f64| {
                                 let mut fs = font_settings.get();
                                 fs.heading_indent = if val.abs() < 0.01 { None } else { Some(val) };
-                                save_font_settings(fs, font_settings, store, bid_signal, font_status);
+                                save_font_settings(fs, state, store);
                             })}
                     }
                     Space { h: "lg" }
@@ -373,5 +433,39 @@ pub(in crate::pages::book) fn render(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plotweb_common::tree::{ManuscriptMeta, NodeId, PosKey, after};
+    use plotweb_crdt::BookStructure;
+    use plotweb_crdt::project::{binder, native::apply, project_from_book};
+
+    /// P9c review gap: a change in a Typography pane opened for a manuscript that has
+    /// since gone to the trash is refused with its notice, and written nowhere else; the
+    /// primary's goes to the book, another live one's to its own settings.
+    #[test]
+    fn a_typography_change_for_a_manuscript_no_longer_live_is_refused() {
+        let mut b = BookStructure { title: "Salt".into(), ..Default::default() };
+        b.chapters = vec![("c1".into(), "One".into())];
+        let mut p = project_from_book("b", &b).unwrap().project;
+        let primary = p.tree().manuscripts()[0].0.clone();
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into()], ..Default::default() };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, after(&PosKey::first())).unwrap();
+        let store = AppStore::new();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some(primary.as_str())), Ok(None), "the primary's is the book's");
+        assert_eq!(font_write_target(store, Some("ms2")), Ok(Some("ms2".to_string())));
+        assert_eq!(font_write_target(store, None), Ok(None));
+
+        apply(&mut p, |p| binder::delete(p, "ms2")).unwrap();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some("ms2")), Err(MANUSCRIPT_GONE), "never the primary in its place");
+        assert_eq!(font_write_target(store, Some(primary.as_str())), Ok(None));
+        apply(&mut p, |p| binder::restore(p, "ms2").map(|_| ())).unwrap();
+        store.binder.set(Some(crate::binder_model::build("b", &p)));
+        assert_eq!(font_write_target(store, Some("ms2")), Ok(Some("ms2".to_string())), "back once restored");
     }
 }

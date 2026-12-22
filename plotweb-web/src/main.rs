@@ -9,13 +9,20 @@
 
 pub mod api;
 pub mod binder_model;
+pub mod scene_card_model;
+pub mod scenes_model;
+pub mod panes_model;
 pub mod chrome_settings;
+pub mod panes_settings;
 pub mod client_id;
 pub mod find;
 pub mod local_book;
 pub mod local_dictionary;
 pub mod local_project;
 pub mod local_store;
+pub(crate) mod doc_lock;
+pub(crate) mod stored_merge;
+pub(crate) mod body_carry;
 pub mod local_user;
 pub mod replay;
 pub mod spell;
@@ -80,6 +87,7 @@ fn app() -> NodeHandle {
     // typing? Same "read before any editor exists" reasoning as spellcheck, just
     // above.
     chrome_settings::hydrate(store);
+    panes_settings::hydrate(store);
 
     // Which books are cut over, as far as this device was last told. Read before the
     // session check, because it decides whether writing on this device can reach the
@@ -87,6 +95,22 @@ fn app() -> NodeHandle {
     // that started offline cannot wait for a fetch to find that out.
     sync::hydrate_cutover(store);
     sync::hydrate_unsent();
+
+    // The P10a typing-latency harness, in place of the app (`--features perf-harness`
+    // only; `pages::book::perf_panes`).
+    #[cfg(feature = "perf-harness")]
+    if let Some(cfg) = crate::pages::book::perf_panes::requested()
+        && !crate::pages::book::perf_panes::drives_the_page(store, &cfg)
+    {
+        return rsx! {
+            ThemeProvider {
+                primary_color_fn: Rc::new(|| "teal"),
+                default_radius: "xs",
+                dark_mode_fn: Rc::new(move || store.dark_mode.get()),
+                {crate::pages::book::perf_panes::page(__scope, store, cfg)}
+            }
+        };
+    }
 
     // Parse the current URL to determine the initial route. On native there is no
     // browser location (and `web_sys::window()` panics off-wasm), so start at the
@@ -247,10 +271,14 @@ fn main() {
     // Window *position* is deliberately not restored: Wayland gives clients no way
     // to place their own surface, and rinch exposes no accessor for the live window
     // size either, so there is nothing to save at exit.
+    #[cfg(feature = "perf-harness")]
+    let (width, height) = pages::book::perf_panes::window_size().unwrap_or((1200, 800));
+    #[cfg(not(feature = "perf-harness"))]
+    let (width, height) = (1200, 800);
     let props = rinch::WindowProps {
         title: "PlotWeb".into(),
-        width: 1200,
-        height: 800,
+        width,
+        height,
         icon: Some(include_bytes!("../assets/icon.png")),
         app_id: Some(APP_ID.to_string()),
         ..Default::default()

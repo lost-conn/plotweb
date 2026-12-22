@@ -15,7 +15,8 @@ use crate::pages::editor_utils;
 use crate::store::AppStore;
 
 use super::super::notes_filter::{self, ChipState, Filter, Term, TreeFilter};
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
+use super::super::{stage, surface};
 use super::super::BookPane;
 
 /// The filter resolved against the current tree. Recomputed per read rather than cached
@@ -30,24 +31,93 @@ fn tree_filter(state: BookState, store: AppStore) -> TreeFilter {
     notes_filter::apply_to_tree(&store.notes.get(), &tree, &state.notes_filter.get())
 }
 
-/// Open a note in the note editor, from whatever names it.
+/// Open a note in `pane`'s editor, in note mode, from whatever names it.
 ///
-/// **This is an exit.** Opening another note ends the current note's editing session, so
-/// the pending debounced edit has to be written out while the pane still names the note
-/// the editor model holds — before the fetch below, because by the time its callback
-/// runs the pane has moved on and the edit is gone (see `pages/book/flush.rs`).
-pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, note_id: String) {
-    let bid = state.bid_signal.get();
-    super::super::flush::flush_pending_edits(state, store);
+/// **This is an exit.** Opening another note ends the editing session of what the pane
+/// shows, so the pending debounced edit has to be written out while the pane still names
+/// the node the editor model holds (see `pages/book/flush.rs`): first here, and again by
+/// [`surface::set_view`] once the note has arrived and the view moves.
+///
+/// Nothing is shown twice (§8): a note another pane shows is focused there, and one this
+/// pane already holds is left as it is.
+pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, pane: PaneState, note_id: String) {
+    let state = state.at(pane);
+    let view = crate::panes_model::View::Node(note_id.clone());
+    if let Some(other) = surface::shown_elsewhere(state, pane, &view) {
+        stage::shown_there(state, other);
+        store.sidebar_open.set(false);
+        return;
+    }
+    if surface::holds(pane, &note_id, surface::Mode::Note) {
+        // Still the author's latest open in this pane: another note on its way to it is late.
+        pane.begin_request();
+        surface::focus(state, pane.id);
+        state.notes_selected.set(Some(note_id));
+        store.sidebar_open.set(false);
+        return;
+    }
+    if state.split {
+        // The pane shows the note at once, as it does a scene: its title and that its text
+        // is on the way. (One pane goes on showing what it did until the text is here.)
+        if surface::still_shows(pane, &note_id, surface::Mode::Note) {
+            super::super::flush::flush_surface(state, store, pane);
+        } else if let crate::panes_model::Opened::Refused =
+            surface::set_view(state, store, pane, BookPane::NoteEditor(note_id.clone()))
+        {
+            return;
+        }
+        state.notes_selected.set(Some(note_id.clone()));
+        load_note(state, store, pane, note_id);
+        store.sidebar_open.set(false);
+        return;
+    }
+    super::super::flush::flush_surface(state, store, pane);
     state.notes_selected.set(Some(note_id.clone()));
-    // A load is now in flight: until it lands the model still holds the *outgoing*
-    // note, so no save may name the incoming one.
-    state.loaded_note_id.set(None);
+    if surface::still_shows(pane, &note_id, surface::Mode::Note) {
+        // Shown already, its editor attached to nothing: the view does not move.
+        load_note(state, store, pane, note_id);
+    } else {
+        load_note_then(state, store, pane, note_id, true);
+    }
+    store.sidebar_open.set(false);
+}
+
+/// Load note `note_id` into `pane`, which shows it already: the structure arrived late,
+/// or the right to edit changed ([`surface::reopen`]).
+pub(in crate::pages::book) fn load_note(state: BookState, store: AppStore, pane: PaneState, note_id: String) {
+    // The pane shows the note, so no save may name it until it is loaded again.
+    // Nor may anything be typed: what is fetched replaces it.
+    pane.loaded.set(None);
+    crate::local_store::hold_for_text(pane.id, &pane.handle.get());
+    // The title field is the note's from now on: what is typed in it before the text is here
+    // is the note's new title.
+    if state.split {
+        pane.note_status.set("saved");
+    }
+    load_note_then(state, store, pane, note_id, false);
+}
+
+/// Fetch the note and load it into `pane`. With `show`, the pane is switched to it once it
+/// has arrived (today's timing: until then the pane goes on showing what it showed, and
+/// its editor goes on holding that, so nothing typed meanwhile is lost); a failed fetch
+/// leaves the pane as it was.
+fn load_note_then(state: BookState, store: AppStore, pane: PaneState, note_id: String, show: bool) {
+    // As the page, for the reason `chapters::load_chapter` gives.
+    state.owner.run(|| fetch_note(state, store, pane, note_id, show));
+}
+
+fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: String, show: bool) {
+    let bid = state.bid_signal.get();
+    let request = pane.begin_request();
     let bid_open = bid.clone();
     api::get::<Note>(
         &format!("/api/books/{}/notes/{}", bid, note_id),
         move |result| {
             if !state.live() {
+                return;
+            }
+            // Another open in this pane since, or (P10c) the pane closed: late.
+            if !pane.is_request(request) || state.pane(pane.id).is_none() {
                 return;
             }
             // A note made on this device (its project not pushed yet), or the server out
@@ -65,21 +135,48 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
             };
             if result.is_err() {
                 crate::local_book::notice(super::chapters::COULD_NOT_OPEN);
+                // Unless the pane goes on showing a node of its own, still attaching.
+                if pane.loaded.get().is_none() {
+                    crate::local_store::text_did_not_come(pane.id);
+                }
             }
             if let Ok(note) = result {
+                if show {
+                    // The view moves now: what the pane showed is written out first.
+                    match surface::set_view(state, store, pane, BookPane::NoteEditor(note_id.clone())) {
+                        crate::panes_model::Opened::Placed(_) => {}
+                        // Another pane shows it by now, or (this pane) it is loaded.
+                        _ if pane.loaded.get().as_deref() == Some(note_id.as_str()) => return,
+                        crate::panes_model::Opened::Focused(p) if p != pane.id => return,
+                        _ => {}
+                    }
+                } else if !surface::still_shows(pane, &note_id, surface::Mode::Note) {
+                    return;
+                }
                 // This device's project is the truth for both: the server may not have
                 // heard of a rename made here yet.
                 let (title, color) = crate::local_project::note_heading(&bid_open, &note_id)
                     .unwrap_or((note.title, note.color));
-                state.show_note_heading(title, color);
-                state.active_pane.set(BookPane::NoteEditor(note_id.clone()));
+                // Typed in the fields while the text was on its way: that stays, to be saved.
+                let saved = pane.note_heading_saved.get();
+                let typed = (pane.note_title.get(), pane.note_color.get());
+                pane.show_note_heading(title, color);
+                if !show {
+                    if typed.0 != saved.0 {
+                        pane.note_title.set(typed.0);
+                    }
+                    if typed.1 != saved.1 {
+                        pane.note_color.set(typed.1);
+                    }
+                }
 
-                // Load into the note editor model (synchronous). Legacy-tolerant:
+                // Load into the editor model (synchronous). Legacy-tolerant:
                 // DocNode JSON if it parses, else the legacy raw-HTML path (notes were
                 // stored as HTML).
-                state.note_dirty.set(false);
-                state.loaded_note_id.set(Some(note_id.clone()));
-                let handle = state.note_handle.get();
+                pane.dirty.set(false);
+                pane.text_edited.set(false);
+                pane.loaded.set(Some(note_id.clone()));
+                let handle = pane.handle.get();
                 editor_utils::load_note_content(&handle, &note.content);
                 handle.set_dark_mode(store.dark_mode.get());
 
@@ -87,15 +184,18 @@ pub(in crate::pages::book) fn open_note_row(state: BookState, store: AppStore, n
                 // Automerge doc (`note:{id}`) — the body-CRDT mirror of the chapter
                 // path. Additive/dual-write.
                 crate::local_store::attach_note(
+                    pane.id,
                     handle.clone(),
                     bid.clone(),
                     note_id.clone(),
                     note.content.clone(),
                 );
+                if pane.heading_edited() {
+                    surface::schedule_note_save(state, store, pane);
+                }
             }
         },
     );
-    store.sidebar_open.set(false);
 }
 
 // ── The filter bar ───────────────────────────────────────────────────────────
@@ -198,16 +298,42 @@ pub(in crate::pages::book) fn render_filter_bar(__scope: &mut RenderScope, state
 // ── The timeline page ────────────────────────────────────────────────────────
 
 /// Render the timeline page (CSS toggle — every pane stays mounted, see `panes/mod.rs`).
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
-    let BookState { active_pane, ghost_visible, ghost_pos, ghost_label, ghost_color, .. } = state;
-    rsx! {
+pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let active_pane = pane.view;
+    let BookState { ghost_visible, ghost_pos, ghost_label, ghost_color, .. } = state;
+    // Anything to draw: a note, or a scene (P8c: a book can have dated scenes and no
+    // notes).
+    let anything = move || !store.notes.get().is_empty() || super::timeline::has_scenes(state, store);
+    let back = move || super::super::scene_nav::back_to_scene(state, store);
+    let root = rsx! {
         div {
             class: "notes-pane",
             id: "timeline-pane",
             style: {move || if matches!(active_pane.get(), BookPane::Timeline) { "" } else { "display:none;" }},
 
             div { class: "notes-pane-header",
-                Title { order: 3, "Timeline" }
+                div { class: "notes-pane-title",
+                    // Opened from a scene's When chip: back to it (P8c).
+                    if super::super::scene_nav::back_title(state, store).is_some() {
+                        div {
+                            class: "tl-back",
+                            id: "timeline-back",
+                            role: "button",
+                            tabindex: "0",
+                            aria-label: {move || format!("Back to {}", super::super::scene_nav::back_title(state, store).unwrap_or_default())},
+                            onclick: back,
+                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                if e.key == "Enter" || e.is_space() {
+                                    back();
+                                    return true;
+                                }
+                                false
+                            },
+                            {move || format!("\u{2190} {}", super::super::scene_nav::back_title(state, store).unwrap_or_default())}
+                        }
+                    }
+                    Title { order: 3, "Timeline" }
+                }
                 div { class: "notes-pane-header-actions",
                     // The book's calendar lives with the notes it dates. A quiet text
                     // button, because a book on the default calendar never needs it.
@@ -225,7 +351,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 
             {render_filter_bar(__scope, state, store)}
 
-            if store.notes.get().is_empty() {
+            if !anything() {
                 div { class: "notes-empty",
                     Text { color: "dimmed", "No notes yet. Add one with the + beside Notes in the binder; give it a date, and it shows here." }
                 }
@@ -236,7 +362,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
             // `pages/book/css.rs`) decides which one shows. See
             // `panes::timeline_spine`'s module header for why this is a CSS flag
             // rather than a Rust-side width check.
-            if !store.notes.get().is_empty() {
+            if anything() {
                 {super::timeline::render(__scope, state, store)}
                 {super::timeline_spine::render(__scope, state, store)}
             }
@@ -258,5 +384,8 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 {move || ghost_label.get()}
             }
         }
-    }
+    };
+    // Its scroll place and its ticks, for Back and the When chip (P8c).
+    super::super::scene_nav::remember_timeline(&root);
+    root
 }

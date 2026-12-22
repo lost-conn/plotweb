@@ -65,7 +65,6 @@ pub fn best_match(haystack: &str, matches: &[usize], len: usize, context: &str) 
 
 /// The byte range of `text` that reads `quote`, the one most like `context` when there
 /// are several. `None` when the words are no longer there: a quote is never guessed at.
-#[cfg(any(target_arch = "wasm32", test))] // marks are drawn on the web only
 pub fn find_quote(text: &str, quote: &str, context: &str) -> Option<(usize, usize)> {
     let (haystack, raw) = normalize_whitespace_map(text);
     let needle = normalize_whitespace(quote);
@@ -73,6 +72,22 @@ pub fn find_quote(text: &str, quote: &str, context: &str) -> Option<(usize, usiz
     let at = best_match(&haystack, &matches, needle.len(), &normalize_whitespace(context))?;
     // To just after the last character, not to the start of whatever follows it.
     Some((raw[at], raw[at + needle.len() - 1] + 1))
+}
+
+/// [`find_quote`], or, when the words were edited since, as much of the quote's beginning as
+/// `text` still has: half of it at least, and only of a quote long enough to tell.
+pub fn find_quote_or_start(text: &str, quote: &str, context: &str) -> Option<(usize, usize)> {
+    find_quote(text, quote, context).or_else(|| {
+        let haystack = normalize_whitespace(text);
+        let needle = normalize_whitespace(quote);
+        if needle.len() <= 20 {
+            return None;
+        }
+        let cuts: Vec<usize> = needle.char_indices().map(|(i, _)| i).filter(|i| *i >= needle.len() / 2).collect();
+        // Text that has one beginning of the quote has every shorter one.
+        let still_there = cuts.partition_point(|&cut| haystack.contains(&needle[..cut]));
+        find_quote(text, &needle[..*cuts[..still_there].last()?], context)
+    })
 }
 
 /// How long the longest run of bytes in both `a` and `b` is. O(n·m): for short contexts.
@@ -91,6 +106,7 @@ fn longest_common_substring(a: &str, b: &str) -> usize {
 }
 
 /// A UTF-8 byte offset in `text` as the UTF-16 one the DOM counts in.
+#[cfg(any(target_arch = "wasm32", test))] // marks are drawn on the web only
 pub fn utf8_byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
     text[..text.floor_char_boundary(byte_offset)].encode_utf16().count() as u32
 }
@@ -171,5 +187,20 @@ mod tests {
         assert_eq!(occurrences("\u{2014}\u{2014}\u{2014}", "\u{2014}\u{2014}"), [0, 3]);
         assert_eq!(occurrences("aaa", "aa"), [0, 1]);
         assert!(occurrences("aaa", "").is_empty());
+    }
+
+    #[test]
+    fn a_quote_edited_since_is_found_by_its_beginning() {
+        let found = |text: &'static str, quote| find_quote_or_start(text, quote, "").map(|(a, b)| &text[a..b]);
+        let quote = "Moonlight fell on the silver lake";
+        assert_eq!(found("Then Moonlight  fell on the silver lake.", quote), Some("Moonlight  fell on the silver lake"));
+        assert_eq!(found("Moonlight fell on the silent lake.", quote), Some("Moonlight fell on the sil"));
+        assert_eq!(found("Moonlight fell on a lake.", quote), Some("Moonlight fell on"));
+        // Less than half of it, or a quote too short to say which words it was.
+        assert_eq!(found("Moonlight fell.", quote), None);
+        assert_eq!(found("The silent lake.", "silver lake"), None);
+        assert_eq!(found("", quote), None);
+        // Never cut inside a character.
+        assert_eq!(found("\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}", "\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}"), Some("\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}"));
     }
 }

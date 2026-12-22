@@ -309,10 +309,63 @@ pub fn set_collapsed(p: &mut Project, id: &str, collapsed: bool) -> Result<(), N
     Ok(())
 }
 
-/// `id` and everything under it to the trash (nothing is removed: [`restore`]).
+/// `id` and everything under it to the trash (nothing is removed: [`restore`]). A
+/// manuscript root too (P9d, §3.2): the whole manuscript goes, as one trash loc with its
+/// `took`, and [`restore`] puts it back in its old place among the manuscripts. The
+/// last manuscript may go: the project then has none until one is made or restored.
 pub fn delete(p: &mut Project, id: &str) -> Result<(), NativeError> {
-    live_node(&p.tree(), id)?;
+    let tree = p.tree();
+    if !is_live_manuscript(&tree, id) {
+        live_node(&tree, id)?;
+    }
     p.delete_subtree(&node(id))?;
+    Ok(())
+}
+
+/// Whether `id` is a manuscript root that is not in the trash.
+fn is_live_manuscript(tree: &Tree, id: &str) -> bool {
+    tree.is_live(id) && tree.record(id).is_some_and(|r| r.kind == Kind::Manuscript)
+}
+
+/// What [`create_manuscript`] says to a level stack with no level in it.
+pub const NO_LEVELS: &str = "a manuscript needs at least one level";
+
+/// A level stack as the binder stores one: names trimmed, empty ones and repeats
+/// dropped, at least one ([`NO_LEVELS`]).
+fn clean_levels(levels: &[String]) -> Result<Vec<String>, NativeError> {
+    let mut clean: Vec<String> = Vec::new();
+    for name in levels {
+        let name = name.trim();
+        if !name.is_empty() && !clean.iter().any(|c| c == name) {
+            clean.push(name.to_string());
+        }
+    }
+    if clean.is_empty() {
+        return Err(NativeError::Refused(NO_LEVELS.to_string()));
+    }
+    Ok(clean)
+}
+
+/// Make manuscript `id` titled `title` (phase P, P9d; `docs/phase-p9-manuscripts.md`
+/// §3.1), at the end of the manuscripts (they are listed in the order they were made),
+/// with settings `meta`: its level stack cleaned as [`set_levels`] cleans one (and
+/// refused without a level), a page level the stack does not name dropped to the
+/// default. One change, the root and its settings together ([`Project::create_manuscript`]),
+/// and **no body**: front matter is written to the root later, as now. The caller
+/// copies `meta` from the manuscript the author is in (level stack, numbering, page
+/// level, scene titles, typography), so a second novel starts like the first.
+pub fn create_manuscript(p: &mut Project, id: &str, title: &str, meta: &ManuscriptMeta) -> Result<(), NativeError> {
+    let mut meta = meta.clone();
+    meta.levels = clean_levels(&meta.levels)?;
+    if meta.page_level.as_ref().is_some_and(|l| !meta.levels.contains(l)) {
+        meta.page_level = None;
+    }
+    let id = node(id);
+    let pos = p
+        .tree()
+        .plan_insert(tree::MANUSCRIPTS_ROOT, usize::MAX, &id, &p.salt())
+        .ok_or(super::ProjectError::NoRoom)?;
+    p.create_manuscript(&id, title, &meta, pos)?;
     Ok(())
 }
 
@@ -349,16 +402,7 @@ pub fn set_levels(p: &mut Project, root: &str, levels: &[String]) -> Result<(), 
     if !tree.record(root).is_some_and(|r| r.kind == Kind::Manuscript) {
         return Err(NativeError::Refused("not a manuscript".to_string()));
     }
-    let mut clean: Vec<String> = Vec::new();
-    for name in levels {
-        let name = name.trim();
-        if !name.is_empty() && !clean.iter().any(|c| c == name) {
-            clean.push(name.to_string());
-        }
-    }
-    if clean.is_empty() {
-        return Err(NativeError::Refused("a manuscript needs at least one level".to_string()));
-    }
+    let clean = clean_levels(levels)?;
     let mut meta = p.manuscripts().remove(&node(root)).unwrap_or_default();
     if meta.levels != clean {
         meta.levels = clean;

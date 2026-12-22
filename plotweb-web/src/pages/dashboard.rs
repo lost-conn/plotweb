@@ -431,6 +431,11 @@ pub fn dashboard_page() -> NodeHandle {
             }
             store.books.set(books.clone());
             if let Some(user) = store.current_user.get() {
+                // Note saves kept here for this account's books the server has no more
+                // can never be made: asked about, never taken from this list alone
+                // (`local_project::sweep_kept_saves_of_missing`).
+                let ids: Vec<String> = books.iter().map(|b| b.id.clone()).collect();
+                crate::local_project::sweep_kept_saves_of_missing(&user.id, &ids);
                 crate::local_user::enter_user(user.id, books, store);
             }
         }
@@ -782,7 +787,7 @@ mod project_card_tests {
 
     #[test]
     fn manuscript_rows_show_words_and_a_bar_against_the_longest() {
-        let m = |words| ManuscriptSummary { id: "m".into(), title: "Tidewater".into(), word_count: words };
+        let m = |words| ManuscriptSummary { id: "m".into(), title: "Tidewater".into(), word_count: words, chapter_count: None };
         assert_eq!(manuscript_row(&m(6910), 18840), ("Tidewater".into(), "6.9k words".into(), 37));
         assert_eq!(manuscript_row(&m(18840), 18840).2, 100);
         // A short story beside a novel still shows a sliver; an empty one shows none.

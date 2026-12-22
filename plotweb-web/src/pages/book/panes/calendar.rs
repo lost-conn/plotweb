@@ -15,7 +15,8 @@ use plotweb_common::{Calendar, SpanRule};
 use crate::store::AppStore;
 
 use super::super::calendar_form::{self, UnitDraft};
-use super::super::state::BookState;
+use super::super::stage;
+use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
 /// The calendar this book's dates are read through: its own if it has a usable one,
@@ -28,16 +29,29 @@ pub(in crate::pages::book) fn book_calendar(store: AppStore) -> Calendar {
 /// before the pane changes (`pages/book/flush.rs`), and the back arrow returns to
 /// whichever pane this was opened from.
 pub(in crate::pages::book) fn open_calendar(state: BookState, store: AppStore) {
-    super::super::flush::flush_pending_edits(state, store);
-    load_form(state, &book_calendar(store));
-    state.calendar_status.set(None);
-    let from = state.active_pane.get();
-    state.calendar_return.set(match from {
+    if state.split {
+        stage::open_tool(state, store, BookPane::Calendar, stage::How::pressed());
+        return;
+    }
+    let pane = state.here();
+    let from = pane.view.get();
+    // `set_view` writes the pane out first; a calendar some pane shows already is
+    // focused there, with its form as the author left it (§8).
+    if let crate::panes_model::Opened::Focused(_) = super::super::surface::set_view(state, store, pane, BookPane::Calendar) {
+        return;
+    }
+    load_form_of(state, store);
+    pane.calendar_return.set(match from {
         BookPane::NoteEditor(_) => from,
         _ => BookPane::Timeline,
     });
-    state.active_pane.set(BookPane::Calendar);
     store.sidebar_open.set(false);
+}
+
+/// The form as the book's calendar is now, as the screen opens.
+pub(in crate::pages::book) fn load_form_of(state: BookState, store: AppStore) {
+    load_form(state, &book_calendar(store));
+    state.calendar_status.set(None);
 }
 
 fn load_form(state: BookState, calendar: &Calendar) {
@@ -55,9 +69,12 @@ fn row_heading(index: usize) -> String {
     }
 }
 
-fn back(state: BookState, store: AppStore) {
-    super::super::flush::flush_pending_edits(state, store);
-    state.active_pane.set(state.calendar_return.get());
+fn back(state: BookState, store: AppStore, pane: PaneState) {
+    if state.split {
+        stage::back(state, store, pane);
+        return;
+    }
+    super::super::surface::show_in(state, store, pane, pane.calendar_return.get());
 }
 
 /// A settings save (phase P, P7b) landed in the project on this
@@ -179,9 +196,9 @@ fn field(
     }
 }
 
-pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let active_pane = pane.view;
     let BookState {
-        active_pane,
         calendar_rows,
         calendar_row_ids,
         calendar_name_draft,
@@ -198,7 +215,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 div { class: "calendar-head",
                     ActionIcon {
                         variant: "subtle",
-                        onclick: move || back(state, store),
+                        onclick: move || back(state, store, pane),
                         {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
                     }
                     Title { order: 3, "Calendar" }

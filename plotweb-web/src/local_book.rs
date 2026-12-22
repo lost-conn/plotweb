@@ -97,6 +97,17 @@ use crate::store::AppStore;
 /// edits during a publish just replace the pending bytes (coalescing), so the last
 /// write always reflects the final state — never an older snapshot landing last.
 ///
+/// **Other tabs.** The store is shared by every tab of the browser, and another tab may
+/// have stored work this one never read (made there, and the tab closed before sending
+/// it). So a publish is not "this tab's copy over whatever is stored": under the
+/// document's lock ([`crate::doc_lock`]) it reads what is stored, merges it into the copy
+/// this tab holds ([`crate::stored_merge`]; the open book's own document when it is still
+/// open, so the page shows it and sync sends it, else the bytes queued here), and
+/// publishes the union. A stored copy that must not be merged (another history, or work a
+/// rescue of this tab set aside) is kept as a rescued copy first, never swept. A
+/// **replacement** ([`Persister::replace`]: a 409's rescue, the server's copy) is published
+/// as it is: merging would bring back what it left out.
+///
 /// The publish itself is a real IndexedDB round trip (on web), so it does not land
 /// in the same tick as the edit that queued it. A caller that flips something
 /// observable — a DOM-visible `AppStore` signal — right after queuing a persist is
@@ -109,10 +120,29 @@ use crate::store::AppStore;
 #[derive(Clone)]
 struct Persister {
     store: DocStore,
-    pending: Rc<RefCell<Option<Vec<u8>>>>,
+    pending: Rc<RefCell<Option<Outgoing>>>,
     busy: Rc<Cell<bool>>,
+    /// Whether the last publish landed (`true` before any): each snapshot is whole, so
+    /// the last one holding is all that matters to [`Persister::when_stored`].
+    last_ok: Rc<Cell<bool>>,
     /// Callbacks waiting for the drain loop to empty `pending` and go idle.
     waiters: Rc<RefCell<Vec<Box<dyn FnOnce()>>>>,
+    /// The generation this persister last published: while the store still names it,
+    /// nothing else wrote the document since, and a publish need not read it.
+    last: Rc<RefCell<Option<String>>>,
+}
+
+/// The next publish a [`Persister`] owes.
+struct Outgoing {
+    /// This tab's copy when it was queued: what is published if the book is no longer
+    /// open by then (with what is stored merged in).
+    bytes: Vec<u8>,
+    /// A replacement is waiting in it: publish it merging nothing of what it replaced. Kept by
+    /// every later edit until it is published.
+    replace: bool,
+    /// The copies replacements replaced, to keep as rescued copies in the same step (the
+    /// stored copy too only if it holds more). Kept with `replace`, every one of them.
+    keep: Vec<Vec<u8>>,
 }
 
 impl Persister {
@@ -121,12 +151,37 @@ impl Persister {
             store,
             pending: Rc::new(RefCell::new(None)),
             busy: Rc::new(Cell::new(false)),
+            last_ok: Rc::new(Cell::new(true)),
             waiters: Rc::new(RefCell::new(Vec::new())),
+            last: Rc::new(RefCell::new(None)),
         }
     }
 
     fn persist(&self, bytes: Vec<u8>) {
-        *self.pending.borrow_mut() = Some(bytes);
+        {
+            let mut pending = self.pending.borrow_mut();
+            let (replace, keep) = match pending.take() {
+                Some(o) if o.replace => (true, o.keep),
+                _ => (false, Vec::new()),
+            };
+            *pending = Some(Outgoing { bytes, replace, keep });
+        }
+        self.drain();
+    }
+
+    /// Publish `bytes` in place of what is stored, merging nothing into it (see the type's
+    /// docs). `ours`: the copy it replaces, kept as a rescued copy first (`None`: it holds
+    /// nothing worth keeping).
+    fn replace(&self, bytes: Vec<u8>, ours: Option<Vec<u8>>) {
+        let mut pending = self.pending.borrow_mut();
+        // A replacement not yet published was itself replacing something: keep that too.
+        let mut keep = match pending.take() {
+            Some(Outgoing { replace: true, keep, .. }) => keep,
+            _ => Vec::new(),
+        };
+        keep.extend(ours);
+        *pending = Some(Outgoing { bytes, replace: true, keep });
+        drop(pending);
         self.drain();
     }
 
@@ -135,6 +190,13 @@ impl Persister {
     fn when_settled(&self, f: impl FnOnce() + 'static) {
         self.waiters.borrow_mut().push(Box::new(f));
         self.drain();
+    }
+
+    /// [`Persister::when_settled`], told whether the document as it stood at this call
+    /// is stored: the last publish of the drain landed.
+    fn when_stored(&self, f: impl FnOnce(bool) + 'static) {
+        let last_ok = self.last_ok.clone();
+        self.when_settled(move || f(last_ok.get()));
     }
 
     /// Ensure a drain loop is running; a no-op if one already is (it will pick up
@@ -148,13 +210,72 @@ impl Persister {
         let pending = self.pending.clone();
         let busy = self.busy.clone();
         let waiters = self.waiters.clone();
+        let last = self.last.clone();
+        let last_ok = self.last_ok.clone();
         spawn(async move {
             loop {
                 let next = pending.borrow_mut().take();
                 match next {
-                    Some(b) => {
-                        if let Err(e) = store.publish_snapshot(&b).await {
-                            log::warn!("local-first book: publish failed: {e}");
+                    Some(outgoing) => {
+                        let label = store.doc_id().to_string();
+                        let decided = Decided::default();
+                        // A replacement is owed until it is published (and the copies it
+                        // replaced kept): put back if this attempt fails.
+                        let retry = outgoing.replace.then(|| Outgoing {
+                            bytes: outgoing.bytes.clone(),
+                            replace: true,
+                            keep: outgoing.keep.clone(),
+                        });
+                        let unchanged = last.borrow().clone();
+                        let published = store
+                            .publish_with(unchanged.as_deref(), |stored| {
+                                decide_publish(&label, outgoing, stored, &decided)
+                            })
+                            .await;
+                        match published {
+                            Ok(done) => {
+                                // Stored: the document as it stood when this was queued,
+                                // and more if another tab's work was taken in.
+                                last_ok.set(true);
+                                // Only a generation that is this tab's copy may skip the read
+                                // next time; one holding more (merged into the queued bytes,
+                                // not the open copy) must be read and merged again.
+                                *last.borrow_mut() = done.generation.filter(|_| !decided.not_ours.get());
+                                // Kept for good: only now is it "kept before". A keep that
+                                // failed published nothing, and the next publish keeps it.
+                                let kept = decided.kept_changes.take();
+                                if !kept.is_empty() {
+                                    KEPT_ASIDE.with(|k| k.borrow_mut().entry(label.clone()).or_default().extend(kept));
+                                }
+                                if done.kept > 0 {
+                                    crate::local_store::announce_rescues().await;
+                                }
+                                if decided.stored_kept.get() {
+                                    tell_stored_kept(&decided.left_out.take());
+                                }
+                                if decided.merged.get() {
+                                    after_store_merge(&label);
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("local-first book: publish failed: {e}");
+                                last_ok.set(false);
+                                if let Some(owed) = retry {
+                                    // Merged with anything queued since: the newer copy is
+                                    // published, still as a replacement, keeping every copy.
+                                    let mut slot = pending.borrow_mut();
+                                    *slot = Some(match slot.take() {
+                                        Some(newer) => Outgoing {
+                                            bytes: newer.bytes,
+                                            replace: true,
+                                            keep: owed.keep.into_iter().chain(newer.keep).collect(),
+                                        },
+                                        None => owed,
+                                    });
+                                    // Tried again at the next publish, not in a loop here.
+                                    break;
+                                }
+                            }
                         }
                     }
                     None => break,
@@ -166,6 +287,324 @@ impl Persister {
             }
         });
     }
+}
+
+thread_local! {
+    /// Per structure document: the changes a replacement of this tab left out (a 409's
+    /// rescue, a set-aside copy). A stored copy holding any of them is never merged back.
+    static SET_ASIDE: RefCell<HashMap<String, std::collections::HashSet<automerge::ChangeHash>>> =
+        RefCell::new(HashMap::new());
+    /// Per structure document: the changes of every copy this tab has kept aside so far. A
+    /// stored copy that cannot be merged is kept again only if it holds one that is in
+    /// neither this list nor this tab's copy: two tabs each holding a copy of another
+    /// history would otherwise keep each other's on every publish.
+    static KEPT_ASIDE: RefCell<HashMap<String, std::collections::HashSet<automerge::ChangeHash>>> =
+        RefCell::new(HashMap::new());
+    /// Per project: the nodes a 409 rescue of this tab left out (what the server's refusal
+    /// named). A stored copy's work built on a left-out change is carried over leaving out
+    /// these ([`carry_stored`]). Absent when the copy was set aside whole, or its
+    /// structure work was ([`StructureCarry::SetAside`]).
+    static SET_ASIDE_NODES: RefCell<HashMap<String, std::collections::BTreeSet<String>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `before` was replaced by `after` in this tab: remember what it left out.
+fn remember_set_aside(label: &str, before: &mut AutoCommit, after: &mut AutoCommit) {
+    let left_out = crate::stored_merge::left_out(before, after);
+    if !left_out.is_empty() {
+        SET_ASIDE.with(|s| s.borrow_mut().entry(label.to_string()).or_default().extend(left_out));
+    }
+}
+
+/// What [`decide_publish`] found, beside what it publishes.
+#[derive(Default)]
+struct Decided {
+    /// Another tab's work was merged into the open book's copy.
+    merged: Cell<bool>,
+    /// What is published holds more than this tab's open copy.
+    not_ours: Cell<bool>,
+    /// The changes of every copy this publish keeps aside: recorded in [`KEPT_ASIDE`] once
+    /// it has kept them.
+    kept_changes: RefCell<Vec<automerge::ChangeHash>>,
+    /// A stored copy (another tab's work, not a copy this tab replaced) is kept aside:
+    /// some of what it holds is only there now, and the author is told so.
+    stored_kept: Cell<bool>,
+    /// What a carry over left out, one plain line each ([`carry_stored`]).
+    left_out: RefCell<Vec<String>>,
+}
+
+/// Tell the author that some of another tab's work is only in the copy kept aside.
+fn tell_stored_kept(left_out: &[String]) {
+    let detail = match left_out.first() {
+        Some(first) => {
+            let more = match left_out.len() {
+                1 => String::new(),
+                n => format!(" (and {} more)", n - 1),
+            };
+            format!(" Left out: {first}{more}.")
+        }
+        None => String::new(),
+    };
+    add_notice(format!(
+        "Some changes made to this project's chapters or notes in another tab could not be \
+         taken in here.{detail} They are kept in a copy on this device, listed with the \
+         rescued copies."
+    ));
+}
+
+/// Show `text` after the notice already showing, if any (a 409's own notice, which says
+/// what the server refused, must not be replaced by this one).
+fn add_notice(text: String) {
+    let showing = VIEW.with(|v| *v.borrow()).and_then(|store| store.structure_notice.get());
+    match showing {
+        Some(shown) if shown.contains(&text) => {}
+        Some(shown) => notice(format!("{shown} {text}")),
+        None => notice(text),
+    }
+}
+
+/// What a [`Persister`] publishes for structure document `label`, given what is `stored`
+/// (under the document's lock; `None`: nothing wrote it since this persister's last
+/// publish).
+fn decide_publish(
+    label: &str,
+    outgoing: Outgoing,
+    stored: Option<crate::local_store::Stored>,
+    decided: &Decided,
+) -> crate::local_store::Publish {
+    use crate::local_store::{Publish, Stored};
+    use crate::stored_merge::{Merge, load_stored, merge_stored};
+    let Outgoing { bytes: queued, replace, keep: replaced } = outgoing;
+    // A replacement keeps what it replaced, whatever is stored, and every change of it
+    // counts as kept.
+    for copy in &replaced {
+        if let Ok(mut doc) = AutoCommit::load(copy) {
+            decided.kept_changes.borrow_mut().extend(doc.get_changes(&[]).iter().map(|c| c.hash()));
+        }
+    }
+    let mut keep: Vec<Vec<u8>> = replaced.clone();
+    let mut theirs = match stored {
+        None | Some(Stored::Absent) => return Publish { bytes: Some(queued), keep },
+        Some(Stored::Torn) => {
+            log::warn!("local-first: {label}: what is stored did not read whole; publishing this tab's copy");
+            return Publish { bytes: Some(queued), keep };
+        }
+        Some(Stored::Whole(doc)) => match load_stored(&doc) {
+            Some(theirs) => theirs,
+            None => {
+                log::warn!("local-first: {label}: what is stored does not load; keeping it aside");
+                keep.push(doc.snapshot);
+                return Publish { bytes: Some(queued), keep };
+            }
+        },
+    };
+    // A replacement merges nothing of what it replaced: the stored copy is usually this
+    // tab's own last publish, which every replaced copy holds (and keeps). One holding
+    // more is another tab's work stored meanwhile: taken in below like any publish's,
+    // under the `SET_ASIDE` the replacement just recorded, so its changes built on what
+    // the server refused are carried over by content ([`carry_stored`]) or kept aside.
+    if replace && (within(&queued, &mut theirs) || replaced.iter().any(|r| within(r, &mut theirs))) {
+        return Publish { bytes: Some(queued), keep };
+    }
+    let set_aside = SET_ASIDE.with(|s| s.borrow().get(label).cloned().unwrap_or_default());
+    let (merge, bytes) = match merge_into_open(label, &mut theirs, &set_aside, decided) {
+        Some(done) => done,
+        // Not open here any more, or the open book is borrowed by the very write that
+        // queued this publish (natively the drain runs inside `persist`): what was
+        // queued, with what is stored merged in. The open copy takes it at the next sync
+        // round (`sync::Confirmed`), which finds the store holding more than it.
+        None => match AutoCommit::load(&queued) {
+            Ok(mut copy) => {
+                let merge = merge_stored(&mut copy, &mut theirs, &set_aside);
+                if merge != Merge::Nothing {
+                    decided.not_ours.set(true);
+                }
+                (merge, copy.save())
+            }
+            Err(_) => return Publish { bytes: Some(queued), keep },
+        },
+    };
+    match merge {
+        Merge::Nothing => {}
+        Merge::Added => {
+            log::info!("local-first: {label}: took in what another tab stored");
+            decided.merged.set(true);
+        }
+        Merge::Partly | Merge::Unrelated | Merge::SetAside | Merge::Unreadable => {
+            if merge == Merge::Partly {
+                decided.merged.set(true);
+            }
+            log::warn!("local-first: {label}: what is stored cannot all be merged here ({merge:?}); keeping it aside");
+            if !within(&bytes, &mut theirs) {
+                keep_aside(label, &mut theirs, &mut keep, decided);
+            }
+        }
+    }
+    Publish { bytes: Some(bytes), keep }
+}
+
+/// Whether the copy `ours` (bytes) already holds everything of `theirs`, by history or by
+/// content.
+fn within(ours: &[u8], theirs: &mut AutoCommit) -> bool {
+    let Ok(mut ours) = AutoCommit::load(ours) else { return false };
+    crate::stored_merge::holds_all(&mut ours, theirs) || crate::local_store::adds_nothing(theirs, &ours)
+}
+
+/// Add `theirs` to what a publish of `label` keeps aside, unless this tab has kept every
+/// change of it before ([`KEPT_ASIDE`]; this publish's own keeps count too). Its changes
+/// are recorded there only once the keep has been written (the caller's job).
+fn keep_aside(label: &str, theirs: &mut AutoCommit, keep: &mut Vec<Vec<u8>>, decided: &Decided) {
+    let changes: Vec<automerge::ChangeHash> = theirs.get_changes(&[]).iter().map(|c| c.hash()).collect();
+    let new = KEPT_ASIDE.with(|k| {
+        let map = k.borrow();
+        let seen = map.get(label);
+        let pending = decided.kept_changes.borrow();
+        changes.iter().any(|h| !seen.is_some_and(|s| s.contains(h)) && !pending.contains(h))
+    });
+    if new {
+        keep.push(theirs.save());
+        decided.kept_changes.borrow_mut().extend(changes);
+        decided.stored_kept.set(true);
+    } else {
+        log::info!("local-first: {label}: the stored copy was kept aside before; not keeping it again");
+    }
+}
+
+/// Merge `theirs` into the open book's copy of `label`, if it is open in this tab as that
+/// document: the project (and its shadow rebuilt), or the `book:` document. Returns what
+/// was done and the copy to publish.
+fn merge_into_open(
+    label: &str,
+    theirs: &mut AutoCommit,
+    set_aside: &std::collections::HashSet<automerge::ChangeHash>,
+    decided: &Decided,
+) -> Option<(crate::stored_merge::Merge, Vec<u8>)> {
+    use crate::stored_merge::{Merge, merge_stored};
+    BOOK.with(|b| {
+        // Natively a publish runs inside the `persist` that queued it, while that write
+        // still holds the open book: never borrow it again (that panicked every
+        // structure edit on desktop). On web the drain is a task of its own.
+        let mut slot = b.try_borrow_mut().ok()?;
+        let state = slot.as_mut()?;
+        let book_id = state.book_id.clone();
+        match &mut state.mode {
+            Mode::Project(project) if label == format!("project:{book_id}") => {
+                let mut merge = merge_stored(project.doc_mut(), theirs, set_aside);
+                if matches!(merge, Merge::Partly | Merge::SetAside) && carry_stored(label, project, theirs, decided) {
+                    merge = Merge::Partly;
+                }
+                if matches!(merge, Merge::Added | Merge::Partly) {
+                    state.doc = shadow_of(project);
+                }
+                Some((merge, project.save()))
+            }
+            Mode::Book if label == format!("book:{book_id}") => {
+                let merge = merge_stored(&mut state.doc, theirs, set_aside);
+                Some((merge, state.doc.save()))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// A stored copy holds changes a 409 rescue of this tab left out, and other work built on
+/// them (another tab merged this tab's refused change before the refusal, then went on
+/// editing: every later change of that tab descends from it, so [`merge_stored`] cannot take
+/// it). Carry that work over the way the rescue carried this tab's own: [`rescue`] from the
+/// state both copies share, leaving out only the nodes the refusal named (and genuine
+/// conflicts). `false` when nothing is carried: the refusal set the copy aside whole or
+/// set its structure work aside (no nodes recorded), the copies share no history, the
+/// structure cannot be carried ([`StructureCarry::SetAside`]: either copy, or the state
+/// they share, is not flat, since a diff of legacy views would read a nested node as
+/// deleted, or the legacy edit is refused), or there is nothing to write. So for a binder
+/// book with scenes, or another tab that nested something, this never carries: the stored
+/// copy is kept aside and announced, and that is all.
+///
+/// When it carries, it carries the other tab's scene cards too, as the rescue carries
+/// this tab's (P8b): per node and field over the shared state, never a key the other tab
+/// did not change; a field this tab changed too keeps this tab's, with a line.
+///
+/// Limits, by design. The structure half carries only what the legacy view shows (titles,
+/// order, notes and their tree, facets, book settings): a binder-only change (role,
+/// excluded, numbering, levels) of the other tab's is only in the kept copy, which the
+/// announcement says. A node the other tab created is created again here under the same
+/// id, so if that tab is still open, its copy holds two conflicting objects for the node
+/// until its own 409 rescue replaces its copy (it holds the refused change too), and each
+/// publish of this tab meanwhile may keep another copy of its newer work aside.
+///
+/// [`merge_stored`]: crate::stored_merge::merge_stored
+fn carry_stored(label: &str, project: &mut Project, theirs: &mut AutoCommit, decided: &Decided) -> bool {
+    let Some(nodes) = SET_ASIDE_NODES.with(|n| n.borrow().get(label).cloned()) else {
+        return false;
+    };
+    let carried = Project::load(&theirs.save())
+        .map_err(|e| e.to_string())
+        .and_then(|stored| Project::load(&project.save()).map_err(|e| e.to_string()).map(|open| (stored, open)))
+        .and_then(|(stored, open)| rescue(&stored, open, &nodes));
+    match carried {
+        Ok(Rescue { structure: StructureCarry::SetAside, .. }) => {
+            log::info!("local-first: {label}: another tab's stored work not carried over: its structure cannot be");
+            false
+        }
+        Ok(Rescue { project: mut carried, dropped, structure: StructureCarry::Carried }) => {
+            if project.doc_mut().get_heads() == carried.doc_mut().get_heads() {
+                return false;
+            }
+            log::info!(
+                "local-first: {label}: carried another tab's stored work over ({} item(s) left out)",
+                dropped.len()
+            );
+            for d in &dropped {
+                log::info!("local-first: {label}: left out: {d}");
+            }
+            decided.left_out.borrow_mut().extend(dropped);
+            *project = carried;
+            true
+        }
+        Err(why) => {
+            log::warn!("local-first: {label}: another tab's stored work not carried over: {why}");
+            false
+        }
+    }
+}
+
+/// Another tab's work was merged into the open book's copy of `label`: show it, and send
+/// it (it counts as unsent here).
+fn after_store_merge(label: &str) {
+    let book_id = label
+        .strip_prefix("project:")
+        .or_else(|| label.strip_prefix("book:"))
+        .unwrap_or_default();
+    // Not while the open book is borrowed (see `merge_into_open`): then nothing was
+    // merged into it, and there is nothing new to show yet.
+    let open_here = BOOK.with(|b| {
+        b.try_borrow_mut().ok().is_some_and(|slot| slot.as_ref().is_some_and(|s| s.book_id == book_id))
+    });
+    if open_here {
+        // As after a sync merge (`persist_project`): a move the merge undid is told once,
+        // and a waiting body the merged copy names is named.
+        let binder = label.starts_with("project:") && is_binder(book_id);
+        let told = BOOK.with(|b| {
+            let mut slot = b.try_borrow_mut().ok()?;
+            let state = slot.as_mut().filter(|s| s.book_id == book_id)?;
+            match &state.mode {
+                Mode::Project(project) if binder => {
+                    crate::binder_model::undone_notice(&project.tree(), &mut state.undone_seen)
+                }
+                _ => None,
+            }
+        });
+        if let Some(line) = told {
+            notice(line);
+        }
+        if label.starts_with("project:") {
+            crate::local_store::recheck_pending_names();
+        }
+        if let Some(store) = VIEW.with(|v| *v.borrow()) {
+            project(store);
+        }
+    }
+    crate::sync::stored_work_merged(label);
 }
 
 // ── Open book state (one at a time) ──────────────────────────────────────────
@@ -341,17 +780,55 @@ pub(crate) fn with_book_doc<R>(book_id: &str, f: impl FnOnce(&mut AutoCommit) ->
     })
 }
 
+/// Open `doc` as book `book_id`'s own `book:` document, stored in `store`: what a test of
+/// the sync engine needs of an open book.
+#[cfg(test)]
+pub(crate) fn open_book_doc_for_test(book_id: &str, doc: AutoCommit, store: DocStore) {
+    BOOK.with(|b| {
+        *b.borrow_mut() = Some(BookState {
+            book_id: book_id.into(),
+            doc,
+            persister: Persister::new(store),
+            rest: Vec::new(),
+            rest_facets: HashMap::new(),
+            mode: Mode::Book,
+            undone_seen: Default::default(),
+        })
+    });
+}
+
+/// Open `project` as book `book_id`'s project, stored in `store` (as
+/// [`open_book_doc_for_test`]).
+#[cfg(test)]
+pub(crate) fn open_project_for_test(book_id: &str, project: Project, store: DocStore) {
+    BOOK.with(|b| {
+        *b.borrow_mut() = Some(BookState {
+            book_id: book_id.into(),
+            doc: shadow_of(&project),
+            persister: Persister::new(store),
+            rest: Vec::new(),
+            rest_facets: HashMap::new(),
+            mode: Mode::Project(project),
+            undone_seen: Default::default(),
+        })
+    });
+}
+
 /// Persist the open book's doc as it now stands (after a sync merge).
 pub(crate) fn persist_book(book_id: &str) {
-    BOOK.with(|b| {
+    let queued = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
-        let Some(state) = slot.as_mut() else { return };
+        let state = slot.as_mut()?;
         if state.book_id != book_id || !matches!(state.mode, Mode::Book) {
-            return;
+            return None;
         }
-        let bytes = state.doc.save();
-        state.persister.persist(bytes);
+        Some((state.persister.clone(), state.doc.save()))
     });
+    // Outside the borrow: natively the publish runs at once, and merges what is stored
+    // into the open book (`merge_into_open`).
+    if let Some((persister, bytes)) = queued {
+        persister.persist(bytes);
+    }
 }
 
 /// Replace the open book's document with the server's canonical copy.
@@ -373,13 +850,11 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
         log::warn!("sync book:{book_id}: canonical copy did not load");
         return false;
     };
-    BOOK.with(|b| {
+    let queued = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
-        let Some(state) = slot.as_mut() else {
-            return false;
-        };
+        let state = slot.as_mut()?;
         if state.book_id != book_id || !matches!(state.mode, Mode::Book) {
-            return false;
+            return None;
         }
         // Captured before the replacement, so the write that follows cannot race it.
         let ours = state.doc.save();
@@ -387,19 +862,27 @@ pub(crate) fn install_server_book(book_id: &str, bytes: &[u8]) -> bool {
         // A document this device projected from REST that reads back the same as
         // the canonical copy holds nothing it lacks; keeping it would tell a new-device author
         // that work was lost.
-        if crate::local_store::adds_nothing(&state.doc, &doc) {
+        // Kept by the publish that replaces it, in the same step under the lock.
+        let ours = if crate::local_store::adds_nothing(&state.doc, &doc) {
             log::info!("local-first: {doc_id}: this device's copy was only a projection; nothing to keep");
+            None
         } else {
-            crate::local_store::spawn(async move {
-                if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
-                    log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
-                }
-            });
-        }
+            Some(ours)
+        };
+        let mut doc = doc;
+        remember_set_aside(&doc_id, &mut state.doc, &mut doc);
         state.doc = doc;
-        state.persister.persist(state.doc.save());
-        true
-    })
+        Some((state.persister.clone(), state.doc.save(), ours))
+    });
+    // Outside the borrow: natively the publish (and the keep, which reads the open book
+    // for the copy's title) runs at once.
+    match queued {
+        Some((persister, bytes, ours)) => {
+            persister.replace(bytes, ours);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Edit the REST chapter snapshot the projection reads.
@@ -555,6 +1038,11 @@ pub(crate) fn node_of_body(doc_id: &str) -> Option<String> {
 /// The title of the open book's chapter or note whose body is `doc_id`, if it has one: what
 /// a rescued copy of that body is called, after a reload too (P7d review round 2).
 pub(crate) fn title_of_body(doc_id: &str) -> Option<String> {
+    // Not while a write holds the open book (natively a keep runs inside it): no title
+    // then, rather than a panic.
+    if BOOK.with(|b| b.try_borrow_mut().is_err()) {
+        return None;
+    }
     let book = open_book_id()?;
     let node = node_of_body(doc_id).or_else(|| {
         ["chapter:", "note:"].iter().find_map(|prefix| doc_id.strip_prefix(prefix)).map(str::to_string)
@@ -593,6 +1081,7 @@ pub(crate) fn with_project_doc<R>(book_id: &str, f: impl FnOnce(&mut AutoCommit)
 /// shadow from it.
 pub(crate) fn persist_project(book_id: &str) {
     let mut told: Option<String> = None;
+    let mut queued = None;
     BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut() else { return };
@@ -600,7 +1089,7 @@ pub(crate) fn persist_project(book_id: &str) {
             return;
         }
         if let Mode::Project(project) = &mut state.mode {
-            state.persister.persist(project.save());
+            queued = Some((state.persister.clone(), project.save()));
             state.doc = shadow_of(project);
             // A merge that undid a move (two devices moved one node at once, P1's
             // later-loses rule) is told once, on a binder book (decision 1, P7c).
@@ -610,6 +1099,10 @@ pub(crate) fn persist_project(book_id: &str) {
             }
         }
     });
+    // Outside the borrow, as in `persist_book`.
+    if let Some((persister, bytes)) = queued {
+        persister.persist(bytes);
+    }
     if let Some(line) = told {
         notice(line);
     }
@@ -617,7 +1110,7 @@ pub(crate) fn persist_project(book_id: &str) {
 
 /// Replace the open project with the server's canonical copy (a 409: the server
 /// refused what this device pushed, or the histories are unrelated), then carry this
-/// device's own structure work onto it again ([`rescue_onto`]): only what conflicts, or
+/// device's own structure work onto it again ([`rescue`]): only what conflicts, or
 /// what the server named in its refusal (`reason`), is left out, and the notice lists
 /// it. This device's whole copy is kept as a rescued copy first, unless it adds nothing.
 pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) -> bool {
@@ -625,27 +1118,23 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
         log::warn!("sync project:{book_id}: canonical copy did not load");
         return false;
     };
-    let installed = BOOK.with(|b| {
+    let queued = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
-        let Some(state) = slot.as_mut() else { return false };
+        let state = slot.as_mut()?;
         if state.book_id != book_id {
-            return false;
+            return None;
         }
-        let Mode::Project(project) = &mut state.mode else { return false };
+        let Mode::Project(project) = &mut state.mode else { return None };
         let doc_id = format!("project:{book_id}");
+        // What this copy held, to remember what the replacement leaves out.
+        let mut before = project.doc().clone();
+        // This device's whole copy, kept by the publish that replaces it.
+        let mut kept = None;
         if crate::local_store::adds_nothing(project.doc(), fresh.doc()) {
             log::info!("local-first: {doc_id}: this device's copy adds nothing; not keeping it");
             *project = fresh;
         } else {
-            let ours = project.save();
-            crate::local_store::spawn({
-                let doc_id = doc_id.clone();
-                async move {
-                    if let Err(e) = crate::local_store::preserve_local_bytes(&doc_id, &ours).await {
-                        log::warn!("local-first: {doc_id}: could not keep this device's copy: {e}");
-                    }
-                }
-            });
+            kept = Some(project.save());
             // Only what this refusal named: an earlier round's nodes were left out then,
             // and whatever the device did with them since is its own work again.
             let refused = RESCUES.with(|r| {
@@ -657,11 +1146,26 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
             let rescued = match &refused {
                 Some(refused) => Project::load(bytes)
                     .map_err(|e| e.to_string())
-                    .and_then(|copy| rescue_onto(project, copy, refused)),
+                    .and_then(|copy| rescue(project, copy, refused)),
                 None => Err(format!("refused {MAX_RESCUES} times this session")),
             };
+            // What a later publish may carry over from another tab's stored copy, leaving
+            // out the same nodes (`carry_stored`). None when the copy was set aside whole.
+            SET_ASIDE_NODES.with(|n| {
+                let mut map = n.borrow_mut();
+                // This refusal's nodes only: an earlier round's were left out then, and what
+                // was done with them since is ordinary work again.
+                match (&refused, &rescued) {
+                    (Some(refused), Ok(Rescue { structure: StructureCarry::Carried, .. })) => {
+                        map.insert(doc_id.clone(), refused.clone());
+                    }
+                    _ => {
+                        map.remove(&doc_id);
+                    }
+                }
+            });
             match rescued {
-                Ok((carried, dropped)) => {
+                Ok(Rescue { project: carried, dropped, .. }) => {
                     log::info!(
                         "local-first: {doc_id}: refused; carried this device's work onto the \
                          server's copy ({} item(s) left out)",
@@ -671,16 +1175,8 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                         log::info!("local-first: {doc_id}: left out: {d}");
                     }
                     *project = carried;
-                    if let Some(first) = dropped.first() {
-                        let more = match dropped.len() {
-                            1 => String::new(),
-                            n => format!(" (and {} more)", n - 1),
-                        };
-                        notice(format!(
-                            "Some changes to this project's chapters or notes could not be synced and \
-                             were left out: {first}{more}. Everything else was kept, and this \
-                             device keeps a copy of how it was."
-                        ));
+                    if let Some(text) = rescue_notice(&dropped) {
+                        notice(text);
                     }
                 }
                 Err(why) => {
@@ -695,15 +1191,42 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
                 }
             }
         }
-        state.persister.persist(project.save());
+        remember_set_aside(&doc_id, &mut before, project.doc_mut());
+        let bytes = project.save();
         state.doc = shadow_of(project);
-        true
+        Some((state.persister.clone(), bytes, kept))
     });
+    // Outside the borrow, as in `install_server_book`.
+    let installed = match queued {
+        Some((persister, bytes, kept)) => {
+            persister.replace(bytes, kept);
+            true
+        }
+        None => false,
+    };
     if installed {
         // A replay waiting for the server's word was refused with the rest.
         crate::replay::project_replaced(book_id);
     }
     installed
+}
+
+/// The notice after a 409 rescue that left `dropped` out (none when it left nothing out).
+/// When all it left out is the structure work it set aside, that line says everything
+/// (what was kept, and the copy) on its own.
+fn rescue_notice(dropped: &[String]) -> Option<String> {
+    let first = dropped.first()?;
+    if dropped.len() == 1 && first == STRUCTURE_SET_ASIDE {
+        return Some(format!("Some changes to this project's chapters or notes could not be synced and were left out: {first}."));
+    }
+    let more = match dropped.len() {
+        1 => String::new(),
+        n => format!(" (and {} more)", n - 1),
+    };
+    Some(format!(
+        "Some changes to this project's chapters or notes could not be synced and were left out: \
+         {first}{more}. Everything else was kept, and this device keeps a copy of how it was."
+    ))
 }
 
 /// How many refusals of one book's project this session carries work over from (each
@@ -754,38 +1277,152 @@ fn shared_heads(ours: &AutoCommit, canonical: &AutoCommit) -> Vec<automerge::Cha
     heads
 }
 
-/// This device's structure work carried onto the server's copy after a refusal: a
+/// [`rescue`] as a tuple, for the tests.
+#[cfg(test)]
+pub(crate) fn rescue_onto(
+    ours: &Project,
+    fresh: Project,
+    refused: &std::collections::BTreeSet<String>,
+) -> Result<(Project, Vec<String>), String> {
+    rescue(ours, fresh, refused).map(|r| (r.project, r.dropped))
+}
+
+/// What [`rescue`] made.
+pub(crate) struct Rescue {
+    pub(crate) project: Project,
+    /// What was left out, one plain line each.
+    pub(crate) dropped: Vec<String>,
+    pub(crate) structure: StructureCarry,
+}
+
+/// What became of the structure half of a [`rescue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StructureCarry {
+    /// Carried (or there was nothing to carry).
+    Carried,
+    /// Not made: the server's structure is kept whole.
+    SetAside,
+}
+
+/// The line for structure work a rescue set aside: plain words, never the refusal's own
+/// text (which is logged).
+pub(crate) const STRUCTURE_SET_ASIDE: &str =
+    "the changes made here to the chapters and notes (they could not be combined with the server's copy; this device keeps a copy of them)";
+
+/// This device's work carried onto the server's copy after a refusal: its structure, as a
 /// three-way [`plotweb_crdt::project::replay_plan`] of the two copies' legacy views over
 /// the state they last shared (what the server acknowledged), delivered as one legacy
-/// edit on `fresh`. Left out, each with one plain line: what changed on both sides
-/// (theirs kept), what the server's refusal named (`refused`: theirs kept), and a re-add
-/// of a node `fresh` already has, live or in its trash (never brought back from it).
+/// edit on `fresh`; then its status list (`scene_card_model::carry_statuses`, P8d) and
+/// its scene cards (`scene_card_model::carry_cards`, P8b), per node
+/// and field, never a key this device did not change. Left out, each with one plain
+/// line: what changed on both sides (theirs kept), what the server's refusal named
+/// (`refused`: theirs kept), and a re-add of a node `fresh` already has, live or in its
+/// trash (never brought back from it).
 ///
-/// `Err` when the copies share no history (nothing to diff against) or the edit cannot
-/// be made: the caller then sets the whole copy aside, as before.
-pub(crate) fn rescue_onto(
+/// The structure half needs all three flat (`ours`, the state they share, and `fresh`),
+/// because the plan is a diff of legacy views: a node the legacy view cannot show (a
+/// chapter made a scene, a note moved into the manuscript, anything nested) is simply
+/// absent from it, and a diff reads that absence as a deletion. Carried onto a flat copy
+/// it would trash the node, and that would be sent. So when any of them is not flat, or
+/// the legacy edit is refused, `fresh` keeps the server's structure whole
+/// ([`StructureCarry::SetAside`]), and one plain line says this device's structure work
+/// was set aside, if it has any beyond the shared state (the caller keeps its whole copy
+/// as a rescued copy). The cards are carried all the same: they need no flatness.
+///
+/// That includes a server copy that is not flat while this device's is: the structure
+/// work is set aside then too, by design (it is announced and kept, never lost), rather
+/// than diffing legacy views of a copy that cannot show all of its nodes.
+///
+/// `Err` only when the copies share no history (nothing to diff against) or a copy does
+/// not read: the caller then sets the whole copy aside, as before.
+pub(crate) fn rescue(
     ours: &Project,
     mut fresh: Project,
     refused: &std::collections::BTreeSet<String>,
-) -> Result<(Project, Vec<String>), String> {
+) -> Result<Rescue, String> {
     let shared = shared_heads(ours.doc(), fresh.doc());
     if shared.is_empty() {
         return Err("this device's copy shares no history with the server's".into());
     }
     let mut ours_doc = ours.doc().clone();
     let mut base_doc = ours_doc.fork_at(&shared).map_err(|e| format!("fork at the shared state: {e}"))?;
-    let base = Project::load(&base_doc.save())
-        .map(|p| legacy_view(&p))
-        .map_err(|e| format!("the shared state does not read: {e}"))?;
-    let theirs = legacy_view(&fresh);
-    let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
-    let mut dropped = std::mem::take(&mut plan.conflicts);
-    dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
-    dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
-    if plan.after != theirs {
-        apply_legacy_edit(&mut fresh, &theirs, &plan.after).map_err(|e| e.to_string())?;
+    let base_project =
+        Project::load(&base_doc.save()).map_err(|e| format!("the shared state does not read: {e}"))?;
+    let flat = plotweb_crdt::project::check_legacy(ours)
+        .map_err(|why| format!("the copy carried from: {why}"))
+        .and_then(|()| {
+            plotweb_crdt::project::check_legacy(&base_project).map_err(|why| format!("the state both copies share: {why}"))
+        })
+        .and_then(|()| plotweb_crdt::project::check_legacy(&fresh).map_err(|why| format!("the server's copy: {why}")));
+    let mut dropped = Vec::new();
+    let refusal = match flat {
+        Err(why) => Some(why),
+        Ok(()) => {
+            let base = legacy_view(&base_project);
+            let theirs = legacy_view(&fresh);
+            let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
+            dropped = std::mem::take(&mut plan.conflicts);
+            dropped.extend(keep_theirs_for(&mut plan.after, &theirs, refused));
+            dropped.extend(skip_existing_adds(&fresh.node_ids(), &theirs, &mut plan.after));
+            if plan.after == theirs {
+                None
+            } else {
+                let before = fresh.save();
+                match apply_legacy_edit(&mut fresh, &theirs, &plan.after) {
+                    Ok(_) => None,
+                    Err(e) => {
+                        fresh = Project::load(&before)
+                            .map_err(|e| format!("the server's copy does not read again: {e}"))?;
+                        Some(format!("the legacy edit: {e}"))
+                    }
+                }
+            }
+        }
+    };
+    let structure = match refusal {
+        None => StructureCarry::Carried,
+        Some(why) => {
+            log::info!("local-first: rescue: structure work set aside ({why})");
+            // What the plan had left out goes with the rest: none of it was made.
+            dropped.clear();
+            if structure_moved(&base_project, ours) {
+                dropped.push(STRUCTURE_SET_ASIDE.to_string());
+            }
+            StructureCarry::SetAside
+        }
+    };
+    // Scene cards (P8b), which the legacy view does not carry: per node and field, and
+    // never a key this device did not change.
+    // The status list first (P8d), which the legacy view does not carry either: a card
+    // may name a status this device added.
+    dropped.extend(crate::scene_card_model::carry_statuses(&base_project, ours, &mut fresh));
+    dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
+    Ok(Rescue { project: fresh, dropped, structure })
+}
+
+/// Whether `ours` holds structure work over `base`: anything in its tree (placement,
+/// titles, bodies, roles, facets) or its metadata other than what [`rescue`] carries on
+/// its own, the card and its *When* of a node with a card (`carry_cards` carries
+/// nothing else: a note's or a role-less excluded node's *When* is structure work).
+fn structure_moved(base: &Project, ours: &Project) -> bool {
+    type Shape = (std::collections::BTreeMap<String, plotweb_common::tree::Placed>, plotweb_crdt::project::ProjectMeta);
+    fn shape(p: &Project) -> Shape {
+        let tree = p.tree();
+        let nodes = tree
+            .nodes()
+            .map(|placed| {
+                let mut placed = placed.clone();
+                if plotweb_common::tree::cards::has_card(&tree, placed.record.id.as_str()) {
+                    placed.record.card = Default::default();
+                    placed.record.facets.span = None;
+                    placed.record.facets.relative = None;
+                }
+                (placed.record.id.to_string(), placed)
+            })
+            .collect();
+        (nodes, p.meta())
     }
-    Ok((fresh, dropped))
+    shape(base) != shape(ours)
 }
 
 /// Put back the server's version of every node it refused (`refused`) in `after`: a
@@ -955,6 +1592,19 @@ pub(crate) fn with_open_project<R>(book_id: &str, f: impl FnOnce(&Project) -> R)
     })
 }
 
+/// The open project's heads, if `book_id` is open in project mode (reading them commits
+/// nothing pending: every write here is its own change).
+pub(crate) fn open_project_heads(book_id: &str) -> Option<Vec<automerge::ChangeHash>> {
+    BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let state = slot.as_mut().filter(|s| s.book_id == book_id)?;
+        match &mut state.mode {
+            Mode::Project(project) => Some(project.doc_mut().get_heads()),
+            _ => None,
+        }
+    })
+}
+
 /// The open project's legacy view, if `book_id` is open in project mode.
 pub(crate) fn project_view(book_id: &str) -> Option<BookStructure> {
     BOOK.with(|b| {
@@ -1026,6 +1676,21 @@ pub fn on_settled(book_id: &str, f: impl FnOnce() + 'static) {
     match persister {
         Some(p) => p.when_settled(f),
         None => f(),
+    }
+}
+
+/// [`on_settled`], told whether the open book's document, as it stands now, is stored
+/// on this device (`false`: its last publish failed, or `book_id` is not open).
+pub(crate) fn on_stored(book_id: &str, f: impl FnOnce(bool) + 'static) {
+    let persister = BOOK.with(|b| {
+        b.borrow()
+            .as_ref()
+            .filter(|s| s.book_id == book_id)
+            .map(|s| s.persister.clone())
+    });
+    match persister {
+        Some(p) => p.when_stored(f),
+        None => f(false),
     }
 }
 
@@ -1284,11 +1949,41 @@ async fn after_replay(
             doc
         }
         LegacyCopy::Spent => {
+            use crate::local_store::{Publish, Stored};
             let mut fresh = AutoCommit::new();
             build_doc(&mut fresh, book, chapters, notes, tree);
-            if let Err(e) = ds.publish_snapshot(&fresh.save()).await {
+            let replacement = fresh.save();
+            // Read again under the lock: another tab may have stored work in this copy
+            // since it was loaded. Then it is not spent, and it is kept as it is now.
+            let instead: RefCell<Option<Option<AutoCommit>>> = RefCell::new(None);
+            let published = ds
+                .publish_with(None, |stored| {
+                    let now = match stored {
+                        Some(Stored::Whole(now)) => crate::stored_merge::load_stored(&now),
+                        Some(Stored::Absent) | None => return Publish { bytes: Some(replacement), keep: Vec::new() },
+                        Some(Stored::Torn) => None,
+                    };
+                    match now {
+                        Some(now) if legacy_copy_after_replay(&now, marker.as_deref()) == LegacyCopy::Spent => {
+                            Publish { bytes: Some(replacement), keep: Vec::new() }
+                        }
+                        now => {
+                            *instead.borrow_mut() = Some(now);
+                            Publish { bytes: None, keep: Vec::new() }
+                        }
+                    }
+                })
+                .await;
+            if let Err(e) = published {
                 log::warn!("local-first book: {label}: could not replace the replayed copy ({e}); using it");
                 return doc;
+            }
+            if let Some(now) = instead.into_inner() {
+                log::warn!(
+                    "local-first book: {label}: this device's copy changed after it was replayed into the \
+                     book's project (in another tab); keeping it as it is"
+                );
+                return now.unwrap_or(doc);
             }
             if let Err(e) = crate::local_store::forget_replayed(book_id).await {
                 log::warn!("local-first book: {label}: could not clear the replay marker: {e}");
@@ -1307,8 +2002,14 @@ async fn after_replay(
 /// or what is stored does not read (logged). Reads only.
 pub(crate) async fn stored_project(ds: &DocStore) -> rinch_storage::StorageResult<Option<Project>> {
     let doc_id = ds.doc_id();
-    let Some(persisted) = ds.load().await? else {
-        return Ok(None);
+    // Under the lock: never a copy torn by another tab's publish.
+    let persisted = match ds.load_locked().await? {
+        crate::local_store::Stored::Whole(persisted) => persisted,
+        crate::local_store::Stored::Absent => return Ok(None),
+        crate::local_store::Stored::Torn => {
+            log::warn!("local-first project: {doc_id} did not read whole");
+            return Ok(None);
+        }
     };
     let mut doc = match AutoCommit::load(&persisted.snapshot) {
         Ok(doc) => doc,
@@ -1934,6 +2635,11 @@ fn project_tree(store: AppStore) -> bool {
         if store.chapters.with(|c| *c != out) {
             store.chapters.set(out);
         }
+        if on && view.several() && ALL_SECTIONS.with(|a| a.borrow().as_deref() != Some(state.book_id.as_str())) {
+            // Spawned: never fetch from inside this borrow.
+            let bid = state.book_id.clone();
+            crate::local_store::spawn(async move { all_sections_once(&bid, store) });
+        }
         let view = on.then_some(view);
         if store.binder.with(|b| *b != view) {
             store.binder.set(view);
@@ -2019,10 +2725,11 @@ pub(crate) fn add_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 
 /// The chapters the export dialog offers (by id, in reading order): a project's
 /// top-level sections ([`crate::binder_model::export_choices`]: a nested scene goes with
-/// its chapter, as the server's export does), every chapter of a `book:` book.
-pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter]) -> Vec<Chapter> {
+/// its chapter, as the server's export does), every chapter of a `book:` book. Only
+/// manuscript `root`'s when one is named (P9c, §2.6).
+pub(crate) fn export_choices(book_id: &str, chapters: &[Chapter], root: Option<&str>) -> Vec<Chapter> {
     let keep = with_open_project(book_id, |p| {
-        crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()))
+        crate::binder_model::export_choices(&p.tree(), chapters.iter().map(|c| c.id.as_str()), root)
     });
     let Some(keep) = keep else { return chapters.to_vec() };
     chapters.iter().filter(|c| keep.contains(&c.id)).cloned().collect()
@@ -2049,11 +2756,21 @@ pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 /// What a book's page reads besides its document: its included sections (nested ones too,
 /// with their text) and every body's word count. (An older server has neither: the page
 /// then shows the chapters alone.)
+///
+/// Every manuscript's (`?manuscript=all`, P9c) when the book lists several, so Find's
+/// "All manuscripts" reads their text; with one, the request is as it always was (§5.3).
+/// A second manuscript that turns up later is fetched then ([`all_sections_once`]).
 pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
     store.word_counts.set(Default::default());
     store.sections.set(Vec::new());
     let bid = book_id.to_string();
-    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/sections"), move |r| {
+    let several = store
+        .current_book
+        .get()
+        .is_some_and(|b| b.id == bid && b.manuscripts.as_ref().is_some_and(|m| m.len() > 1));
+    ALL_SECTIONS.with(|a| *a.borrow_mut() = several.then(|| bid.clone()));
+    let path = if several { "sections?manuscript=all" } else { "sections" };
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/{path}"), move |r| {
         if let Ok(sections) = r {
             if store.current_book.get().is_some_and(|b| b.id == bid) {
                 store.sections.set(
@@ -2073,6 +2790,42 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
                     w.entry(doc).or_insert(n);
                 }
             });
+        }
+    });
+}
+
+thread_local! {
+    /// The book whose every manuscript's sections were asked for (P9c), so a project
+    /// that comes to have several asks once.
+    static ALL_SECTIONS: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Every manuscript's sections with their text (`/sections?manuscript=all`), once per
+/// opening of `book_id`: for a project whose second manuscript arrived after the page
+/// opened (from another device), so Find reads its text too.
+fn all_sections_once(book_id: &str, store: AppStore) {
+    if ALL_SECTIONS.with(|a| a.borrow().as_deref() == Some(book_id)) {
+        return;
+    }
+    // Asked for (or being asked for): a rebuild meanwhile does not ask again.
+    ALL_SECTIONS.with(|a| *a.borrow_mut() = Some(book_id.to_string()));
+    fetch_all_sections(book_id.to_string(), store, crate::open_page::current(), 0);
+}
+
+/// Every manuscript's sections, for page `page` of book `bid`; a failure that may pass is
+/// asked for again while the page is open ([`crate::open_page::retry`]), and one that will
+/// not (an older server) is left: Find then reads what the page loaded.
+fn fetch_all_sections(bid: String, store: AppStore, page: u64, tries: u32) {
+    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{bid}/sections?manuscript=all"), move |r| {
+        if !crate::open_page::is_current(page) || !store.current_book.get().is_some_and(|b| b.id == bid) {
+            return;
+        }
+        match r {
+            Ok(sections) => add_rest_sections(&bid, sections),
+            Err(e) if crate::open_page::may_pass(e.status) => {
+                crate::open_page::retry(page, tries, move || fetch_all_sections(bid, store, page, tries + 1));
+            }
+            Err(e) => log::warn!("every manuscript's sections of {bid}: {} {}", e.status, e.message),
         }
     });
 }
@@ -3318,6 +4071,407 @@ mod tests {
         apply_legacy_edit(p, &before, &after).unwrap();
     }
 
+    /// The usual timeline behind a refused change in a stored copy. Tab A made a change the
+    /// server will refuse and stored it; tab B made its own edit, merged A's stored copy (so
+    /// B now holds A's change), went on editing, stored all of it and closed. A's push is
+    /// refused, its rescue leaves the change out, and A publishes. B's later edit descends
+    /// from the refused change, so it cannot be merged by history: it is carried over the
+    /// way the rescue carries A's own work, leaving out only the refused node.
+    #[test]
+    fn work_another_tab_built_on_a_refused_change_is_carried_over() {
+        use plotweb_crdt::project::native;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        let mut server = sample_project();
+        let mut a = Project::load(&server.save()).unwrap();
+        native::apply(&mut a, |p| native::add_chapter(p, "c-refused", "Refused")).unwrap();
+        let mut b = Project::load(&server.save()).unwrap();
+        native::apply(&mut b, |p| native::rename_chapter(p, "c2", "B before the merge")).unwrap();
+        b.doc_mut().merge(a.doc_mut()).unwrap();
+        native::apply(&mut b, |p| native::rename_chapter(p, "c1", "B after the merge")).unwrap();
+        block_on(ds.publish_snapshot(&b.save())).unwrap();
+
+        // A's push is refused, naming the node: its rescue is the server's copy.
+        let refused = refused_nodes("node c-refused: not allowed");
+        let mut a_open = Project::load(&server.save()).unwrap();
+        let mut before = a.doc().clone();
+        remember_set_aside("project:b", &mut before, a_open.doc_mut());
+        SET_ASIDE_NODES.with(|n| n.borrow_mut().insert("project:b".into(), refused));
+        open_project_for_test("b", a_open, ds.clone());
+        persist_project("b");
+
+        let view = BOOK.with(|b| match &b.borrow().as_ref().unwrap().mode {
+            Mode::Project(p) => legacy_view(p),
+            _ => panic!("project"),
+        });
+        assert_eq!(
+            view.chapters,
+            vec![
+                ("c1".to_string(), "B after the merge".to_string()),
+                ("c2".to_string(), "B before the merge".to_string()),
+            ],
+            "B's work is all there, the refused chapter is not"
+        );
+        let stored = Project::load(&block_on(ds.load()).unwrap().unwrap().snapshot).unwrap();
+        assert_eq!(legacy_view(&stored).chapters, view.chapters);
+        assert_eq!(rescued(&store, "project:b"), 1, "B's copy (with the refused change) is kept aside");
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// The same timeline met by the 409 itself: tab B stored its work (a rename before it
+    /// took in A's refused change, one after) and closed; A's push is refused and A installs
+    /// the server's copy. The replacement's publish meets B's stored copy: B's work is taken
+    /// in (by history, and carried over for what descends from the refused change), and
+    /// both copies are kept (A's own, and B's, which still holds the refused change).
+    #[test]
+    fn a_409_takes_in_what_another_tab_stored_beside_the_refused_change() {
+        use plotweb_crdt::project::native;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        let mut server = sample_project();
+        let mut a = Project::load(&server.save()).unwrap();
+        native::apply(&mut a, |p| native::add_chapter(p, "c-refused", "Refused")).unwrap();
+        let mut b = Project::load(&server.save()).unwrap();
+        native::apply(&mut b, |p| native::rename_chapter(p, "c2", "B before the merge")).unwrap();
+        b.doc_mut().merge(a.doc_mut()).unwrap();
+        native::apply(&mut b, |p| native::rename_chapter(p, "c1", "B after the merge")).unwrap();
+        block_on(ds.publish_snapshot(&b.save())).unwrap();
+
+        open_project_for_test("b", a, ds.clone());
+        assert!(install_server_project("b", &server.save(), "node c-refused: no"));
+        let open = BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => Project::load(&p.save()).unwrap(),
+            _ => panic!("project"),
+        });
+        BOOK.with(|b| *b.borrow_mut() = None);
+        SET_ASIDE_NODES.with(|n| n.borrow_mut().clear());
+        RESCUES.with(|r| r.borrow_mut().clear());
+        let expected = vec![
+            ("c1".to_string(), "B after the merge".to_string()),
+            ("c2".to_string(), "B before the merge".to_string()),
+        ];
+        assert_eq!(legacy_view(&open).chapters, expected, "B's work, without the refused chapter");
+        let stored = Project::load(&block_on(ds.load()).unwrap().unwrap().snapshot).unwrap();
+        assert_eq!(legacy_view(&stored).chapters, expected);
+        assert_eq!(rescued(&store, "project:b"), 2, "A's copy and B's copy");
+    }
+
+    #[test]
+    fn a_rescue_that_only_set_the_structure_aside_says_it_once() {
+        assert_eq!(rescue_notice(&[]), None);
+        let only = rescue_notice(&[STRUCTURE_SET_ASIDE.to_string()]).unwrap();
+        assert!(only.ends_with(&format!("{STRUCTURE_SET_ASIDE}.")), "{only}");
+        assert!(!only.contains("Everything else was kept"), "{only}");
+        let more = rescue_notice(&[STRUCTURE_SET_ASIDE.to_string(), "a card field".to_string()]).unwrap();
+        assert!(more.contains("(and 1 more)") && more.contains("Everything else was kept"), "{more}");
+    }
+
+    /// The carry brings the other tab's card work as the 409 rescue brings this tab's
+    /// (P8b): the one card key it changed (c1's synopsis) is written here, and no other
+    /// card key on any node; the kept copy is still kept. (Before P8b met #117 this test
+    /// asserted the opposite, that no card key is written at all.)
+    #[test]
+    fn a_carry_writes_only_the_card_keys_the_other_tab_changed() {
+        use plotweb_crdt::project::{card, native};
+        let (open, store) = after_a_refused_change(|b| {
+            native::apply(b, |p| native::rename_chapter(p, "c1", "B after the merge")).unwrap();
+            native::apply(b, |p| {
+                card::set(p, "c1", card::CardPatch { synopsis: Some(Some("B's synopsis".into())), ..Default::default() })
+            })
+            .unwrap();
+            assert_eq!(b.tree().record("c1").unwrap().card.synopsis.as_deref(), Some("B's synopsis"));
+        });
+        assert_eq!(legacy_view(&open).chapters[0].1, "B after the merge", "the rename is carried");
+        assert_eq!(open.tree().record("c1").unwrap().card.synopsis.as_deref(), Some("B's synopsis"), "so is the card field");
+        let doc = open.doc();
+        let (_, nodes) = doc.get(ROOT, "nodes").unwrap().unwrap();
+        for id in doc.keys(&nodes).collect::<Vec<_>>() {
+            let (_, node) = doc.get(&nodes, id.as_str()).unwrap().unwrap();
+            let keys: Vec<String> = doc.keys(&node).collect();
+            let card: Vec<&String> = keys
+                .iter()
+                .filter(|k| ["pov", "setting", "status", "synopsis", "synopsis_also"].contains(&k.as_str()) || k.starts_with("cast:"))
+                .collect();
+            let expected: Vec<&str> = if id == "c1" { vec!["synopsis"] } else { vec![] };
+            assert_eq!(card, expected, "node {id}'s card keys");
+        }
+        assert_eq!(rescued(&store, "project:b"), 1, "B's copy is kept, as before");
+    }
+
+    /// A stored copy whose structure cannot be carried (the other tab nested a chapter) is
+    /// not carried at all, its card neither: kept aside and announced, as #117 has it.
+    #[test]
+    fn a_stored_copy_with_a_nested_chapter_carries_nothing_not_even_its_card() {
+        use plotweb_crdt::project::{binder, card, native};
+        let (open, store) = after_a_refused_change(|b| {
+            native::apply(b, |p| {
+                card::set(p, "c1", card::CardPatch { synopsis: Some(Some("B's synopsis".into())), ..Default::default() })
+            })
+            .unwrap();
+            native::apply(b, |p| binder::move_node(p, "c2", "c1", 0).map(|_| ())).unwrap();
+        });
+        assert_eq!(open.tree().record("c1").unwrap().card.synopsis, None, "the card is not carried");
+        assert!(open.tree().root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "c2 is live");
+        assert_eq!(rescued(&store, "project:b"), 1, "B's copy is kept aside");
+    }
+
+    /// The open tab's copy after a stored copy built on a refused change is published into
+    /// it (the timeline of `work_another_tab_built_on_a_refused_change_is_carried_over`),
+    /// where B's later edit after merging A's refused change is `b_after`.
+    fn after_a_refused_change(b_after: impl FnOnce(&mut Project)) -> (Project, Rc<dyn Store>) {
+        use plotweb_crdt::project::native;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.keep()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        let mut server = sample_project();
+        let mut a = Project::load(&server.save()).unwrap();
+        native::apply(&mut a, |p| native::add_chapter(p, "c-refused", "Refused")).unwrap();
+        let mut b = Project::load(&server.save()).unwrap();
+        b.doc_mut().merge(a.doc_mut()).unwrap();
+        b_after(&mut b);
+        block_on(ds.publish_snapshot(&b.save())).unwrap();
+        let mut a_open = Project::load(&server.save()).unwrap();
+        let mut before = a.doc().clone();
+        remember_set_aside("project:b", &mut before, a_open.doc_mut());
+        SET_ASIDE_NODES.with(|n| n.borrow_mut().insert("project:b".into(), refused_nodes("node c-refused")));
+        open_project_for_test("b", a_open, ds);
+        persist_project("b");
+        let open = BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => Project::load(&p.save()).unwrap(),
+            _ => panic!("project"),
+        });
+        BOOK.with(|b| *b.borrow_mut() = None);
+        SET_ASIDE_NODES.with(|n| n.borrow_mut().clear());
+        (open, store)
+    }
+
+    /// Another tab nested a chapter (a scene now) after taking in the refused change. The
+    /// legacy view of its copy cannot show the scene, and a diff of legacy views would read
+    /// that as a deletion: nothing is carried, nothing trashed, the copy is kept aside.
+    #[test]
+    fn a_chapter_another_tab_nested_is_not_carried_over_as_a_deletion() {
+        use plotweb_crdt::project::{binder, native};
+        let (open, store) = after_a_refused_change(|b| {
+            native::apply(b, |p| binder::move_node(p, "c2", "c1", 0).map(|_| ())).unwrap();
+        });
+        let ids: Vec<String> = legacy_view(&open).chapters.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()], "c2 is not trashed");
+        assert!(open.tree().root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "c2 is live");
+        assert_eq!(rescued(&store, "project:b"), 1, "the other tab's copy is kept aside");
+    }
+
+    /// The same for a note another tab moved into the manuscript.
+    #[test]
+    fn a_note_another_tab_moved_into_the_manuscript_is_not_carried_over_as_a_deletion() {
+        use plotweb_crdt::project::{binder, native};
+        let (open, store) = after_a_refused_change(|b| {
+            let root = binder::manuscript_of(&b.tree(), "c1").unwrap();
+            native::apply(b, |p| binder::move_node(p, "n2", root.as_str(), 2).map(|_| ())).unwrap();
+        });
+        assert!(legacy_view(&open).note_titles.contains_key("n2"), "n2 is still a note here");
+        assert!(open.tree().root_of("n2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT), "n2 is live");
+        assert_eq!(rescued(&store, "project:b"), 1);
+    }
+
+    /// The 409 rescue itself: this device nested a chapter, the server refused the push.
+    /// Its structure work cannot be carried by legacy views (the scene would read as
+    /// deleted), so the server's structure is taken whole, this device's copy kept, and
+    /// only its cards (none here) carried.
+    #[test]
+    fn a_409_after_nesting_takes_the_servers_copy_and_keeps_this_one() {
+        use plotweb_crdt::project::{binder, native};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        let mut server = sample_project();
+        let mut device = Project::load(&server.save()).unwrap();
+        native::apply(&mut device, |p| binder::move_node(p, "c2", "c1", 0).map(|_| ())).unwrap();
+        native::apply(&mut device, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        block_on(ds.publish_snapshot(&device.save())).unwrap();
+        open_project_for_test("b", device, ds.clone());
+        assert!(install_server_project("b", &server.save(), "node c-new: no"));
+        let open = BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => Project::load(&p.save()).unwrap(),
+            _ => panic!("project"),
+        });
+        BOOK.with(|b| *b.borrow_mut() = None);
+        let ids: Vec<String> = legacy_view(&open).chapters.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()], "c2 is not trashed");
+        assert!(open.tree().root_of("c2").is_some_and(|r| r.as_str() != plotweb_common::tree::TRASH_ROOT));
+        assert_eq!(rescued(&store, "project:b"), 1, "this device's nested copy is kept");
+        // Its structure work set aside: nothing is carried from a stored copy after it.
+        assert!(SET_ASIDE_NODES.with(|n| n.borrow().get("project:b").is_none()), "structure set aside");
+    }
+
+    /// Natively a replacement's publish (and its keep, which asks the open book for the
+    /// copy's title) runs at once: a 409 must not hold the open book while it does.
+    #[test]
+    fn a_409_installs_the_servers_copy_natively_without_a_panic() {
+        use plotweb_crdt::project::native;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+
+        // `book:`
+        let ds = DocStore::with_backend(store.clone(), "book:n409");
+        let mut base = doc_with("seed");
+        let mut ours = base.fork();
+        ours.put(ROOT, "ours", "x").unwrap();
+        ours.commit();
+        let mut server = base.fork();
+        server.put(ROOT, "theirs", "x").unwrap();
+        server.commit();
+        block_on(ds.publish_snapshot(&ours.save())).unwrap();
+        open_book_doc_for_test("n409", ours, ds.clone());
+        assert!(install_server_book("n409", &server.save()));
+        assert_eq!(stored_keys(&ds), vec!["seed", "theirs"]);
+        assert_eq!(rescued(&store, "book:n409"), 1);
+
+        // `project:`
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        let mut server = sample_project();
+        let mut device = Project::load(&server.save()).unwrap();
+        native::apply(&mut device, |p| native::add_chapter(p, "c-here", "Made here")).unwrap();
+        block_on(ds.publish_snapshot(&device.save())).unwrap();
+        open_project_for_test("b", device, ds.clone());
+        assert!(install_server_project("b", &server.save(), ""));
+        assert_eq!(rescued(&store, "project:b"), 1, "this device's copy, once");
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// A store whose keys under `prefix` cannot be written while `fail` is set.
+    struct RescueFails {
+        inner: Rc<dyn Store>,
+        fail: Rc<Cell<bool>>,
+        prefix: &'static str,
+    }
+
+    impl Store for RescueFails {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            if self.fail.get() && key.starts_with(self.prefix) {
+                return Box::pin(async { Err(rinch_storage::StorageError::Backend("quota".into())) });
+            }
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// A keep that fails publishes nothing, and does not count as kept: the next publish
+    /// keeps the copy, then publishes over it.
+    #[test]
+    fn a_copy_whose_keep_failed_is_kept_by_the_next_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let fail = Rc::new(Cell::new(true));
+        let store: Rc<dyn Store> = Rc::new(RescueFails { inner: fs.clone(), fail: fail.clone(), prefix: "_rescue/" });
+        let ds = DocStore::with_backend(store, "book:full");
+        let mut theirs = doc_with("theirs_only");
+        block_on(ds.publish_snapshot(&theirs.save())).unwrap();
+
+        let persister = Persister::new(ds.clone());
+        persister.persist(doc_with("ours").save());
+        assert_eq!(stored_keys(&ds), vec!["theirs_only"], "not published over a copy it could not keep");
+        fail.set(false);
+        persister.persist(doc_with("ours").save());
+        assert_eq!(rescued(&fs, "book:full"), 1);
+        assert_eq!(stored_keys(&ds), vec!["ours"]);
+    }
+
+    /// A replacement whose publish fails is still owed, with the copy it replaced: the
+    /// next publish (here of a newer copy) is a replacement that keeps it.
+    #[test]
+    fn a_replacement_that_failed_to_publish_keeps_its_copy_next_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let fail = Rc::new(Cell::new(false));
+        let store: Rc<dyn Store> = Rc::new(RescueFails { inner: fs.clone(), fail: fail.clone(), prefix: "" });
+        let ds = DocStore::with_backend(store, "project:replace-fails");
+        let mut server = doc_with("seed");
+        let mut ours = server.fork();
+        ours.put(ROOT, "ours", "x").unwrap();
+        ours.commit();
+        block_on(ds.publish_snapshot(&ours.save())).unwrap();
+        let persister = Persister::new(ds.clone());
+        fail.set(true);
+        persister.replace(server.save(), Some(ours.save()));
+        fail.set(false);
+        assert_eq!(stored_keys(&ds), vec!["ours", "seed"], "nothing published");
+        let mut newer = server.fork();
+        newer.put(ROOT, "newer", "x").unwrap();
+        newer.commit();
+        persister.persist(newer.save());
+        assert_eq!(stored_keys(&ds), vec!["newer", "seed"], "published as a replacement: nothing merged back");
+        assert_eq!(rescued(&fs, "project:replace-fails"), 1, "the replaced copy is kept");
+    }
+
+    /// `when_stored` (what #118's kept note saves wait on) through the locked publish: told
+    /// `false` while publishes fail (a replacement among them stays owed), `true` once one
+    /// lands, merging what another tab stored included.
+    #[test]
+    fn when_stored_says_whether_the_last_publish_landed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let fail = Rc::new(Cell::new(false));
+        let store: Rc<dyn Store> = Rc::new(RescueFails { inner: fs.clone(), fail: fail.clone(), prefix: "" });
+        let ds = DocStore::with_backend(store, "project:stored");
+        let mut seed = doc_with("seed");
+        let mut other = seed.fork();
+        other.put(ROOT, "other_tab", "x").unwrap();
+        other.commit();
+        block_on(ds.publish_snapshot(&other.save())).unwrap();
+        let persister = Persister::new(ds.clone());
+        let told = Rc::new(Cell::new(None));
+        let tell = |told: &Rc<Cell<Option<bool>>>| {
+            let told = told.clone();
+            move |stored| told.set(Some(stored))
+        };
+
+        fail.set(true);
+        persister.replace(seed.save(), None);
+        persister.when_stored(tell(&told));
+        assert_eq!(told.take(), Some(false));
+        fail.set(false);
+        let mut mine = seed.fork();
+        mine.put(ROOT, "mine", "x").unwrap();
+        mine.commit();
+        persister.persist(mine.save());
+        persister.when_stored(tell(&told));
+        assert_eq!(told.take(), Some(true));
+        assert_eq!(stored_keys(&ds), vec!["mine", "other_tab", "seed"], "the other tab's work taken in");
+    }
+
+    /// Two replacements before the first is published: the copies both replaced are kept.
+    #[test]
+    fn every_replaced_copy_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:twice-replaced");
+        let mut server = doc_with("seed");
+        let mut first = server.fork();
+        first.put(ROOT, "first", "x").unwrap();
+        first.commit();
+        let mut second = server.fork();
+        second.put(ROOT, "second", "x").unwrap();
+        second.commit();
+        let persister = Persister::new(ds.clone());
+        persister.busy.set(true); // a publish is still running
+        persister.replace(server.save(), Some(first.save()));
+        persister.replace(server.save(), Some(second.save()));
+        persister.busy.set(false);
+        persister.drain();
+        assert_eq!(stored_keys(&ds), vec!["seed"]);
+        assert_eq!(rescued(&store, "project:twice-replaced"), 2);
+    }
+
     #[test]
     fn a_refusal_of_one_bad_change_still_delivers_the_devices_other_edits() {
         let (mut server, mut device) = server_and_device();
@@ -3471,5 +4625,225 @@ mod tests {
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), Some(heads));
         block_on(crate::local_store::forget_replayed_in(&store, "b")).unwrap();
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), None);
+    }
+
+    // ── Two tabs, one store ──────────────────────────────────────────────────
+
+    fn doc_with(key: &str) -> AutoCommit {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, key, "x").unwrap();
+        doc.commit();
+        doc
+    }
+
+    fn stored_keys(ds: &DocStore) -> Vec<String> {
+        let persisted = block_on(ds.load()).unwrap().expect("stored");
+        crate::stored_merge::load_stored(&persisted).expect("loads").keys(ROOT).collect()
+    }
+
+    fn rescued(store: &Rc<dyn Store>, doc_id: &str) -> usize {
+        block_on(crate::local_store::rescued_copies_in(store))
+            .unwrap()
+            .iter()
+            .filter(|(doc, _)| doc == doc_id)
+            .count()
+    }
+
+    /// Natively a publish runs inside the `persist` that queued it, while the write that
+    /// called it still holds the open book (`persist_book`, `edit_native`,
+    /// `persist_project`). It must not borrow the book again: that panicked every
+    /// structure edit on desktop. What another writer stored is still kept.
+    #[test]
+    fn a_publish_inside_the_open_books_borrow_does_not_panic_and_keeps_what_is_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store, "book:native");
+        let mut opened = doc_with("seed");
+        let mut other = opened.fork();
+        other.put(ROOT, "stored_by_another_writer", "x").unwrap();
+        other.commit();
+        block_on(ds.publish_snapshot(&other.save())).unwrap();
+
+        let mut ours = opened.fork();
+        ours.put(ROOT, "edit_here", "x").unwrap();
+        ours.commit();
+        BOOK.with(|b| {
+            *b.borrow_mut() = Some(BookState {
+                book_id: "native".into(),
+                doc: ours,
+                persister: Persister::new(ds.clone()),
+                rest: Vec::new(),
+                rest_facets: HashMap::new(),
+                mode: Mode::Book,
+                undone_seen: Default::default(),
+            })
+        });
+        // Outside the borrow: what is stored is merged into the open copy.
+        persist_book("native");
+        BOOK.with(|b| {
+            let keys: Vec<String> = b.borrow().as_ref().unwrap().doc.keys(ROOT).collect();
+            assert_eq!(keys, vec!["edit_here", "seed", "stored_by_another_writer"]);
+        });
+        // Inside it (`edit_native` and others persist while they hold the book).
+        block_on(ds.publish_snapshot(&{
+            let mut more = other.fork();
+            more.put(ROOT, "more_from_another_writer", "x").unwrap();
+            more.commit();
+            more.save()
+        }))
+        .unwrap();
+        BOOK.with(|b| {
+            let mut slot = b.borrow_mut();
+            let state = slot.as_mut().unwrap();
+            state.persister.persist(state.doc.save());
+        });
+        assert_eq!(
+            stored_keys(&ds),
+            vec!["edit_here", "more_from_another_writer", "seed", "stored_by_another_writer"]
+        );
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// The reported loss: tab A made a note and stored it, and closed before sending it;
+    /// tab B, which never read it, saved a structure edit. B's publish keeps A's note.
+    #[test]
+    fn a_publish_keeps_what_another_tab_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:two-tabs");
+
+        let mut opened = doc_with("seed");
+        // Tab A.
+        let mut a = opened.fork();
+        a.put(ROOT, "note_made_in_a", "x").unwrap();
+        a.commit();
+        block_on(ds.publish_snapshot(&a.save())).unwrap();
+        // Tab B, from the copy both opened.
+        let mut b = opened.fork();
+        b.put(ROOT, "edit_made_in_b", "x").unwrap();
+        b.commit();
+        Persister::new(ds.clone()).persist(b.save());
+
+        assert_eq!(stored_keys(&ds), vec!["edit_made_in_b", "note_made_in_a", "seed"]);
+        assert_eq!(rescued(&store, "project:two-tabs"), 0, "nothing needed keeping aside");
+    }
+
+    /// The opposite order: B stored first, then A (which never read B's edit) published.
+    #[test]
+    fn a_publish_keeps_what_was_stored_before_it_whichever_tab_came_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store, "project:reverse");
+        let mut opened = doc_with("seed");
+        let mut b = opened.fork();
+        b.put(ROOT, "edit_made_in_b", "x").unwrap();
+        b.commit();
+        Persister::new(ds.clone()).persist(b.save());
+        let mut a = opened.fork();
+        a.put(ROOT, "note_made_in_a", "x").unwrap();
+        a.commit();
+        Persister::new(ds.clone()).persist(a.save());
+        assert_eq!(stored_keys(&ds), vec!["edit_made_in_b", "note_made_in_a", "seed"]);
+    }
+
+    /// A stored copy of another history is not merged (it would concatenate): it is kept
+    /// as a rescued copy, then published over.
+    #[test]
+    fn a_stored_copy_of_another_history_is_kept_aside_not_merged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "book:apart");
+        let mut theirs = doc_with("seed");
+        theirs.put(ROOT, "only_theirs", "x").unwrap();
+        theirs.commit();
+        block_on(ds.publish_snapshot(&theirs.save())).unwrap();
+
+        Persister::new(ds.clone()).persist(doc_with("ours").save());
+        assert_eq!(stored_keys(&ds), vec!["ours"]);
+        assert_eq!(rescued(&store, "book:apart"), 1, "the other copy is kept, not swept");
+    }
+
+    /// A replacement (a 409's rescue) is published as it is: what it left out (recorded
+    /// first, as `install_server_*` do) is not merged back from the store, and the stored
+    /// copy is kept aside since it holds more.
+    #[test]
+    fn a_replacement_merges_nothing_back_and_keeps_the_stored_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:rescued");
+        let mut server = doc_with("seed");
+        let mut refused = server.fork();
+        refused.put(ROOT, "refused", "x").unwrap();
+        refused.commit();
+        block_on(ds.publish_snapshot(&refused.save())).unwrap();
+
+        let mut before = refused.clone();
+        let mut after = server.clone();
+        remember_set_aside("project:rescued", &mut before, &mut after);
+        let persister = Persister::new(ds.clone());
+        persister.replace(server.clone().save(), None);
+        assert_eq!(stored_keys(&ds), vec!["seed"]);
+        assert_eq!(rescued(&store, "project:rescued"), 1);
+
+        // Later edits after the replacement merge as usual, and what the rescue left out
+        // stays out even if another tab stores it again.
+        block_on(ds.publish_snapshot(&refused.save())).unwrap();
+        let mut next = server.fork();
+        next.put(ROOT, "next_edit", "x").unwrap();
+        next.commit();
+        persister.persist(next.save());
+        assert_eq!(stored_keys(&ds), vec!["next_edit", "seed"]);
+        assert_eq!(rescued(&store, "project:rescued"), 1, "a copy kept once is not kept again");
+    }
+
+    /// A 409 in one tab keeps this tab's copy once: the stored copy (this tab's own last
+    /// publish, which that copy holds) is not kept a second time beside it.
+    #[test]
+    fn a_replacement_keeps_the_copy_it_replaced_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:once");
+        let mut server = doc_with("seed");
+        let mut ours = server.fork();
+        ours.put(ROOT, "refused", "x").unwrap();
+        ours.commit();
+        let persister = Persister::new(ds.clone());
+        let first = ours.save();
+        persister.persist(first.clone());
+        // An edit not yet published, then the 409.
+        ours.put(ROOT, "later", "x").unwrap();
+        ours.commit();
+        persister.replace(server.save(), Some(ours.save()));
+        assert_eq!(stored_keys(&ds), vec!["seed"]);
+        assert_eq!(rescued(&store, "project:once"), 1);
+        // Read without the fast path too (another writer moved the manifest meanwhile).
+        let other = DocStore::with_backend(store.clone(), "project:twice");
+        block_on(other.publish_snapshot(&first)).unwrap();
+        Persister::new(other.clone()).replace(server.save(), Some(ours.save()));
+        assert_eq!(rescued(&store, "project:twice"), 1, "the stored copy is within ours");
+    }
+
+    /// Two tabs that each hold a copy of another history: each publish keeps the other's
+    /// copy only while it holds something not kept before.
+    #[test]
+    fn copies_of_two_histories_are_not_kept_again_on_every_publish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "book:seeded-twice");
+        let a = Persister::new(ds.clone());
+        let b = Persister::new(ds.clone());
+        let mut in_a = doc_with("from_a");
+        let mut in_b = doc_with("from_b");
+        for _ in 0..3 {
+            a.persist(in_a.save());
+            b.persist(in_b.save());
+        }
+        assert_eq!(rescued(&store, "book:seeded-twice"), 2, "each copy kept once");
+        // New work in A is kept again.
+        in_a.put(ROOT, "more", "x").unwrap();
+        in_a.commit();
+        a.persist(in_a.save());
+        b.persist(in_b.save());
+        assert_eq!(rescued(&store, "book:seeded-twice"), 3);
     }
 }

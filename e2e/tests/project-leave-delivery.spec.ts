@@ -289,7 +289,14 @@ test("the dashboard in a second tab leaves the marker of a chapter still being t
   await expect.poll(() => unsentLabels(second), { timeout: 20_000 }).toEqual([]);
 });
 
-test("the dashboard in a second tab leaves the marker of an edit still being stored", async ({ page, context }) => {
+// Since the store's cross-tab lock (`doc_lock.rs`), a delivery reads the store under the
+// document's lock, so it waits for this slow write and usually sends the edit too: this no
+// longer reaches the marker-retention path reliably. That path (the marker removed, the store
+// read again, the marker put back) is covered over a real store with another tab's write
+// landing at each step: `sync.rs` `typing_in_another_tab_keeps_its_marker`,
+// `a_structure_edit_in_another_tab_keeps_its_marker` and
+// `an_open_books_confirmation_marks_again_what_another_tab_stored`.
+test("a delivery from a second tab during an edit still being stored loses nothing", async ({ page, context }) => {
   // A slow disk in the first tab: each stored snapshot of the project takes `__slow` ms.
   await page.addInitScript(() => {
     const put = IDBObjectStore.prototype.put;
@@ -334,9 +341,12 @@ test("the dashboard in a second tab leaves the marker of an edit still being sto
   release();
   await expect.poll(() => noteTitles(second, bookId), { timeout: 15_000 }).toContain("First");
 
-  // Stored at last, after the second tab was done: it has its marker.
+  // Stored at last. Either the second tab's delivery waited for that write (a delivery
+  // reads the store under the document's lock, `doc_lock.rs`) and sent it too, or it was
+  // done first and the edit has its marker. Never neither.
   await page.waitForTimeout(6_000);
-  expect(await unsentLabels(second)).toContain(`project:${bookId}`);
+  const sent = (await noteTitles(second, bookId)).includes("Second");
+  if (!sent) expect(await unsentLabels(second)).toContain(`project:${bookId}`);
   await page.close();
   await toDashboard(second);
   await expect.poll(() => noteTitles(second, bookId), { timeout: 45_000 }).toContain("Second");

@@ -25,13 +25,14 @@ pub struct AppStore {
     /// The rescue currently open in the viewer, with its projected text.
     pub rescue_open: Signal<Option<(String, String)>>,
     pub rescue_text: Signal<Option<String>>,
-    /// The body text of the chapter currently loaded in the editor, as `(doc_id, text)`.
+    /// The body text of each chapter loaded in an editor, by body document id: one entry
+    /// per open body (one per pane at most, P10b; `pages::book::panes::note_open_body`).
     ///
     /// The comparison base for a rescued copy. It cannot come from `chapters`: under
     /// local-first that list is projected from the `book:` structure document, which
     /// carries order and titles but no body text. The editor's own content is the only
     /// thing on this device that knows what the chapter currently says.
-    pub open_body: Signal<Option<(String, String)>>,
+    pub open_body: Signal<std::collections::HashMap<String, String>>,
     /// The signed-in account's custom spellcheck words — the ones they told the
     /// editor were not mistakes.
     ///
@@ -55,6 +56,10 @@ pub struct AppStore {
     /// account. The durable copy is in local storage (see
     /// [`crate::chrome_settings`]). Defaults on.
     pub chrome_fade_enabled: Signal<bool>,
+    /// Whether a project's page can show panes side by side on **this device** (phase P,
+    /// P10c; see [`crate::panes_settings`]). On by default since P10f; a device that turned
+    /// it off keeps it off.
+    pub split_panes: Signal<bool>,
     /// Books this build is too old to sync: the server answered `426` for them, so the
     /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
     /// reload. Drives the "needs a newer PlotWeb" banner. See `sync`'s upgrade hold.
@@ -123,10 +128,11 @@ impl AppStore {
             rescued: Signal::new(Vec::new()),
             rescue_open: Signal::new(None),
             rescue_text: Signal::new(None),
-            open_body: Signal::new(None),
+            open_body: Signal::new(std::collections::HashMap::new()),
             user_dictionary: Signal::new(Vec::new()),
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
+            split_panes: Signal::new(true),
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
@@ -159,8 +165,10 @@ pub enum Route {
     Project(String),
     Reader(String),
     /// Author "preview as reader" for a book (by book_id), using the improved
-    /// paginated reader without feedback/progress persistence.
-    ReaderPreview(String),
+    /// paginated reader without feedback/progress persistence. The second field names the
+    /// manuscript (phase P, P9c; `/preview/{book}/{manuscript}`), only for a project with
+    /// several: `None` is the primary, the path as it always was.
+    ReaderPreview(String, Option<String>),
     ThemePreview,
     /// Phase-0 dev spike: the rinch-editor-view rich-text editor (`/editor-spike`).
     EditorSpike,
@@ -173,7 +181,7 @@ impl Route {
     /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
     /// not ([`crate::router::guard`]).
     pub fn needs_account(&self) -> bool {
-        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(_))
+        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(..))
     }
 
     pub fn to_path(&self) -> String {
@@ -186,7 +194,8 @@ impl Route {
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
             Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
-            Route::ReaderPreview(book_id) => format!("/preview/{}", book_id),
+            Route::ReaderPreview(book_id, None) => format!("/preview/{}", book_id),
+            Route::ReaderPreview(book_id, Some(ms)) => format!("/preview/{book_id}/{ms}"),
             Route::ThemePreview => "/theme".into(),
             Route::EditorSpike => "/editor-spike".into(),
             Route::OpfsSpike => "/opfs-spike".into(),
@@ -232,11 +241,15 @@ impl Route {
                 }
             }
             _ if path.starts_with("/preview/") => {
-                let id = &path[9..];
-                if id.is_empty() {
-                    Route::Dashboard
-                } else {
-                    Route::ReaderPreview(id.to_string())
+                // `/preview/{book}` or `/preview/{book}/{manuscript}`; anything after the
+                // manuscript is dropped (it previews that manuscript, never quietly the
+                // primary), and a path whose manuscript is empty opens nothing.
+                let mut parts = path[9..].split('/');
+                let id = parts.next().unwrap_or_default();
+                let ms = parts.next();
+                match (id, ms) {
+                    ("", _) | (_, Some("")) => Route::Dashboard,
+                    (id, ms) => Route::ReaderPreview(id.to_string(), ms.map(str::to_string)),
                 }
             }
             _ => Route::Dashboard,
@@ -258,5 +271,18 @@ mod route_paths {
         assert_eq!(Route::from_path(&format!("/book/{id}")), Route::Project(id.into()));
         assert_eq!(Route::from_path("/project/"), Route::Dashboard);
         assert_eq!(Route::from_path("/book/"), Route::Dashboard);
+    }
+
+    #[test]
+    fn a_preview_names_its_manuscript_only_when_given_one() {
+        let id = "0b5c47aa-1f3a-4b33-9c00-000000000001";
+        assert_eq!(Route::ReaderPreview(id.into(), None).to_path(), format!("/preview/{id}"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}")), Route::ReaderPreview(id.into(), None));
+        assert_eq!(Route::ReaderPreview(id.into(), Some("ms2".into())).to_path(), format!("/preview/{id}/ms2"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2")), Route::ReaderPreview(id.into(), Some("ms2".into())));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/")), Route::ReaderPreview(id.into(), None));
+        // More after the manuscript: that manuscript still, never the primary.
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2/extra")), Route::ReaderPreview(id.into(), Some("ms2".into())));
+        assert_eq!(Route::from_path(&format!("/preview/{id}//extra")), Route::Dashboard);
     }
 }

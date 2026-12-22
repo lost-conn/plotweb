@@ -13,7 +13,7 @@ use crate::store::{AppStore, Route};
 /// 5 unscaled z-indexes, with tokens and literals mixed inside single rules. Nothing
 /// consumes these yet; adopting them is the work of the page passes that follow, so this
 /// block is deliberately inert and must not change a single pixel on its own.
-const DESIGN_TOKENS: &str = r#"
+pub(crate) const DESIGN_TOKENS: &str = r#"
 :root {
   /* ── Type ──
      Six sizes, each with a job. Previously 11/12/13px all did "small secondary
@@ -138,7 +138,7 @@ fn warm_overrides(dark: bool) -> String {
 }
 
 /// CSS for the app shell layout.
-const APP_SHELL_CSS: &str = r#"
+pub(crate) const APP_SHELL_CSS: &str = r#"
 /* A page component mounts inside an unstyled fragment host between the route
    wrapper and its own root. Give that host the wrapper's full height so a page
    root's `height: 100%` resolves against what the banners left over. */
@@ -390,11 +390,11 @@ fn rescue_label(store: &AppStore, doc_id: &str, slot: &str) -> String {
 /// that fetches is a viewer that can fail, and this has to work on a device that cannot
 /// reach the server at all — which is the device most likely to be holding one.
 fn live_paragraphs(store: &AppStore, doc_id: &str) -> Vec<String> {
-    match store.open_body.get() {
-        Some((open_id, text)) if open_id == doc_id => paragraphs_of(&text),
-        // A different chapter is open, or none. Comparing against the wrong document
-        // would mark every paragraph as missing, which is worse than not comparing.
-        _ => Vec::new(),
+    match store.open_body.with(|open| open.get(doc_id).cloned()) {
+        Some(text) => paragraphs_of(&text),
+        // That chapter is not open. Comparing against the wrong document would mark
+        // every paragraph as missing, which is worse than not comparing.
+        None => Vec::new(),
     }
 }
 
@@ -897,10 +897,10 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::reader::reader_page(__scope, _token)}
                     },
-                    Route::ReaderPreview(_book_id) => div {
+                    Route::ReaderPreview(_book_id, _manuscript) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
-                        {crate::pages::reader::reader_preview_page(__scope, _book_id)}
+                        {crate::pages::reader::reader_preview_page(__scope, _book_id, _manuscript)}
                     },
                 }
             }

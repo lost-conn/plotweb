@@ -441,3 +441,179 @@ fn page_settings_chosen_on_two_devices_converge() {
     assert!(settings(&a).show_titles, "the untouched choice is kept");
     assert!(["Part", "Scene"].contains(&settings(&a).page_level.as_deref().unwrap()));
 }
+
+// ── Making and deleting manuscripts (P9d) ────────────────────────────────────
+
+fn tidewater_meta() -> plotweb_common::tree::ManuscriptMeta {
+    plotweb_common::tree::ManuscriptMeta {
+        levels: vec![" Chapter ".into(), "Scene".into(), "".into(), "Scene".into()],
+        numbering: Numbering::PerParent,
+        font_settings_json: r#"{"body_font":"Lora"}"#.into(),
+        page_level: Some("Scene".into()),
+        show_titles: true,
+    }
+}
+
+#[test]
+fn a_new_manuscript_is_made_at_the_end_with_its_settings_and_no_body() {
+    let mut p = book();
+    let first = root(&p);
+    on_device(&mut p, |p| create_manuscript(p, "tide", "Tidewater", &tidewater_meta())).unwrap();
+    let t = p.tree();
+    let all: Vec<&str> = t.manuscripts().iter().map(|m| m.as_str()).collect();
+    assert_eq!(all, vec![first.as_str(), "tide"], "made last");
+    let record = t.record("tide").unwrap();
+    assert_eq!(record.kind, Kind::Manuscript);
+    assert_eq!(record.title, "Tidewater");
+    assert_eq!(record.body, None, "no body: front matter is written later");
+    let meta = &p.manuscripts()[&NodeId::from("tide")];
+    assert_eq!(meta.levels, vec!["Chapter", "Scene"], "cleaned as set_levels cleans");
+    assert_eq!(meta.numbering, Numbering::PerParent);
+    assert_eq!(meta.font_settings_json, r#"{"body_font":"Lora"}"#);
+    assert_eq!(meta.page_level.as_deref(), Some("Scene"));
+    assert!(meta.show_titles);
+    // Its parts take its own stack; the first manuscript's settings are untouched.
+    on_device(&mut p, |p| create(p, "low", "Low water", "tide", 0, NewNode::Section)).unwrap();
+    on_device(&mut p, |p| create(p, "sluice", "Sluice", "low", 0, NewNode::Section)).unwrap();
+    assert_eq!(p.tree().record("low").unwrap().role, Some(Role("Chapter".into())));
+    assert_eq!(p.tree().record("low").unwrap().body.as_deref(), Some("chapter:low"));
+    assert_eq!(p.tree().record("sluice").unwrap().role, Some(Role("Scene".into())));
+    assert_eq!(p.manuscripts()[&NodeId::from(first.as_str())].levels, vec!["Chapter"]);
+    // A second one goes after it, a page level its stack lacks is the default.
+    let mut story = tidewater_meta();
+    story.levels = vec!["Story".into()];
+    on_device(&mut p, |p| create_manuscript(p, "moths", "Lantern Moths", &story)).unwrap();
+    let t = p.tree();
+    assert_eq!(t.manuscripts().last().map(|m| m.as_str()), Some("moths"));
+    assert_eq!(p.manuscripts()[&NodeId::from("moths")].page_level, None);
+    // The primary is still the first.
+    assert_eq!(super::super::primary_manuscript(&p.meta(), &t).map(|m| m.0), Some(first));
+}
+
+#[test]
+fn a_manuscript_needs_a_level_and_a_fresh_id() {
+    let mut p = book();
+    let heads = p.doc_mut().get_heads();
+    let mut empty = tidewater_meta();
+    empty.levels = vec![" ".into(), "".into()];
+    assert_eq!(
+        apply(&mut p, |p| create_manuscript(p, "tide", "Tidewater", &empty)),
+        Err(NativeError::Refused(NO_LEVELS.to_string()))
+    );
+    assert_eq!(changes_since(&p, &heads), 0, "nothing written");
+    let first = root(&p);
+    assert!(apply(&mut p, |p| create_manuscript(p, &first, "Again", &tidewater_meta())).is_err());
+    assert!(apply(&mut p, |p| create_manuscript(p, "c1", "Again", &tidewater_meta())).is_err());
+    assert_eq!(p.tree().manuscripts().len(), 1);
+}
+
+#[test]
+fn a_push_making_a_manuscript_without_a_readable_stack_is_refused() {
+    use plotweb_common::tree::{ManuscriptMeta, PosKey};
+    let mut p = book();
+    let before = p.doc().clone();
+    // A root with no level (what no binder op writes).
+    let mut bare = Project::load(&p.save()).unwrap();
+    bare.create_manuscript(&NodeId::from("bare"), "Bare", &ManuscriptMeta::default(), plotweb_common::tree::pos::after(&PosKey::first()))
+        .unwrap();
+    let refused = check_push(&before, bare.doc(), |_| false).unwrap_err();
+    assert_eq!(refused, vec![crate::project::PushRefusal::ManuscriptSettings("bare".into())]);
+    // A stack that does not read.
+    let mut odd = Project::load(&p.save()).unwrap();
+    let meta = ManuscriptMeta { levels: vec!["Story".into()], ..Default::default() };
+    odd.create_manuscript(&NodeId::from("odd"), "Odd", &meta, plotweb_common::tree::pos::after(&PosKey::first())).unwrap();
+    let all = odd.doc().get(&automerge::ROOT, "manuscripts").unwrap().unwrap().1;
+    let entry = odd.doc().get(&all, "odd").unwrap().unwrap().1;
+    odd.doc_mut().put(&entry, "levels", "Story").unwrap();
+    assert!(check_push(&before, odd.doc(), |_| false).is_err());
+    // The op itself passes, and a root already stored is never held to it later.
+    let mut good = Project::load(&p.save()).unwrap();
+    on_device(&mut good, |p| create_manuscript(p, "tide", "Tidewater", &tidewater_meta())).unwrap();
+    let stored = bare.doc().clone();
+    let mut later = Project::load(&bare.save()).unwrap();
+    on_device(&mut later, |p| rename(p, "bare", "Still bare")).unwrap();
+    assert!(check_push(&stored, later.doc(), |_| false).is_ok());
+}
+
+#[test]
+fn a_deleted_manuscript_goes_whole_and_restores_in_its_place() {
+    let mut p = book();
+    let first = root(&p);
+    on_device(&mut p, |p| create_manuscript(p, "tide", "Tidewater", &tidewater_meta())).unwrap();
+    on_device(&mut p, |p| create_manuscript(p, "moths", "Lantern Moths", &tidewater_meta())).unwrap();
+    on_device(&mut p, |p| create(p, "low", "Low water", "tide", 0, NewNode::Section)).unwrap();
+    on_device(&mut p, |p| create(p, "sluice", "Sluice", "low", 0, NewNode::Section)).unwrap();
+    on_device(&mut p, |p| delete(p, "tide")).unwrap();
+    let t = p.tree();
+    assert!(t.trash().iter().any(|n| n.as_str() == "tide"), "one trash row");
+    assert!(!t.trash().iter().any(|n| n.as_str() == "low"), "its parts go with it, not beside it");
+    assert!(t.is_deleted("low") && t.is_deleted("sluice") && !t.included("sluice"));
+    assert_eq!(t.manuscripts().iter().map(|m| m.0.clone()).collect::<Vec<_>>(), vec![first.clone(), "moths".into()]);
+    assert!(p.manuscripts().contains_key(&NodeId::from("tide")), "its settings are kept");
+    let back = on_device(&mut p, |p| restore(p, "tide")).unwrap();
+    assert_eq!(back.to.as_str(), plotweb_common::tree::MANUSCRIPTS_ROOT);
+    let t = p.tree();
+    assert_eq!(
+        t.manuscripts().iter().map(|m| m.0.clone()).collect::<Vec<_>>(),
+        vec![first, "tide".into(), "moths".into()],
+        "back in its old place, not at the end"
+    );
+    assert!(t.included("sluice"));
+    assert_eq!(t.record("sluice").unwrap().role, Some(Role("Scene".into())));
+}
+
+#[test]
+fn the_primary_falls_back_while_deleted_and_comes_back_when_restored() {
+    let mut p = book();
+    let first = root(&p);
+    let primary = |p: &Project| super::super::primary_manuscript(&p.meta(), &p.tree()).map(|m| m.0);
+    on_device(&mut p, |p| create_manuscript(p, "tide", "Tidewater", &tidewater_meta())).unwrap();
+    assert_eq!(primary(&p), Some(first.clone()));
+    on_device(&mut p, |p| delete(p, &first)).unwrap();
+    assert_eq!(primary(&p).as_deref(), Some("tide"), "the next one stands in");
+    assert_eq!(p.meta().primary.map(|m| m.0), Some(first.clone()), "the stored primary is unchanged");
+    // The last one can go too: no manuscript at all.
+    on_device(&mut p, |p| delete(p, "tide")).unwrap();
+    assert_eq!(primary(&p), None);
+    assert!(p.tree().manuscripts().is_empty());
+    assert!(p.tree().is_deleted("c1"));
+    // A new one can be made into an empty project, and the restored primary is primary again.
+    on_device(&mut p, |p| create_manuscript(p, "fresh", "Fresh", &tidewater_meta())).unwrap();
+    assert_eq!(primary(&p).as_deref(), Some("fresh"));
+    on_device(&mut p, |p| restore(p, &first)).unwrap();
+    assert_eq!(primary(&p), Some(first.clone()));
+    assert_eq!(p.tree().manuscripts()[0].as_str(), first, "first again: its old place");
+    assert!(p.tree().included("c1"));
+    // Deleting an already deleted manuscript, or a note as a manuscript, is refused.
+    on_device(&mut p, |p| delete(p, "fresh")).unwrap();
+    assert!(apply(&mut p, |p| delete(p, "fresh")).is_err());
+}
+
+#[test]
+fn a_manuscript_deleted_on_one_device_while_another_writes_in_it_loses_nothing() {
+    let mut a = book();
+    on_device(&mut a, |p| create_manuscript(p, "tide", "Tidewater", &tidewater_meta())).unwrap();
+    on_device(&mut a, |p| create(p, "low", "Low water", "tide", 0, NewNode::Section)).unwrap();
+    let mut b = Project::load(&a.save()).unwrap();
+    b.doc_mut().set_actor(automerge::ActorId::random());
+    apply(&mut a, |p| delete(p, "tide")).unwrap();
+    // Meanwhile: a chapter moved in, a scene made in it.
+    apply(&mut b, |p| move_node(p, "c1", "tide", 0)).unwrap();
+    apply(&mut b, |p| create(p, "spring", "Spring tide", "low", 0, NewNode::Section)).unwrap();
+    let before = a.doc().clone();
+    a.merge(&mut Project::load(&b.save()).unwrap()).unwrap();
+    check_push(&before, a.doc(), |_| false).unwrap();
+    let t = a.tree();
+    assert!(t.is_deleted("tide") && t.is_deleted("low"));
+    for id in ["c1", "spring"] {
+        assert!(t.is_live(id) && t.is_recovered(id), "{id} recovered to the notes");
+        assert_eq!(t.parent(id).map(|n| n.as_str()), Some(NOTES_ROOT));
+        assert!(!t.included(id));
+    }
+    // Restoring the manuscript takes them back where the other device put them.
+    on_device(&mut a, |p| restore(p, "tide")).unwrap();
+    let t = a.tree();
+    assert_eq!(t.parent("c1").map(|n| n.as_str()), Some("tide"));
+    assert_eq!(t.parent("spring").map(|n| n.as_str()), Some("low"));
+    assert!(!t.is_recovered("c1") && t.included("spring"));
+}

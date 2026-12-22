@@ -25,6 +25,20 @@
 //! - **Mixed versions (P7b):** a device on the legacy adapter (schema 2) and one on
 //!   native ops (schema 3) editing one project through the server: no push refused
 //!   (`check_push`), no adapter refusal, the book stays flat, and all converge.
+//! - **Scene cards (P8a):** the binder run also writes cards (POV, setting, cast adds
+//!   and removes, status, synopsis, *When*) among its moves, deletes and restores on two
+//!   devices and the server: every push accepted, every write landing or refused as its
+//!   preconditions say, every replica reading the same cards. A focused run checks the
+//!   per-member cast rule (a re-add beats a concurrent remove; members touched on one
+//!   side only end as that side left them) and that two devices' synopses both stay
+//!   readable until one is written.
+//! - **Manuscripts made and deleted (P9d):** the binder run also makes manuscripts (with
+//!   a level stack), trashes them (the primary and the last one included) and restores
+//!   them, among the other ops on two devices and the server: every push accepted, all
+//!   converge. A focused run deletes a manuscript on one device while another moves
+//!   nodes into it and writes new ones there: each is recovered to the notes root
+//!   (P1's `took` rule), nothing is lost or shown twice, and restoring the manuscript
+//!   on any replica takes each back where the other device put it.
 //!
 //! Case counts are modest so `cargo test` stays quick; `PROPTEST_CASES=N` overrides
 //! every one of them.
@@ -1761,6 +1775,48 @@ enum BinderOp {
     /// A restore, then its Undo (`delete_back`: back to the trash, the roles it gave
     /// taken off).
     UndoRestore(Index),
+    /// A scene card write (P8a) on a node, naming nodes picked from the whole tree.
+    Card(Index, CardGen),
+    /// A new manuscript (P9d) with one of three level stacks.
+    CreateManuscript(u8),
+    /// A live manuscript to the trash, with everything in it (P9d).
+    DeleteManuscript(Index),
+}
+
+/// A generated `card::set` patch: targets are picked by index from every node (live or
+/// trashed, notes or not, manuscript roots too), so refusals are generated as well.
+#[derive(Clone, Debug)]
+struct CardGen {
+    pov: Option<Option<Index>>,
+    setting: Option<Option<Index>>,
+    add: Vec<Index>,
+    remove: Vec<Index>,
+    /// 0..3: the starting list's keys; 3: a key no list has.
+    status: Option<Option<u8>>,
+    synopsis: Option<Option<String>>,
+    span: Option<Option<TimeSpan>>,
+}
+
+fn card_gen() -> impl Strategy<Value = CardGen> {
+    let target = || proptest::option::of(proptest::option::of(any::<Index>()));
+    (
+        target(),
+        target(),
+        prop::collection::vec(any::<Index>(), 0..3),
+        prop::collection::vec(any::<Index>(), 0..2),
+        proptest::option::of(proptest::option::of(0u8..4)),
+        proptest::option::of(proptest::option::of(text())),
+        proptest::option::of(proptest::option::of(span())),
+    )
+        .prop_map(|(pov, setting, add, remove, status, synopsis, span)| CardGen {
+            pov,
+            setting,
+            add,
+            remove,
+            status,
+            synopsis,
+            span,
+        })
 }
 
 fn binder_op() -> impl Strategy<Value = BinderOp> {
@@ -1784,8 +1840,14 @@ fn binder_op() -> impl Strategy<Value = BinderOp> {
         2 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::UndoMove(n, p, i)),
         1 => any::<Index>().prop_map(BinderOp::UndoDelete),
         1 => any::<Index>().prop_map(BinderOp::UndoRestore),
+        4 => (any::<Index>(), card_gen()).prop_map(|(n, c)| BinderOp::Card(n, c)),
+        1 => (0u8..3).prop_map(BinderOp::CreateManuscript),
+        1 => any::<Index>().prop_map(BinderOp::DeleteManuscript),
     ]
 }
+
+/// The level stacks a generated op picks from.
+const STACKS: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
 
 /// What an op's preconditions say it must do on the tree it runs on.
 #[derive(Clone, Debug, PartialEq)]
@@ -1945,8 +2007,7 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
         }
         BinderOp::Levels(k) => {
             let Some(root) = root else { return Ok(()) };
-            let stacks: [&[&str]; 3] = [&["Chapter"], &["Chapter", "Scene"], &["Part", "Chapter", "Scene"]];
-            let levels: Vec<String> = stacks[*k as usize].iter().map(|s| s.to_string()).collect();
+            let levels: Vec<String> = STACKS[*k as usize].iter().map(|s| s.to_string()).collect();
             judge(op, &native::apply(p, |p| binder::set_levels(p, &root, &levels)), &Expect::Land)
         }
         BinderOp::Numbering(per_parent) => {
@@ -2006,6 +2067,80 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
             let after = p.tree();
             prop_assert!(after.is_live(&id));
             prop_assert_eq!(after.parent(&id), Some(&was_parent), "restored in place");
+            Ok(())
+        }
+        BinderOp::Card(n, want) => {
+            use plotweb_common::tree::cards;
+            use plotweb_crdt::project::card::{self, CardPatch};
+            let mut every: Vec<String> = tree.nodes().map(|n| n.record.id.0.clone()).collect();
+            every.push(NOTES_ROOT.to_string());
+            let Some(id) = pick(n, &every) else { return Ok(()) };
+            let choose = |t: &Option<Option<Index>>| t.as_ref().map(|t| t.as_ref().map(|i| i.get(&every).clone()));
+            let keys = ["idea", "draft", "revised", "someday"];
+            let patch = CardPatch {
+                pov: choose(&want.pov),
+                setting: choose(&want.setting),
+                cast_add: want.add.iter().map(|i| i.get(&every).clone()).collect(),
+                cast_remove: want.remove.iter().map(|i| i.get(&every).clone()).collect(),
+                status: want.status.map(|k| k.map(|k| keys[k as usize].to_string())),
+                synopsis: want.synopsis.clone(),
+                span: want.span.clone(),
+                relative: None,
+            };
+            let note = |t: &str| t != id && native::is_note(&tree, t) && !cards::has_card(&tree, t);
+            let targets_ok = patch.pov.iter().chain(patch.setting.iter()).flatten().chain(patch.cast_add.iter()).all(|t| note(t));
+            let status_ok = !matches!(&patch.status, Some(Some(k)) if k == "someday");
+            let lands = tree.is_live(&id) && cards::has_card(&tree, &id) && targets_ok && status_ok;
+            let expect = if lands { Expect::Land } else { Expect::Refuse };
+            let had = tree.record(&id).map(|r| r.card.clone());
+            let r = native::apply(p, |p| card::set(p, &id, patch.clone()));
+            judge(op, &r, &expect)?;
+            let after = p.tree();
+            let now = after.record(&id).map(|r| r.card.clone());
+            if r.is_err() {
+                prop_assert_eq!(now, had, "a refused card write writes nothing");
+                return Ok(());
+            }
+            let card = now.unwrap();
+            if let Some(pov) = &patch.pov {
+                prop_assert_eq!(card.pov.as_ref().map(|n| n.0.clone()), pov.clone());
+            }
+            if let Some(status) = &patch.status {
+                prop_assert_eq!(&card.status, status);
+            }
+            if let Some(synopsis) = &patch.synopsis {
+                prop_assert_eq!(card.synopsis.clone(), synopsis.clone().filter(|t| !t.is_empty()));
+                prop_assert!(card.synopsis_also.is_empty(), "a synopsis write settles any conflict");
+            }
+            for member in &patch.cast_add {
+                prop_assert!(card.cast.contains_key(member.as_str()), "{} added", member);
+            }
+            for member in patch.cast_remove.iter().filter(|m| !patch.cast_add.contains(m)) {
+                prop_assert!(!card.cast.contains_key(member.as_str()), "{} removed", member);
+            }
+            if let Some(span) = &patch.span {
+                prop_assert_eq!(&after.record(&id).unwrap().facets.span, span);
+            }
+            Ok(())
+        }
+        BinderOp::CreateManuscript(k) => {
+            let levels: Vec<String> = STACKS[*k as usize].iter().map(|s| s.to_string()).collect();
+            let meta = ManuscriptMeta { levels: levels.clone(), ..Default::default() };
+            let id = format!("m{fresh}");
+            let r = native::apply(p, |p| binder::create_manuscript(p, &id, "Another", &meta));
+            judge(op, &r, &Expect::Land)?;
+            let after = p.tree();
+            prop_assert_eq!(after.manuscripts().last().map(|m| m.0.clone()), Some(id.clone()), "made last");
+            prop_assert_eq!(&p.manuscripts()[&NodeId::from(id.as_str())].levels, &levels);
+            Ok(())
+        }
+        BinderOp::DeleteManuscript(n) => {
+            let roots: Vec<String> = tree.manuscripts().iter().map(|m| m.0.clone()).collect();
+            let Some(id) = pick(n, &roots) else { return Ok(()) };
+            judge(op, &native::apply(p, |p| binder::delete(p, &id)), &Expect::Land)?;
+            let after = p.tree();
+            prop_assert!(after.is_deleted(&id) && after.trash().iter().any(|t| t.as_str() == id));
+            prop_assert!(!after.manuscripts().iter().any(|m| m.as_str() == id));
             Ok(())
         }
         BinderOp::UndoRestore(n) => {
@@ -2134,5 +2269,244 @@ proptest! {
             prop_assert_eq!(d.manuscripts(), server.manuscripts());
         }
         check_tree(&server, &tree)?;
+    }
+}
+
+// ── Scene cards on concurrent replicas (P8a) ────────────────────────────────
+
+/// One device's edit of a cast member: add or remove it.
+#[derive(Clone, Copy, Debug)]
+enum CastEdit {
+    Add,
+    Remove,
+}
+
+/// A flat book with a chapter "c1" carrying a card that lists members m0 and m1 (m2..m4
+/// are notes not on it).
+fn cast_start() -> Project {
+    let mut b = BookStructure { title: "Cast".into(), ..Default::default() };
+    b.chapters = vec![("c1".into(), "One".into())];
+    for k in 0..5 {
+        b.add_note(&format!("m{k}"), &format!("Member {k}"), None, None);
+    }
+    let mut p = project_from_book(BOOK, &b).unwrap().project;
+    let patch = plotweb_crdt::project::card::CardPatch {
+        cast_add: vec!["m0".into(), "m1".into()],
+        ..Default::default()
+    };
+    native::apply(&mut p, |p| plotweb_crdt::project::card::set(p, "c1", patch)).unwrap();
+    p
+}
+
+fn cast_edit(p: &mut Project, member: usize, edit: CastEdit) {
+    use plotweb_crdt::project::card::{self, CardPatch};
+    let m = vec![format!("m{member}")];
+    let patch = match edit {
+        CastEdit::Add => CardPatch { cast_add: m, ..CardPatch::default() },
+        CastEdit::Remove => CardPatch { cast_remove: m, ..CardPatch::default() },
+    };
+    native::apply(p, |p| card::set(p, "c1", patch)).unwrap();
+}
+
+fn cast_of(p: &Project) -> BTreeSet<String> {
+    p.tree().record("c1").unwrap().card.cast.keys().map(|k| k.0.clone()).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(64)))]
+
+    /// Two devices edit one card's cast offline, then sync through the server: every
+    /// push is accepted and all three read the same card, and each member ends by the
+    /// per-key rule (§2.5): a member only one side wrote ends as that side left it; one
+    /// both sides wrote ends present if either side ended with it (a put, a re-add
+    /// included, beats a concurrent remove); one nobody wrote is as it was.
+    #[test]
+    fn concurrent_cast_edits_converge_member_by_member(
+        a in prop::collection::vec((0usize..5, prop_oneof![Just(CastEdit::Add), Just(CastEdit::Remove)]), 0..8),
+        b in prop::collection::vec((0usize..5, prop_oneof![Just(CastEdit::Add), Just(CastEdit::Remove)]), 0..8),
+    ) {
+        let mut server = cast_start();
+        let start = cast_of(&server);
+        let mut da = Project::load(&server.save()).unwrap();
+        let mut db = Project::load(&server.save()).unwrap();
+        for (m, e) in &a { cast_edit(&mut da, *m, *e); }
+        for (m, e) in &b { cast_edit(&mut db, *m, *e); }
+        push(&mut server, &mut da)?;
+        push(&mut server, &mut db)?;
+        push(&mut server, &mut da)?;
+        let end = cast_of(&server);
+        prop_assert_eq!(&cast_of(&da), &end);
+        prop_assert_eq!(&cast_of(&db), &end);
+        prop_assert_eq!(&da.tree(), &server.tree());
+        prop_assert_eq!(&db.tree(), &server.tree());
+        for k in 0..5 {
+            let m = format!("m{k}");
+            let was = start.contains(&m);
+            // (wrote the key at all, ends with the member) on one side.
+            let side = |edits: &[(usize, CastEdit)]| {
+                let (mut wrote, mut has) = (false, was);
+                for (x, e) in edits.iter().filter(|(x, _)| *x == k) {
+                    let _ = x;
+                    match (e, has) {
+                        (CastEdit::Add, false) => (wrote, has) = (true, true),
+                        (CastEdit::Remove, true) => (wrote, has) = (true, false),
+                        _ => {}
+                    }
+                }
+                (wrote, has)
+            };
+            let (wa, ha) = side(&a);
+            let (wb, hb) = side(&b);
+            let want = match (wa, wb) {
+                (false, false) => was,
+                (true, false) => ha,
+                (false, true) => hb,
+                (true, true) => ha || hb,
+            };
+            prop_assert_eq!(end.contains(&m), want, "{}: a={:?} b={:?}", m, a, b);
+        }
+    }
+
+    /// Two devices write a synopsis offline: after syncing, every replica reads the same
+    /// winner and the other text beside it; once any replica writes one (either text, or
+    /// a third), every replica reads just that.
+    #[test]
+    fn two_devices_synopses_stay_readable_until_one_is_written(
+        ta in "[a-z]{1,8}",
+        tb in "[A-Z]{1,8}",
+        keep in 0usize..3,
+        by_b in any::<bool>(),
+    ) {
+        use plotweb_crdt::project::card::{self, CardPatch};
+        let syn = |t: &str| CardPatch { synopsis: Some(Some(t.to_string())), ..CardPatch::default() };
+        let mut server = cast_start();
+        let mut da = Project::load(&server.save()).unwrap();
+        let mut db = Project::load(&server.save()).unwrap();
+        native::apply(&mut da, |p| card::set(p, "c1", syn(&ta))).unwrap();
+        native::apply(&mut db, |p| card::set(p, "c1", syn(&tb))).unwrap();
+        push(&mut server, &mut da)?;
+        push(&mut server, &mut db)?;
+        push(&mut server, &mut da)?;
+        let card = server.tree().record("c1").unwrap().card.clone();
+        let mut both: Vec<String> = card.synopsis.iter().cloned().chain(card.synopsis_also.iter().cloned()).collect();
+        both.sort();
+        let mut want = vec![ta.clone(), tb.clone()];
+        want.sort();
+        prop_assert_eq!(both, want);
+        for d in [&da, &db] {
+            let t = d.tree();
+            prop_assert_eq!(&t.record("c1").unwrap().card, &card);
+        }
+        let chosen = [ta.clone(), tb.clone(), "third".to_string()][keep].clone();
+        let writer = if by_b { &mut db } else { &mut da };
+        native::apply(writer, |p| card::set(p, "c1", syn(&chosen))).unwrap();
+        push(&mut server, &mut da)?;
+        push(&mut server, &mut db)?;
+        push(&mut server, &mut da)?;
+        for d in [&da, &db, &server] {
+            let c = d.tree().record("c1").unwrap().card.clone();
+            prop_assert_eq!(c.synopsis.as_deref(), Some(chosen.as_str()));
+            prop_assert!(c.synopsis_also.is_empty());
+        }
+    }
+}
+
+// ── A manuscript deleted while another device writes in it (P9d) ─────────────
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(48)))]
+
+    /// Device A trashes the manuscript *Tidewater* while device B, offline, moves nodes
+    /// from elsewhere into it (into its root, its chapter or its scene, or under a node
+    /// it moved in before) and makes new ones there. Every push is accepted; once all
+    /// have synced, every node B placed directly under a part of the deleted manuscript
+    /// is live, at the notes root and flagged `ParentDeleted` (it was not in the delete's
+    /// `took`), anything B placed under such a node stays under it, nothing counts as
+    /// manuscript text, and every node appears once. Restoring *Tidewater* on any replica
+    /// takes each back exactly where B put it, unflagged, and every replica agrees.
+    #[test]
+    fn nodes_moved_into_a_manuscript_deleted_concurrently_are_recovered(
+        start in book(),
+        writes in prop::collection::vec((any::<Index>(), any::<Index>(), any::<bool>()), 1..8),
+        restorer in 0usize..3,
+    ) {
+        use plotweb_crdt::project::binder::{self, NewNode};
+        let mut server = project_from_book(BOOK, &start).unwrap().project;
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+        native::apply(&mut server, |p| binder::create_manuscript(p, "tide", "Tidewater", &meta)).unwrap();
+        native::apply(&mut server, |p| binder::create(p, "low", "Low water", "tide", 0, NewNode::Section)).unwrap();
+        native::apply(&mut server, |p| binder::create(p, "sluice", "Sluice", "low", 0, NewNode::Section)).unwrap();
+        let took: BTreeSet<String> = ["tide", "low", "sluice"].iter().map(|s| s.to_string()).collect();
+        let mut a = Project::load(&server.save()).unwrap();
+        let mut b = Project::load(&server.save()).unwrap();
+        native::apply(&mut a, |p| binder::delete(p, "tide")).unwrap();
+        // B's writes, each into the manuscript as B sees it.
+        let mut placed: BTreeMap<String, String> = BTreeMap::new();
+        for (k, (what, at, create)) in writes.iter().enumerate() {
+            let tree = b.tree();
+            let inside: Vec<String> = tree.subtree("tide").iter().map(|n| n.0.clone()).collect();
+            let target = at.get(&inside).clone();
+            if *create {
+                let id = format!("new{k}");
+                if native::apply(&mut b, |p| binder::create(p, &id, "Written there", &target, usize::MAX, NewNode::Section)).is_ok() {
+                    placed.insert(id, target);
+                }
+                continue;
+            }
+            let outside: Vec<String> = tree
+                .live_nodes()
+                .filter(|n| n.record.kind == Kind::Node && !inside.contains(&n.record.id.0))
+                .map(|n| n.record.id.0.clone())
+                .collect();
+            if outside.is_empty() {
+                continue;
+            }
+            let id = what.get(&outside).clone();
+            if validate_move(&tree, &id, &target).is_ok() {
+                native::apply(&mut b, |p| binder::move_node(p, &id, &target, usize::MAX)).unwrap();
+                placed.insert(id, target);
+            }
+        }
+        // Where B left each (a later write can move a node B placed again).
+        let b_tree = b.tree();
+        let b_parent: BTreeMap<String, String> = placed
+            .keys()
+            .map(|id| (id.clone(), b_tree.parent(id).unwrap().0.clone()))
+            .collect();
+        push(&mut server, &mut a)?;
+        push(&mut server, &mut b)?;
+        push(&mut server, &mut a)?;
+        let tree = server.tree();
+        check_tree(&server, &tree)?;
+        prop_assert_eq!(&a.tree(), &tree);
+        prop_assert_eq!(&b.tree(), &tree);
+        prop_assert!(tree.is_deleted("tide"));
+        for (id, parent) in &b_parent {
+            prop_assert!(tree.is_live(id), "{} is lost in the trash", id);
+            prop_assert!(!tree.included(id), "{} counts while its manuscript is in the trash", id);
+            if took.contains(parent) {
+                prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(NOTES_ROOT.to_string()));
+                prop_assert_eq!(tree.recovered().get(&NodeId::from(id.as_str())), Some(&Recovery::ParentDeleted));
+            } else {
+                prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(parent.clone()), "{} stays under what B put it in", id);
+            }
+        }
+        // Restore it anywhere; all agree, and each goes back where B put it.
+        let mut replicas = [server, a, b];
+        native::apply(&mut replicas[restorer], |p| binder::restore(p, "tide")).unwrap();
+        let [mut server, mut a, mut b] = replicas;
+        for _ in 0..2 {
+            push(&mut server, &mut a)?;
+            push(&mut server, &mut b)?;
+        }
+        let tree = server.tree();
+        check_tree(&server, &tree)?;
+        prop_assert_eq!(&a.tree(), &tree);
+        prop_assert_eq!(&b.tree(), &tree);
+        prop_assert!(tree.is_live("tide") && tree.included("sluice"));
+        for (id, parent) in &b_parent {
+            prop_assert_eq!(tree.parent(id).map(|p| p.0.clone()), Some(parent.clone()), "{} back where B put it", id);
+            prop_assert!(!tree.is_recovered(id));
+        }
     }
 }

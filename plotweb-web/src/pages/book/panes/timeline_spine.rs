@@ -20,6 +20,10 @@
 //! ordinary `div` never touches the `SVGAnimatedString` `className` trap that panics
 //! wasm-bindgen inside an `<svg>`).
 //!
+//! Scenes (P8c) are entries of their own, in their manuscript's colour, interleaved with
+//! the events by date ([`spine_layout::Row::Scene`]); a tap opens the scene in the
+//! chapter editor, whose back arrow returns here ([`super::super::scene_nav`]).
+//!
 //! Tapping a card opens its note through [`super::notes::open_note_row`] — the same
 //! exit the tree row and the desktop timeline use, which flushes whatever was being
 //! edited first (`pages/book/flush.rs`). There is no drag here: no holding rail (card 7
@@ -31,27 +35,107 @@ use rinch::prelude::*;
 
 use crate::store::AppStore;
 
-use super::super::spine_layout::{self as sp, Card, Loose, Row};
+use super::super::spine_layout::{self as sp, Card, Loose, Row, SceneEntry};
+use super::super::stage::{self, How};
 use super::super::state::BookState;
+
+/// The spine, worked out once per change of what it reads. While the timeline is not
+/// the pane on screen (every pane stays mounted) it keeps the last one and reads nothing
+/// else, so typing elsewhere recomputes nothing here (P8c review).
+fn spine_memo(state: BookState, store: AppStore) -> Memo<sp::Spine> {
+    let last: std::rc::Rc<std::cell::RefCell<sp::Spine>> = Default::default();
+    Memo::new(move || {
+        if !state.all_panes().iter().any(|p| matches!(p.view.get(), super::super::BookPane::Timeline)) {
+            return last.borrow().clone();
+        }
+        let s = current(state, store);
+        *last.borrow_mut() = s.clone();
+        s
+    })
+}
 
 fn current(state: BookState, store: AppStore) -> sp::Spine {
     let notes = store.notes.get();
     let filter = state.notes_filter.get();
     let calendar = super::calendar::book_calendar(store);
     let selected = state.notes_selected.get();
-    sp::layout(&sp::SpineInput {
-        notes: &notes,
-        filter: &filter,
-        calendar: &calendar,
-        selected: selected.as_deref(),
-        rule: super::timeline::book_span_rule(store),
+    let unread = state.timeline_unread.get();
+    let bid = state.bid_signal.get();
+    // The manuscript filter narrows the scenes too (P8d, §5).
+    let shown = super::super::ms_filter::current(state, store);
+    let only = shown.active.then_some(&shown.scenes);
+    store.binder.with(|b| {
+        let view = b.as_ref().filter(|v| v.book_id == bid);
+        sp::layout(&sp::SpineInput {
+            notes: &notes,
+            filter: &filter,
+            calendar: &calendar,
+            selected: selected.as_deref(),
+            rule: super::timeline::book_span_rule(store),
+            scenes: super::super::timeline_layout::SceneInput {
+                scenes: view.map_or(&[][..], |v| &v.scenes[..]),
+                manuscripts: view.map_or(&[][..], |v| &v.manuscript_titles[..]),
+                unread,
+                only,
+            },
+        })
     })
+}
+
+/// One scene on the spine: its manuscript's colour, title, *When*, and where it is in
+/// words (excluded and cut are said, not only drawn).
+fn scene_entry_node(__scope: &mut RenderScope, state: BookState, store: AppStore, e: SceneEntry) -> NodeHandle {
+    use super::super::timeline_layout::Place;
+    let class = format!(
+        "spine-scene {}{}{}{}",
+        e.tone.map_or("is-cut".to_string(), |t| format!("tone-{t}")),
+        if e.place == Place::Excluded { " is-excluded" } else { "" },
+        if e.place == Place::Cut { " is-cut" } else { "" },
+        if e.fuzzy { " is-fuzzy" } else { "" },
+    );
+    let (open_a, open_b) = (e.id.clone(), e.id.clone());
+    let lit = e.id.clone();
+    let id = e.id.clone();
+    let title = e.title.clone();
+    let when = e.when.clone();
+    let where_ = match e.place {
+        Place::Included => e.manuscript.clone(),
+        Place::Excluded => format!("{} \u{b7} excluded", e.manuscript),
+        Place::Cut => "Cut: not in a manuscript".to_string(),
+    };
+    let aria = format!("Open scene: {}", e.tip);
+    let tip = e.tip.clone();
+    rsx! {
+        div {
+            class: {format!("{}{}", class, if super::timeline::is_open_scene(state, &lit) { " is-on" } else { "" })},
+            data-id: {id.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
+            onkeydown: move |k: &rinch::prelude::KeyEventData| {
+                if k.key == "Enter" || k.is_space() {
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::keyed(k));
+                    return true;
+                }
+                false
+            },
+            div { class: "spine-card-head",
+                h4 { class: "spine-card-title", span { class: "spine-scene-mark" } {title.clone()} }
+                span { class: "spine-card-when", {when.clone()} }
+            }
+            div { class: "spine-scene-where", {where_.clone()} }
+        }
+    }
 }
 
 /// Open a note from the spine. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    state.note_return.set(super::super::BookPane::Timeline);
-    super::notes::open_note_row(state, store, id.to_string());
+    let view = crate::panes_model::View::Node(id.to_string());
+    let Some(pane) = stage::place(state, store, &view, How::pressed()) else { return };
+    pane.note_return.set(super::super::BookPane::Timeline);
+    super::notes::open_note_row(state, store, pane, id.to_string());
 }
 
 fn refs_line(titles: &[String]) -> String {
@@ -112,6 +196,7 @@ fn card_node(__scope: &mut RenderScope, state: BookState, store: AppStore, c: Ca
 fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: Row) -> NodeHandle {
     match row {
         Row::Card(c) => card_node(__scope, state, store, c, true),
+        Row::Scene(e) => scene_entry_node(__scope, state, store, e),
         Row::Simultaneous { depth, items } => {
             rsx! {
                 div { class: "spine-simul", style: {format!("margin-left: {}px;", depth as f32 * 18.0)},
@@ -130,6 +215,7 @@ fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: R
 fn row_key(row: &Row) -> String {
     match row {
         Row::Card(c) => format!("card:{}", card_key(c)),
+        Row::Scene(e) => format!("scene:{:?}", e),
         Row::Simultaneous { depth, items } => {
             let items: Vec<String> = items.iter().map(card_key).collect();
             format!("simul:{depth}:{}", items.join(","))
@@ -159,27 +245,70 @@ fn loose_node(__scope: &mut RenderScope, state: BookState, store: AppStore, l: L
     }
 }
 
+/// What the spine says of its scenes: how many have no date, how many the toggle hides.
+fn scenes_status(spine: &sp::Spine) -> String {
+    let mut parts = Vec::new();
+    if spine.scenes_undated > 0 {
+        parts.push(format!(
+            "{} {} no date",
+            spine.scenes_undated,
+            if spine.scenes_undated == 1 { "scene has" } else { "scenes have" }
+        ));
+    }
+    if spine.scenes_hidden > 0 {
+        parts.push(format!("{} excluded or cut, hidden", spine.scenes_hidden));
+    }
+    if spine.scenes_filtered > 0 {
+        parts.push(format!("{} filtered out (manuscript filter)", spine.scenes_filtered));
+    }
+    parts.join(" \u{b7} ")
+}
+
 pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let unread = state.timeline_unread;
+    let toggle = move || unread.set(!unread.get());
+    let spine = spine_memo(state, store);
     rsx! {
         div { class: "tl-spine", id: "notes-timeline-spine",
-            if current(state, store).undated && current(state, store).not_yet_dated.is_empty() {
+            if super::timeline::has_scenes(state, store) {
+                div { class: "spine-bar",
+                    div {
+                        class: {move || if unread.get() { "tl-zone is-on" } else { "tl-zone" }},
+                        id: "spine-unread",
+                        role: "button",
+                        tabindex: "0",
+                        aria-pressed: {move || unread.get().to_string()},
+                        onclick: toggle,
+                        onkeydown: move |k: &rinch::prelude::KeyEventData| {
+                            if k.key == "Enter" || k.is_space() {
+                                toggle();
+                                return true;
+                            }
+                            false
+                        },
+                        "excluded & cut"
+                    }
+                    span { class: "spine-status", {move || scenes_status(&spine.get())} }
+                }
+            }
+            if spine.get().undated && spine.get().not_yet_dated.is_empty() {
                 div { class: "tl-hint",
                     "Nothing on the line is dated yet."
                 }
             }
-            if !current(state, store).rows.is_empty() {
+            if !spine.get().rows.is_empty() {
                 div { class: "spine",
-                    for row in current(state, store).rows {
+                    for row in spine.get().rows {
                         div { key: {row_key(&row)}, style: "display: contents;",
                             {row_node(__scope, state, store, row.clone())}
                         }
                     }
                 }
             }
-            if !current(state, store).not_yet_dated.is_empty() {
+            if !spine.get().not_yet_dated.is_empty() {
                 div { class: "spine-loose", id: "spine-loose",
                     div { class: "spine-loose-heading", "not yet dated" }
-                    for l in current(state, store).not_yet_dated {
+                    for l in spine.get().not_yet_dated {
                         div { key: {loose_key(&l)}, style: "display: contents;",
                             {loose_node(__scope, state, store, l.clone())}
                         }

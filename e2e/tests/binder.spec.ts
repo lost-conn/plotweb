@@ -121,14 +121,14 @@ test("cut a scene and restore it; numbers close up after a cut and come back", a
   await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Two", "Three"]);
   // A cut scene still opens as prose, with its banner.
   await row(page, "Dawn").locator(".brow").click();
-  await expect(page.locator("#banner-cut")).toBeVisible();
+  await expect(page.locator("[data-banner=cut]")).toBeVisible();
   await expect(page.locator("#editor-main")).toContainText("Gulls over the harbour wall.");
 
   // Restore it through Move to….
   await moveTo(page, "Dawn", /^One$/);
   await expect(toast(page)).toContainText("Now part of Ash Coast");
   await expect.poll(() => serverSections(page, bookId), { timeout: 30_000 }).toEqual(["One", "Dawn", "Two", "Three"]);
-  await expect(page.locator("#banner-cut")).toBeHidden();
+  await expect(page.locator("[data-banner=cut]")).toBeHidden();
 
   // Numbering after a cut: Two goes, Three becomes 2; back, and it is 3 again.
   await menu(page, "Two", "Cut to notes");
@@ -158,9 +158,9 @@ test("excluding a chapter takes it out of the counts and the export, in place", 
 
   // The editor says so, and includes it again from there.
   await row(page, "Two").locator(".brow").click();
-  await expect(page.locator("#banner-excluded")).toBeVisible();
-  await page.locator("#banner-excluded .binder-banner-act").click();
-  await expect(page.locator("#banner-excluded")).toBeHidden();
+  await expect(page.locator("[data-banner=excluded]")).toBeVisible();
+  await page.locator("[data-banner=excluded] .binder-banner-act").click();
+  await expect(page.locator("[data-banner=excluded]")).toBeHidden();
   await expect.poll(() => serverWords(page, bookId), { timeout: 30_000 }).toBe(before);
 });
 

@@ -577,8 +577,10 @@ const READER_CSS: &str = r#"
 /// authenticated book/chapter endpoints and never writes anything back.
 #[derive(Clone)]
 enum ReaderSource {
-    Beta(String),          // beta link token
-    AuthorPreview(String), // book_id
+    Beta(String), // beta link token
+    /// The book, and the manuscript to preview (phase P, P9c; `None`: the primary, and no
+    /// `manuscript=` on the request).
+    AuthorPreview(String, Option<String>),
 }
 
 /// Horizontal reading margin (px) for the paginated column, by viewport width.
@@ -1248,8 +1250,8 @@ pub fn reader_page(token: String) -> NodeHandle {
 }
 
 #[component]
-pub fn reader_preview_page(book_id: String) -> NodeHandle {
-    reader_body(__scope, ReaderSource::AuthorPreview(book_id))
+pub fn reader_preview_page(book_id: String, manuscript: Option<String>) -> NodeHandle {
+    reader_body(__scope, ReaderSource::AuthorPreview(book_id, manuscript))
 }
 
 /// The section the reader is in and the screen counted from its start: what reading
@@ -1265,16 +1267,37 @@ fn here(
     }
 }
 
+/// What a beta reader is told for a failed load. A link whose manuscript the author has
+/// put in the trash (P9d, Q9) is paused, not gone: said plainly, with what is kept;
+/// anything else is the server's own words.
+pub(crate) fn beta_error_text(e: &api::ApiError) -> String {
+    if e.status == 403 && e.message == plotweb_common::MANUSCRIPT_PAUSED {
+        PAUSED_TEXT.to_string()
+    } else {
+        e.message.clone()
+    }
+}
+
+/// What a paused link says (P9d).
+pub(crate) const PAUSED_TEXT: &str = "The author has taken this manuscript down for now. \
+     Your link will work again if they bring it back, and your feedback is kept.";
+
 /// The preview from a server older than `/reader`: the book and its sections, each a
 /// page of its own.
 fn load_preview_from_lists(
     book_id: String,
+    manuscript: Option<String>,
     view_data: Signal<Option<BetaReaderView>>,
     error_msg: Signal<Option<String>>,
 ) {
     api::get::<Book>(&format!("/api/books/{book_id}"), move |book| {
-        // A binder book (P7c) previews its included sections, nested scenes too.
-        let list = if book.as_ref().is_ok_and(|b| b.binder == Some(true)) { "sections" } else { "chapters" };
+        // A binder book (P7c) previews its included sections, nested scenes too: the
+        // manuscript's being previewed (P9c).
+        let list = if book.as_ref().is_ok_and(|b| b.binder == Some(true)) {
+            format!("sections{}", crate::pages::book::manuscript_query(manuscript.as_deref(), '?'))
+        } else {
+            "chapters".to_string()
+        };
         api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/{list}"), move |chapters| {
             match (book, chapters) {
                 (Ok(book), Ok(chs)) => {
@@ -1313,10 +1336,10 @@ fn load_preview_from_lists(
 fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let store = use_store::<AppStore>();
 
-    let is_preview = matches!(source, ReaderSource::AuthorPreview(_));
+    let is_preview = matches!(source, ReaderSource::AuthorPreview(..));
     let (token, book_id) = match &source {
         ReaderSource::Beta(t) => (t.clone(), String::new()),
-        ReaderSource::AuthorPreview(b) => (String::new(), b.clone()),
+        ReaderSource::AuthorPreview(b, _) => (String::new(), b.clone()),
     };
     let token_signal = Signal::new(token.clone());
     let book_id_signal = Signal::new(book_id.clone());
@@ -1605,16 +1628,17 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         };
         if view_data.get().is_some_and(|v| v.pages.is_some()) {
             let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
-            api::get::<ReaderPageContent>(&url, move |result| {
-                if let Ok(open) = result {
-                    show(open);
-                }
+            api::get::<ReaderPageContent>(&url, move |result| match result {
+                Ok(open) => show(open),
+                // Taken down while being read (P9d): said, as at opening.
+                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
+                Err(_) => {}
             });
         } else {
-            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| {
-                if let Ok(chapter) = result {
-                    show(reader_place::single(chapter));
-                }
+            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
+                Ok(chapter) => show(reader_place::single(chapter)),
+                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
+                Err(_) => {}
             });
         }
     };
@@ -1729,7 +1753,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         }
                     }
                     Err(e) => {
-                        error_msg.set(Some(e.message));
+                        error_msg.set(Some(beta_error_text(&e)));
                     }
                 }
             });
@@ -1810,10 +1834,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 __scope.on_cleanup(move || socket.close());
             }
         }
-        ReaderSource::AuthorPreview(bid) => {
+        ReaderSource::AuthorPreview(bid, manuscript) => {
             // The view a beta reader with no limit would get, from the same server
-            // code. No feedback / progress / bookmark writes in this mode.
-            api::get::<BetaReaderView>(&format!("/api/books/{bid}/reader"), move |result| {
+            // code. No feedback / progress / bookmark writes in this mode. A page is
+            // asked for by its section alone: the server finds its manuscript (P9a).
+            let ms = crate::pages::book::manuscript_query(manuscript.as_deref(), '?');
+            api::get::<BetaReaderView>(&format!("/api/books/{bid}/reader{ms}"), move |result| {
                 match result {
                     Ok(data) => {
                         if let Some(fs) = &data.font_settings {
@@ -1821,7 +1847,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         }
                         view_data.set(Some(data));
                     }
-                    Err(_) => load_preview_from_lists(bid.clone(), view_data, error_msg),
+                    Err(_) => load_preview_from_lists(bid.clone(), manuscript.clone(), view_data, error_msg),
                 }
             });
         }
@@ -2516,5 +2542,22 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod paused_tests {
+    use super::*;
+
+    /// A link whose manuscript is in the trash says so plainly (P9d, Q9); every other
+    /// failure keeps the server's words, a 403 of another kind too.
+    #[test]
+    fn a_paused_link_says_it_plainly() {
+        let paused = api::ApiError { status: 403, message: plotweb_common::MANUSCRIPT_PAUSED.to_string() };
+        assert_eq!(beta_error_text(&paused), PAUSED_TEXT);
+        let other = api::ApiError { status: 403, message: "This link has been deactivated".to_string() };
+        assert_eq!(beta_error_text(&other), "This link has been deactivated");
+        let gone = api::ApiError { status: 404, message: plotweb_common::MANUSCRIPT_PAUSED.to_string() };
+        assert_eq!(beta_error_text(&gone), plotweb_common::MANUSCRIPT_PAUSED);
     }
 }

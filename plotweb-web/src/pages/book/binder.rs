@@ -19,9 +19,12 @@ use plotweb_common::tree::NOTES_ROOT;
 use plotweb_crdt::project::binder::NewNode;
 
 use crate::binder_model::{self, Area, BinderRow, Drop, NoDrop, Opens, Target, Zone};
+use crate::panes_model::View;
 use crate::store::AppStore;
 
-use super::state::BookState;
+use super::stage::{self, How};
+use super::state::{BookState, PaneState};
+use super::surface::Move;
 use super::BookPane;
 
 /// The toast under the binder: what a move or delete did, with its Undo.
@@ -144,13 +147,15 @@ pub(super) fn delete_and_tell(state: BookState, store: AppStore, id: &str) {
         .unwrap_or_else(|| "Untitled".to_string());
     // Whatever is open from inside it is saved first (its pending text would otherwise
     // be written after its node is in the trash), then closed with it.
-    let leaving = open_inside(state, id);
-    if leaving {
-        super::flush::flush_pending_edits(state, store);
+    let leaving: Vec<_> = state.all_panes().into_iter().filter(|p| open_inside(state, *p, id)).collect();
+    for pane in &leaving {
+        super::flush::flush_surface(state, store, *pane);
     }
     if crate::local_project::binder_delete(&b, id) {
-        if leaving {
-            state.active_pane.set(BookPane::Chapters);
+        // Each pane that showed it goes back to the manuscript view (written out above).
+        // (with several, its pane is empty and says why: §2.4).
+        for pane in leaving {
+            stage::after_delete(state, store, pane, &title);
         }
         toast(state, format!("{title} moved to the trash."), Some(Undo::Restore { id: id.to_string() }));
     }
@@ -163,29 +168,44 @@ fn restore_and_tell(state: BookState, id: &str) {
     }
 }
 
-/// Whether the open editor shows `id` or something under it.
-fn open_inside(state: BookState, id: &str) -> bool {
-    let open = match state.active_pane.get() {
-        BookPane::Editor(open) | BookPane::NoteEditor(open) => open,
-        _ => return false,
-    };
+/// Whether `pane`'s editor shows `id` or something under it.
+fn open_inside(state: BookState, pane: super::state::PaneState, id: &str) -> bool {
+    let Some(open) = pane.node() else { return false };
     open == id
         || crate::local_book::with_open_project(&bid(state), |p| p.tree().is_descendant(&open, id)).unwrap_or(false)
 }
 
 /// Open a row: the manuscript view, the chapter editor (a node with a role) or the note
 /// editor (none), decision 2.
-pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens) {
+///
+/// Where `how` says (§3.2), through the openers, which flush the pane first and open
+/// nothing twice (§8).
+pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens, how: How) {
     state.binder_menu.set(None);
+    let view = match opens {
+        Opens::Manuscript => View::Manuscript(Some(id.to_string())),
+        Opens::Chapter | Opens::Note => View::Node(id.to_string()),
+    };
+    let Some(pane) = stage::place(state, store, &view, how) else { return };
+    let state = state.at(pane);
+    // Opened from here, the editor's back arrow goes where it always did (a caller that
+    // opens a scene from the timeline or a note sets its own return after, P8c).
+    pane.scene_return.set(None);
     match opens {
+        Opens::Manuscript if state.split => {
+            stage::show_view(state, store, pane, &view, Move::Open);
+            store.sidebar_open.set(false);
+        }
         Opens::Manuscript => {
-            super::flush::flush_pending_edits(state, store);
-            state.active_pane.set(BookPane::Chapters);
+            // Written out before the open manuscript changes under it (its fonts, §5.2).
+            super::flush::flush_surface(state, store, pane);
+            // This manuscript's view (P9c, §5.1): it is the open one now.
+            super::open_ms::open(state, store, id);
+            super::surface::set_view(state, store, pane, BookPane::Chapters);
             store.sidebar_open.set(false);
         }
         Opens::Chapter => {
-            super::flush::flush_pending_edits(state, store);
-            super::panes::chapters::do_switch_chapter(state, store, id);
+            super::panes::chapters::do_switch_chapter(state, store, pane, id);
             // Desktop: give the prose the keyboard once the chapter is opened.
             // Nothing else does, so typing straight after picking a chapter went
             // to the list row that was clicked and was dropped until the author
@@ -193,16 +213,18 @@ pub(super) fn open_row(state: BookState, store: AppStore, id: &str, opens: Opens
             // landed; skipped on web, where focusing the editor would raise the
             // soft keyboard on a phone just for opening a chapter.
             #[cfg(not(target_arch = "wasm32"))]
-            rinch_core::set_timeout(0, move || {
-                if state.chapter_handle.is_alive() {
-                    state.chapter_handle.get().focus();
-                }
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(0, move || {
+                    if state.live() && pane.scene().is_some() && state.focused().id == pane.id {
+                        pane.handle.get().focus();
+                    }
+                })
             });
         }
         Opens::Note => {
             store.sidebar_open.set(false);
-            state.note_return.set(BookPane::Chapters);
-            super::panes::notes::open_note_row(state, store, id.to_string());
+            pane.note_return.set(BookPane::Chapters);
+            super::panes::notes::open_note_row(state, store, pane, id.to_string());
         }
     }
 }
@@ -230,22 +252,24 @@ fn commit_rename(state: BookState, store: AppStore) {
     }
     let b = bid(state);
     crate::local_project::binder_rename(&b, &id, &title);
-    // The open editor's title follows, and a title typed there a moment ago, its save
-    // still waiting, is not written over this one.
-    match state.active_pane.get() {
-        BookPane::Editor(open) if open == id => {
-            if let Some(h) = state.chapter_title_save_timer_id.get() {
-                rinch_core::clear_timeout(h);
-                state.chapter_title_save_timer_id.set(None);
+    // The open editor's title follows (in whichever pane shows it), and a title typed
+    // there a moment ago, its save still waiting, is not written over this one.
+    for pane in state.all_panes() {
+        match pane.view.get() {
+            BookPane::Editor(open) if open == id => {
+                if let Some(h) = pane.title_timer.get() {
+                    rinch_core::clear_timeout(h);
+                    pane.title_timer.set(None);
+                }
+                pane.title_edit.set(None);
+                pane.title.set(title.clone());
             }
-            state.chapter_title_edit.set(None);
-            state.chapter_title.set(title);
+            BookPane::NoteEditor(open) if open == id => {
+                pane.note_title.set(title.clone());
+                pane.note_heading_saved.update(|saved| saved.0 = title.clone());
+            }
+            _ => {}
         }
-        BookPane::NoteEditor(open) if open == id => {
-            state.note_editor_title.set(title.clone());
-            state.note_heading_saved.update(|saved| saved.0 = title);
-        }
-        _ => {}
     }
     let _ = store;
 }
@@ -259,7 +283,11 @@ fn drop_now(state: BookState, store: AppStore) {
     state.binder_drop.set(None);
     let (Some(dragged), Some(target)) = (dragged, target) else { return };
     let b = bid(state);
-    let plan = crate::local_book::with_open_project(&b, |p| binder_model::plan_drop(&p.tree(), &dragged, &target));
+    // While the manuscript filter is on, a drop among its rows is refused (§5).
+    let filtering = super::ms_filter::active(state, store);
+    let plan = crate::local_book::with_open_project(&b, |p| {
+        binder_model::plan_drop_filtered(&p.tree(), &dragged, &target, filtering)
+    });
     match plan {
         Some(Ok(Drop::Move { parent, index })) => move_and_tell(state, store, &dragged, &parent, index),
         Some(Ok(Drop::Delete)) => delete_and_tell(state, store, &dragged),
@@ -268,16 +296,19 @@ fn drop_now(state: BookState, store: AppStore) {
     }
 }
 
-/// Whether a drop on `target` would be shown (into itself shows nothing).
-fn highlight(state: BookState, target: &Target) -> bool {
+/// Whether a drop on `target` would be shown (into itself shows nothing, and nor does a
+/// row of the manuscript while the filter is on: the drop is refused).
+fn highlight(state: BookState, store: AppStore, target: &Target) -> bool {
     let Some(dragged) = state.binder_drag.get() else { return false };
+    let filtering = super::ms_filter::active(state, store);
     crate::local_book::with_open_project(&bid(state), |p| {
-        !matches!(binder_model::plan_drop(&p.tree(), &dragged, target), Err(NoDrop(None)))
+        let plan = binder_model::plan_drop_filtered(&p.tree(), &dragged, target, filtering);
+        !matches!(plan, Err(NoDrop(None))) && !(filtering && plan == Err(NoDrop(Some(binder_model::FILTER_DRAG))))
     })
     .unwrap_or(false)
 }
 
-fn row_class(state: BookState, row: &BinderRow) -> String {
+fn row_class(state: BookState, store: AppStore, row: &BinderRow) -> String {
     let mut cls = String::from("brow-wrap");
     if row.opens == Opens::Manuscript {
         cls.push_str(" ms");
@@ -288,20 +319,24 @@ fn row_class(state: BookState, row: &BinderRow) -> String {
     if row.area == Area::Trash {
         cls.push_str(" gone");
     }
-    let open = match state.active_pane.get() {
+    // What the focused pane shows (§3.1: the binder marks the focused pane's node).
+    let open = match state.focused().view.get() {
         BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
-        BookPane::Chapters => store_root(row),
+        // Only the open manuscript's row (P9c): the view shows that one alone.
+        BookPane::Chapters => store_root(row).filter(|root| super::open_ms::is_open(state, store, root)),
         _ => None,
     };
     if open.as_deref() == Some(row.id.as_str()) {
         cls.push_str(" sel");
+    } else if state.split && shown_beside(state, row) {
+        cls.push_str(" beside");
     }
     if state.binder_drag.get().as_deref() == Some(row.id.as_str()) {
         cls.push_str(" dragging");
     }
     if let Some(Target::Row(id, zone)) = state.binder_drop.get()
         && id == row.id
-        && highlight(state, &Target::Row(id.clone(), zone))
+        && highlight(state, store, &Target::Row(id.clone(), zone))
     {
         cls.push_str(match zone {
             Zone::Before => " db",
@@ -310,6 +345,16 @@ fn row_class(state: BookState, row: &BinderRow) -> String {
         });
     }
     cls
+}
+
+/// Whether a pane other than the focused one shows `row` (§3.4: every row some pane shows
+/// is marked, the focused pane's strongly).
+fn shown_beside(state: BookState, row: &BinderRow) -> bool {
+    let view = match row.opens {
+        Opens::Manuscript => View::Manuscript(Some(row.id.clone())),
+        Opens::Chapter | Opens::Note => View::Node(row.id.clone()),
+    };
+    state.layout.with(|l| l.find(&view)).is_some()
 }
 
 fn store_root(row: &BinderRow) -> Option<String> {
@@ -355,6 +400,10 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
         (Some(role), false) => role.clone(),
         (None, _) => String::new(),
     };
+    // Role, then the card's status and POV (P8b, Q6 (a)).
+    let row_tip = row.tip();
+    let dot = row.status.as_ref().map(|s| format!("bdot {}", s.tone.class()));
+    let dot_aria = row.status.as_ref().map(|s| format!("Status: {}", s.label)).unwrap_or_default();
     let in_trash = row.area == Area::Trash;
     let has_children = row.has_children;
     let collapsed = row.collapsed;
@@ -363,9 +412,10 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
     // its reason (§1.6), and a trashed row dragged out is restored.
     let draggable = "true";
     let title_text = if row.title.is_empty() { "Untitled".to_string() } else { row.title.clone() };
+    let more_label = format!("More: {title_text}");
     rsx! {
         div {
-            class: {move || row_class(state, &row_sig.get())},
+            class: {move || row_class(state, store, &row_sig.get())},
             style: {format!("--ind: {indent}px;")},
             data-id: {id.clone()},
 
@@ -390,11 +440,16 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
             } else {
                 div {
                     class: "brow",
-                    title: {role_tip.clone()},
+                    title: {row_tip.clone()},
                     draggable: draggable,
                     ondragstart: move || {
                         state.binder_menu.set(None);
                         state.binder_drag.set(Some(rid.get()));
+                        // The same drag opens the row on a pane (P10e, §5.2); a trashed one
+                        // only comes out of the trash.
+                        if !in_trash {
+                            stage::drag_started(state, &rid.get(), opens);
+                        }
                     },
                     ondragover: move || {
                         let ctx = rinch_core::events::get_click_context();
@@ -416,10 +471,11 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     ondragend: move || {
                         state.binder_drag.set(None);
                         state.binder_drop.set(None);
+                        stage::drag_ended(state);
                     },
                     onclick: move || {
                         if !in_trash {
-                            open_row(state, store, &rid.get(), opens);
+                            open_row(state, store, &rid.get(), opens, How::pressed());
                         }
                     },
 
@@ -438,6 +494,9 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     if row.recovered.is_some() {
                         span { class: "bpill", title: {tip.clone()}, "recovered" }
                     }
+                    if dot.is_some() {
+                        span { class: {dot.clone().unwrap_or_default()}, title: {row_tip.clone()}, role: "img", aria-label: {dot_aria.clone()} }
+                    }
                     if show_words {
                         span { class: "bw",
                             {move || {
@@ -450,6 +509,15 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
             }
 
             if in_trash {
+                // A manuscript's versions can be read while it is in the trash (P9d, §3.2).
+                if opens == Opens::Manuscript {
+                    span {
+                        class: "brestore",
+                        title: "History",
+                        onclick: move || super::manuscripts::open_history(state, store, &rid.get()),
+                        "History"
+                    }
+                }
                 span {
                     class: "brestore",
                     title: "Restore",
@@ -460,12 +528,12 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                 span {
                     class: "bmore",
                     title: "More",
-                    onclick: move || {
-                        let r = rid.get();
-                        state.binder_menu.update(|m| {
-                            *m = if m.as_deref() == Some(r.as_str()) { None } else { Some(r) };
-                        });
-                    },
+                    // Its way into the panes is by keyboard too (P10e, §5.3).
+                    role: "button",
+                    tabindex: "0",
+                    aria-label: {more_label.clone()},
+                    onclick: move || toggle_menu(state, &rid.get()),
+                    onkeydown: move |e: &KeyEventData| activates(e) && { toggle_menu(state, &rid.get()); true },
                     {render_tabler_icon(__scope, TablerIcon::Dots, TablerIconStyle::Outline)}
                 }
             }
@@ -475,6 +543,18 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
             }
         }
     }
+}
+
+/// Open row `id`'s ⋯ menu, or close it.
+fn toggle_menu(state: BookState, id: &str) {
+    state.binder_menu.update(|m| {
+        *m = if m.as_deref() == Some(id) { None } else { Some(id.to_string()) };
+    });
+}
+
+/// A menu item's key: Enter or Space is its click.
+fn activates(e: &KeyEventData) -> bool {
+    e.key == "Enter" || e.is_space()
 }
 
 /// The ⋯ menu (§1.2, §1.6, §1.7).
@@ -506,10 +586,49 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     } else {
         "New note inside".to_string()
     };
+    // Every drop on a pane has its way here too (P10e, §5.3): a new pane beside the focused
+    // one while there is room for it, or beside what is being written.
+    let room = if state.split { stage::room(state, state.focused().id) } else { Default::default() };
+    let open_in = move |how: How| {
+        close();
+        open_row(state, store, &rid.get(), opens, how);
+    };
     let menu = rsx! {
         div { class: "bmenu", role: "menu",
             if !is_root {
-                div { class: "bmi", onclick: move || { close(); open_row(state, store, &rid.get(), opens); }, "Open" }
+                div {
+                    class: "bmi", role: "menuitem", tabindex: "0",
+                    onclick: move || { close(); open_row(state, store, &rid.get(), opens, How::pressed()); },
+                    onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::keyed(e)); true },
+                    "Open"
+                }
+            }
+            if state.split && (room.right || room.below) {
+                div { class: "bmh", "Open in new pane" }
+                if room.right {
+                    div {
+                        class: "bmi sub", role: "menuitem", tabindex: "0", aria-label: "Open in new pane: right",
+                        onclick: move || open_in(How::Edge(false)),
+                        onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Edge(false)); true },
+                        "Right"
+                    }
+                }
+                if room.below {
+                    div {
+                        class: "bmi sub", role: "menuitem", tabindex: "0", aria-label: "Open in new pane: below",
+                        onclick: move || open_in(How::Edge(true)),
+                        onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Edge(true)); true },
+                        "Below"
+                    }
+                }
+            }
+            if state.split {
+                div {
+                    class: "bmi", role: "menuitem", tabindex: "0",
+                    onclick: move || open_in(How::Beside),
+                    onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Beside); true },
+                    "Open beside"
+                }
             }
             div {
                 class: "bmi",
@@ -619,6 +738,28 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
                     "Delete"
                 }
             }
+            // A manuscript (P9d, §3.1, §3.2): another beside it, or this one to the trash,
+            // asked first (its beta links stop until it is restored, Q9).
+            if is_root {
+                div { class: "bmi", onclick: move || { close(); super::manuscripts::open_new(state, store); }, "New manuscript\u{2026}" }
+                // A copy of it as a new draft (P9e, §4), its text as the server holds it.
+                div {
+                    class: "bmi",
+                    onclick: move || {
+                        close();
+                        super::duplicate::open(state, store, &rid.get());
+                    },
+                    {move || format!("{}\u{2026}", super::duplicate::label(state, &rid.get()))}
+                }
+                div {
+                    class: "bmi danger",
+                    onclick: move || {
+                        close();
+                        super::manuscripts::ask_delete(state, &rid.get());
+                    },
+                    "Delete manuscript\u{2026}"
+                }
+            }
         }
     };
     // Escape and a press anywhere else close it, as rinch's own menus do: an entry on
@@ -653,14 +794,24 @@ fn rows_in(store: AppStore, pick: impl Fn(&Area) -> bool) -> Vec<BinderRow> {
         .unwrap_or_default()
 }
 
+/// The rows of `pick`'s area as if nothing were collapsed: what a filter narrows, so a
+/// match under a collapsed row shows (and the collapse state is left as it is).
+fn open_rows_in(store: AppStore, pick: impl Fn(&Area) -> bool) -> Vec<BinderRow> {
+    store
+        .binder
+        .get()
+        .map(|v| v.open_rows.into_iter().filter(|r| pick(&r.area)).collect())
+        .unwrap_or_default()
+}
+
 /// The notes rows the notes filter keeps (Q6: notes only), and whether a row is only the
 /// way to a match (drawn faint).
 fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
-    let rows = rows_in(store, |a| *a == Area::Notes);
     let filter = state.notes_filter.get();
     if filter.is_empty() {
-        return rows.into_iter().map(|r| (r, false)).collect();
+        return rows_in(store, |a| *a == Area::Notes).into_iter().map(|r| (r, false)).collect();
     }
+    let rows = open_rows_in(store, |a| *a == Area::Notes);
     let tree = store.note_tree.get().unwrap_or(plotweb_common::NoteTree {
         root_order: Vec::new(),
         children: Default::default(),
@@ -676,8 +827,76 @@ fn filtered_notes(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
         .collect()
 }
 
+/// The manuscript rows the manuscript filter keeps (P8d, §5), and whether a row is only
+/// the way to a match (drawn faint). Read from the filter's memo: nothing is worked out
+/// per row.
+fn filtered_manuscript(state: BookState, store: AppStore) -> Vec<(BinderRow, bool)> {
+    let shown = super::ms_filter::current(state, store);
+    if !shown.active {
+        return rows_in(store, |a| matches!(a, Area::Manuscript(_))).into_iter().map(|r| (r, false)).collect();
+    }
+    let rows = open_rows_in(store, |a| matches!(a, Area::Manuscript(_)));
+    rows.into_iter()
+        .filter(|r| shown.is_shown(&r.id))
+        .map(|r| {
+            let muted = shown.is_muted(&r.id);
+            (r, muted)
+        })
+        .collect()
+}
+
 fn row_key(row: &BinderRow) -> String {
     format!("{row:?}")
+}
+
+/// What the binder's manuscript section lists: rows, and (P9c, with several manuscripts)
+/// the header of every manuscript after the first, before its rows.
+use binder_model::MsLine as MsItem;
+
+fn ms_item_key(item: &MsItem) -> String {
+    match item {
+        MsItem::Row(row, muted) => format!("{}|{}", row_key(row), muted),
+        MsItem::Header(h) => format!("header|{h:?}"),
+    }
+}
+
+/// The binder is built and lists no manuscript (every one deleted, P9d); a binder not
+/// built yet is not that.
+fn no_manuscript(store: AppStore) -> bool {
+    store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()))
+}
+
+/// The first manuscript's header (the one above the section).
+fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
+    store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
+}
+
+/// [`filtered_manuscript`], each manuscript's rows under its own header: the first's under
+/// the section's (above), each later one's after its own, which is shown whether or not
+/// the filter leaves it any rows (so a row never sits under another manuscript's **+**).
+fn filtered_manuscript_with_headers(state: BookState, store: AppStore) -> Vec<MsItem> {
+    let headers = store.binder.with(|b| b.as_ref().map(|v| v.headers()).unwrap_or_default());
+    binder_model::under_headers(&headers, filtered_manuscript(state, store))
+}
+
+fn render_ms_item(__scope: &mut RenderScope, state: BookState, store: AppStore, item: MsItem) -> NodeHandle {
+    match item {
+        MsItem::Row(row, _) => render_row(__scope, state, store, row),
+        MsItem::Header(h) => {
+            let (root, title) = (h.root.clone(), h.new_title.clone());
+            rsx! {
+                div { class: "bsec bsec-ms", data-root: {h.root.clone()},
+                    span { class: "bsec-label", "Manuscript" }
+                    span {
+                        class: "bsec-add",
+                        title: {h.add_title.clone()},
+                        onclick: move || create_and_rename(state, store, &root, NewNode::Section, &title),
+                        {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ── The sidebar ──────────────────────────────────────────────────────────────
@@ -685,14 +904,14 @@ fn row_key(row: &BinderRow) -> String {
 /// The binder: Manuscript, Notes (with the notes filter, Q6) and Trash sections.
 pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     let notes_drop = move || {
-        if state.binder_drop.get() == Some(Target::NotesHeader) && highlight(state, &Target::NotesHeader) {
+        if state.binder_drop.get() == Some(Target::NotesHeader) && highlight(state, store, &Target::NotesHeader) {
             "bsec di"
         } else {
             "bsec"
         }
     };
     let trash_drop = move || {
-        if state.binder_drop.get() == Some(Target::TrashHeader) && highlight(state, &Target::TrashHeader) {
+        if state.binder_drop.get() == Some(Target::TrashHeader) && highlight(state, store, &Target::TrashHeader) {
             "bsec trash di"
         } else {
             "bsec trash"
@@ -702,24 +921,50 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
         div { class: "binder", id: "binder",
             div { class: "bsec",
                 span { class: "bsec-label", "Manuscript" }
+                {super::ms_filter::render_toggle(__scope, state, store)}
+                // The first manuscript's +: with one manuscript the header there always
+                // was ("New chapter"); with several, each later one has its own (P9c).
+                // With no manuscript at all (every one deleted, P9d), it makes one.
                 span {
                     class: "bsec-add",
-                    title: "New chapter",
+                    // (A binder not built yet is not "none": its + stays "New chapter" and
+                    // does nothing, as before P9d.)
+                    title: {move || match first_header(store) {
+                        Some(h) => h.add_title,
+                        None if no_manuscript(store) => "New manuscript".to_string(),
+                        None => "New chapter".to_string(),
+                    }},
                     onclick: move || {
-                        let root = store.binder.get().and_then(|v| v.manuscripts.first().map(|(m, _)| m.clone()));
-                        if let Some(root) = root {
-                            let level = store.binder.get().and_then(|v| v.manuscripts.first().and_then(|(_, m)| m.levels.first().cloned())).unwrap_or_else(|| "Chapter".to_string());
-                            create_and_rename(state, store, &root, NewNode::Section, &format!("New {}", level.to_lowercase()));
+                        match first_header(store) {
+                            Some(h) => create_and_rename(state, store, &h.root, NewNode::Section, &h.new_title),
+                            None if no_manuscript(store) => super::manuscripts::open_new(state, store),
+                            None => {}
                         }
                     },
                     {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
                 }
             }
-            div { class: "brows",
-                for row in rows_in(store, |a| matches!(a, Area::Manuscript(_))) {
-                    div { key: row_key(&row), style: "display: contents;",
-                        {render_row(__scope, state, store, row.clone())}
+            // While a filter is on the header says how much of the manuscript shows (§5).
+            if super::ms_filter::active(state, store) {
+                div { class: "bsec-sub", id: "ms-filter-counts", aria-live: "polite",
+                    {move || super::ms_filter::header_counts(state, store)}
+                }
+            }
+            {super::ms_filter::render_bar(__scope, state, store)}
+            div { class: "brows", id: "binder-manuscript-rows",
+                for item in filtered_manuscript_with_headers(state, store).into_iter().map(|i| (ms_item_key(&i), matches!(i, MsItem::Row(_, true)), i)) {
+                    div {
+                        key: item.0.clone(),
+                        class: if item.1 { "is-muted" } else { "" },
+                        style: "display: contents;",
+                        {render_ms_item(__scope, state, store, item.2.clone())}
                     }
+                }
+                if no_manuscript(store) {
+                    div { class: "bempty", id: "binder-no-manuscript", "No manuscript yet." }
+                }
+                if super::ms_filter::active(state, store) && super::ms_filter::current(state, store).matched_shown == 0 {
+                    div { class: "bempty", id: "ms-filter-empty", "Nothing in the manuscript matches the filter." }
                 }
             }
 
@@ -788,7 +1033,8 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
 pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
     rsx! {
         div {
-            class: "binder-toast",
+            // Above a phone's switcher, never over it (P10f).
+            class: {move || if super::stage::switcher_shown(state, super::stage::Switcher::Stops) { "binder-toast above-stops" } else { "binder-toast" }},
             role: "status",
             style: {move || if state.binder_toast.get().is_some() { "" } else { "display:none;" }},
             span { class: "binder-toast-text", {move || state.binder_toast.get().map(|t| t.text).unwrap_or_default()} }
@@ -918,8 +1164,8 @@ pub(super) fn render_move_to(__scope: &mut RenderScope, state: BookState, store:
 
 /// The binder row of whatever the chapter editor has open, on a binder book (`None`
 /// while it is hidden under a folded row).
-fn open_row_now(state: BookState, store: AppStore) -> Option<BinderRow> {
-    let BookPane::Editor(id) = state.active_pane.get() else { return None };
+fn open_row_now(store: AppStore, pane: PaneState) -> Option<BinderRow> {
+    let id = pane.scene()?;
     store.binder.get()?.row(&id).cloned()
 }
 
@@ -933,8 +1179,8 @@ enum Banner {
     BeyondStack(String),
 }
 
-fn banner_now(state: BookState, store: AppStore) -> Option<Banner> {
-    let BookPane::Editor(id) = state.active_pane.get() else { return None };
+fn banner_now(state: BookState, store: AppStore, pane: PaneState) -> Option<Banner> {
+    let id = pane.scene()?;
     store.binder.with(|b| b.is_some()).then_some(())?;
     let b = bid(state);
     if crate::local_project::body_to_open(&b, &id, crate::local_store::BodyKind::Chapter)
@@ -952,7 +1198,7 @@ fn banner_now(state: BookState, store: AppStore) -> Option<Banner> {
         if !in_manuscript && !tree.is_deleted(&id) {
             return Some(Banner::Cut);
         }
-        let row = open_row_now(state, store)?;
+        let row = open_row_now(store, pane)?;
         row.beyond_stack.then(|| Banner::BeyondStack(row.role.unwrap_or_default()))
     })
     .flatten()
@@ -965,19 +1211,19 @@ fn binder_model_manuscript(tree: &plotweb_common::tree::Tree, id: &str) -> bool 
 /// The banner above the chapter editor on a binder book: excluded (with **Include
 /// it**), cut to the notes, no text of its own yet (with **Add text**), or nested
 /// beyond the level stack (Q1's hint).
-pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
-    let shown = move |want: fn(&Banner) -> bool| banner_now(state, store).is_some_and(|b| want(&b));
+pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
+    let shown = move |want: fn(&Banner) -> bool| banner_now(state, store, pane).is_some_and(|b| want(&b));
     rsx! {
         div { class: "binder-banners",
             div {
                 class: "binder-banner",
-                id: "banner-excluded",
+                data-banner: "excluded",
                 style: {move || if shown(|b| *b == Banner::Excluded) { "" } else { "display:none;" }},
                 span { "Excluded: kept in place, but not counted, exported or shown to beta readers. " }
                 span {
                     class: "binder-banner-act",
                     onclick: move || {
-                        if let BookPane::Editor(id) = state.active_pane.get() {
+                        if let Some(id) = pane.scene() {
                             crate::local_project::binder_set_excluded(&bid(state), &id, false);
                         }
                     },
@@ -986,30 +1232,30 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
             }
             div {
                 class: "binder-banner",
-                id: "banner-inside-excluded",
+                data-banner: "inside-excluded",
                 style: {move || if shown(|b| *b == Banner::InsideExcluded) { "" } else { "display:none;" }},
                 "Inside an excluded part: not counted, exported or shown to beta readers."
             }
             div {
                 class: "binder-banner",
-                id: "banner-cut",
+                data-banner: "cut",
                 style: {move || if shown(|b| *b == Banner::Cut) { "" } else { "display:none;" }},
                 "Not in the manuscript. Drag it back into a chapter to restore it."
             }
             div {
                 class: "binder-banner",
-                id: "banner-no-text",
+                data-banner: "no-text",
                 style: {move || if shown(|b| *b == Banner::NoText) { "" } else { "display:none;" }},
                 span { "This has no text of its own yet. " }
                 span {
                     class: "binder-banner-act",
                     onclick: move || {
-                        if let BookPane::Editor(id) = state.active_pane.get()
+                        if let Some(id) = pane.scene()
                             && crate::local_project::give_text(&bid(state), &id).is_some()
                         {
-                            // Reopen it: now it names a body, the editor takes text.
-                            state.active_pane.set(BookPane::Chapters);
-                            open_row(state, store, &id, Opens::Chapter);
+                            // Open it again, in its pane: now it names a body, the editor
+                            // takes text.
+                            super::surface::reopen(state, store, pane);
                         }
                     },
                     "Add text"
@@ -1017,10 +1263,10 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
             }
             div {
                 class: "binder-banner hint",
-                id: "banner-beyond-stack",
+                data-banner: "beyond-stack",
                 style: {move || if shown(|b| matches!(b, Banner::BeyondStack(_))) { "" } else { "display:none;" }},
                 span {
-                    {move || match banner_now(state, store) {
+                    {move || match banner_now(state, store, pane) {
                         Some(Banner::BeyondStack(role)) => format!(
                             "This sits deeper than the level stack goes, so it took the role {role}. "
                         ),
@@ -1029,7 +1275,11 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
                 }
                 span {
                     class: "binder-banner-act",
-                    onclick: move || open_row(state, store, "", Opens::Manuscript),
+                    // The stack this scene's role came from: its own manuscript's view.
+                    onclick: move || {
+                        let root = super::open_ms::of_active(state, store).unwrap_or_default();
+                        open_row(state, store, &root, Opens::Manuscript, How::pressed())
+                    },
                     "Set the levels"
                 }
             }
@@ -1039,9 +1289,9 @@ pub(super) fn render_editor_banner(__scope: &mut RenderScope, state: BookState, 
 
 /// The children of the open node, below the chapter editor (§1.4: a container opens
 /// its own body; what it contains is listed after it).
-pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store: AppStore, pane: PaneState) -> NodeHandle {
     let children = move || -> Vec<(String, String, Opens)> {
-        let BookPane::Editor(id) = state.active_pane.get() else { return Vec::new() };
+        let Some(id) = pane.scene() else { return Vec::new() };
         if store.binder.with(|b| b.is_none()) {
             return Vec::new();
         }
@@ -1061,7 +1311,6 @@ pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store
     rsx! {
         div {
             class: "binder-children",
-            id: "binder-children",
             style: {move || if children().is_empty() { "display:none;" } else { "" }},
             span { class: "binder-children-label", "Contains" }
             for child in children() {
@@ -1070,7 +1319,7 @@ pub(super) fn render_children(__scope: &mut RenderScope, state: BookState, store
                     class: "binder-child",
                     onclick: {
                         let (id, opens) = (child.0.clone(), child.2);
-                        move || open_row(state, store, &id, opens)
+                        move || open_row(state, store, &id, opens, How::pressed())
                     },
                     {child.1.clone()}
                 }

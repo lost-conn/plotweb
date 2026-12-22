@@ -59,6 +59,10 @@ type PasswordReset {
 //
 // last_chapter_id / last_page (improved reader mode) auto-track where the reader
 // left off — absent on old rows (read as empty / 0).
+//
+// manuscript_id (phase P, P9a): the project manuscript the link reads. Absent (every
+// link made before P9, and every link on the primary made without one) reads the
+// primary manuscript, which is what such a link always read.
 type BetaLink {
     uuid: String @unique
     book_id: String @indexed
@@ -70,6 +74,7 @@ type BetaLink {
     user_id: String @indexed
     last_chapter_id: String
     last_page: i64
+    manuscript_id: String
     created_at: String
 }
 
@@ -166,6 +171,11 @@ type ApiToken {
 // "restore". `at` is the app's "%Y-%m-%d %H:%M:%S" UTC string; ties within a second
 // are broken by the engine's insertion id. Deleting a book deletes its rows and the
 // directory.
+//
+// manuscript_id (phase P, P9b): the root of the project manuscript the checkpoint
+// records; history is per manuscript. Absent (every checkpoint recorded before P9b)
+// is the book's stored primary manuscript, the only one there was. Every checkpoint
+// recorded since names its manuscript.
 type Checkpoint {
     uuid: String @unique
     book_id: String @indexed
@@ -173,4 +183,5 @@ type Checkpoint {
     label: String
     kind: String
     snapshot: String
+    manuscript_id: String
 }

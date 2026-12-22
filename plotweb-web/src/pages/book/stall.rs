@@ -34,26 +34,28 @@
 //!
 //! Either way the answer is the same and the footer says the same thing:
 //! **"Unsaved — unsupported content"**.
+//!
+//! ## And one way it never started
+//!
+//! 3. **The document stored here could not be opened** (this device's storage failed, P10c):
+//!    nothing is wrong with the text, and nothing typed is kept anywhere but on screen. It
+//!    says that: **"Unsaved — couldn't be opened for saving"**, and to copy it and open
+//!    it again. Said whether or not the book syncs here: it is this device's copy that
+//!    is missing.
 
 use rinch_core::Signal;
 
-use crate::local_store::BodyKind;
+use crate::local_store::{NotAttached, SurfaceId};
 use crate::rinch_backend::EditorHandle;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 thread_local! {
-    /// The stall text most recently logged for each surface, so a stall is logged
-    /// once rather than once per keystroke — the condition can persist for the whole
-    /// time the author keeps typing into the unsupported block.
-    static LAST_LOGGED: RefCell<[Option<String>; 2]> = const { RefCell::new([None, None]) };
-}
-
-fn slot(kind: BodyKind) -> usize {
-    match kind {
-        BodyKind::Chapter => 0,
-        BodyKind::Note => 1,
-    }
+    /// The stall text most recently logged for each surface (pane, P10b), so a stall is
+    /// logged once rather than once per keystroke — the condition can persist for the
+    /// whole time the author keeps typing into the unsupported block.
+    static LAST_LOGGED: RefCell<HashMap<SurfaceId, String>> = RefCell::new(HashMap::new());
 }
 
 /// Why this surface's body is not reaching the server, if it isn't — mid-session
@@ -61,18 +63,24 @@ fn slot(kind: BodyKind) -> usize {
 ///
 /// `None` for a book where sync does not carry the body: there the REST PUT sends
 /// `content` and a collab refusal costs nothing but the local-first cache.
-fn reason(kind: BodyKind, handle: &EditorHandle, book_id: &str) -> Option<String> {
+fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<NotAttached> {
+    let seed = crate::local_store::seed_stall(surface);
+    if matches!(seed, Some(NotAttached::NotOpened(_))) {
+        return seed;
+    }
     if !crate::sync::enabled_for_book(book_id) {
         return None;
     }
-    handle
-        .collab_outbound_stall()
-        .map(|e| e.to_string())
-        .or_else(|| crate::local_store::seed_stall(kind))
+    handle.collab_outbound_stall().map(|e| NotAttached::Unsupported(e.to_string())).or(seed)
 }
 
+/// The save line of a body whose document could not be opened on this device.
+pub(in crate::pages::book) const NOT_OPENED: &str =
+    "Unsaved \u{2014} couldn\u{2019}t be opened for saving. Copy your changes and open it again.";
+
 /// Consult the surface, and if the body is stalled put the save indicator in the one
-/// state that is true — `"unsupported"`, rendered as "Unsaved — unsupported content".
+/// state that is true — `"unsupported"`, rendered as "Unsaved — unsupported content", or
+/// `"not-opened"` ([`NOT_OPENED`]).
 ///
 /// Returns `true` when stalled, which every save path takes as a veto: letting the
 /// REST round-trip complete would flip the indicator to `"saved"`, and for a cut-over
@@ -80,38 +88,41 @@ fn reason(kind: BodyKind, handle: &EditorHandle, book_id: &str) -> Option<String
 /// surface *dirty*, so the text is still pending for whichever flush runs after the
 /// author removes the unsupported content.
 pub(in crate::pages::book) fn veto_if_stalled(
-    kind: BodyKind,
+    surface: SurfaceId,
     handle: &EditorHandle,
     book_id: &str,
     save_status: Signal<&'static str>,
 ) -> bool {
-    let i = slot(kind);
-    match reason(kind, handle, book_id) {
-        Some(text) => {
+    match reason(surface, handle, book_id) {
+        Some(why) => {
+            let (status, text) = match why {
+                NotAttached::Unsupported(text) => ("unsupported", text),
+                NotAttached::NotOpened(text) => ("not-opened", text),
+            };
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.
             let fresh = LAST_LOGGED.with(|l| {
                 let mut l = l.borrow_mut();
-                if l[i].as_deref() == Some(text.as_str()) {
+                if l.get(&surface).map(String::as_str) == Some(text.as_str()) {
                     false
                 } else {
-                    l[i] = Some(text.clone());
+                    l.insert(surface, text.clone());
                     true
                 }
             });
             if fresh {
                 log::warn!(
-                    "body sync stalled — this edit is not reaching the server and will \
-                     not until the content is removed: {text}"
+                    "body {status}: this edit is not stored or sent, and will not be until \
+                     that is put right: {text}"
                 );
             }
-            save_status.set("unsupported");
+            save_status.set(status);
             true
         }
         None => {
             // Cleared, so a later recurrence logs again rather than being swallowed
             // as a duplicate of a stall the author already resolved.
-            LAST_LOGGED.with(|l| l.borrow_mut()[i] = None);
+            LAST_LOGGED.with(|l| l.borrow_mut().remove(&surface));
             false
         }
     }

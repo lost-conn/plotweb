@@ -12,14 +12,27 @@ use crate::store::AppStore;
 
 use super::super::sigils::{self, EdgeKind, Offer, Sigil};
 use super::super::time_entry;
-use super::super::state::BookState;
+use super::super::stage;
+use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
 
-/// The id of the note currently open, if the note editor is the active pane.
+/// The id of the note the focused pane shows in note mode, if it shows one. The sigil
+/// menu, the facet strip and the rail act on the focused pane (one is drawn until P10c).
 fn open_note_id(state: BookState) -> Option<String> {
-    match state.active_pane.get() {
-        BookPane::NoteEditor(id) => Some(id),
-        _ => None,
+    state.here().note()
+}
+
+/// The body document `pane`'s editor holds, for its `data-doc` attribute ("" while it
+/// holds none: loading, or no text of its own). One editor per document (§8.3).
+pub(in crate::pages::book) fn doc_attr(state: BookState, pane: PaneState) -> String {
+    let Some(node) = pane.loaded.get() else { return String::new() };
+    let kind = match pane.mode.get() {
+        super::super::surface::Mode::Scene => crate::local_store::BodyKind::Chapter,
+        super::super::surface::Mode::Note => crate::local_store::BodyKind::Note,
+    };
+    match crate::local_project::body_to_open(&state.bid_signal.get(), &node, kind) {
+        crate::local_project::BodyOpen::Named(doc) | crate::local_project::BodyOpen::NameOnSave(doc) => doc,
+        crate::local_project::BodyOpen::NoText => String::new(),
     }
 }
 
@@ -33,16 +46,16 @@ fn open_note(state: BookState, store: AppStore) -> Option<Note> {
 
 /// Re-read the caret after an edit and decide whether a completion menu is owed.
 ///
-/// Called from the editor's `on_change`, which is the only notification rinch gives —
-/// there is no selection-change callback. That is enough here because a sigil only ever
-/// appears by being typed, which is a document change; moving the caret *into* an
-/// existing token deliberately does not reopen the menu, so clicking back into old
-/// prose does not pop a list over it.
+/// Called from the editor's `on_change`: a sigil only ever appears by being typed, which is
+/// a document change. Moving the caret *into* an existing token deliberately does not reopen
+/// the menu, so clicking back into old prose does not pop a list over it.
+///
+/// On the desktop the caret has no place to read yet here ([`place_sigil_menu`]).
 pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppStore) {
     let Some(doc) = state.sigil_doc.get() else {
         return;
     };
-    let handle = state.note_handle.get();
+    let handle = state.here().handle.get();
     let Some(before) = editor_utils::text_before_caret(&handle) else {
         close_sigil_menu(state);
         return;
@@ -51,6 +64,14 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
         close_sigil_menu(state);
         return;
     };
+    // A press on a row first writes a word left half composed (`composing`), which narrows the
+    // list: the row stays drawn until the press has reached it, or it would reach nothing.
+    if state.sigil_active.get().is_some() && row_being_pressed() {
+        state.sigil_active.set(Some(active));
+        #[cfg(not(target_arch = "wasm32"))]
+        redraw_after_press(state, store);
+        return;
+    }
     let self_id = open_note_id(state).unwrap_or_default();
     let rows = sigils::completions(
         active.sigil,
@@ -67,6 +88,60 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     state.sigil_rows.set(rows);
     state.sigil_highlight.set(0);
     state.sigil_active.set(Some(active));
+}
+
+thread_local! {
+    /// The pointer is down on a row of the menu (web: `sigil_menu_pressed`).
+    static ROW_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the edit being heard is the end of a word that a press on the menu brought about.
+/// The desktop engine says only that the press was outside the text, which will do: the
+/// press is over once the event is.
+fn row_being_pressed() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rinch::editor::composition_left() {
+        return true;
+    }
+    ROW_PRESSED.with(|p| p.get())
+}
+
+/// The page's pointer went down (`on_menu`: on the menu) or up, heard before anything else
+/// hears it. A finger's row is chosen as it lifts, so the rows wait for that.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::pages::book) fn sigil_menu_pressed(state: BookState, store: AppStore, on_menu: bool) {
+    if ROW_PRESSED.with(|p| p.replace(on_menu)) && !on_menu {
+        redraw_after_press(state, store);
+    }
+}
+
+/// Draw the menu for what the text says now, once the press under way has done its work, if
+/// it did not close the menu.
+fn redraw_after_press(state: BookState, store: AppStore) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live() && state.sigil_active.get().is_some() {
+                refresh_sigil_menu(state, store);
+            }
+        })
+    });
+}
+
+/// Give the menu the caret's place, where [`refresh_sigil_menu`] could not read it: on the
+/// desktop the text just typed is laid out after the edit's callbacks, so until then the
+/// block has no caret to measure. Called when the caret has been drawn somewhere new, in the
+/// same event. A menu that has its place keeps it.
+pub(in crate::pages::book) fn place_sigil_menu(state: BookState) {
+    if state.sigil_active.get().is_none() || state.sigil_caret.get().is_some() {
+        return;
+    }
+    let Some(doc) = state.sigil_doc.get() else {
+        return;
+    };
+    let caret = editor_utils::caret_anchor(&state.here().handle.get(), &doc);
+    if caret.is_some() {
+        state.sigil_caret.set(caret);
+    }
 }
 
 pub(in crate::pages::book) fn close_sigil_menu(state: BookState) {
@@ -102,7 +177,7 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
     // closes the menu in one go, which is what the author was about to type anyway.
     let typed = active.query.chars().count() + 1;
     let inserted = format!("{}{} ", active.sigil.char(), row.token);
-    editor_utils::replace_before_caret(&state.note_handle.get(), typed, &inserted);
+    editor_utils::replace_before_caret(&state.here().handle.get(), typed, &inserted);
     close_sigil_menu(state);
 }
 
@@ -110,10 +185,10 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
 ///
 /// Returns whether the key was consumed. Split out from the listener so the decision is
 /// plain logic rather than something only a browser can run.
-// Only reachable through the web-only key listener below, which is compiled out on
-// native — the menu is still fully usable there by clicking a row.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
+///
+/// Asked by the key listener below on the web and by the editor's own key hook on the
+/// desktop (`surface::install`).
+pub(in crate::pages::book) fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     let rows = state.sigil_rows.get();
     if state.sigil_active.get().is_none() || rows.is_empty() {
         return false;
@@ -129,6 +204,39 @@ fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     true
 }
 
+/// `left`/`top` for the completion list under a caret at `(x, y)` on a line `line` high,
+/// kept inside `window` (width, height; `None` where the host cannot say).
+///
+/// Where the widest list would not fit to the right of the caret, the list ends at the
+/// window's edge instead, and is at least wide enough to reach back to the caret: it needs
+/// no measuring, so it never shows in the wrong place first. Its height is an estimate, as
+/// the spelling menu's is; where that does not fit under the line the list goes above it, if
+/// there is more room there.
+fn sigil_menu_place(x: f32, y: f32, line: f32, window: Option<(f32, f32)>, rows: usize) -> String {
+    /// `.sigil-menu`'s `min-width` and `max-width`.
+    const MIN: f32 = 200.0;
+    const MAX: f32 = 320.0;
+    const GAP: f32 = 8.0;
+    const ROW: f32 = 36.0;
+    let under = y + line;
+    let Some((w, h)) = window.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
+        return format!("left:{}px; top:{}px;", x.round(), under.round());
+    };
+    let across = if x + MAX + GAP <= w {
+        format!("left:{}px;", x.max(GAP).round())
+    } else {
+        let back_to_caret = (w - GAP - x).clamp(MIN, MAX).min(w - 2.0 * GAP);
+        format!("left:auto; right:{GAP}px; min-width:{}px;", back_to_caret.round())
+    };
+    let tall = rows as f32 * ROW + 10.0;
+    let down = if under + tall + GAP > h && y > h - under {
+        format!("top:auto; bottom:{}px;", (h - y).round())
+    } else {
+        format!("top:{}px;", under.round())
+    };
+    format!("{across} {down}")
+}
+
 /// The completion list.
 ///
 /// Positioned `fixed` at the caret, which rinch can report (see
@@ -140,7 +248,9 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
     rsx! {
         div {
             class: "sigil-menu",
-            id: "sigil-menu",
+            // A row takes the press, not the keyboard: the author types on after the link.
+            // Without this the pane, which can hold the keyboard itself, takes it.
+            data-nofocus: "true",
             style: {move || {
                 let Some(caret) = state.sigil_caret.get() else {
                     return "display:none;".to_string();
@@ -155,7 +265,8 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
                 // fills the block's bounds in, re-runs this and snaps the menu onto the
                 // caret rather than leaving it at the viewport origin.
                 let (x, y) = editor_utils::caret_viewport_point(&caret, &doc);
-                format!("left:{}px; top:{}px;", x.round(), (y + caret.height).round())
+                let window = NodeHandle::new(rinch_core::dom::NodeId(caret.block), doc).viewport_size();
+                sigil_menu_place(x, y, caret.height, window, state.sigil_rows.get().len())
             }},
             for (i, row) in state.sigil_rows.get().into_iter().enumerate() {
                 div {
@@ -236,11 +347,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
     let Some(note) = open_note(state, store) else {
         return String::new();
     };
-    let text = time_entry::format_entry(
+    let notes = store.notes.get();
+    let text = time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     );
     if text.is_empty() { "Undated".to_string() } else { text }
 }
@@ -249,11 +362,13 @@ fn time_summary(state: BookState, store: AppStore) -> String {
 /// typed — so an unchanged Enter writes back exactly what was there.
 fn open_time_editor(state: BookState, store: AppStore) {
     let Some(note) = open_note(state, store) else { return };
-    state.time_draft.set(time_entry::format_entry(
+    let notes = store.notes.get();
+    state.time_draft.set(time_entry::format_entry_in(
         note.span.as_ref(),
         note.relative.as_ref(),
         &super::calendar::book_calendar(store),
-        &store.notes.get(),
+        &notes,
+        &super::super::scene_nav::scene_targets(state, store, &notes),
     ));
     state.time_error.set(None);
     state.time_editing.set(Some(note.id));
@@ -266,17 +381,28 @@ fn time_editor_open(state: BookState) -> bool {
 
 /// Commit the time field: the note's whole place in time, both halves at once.
 ///
+/// A note is placed against **notes** only: the ribbon draws nothing placed against a
+/// scene, so a scene's title is refused here ("No note is called …"), as before P8c.
+/// Scene titles are only *read* in a note's time (a placement made elsewhere), so the
+/// field opened on one shows it, and an unchanged Enter on it writes nothing.
+///
 /// Stored exactly as typed. There is deliberately **no** check against the note's event
 /// parent — whether a child may fall outside its parent's span is card 6's open
 /// question, so nothing here clamps, stretches or warns.
 fn commit_time(state: BookState, store: AppStore, book_id: String, text: String) {
     let Some(note_id) = open_note_id(state) else { return };
-    let entry = match time_entry::parse_entry(
-        &text,
-        &super::calendar::book_calendar(store),
-        &store.notes.get(),
-        &note_id,
-    ) {
+    let notes = store.notes.get();
+    let cal = super::calendar::book_calendar(store);
+    if open_note(state, store).is_some_and(|n| {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        !shown.is_empty() && shown == text.trim()
+    }) {
+        state.time_error.set(None);
+        state.time_editing.set(None);
+        return;
+    }
+    let entry = match time_entry::parse_entry(&text, &cal, &notes, &note_id) {
         Ok(entry) => entry,
         Err(e) => {
             state.time_error.set(Some(e));
@@ -319,7 +445,19 @@ fn time_preview(state: BookState, store: AppStore) -> (bool, String) {
     }
     let cal = super::calendar::book_calendar(store);
     let self_id = open_note_id(state).unwrap_or_default();
-    match time_entry::parse_entry(&state.time_draft.get(), &cal, &store.notes.get(), &self_id) {
+    let notes = store.notes.get();
+    let draft = state.time_draft.get();
+    // Unchanged from a placement against a scene (made elsewhere): Enter keeps it.
+    if let Some(n) = open_note(state, store) {
+        let scenes = super::super::scene_nav::scene_targets(state, store, &notes);
+        let shown = time_entry::format_entry_in(n.span.as_ref(), n.relative.as_ref(), &cal, &notes, &scenes);
+        if !shown.is_empty() && shown == draft.trim() {
+            if let Ok(entry) = time_entry::parse_entry_in(&draft, &cal, &notes, &scenes, &self_id) {
+                return (false, time_entry::describe(&entry, &cal));
+            }
+        }
+    }
+    match time_entry::parse_entry(&draft, &cal, &notes, &self_id) {
         Ok(entry) => (false, time_entry::describe(&entry, &cal)),
         Err(e) => (true, e),
     }
@@ -346,6 +484,7 @@ fn time_editor(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                         placeholder: "1206 · ~1206 · 1181 – 1211 · 1198 – · after The Siege",
                         value_fn: move || time_draft.get(),
                         oninput: move |v: String| {
+                            stage::author_typed(state, store, state.here());
                             time_draft.set(v);
                             time_error.set(None);
                         },
@@ -412,7 +551,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                     let on = open_note(state, store).map(|n| n.is_event()).unwrap_or(false);
                     if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                 }},
-                id: "note-facet-event",
+                data-facet: "event",
                 // Event is not a toggle: a note becomes an event by being given a time,
                 // so this opens the time field rather than flipping a flag that would
                 // leave a note claiming to be an event with nothing to place it by.
@@ -426,7 +565,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                     let on = open_note(state, store).map(|n| n.is_entity).unwrap_or(false);
                     if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                 }},
-                id: "note-facet-entity",
+                data-facet: "entity",
                 onclick: {
                     let book_id = book_id.clone();
                     move || {
@@ -447,7 +586,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                         let on = open_note(state, store).map(|n| n.pinned).unwrap_or(false);
                         if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                     }},
-                    id: "note-facet-pin",
+                    data-facet: "pin",
                     title: "Pinned: the timeline draws this event across its own dates, never stretched to fit the events inside it",
                     onclick: {
                         let book_id = pin_book.clone();
@@ -464,7 +603,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
             }
             div {
                 class: "note-facet-span",
-                id: "note-facet-when",
+                data-facet: "when",
                 title: "When this happens — click to change",
                 onclick: move || open_time_editor(state, store),
                 {move || time_summary(state, store)}
@@ -566,19 +705,183 @@ fn edge_glyph(edge: EdgeKind, target: LinkTarget) -> &'static str {
     }
 }
 
-/// Open another note by id, from a rail link or the chapter editor's "Notes here" strip.
+/// Open another note by id, from a rail link, a chip or the chapter editor's "Notes here"
+/// strip: beside what is being read, when there are panes (§3.2).
 pub(in crate::pages::book) fn open_note_by_id(state: BookState, store: AppStore, note_id: String) {
     close_sigil_menu(state);
-    super::notes::open_note_row(state, store, note_id);
+    let view = crate::panes_model::View::Node(note_id.clone());
+    if let Some(pane) = stage::place(state, store, &view, stage::How::pressed_beside()) {
+        super::notes::open_note_row(state, store, pane, note_id);
+    }
+}
+
+// ── Appears in, and Scenes during this event (P8c) ──────────────────────────
+
+/// One row of a scene group, flattened so the loop body is one element: a manuscript's
+/// heading, or a scene that opens.
+#[derive(Clone, Debug, PartialEq)]
+struct SceneRow {
+    key: String,
+    /// `None`: a heading.
+    scene: Option<String>,
+    title: String,
+    detail: String,
+    aria: String,
+    class: String,
+}
+
+fn scene_rows(groups: &[crate::scenes_model::RailGroup]) -> Vec<SceneRow> {
+    use crate::scenes_model::{Place, RailRow};
+    crate::scenes_model::rail_rows(groups)
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| match row {
+            RailRow::Group { title, tone } => SceneRow {
+                key: format!("{i}:g:{title}"),
+                scene: None,
+                class: format!(
+                    "note-scenes-ms {}",
+                    tone.map_or("is-cut".to_string(), |t| format!("tone-{t}"))
+                ),
+                title,
+                detail: String::new(),
+                aria: String::new(),
+            },
+            RailRow::Scene(s) => SceneRow {
+                key: format!("{i}:s:{}:{}", s.scene, s.detail()),
+                class: format!(
+                    "note-rail-row is-openable note-scene{}",
+                    if s.place == Place::Included { "" } else { " is-unread" }
+                ),
+                aria: s.aria(),
+                detail: s.detail(),
+                title: s.title,
+                scene: Some(s.scene),
+            },
+        })
+        .collect()
+}
+
+/// The open note's "Appears in" (§4): looked up in what the binder view worked out for
+/// every note at once, never computed per note.
+fn appears_now(state: BookState, store: AppStore) -> Option<crate::scenes_model::AppearsView> {
+    let id = open_note_id(state)?;
+    let bid = state.bid_signal.get();
+    store
+        .binder
+        .with(|b| b.as_ref().filter(|v| v.book_id == bid).and_then(|v| v.appears.get(&id).cloned()))
+}
+
+/// The open note's "Scenes during this event" (§4.3): the included scenes dated inside
+/// the event as the ribbon draws it, or placed during it (`cards::during_event`). Only
+/// for a note that is not an entity (a character's lifespan shows "Appears in").
+fn during_now(state: BookState, store: AppStore) -> Vec<crate::scenes_model::RailGroup> {
+    use super::super::timeline_layout as tl;
+    let Some(id) = open_note_id(state) else { return Vec::new() };
+    let notes = store.notes.get();
+    if notes.iter().find(|n| n.id == id).is_none_or(|n| n.is_entity) {
+        return Vec::new();
+    }
+    let bid = state.bid_signal.get();
+    let Some((scenes, manuscripts)) = store.binder.with(|b| {
+        b.as_ref()
+            .filter(|v| v.book_id == bid && !v.scenes.is_empty())
+            .map(|v| (v.scenes.clone(), v.manuscript_titles.clone()))
+    }) else {
+        return Vec::new();
+    };
+    let calendar = super::calendar::book_calendar(store);
+    let rib = tl::ribbon_of(&tl::notes_only(&notes, &scenes), &calendar, super::timeline::book_span_rule(store));
+    let drawn = rib.drawn.get(&id).map(|d| crate::scenes_model::during_extent(d.start, d.end));
+    let ids = crate::local_book::with_open_project(&bid, |p| {
+        plotweb_common::tree::cards::during_event(&p.tree(), &id, drawn)
+    })
+    .unwrap_or_default();
+    crate::scenes_model::during_groups(&ids, &scenes, &manuscripts)
+}
+
+fn scene_group(
+    __scope: &mut RenderScope,
+    state: BookState,
+    store: AppStore,
+    id: &'static str,
+    heading: impl Fn() -> String + 'static,
+    rows: impl Fn() -> Vec<SceneRow> + 'static + Copy,
+) -> NodeHandle {
+    rsx! {
+        div { class: "note-rail-group note-scenes", id: id,
+            div { class: "note-rail-heading", {heading()} }
+            for row in rows() {
+                div { key: {row.key.clone()}, style: "display: contents;",
+                    {scene_row(__scope, state, store, row.clone())}
+                }
+            }
+        }
+    }
+}
+
+fn scene_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row: SceneRow) -> NodeHandle {
+    let class = row.class.clone();
+    let title = row.title.clone();
+    let detail = row.detail.clone();
+    let has_detail = !detail.is_empty();
+    match row.scene.clone() {
+        None => rsx! {
+            div { class: {class.clone()}, span { class: "note-scenes-dot" } {title.clone()} }
+        },
+        Some(scene) => {
+            let (a, b) = (scene.clone(), scene.clone());
+            let aria = row.aria.clone();
+            let data_id = scene.clone();
+            let open = move |s: &str| {
+                if let Some(note) = open_note_id(state) {
+                    super::super::scene_nav::open_from_note(state, store, s, &note);
+                }
+            };
+            rsx! {
+                div {
+                    class: {class.clone()},
+                    data-id: {data_id.clone()},
+                    role: "button",
+                    tabindex: "0",
+                    aria-label: {aria.clone()},
+                    onclick: move || open(&a),
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if e.key == "Enter" || e.is_space() {
+                            open(&b);
+                            return true;
+                        }
+                        false
+                    },
+                    span { class: "note-rail-label", {title.clone()} }
+                    if has_detail {
+                        span { class: "note-scene-detail", {detail.clone()} }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
-    rsx! {
+    let appears_rows = move || appears_now(state, store).map(|v| scene_rows(&v.groups)).unwrap_or_default();
+    let appears_heading = move || appears_now(state, store).map(|v| v.heading()).unwrap_or_default();
+    // Worked out once per change of what it reads, not once per read.
+    let during = Memo::new(move || during_now(state, store));
+    let during_rows = move || scene_rows(&during.get());
+    let rail = rsx! {
         aside { class: "note-rail",
             {rail_group(__scope, state, store, "References", "is-out", sigils::outbound)}
             {rail_group(__scope, state, store, "Mentioned by", "is-in", |n, notes, _| {
                 sigils::inbound(n, notes)
             })}
+            // Shown only on a note some card names (§4.1).
+            if appears_now(state, store).is_some() {
+                {scene_group(__scope, state, store, "note-appears", appears_heading, appears_rows)}
+            }
+            if !during.get().is_empty() {
+                {scene_group(__scope, state, store, "note-during", || "Scenes during this event, by date".to_string(), during_rows)}
+            }
             div { class: "note-rail-group",
                 div { class: "note-rail-heading", "Tags" }
                 if open_note(state, store).map(|n| n.links.tags.is_empty()).unwrap_or(true) {
@@ -597,7 +900,8 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
                 }
             }
         }
-    }
+    };
+    rail
 }
 
 /// Wire Up/Down/Enter/Tab/Escape to the menu.
@@ -611,9 +915,12 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
 /// untouched.
 ///
 /// Web-only and compiled out elsewhere: constructing a `Closure` *aborts* off-wasm (see
-/// `crate::platform`), so this cannot be a runtime guard. On desktop the menu is still
-/// fully usable by clicking a row.
-fn install_sigil_keys(state: BookState, book_id: String) {
+/// `crate::platform`), so this cannot be a runtime guard. The desktop's keys come through
+/// the editor's own hook (`surface::install`).
+///
+/// Installed once per page (P10b: it used to be installed by the note editor's render,
+/// which now runs again whenever a pane's editor changes mode).
+pub(in crate::pages::book) fn install_sigil_keys(state: BookState, book_id: String) {
     // `forget()`-ed, like the book page's own window listeners: it stays bound for the
     // life of the tab, including after this page's scope is gone. Every signal it
     // touches is freed at that point and `Signal::get()` panics on a freed slot, so it
@@ -628,7 +935,8 @@ fn install_sigil_keys(state: BookState, book_id: String) {
             let Ok(ev) = e.clone().dyn_into::<web_sys::KeyboardEvent>() else {
                 return;
             };
-            if handle_sigil_key(state, &book_id, &ev.key()) {
+            // The focused pane's menu: the keys go to its editor.
+            if handle_sigil_key(state.at(state.focused()), &book_id, &ev.key()) {
                 ev.prevent_default();
                 ev.stop_propagation();
                 ev.stop_immediate_propagation();
@@ -649,10 +957,14 @@ fn install_sigil_keys(state: BookState, book_id: String) {
 }
 
 /// Render the Note Editor pane (CSS toggle).
+///
+/// The note-mode chrome of `pane`'s editor surface (P10b): drawn while the pane's
+/// surface is in note mode, around the pane's one editor.
 pub(in crate::pages::book) fn render<GB, SN>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     book_id: String,
     saved_here_only: impl Fn() -> bool + Copy + 'static,
     go_back_to_notes: GB,
@@ -662,24 +974,17 @@ where
     GB: Fn() + 'static + Copy,
     SN: Fn() + 'static + Copy,
 {
-    // The editor's change callback runs outside any render scope, so the document
-    // handle the caret geometry needs is captured here, once, while there is one.
-    state.sigil_doc.set(Some(__scope.doc_weak()));
-    install_sigil_keys(state, book_id.clone());
-
-    let BookState {
-        active_pane,
-        note_editor_title,
-        note_save_status,
-        note_editor_color,
-        note_handle,
-        ..
-    } = state;
+    let active_pane = pane.view;
+    let note_editor_title = pane.note_title;
+    let note_save_status = pane.note_status;
+    let note_editor_color = pane.note_color;
+    let note_handle = pane.handle;
     let facet_book = book_id.clone();
     rsx! {
         div {
             style: {move || if matches!(active_pane.get(), BookPane::NoteEditor(_)) { "" } else { "display:none;" }},
             class: "note-editor-pane",
+            data-pane: {pane.id.to_string()},
 
             div { class: "note-editor-topbar",
                 div { class: "note-editor-topbar-left",
@@ -697,8 +1002,9 @@ where
                         // `.save-indicator` does, so "unsupported" can be styled as
                         // the warning it is rather than reading like ordinary
                         // "Unsaved".
-                        class: {|| format!("note-save-indicator {}", note_save_status.get())},
-                        {move || match note_save_status.get() {
+                        class: {|| format!("note-save-indicator {}", super::super::surface::shown_status(pane.id, note_save_status))},
+                        {move || match super::super::surface::shown_status(pane.id, note_save_status) {
+                            "opening" => super::super::surface::OPENING.to_string(),
                             "saved" if saved_here_only() => {
                                 "Saved on this device".to_string()
                             }
@@ -714,6 +1020,13 @@ where
                             // The note half of the chapter footer's stall state —
                             // see `panes::editor` and `pages::book::stall`.
                             "unsupported" => "Unsaved — unsupported content".to_string(),
+                            "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+                            "not-read" => super::super::surface::NOT_READ.to_string(),
+                            // The note is in the trash: its text goes with it, nothing else is
+                            // written there.
+                            "heading-refused" => {
+                                "Text saved \u{2014} the title or colour couldn\u{2019}t be".to_string()
+                            }
                             _ => "Unsaved".to_string(),
                         }}
                     }
@@ -786,6 +1099,9 @@ where
                     div {
                         class: "editor-content",
                         id: "note-editor-main",
+                        data-surface: {pane.id.to_string()},
+                        data-mode: "note",
+                        data-doc: {move || doc_attr(state, pane)},
                         style: "min-height: 200px; padding: 12px; border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);",
                         Editor {
                             editor: note_handle.get(),
@@ -799,5 +1115,22 @@ where
 
             {sigil_menu(__scope, state, book_id)}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_completion_list_stays_in_the_window() {
+        let at = |x, y, rows| sigil_menu_place(x, y, 28.0, Some((1000.0, 800.0)), rows);
+        assert_eq!(at(300.0, 100.0, 3), "left:300px; top:128px;");
+        // Too near the right edge for the widest list: held to it, reaching back to the caret.
+        assert_eq!(at(700.0, 100.0, 3), "left:auto; right:8px; min-width:292px; top:128px;");
+        assert_eq!(at(980.0, 100.0, 3), "left:auto; right:8px; min-width:200px; top:128px;");
+        // No room under the line: above it.
+        assert_eq!(at(300.0, 750.0, 3), "left:300px; top:auto; bottom:50px;");
+        assert_eq!(sigil_menu_place(30.0, 5.0, 28.0, None, 3), "left:30px; top:33px;");
     }
 }

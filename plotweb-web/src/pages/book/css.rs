@@ -255,7 +255,7 @@ pub(super) const NOTES_CSS: &str = r#"
 .notes-filter-clear:hover {
     color: var(--rinch-color-text);
 }
-.notes-filter-status {
+.notes-filter-status, .ms-filter-said {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-dimmed);
@@ -473,6 +473,8 @@ pub(super) const NOTES_CSS: &str = r#"
     left: 0;
     top: 0;
     z-index: 9000;
+    /* `sigil_menu_place` (note_editor.rs) counts on these widths. */
+    box-sizing: border-box;
     min-width: 200px;
     max-width: 320px;
     padding: 4px;
@@ -516,7 +518,7 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 
 /* Phone: the rail stacks under the prose rather than squeezing it to nothing,
-   and the menu takes the width it needs to stay readable. */
+   and the menu never grows wider than the window. */
 @media (max-width: 900px) {
     .note-editor-split {
         flex-direction: column;
@@ -528,7 +530,7 @@ pub(super) const NOTES_CSS: &str = r#"
         padding: 16px 24px;
     }
     .sigil-menu {
-        max-width: calc(100vw - 32px);
+        max-width: min(320px, calc(100vw - 32px));
     }
 }
 .note-color-picker {
@@ -555,7 +557,10 @@ pub(super) const NOTES_CSS: &str = r#"
     color: var(--rinch-color-dimmed);
 }
 /* Mirrors `.save-indicator.unsupported` in editor_utils.rs. */
-.note-save-indicator.unsupported {
+.note-save-indicator.unsupported,
+.note-save-indicator.not-opened,
+.note-save-indicator.not-read,
+.note-save-indicator.heading-refused {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;
 }
@@ -1004,6 +1009,62 @@ pub(super) const NOTES_CSS: &str = r#"
 .tl-dot.is-on {
     fill: var(--rinch-color-teal-6);
 }
+/* The drawing's words as HTML, for the desktop build, whose renderer draws no SVG
+   `<text>` (panes/timeline_paint.rs). Never built on the web. Each mirrors the rule
+   for its `text` above, its size in `em` of the layer's, which the code sets to the
+   SVG's 11 units at the drawing's scale; the zone names come uppercased. A word's box
+   ends at the baseline (`bottom`), so it is moved down by the descent below it. */
+.tl-words {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    font-size: 11px;
+}
+.tl-word {
+    position: absolute;
+    white-space: nowrap;
+    line-height: 1;
+    transform: translateY(0.2em);
+    color: var(--rinch-color-text);
+}
+.tl-word-tick {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9091em;
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-zone {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.8182em;
+    letter-spacing: 0.08em;
+    color: var(--rinch-color-placeholder);
+}
+.tl-word-ms {
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-lane.is-muted {
+    opacity: 0.5;
+}
+.tl-word-caption {
+    font-size: 0.9091em;
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-label.is-beside {
+    color: var(--rinch-color-dimmed);
+}
+.tl-word-label.is-muted {
+    opacity: 0.6;
+}
+.tl-word-lane.is-on,
+.tl-word-caption.is-on,
+.tl-word-label.is-on {
+    color: var(--rinch-color-teal-6);
+    font-weight: 600;
+}
+.tl-word-escape {
+    font-size: 0.8182em;
+    font-weight: 700;
+    color: #fff;
+}
 /* ── The event ribbon (card 6) ── */
 .tl-zones {
     display: flex;
@@ -1395,6 +1456,240 @@ pub(super) const NOTES_CSS: &str = r#"
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* ── The Manuscripts zone (P8c): a row per manuscript, a tick per dated scene ──
+   Each manuscript draws in its own tone (its place in the binder); excluded
+   scenes are hollow and cut ones dashed, so neither is told by colour alone.
+   Spelled out per tone rather than through a custom property set on the
+   element, which the native renderer does not resolve. */
+.tl-ms-row.tone-0 .tl-ms-band { fill: var(--rinch-color-violet-6); }
+.tl-scene.tone-0 .tl-scene-mark { fill: var(--rinch-color-violet-6); stroke: var(--rinch-color-violet-6); }
+.spine-scene.tone-0, .spine-scene.tone-0.is-on { border-left-color: var(--rinch-color-violet-6); }
+.note-scenes-ms.tone-0 .note-scenes-dot { background: var(--rinch-color-violet-6); }
+.tl-ms-row.tone-1 .tl-ms-band { fill: var(--rinch-color-orange-6); }
+.tl-scene.tone-1 .tl-scene-mark { fill: var(--rinch-color-orange-6); stroke: var(--rinch-color-orange-6); }
+.spine-scene.tone-1, .spine-scene.tone-1.is-on { border-left-color: var(--rinch-color-orange-6); }
+.note-scenes-ms.tone-1 .note-scenes-dot { background: var(--rinch-color-orange-6); }
+.tl-ms-row.tone-2 .tl-ms-band { fill: var(--rinch-color-blue-6); }
+.tl-scene.tone-2 .tl-scene-mark { fill: var(--rinch-color-blue-6); stroke: var(--rinch-color-blue-6); }
+.spine-scene.tone-2, .spine-scene.tone-2.is-on { border-left-color: var(--rinch-color-blue-6); }
+.note-scenes-ms.tone-2 .note-scenes-dot { background: var(--rinch-color-blue-6); }
+.tl-ms-row.tone-3 .tl-ms-band { fill: var(--rinch-color-pink-6); }
+.tl-scene.tone-3 .tl-scene-mark { fill: var(--rinch-color-pink-6); stroke: var(--rinch-color-pink-6); }
+.spine-scene.tone-3, .spine-scene.tone-3.is-on { border-left-color: var(--rinch-color-pink-6); }
+.note-scenes-ms.tone-3 .note-scenes-dot { background: var(--rinch-color-pink-6); }
+.tl-ms-row.is-cut .tl-ms-band { fill: var(--rinch-color-dimmed); }
+.tl-scene.is-cut .tl-scene-mark { fill: var(--rinch-color-dimmed); stroke: var(--rinch-color-dimmed); }
+.spine-scene.is-cut, .spine-scene.is-cut.is-on { border-left-color: var(--rinch-color-dimmed); }
+.note-scenes-ms.is-cut .note-scenes-dot { background: var(--rinch-color-dimmed); }
+.tl-ms-line {
+    stroke: var(--pw-hairline);
+    stroke-width: 1;
+}
+.tl-ms-row.is-cut .tl-ms-line {
+    stroke: var(--rinch-color-border);
+    stroke-dasharray: 4 3;
+}
+.tl-ms-band {
+    opacity: 0.18;
+}
+.tl-svg .tl-ms-name {
+    font-size: 11px;
+    fill: var(--rinch-color-dimmed);
+}
+.tl-scene-mark {
+    stroke-width: 1;
+}
+.tl-scene.is-fuzzy .tl-scene-mark {
+    opacity: 0.55;
+    stroke-dasharray: 2 2;
+}
+.tl-scene.is-excluded .tl-scene-mark {
+    fill: var(--rinch-color-surface);
+    stroke-width: 1.5;
+}
+.tl-scene.is-cut .tl-scene-mark {
+    fill: none;
+    stroke-dasharray: 3 2;
+    stroke-width: 1.5;
+}
+.tl-scene.is-on .tl-scene-mark {
+    stroke: var(--rinch-color-text);
+    stroke-width: 2;
+}
+/* "+N" (P8d): the scenes a manuscript row has no line left for. */
+.tl-more-pill {
+    fill: var(--rinch-color-surface);
+    stroke: var(--rinch-color-border);
+    stroke-width: 1;
+}
+.tl-svg .tl-more-label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    fill: var(--rinch-color-text);
+}
+.tl-word-more {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9091em;
+}
+.tl-hit-more.is-on {
+    outline: 2px solid var(--rinch-color-teal-6);
+    border-radius: 8px;
+}
+.tl-more-backdrop { position: fixed; inset: 0; z-index: 19; }
+.tl-more-list {
+    position: absolute;
+    z-index: 20;
+    min-width: 200px;
+    max-width: 320px;
+    overflow-y: auto;
+    background: var(--rinch-color-body);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 8px;
+    box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0,0,0,.25));
+    padding: 4px;
+    font-size: var(--pw-text-sm);
+}
+.tl-more-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-dimmed);
+}
+.tl-more-x {
+    background: none;
+    border: 0;
+    color: inherit;
+    cursor: pointer;
+    padding: 2px 4px;
+}
+.tl-more-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+.tl-more-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: 5px;
+    padding: 6px 8px;
+    color: var(--rinch-color-text);
+    font: inherit;
+    cursor: pointer;
+}
+.tl-more-item:hover,
+.tl-more-item:focus-visible {
+    background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
+}
+.tl-more-item:focus-visible,
+.tl-more-x:focus-visible,
+.tl-hit-more:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: 1px;
+}
+.tl-hit-more:hover,
+.tl-hit-scene:hover,
+.tl-hit-ms:hover {
+    background: color-mix(in srgb, var(--rinch-color-teal-6) 10%, transparent);
+}
+.tl-hit-scene:focus-visible,
+.tl-hit-ms:focus-visible,
+.tl-zone:focus-visible,
+.tl-back:focus-visible,
+.spine-scene:focus-visible,
+.note-scene:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: 1px;
+}
+.tl-back {
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-teal-7, var(--rinch-color-teal-6));
+    cursor: pointer;
+    padding: 2px 0;
+    user-select: none;
+}
+.notes-pane-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.spine-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--pw-space-xs);
+}
+.spine-status {
+    font-size: var(--pw-text-2xs);
+    color: var(--rinch-color-dimmed);
+}
+.spine-scene {
+    border: 1px solid var(--rinch-color-border);
+    border-left: 4px solid var(--rinch-color-dimmed);
+    border-radius: var(--pw-radius-sm);
+    background: var(--rinch-color-surface);
+    padding: var(--pw-space-xs) var(--pw-space-sm);
+    cursor: pointer;
+    min-width: 0;
+}
+.spine-scene.is-excluded {
+    border-left-style: double;
+    opacity: 0.75;
+}
+.spine-scene.is-cut {
+    border-style: dashed;
+    opacity: 0.75;
+}
+.spine-scene.is-fuzzy {
+    border-top-style: dashed;
+    border-bottom-style: dashed;
+    border-right-style: dashed;
+}
+.spine-scene.is-on {
+    border-top-color: var(--rinch-color-teal-6);
+    border-right-color: var(--rinch-color-teal-6);
+    border-bottom-color: var(--rinch-color-teal-6);
+}
+.spine-scene-where {
+    font-size: var(--pw-text-2xs);
+    color: var(--rinch-color-dimmed);
+}
+/* A note's "Appears in" and "Scenes during this event" (P8c, §4). */
+.note-scenes-ms {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 12px;
+    margin: 8px 0 2px;
+}
+.note-scenes-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+.note-scenes-ms.is-cut .note-scenes-dot {
+    background: none;
+    border: 1px dashed var(--rinch-color-dimmed);
+}
+.note-scene {
+    flex-wrap: wrap;
+}
+.note-scene-detail {
+    margin-left: auto;
+    color: var(--rinch-color-dimmed);
+    font-size: 11.5px;
+}
+.note-scene.is-unread .note-rail-label {
+    color: var(--rinch-color-dimmed);
 }
 
 @media (max-width: 768px) {
@@ -1791,14 +2086,29 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     border-radius: 3px;
 }
 
+/* The colours of selected text (`app_shell.rs`: teal 8 and 1), then back to whatever the
+   words have of their own: nothing, or Find's mark. Written out, because the desktop's
+   renderer leaves out a keyframe's `var()`. */
 @keyframes feedback-highlight-flash {
-    0% { background-color: rgba(0, 128, 128, 0.4); }
-    100% { background-color: transparent; }
+    0%, 60% { background-color: #099268; color: #c3fae8; }
 }
 
+/* On the editor's decoration of the words (`quote_highlight.rs`). An edit draws it anew,
+   with the class that starts the fade where it was. */
 .feedback-highlight {
-    animation: feedback-highlight-flash 2s ease-out forwards;
+    animation: feedback-highlight-flash 2s ease-out;
     border-radius: 2px;
+}
+.feedback-highlight-1 { animation-delay: -0.25s; }
+.feedback-highlight-2 { animation-delay: -0.5s; }
+.feedback-highlight-3 { animation-delay: -0.75s; }
+.feedback-highlight-4 { animation-delay: -1s; }
+.feedback-highlight-5 { animation-delay: -1.25s; }
+.feedback-highlight-6 { animation-delay: -1.5s; }
+.feedback-highlight-7 { animation-delay: -1.75s; }
+/* No animation to show it (`app_shell.rs`): it stays as it is until it is taken away. */
+@media (prefers-reduced-motion: reduce) {
+    .feedback-highlight { background-color: #099268; color: #c3fae8; }
 }
 
 .feedback-comment {
@@ -2195,6 +2505,8 @@ pub(super) const BINDER_CSS: &str = r#"
     color: var(--rinch-color-placeholder); user-select: none; border-radius: 6px;
 }
 .bsec.trash { cursor: pointer; margin-top: 8px; }
+/* A later manuscript's own header, among the rows (P9c). */
+.bsec.bsec-ms { margin-top: 8px; }
 .bsec.di { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); color: var(--rinch-color-text); }
 .bsec-label { flex: 1; }
 .bsec-count { font-variant-numeric: tabular-nums; }
@@ -2241,6 +2553,11 @@ pub(super) const BINDER_CSS: &str = r#"
 .brestore { width: auto; padding: 0 6px; font-size: 11px; opacity: .8; }
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
+/* A stop on the keyboard's way (P10e): shown while it has it. */
+.bmore:focus-visible, .bmi:focus-visible {
+    opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px;
+}
+.bmi:focus-visible { outline-offset: -2px; background: var(--pw-hover, rgba(127,127,127,.1)); }
 @media (hover: none) { .bmore { opacity: .8; } }
 .bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {
@@ -2257,6 +2574,16 @@ pub(super) const BINDER_CSS: &str = r#"
 .bempty { padding: 6px 12px; font-size: 12px; color: var(--rinch-color-placeholder); }
 .binder .crow-edit-input { flex: 1; min-width: 0; height: 26px; font-size: 13px; }
 .binder .notes-filter { padding: 0 6px 4px; }
+/* The manuscript filter (P8d): its toggle in the header, a dot while a filter is on. */
+.bsec-filter { position: relative; }
+.bsec-filter svg { width: 14px; height: 14px; }
+.bsec-filter.open, .bsec-filter.on { opacity: 1; color: var(--rinch-color-teal-6); }
+.bsec-filter-dot {
+    position: absolute; top: -1px; right: -3px; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--rinch-color-teal-6); border: 1px solid var(--rinch-color-body);
+}
+.bsec-sub { padding: 0 8px 4px; font-size: 11px; color: var(--rinch-color-placeholder); font-variant-numeric: tabular-nums; }
+.ms-filter-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); margin-right: 2px; }
 
 .binder-toast {
     position: sticky; bottom: 0; margin: 6px; padding: 8px 10px; border-radius: 8px;
@@ -2342,9 +2669,171 @@ pub(super) const BINDER_CSS: &str = r#"
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
+/* An editor waiting for its text takes no typing for a moment (`local_store`, "An editor
+   waiting for its text"); rinch hides a read-only editor's placeholder, which would blink.
+   Not in one that stays read-only: a book without a binder, a node with no text. */
+.book-workspace:not(.is-read-only) .editor-content[data-doc*=":"] [data-pm-editor][data-pm-readonly] [data-pm-placeholder] { display: block; }
 /* Nothing to write with where nothing can be written. */
 .book-workspace.is-read-only .editor-layout .toolbar,
 .book-workspace.is-read-only .note-edit-tools { display: none; }
+
+/* The scene card (P8b; mockup `.chips`, `.chip`, `.pill`, `.syn`, `.cards`, `.sc`). */
+/* In the prose column under the title (the mockup's `.doc`): the editor's measure and
+   its 48px side padding, centred as `.editor-content` is, so the card reads as the
+   scene's own heading matter, not as a second toolbar. */
+.scene-card {
+    width: 100%; max-width: var(--pw-measure); margin: 0 auto;
+    padding: 6px 48px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
+    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
+}
+.editor-layout.is-writing .scene-card { opacity: 0; pointer-events: none; }
+.sc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.sc-chip-slot, .sc-opt-slot { display: contents; }
+.sc-chip {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 13px; line-height: 1.4;
+    border: 1px solid var(--rinch-color-border); border-radius: 999px; padding: 2px 6px 2px 10px;
+    background: var(--rinch-color-body); white-space: nowrap; max-width: 100%;
+}
+.sc-chip em { font-style: normal; color: var(--rinch-color-placeholder); }
+.sc-chip .sc-val { cursor: pointer; overflow: hidden; text-overflow: ellipsis; }
+.sc-chip .sc-val:hover { color: var(--rinch-color-teal-7, #087f5b); }
+.sc-chip.words { padding-right: 10px; }
+.sc-chip.words .sc-val { cursor: default; }
+.sc-chip.words .sc-val:hover { color: inherit; }
+.sc-chip.add { border-style: dashed; padding-right: 10px; color: var(--rinch-color-placeholder); }
+.sc-chip.add .sc-add { cursor: pointer; }
+.sc-chip.add:hover { color: var(--rinch-color-text); border-color: var(--rinch-color-teal-6); }
+.sc-chip.gone .sc-val { text-decoration: line-through; color: var(--rinch-color-placeholder); }
+.sc-chip.missing .sc-val { color: var(--rinch-color-placeholder); font-style: italic; }
+.sc-edit { cursor: pointer; color: var(--rinch-color-placeholder); font-size: 11px; padding: 0 3px; border-radius: 4px; }
+.sc-edit:hover { background: var(--pw-hover, rgba(127,127,127,.12)); color: var(--rinch-color-text); }
+.sc-pill { font-size: 12px; border-radius: 999px; padding: 0 8px; white-space: nowrap; border: 1px solid currentColor; }
+.sc-chip .sc-pill { padding: 0 7px; }
+.s-first { color: var(--rinch-color-placeholder); }
+.s-mid { color: var(--rinch-color-orange-7, #d9480f); }
+.s-last { color: var(--rinch-color-teal-7, #087f5b); }
+.s-unknown { color: var(--rinch-color-placeholder); border-style: dashed; }
+.sc-syn {
+    margin: 6px 0 2px; font-style: italic; color: var(--rinch-color-placeholder); font-size: 14px;
+    white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; border-radius: 6px; padding: 2px 4px; margin-left: -4px;
+    font-family: var(--pw-font-ui, inherit);
+}
+.sc-syn:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
+.sc-syn.empty { font-size: 13px; opacity: .8; }
+.sc-syn.read { cursor: default; }
+.sc-syn.read:hover { background: transparent; }
+.sc-syn-input {
+    display: block; width: 100%; margin: 6px 0 2px; min-height: 44px; resize: vertical; box-sizing: border-box;
+    font: inherit; font-size: 14px; font-style: italic; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid var(--rinch-color-teal-6); background: transparent; color: inherit;
+}
+.sc-also { margin: 6px 0; padding: 8px 10px; border: 1px dashed var(--rinch-color-orange-6, #fd7e14); border-radius: 8px; font-size: 13px; }
+.sc-also-head { color: var(--rinch-color-orange-7, #d9480f); margin-bottom: 4px; }
+.sc-also-item { display: flex; gap: 10px; align-items: baseline; margin-bottom: 4px; }
+.sc-also-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-style: italic; }
+.sc-also-keep { cursor: pointer; font-weight: 600; text-decoration: underline; white-space: nowrap; }
+.sc-also-keep.mine { display: inline-block; margin-top: 2px; }
+.sc-fold { display: none; }
+.sc-sheet, .sc-sheet-backdrop { display: none; }
+
+.sc-picker-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 300; }
+.sc-picker {
+    position: fixed; z-index: 301; left: 50%; top: 12vh; transform: translateX(-50%);
+    width: min(400px, 92vw); max-height: 70vh; display: flex; flex-direction: column;
+    background: var(--rinch-color-body); border: 1px solid var(--rinch-color-border); border-radius: 10px;
+    box-shadow: var(--pw-shadow-2, 0 10px 40px rgba(0,0,0,.35));
+}
+.sc-picker-head, .sc-sheet-head { display: flex; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--pw-hairline); font-weight: 600; }
+.sc-picker-head span:first-child, .sc-sheet-head span:first-child { flex: 1; }
+.sc-picker-x { cursor: pointer; opacity: .7; }
+.sc-picker-gone { margin: 8px 10px 0; padding: 8px 10px; border-radius: 8px; font-size: 13px; border: 1px dashed var(--rinch-color-border); }
+.sc-picker-act { font-weight: 600; cursor: pointer; text-decoration: underline; }
+.sc-search, .sc-when { padding: 8px 10px 4px; }
+.sc-when-preview { font-size: 12px; color: var(--rinch-color-placeholder); margin-top: 4px; }
+.sc-when-preview.is-error { color: var(--rinch-color-red-6); }
+.sc-when-actions { margin-top: 8px; }
+.sc-picker-list { overflow-y: auto; overscroll-behavior: contain; padding: 4px 6px; }
+.sc-opt { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.sc-opt:hover { background: var(--pw-hover, rgba(127,127,127,.1)); }
+.sc-opt.on { font-weight: 600; }
+.sc-opt.entity::before { content: "\25cf"; color: var(--rinch-color-teal-6); font-size: 9px; margin-right: 6px; vertical-align: 1px; }
+.sc-opt.new { color: var(--rinch-color-teal-7, #087f5b); font-weight: 600; }
+.sc-opt.sc-remove { margin: 0 6px 6px; color: var(--rinch-color-red-6); border-top: 1px solid var(--pw-hairline); border-radius: 0; }
+
+/* Its own space before it: the event facet's orange dash sits just left of it. */
+.bdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor; margin-left: 4px; }
+.bdot.s-unknown { background: transparent; border: 1px dashed currentColor; }
+
+.manuscript-view .mv-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; margin: 16px 0 8px; cursor: pointer; font-weight: 600; }
+.manuscript-view .mv-head.d1 { font-family: var(--pw-font-display); font-weight: 400; font-size: 19px; padding-bottom: 4px; border-bottom: 1px solid var(--pw-hairline); }
+.manuscript-view .mv-head.ex { opacity: .55; font-style: italic; }
+.manuscript-view .mv-head-words, .manuscript-view .mv-head-line { color: var(--rinch-color-placeholder); font-weight: 400; font-size: 12px; font-family: var(--pw-font-ui, inherit); }
+.manuscript-view .mv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.manuscript-view .mv-card-slot { display: flex; }
+.manuscript-view .mv-card {
+    flex: 1; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; cursor: pointer; font-size: 13px;
+    border: 1px solid var(--rinch-color-border); border-radius: 8px; background: var(--rinch-color-body);
+}
+.manuscript-view .mv-card:hover { border-color: var(--rinch-color-teal-6); }
+.manuscript-view .mv-card.ex { opacity: .55; border-style: dashed; }
+.manuscript-view .mv-card-title { font-weight: 600; font-size: 14px; }
+.manuscript-view .mv-card-syn { flex: 1; color: var(--rinch-color-placeholder); font-style: italic; }
+.manuscript-view .mv-card-meta { display: flex; justify-content: space-between; gap: 6px; align-items: center; font-size: 12px; color: var(--rinch-color-placeholder); }
+.manuscript-view .mv-card-pov { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.manuscript-view .is-muted { opacity: .5; }
+.manuscript-view .mv-filtered { font-size: 13px; color: var(--rinch-color-placeholder); margin-bottom: 8px; }
+.manuscript-view .mv-link {
+    background: none; border: 0; padding: 0; font: inherit; color: var(--rinch-color-teal-7, #087f5b);
+    text-decoration: underline; cursor: pointer;
+}
+/* The status list editor (P8d). */
+.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }
+.manuscript-view .mv-status-row .bdot { width: 9px; height: 9px; margin-left: 0; }
+.manuscript-view .mv-status-label { max-width: 220px; }
+.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; width: 150px; flex-shrink: 0; overflow: hidden; }
+.manuscript-view .mv-status-key { font-size: 11px; color: var(--rinch-color-placeholder); }
+.manuscript-view .mv-status-uses { margin: 0; white-space: nowrap; }
+.manuscript-view .mv-stray .mv-link { font-size: 12px; }
+.manuscript-view .mv-icon-btn {
+    width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--rinch-color-border);
+    background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1;
+}
+.manuscript-view .mv-icon-btn:disabled { opacity: .35; cursor: default; }
+.manuscript-view .mv-icon-btn.danger { color: var(--rinch-color-red-6); }
+.manuscript-view .mv-strays { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.manuscript-view .mv-stray { display: inline-flex; align-items: center; gap: 4px; }
+
+@media (max-width: 768px) {
+    /* The card folds to one line under the title; a tap opens it as a bottom sheet. */
+    .scene-card { max-width: none; padding: 2px 12px 4px; }
+    .scene-card > .sc-full { display: none; }
+    .sc-fold {
+        display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
+        font-size: 13px; cursor: pointer; min-height: 32px; white-space: nowrap;
+    }
+    .sc-fold-part { overflow: hidden; text-overflow: ellipsis; }
+    .sc-fold-part em { font-style: normal; color: var(--rinch-color-placeholder); margin-right: 4px; }
+    .sc-fold-part + .sc-fold-part::before { content: "\b7"; margin-right: 8px; color: var(--rinch-color-placeholder); }
+    .sc-fold-empty { color: var(--rinch-color-placeholder); }
+    .sc-fold-more { margin-left: auto; color: var(--rinch-color-placeholder); font-size: 11px; }
+    .sc-sheet-backdrop { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 250; }
+    .sc-sheet {
+        display: flex; flex-direction: column; position: fixed; left: 0; right: 0; bottom: 0; z-index: 251;
+        max-height: 80vh; overflow-y: auto; overscroll-behavior: contain; background: var(--rinch-color-body);
+        border-radius: 12px 12px 0 0; box-shadow: var(--pw-shadow-3, 0 -8px 30px rgba(0,0,0,.3));
+        padding-bottom: env(safe-area-inset-bottom, 0);
+    }
+    .sc-sheet .sc-full { padding: 10px 14px 16px; }
+    .sc-chip { font-size: 14px; padding-top: 5px; padding-bottom: 5px; }
+    .sc-edit { padding: 2px 8px; font-size: 13px; }
+    /* Each picker is a full-height sheet with its search field. */
+    .sc-picker { left: 0; right: 0; top: 0; bottom: 0; transform: none; width: auto; max-height: none; border-radius: 0; }
+    .sc-opt { padding: 12px 12px; font-size: 15px; }
+}
+@media (min-width: 769px) {
+    .sc-sheet, .sc-sheet-backdrop { display: none !important; }
+}
 
 .sheet-grab { display: none; }
 
@@ -2360,4 +2849,424 @@ pub(super) const BINDER_CSS: &str = r#"
     .bmore { width: 36px; height: 36px; }
     .bmi { padding: 10px 12px; font-size: 15px; }
 }
+"#;
+
+/// CSS for split panes (phase P, P10c): the stage, each pane's strip, the tools rail and
+/// the binder as a sheet. In the page only with the switch on.
+///
+/// The look is `design/06-projects-mockup.html`'s panes. The columns' widths and the
+/// stage's height are written as pixels by `stage::stage_style`, never here (§4.1).
+pub(super) const STAGE_CSS: &str = r#"
+.pane-stage {
+    position: relative;
+    display: grid;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+}
+.pane-slot {
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+.pane {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    background: var(--rinch-color-body);
+    outline: none;
+}
+/* The pane itself has the keyboard (Ctrl+Alt+arrows, Tab): §11. */
+.pane:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6);
+    pointer-events: none;
+    z-index: 5;
+}
+.pane-slot.after-col .pane { border-left: 1px solid var(--rinch-color-border); }
+.pane-slot.below .pane { border-top: 1px solid var(--rinch-color-border); }
+.pane-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    transition: opacity var(--pw-dur-fast) var(--pw-ease);
+}
+.pane-view { display: contents; }
+.pane.is-beside.off > .pane-body { opacity: .82; }
+/* Kept, not taken away: the prose does not move when its pane is focused. */
+.pane.is-beside.off .toolbar { visibility: hidden; }
+/* In a column too narrow for it in one row: two, rather than tools out of reach. */
+.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; max-height: 96px; }
+
+/* ── The strip ── */
+.pane-strip {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 38px;
+    flex: none;
+    padding: 0 6px 0 14px;
+    border-bottom: 1px solid var(--pw-hairline);
+    font-size: 13px;
+    color: var(--rinch-color-dimmed);
+}
+.pane.on .pane-strip {
+    color: var(--rinch-color-text);
+    box-shadow: inset 0 2px 0 var(--rinch-color-teal-6);
+}
+.pane-strip .sp { flex: 1; min-width: 0; }
+.pane-crumb {
+    flex: 0 1 auto;
+    min-width: 40px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.crumb-part + .crumb-part::before { content: "\203A"; margin: 0 5px; font-weight: 400; opacity: .6; }
+.crumb-part:last-child { font-weight: 600; }
+.pane-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--rinch-color-dimmed); }
+.pane-dot.ok { background: var(--rinch-color-teal-6); }
+.pane-dot.wait { background: var(--rinch-color-yellow-6, #f59f00); }
+.pane-dot.bad { background: var(--rinch-color-red-6, #e03131); }
+.pane-badge {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    padding: 0 7px;
+    color: var(--rinch-color-teal-6);
+}
+.pane-badge.is-trash { color: var(--rinch-color-red-6, #e03131); flex: none; }
+.pane-badge.is-link, .pane-badge-add { cursor: pointer; }
+.pane-badge-add { flex: none; font-size: 11.5px; font-weight: 600; color: var(--rinch-color-teal-6); }
+.pane-tools { display: flex; align-items: center; flex: none; }
+.ps-btn {
+    width: 28px;
+    height: 28px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--pw-radius-sm);
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+}
+.ps-btn:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.ps-btn:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+.ps-btn svg { width: 16px; height: 16px; }
+.ps-back { margin-left: -8px; }
+
+.pane-menu-away { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 40; }
+.pane-menu {
+    position: absolute;
+    top: 34px;
+    right: 6px;
+    z-index: 41;
+    min-width: 190px;
+    padding: 6px;
+    border: 1px solid var(--rinch-color-border);
+    border-radius: var(--pw-radius-sm);
+    background: var(--rinch-color-surface);
+    box-shadow: var(--pw-shadow-2);
+    color: var(--rinch-color-text);
+}
+.pane-menu-head { font-size: 11px; color: var(--rinch-color-placeholder); padding: 4px 10px 2px; }
+.pane-menu-item { padding: 6px 10px; border-radius: var(--pw-radius-sm); cursor: pointer; }
+.pane-menu-item:hover { background: var(--pw-hairline); }
+.pane-menu-item.is-set { color: var(--rinch-color-teal-6); font-weight: 600; }
+.pane-menu-rule { height: 1px; margin: 6px 4px; background: var(--pw-hairline); }
+
+/* ── What the strip has already ── */
+.pane.is-beside .editor-topbar-left > :first-child,
+.pane.is-beside .note-editor-topbar,
+.pane.is-beside .tl-back { display: none; }
+/* Its trash, beside the mark in the strip: the save line stays on screen for what it has to
+   say about text that is not saved. */
+.pane.is-beside .editor-topbar { padding-left: 14px; }
+
+/* ── A pane narrower than the notes' two columns: as a phone lays them out ── */
+.pane.is-narrow .note-editor-split { flex-direction: column; overflow-y: auto; }
+.pane.is-narrow .note-editor-body { flex: none; overflow: visible; }
+.pane.is-narrow .note-rail {
+    width: auto;
+    flex: none;
+    border-left: none;
+    border-top: 1px solid var(--rinch-color-border);
+    padding: 16px 24px;
+}
+.pane.is-narrow .book-main-scroll { padding: 24px 20px; }
+.pane.is-narrow .editor-content { padding-left: 24px; padding-right: 24px; }
+
+/* ── Found by the eye (§3.2): the line pulses once ── */
+@keyframes pane-found-a { 0% { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); } 100% { box-shadow: inset 0 0 0 2px transparent; } }
+@keyframes pane-found-b { 0% { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); } 100% { box-shadow: inset 0 0 0 2px transparent; } }
+.pane::after { content: ""; position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
+.pane.flash-a::after { animation: pane-found-a 900ms ease-out 1; }
+.pane.flash-b::after { animation: pane-found-b 900ms ease-out 1; }
+
+/* ── The handles between columns ── */
+.pane-grip {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 6px;
+    z-index: 20;
+    cursor: col-resize;
+}
+.pane-grip:hover, .pane-grip:focus-visible { background: var(--rinch-color-teal-6); opacity: .5; outline: none; }
+.pane-grip.is-row { bottom: auto; height: 6px; cursor: row-resize; }
+.pane-drag { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 400; cursor: col-resize; }
+.pane-drag.is-row { cursor: row-resize; }
+
+/* ── A short stacked pane folds (§4.2): its strip one 28px line, its toolbar only while it
+   is focused, its scene card the one line a phone shows; pressed, the card opens over the
+   page ── */
+.pane.is-short .pane-strip { height: 28px; padding-left: 10px; font-size: 12px; }
+.pane.is-short .ps-btn { width: 22px; height: 22px; }
+.pane.is-short .ps-btn svg { width: 14px; height: 14px; }
+.pane.is-short .pane-menu { top: 26px; }
+.pane.is-short.off .toolbar { display: none; }
+/* What is left of the editor's chrome, kept to one short line each: the prose needs the room.
+   The save line goes while another pane has the focus (the strip's dot still says it). */
+.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; }
+.pane.is-short .editor-title-input input { font-size: 14px; padding-top: 0; padding-bottom: 0; }
+.pane.is-short .editor-title-read { font-size: 14px; padding-top: 0; padding-bottom: 0; }
+.pane.is-short .toolbar { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: 34px; }
+.pane.is-short .editor-content { padding-top: 10px; padding-bottom: 10px; }
+.pane.is-short .editor-footer { padding: 0 24px 2px; }
+.pane.is-short.off .editor-footer { display: none; }
+.pane.is-short .scene-card { padding-top: 2px; padding-bottom: 2px; }
+.pane.is-short .scene-card > .sc-full { display: none; }
+.pane.is-short .sc-fold {
+    display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; overflow: hidden;
+    font-size: 12.5px; cursor: pointer; min-height: 24px; white-space: nowrap;
+}
+.pane.is-short .sc-fold-part { overflow: hidden; text-overflow: ellipsis; }
+.pane.is-short .sc-fold-part em { font-style: normal; color: var(--rinch-color-placeholder); margin-right: 4px; }
+.pane.is-short .sc-fold-part + .sc-fold-part::before { content: "\b7"; margin-right: 8px; color: var(--rinch-color-placeholder); }
+.pane.is-short .sc-fold-empty { color: var(--rinch-color-placeholder); }
+.pane.is-short .sc-fold-more { margin-left: auto; color: var(--rinch-color-placeholder); font-size: 11px; }
+@media (min-width: 769px) {
+    .pane.is-short .sc-sheet-backdrop.is-open {
+        display: block !important; position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 250;
+    }
+    .pane.is-short .sc-sheet.is-open {
+        display: flex !important; flex-direction: column; position: fixed; z-index: 251;
+        top: 50%; left: 50%; transform: translate(-50%, -50%); width: 480px; max-width: calc(100vw - 32px);
+        max-height: 70vh; overflow-y: auto; background: var(--rinch-color-body);
+        border: 1px solid var(--rinch-color-border); border-radius: 10px; box-shadow: var(--pw-shadow-2);
+    }
+    .pane.is-short .sc-sheet .sc-full { padding: 10px 14px 16px; }
+}
+
+/* ── An empty pane ── */
+.pane-empty { flex: 1; overflow-y: auto; padding: 48px 24px; max-width: 420px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+.pane-empty-say { color: var(--rinch-color-dimmed); margin: 0 0 20px; }
+.pane-empty-gone { margin: 0 0 8px; }
+.pane-empty-list { margin: 0 0 20px; }
+.pane-empty-head { font-size: 11px; color: var(--rinch-color-placeholder); margin: 0 0 4px; }
+.pane-empty-row { padding: 6px 10px; margin: 0 -10px; border-radius: var(--pw-radius-sm); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-empty-row:hover, .pane-empty-row:focus-visible { background: var(--pw-hairline); outline: none; }
+
+/* ── The message line ── */
+.pane-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 250;
+    max-width: 560px;
+    padding: 9px 14px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+    background: var(--rinch-color-dark-6, #2b2b2b);
+    color: #f1f1f1;
+    box-shadow: var(--pw-shadow-2, 0 6px 24px rgba(0, 0, 0, .3));
+}
+.pane-toast-act { font-weight: 600; white-space: nowrap; cursor: pointer; color: var(--rinch-color-teal-4, #63e6be); }
+.pane-toast-x { cursor: pointer; opacity: .7; }
+.book-workspace > .binder-toast { position: fixed; left: 16px; bottom: 16px; width: 248px; margin: 0; z-index: 250; }
+
+/* ── A row dragged over the panes (P10e, §5.1): each pane's target under the pointer. Over
+   the binder sheet's backdrop, under the sheet itself, whose rows the same drag moves. ── */
+.pane-drops { position: absolute; inset: 0; z-index: 199; }
+.pane-drop { position: absolute; box-sizing: border-box; }
+.pd-zone { position: absolute; pointer-events: none; display: none; box-sizing: border-box; border-radius: 6px; }
+.pane-drop.is-here .pd-zone { display: block; inset: 0; border-radius: 0; box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); }
+.pane-drop.is-right .pd-zone, .pane-drop.is-below .pd-zone {
+    display: block; right: 4px; bottom: 4px;
+    background: var(--pw-wash, rgba(18, 184, 134, .12)); border: 2px solid var(--rinch-color-teal-6);
+}
+.pane-drop.is-right .pd-zone { top: 4px; width: 45%; }
+.pane-drop.is-below .pd-zone { left: 4px; height: 45%; }
+.pane-drop.is-open-here { box-shadow: inset 0 0 0 2px var(--rinch-color-teal-6); }
+.pd-label {
+    position: absolute; top: 46px; left: 50%; transform: translateX(-50%); pointer-events: none;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--rinch-color-teal-6); color: #fff;
+}
+
+/* ── The layout presets (§5.4) ── */
+.preset-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
+.preset-pop {
+    position: fixed; left: 12px; bottom: 56px; z-index: calc(var(--pw-z-popover) + 1);
+    display: flex; gap: 4px; padding: 6px;
+    border: 1px solid var(--rinch-color-border); border-radius: 8px;
+    background: var(--rinch-color-surface); box-shadow: var(--pw-shadow-2);
+}
+.preset-pop.is-rail { left: 52px; bottom: auto; top: 8px; }
+.preset {
+    display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 64px; padding: 6px 8px;
+    border-radius: var(--pw-radius-sm); cursor: pointer; color: var(--rinch-color-dimmed); font-size: 11px;
+}
+.preset:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.preset:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+.preset.is-on { color: var(--rinch-color-teal-6); }
+.preset-shape { display: flex; gap: 2px; width: 34px; height: 22px; }
+.preset-col { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.preset-cell { flex: 1; border: 1.5px solid currentColor; border-radius: 2px; }
+.preset-name { white-space: nowrap; }
+
+/* ── The tools rail, and the binder as a sheet (§4.1) ── */
+.tools-rail {
+    width: 44px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 0;
+    border-right: 1px solid var(--rinch-color-border);
+    background: var(--pw-color-deep);
+    transition: opacity var(--pw-dur-slow) var(--pw-ease);
+}
+.tools-rail .sp { flex: 1; }
+.rail-group { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.tools-rail .tool[data-tip]:hover::after {
+    bottom: auto;
+    top: 50%;
+    left: calc(100% + 6px);
+    transform: translateY(-50%);
+}
+.book-sidebar.is-sheet { display: none; }
+.book-sidebar.is-sheet.open {
+    display: flex;
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 200;
+    box-shadow: 8px 0 30px rgba(0, 0, 0, .3);
+}
+.sidebar-backdrop.is-sheet.open {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, .3);
+    z-index: 199;
+}
+
+/* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
+   no other pane's prose moves ── */
+.pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
+.has-panes.is-writing .pane-strip,
+.has-panes.is-writing .tools-rail,
+.has-panes.is-writing .pane.on .toolbar,
+.has-panes.is-writing .pane.on .editor-topbar { opacity: 0; pointer-events: none; }
+.has-panes.is-writing .book-sidebar { opacity: 0; pointer-events: none; }
+@media (min-width: 769px) {
+    .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
+}
+
+/* ── The binder's other rows that a pane shows (§3.4) ── */
+.brow-wrap.beside { background: var(--pw-hairline); }
+
+/* ── One pane at a time (P10f, §6.2, §6.3): the tab strip across the top, the phone's stops
+   along the bottom. A tab per pane in reading order, the focused one selected; both scroll
+   sideways past the width ── */
+.pane-switch {
+    display: flex;
+    flex: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    background: var(--pw-color-deep);
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+}
+.pane-switch.is-tabs { height: 36px; border-bottom: 1px solid var(--rinch-color-border); padding: 0 6px; gap: 2px; }
+/* Clear of a phone's own bar at the foot of the screen, as the bottom sheets are. */
+.pane-switch.is-stops {
+    height: 52px;
+    height: calc(52px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    box-sizing: border-box;
+    border-top: 1px solid var(--rinch-color-border);
+}
+.pane-tab-wrap { position: relative; display: flex; align-items: center; flex: none; min-width: 0; }
+.pane-switch.is-tabs .pane-tab-wrap { max-width: 220px; border-radius: 6px 6px 0 0; margin-top: 4px; }
+.pane-switch.is-tabs .pane-tab-wrap.on {
+    background: var(--rinch-color-body);
+    box-shadow: inset 0 2px 0 var(--rinch-color-teal-6);
+}
+/* More than four stops: the rest past the edge, to be scrolled to (§6.3). */
+.pane-switch.is-stops .pane-tab-wrap { flex: 0 0 25%; max-width: 25%; justify-content: center; }
+.pane-switch.is-stops .pane-tab-wrap.on { box-shadow: inset 0 3px 0 var(--rinch-color-teal-6); background: var(--rinch-color-body); }
+.pane-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 100%;
+    padding: 0 6px 0 12px;
+    font-size: 13px;
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+    outline: none;
+    box-sizing: border-box;
+}
+.pane-switch.is-stops .pane-tab { justify-content: center; width: 100%; padding: 0 8px; font-size: 12.5px; }
+.pane-tab-wrap.on .pane-tab { color: var(--rinch-color-text); font-weight: 600; }
+.pane-tab:focus-visible { box-shadow: var(--pw-focus-ring); border-radius: 4px; }
+.pane-tab-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+/* The message lines sit above a phone's switcher, never over a stop. */
+.pane-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); max-width: calc(100vw - 24px); }
+.book-workspace > .binder-toast.above-stops { bottom: 64px; bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+.pane-tab-follow { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--rinch-color-teal-6); }
+.pane-tab-x {
+    width: 22px;
+    height: 22px;
+    margin-right: 4px;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--pw-radius-sm);
+    color: var(--rinch-color-dimmed);
+    cursor: pointer;
+}
+.pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
+.pane-tab-x svg { width: 14px; height: 14px; }
+.has-panes.is-writing .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
+.pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

@@ -23,6 +23,7 @@ pub mod manuscript;
 pub mod mcp;
 pub mod mirror;
 pub mod native;
+pub mod note_index;
 pub mod owners;
 pub mod projects;
 pub mod quarantine;
@@ -30,6 +31,7 @@ pub mod rhype;
 pub mod rhype_migrate;
 pub mod reconcile;
 pub mod routes;
+pub mod schema_backup;
 pub mod shadow;
 pub mod structure;
 pub mod sync;
@@ -78,6 +80,9 @@ pub struct AppState {
     /// Cut-over books whose canonical documents moved since their last version-history
     /// checkpoint (phase F, F5; see [`checkpoint`]).
     pub checkpoints: checkpoint::CheckpointQueue,
+    /// Note bodies that moved, whose notes' link index the server derives again once
+    /// they are quiet (see [`note_index`]).
+    pub note_index: note_index::NoteIndexQueue,
     /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
     /// boot — see [`f6`].
     pub storage: f6::Storage,
@@ -249,6 +254,27 @@ pub async fn boot_state(
     email: Option<Arc<EmailService>>,
     opts: &f6::Options,
 ) -> AppState {
+    // A build whose metadata schema is new to this store: everything is copied first, or the
+    // server stops here with the stores as the build before it left them.
+    {
+        let (db, rhype, crdt, root, reserve) = (
+            db_url.to_string(),
+            rhype_dir.as_ref().to_path_buf(),
+            crdt_dir.clone(),
+            opts.backup_root.clone(),
+            opts.reserve_bytes,
+        );
+        let copied =
+            tokio::task::spawn_blocking(move || schema_backup::prepare(&db, &rhype, &crdt, &root, reserve))
+                .await
+                .unwrap_or_else(|e| Err(format!("the backup worker panicked: {e}")));
+        if let Err(why) = copied {
+            panic!(
+                "[schema] NOT STARTING: the copy due before this build first opens the stores failed: {why}. \
+                 Nothing was changed: fix the cause (usually disk space), or go back to the build before."
+            );
+        }
+    }
     let decision = f6::prepare(db_url, &book_dir, rhype_dir.as_ref(), &crdt_dir, opts).await;
     let mode = match decision {
         f6::Decision::Frozen(_) => Mode::Frozen,
@@ -368,7 +394,11 @@ pub async fn build_state_with(
     }
     db::run_migration_003(&pool).await;
 
+    let rhype_dir = rhype_dir.as_ref();
     let rhype = rhype::RhypeStore::open(rhype_dir).expect("failed to open rhypedb store");
+    if let Err(e) = schema_backup::stamp(rhype_dir) {
+        eprintln!("[schema] could not record the store's schema (the next boot copies everything again): {e}");
+    }
     rhype_migrate::migrate_sqlite_to_rhype(&pool, &rhype).await;
 
     AppState {
@@ -392,6 +422,7 @@ pub async fn build_state_with(
             mirror::MirrorQueue::new()
         },
         checkpoints: checkpoint::CheckpointQueue::new(),
+        note_index: note_index::NoteIndexQueue::new(),
         storage: if frozen {
             f6::Storage::frozen(archive_root)
         } else {
@@ -518,6 +549,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/books/{id}", delete(routes::books::delete))
         .route("/api/books/{id}/word-counts", get(routes::books::word_counts))
         .route("/api/books/{id}/sections", get(routes::books::sections))
+        .route(
+            "/api/books/{book_id}/manuscripts/{root}/duplicate",
+            post(routes::manuscripts::duplicate),
+        )
         .route("/api/books/{id}/reader", get(routes::beta::preview_view))
         .route(
             "/api/books/{book_id}/reader/pages/{id}",
@@ -762,8 +797,20 @@ pub async fn ws_author_feedback(
     }
     // The author hears the book's shared channel and their own: agent comments are
     // broadcast only on the latter (see `ws::author_channel`).
-    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, book_id, true))
+    let channels = vec![book_id.clone(), crate::ws::author_channel(&book_id)];
+    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, channels, None))
         .into_response()
+}
+
+/// The channel a reader's socket on link `token` hears: its manuscript's
+/// (`ws::reader_channel`, P9a), so a reader never hears of another manuscript's
+/// feedback. `None` for a link that cannot be opened (unknown, deactivated, or its
+/// manuscript paused): the socket is closed at once.
+pub async fn reader_socket_channel(state: &AppState, token: &str) -> Option<String> {
+    let link = crate::routes::beta::open_link(state, token).await.ok()?;
+    let book_id = link.string("book_id")?;
+    let root = link.string("manuscript_id")?;
+    Some(crate::ws::reader_channel(&book_id, &root))
 }
 
 /// WebSocket endpoint for reader feedback (public, token-based).
@@ -772,36 +819,24 @@ pub async fn ws_reader_feedback(
     AxumPath(token): AxumPath<String>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    // Look up book_id from token (active links only)
-    let book_id = state
-        .rhype
-        .find_one(format!(
-            "BetaLink.filter(.token == {} && .active == true).limit(1)",
-            rhype::quote(&token)
-        ))
-        .await
-        .ok()
-        .flatten()
-        .and_then(|o| o.string("book_id"))
-        .unwrap_or_default();
-
-    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, book_id, false))
+    let channels: Vec<String> = reader_socket_channel(&state, &token).await.into_iter().collect();
+    ws.on_upgrade(move |socket| handle_feedback_ws(socket, state, channels, Some(token)))
 }
 
-async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: String, author: bool) {
-    if book_id.is_empty() {
+/// Relay every message on `channels` to the socket until it closes. A reader's socket
+/// (`reader` = its link's token) is closed at the first keepalive after its link stops
+/// opening on the same channel (deactivated, deleted, its manuscript trashed or moved).
+async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, channels: Vec<String>, reader: Option<String>) {
+    let Some(first) = channels.first().cloned() else {
         return;
-    }
-
-    let mut rx = state.broadcaster.subscribe(&book_id);
-    // Readers get a receiver that never yields: holding the sender half keeps it open
-    // without registering any channel for them.
-    let author_key = ws::author_channel(&book_id);
+    };
+    let mut rx = state.broadcaster.subscribe(&first);
+    // A second channel (the author's own) or a receiver that never yields: holding the
+    // sender half keeps it open without registering any channel.
     let (_never_tx, never_rx) = tokio::sync::broadcast::channel::<String>(1);
-    let mut author_rx = if author {
-        state.broadcaster.subscribe(&author_key)
-    } else {
-        never_rx
+    let mut second_rx = match channels.get(1) {
+        Some(channel) => state.broadcaster.subscribe(channel),
+        None => never_rx,
     };
 
     // Keepalive ping so dead half-open connections are detected.
@@ -821,7 +856,7 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
                     Err(_) => break,
                 }
             }
-            msg = author_rx.recv() => {
+            msg = second_rx.recv() => {
                 match msg {
                     Ok(text) => {
                         if socket.send(Message::Text(text.into())).await.is_err() {
@@ -839,6 +874,11 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
                 }
             }
             _ = ping.tick() => {
+                if let Some(token) = &reader
+                    && reader_socket_channel(&state, token).await.as_ref() != Some(&first)
+                {
+                    break;
+                }
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
@@ -846,11 +886,10 @@ async fn handle_feedback_ws(mut socket: WebSocket, state: AppState, book_id: Str
         }
     }
 
-    // Drop our subscription and prune the channel if no readers remain.
+    // Drop our subscriptions and prune the channels if no listeners remain.
     drop(rx);
-    drop(author_rx);
-    state.broadcaster.cleanup(&book_id);
-    if author {
-        state.broadcaster.cleanup(&author_key);
+    drop(second_rx);
+    for channel in &channels {
+        state.broadcaster.cleanup(channel);
     }
 }

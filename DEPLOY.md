@@ -82,6 +82,46 @@ newer one on `release`, or `jkbase deploy` from a clean checkout of `release`, o
 are minutes again. Do not run `jkbase quota --set-build-minutes` without the platform
 operator's admin token: it does not fail, it lowers the cap to the platform default.
 
+### Rolling back past a schema change (one-way)
+
+Redeploying an older build is a rollback only while the metadata store's schema
+(`rhypedb/schema.rhype`) is the one that build knows. **From P9a on it is not:** P9a adds
+`BetaLink.manuscript_id`, and an older build (v101 and everything before P9a) refuses to
+open a store that has it, with `schema would drop catalog entries … allow_schema_shrink`,
+so the server does not boot. (`rhype::tests::a_build_from_before_beta_links_had_a_manuscript_refuses_a_store_this_one_opened`
+pins this.) P9b's `Checkpoint.manuscript_id` repeats it: a P9a build refuses a store a
+P9b build opened (`rhype::tests::a_build_from_before_checkpoints_had_a_manuscript_refuses_a_store_this_one_opened`).
+Rolling back past such a release then means one of:
+
+- **restore the rhypedb backup** taken before the release (a copy of `RHYPEDB_DATA_DIR`,
+  or a snapshot of the `/data` volume) and accept losing every metadata write since
+  (beta links, feedback, tokens, books' rows and every version-history checkpoint
+  recorded after it: their snapshots stay in the canonical store, unlisted); or
+- **ship a build that opens with shrink allowed**: the older code with
+  `Database::open_with_options(…, OpenOptions { allow_schema_shrink: true, .. })`
+  (`rhypedb-engine`) in `rhype::RhypeStore::open`. That
+  retires the new fields for good (one-way too) and loses what they held (which
+  manuscript each beta link reads: every link then reads the primary; which
+  manuscript each checkpoint records: every checkpoint is then listed as the
+  primary's, so a second manuscript's versions show in the primary's history). A P9b
+  build rolled forward again over such a store refuses to show or restore one of those
+  under the primary (409 "this version is of another manuscript": the snapshot names its
+  own root). The rolled-back build has no such guard: restoring one there would move
+  that manuscript's nodes into the primary, so tell authors with several manuscripts
+  not to restore versions until it is rolled forward.
+
+Rolling forward again needs neither.
+
+**The copy is taken by the server itself** (`src/schema_backup.rs`): the first boot of a
+build whose schema is new to the store copies the canonical store, rhypedb and SQLite into
+`/data/backups/pre-schema-<UTC>/` before opening any of them, and logs
+`[schema] backup /data/backups/pre-schema-<UTC> ok: …`. Check for that line after such a
+release. If the copy cannot be made the server logs `[schema] NOT STARTING` and exits with
+nothing changed, so `jkbase rollback` works: free some space, or roll back. To restore
+(server stopped), as under "Git freeze backup" below, with `B=/data/backups/pre-schema-<UTC>`.
+The schema a store was last opened with is stamped in `/data/rhypedb/PLOTWEB_SCHEMA`; do not
+delete it (the next boot would only take another copy). These copies are never pruned.
+
 ## Environment variables and secrets
 
 jkbase has **no env field in `jkbase.toml`** — every runtime env var (both
@@ -274,14 +314,15 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = f9e7389…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = 3607ecd…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `f9e7389` is the current tip of that branch: a merge whose tree is exactly
-  upstream `main` (01d6512), with nothing unmerged on top. Our PRs
+  `3607ecd` is the current tip of that branch: f9e7389 (a merge whose tree is
+  exactly upstream `main`, 01d6512) plus our fork's PR 1, not upstream yet, which
+  adds `EditorHandle::finish_composition`. Our PRs
   #836/#837/#838 landed upstream as #847/#846/#859, and #3042
   (`rinch::font::register_font`, which the desktop build uses to register the
   Typography panel's downloaded fonts) as d627e68. Repin every site above
@@ -294,7 +335,8 @@ source.
   scope (see rinch `docs/internals/editor.md`, "coordinated upgrade"). The
   5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
-  stores an explicit `text_align: left` instead of leaving it unset. Server and
+  stores an explicit `text_align: left` instead of leaving it unset. f9e7389 →
+  3607ecd leaves both crates untouched. Server and
   SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.

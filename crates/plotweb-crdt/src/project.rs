@@ -11,7 +11,11 @@
 //! ROOT
 //!   schema:      1
 //!   meta:        Map { title, description, cover_ref?, created_at, calendar? (JSON str),
-//!                      span_rule? (word), primary? (the manuscript a legacy reader sees) }
+//!                      span_rule? (word), primary? (the manuscript a legacy reader sees),
+//!                      statuses? (JSON array of {key, label}: the scene status list, P8;
+//!                      absent = the starting list idea / draft / revised; written whole
+//!                      by `card::set_statuses`, read as the union of its conflicting
+//!                      values, P8d) }
 //!   manuscripts: Map<root node id, Map { levels (JSON array str), numbering (word),
 //!                                        font_settings (JSON str) }>
 //!   nodes:       Map<node id, Map {
@@ -19,9 +23,27 @@
 //!     body? (body document id), loc (Loc JSON — see below),
 //!     took? (JSON array of node ids: what the node's last delete took),
 //!     color?, collapsed?, span? (JSON), relative? (JSON), entity?, pinned?,
-//!     event_parent?, links? (JSON)
+//!     event_parent?, links? (JSON),
+//!     pov? (node id), setting? (node id), status? (key), synopsis? (text),
+//!     cast:{node id}? (integer: the order it was added), one key per cast member,
+//!     source? (P9e: on a copied manuscript's root, JSON {manuscript, at}; on a copied
+//!              node, the id it was copied from; written once, at creation)
 //!   }>
 //! ```
+//!
+//! # The scene card (P8)
+//!
+//! `pov`, `setting`, `status`, `synopsis` and the `cast:{id}` keys are a node's card
+//! ([`tree::Card`]; its *When* is `span`/`relative`). All are optional and additive, so
+//! `ROOT.schema` stays 1: an older build neither reads them nor writes them, and since
+//! writes touch only fields that changed it leaves them as they are. The cast is one key
+//! per member directly on the node map, never one object (two devices each creating the
+//! object would lose one's members), so different members added concurrently both land
+//! and a re-add beats a concurrent remove. A conflicting `synopsis` is read in full
+//! (`get_all`) so the losing text can be shown; any write of it replaces them all. Only
+//! [`card::set`] writes a card. No reading surface reads one, and [`check_legacy`] does
+//! not look at it, so a card never makes a book non-flat. **Frozen format once P8b
+//! ships:** these keys, their value shapes, and one `cast:` key per member.
 //!
 //! **Frozen format (client schema 2, once P3 ships):** the `loc` JSON shape, the
 //! position-key grammar ([`tree::pos`]), [`tree::MAX_KEY_LEN`], [`tree::MAX_DEPTH`],
@@ -114,9 +136,11 @@ use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{ActorId, AutoCommit, ObjId, ObjType, ROOT, ReadDoc};
 use sha2::{Digest, Sha256};
 
+use plotweb_common::tree::cards::{CAST_PREFIX, Status};
 use plotweb_common::tree::{
-    self, Facets, Kind, Loc, MANUSCRIPTS_ROOT, MAX_DEPTH, ManuscriptMeta, MoveRefusal, NOTES_ROOT,
-    NodeId, NodeRecord, Numbering, PosKey, Prev, Recovery, Role, Salt, Stamp, TRASH_ROOT, Tree,
+    self, Card, Facets, Kind, Loc, MANUSCRIPTS_ROOT, MAX_DEPTH, ManuscriptMeta, MoveRefusal,
+    NOTES_ROOT, NodeId, NodeRecord, Numbering, PosKey, Prev, Recovery, Role, Salt, Stamp,
+    TRASH_ROOT, Tree,
 };
 use plotweb_common::{NoteLinks, RelativeTime, TimeSpan};
 
@@ -300,6 +324,36 @@ impl Project {
         }
     }
 
+    /// The project's scene status list (`meta.statuses`, P8): the stored list, or the
+    /// starting one ([`tree::cards::starting_statuses`]) when none is stored.
+    ///
+    /// Read from **every** stored value (P8d): two devices that edited the list at once
+    /// leave one value each, and the list is their union
+    /// ([`tree::cards::statuses_from_values`]), so an entry one of them added is never
+    /// lost. Writing it ([`card::set_statuses`]) replaces them all.
+    pub fn statuses(&self) -> Vec<Status> {
+        tree::cards::statuses_from_values(&self.status_values())
+    }
+
+    /// Every stored value of `meta.statuses` as text, Automerge's winner first, then the
+    /// values it beat in their stored order (the same on every replica).
+    pub(crate) fn status_values(&self) -> Vec<String> {
+        let Some(meta) = get_obj(&self.doc, &ROOT, "meta") else {
+            return Vec::new();
+        };
+        let winner = self.doc.get(&meta, "statuses").ok().flatten().map(|(_, op)| op);
+        let mut values: Vec<(bool, String)> = self
+            .doc
+            .get_all(&meta, "statuses")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(v, op)| (Some(&op) == winner.as_ref(), v.to_str().map(str::to_string).unwrap_or_default()))
+            .collect();
+        // The winner first; the rest keep their order (a stable sort).
+        values.sort_by_key(|(won, _)| !*won);
+        values.into_iter().map(|(_, v)| v).collect()
+    }
+
     /// Every manuscript's settings, by root id (a deleted manuscript's are kept).
     pub fn manuscripts(&self) -> BTreeMap<NodeId, ManuscriptMeta> {
         let mut out = BTreeMap::new();
@@ -420,6 +474,14 @@ impl Project {
         Ok(())
     }
 
+    /// Store `json` as the whole status list (`meta.statuses`), replacing every value
+    /// it holds, conflicting ones included. Only [`card::set_statuses`] calls it.
+    pub(crate) fn put_statuses(&mut self, json: &str) -> Result<(), ProjectError> {
+        let meta = ensure_obj(&mut self.doc, &ROOT, "meta", ObjType::Map)?;
+        self.doc.put(&meta, "statuses", json)?;
+        Ok(())
+    }
+
     /// Write a manuscript's settings (the fields that differ).
     pub fn set_manuscript_meta(
         &mut self,
@@ -532,12 +594,27 @@ impl Project {
         meta: &ManuscriptMeta,
         pos: PosKey,
     ) -> Result<(), ProjectError> {
+        let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
+        record.title = title.to_string();
+        self.create_manuscript_record(record, meta, pos)
+    }
+
+    /// [`Project::create_manuscript`] from a whole record (a copy's, P9e: its body and
+    /// `source` written with it). `record.kind` must be [`Kind::Manuscript`].
+    pub fn create_manuscript_record(
+        &mut self,
+        record: NodeRecord,
+        meta: &ManuscriptMeta,
+        pos: PosKey,
+    ) -> Result<(), ProjectError> {
+        if record.kind != Kind::Manuscript {
+            return Err(ProjectError::Move(MoveRefusal::NotAManuscript));
+        }
         self.atomically(|p| {
-            let mut record = NodeRecord::new(id.clone(), Kind::Manuscript);
-            record.title = title.to_string();
+            let id = record.id.clone();
             p.settle(&[])?;
             p.create_node(record, &NodeId::manuscripts_root(), pos)?;
-            p.set_manuscript_meta(id, meta)
+            p.set_manuscript_meta(&id, meta)
         })
     }
 
@@ -699,6 +776,10 @@ impl Project {
         }
         if want.took != have.took {
             return Err(ProjectError::FixedField("took"));
+        }
+        // Provenance (P9e): written once, when the server makes a copy, never after.
+        if want.source != have.source {
+            return Err(ProjectError::FixedField("source"));
         }
         write_fields(&mut self.doc, &obj, Some(&have), &want)
     }
@@ -1050,14 +1131,122 @@ fn read_record(doc: &AutoCommit, id: &str, obj: &ObjId) -> NodeRecord {
             event_parent: s("event_parent"),
             links: s("links").and_then(|j| serde_json::from_str::<NoteLinks>(&j).ok()),
         },
+        card: read_card(doc, obj),
         loc: None,
         loc_unreadable: false,
         took: None,
+        source: s("source"),
     };
     let raw = raw_locs(doc, obj);
     record.set_loc(Loc::read(raw.iter().map(String::as_str)));
     record.took = read_took(doc, obj);
     record
+}
+
+/// A node's scene card. A value of the wrong type reads as absent (and, as writes touch
+/// only what changed, stays in the document untouched); a cast member whose order is not
+/// a non-negative integer is still a member, ordered last.
+fn read_card(doc: &AutoCommit, obj: &ObjId) -> Card {
+    let s = |key: &str| get_str(doc, obj, key);
+    let mut cast = BTreeMap::new();
+    for key in doc.keys(obj) {
+        let Some(member) = key.strip_prefix(CAST_PREFIX) else {
+            continue;
+        };
+        let order = doc
+            .get(obj, key.as_str())
+            .ok()
+            .flatten()
+            .and_then(|(v, _)| cast_order(&v))
+            .unwrap_or(u64::MAX);
+        cast.insert(NodeId::from(member), order);
+    }
+    let mut synopses: Vec<String> = doc
+        .get_all(obj, "synopsis")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(v, _)| v.to_str().map(str::to_string))
+        .collect();
+    let synopsis = s("synopsis");
+    // The same text written on two devices is no conflict to the author.
+    synopses.retain(|v| Some(v) != synopsis.as_ref());
+    synopses.sort();
+    synopses.dedup();
+    Card {
+        pov: s("pov").map(NodeId::from),
+        setting: s("setting").map(NodeId::from),
+        cast,
+        status: s("status"),
+        synopsis,
+        synopsis_also: synopses,
+    }
+}
+
+/// A `cast:` value as an order: a non-negative integer, nothing else.
+pub(crate) fn cast_order(value: &automerge::Value<'_>) -> Option<u64> {
+    match value.to_scalar()? {
+        automerge::ScalarValue::Uint(n) => Some(*n),
+        automerge::ScalarValue::Int(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Write the card fields of `want` that differ from `have` (`None`: a new node). A
+/// synopsis is also written when `have` held conflicting values and `want` holds none:
+/// writing it is how the author keeps one.
+fn write_card(
+    doc: &mut AutoCommit,
+    obj: &ObjId,
+    have: Option<&Card>,
+    want: &Card,
+) -> Result<(), ProjectError> {
+    let id = |n: &Option<NodeId>| n.as_ref().map(|n| n.0.clone());
+    put_opt(
+        doc,
+        obj,
+        "pov",
+        have.map(|h| id(&h.pov)).as_ref().map(|v| v.as_deref()),
+        id(&want.pov).as_deref(),
+    )?;
+    put_opt(
+        doc,
+        obj,
+        "setting",
+        have.map(|h| id(&h.setting)).as_ref().map(|v| v.as_deref()),
+        id(&want.setting).as_deref(),
+    )?;
+    put_opt(
+        doc,
+        obj,
+        "status",
+        have.map(|h| h.status.as_deref()),
+        want.status.as_deref(),
+    )?;
+    let synopsis_changed = match have {
+        None => want.synopsis.is_some(),
+        Some(h) => {
+            h.synopsis != want.synopsis
+                || (!h.synopsis_also.is_empty() && want.synopsis_also.is_empty())
+        }
+    };
+    if synopsis_changed {
+        match &want.synopsis {
+            Some(text) => doc.put(obj, "synopsis", text.as_str())?,
+            None if doc.get(obj, "synopsis")?.is_some() => doc.delete(obj, "synopsis")?,
+            None => {}
+        }
+    }
+    let empty = BTreeMap::new();
+    let had = have.map(|h| &h.cast).unwrap_or(&empty);
+    for member in had.keys().filter(|m| !want.cast.contains_key(*m)) {
+        doc.delete(obj, format!("{CAST_PREFIX}{member}").as_str())?;
+    }
+    for (member, order) in &want.cast {
+        if had.get(member) != Some(order) {
+            doc.put(obj, format!("{CAST_PREFIX}{member}").as_str(), *order)?;
+        }
+    }
+    Ok(())
 }
 
 /// A node's `took`: the union of every conflicting stored value (concurrent deletes of
@@ -1173,7 +1362,14 @@ fn write_fields(
     if hf.map(|f| &f.links) != Some(&wf.links) {
         put_json(doc, obj, "links", have.is_some(), wf.links.as_ref())?;
     }
-    Ok(())
+    // A copy's provenance (P9e): only ever written with a new node ([`Project::set_fields`]
+    // refuses a change), so an existing value is never touched.
+    if have.is_none()
+        && let Some(source) = &want.source
+    {
+        doc.put(obj, "source", source.as_str())?;
+    }
+    write_card(doc, obj, have.map(|h| &h.card), &want.card)
 }
 
 fn put_json<T: serde::Serialize>(
@@ -2497,6 +2693,8 @@ mod restore;
 pub use restore::{RestoreNode, RestoreReport, restore_manuscript};
 pub mod native;
 pub mod binder;
+pub mod card;
+pub mod duplicate;
 
 #[cfg(test)]
 mod tests;

@@ -739,6 +739,23 @@ pub fn settings_page() -> NodeHandle {
                         {this_app_section(__scope)}
                     }
 
+                    div { class: "settings-section", id: "this-device",
+                        h2 { class: "settings-h", "This device" }
+                        p { class: "settings-lede",
+                            "Settings kept on this device only. Your other devices keep their own."
+                        }
+                        Switch {
+                            label: "Split panes",
+                            description: "Show up to three columns of panes, up to three high, in a project: the scene you are writing beside its notes, the timeline or another scene. Shift-click something to open it in a new pane beside, Alt-click to open it below.",
+                            checked_fn: move || store.split_panes.get(),
+                            onchange: move || {
+                                let next = !store.split_panes.get();
+                                store.split_panes.set(next);
+                                crate::panes_settings::persist(next);
+                            },
+                        }
+                    }
+
                     div { class: "settings-section devices-section",
                         h2 { class: "settings-h", "Devices" }
                         p { class: "settings-lede",
@@ -1026,13 +1043,13 @@ mod tests {
     fn device_rows_say_what_each_device_is_and_runs() {
         let rows = device_rows(
             &[
-                device("d1", "linux", "0.1.0", 4, false),
+                device("d1", "linux", "0.1.0", 6, false),
                 device("legacy:ab", "web", "", 0, true),
             ],
             0,
         );
         assert_eq!(rows[0].title, "Linux app");
-        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 4"), "{}", rows[0].meta);
+        assert!(rows[0].meta.starts_with("Version 0.1.0 \u{00B7} schema 6"), "{}", rows[0].meta);
         assert!(!rows[0].needs_update);
         assert_eq!(rows[1].title, "Web browser");
         assert!(rows[1].meta.contains("does not report its version"), "{}", rows[1].meta);
@@ -1042,13 +1059,20 @@ mod tests {
 
     #[test]
     fn the_summary_counts_devices_that_need_updating() {
-        let current = device("d1", "web", "0.1.0", 4, false);
+        let current = device("d1", "web", "0.1.0", 6, false);
         // A P3–P6 build (schema 2) needs updating too, though it is not locked out.
         let p3 = device("d2", "web", "0.1.0", 2, false);
         assert_eq!(devices_summary(&[current.clone(), p3]), "1 device needs updating.");
         // So does a P7b build (schema 3): held only on binder books (P7c).
         let p7b = device("d3", "linux", "0.1.0", 3, false);
         assert_eq!(devices_summary(&[current.clone(), p7b]), "1 device needs updating.");
+        // And a P7c–P8a build (schema 4): it has the binder but no scene card (P8b).
+        let p7c = device("d4", "web", "0.1.0", 4, false);
+        assert_eq!(devices_summary(&[current.clone(), p7c]), "1 device needs updating.");
+        // And a P8b–P9b build (schema 5): it has the card, but shows every surface for
+        // the first manuscript only (P9c).
+        let p8 = device("d5", "web", "0.1.0", 5, false);
+        assert_eq!(devices_summary(&[current.clone(), p8]), "1 device needs updating.");
         let old = device("legacy:ab", "web", "", 0, true);
         assert_eq!(devices_summary(&[current.clone()]), "Every device is on the current version.");
         assert_eq!(devices_summary(&[current, old.clone()]), "1 device needs updating.");

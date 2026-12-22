@@ -7,11 +7,15 @@
 //!   `BookState::notes_selected`, so it survives leaving the timeline and coming back.
 //! * **open** a note (a bar or its label, a tie, a caption, a lane's name, a held note):
 //!   an **exit** from whatever was being edited, through [`super::notes::open_note_row`],
-//!   which calls `flush_pending_edits` before `active_pane` moves.
+//!   which flushes the pane before its view moves (`surface::set_view`).
 //! * **nest** an event by dragging its bar's handle onto another bar, which sets its
 //!   `event_parent`; dragging it onto empty ribbon takes it out. Written through
 //!   [`super::note_editor::write_event_parent`], which touches nothing else — never the
 //!   tree parent, never a span. A drop that would make a loop is refused.
+//! * **open** a scene (a tick in the Manuscripts zone, P8c): the chapter editor, whose
+//!   back arrow returns here at the same place ([`super::super::scene_nav`]). A tick is a
+//!   keyboard stop with a spoken name; the band behind a manuscript's ticks opens the
+//!   manuscript view.
 //! * **date** a held note by dragging it from the holding rail onto the line, which
 //!   writes a span through [`super::note_editor::write_note_time`] — the time field's own
 //!   write path, not a second one.
@@ -24,7 +28,9 @@
 //! `overflow-x: auto` box, so at 390px the drawing scrolls sideways inside itself and
 //! the page body never does. Card 7 replaces this with the phone spine.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rinch::prelude::*;
 use plotweb_common::{SpanRule, TimeSpan};
@@ -32,32 +38,118 @@ use plotweb_common::{SpanRule, TimeSpan};
 use crate::store::AppStore;
 
 use super::super::ribbon::{self, Nest};
+use super::super::stage::{self, How};
 use super::super::state::BookState;
 use super::super::timeline_layout::{self as tl, Layout};
+use super::timeline_paint as paint;
 
 /// The book's span rule — its own, or auto-fit.
 pub(in crate::pages::book) fn book_span_rule(store: AppStore) -> SpanRule {
     SpanRule::effective(store.current_book.get().and_then(|b| b.span_rule))
 }
 
-/// The layout for what is on screen now. Recomputed per read — the same reasoning as
-/// `notes::tree_filter`: a walk over a few hundred notes, and a cache would be one more
-/// thing that could disagree with them.
+thread_local! {
+    /// The drawing's layout, worked out once per change of what it reads
+    /// ([`layout_memo`]), and its height alone, which each target's key reads.
+    static LAYOUT: Cell<Option<(Memo<Layout>, Memo<f32>)>> = const { Cell::new(None) };
+}
+
+/// The layout for what is on screen now: the drawing's memo, read (cloned) as many
+/// times as the drawing likes, computed once per change. Outside the drawing (no memo
+/// alive) it is computed afresh.
 fn current(state: BookState, store: AppStore) -> Layout {
+    match LAYOUT.with(Cell::get) {
+        Some((memo, _)) if memo.is_alive() => memo.get(),
+        _ => compute(state, store),
+    }
+}
+
+/// The drawing's height, without copying the layout: what every target's key and box
+/// read.
+fn height(state: BookState, store: AppStore) -> f32 {
+    match LAYOUT.with(Cell::get) {
+        Some((_, h)) if h.is_alive() => h.get(),
+        _ => compute(state, store).height,
+    }
+}
+
+/// The memo the drawing reads. While the timeline is not the pane on screen (every pane
+/// stays mounted) it keeps the last layout and reads nothing else, so typing elsewhere
+/// recomputes nothing here; showing the timeline brings it up to date.
+fn layout_memo(state: BookState, store: AppStore) -> (Memo<Layout>, Memo<f32>) {
+    let last: Rc<RefCell<Layout>> = Rc::default();
+    let layout = Memo::new(move || {
+        if !state.all_panes().iter().any(|p| matches!(p.view.get(), super::super::BookPane::Timeline)) {
+            return last.borrow().clone();
+        }
+        let l = compute(state, store);
+        *last.borrow_mut() = l.clone();
+        l
+    });
+    let height = Memo::new(move || layout.get().height);
+    (layout, height)
+}
+
+/// The layout, worked out from scratch.
+fn compute(state: BookState, store: AppStore) -> Layout {
     let notes = store.notes.get();
     let filter = state.notes_filter.get();
     let calendar = super::calendar::book_calendar(store);
     let selected = state.notes_selected.get();
-    tl::layout(&tl::Input {
-        notes: &notes,
-        filter: &filter,
-        calendar: &calendar,
-        order: state.timeline_order.get(),
-        selected: selected.as_deref(),
-        rule: book_span_rule(store),
-        ribbon: state.timeline_ribbon.get(),
-        lanes: state.timeline_lanes.get(),
+    let unread = state.timeline_unread.get();
+    let bid = state.bid_signal.get();
+    // The manuscript filter narrows the Manuscripts zone too (P8d, §5).
+    let shown = super::super::ms_filter::current(state, store);
+    let only = shown.active.then_some(&shown.scenes);
+    store.binder.with(|b| {
+        let view = b.as_ref().filter(|v| v.book_id == bid);
+        tl::layout(&tl::Input {
+            notes: &notes,
+            filter: &filter,
+            calendar: &calendar,
+            order: state.timeline_order.get(),
+            selected: selected.as_deref(),
+            rule: book_span_rule(store),
+            ribbon: state.timeline_ribbon.get(),
+            lanes: state.timeline_lanes.get(),
+            scenes: tl::SceneInput {
+                scenes: view.map_or(&[][..], |v| &v.scenes[..]),
+                manuscripts: view.map_or(&[][..], |v| &v.manuscript_titles[..]),
+                unread,
+                only,
+            },
+        })
     })
+}
+
+/// Whether the book has any scene (the Manuscripts zone's toggle shows only then).
+pub(in crate::pages::book) fn has_scenes(state: BookState, store: AppStore) -> bool {
+    let bid = state.bid_signal.get();
+    store.binder.with(|b| b.as_ref().is_some_and(|v| v.book_id == bid && !v.scenes.is_empty()))
+}
+
+/// The scene the focused pane's editor last held in scene mode: its tick is drawn
+/// highlighted (a note opened in that pane since does not take it away, as it did not
+/// when scenes and notes had an editor each).
+///
+/// With split panes on, any scene a pane shows: the timeline is beside them, and follows
+/// the one being written (§3.3).
+pub(in crate::pages::book) fn is_open_scene(state: BookState, id: &str) -> bool {
+    if state.split {
+        return state.all_panes().iter().any(|p| p.view.with(|v| matches!(v, super::super::BookPane::Editor(s) if s == id)));
+    }
+    state.focused().scene_loaded.get().as_deref() == Some(id)
+}
+
+/// [`is_open_scene`], for the paint attributes only the desktop reads, as [`lit_paint`]:
+/// on the web the stylesheet decides, so they stay unlit and subscribe to nothing.
+fn open_paint(state: BookState, id: &str) -> bool {
+    paint::NATIVE && is_open_scene(state, id)
+}
+
+/// "Show excluded and cut" (§3.3).
+fn toggle_unread(state: BookState) {
+    state.timeline_unread.set(!state.timeline_unread.get());
 }
 
 fn n(v: f32) -> String {
@@ -85,8 +177,10 @@ fn toggle_follow(state: BookState, id: &str) {
 
 /// Open a note from the drawing. An exit: see the module header.
 fn open(state: BookState, store: AppStore, id: &str) {
-    state.note_return.set(super::super::BookPane::Timeline);
-    super::notes::open_note_row(state, store, id.to_string());
+    let view = crate::panes_model::View::Node(id.to_string());
+    let Some(pane) = stage::place(state, store, &view, How::pressed()) else { return };
+    pane.note_return.set(super::super::BookPane::Timeline);
+    super::notes::open_note_row(state, store, pane, id.to_string());
 }
 
 /// Date the dragged held note at the hovered point.
@@ -220,6 +314,21 @@ fn status(state: BookState, store: AppStore) -> String {
     if l.crowded > 0 {
         parts.push(format!("{} sharing a row", plural(l.crowded, "caption", "captions")));
     }
+    if l.scenes_drawn > 0 {
+        parts.push(plural(l.scenes_drawn, "scene", "scenes"));
+    }
+    if l.scenes_undated > 0 {
+        parts.push(format!(
+            "{} no date",
+            plural(l.scenes_undated, "scene has", "scenes have")
+        ));
+    }
+    if l.scenes_hidden > 0 {
+        parts.push(format!("{} excluded or cut, hidden", l.scenes_hidden));
+    }
+    if l.scenes_filtered > 0 {
+        parts.push(format!("{} filtered out (manuscript filter)", l.scenes_filtered));
+    }
     parts.join(" \u{b7} ")
 }
 
@@ -249,6 +358,12 @@ fn lit(state: BookState, id: &str, who: &[String]) -> bool {
         Some(sel) => sel == id || who.iter().any(|w| *w == sel),
         None => false,
     }
+}
+
+/// [`lit`], for the paint attributes only the desktop reads (`timeline_paint`): on the
+/// web the stylesheet decides, so they stay at their unlit value and subscribe to nothing.
+fn lit_paint(state: BookState, id: &str, who: &[String]) -> bool {
+    paint::NATIVE && lit(state, id, who)
 }
 
 fn lane_key(lane: &tl::Lane) -> String {
@@ -290,10 +405,11 @@ fn follow_chip(__scope: &mut RenderScope, state: BookState, lane: tl::Lane) -> N
 fn tick_node(__scope: &mut RenderScope, t: tl::Tick) -> NodeHandle {
     let label = t.label.clone();
     let (x, major) = (t.x, t.major);
+    let p = paint::tick(major);
     rsx! {
         g {
             class: {if major { "tl-tick is-major" } else { "tl-tick" }},
-            line { x1: {n(x)}, y1: "24", x2: {n(x)}, y2: "10000" }
+            line { stroke: {p.stroke}, stroke-width: {p.width}, x1: {n(x)}, y1: "24", x2: {n(x)}, y2: "10000" }
             text { x: {n(x + 3.0)}, y: "16", {label.clone()} }
         }
     }
@@ -306,6 +422,7 @@ fn contain_node(__scope: &mut RenderScope, b: tl::Band) -> NodeHandle {
     rsx! {
         rect {
             class: "tl-contain",
+            fill: {paint::CONTAIN.fill}, stroke: {paint::CONTAIN.stroke}, stroke-width: {paint::CONTAIN.width},
             data-id: {id.clone()},
             x: {n(x0)}, y: {n(y0)},
             width: {n(x1 - x0)}, height: {n(y1 - y0)},
@@ -344,27 +461,37 @@ fn bar_node(__scope: &mut RenderScope, state: BookState, b: tl::Bar) -> NodeHand
     let title = b.title.clone();
     let (x0, x1, y) = (b.x0, b.x1, b.y);
     let (cs, ce, es, ee) = (b.clipped_start, b.clipped_end, b.escapes_start, b.escapes_end);
+    // The bar's paint unlit and lit (only its stroke changes), and what tells which,
+    // once per attribute that asks: each dynamic attribute is its own `move` closure.
+    let (off, on) = (paint::event_bar(&b, false), paint::event_bar(&b, true));
+    let [k1, k2]: [(String, Vec<String>); 2] = std::array::from_fn(|_| (b.id.clone(), b.who.clone()));
     rsx! {
         g {
             class: {format!("{}{}", class, if lit(state, &lit_id, &who) { " is-on" } else { "" })},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            rect { class: "tl-event-bar", x: {n(x0)}, y: {n(y)}, width: {n(x1 - x0)}, height: {n(tl::ROW_H)}, rx: "2" }
+            rect {
+                class: "tl-event-bar",
+                fill: {off.fill},
+                stroke: {if lit_paint(state, &k1.0, &k1.1) { on.stroke } else { off.stroke }},
+                stroke-width: {if lit_paint(state, &k2.0, &k2.1) { on.width } else { off.width }},
+                stroke-dasharray: {off.dash},
+                x: {n(x0)}, y: {n(y)}, width: {n(x1 - x0)}, height: {n(tl::ROW_H)}, rx: "2" }
             if cs {
-                path { class: "tl-clip tl-clip-start", d: {clip_path(x0 - 1.5, y)} }
+                path { class: "tl-clip tl-clip-start", fill: {paint::CLIP.fill}, stroke: {paint::CLIP.stroke}, stroke-width: {paint::CLIP.width}, d: {clip_path(x0 - 1.5, y)} }
             }
             if ce {
-                path { class: "tl-clip tl-clip-end", d: {clip_path(x1 - 1.5, y)} }
+                path { class: "tl-clip tl-clip-end", fill: {paint::CLIP.fill}, stroke: {paint::CLIP.stroke}, stroke-width: {paint::CLIP.width}, d: {clip_path(x1 - 1.5, y)} }
             }
             if es {
                 g { class: "tl-escape tl-escape-start",
-                    circle { cx: {n(x0)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
+                    circle { fill: {paint::ESCAPE.fill}, cx: {n(x0)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
                     text { x: {n(x0)}, y: {n(y + tl::ROW_H / 2.0 + 3.5)}, text-anchor: "middle", "!" }
                 }
             }
             if ee {
                 g { class: "tl-escape tl-escape-end",
-                    circle { cx: {n(x1)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
+                    circle { fill: {paint::ESCAPE.fill}, cx: {n(x1)}, cy: {n(y + tl::ROW_H / 2.0)}, r: "6" }
                     text { x: {n(x1)}, y: {n(y + tl::ROW_H / 2.0 + 3.5)}, text-anchor: "middle", "!" }
                 }
             }
@@ -404,9 +531,14 @@ fn band_node(__scope: &mut RenderScope, state: BookState, m: tl::Mark) -> NodeHa
     let lit_id = m.id.clone();
     let who: Vec<String> = m.dots.iter().map(|d| d.lane.clone()).collect();
     let (x0, x1, y0, y1) = (m.x0, m.x1, m.lane_y0, m.y1);
+    let (off, on) = (paint::band(m.fuzzy, false), paint::band(m.fuzzy, true));
+    let [k1, k2]: [(String, Vec<String>); 2] = std::array::from_fn(|_| (lit_id.clone(), who.clone()));
     rsx! {
         rect {
             class: {format!("{}{}", class, if lit(state, &lit_id, &who) { " is-on" } else { "" })},
+            fill: {if lit_paint(state, &k1.0, &k1.1) { on.fill } else { off.fill }},
+            stroke: {if lit_paint(state, &k2.0, &k2.1) { on.stroke } else { off.stroke }},
+            stroke-width: {off.width}, stroke-dasharray: {off.dash},
             x: {n(x0)}, y: {n(y0 - 10.0)},
             width: {n(x1 - x0)}, height: {n(y1 - y0 + 20.0)},
             rx: "2",
@@ -425,11 +557,15 @@ fn caption_node(
     let text = c.text.clone();
     let (x, y) = (c.x, c.y);
     let (lx, ly0, ly1) = (c.leader_x, c.leader_y0, c.leader_y1);
+    let (k, who_k) = (c.id.clone(), who.clone());
     rsx! {
         g {
             class: {if lit(state, &lit_id, &who) { "tl-caption is-on" } else { "tl-caption" }},
             data-id: {id.clone()},
-            line { class: "tl-leader", x1: {n(lx)}, y1: {n(ly0)}, x2: {n(lx)}, y2: {n(ly1)} }
+            line {
+                class: "tl-leader",
+                stroke: {paint::leader(lit_paint(state, &k, &who_k)).stroke}, stroke-width: {paint::leader(false).width},
+                x1: {n(lx)}, y1: {n(ly0)}, x2: {n(lx)}, y2: {n(ly1)} }
             text { x: {n(x)}, y: {n(y)}, {text.clone()} }
         }
     }
@@ -442,12 +578,16 @@ fn lane_node(__scope: &mut RenderScope, state: BookState, lane: tl::Lane) -> Nod
     let title = lane.title.clone();
     let label = lane.label.clone();
     let y = lane.y;
+    let [k1, k2]: [String; 2] = std::array::from_fn(|_| lane.id.clone());
     rsx! {
         g {
             class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            line { x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
+            line {
+                stroke: {paint::lane(lit_paint(state, &k1, &[])).stroke},
+                stroke-width: {paint::lane(lit_paint(state, &k2, &[])).width},
+                x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
             g {
                 class: "tl-lane-name",
                 text {
@@ -468,8 +608,14 @@ fn life_node(__scope: &mut RenderScope, state: BookState, life: tl::Life) -> Nod
     );
     let lit_id = life.id.clone();
     let (x0, x1, y) = (life.x0, life.x1, life.y);
+    let (fuzzy, k) = (life.fuzzy, life.id.clone());
+    let p = paint::life(fuzzy, false);
     rsx! {
-        line { class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })}, x1: {n(x0)}, y1: {n(y)}, x2: {n(x1)}, y2: {n(y)} }
+        line {
+            class: {format!("{}{}", class, if lit(state, &lit_id, &[]) { " is-on" } else { "" })},
+            stroke: {paint::life(fuzzy, lit_paint(state, &k, &[])).stroke},
+            stroke-width: {p.width}, stroke-dasharray: {p.dash}, stroke-linecap: {paint::LIFE_CAP},
+            x1: {n(x0)}, y1: {n(y)}, x2: {n(x1)}, y2: {n(y)} }
     }
 }
 
@@ -480,15 +626,398 @@ fn mark_node(__scope: &mut RenderScope, state: BookState, m: tl::Mark) -> NodeHa
     let title = m.title.clone();
     let dots = m.dots.clone();
     let (cx, y0, y1) = (m.cx, m.y0, m.y1);
+    let (k, who_k) = (m.id.clone(), who.clone());
     rsx! {
         g {
             class: {if lit(state, &lit_id, &who) { "tl-mark is-on" } else { "tl-mark" }},
             data-id: {id.clone()},
             data-title: {title.clone()},
-            line { class: "tl-tie", x1: {n(cx)}, y1: {n(y0)}, x2: {n(cx)}, y2: {n(y1)} }
+            line {
+                class: "tl-tie",
+                stroke: {paint::tie(lit_paint(state, &k, &who_k)).stroke}, stroke-width: {paint::tie(false).width},
+                x1: {n(cx)}, y1: {n(y0)}, x2: {n(cx)}, y2: {n(y1)} }
             for d in dots.clone() {
                 g { key: {format!("{:?}", tl::Dot { on: false, ..d.clone() })}, {dot_node(__scope, state, cx, d.clone())} }
             }
+        }
+    }
+}
+
+// ── The Manuscripts zone (P8c) ───────────────────────────────────────────────
+
+fn tone_class(tone: Option<usize>) -> String {
+    match tone {
+        Some(t) => format!("tone-{t}"),
+        None => "is-cut".to_string(),
+    }
+}
+
+/// One manuscript's row: its line, its name, and the band under its ticks.
+fn ms_row_node(__scope: &mut RenderScope, r: tl::MsRow) -> NodeHandle {
+    let class = format!("tl-ms-row {}", tone_class(r.tone));
+    let id = r.id.clone().unwrap_or_else(|| "cut".to_string());
+    let label = r.label.clone();
+    let (y, y_last) = (r.y, r.y_last);
+    let band = r.band;
+    let (lp, bp) = (paint::ms_line(r.id.is_none()), paint::ms_band(r.tone));
+    rsx! {
+        g {
+            class: {class.clone()},
+            data-id: {id.clone()},
+            line {
+                class: "tl-ms-line",
+                stroke: {lp.stroke}, stroke-width: {lp.width}, stroke-dasharray: {lp.dash},
+                x1: {n(tl::plot_x0())}, y1: {n(y)}, x2: {n(tl::plot_x1())}, y2: {n(y)} }
+            if let Some((x0, x1)) = band {
+                rect {
+                    class: "tl-ms-band",
+                    fill: {bp.fill},
+                    x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: {n(y_last - y + 16.0)}, rx: "4" }
+            }
+            text { class: "tl-ms-name", x: {n(tl::plot_x0() - 10.0)}, y: {n(y + 4.0)}, text-anchor: "end", {label.clone()} }
+        }
+    }
+}
+
+fn tick_key(t: &tl::SceneTick) -> String {
+    format!("{:?}", t)
+}
+
+/// One scene: a tick, or a short bar when its *When* has an end. Excluded ones are
+/// hollow, cut ones dashed: a shape, not only a colour.
+fn scene_node(__scope: &mut RenderScope, state: BookState, t: tl::SceneTick) -> NodeHandle {
+    let class = format!(
+        "tl-scene {}{}{}{}{}",
+        tone_class(t.tone),
+        if t.bar { " is-bar" } else { "" },
+        if t.fuzzy { " is-fuzzy" } else { "" },
+        if t.place == tl::Place::Excluded { " is-excluded" } else { "" },
+        if t.place == tl::Place::Cut { " is-cut" } else { "" },
+    );
+    let id = t.id.clone();
+    let lit_id = t.id.clone();
+    let (x0, x1, y, bar) = (t.x0, t.x1, t.y, t.bar);
+    // The mark's paint unlit and lit (the open scene's: stroke and width change), and
+    // what tells which, once per attribute that asks.
+    let (off, on) = (paint::scene_mark(&t, false), paint::scene_mark(&t, true));
+    let [k1, k2, k3, k4]: [String; 4] = std::array::from_fn(|_| t.id.clone());
+    rsx! {
+        g {
+            class: {format!("{}{}", class, if is_open_scene(state, &lit_id) { " is-on" } else { "" })},
+            data-id: {id.clone()},
+            if bar {
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k1) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k2) { on.width } else { off.width }},
+                    x: {n(x0)}, y: {n(y - 5.0)}, width: {n((x1 - x0).max(3.0))}, height: "10", rx: "2" }
+            } else {
+                rect {
+                    class: "tl-scene-mark",
+                    fill: {off.fill}, stroke-dasharray: {off.dash},
+                    stroke: {if open_paint(state, &k3) { on.stroke } else { off.stroke }},
+                    stroke-width: {if open_paint(state, &k4) { on.width } else { off.width }},
+                    x: {n(x0 - 1.5)}, y: {n(y - 10.0)}, width: "3", height: "20", rx: "1.5" }
+            }
+        }
+    }
+}
+
+/// A scene's click target: a keyboard stop with the scene's spoken name.
+fn scene_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, t: tl::SceneTick, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x, y, w, hh) = t.hit();
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x / tl::W * 100.0,
+        y / h * 100.0,
+        w / tl::W * 100.0,
+        hh / h * 100.0,
+    );
+    let id = t.id.clone();
+    let lit_id = t.id.clone();
+    let (open_a, open_b) = (t.id.clone(), t.id.clone());
+    let drag_id = t.id.clone();
+    let tip = t.tip.clone();
+    let aria = format!("Open scene: {}", t.tip);
+    let title = t.title.clone();
+    rsx! {
+        div {
+            class: {if is_open_scene(state, &lit_id) { "tl-hit tl-hit-scene is-on" } else { "tl-hit tl-hit-scene" }},
+            data-id: {id.clone()},
+            data-title: {title.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            style: {style.clone()},
+            // Dropped on a pane, the scene opens there (P10e, §5.2): split panes only.
+            draggable: if state.split { "true" } else { "false" },
+            ondragstart: {
+                let id = drag_id.clone();
+                move || super::super::stage::drag_started(state, &id, crate::binder_model::Opens::Chapter)
+            },
+            ondragend: move || super::super::stage::drag_ended(state),
+            onclick: move || super::super::scene_nav::open_from_timeline(state, store, &open_a, How::pressed()),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::scene_nav::open_from_timeline(state, store, &open_b, How::keyed(e));
+                    return true;
+                }
+                false
+            },
+        }
+    }
+}
+
+// ── "+N": the scenes a row has no line for (P8d) ─────────────────────────────
+
+/// A **+N** pill in the drawing: an outlined pill and its count.
+fn more_node(__scope: &mut RenderScope, m: tl::SceneMore) -> NodeHandle {
+    let p = paint::MORE_PILL;
+    let class = format!("tl-more {}", tone_class(m.tone));
+    let label = m.label.clone();
+    let (x0, x1, y, lx) = (m.x0, m.x1, m.y, m.label_x());
+    rsx! {
+        g { class: {class.clone()},
+            rect {
+                class: "tl-more-pill",
+                fill: {p.fill}, stroke: {p.stroke}, stroke-width: {p.width},
+                x: {n(x0)}, y: {n(y - 8.0)}, width: {n(x1 - x0)}, height: "16", rx: "8" }
+            text { class: "tl-more-label", x: {n(lx)}, y: {n(y + 4.0)}, {label.clone()} }
+        }
+    }
+}
+
+/// The title of the row a **+N** sits on, for its spoken name.
+fn row_title(store: AppStore, row: Option<&str>) -> String {
+    match row {
+        None => "Cut".to_string(),
+        Some(id) => store.binder.with(|b| {
+            b.as_ref()
+                .and_then(|v| v.manuscript_titles.iter().find(|(m, _)| m == id).map(|(_, t)| t.clone()))
+                .unwrap_or_default()
+        }),
+    }
+}
+
+/// Open or close the list behind a **+N**.
+fn toggle_more(state: BookState, key: &str) {
+    let open = state.timeline_more.get().as_deref() == Some(key);
+    state.timeline_more.set((!open).then(|| key.to_string()));
+    if !open {
+        // The keyboard goes to the list's first scene.
+        super::super::scene_nav::focus_once_drawn(state, || {
+            super::super::scene_nav::focus_in_timeline(".tl-more-list .tl-more-item")
+        });
+    }
+}
+
+/// Close the list behind a **+N** and give the keyboard back to it.
+fn close_more(state: BookState) {
+    let Some(key) = state.timeline_more.get() else { return };
+    state.timeline_more.set(None);
+    let selector = format!(".tl-hit-more[data-key=\"{key}\"]");
+    super::super::scene_nav::focus_once_drawn(state, move || super::super::scene_nav::focus_in_timeline(&selector));
+}
+
+/// A **+N** target: a button that opens the list of the scenes behind it.
+fn more_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x, y, w, hh) = m.hit();
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x / tl::W * 100.0,
+        y / h * 100.0,
+        w / tl::W * 100.0,
+        hh / h * 100.0,
+    );
+    let key = m.key();
+    let (k_click, k_key, k_exp, k_cls) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let ids = m.scenes.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" ");
+    let aria = m.spoken(&row_title(store, m.row.as_deref()));
+    let tip = aria.clone();
+    rsx! {
+        div {
+            class: {move || if state.timeline_more.get().as_deref() == Some(k_cls.as_str()) { "tl-hit tl-hit-more is-on" } else { "tl-hit tl-hit-more" }},
+            data-key: {key.clone()},
+            data-ids: {ids.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-haspopup: "true",
+            aria-expanded: {move || (state.timeline_more.get().as_deref() == Some(k_exp.as_str())).to_string()},
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            style: {style.clone()},
+            onclick: move || toggle_more(state, &k_click),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    toggle_more(state, &k_key);
+                    return true;
+                }
+                if e.key == "Escape" && state.timeline_more.get().is_some() {
+                    close_more(state);
+                    return true;
+                }
+                false
+            },
+        }
+    }
+}
+
+/// The open **+N**'s list, under it: each scene a button that opens it; Escape (or
+/// pressing the **+N** again) closes it and gives the keyboard back.
+fn more_list(state: BookState, store: AppStore) -> Option<(tl::SceneMore, f32)> {
+    let key = state.timeline_more.get()?;
+    let l = current(state, store);
+    let m = l.scene_more.into_iter().find(|m| m.key() == key)?;
+    Some((m, l.height))
+}
+
+fn more_list_node(__scope: &mut RenderScope, state: BookState, store: AppStore, m: tl::SceneMore, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let style = format!("{} {}", list_side(&m), list_vertical(m.y, h));
+    let heading = m.spoken(&row_title(store, m.row.as_deref()));
+    let n_scenes = m.scenes.len();
+    // A press anywhere outside closes it, as the binder's menu does: an invisible
+    // backdrop over the window, under the list.
+    let backdrop = rsx! { div { class: "tl-more-backdrop", onclick: move || state.timeline_more.set(None) } };
+    backdrop.set_attribute(rinch_core::events::BACKDROP_ATTRIBUTE, "");
+    let list = rsx! {
+        div {
+            class: "tl-more-list",
+            id: "tl-more-list",
+            role: "dialog",
+            aria-label: {heading.clone()},
+            style: {style.clone()},
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Escape" {
+                    close_more(state);
+                    return true;
+                }
+                false
+            },
+            div { class: "tl-more-head",
+                span { {format!("{n_scenes} more {}", if n_scenes == 1 { "scene" } else { "scenes" })} }
+                button {
+                    class: "tl-more-x",
+                    aria-label: "Close the list",
+                    onclick: move || close_more(state),
+                    // The keyboard stays in the list (a dialog): back from its first
+                    // control to its last scene.
+                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                        if e.key == "Tab" && e.shift {
+                            return super::super::scene_nav::focus_in_timeline(".tl-more-item[data-last]");
+                        }
+                        false
+                    },
+                    "\u{2715}"
+                }
+            }
+            ul { class: "tl-more-items",
+                for (i, s) in m.scenes.clone().into_iter().enumerate() {
+                    li { key: {s.0.clone()},
+                        {more_item_node(__scope, state, store, s.clone(), i + 1 == n_scenes)}
+                    }
+                }
+            }
+        }
+    };
+    rsx! {
+        Fragment {
+            {backdrop}
+            {list}
+        }
+    }
+}
+
+/// The list's left edge at its pill's, or its right edge at the pill's past the
+/// drawing's middle.
+fn list_side(m: &tl::SceneMore) -> String {
+    if (m.x0 + m.x1) / 2.0 > tl::W / 2.0 {
+        format!("right:{:.3}%;", (tl::W - m.x1) / tl::W * 100.0)
+    } else {
+        format!("left:{:.3}%;", m.x0 / tl::W * 100.0)
+    }
+}
+
+/// Where the list opens from a pill on line `y` of a drawing `h` high: on the side with
+/// more room (under the pill, or over it), held to that room so the drawing, which clips
+/// what overflows it on the desktop, never cuts it off (it scrolls instead).
+fn list_vertical(y: f32, h: f32) -> String {
+    let below = (h - (y + SCENE_LIST_GAP)).max(0.0);
+    let above = (y - SCENE_LIST_GAP).max(0.0);
+    if below >= above {
+        format!("top:{:.3}%; max-height:{:.3}%;", (y + SCENE_LIST_GAP) / h * 100.0, below / h * 100.0)
+    } else {
+        format!("bottom:{:.3}%; max-height:{:.3}%;", (h - (y - SCENE_LIST_GAP)) / h * 100.0, above / h * 100.0)
+    }
+}
+
+/// How far under a **+N**'s line its list opens, in drawing units.
+const SCENE_LIST_GAP: f32 = 12.0;
+
+fn more_item_node(__scope: &mut RenderScope, state: BookState, store: AppStore, s: (String, String, String), last: bool) -> NodeHandle {
+    let (id, title, tip) = s;
+    let open = move || {
+        state.timeline_more.set(None);
+        super::super::scene_nav::open_from_timeline(state, store, &id, How::pressed());
+    };
+    let aria = format!("Open scene: {tip}");
+    let item = rsx! {
+        button {
+            class: "tl-more-item",
+            aria-label: {aria.clone()},
+            title: {tip.clone()},
+            onclick: open,
+            // The keyboard stays in the list: on from its last scene to its first control.
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if last && e.key == "Tab" && !e.shift {
+                    return super::super::scene_nav::focus_in_timeline(".tl-more-list .tl-more-x");
+                }
+                false
+            },
+            {title.clone()}
+        }
+    };
+    if last {
+        item.set_attribute("data-last", "");
+    }
+    item
+}
+
+/// A manuscript row's band: opens the manuscript view.
+fn ms_hit_node(__scope: &mut RenderScope, state: BookState, store: AppStore, r: tl::MsRow, height: f32) -> NodeHandle {
+    let h = height.max(1.0);
+    let (x0, x1) = r.band.unwrap_or((tl::plot_x0(), tl::plot_x0()));
+    let style = format!(
+        "left:{:.3}%; top:{:.3}%; width:{:.3}%; height:{:.3}%;",
+        x0 / tl::W * 100.0,
+        (r.y - 8.0) / h * 100.0,
+        (x1 - x0) / tl::W * 100.0,
+        (r.y_last - r.y + 16.0) / h * 100.0,
+    );
+    let root = r.id.clone().unwrap_or_default();
+    let (a, b) = (root.clone(), root.clone());
+    let aria = format!("Open the manuscript {}", r.title);
+    rsx! {
+        div {
+            class: "tl-hit tl-hit-ms",
+            data-id: {root.clone()},
+            role: "button",
+            tabindex: "0",
+            aria-label: {aria.clone()},
+            title: {r.title.clone()},
+            style: {style.clone()},
+            onclick: move || super::super::binder::open_row(state, store, &a, crate::binder_model::Opens::Manuscript, How::pressed()),
+            onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                if e.key == "Enter" || e.is_space() {
+                    super::super::binder::open_row(state, store, &b, crate::binder_model::Opens::Manuscript, How::keyed(e));
+                    return true;
+                }
+                false
+            },
         }
     }
 }
@@ -689,13 +1218,109 @@ fn handle_node(__scope: &mut RenderScope, state: BookState, b: tl::Bar, height: 
     }
 }
 
+/// Every bar with the drawing's height, from one layout (a handle is placed in
+/// percentages of it): not a layout per bar.
+fn bars_with_height(state: BookState, store: AppStore) -> Vec<(tl::Bar, f32)> {
+    let l = current(state, store);
+    let h = l.height;
+    l.bars.into_iter().map(|b| (b, h)).collect()
+}
+
+/// The drawing's words as HTML, for the desktop build (see `timeline_paint`): one
+/// layout per run, each word with the drawing's height. Hidden from assistive tech:
+/// the click targets over the drawing already carry every name.
+///
+/// Sized like the SVG's own `<text>`, which scales with the drawing: the layer's
+/// `font-size` is the words' 11 user units times the canvas's width over the
+/// viewBox's, measured after layout whenever the window is resized or the pane
+/// changes ([`track_scale`]), and every word's size is in `em` of it.
+fn words_layer(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let scale = Signal::new(1.0f32);
+    let layer = rsx! {
+        div {
+            class: "tl-words",
+            aria-hidden: "true",
+            style: {move || format!("font-size:{:.2}px;", paint::WORD_UNITS * scale.get())},
+            for w in words(state, store) {
+                div { key: {format!("{:?}", w)}, style: "display: contents;",
+                    {word_node(__scope, state, w.0.clone(), w.1)}
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    track_scale(layer.clone(), state, scale);
+    #[cfg(target_arch = "wasm32")]
+    let _ = scale;
+    layer
+}
+
+fn words(state: BookState, store: AppStore) -> Vec<(paint::Text, f32)> {
+    let l = current(state, store);
+    paint::texts(&l).into_iter().map(|t| (t, l.height)).collect()
+}
+
+/// Keep `scale` at the canvas's width over the viewBox's. The words layer covers the
+/// canvas exactly, so its width is the canvas's. Layout is not synchronous on the
+/// desktop, so the width is read on a short timer once nothing is pending; a pane
+/// that is hidden (width 0) is measured again when the pane changes.
+#[cfg(not(target_arch = "wasm32"))]
+fn track_scale(layer: NodeHandle, state: BookState, scale: Signal<f32>) {
+    let _ = rinch_core::Effect::new(move || {
+        let _ = rinch::window::window_size();
+        let _ = state.here().view.get();
+        measure_scale(layer.clone(), scale, 0);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn measure_scale(layer: NodeHandle, scale: Signal<f32>, attempt: u32) {
+    // About a second of frames, then wait for the next resize or pane change.
+    const MAX_WAITS: u32 = 60;
+    rinch_core::set_timeout(if attempt == 0 { 0 } else { 16 }, move || {
+        let Some(now) = scale.try_get() else { return }; // the pane is gone
+        let w = layer.client_width() as f32;
+        if layer.layout_pending() || w <= 1.0 {
+            if attempt < MAX_WAITS {
+                measure_scale(layer, scale, attempt + 1);
+            }
+            return;
+        }
+        let s = w / tl::W;
+        if (s - now).abs() > 0.002 {
+            scale.set(s);
+        }
+    });
+}
+
+/// One of the drawing's words, laid over it as HTML (native only; see `timeline_paint`).
+fn word_node(__scope: &mut RenderScope, state: BookState, t: paint::Text, height: f32) -> NodeHandle {
+    let style = t.style(height);
+    let class = t.class.clone();
+    let text = t.text.clone();
+    let (lit_id, who) = (t.lit_id.clone(), t.who.clone());
+    rsx! {
+        div {
+            class: {format!(
+                "tl-word {}{}",
+                class,
+                if lit_id.as_deref().is_some_and(|id| lit(state, id, &who)) { " is-on" } else { "" },
+            )},
+            style: {style.clone()},
+            {text.clone()}
+        }
+    }
+}
+
 fn dot_node(__scope: &mut RenderScope, state: BookState, cx: f32, d: tl::Dot) -> NodeHandle {
     let lane_a = d.lane.clone();
     let lane_b = d.lane.clone();
+    let lane_c = d.lane.clone();
     let y = d.y;
     rsx! {
         circle {
             class: {if lit(state, &lane_a, &[]) { "tl-dot is-on" } else { "tl-dot" }},
+            fill: {paint::dot(lit_paint(state, &lane_c, &[])).fill},
             cx: {n(cx)}, cy: {n(y)},
             r: {if lit(state, &lane_b, &[]) { "5" } else { "3.5" }},
         }
@@ -770,11 +1395,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         timeline_drop,
         timeline_ribbon,
         timeline_lanes,
+        timeline_unread,
         ribbon_dragging,
         ribbon_over,
         ribbon_refusal,
         ..
     } = state;
+    let memos = layout_memo(state, store);
+    LAYOUT.with(|l| l.set(Some(memos)));
 
     // The drop overlay covers exactly the plot, in the drawing's own proportions.
     let overlay_style = format!(
@@ -808,6 +1436,25 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         aria-pressed: {move || timeline_lanes.get().to_string()},
                         onclick: move || toggle_zone(timeline_lanes, timeline_ribbon),
                         "lanes"
+                    }
+                }
+                if has_scenes(state, store) {
+                    div {
+                        class: {move || if timeline_unread.get() { "tl-zone is-on" } else { "tl-zone" }},
+                        id: "tl-unread",
+                        role: "button",
+                        tabindex: "0",
+                        aria-pressed: {move || timeline_unread.get().to_string()},
+                        title: "Show excluded and cut scenes in the Manuscripts zone",
+                        onclick: move || toggle_unread(state),
+                        onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                            if e.key == "Enter" || e.is_space() {
+                                toggle_unread(state);
+                                return true;
+                            }
+                            false
+                        },
+                        "excluded & cut"
                     }
                 }
                 div {
@@ -853,25 +1500,59 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         }
                         line {
                             class: "tl-axis",
+                            stroke: {paint::AXIS.stroke}, stroke-width: {paint::AXIS.width},
                             x1: {n(tl::plot_x0())}, y1: "24", x2: {n(tl::plot_x1())}, y2: "24",
                         }
 
                         // ── Zone 2: the lanes ──
-                        if current(state, store).ribbon_y.is_some() && current(state, store).lanes_on {
+                        if current(state, store).lanes_rule_y.is_some() {
                             g { class: "tl-zone-rule",
                                 line {
+                                    stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
                                     x1: {n(tl::plot_x0() - 6.0)},
-                                    y1: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 4.0)},
+                                    y1: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0))},
                                     x2: {n(tl::plot_x1())},
-                                    y2: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 4.0)},
+                                    y2: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0))},
                                 }
                                 text {
                                     class: "tl-zone-name",
                                     x: {n(tl::plot_x0() - 10.0)},
-                                    y: {move || n(current(state, store).ribbon_y.map_or(0.0, |r| r.1) + 1.0)},
+                                    y: {move || n(current(state, store).lanes_rule_y.unwrap_or(0.0) - 3.0)},
                                     text-anchor: "end",
                                     "who"
                                 }
+                            }
+                        }
+                        // ── The Manuscripts zone (P8c), between the ribbon and the lanes ──
+                        if current(state, store).ms_zone.is_some() {
+                            g { class: "tl-zone-rule tl-ms-zone",
+                                line {
+                                    stroke: {paint::ZONE_RULE.stroke}, stroke-dasharray: {paint::ZONE_RULE.dash},
+                                    x1: {n(tl::plot_x0() - 6.0)},
+                                    y1: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0))},
+                                    x2: {n(tl::plot_x1())},
+                                    y2: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0))},
+                                }
+                                text {
+                                    class: "tl-zone-name",
+                                    x: {n(tl::plot_x0() - 10.0)},
+                                    y: {move || n(current(state, store).ms_zone.map_or(0.0, |z| z.0) + 11.0)},
+                                    text-anchor: "end",
+                                    "manuscripts"
+                                }
+                            }
+                        }
+                        g { class: "tl-ms-rows",
+                            for r in current(state, store).ms_rows {
+                                g { key: {format!("{:?}", r)}, {ms_row_node(__scope, r.clone())} }
+                            }
+                        }
+                        g { class: "tl-scenes",
+                            for t in current(state, store).scene_ticks {
+                                g { key: {tick_key(&t)}, {scene_node(__scope, state, t.clone())} }
+                            }
+                            for m in current(state, store).scene_more {
+                                g { key: {format!("{m:?}")}, {more_node(__scope, m.clone())} }
                             }
                         }
                         // Event bands over the lanes, behind everything that follows.
@@ -936,6 +1617,12 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
 
                     }
 
+                    // The drawing's words, as HTML, where the SVG's `<text>` is not drawn
+                    // (the desktop build: see `timeline_paint`). Under the click targets.
+                    if paint::NATIVE {
+                        {words_layer(__scope, state, store)}
+                    }
+
                     div { class: "tl-hits",
                         // The empty ribbon: dropping a bar here takes it out of whatever
                         // it is in. Beneath the bars' own targets, and armed only while a
@@ -979,10 +1666,31 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                                 {bar_hit_node(__scope, state, store, hit.clone())}
                             }
                         }
-                        for b in current(state, store).bars {
-                            div { key: {format!("{}|{:?}|{}", bar_key(&b), current(state, store).height, "h")}, style: "display: contents;",
-                                {handle_node(__scope, state, b.clone(), current(state, store).height)}
+                        for bh in bars_with_height(state, store) {
+                            div { key: {format!("{}|{:?}|{}", bar_key(&bh.0), bh.1, "h")}, style: "display: contents;",
+                                {handle_node(__scope, state, bh.0.clone(), bh.1)}
                             }
+                        }
+                        // A band under its ticks, so a tick is always the one pressed.
+                        // Only the first manuscript's opens, until P9 (`MsRow::opens`).
+                        for r in current(state, store).ms_rows.into_iter().filter(|r| r.opens) {
+                            div { key: {format!("{:?}|{:?}", r, height(state, store))}, style: "display: contents;",
+                                {ms_hit_node(__scope, state, store, r.clone(), height(state, store))}
+                            }
+                        }
+                        for t in current(state, store).scene_ticks {
+                            div { key: {format!("{}|{:?}", tick_key(&t), height(state, store))}, style: "display: contents;",
+                                {scene_hit_node(__scope, state, store, t.clone(), height(state, store))}
+                            }
+                        }
+                        for m in current(state, store).scene_more {
+                            div { key: {format!("{m:?}|{:?}", height(state, store))}, style: "display: contents;",
+                                {more_hit_node(__scope, state, store, m.clone(), height(state, store))}
+                            }
+                        }
+                        // The open "+N"'s list, over everything else in the drawing.
+                        if let Some((m, h)) = more_list(state, store) {
+                            {more_list_node(__scope, state, store, m, h)}
                         }
                     }
 

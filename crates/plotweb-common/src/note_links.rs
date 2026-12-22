@@ -159,6 +159,26 @@ impl NoteLinks {
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty() && self.mentions.is_empty() && self.refs.is_empty()
     }
+
+    /// This index, derived from a body, with every `@` or `$` edge it leaves unresolved
+    /// taken from `stored` (the index a writer gave the same note) where that resolves
+    /// the same token, written the same way: that writer knew a note or chapter this
+    /// copy does not have yet (made on a device whose structure has not arrived), and
+    /// the derivation would undo what it resolved. Every other edge is the derived one,
+    /// so one such edge never holds back the rest of the note's index. Used by the
+    /// server's re-derivation (`plotweb_crdt::project::native::reindex_body`).
+    pub fn keeping_resolved(mut self, stored: &NoteLinks) -> NoteLinks {
+        fn keep(derived: &mut [NoteLink], stored: &[NoteLink]) {
+            for link in derived.iter_mut().filter(|l| l.id.is_none()) {
+                if let Some(resolved) = stored.iter().find(|s| s.id.is_some() && s.text == link.text) {
+                    *link = resolved.clone();
+                }
+            }
+        }
+        keep(&mut self.mentions, &stored.mentions);
+        keep(&mut self.refs, &stored.refs);
+        self
+    }
 }
 
 /// Titles a sigil token can resolve against, folded once so lookups are cheap.
@@ -437,6 +457,38 @@ fn scan_sigils(text: &str, index: &LinkIndex) -> NoteLinks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_derived_index_keeps_only_the_stored_edges_it_cannot_resolve() {
+        let link = |text: &str, id: Option<&str>| NoteLink {
+            text: text.into(),
+            target: if id.is_some() { LinkTarget::Chapter } else { LinkTarget::Note },
+            id: id.map(str::to_string),
+        };
+        let stored = NoteLinks {
+            mentions: vec![link("Ghost", Some("c9")), link("Old", Some("c1"))],
+            refs: vec![link("Ghost", None)],
+            ..Default::default()
+        };
+        // The text now says @Ghost (unresolved here), @Castle (new), $Ghost and #war.
+        let derived = NoteLinks {
+            tags: vec!["war".into()],
+            mentions: vec![link("Ghost", None), link("Castle", None)],
+            refs: vec![link("Ghost", None)],
+        };
+        let kept = derived.clone().keeping_resolved(&stored);
+        // Ghost keeps the id a writer resolved; the rest is the derived index: Castle is
+        // added, Old (no longer in the text) goes, the tag is written.
+        assert_eq!(kept.mentions, vec![link("Ghost", Some("c9")), link("Castle", None)]);
+        assert_eq!(kept.tags, vec!["war".to_string()]);
+        // A `$` edge is not an `@` edge: the stored `$Ghost` resolves nothing.
+        assert_eq!(kept.refs, vec![link("Ghost", None)]);
+        // Resolved here: the derived id wins, whatever was stored.
+        let here = NoteLinks { mentions: vec![link("Ghost", Some("c2"))], ..Default::default() };
+        assert_eq!(here.clone().keeping_resolved(&stored), here);
+        // Nothing stored: the derived index as it is.
+        assert_eq!(derived.clone().keeping_resolved(&NoteLinks::default()), derived);
+    }
 
     fn texts(edges: &[NoteLink]) -> Vec<String> {
         edges.iter().map(|e| e.text.clone()).collect()

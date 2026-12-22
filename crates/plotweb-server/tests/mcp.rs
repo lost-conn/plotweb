@@ -22,6 +22,8 @@ const EXPECTED_TOOLS: &[&str] = &[
     "list_books",
     "list_feedback",
     "list_notes",
+    "list_projects",
+    "manuscript_outline",
     "manuscript_stats",
     "read_chapter",
     "read_note",
@@ -35,6 +37,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "list_books",
     "list_feedback",
     "list_notes",
+    "list_projects",
+    "manuscript_outline",
     "manuscript_stats",
     "read_chapter",
     "read_note",
@@ -526,12 +530,17 @@ async fn a_review_comment_needs_a_real_quote_and_reaches_the_author() {
     let (book, ch) = book_with_prose(&mut app, "Reviewed").await;
     let token = mint(&mut app, "Claude Code", Value::Null).await;
 
-    // Author's rail listens on the author channel; readers on the book's.
+    // Author's rail listens on the author channel and the book's; readers on their
+    // manuscript's (P9a), here the book's one.
     let mut author_rx = app
         .state()
         .broadcaster
         .subscribe(&plotweb_server::ws::author_channel(&book));
     let mut shared_rx = app.state().broadcaster.subscribe(&book);
+    let mut readers_rx = app
+        .state()
+        .broadcaster
+        .subscribe(&plotweb_server::ws::reader_channel(&book, &book));
 
     // Made up: refused, nothing stored.
     let msg = call_err(
@@ -579,7 +588,8 @@ async fn a_review_comment_needs_a_real_quote_and_reaches_the_author() {
     let msg: Value = serde_json::from_str(&author_rx.try_recv().expect("author told")).unwrap();
     assert_eq!(msg["type"], "NewFeedback");
     assert_eq!(msg["source"], "agent");
-    assert!(shared_rx.try_recv().is_err(), "readers' channel must not hear it");
+    assert!(shared_rx.try_recv().is_err(), "the book's shared channel must not hear it");
+    assert!(readers_rx.try_recv().is_err(), "readers' channel must not hear it");
 
     // A quote spanning two paragraphs anchors to where it starts, as the rail does.
     let r = call_ok(
@@ -1304,4 +1314,395 @@ async fn the_agent_writes_nothing_when_the_tree_cannot_be_read() {
     let err = call_err(&mut app, &token, "create_note", json!({ "book_id": book, "title": "Tides" })).await;
     assert!(err.contains("could not be read"), "{err}");
     call_err(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": ideas, "title": "Renamed" })).await;
+}
+
+// ── Phase P, P8a: scene cards are read only to the agent ────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_scene_cards_and_where_a_note_appears_but_writes_no_card() {
+    use plotweb_common::tree::{agent_may, AgentEdit, AgentRefusal};
+    use plotweb_crdt::project::binder::{self, NewNode};
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, ideas) = tree_book(&mut app, false).await;
+    let ines = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "Ines Varga" })).await.id();
+    let flats = app.post(&format!("/api/books/{book}/notes"), &json!({ "title": "The Salt Flats" })).await.id();
+    let token = mint(&mut app, "agent", Value::Null).await;
+    // The chapter holds a scene and an excluded scene; a third scene is cut to the notes.
+    common::edit_project(&app, &book, |p| {
+        let set = |p: &mut plotweb_crdt::project::Project, id: &str, patch: CardPatch| {
+            native::apply(p, |p| card::set(p, id, patch)).unwrap();
+        };
+        native::apply(p, |p| binder::create(p, "s1", "Dawn", &ch, 0, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::create(p, "s2", "Alternate", &ch, 1, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::set_excluded(p, "s2", true)).unwrap();
+        native::apply(p, |p| binder::create(p, "s3", "Cut", &ch, 2, NewNode::Section)).unwrap();
+        native::apply(p, |p| binder::cut_to_notes(p, "s3").map(|_| ())).unwrap();
+        set(p, &ch, CardPatch {
+            pov: Some(Some(ines.clone())),
+            setting: Some(Some(flats.clone())),
+            status: Some(Some("revised".into())),
+            synopsis: Some(Some("Ines recounts the marker stones.".into())),
+            span: Some(Some(plotweb_common::TimeSpan::at(plotweb_common::TimePoint::base_unit(14)))),
+            ..CardPatch::default()
+        });
+        set(p, "s1", CardPatch { cast_add: vec![ines.clone()], status: Some(Some("draft".into())), ..CardPatch::default() });
+        set(p, "s2", CardPatch { pov: Some(Some(ines.clone())), ..CardPatch::default() });
+        set(p, "s3", CardPatch { pov: Some(Some(ines.clone())), ..CardPatch::default() });
+    });
+    common::write_body(&app, &book, "node:s1", &doc_json(&["Dawn on the flats."]));
+
+    // book_outline: each section with a filled-in card carries it, only its set fields.
+    let outline = call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+    let chapters = outline["chapters"].as_array().unwrap();
+    let ids: Vec<&str> = chapters.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [ch.as_str(), "s1"], "{outline}");
+    let card = &chapters[0]["card"];
+    assert_eq!(card["status"], "revised", "{card}");
+    assert_eq!(card["pov"], json!({ "id": ines, "title": "Ines Varga" }));
+    assert_eq!(card["setting"], json!({ "id": flats, "title": "The Salt Flats" }));
+    assert_eq!(card["synopsis"], "Ines recounts the marker stones.");
+    assert_eq!(card["when"]["span"]["start"]["tick"], json!(plotweb_common::TimePoint::base_unit(14).tick));
+    assert!(card["when"]["text"].as_str().is_some_and(|t| t.contains("14")), "{card}");
+    assert!(card.get("cast").is_none(), "only the fields set: {card}");
+    assert_eq!(chapters[1]["card"], json!({ "status": "draft", "status_label": "draft", "cast": [{ "id": ines, "title": "Ines Varga" }] }));
+
+    // read_chapter: the same card beside the title.
+    let r = call(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": ch })).await;
+    let meta: Value = serde_json::from_str(&texts(&r)[0]).unwrap();
+    assert_eq!(meta["card"], *card);
+
+    // read_note and list_notes: where the note appears, in reading order, then cut.
+    let r = call(&mut app, &token, "read_note", json!({ "book_id": book, "note_id": ines })).await;
+    let note: Value = serde_json::from_str(&texts(&r)[0]).unwrap();
+    let appears = &note["appears_in"];
+    assert_eq!((appears["scenes"].clone(), appears["pov_in"].clone()), (json!(2), json!(1)), "{appears}");
+    let entries: Vec<(String, String, bool, bool)> = appears["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap().to_string(),
+                e["as"].as_str().unwrap().to_string(),
+                e["excluded"] == json!(true),
+                e["cut"] == json!(true),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (ch.clone(), "pov".to_string(), false, false),
+            ("s1".to_string(), "with".to_string(), false, false),
+            ("s2".to_string(), "pov".to_string(), true, false),
+            ("s3".to_string(), "pov".to_string(), false, true),
+        ]
+    );
+    let listed = call_ok(&mut app, &token, "list_notes", json!({ "book_id": book })).await;
+    let of = |id: &str| listed["notes"].as_array().unwrap().iter().find(|n| n["id"] == json!(id)).unwrap().clone();
+    assert_eq!(of(&ines)["appears_in"], *appears);
+    assert!(of(&ideas).get("appears_in").is_none(), "a note no card names has none");
+
+    // manuscript_stats: scenes per status, in the list's order, then no status.
+    let stats = call_ok(&mut app, &token, "manuscript_stats", json!({ "book_id": book })).await;
+    let by: Vec<(Value, u64)> = stats["scenes_by_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["status"].clone(), r["scenes"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(by, [(json!("idea"), 0), (json!("draft"), 1), (json!("revised"), 1), (Value::Null, 0)], "{stats}");
+
+    // No writes: a scene's time, colour or facets, even where `update_note` reaches it
+    // (an excluded or cut scene is not included), and the rule itself.
+    let cards_before = |app: &TestApp| -> Vec<plotweb_common::tree::NodeRecord> {
+        let t = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+        [ch.as_str(), "s1", "s2", "s3"].iter().map(|id| t.record(id).unwrap().clone()).collect()
+    };
+    let before = cards_before(&app);
+    for scene in ["s2", "s3"] {
+        for args in [
+            json!({ "book_id": book, "note_id": scene, "facets": { "span": { "start": { "tick": 1, "precision": 0 } } } }),
+            json!({ "book_id": book, "note_id": scene, "facets": { "relative": null } }),
+            json!({ "book_id": book, "note_id": scene, "color": "teal" }),
+            json!({ "book_id": book, "note_id": scene, "pinned": true }),
+        ] {
+            let err = call_err(&mut app, &token, "update_note", args.clone()).await;
+            assert!(err.contains("author's plan"), "{args}: {err}");
+        }
+    }
+    assert_eq!(cards_before(&app), before, "nothing of a scene was written");
+    let tree = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap().0.tree();
+    for scene in [ch.as_str(), "s1", "s2", "s3"] {
+        assert_eq!(agent_may(&tree, AgentEdit::SetCard { node: scene }), Err(AgentRefusal::Card(scene.into())));
+        assert_eq!(agent_may(&tree, AgentEdit::SetFacets { node: scene }), Err(AgentRefusal::Card(scene.into())));
+    }
+    // A note's facets stay the agent's to organise.
+    call_ok(&mut app, &token, "update_note", json!({ "book_id": book, "note_id": ines, "facets": { "is_entity": true } })).await;
+}
+
+// ── Phase P, P9a: several manuscripts ───────────────────────────────────────
+
+/// [`tree_book`] (flat) plus a second manuscript, "Tidewater" (`ms2`): chapters "Low
+/// water" (`t1`, with prose about the tide) and "Flood" (`t2`, a nested scene `ts` under
+/// it). Returns (book, the primary's chapter, the note).
+async fn salt_road(app: &mut TestApp) -> (String, String, String) {
+    use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey};
+    let (book, ch, note) = tree_book(app, false).await;
+    common::edit_project(app, &book, |p| {
+        let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+        p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&PosKey::first())).unwrap();
+        for (id, title, parent, body) in [
+            ("t1", "Low water", "ms2", "chapter:t1"),
+            ("t2", "Flood", "ms2", "chapter:t2"),
+            ("ts", "Spring tide", "t2", "node:ts"),
+        ] {
+            let mut r = NodeRecord::new(NodeId::new(id), Kind::Node);
+            r.title = title.into();
+            r.body = Some(body.into());
+            p.create_at(r, &NodeId::new(parent), usize::MAX).unwrap();
+        }
+    });
+    common::write_body(app, &book, "chapter:t1", &doc_json(&["The tide went out into the fog."]));
+    common::write_body(app, &book, "chapter:t2", &doc_json(&["Water everywhere."]));
+    common::write_body(app, &book, "node:ts", &doc_json(&["A spring tide in the fog."]));
+    (book, ch, note)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_lists_projects_with_every_manuscript_and_outlines_each() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, _) = salt_road(&mut app).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+
+    let r = call_ok(&mut app, &token, "list_projects", json!({})).await;
+    assert_eq!(
+        r,
+        json!({ "projects": [{
+            "id": book,
+            "title": "Tree",
+            "note_count": 1,
+            "manuscripts": [
+                { "id": book, "title": "Tree", "word_count": 18, "section_count": 1 },
+                { "id": "ms2", "title": "Tidewater", "word_count": 15, "section_count": 3 },
+            ],
+        }] }),
+    );
+
+    let primary = call_ok(&mut app, &token, "manuscript_outline", json!({ "book_id": book })).await;
+    assert_eq!(primary["manuscript"], json!({ "id": book, "title": "Tree" }));
+    let ids = |o: &Value| -> Vec<String> {
+        o["chapters"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ids(&primary), [ch.clone()]);
+    let tide = call_ok(&mut app, &token, "manuscript_outline", json!({ "book_id": book, "manuscript_id": "ms2" })).await;
+    assert_eq!(tide["manuscript"], json!({ "id": "ms2", "title": "Tidewater" }));
+    assert_eq!(ids(&tide), ["t1", "t2", "ts"]);
+    assert_eq!(tide["chapters"][2]["depth"], json!(2));
+    let missing = call_err(&mut app, &token, "manuscript_outline", json!({ "book_id": book, "manuscript_id": "nope" })).await;
+    assert_eq!(missing, "manuscript not found");
+
+    // The older names answer as they always did: the first manuscript only.
+    let outline = call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+    assert_eq!(ids(&outline), [ch.clone()]);
+    let books = call_ok(&mut app, &token, "list_books", json!({})).await;
+    assert_eq!(books, json!({ "books": [{ "id": book, "title": "Tree", "chapter_count": 1 }] }));
+
+    let stats = call_ok(&mut app, &token, "manuscript_stats", json!({ "book_id": book, "manuscript_id": "ms2" })).await;
+    assert_eq!(stats["total_words"], 15, "{stats}");
+    assert_eq!(stats["chapter_count"], 3, "{stats}");
+    let stats = call_ok(&mut app, &token, "manuscript_stats", json!({ "book_id": book })).await;
+    assert_eq!(stats["total_words"], 18, "{stats}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_searches_and_comments_in_a_second_manuscript() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, ch, _) = salt_road(&mut app).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+
+    // Found wherever it lives; named, only there.
+    let r = call(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "ts" })).await;
+    assert!(!is_error(&r), "{r}");
+    assert!(texts(&r)[1].contains("spring tide in the fog"), "{r}");
+    let r = call(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "ts", "manuscript_id": "ms2" })).await;
+    assert!(!is_error(&r), "{r}");
+    let wrong = call_err(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "ts", "manuscript_id": book })).await;
+    assert_eq!(wrong, "chapter not found");
+    let gone = call_err(&mut app, &token, "read_chapter", json!({ "book_id": book, "chapter_id": "ts", "manuscript_id": "nope" })).await;
+    assert_eq!(gone, "manuscript not found");
+
+    // Every manuscript is searched, each hit naming its own.
+    let r = call_ok(&mut app, &token, "search_manuscript", json!({ "book_id": book, "query": "fog" })).await;
+    let hits: Vec<(Value, Value, Value)> = r["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["chapter_id"].clone(), h["manuscript_id"].clone(), h["manuscript_title"].clone()))
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            (json!(ch), json!(book), json!("Tree")),
+            (json!("t1"), json!("ms2"), json!("Tidewater")),
+            (json!("ts"), json!("ms2"), json!("Tidewater")),
+        ],
+        "{r}"
+    );
+    let r = call_ok(&mut app, &token, "search_manuscript", json!({ "book_id": book, "query": "fog", "manuscript_id": "ms2" })).await;
+    assert_eq!(r["total_hits"], 2, "{r}");
+    let r = call_ok(&mut app, &token, "search_manuscript", json!({ "book_id": book, "query": "fog", "manuscript_id": book })).await;
+    assert_eq!(r["total_hits"], 1, "{r}");
+    let missing = call_err(&mut app, &token, "search_manuscript", json!({ "book_id": book, "query": "x", "manuscript_id": "nope" })).await;
+    assert_eq!(missing, "manuscript not found");
+
+    // A review comment on a Tidewater scene reaches the author, under its title.
+    let made = call_ok(
+        &mut app,
+        &token,
+        "add_review_comment",
+        json!({ "book_id": book, "chapter_id": "t1", "quote": "The tide went out", "comment": "Lovely." }),
+    )
+    .await;
+    assert_eq!(made["chapter_id"], json!("t1"));
+    let listed = call_ok(&mut app, &token, "list_feedback", json!({ "book_id": book })).await;
+    assert_eq!(listed["feedback"][0]["chapter_title"], json!("Low water"), "{listed}");
+    let rail = app.get(&format!("/api/books/{book}/feedback")).await;
+    assert!(rail.json.as_array().unwrap().iter().any(|f| f["chapter_id"] == json!("t1")), "{}", rail.json);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_writes_nothing_inside_a_second_manuscript() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, _, ideas) = salt_road(&mut app).await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    let (before, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let before = before.tree();
+
+    for inside in ["ms2", "t1", "t2", "ts"] {
+        let refusals = [
+            ("create_note", json!({ "book_id": book, "title": "Sneaky", "parent_id": inside })),
+            ("update_note", json!({ "book_id": book, "note_id": inside, "title": "Renamed" })),
+            ("update_note", json!({ "book_id": book, "note_id": inside, "parent_id": null })),
+            ("update_note", json!({ "book_id": book, "note_id": ideas, "parent_id": inside })),
+        ];
+        for (tool, args) in refusals {
+            call_err(&mut app, &token, tool, args.clone()).await;
+        }
+    }
+    let (after, _) = plotweb_server::projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let after = after.tree();
+    let shape = |t: &plotweb_common::tree::Tree| -> Vec<(String, String, bool)> {
+        t.subtree("ms2")
+            .into_iter()
+            .map(|n| {
+                let r = t.record(n.as_str()).unwrap();
+                (n.0.clone(), r.title.clone(), r.excluded)
+            })
+            .collect()
+    };
+    assert_eq!(shape(&after), shape(&before), "Tidewater is untouched");
+    assert!(!after.included(&ideas) && after.is_live(&ideas));
+}
+
+/// Every read tool's answer about a one-manuscript book, as the agent gets it naming no
+/// manuscript (`with` = `None`) or naming the primary.
+async fn read_answers(app: &mut TestApp, token: &str, book: &str, ch: &str, with: Option<&str>) -> Vec<Value> {
+    let named = |mut args: Value| {
+        if let Some(m) = with {
+            args["manuscript_id"] = json!(m);
+        }
+        args
+    };
+    let mut out = Vec::new();
+    for (tool, args) in [
+        ("read_chapter", named(json!({ "book_id": book, "chapter_id": ch }))),
+        ("search_manuscript", named(json!({ "book_id": book, "query": "the" }))),
+        ("manuscript_stats", named(json!({ "book_id": book }))),
+        ("add_review_comment", named(json!({ "book_id": book, "chapter_id": ch, "quote": "Nobody came", "comment": "Hm." }))),
+    ] {
+        let mut r = call(app, token, tool, args).await;
+        assert!(!is_error(&r), "{tool}: {r}");
+        if tool == "add_review_comment" {
+            // A new id each time; the rest must match.
+            let mut v: Value = serde_json::from_str(&texts(&r)[0]).unwrap();
+            v.as_object_mut().unwrap().remove("feedback_id");
+            r = v;
+        }
+        out.push(r);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_manuscript_book_answers_as_before_whatever_is_named_and_whatever_is_added() {
+    for nested in [false, true] {
+        let mut app = TestApp::new_frozen().await;
+        let (book, ch, _) = tree_book(&mut app, nested).await;
+        let token = mint(&mut app, "agent", Value::Null).await;
+        let none = read_answers(&mut app, &token, &book, &ch, None).await;
+        let named = read_answers(&mut app, &token, &book, &ch, Some(&book)).await;
+        assert_eq!(none, named, "nested={nested}: the primary named answers as none named");
+        // One manuscript: no hit names a manuscript (the answer is today's).
+        let hits = &none[1];
+        let first: Value = serde_json::from_str(&texts(hits)[0]).unwrap();
+        assert!(first["results"][0].get("manuscript_id").is_none(), "{first}");
+        let outline = call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await;
+        let books = call_ok(&mut app, &token, "list_books", json!({})).await;
+        let ms_outline = call_ok(&mut app, &token, "manuscript_outline", json!({ "book_id": book })).await;
+        assert_eq!(ms_outline["chapters"], outline["chapters"], "nested={nested}");
+
+        // A second manuscript changes nothing the older tools (or none named) answer
+        // about the first, but the search, which now covers it.
+        common::edit_project(&app, &book, |p| {
+            use plotweb_common::tree::{self, Kind, ManuscriptMeta, NodeId, NodeRecord, PosKey};
+            let meta = ManuscriptMeta { levels: vec!["Chapter".into()], ..Default::default() };
+            p.create_manuscript(&NodeId::new("ms2"), "Tidewater", &meta, tree::after(&PosKey::first())).unwrap();
+            let mut r = NodeRecord::new(NodeId::new("t1"), Kind::Node);
+            r.title = "Low water".into();
+            r.body = Some("chapter:t1".into());
+            p.create_at(r, &NodeId::new("ms2"), 0).unwrap();
+        });
+        common::write_body(&app, &book, "chapter:t1", &doc_json(&["Salt and mud."]));
+        assert_eq!(call_ok(&mut app, &token, "book_outline", json!({ "book_id": book })).await, outline);
+        assert_eq!(call_ok(&mut app, &token, "list_books", json!({})).await, books);
+        let after = read_answers(&mut app, &token, &book, &ch, Some(&book)).await;
+        assert_eq!(after, none, "nested={nested}: the first manuscript reads as before");
+        let after = read_answers(&mut app, &token, &book, &ch, None).await;
+        assert_eq!(after[0], none[0], "read_chapter");
+        assert_eq!(after[2], none[2], "manuscript_stats");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_unreadable_project_does_not_sink_the_project_list() {
+    let mut app = TestApp::new_frozen().await;
+    let (book, _, _) = tree_book(&mut app, false).await;
+    let (broken, _) = book_with_prose(&mut app, "Broken").await;
+    app.flag_projects(&format!("{book},{broken}"));
+    app.boot_projects().await;
+    let token = mint(&mut app, "agent", Value::Null).await;
+    let doc = plotweb_server::projects::doc_id(&broken);
+    plotweb_server::sync::store_put(app.crdt_dir(), &format!("{doc}/manifest"), b"{ not a manifest").unwrap();
+    assert!(
+        plotweb_server::manuscript::read_checked(app.state(), &broken).await.is_err(),
+        "its tree cannot be read"
+    );
+
+    let r = call_ok(&mut app, &token, "list_projects", json!({})).await;
+    let projects = r["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{r}");
+    let of = |id: &str| projects.iter().find(|p| p["id"] == json!(id)).unwrap().clone();
+    // Listed as its row says, nothing counted.
+    let b = of(&broken);
+    assert_eq!(b["title"], json!("Broken"), "{b}");
+    assert_eq!(b["manuscripts"], json!([{ "id": broken, "title": "Broken", "word_count": 0, "section_count": 0 }]));
+    // The other one whole, its words from the cached counts.
+    assert_eq!(
+        of(&book)["manuscripts"],
+        json!([{ "id": book, "title": "Tree", "word_count": 18, "section_count": 1 }])
+    );
 }

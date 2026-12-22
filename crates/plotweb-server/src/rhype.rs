@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 
 /// Schema SDL baked into the binary so it always matches the code that queries
 /// it (the same approach as the bundled SQL migrations).
-const SCHEMA_SDL: &str = include_str!("../../../rhypedb/schema.rhype");
+pub(crate) const SCHEMA_SDL: &str = include_str!("../../../rhypedb/schema.rhype");
 
 #[derive(Debug)]
 pub enum RhypeError {
@@ -102,7 +102,13 @@ pub struct RhypeStore {
 impl RhypeStore {
     /// Open (or create) the embedded DB at `data_dir` with the baked-in schema.
     pub fn open(data_dir: impl AsRef<Path>) -> RhypeResult<Self> {
-        let schema = parse_schema(SCHEMA_SDL)
+        Self::open_with(data_dir, SCHEMA_SDL)
+    }
+
+    /// [`Self::open`] with another schema: what an older build opened the store with
+    /// (the schema-evolution tests).
+    pub(crate) fn open_with(data_dir: impl AsRef<Path>, sdl: &str) -> RhypeResult<Self> {
+        let schema = parse_schema(sdl)
             .map_err(|e| RhypeError::Open(format!("schema parse: {e}")))?;
         let db = Database::open(schema, data_dir).map_err(|e| RhypeError::Open(e.to_string()))?;
         Ok(Self { db })
@@ -271,6 +277,124 @@ mod tests {
             .opt_str("pinned_commit", None)
             .opt_int("max_chapter_index", None);
         assert_eq!(f.render(), "{ uuid: \"u-1\" }");
+    }
+
+    /// P9a's `BetaLink.manuscript_id` is additive: a store a pre-P9 build wrote opens
+    /// under the new schema, its links read with no manuscript (the primary), and the
+    /// field can be written and read afterwards.
+    #[tokio::test]
+    async fn a_store_written_before_beta_links_had_a_manuscript_opens_and_reads_as_the_primary() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A pre-P9a build had neither manuscript field (BetaLink's nor Checkpoint's).
+        let old_sdl = SCHEMA_SDL.replace("    manuscript_id: String\n", "");
+        assert_ne!(old_sdl, SCHEMA_SDL, "the field is in the schema");
+        {
+            let old = RhypeStore::open_with(&dir, &old_sdl).expect("open with the old schema");
+            let fields = Fields::new()
+                .str("uuid", "l-1")
+                .str("book_id", "b-1")
+                .str("token", "t-1")
+                .str("reader_name", "Reader")
+                .bool("active", true)
+                .str("created_at", "2026-01-01 00:00:00")
+                .render();
+            old.create(format!("BetaLink.create({fields})")).await.expect("create");
+        }
+        let store = RhypeStore::open(&dir).expect("open with the new schema");
+        let row = store.find_one("BetaLink.filter(.token == \"t-1\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), None);
+        assert_eq!(row.str("reader_name"), Some("Reader"));
+        store
+            .exec(format!(
+                "BetaLink.filter(.uuid == \"l-1\").update({})",
+                Fields::new().str("manuscript_id", "ms-2").render()
+            ))
+            .await
+            .unwrap();
+        let row = store.find_one("BetaLink.filter(.uuid == \"l-1\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), Some("ms-2"));
+        assert_eq!(row.str("token"), Some("t-1"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Rollback is one-way (DEPLOY.md, "Rolling back past a schema change"): a build
+    /// from before P9a (no `BetaLink.manuscript_id`) refuses a store this build has
+    /// opened, rather than drop the field. Pinned so the release note stays true.
+    #[tokio::test]
+    async fn a_build_from_before_beta_links_had_a_manuscript_refuses_a_store_this_one_opened() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9a_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(RhypeStore::open(&dir).expect("open with this schema"));
+        let old_sdl = SCHEMA_SDL.replace("    manuscript_id: String\n", "");
+        let refused = RhypeStore::open_with(&dir, &old_sdl).err().expect("the older schema is refused");
+        assert!(refused.to_string().contains("allow_schema_shrink"), "{refused}");
+        // Refused before anything was written: this build still opens it.
+        drop(RhypeStore::open(&dir).expect("still opens with this schema"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The schema a P9a build opened the store with: `BetaLink.manuscript_id`, but no
+    /// `Checkpoint.manuscript_id`.
+    fn p9a_sdl() -> String {
+        let checkpoint_field = "    snapshot: String\n    manuscript_id: String\n";
+        assert!(SCHEMA_SDL.contains(checkpoint_field), "the field is in the schema");
+        let sdl = SCHEMA_SDL.replace(checkpoint_field, "    snapshot: String\n");
+        assert!(sdl.contains("manuscript_id: String"), "BetaLink keeps its own");
+        sdl
+    }
+
+    /// P9b's `Checkpoint.manuscript_id` is additive: checkpoints a P9a build recorded
+    /// read with no manuscript (the stored primary's), and the field is written and
+    /// read afterwards.
+    #[tokio::test]
+    async fn checkpoints_recorded_before_they_had_a_manuscript_open_and_read_as_the_primary() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let old = RhypeStore::open_with(&dir, &p9a_sdl()).expect("open with the P9a schema");
+            let fields = Fields::new()
+                .str("uuid", "c-1")
+                .str("book_id", "b-1")
+                .str("at", "2026-01-01 00:00:00")
+                .str("label", "Edited")
+                .str("kind", "edit")
+                .str("snapshot", "s-1")
+                .render();
+            old.create(format!("Checkpoint.create({fields})")).await.expect("create");
+        }
+        let store = RhypeStore::open(&dir).expect("open with the new schema");
+        let row = store.find_one("Checkpoint.filter(.uuid == \"c-1\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), None);
+        assert_eq!(row.str("snapshot"), Some("s-1"));
+        let fields = Fields::new()
+            .str("uuid", "c-2")
+            .str("book_id", "b-1")
+            .str("at", "2026-01-01 00:00:01")
+            .str("label", "Edited")
+            .str("kind", "edit")
+            .str("snapshot", "s-2")
+            .str("manuscript_id", "ms-2")
+            .render();
+        store.create(format!("Checkpoint.create({fields})")).await.expect("create");
+        let row = store.find_one("Checkpoint.filter(.uuid == \"c-2\").limit(1)").await.unwrap().unwrap();
+        assert_eq!(row.str("manuscript_id"), Some("ms-2"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// And rollback past P9b is one-way too: a P9a build refuses a store this build
+    /// opened (DEPLOY.md, "Rolling back past a schema change").
+    #[tokio::test]
+    async fn a_build_from_before_checkpoints_had_a_manuscript_refuses_a_store_this_one_opened() {
+        let dir = std::env::temp_dir().join(format!("pw_rhype_p9b_back_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(RhypeStore::open(&dir).expect("open with this schema"));
+        let refused = RhypeStore::open_with(&dir, &p9a_sdl()).err().expect("the P9a schema is refused");
+        assert!(refused.to_string().contains("allow_schema_shrink"), "{refused}");
+        drop(RhypeStore::open(&dir).expect("still opens with this schema"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn user_create(uuid: &str, username: &str, email: &str) -> String {

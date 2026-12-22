@@ -63,29 +63,41 @@ async fn fetch(app: &mut TestApp, book: &str) -> Project {
 }
 
 /// Sync `device` with the server until done or refused: the last status and reply.
+///
+/// As the real client does (`plotweb-web/src/sync.rs`, `round`): an exchange of at most
+/// [`MAX_ROUNDS`] rounds with one sync state, and one that does not settle is started
+/// again with a fresh state. The server is stateless, so a change its Bloom filter
+/// wrongly claims to have (a false positive: about 1 exchange in 100, by the random change
+/// hashes) is held back by the client's state as already sent, while the server, which
+/// cannot apply its descendants without it, never keeps them: that exchange never
+/// settles, and the next one, starting fresh, sends them.
 async fn push(app: &mut TestApp, book: &str, device: &mut Project) -> (StatusCode, Vec<u8>) {
+    const MAX_ROUNDS: usize = 12;
+    const EXCHANGES: usize = 5;
     let uri = format!("/api/books/{book}/sync/{}", projects::doc_id(book));
-    let mut state = SyncState::new();
-    let mut last = (StatusCode::OK, Vec::new());
-    for _ in 0..20 {
-        let Some(msg) = device.doc_mut().sync().generate_sync_message(&mut state) else {
-            return last;
-        };
-        let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
-        if status != StatusCode::OK {
-            return (status, reply);
+    for exchange in 0..EXCHANGES {
+        if exchange > 0 {
+            eprintln!("push: exchange {exchange} did not settle; starting again with a fresh sync state");
         }
-        if reply.is_empty() {
-            return (status, reply);
+        let mut state = SyncState::new();
+        let mut last = (StatusCode::OK, Vec::new());
+        for _ in 0..MAX_ROUNDS {
+            let Some(msg) = device.doc_mut().sync().generate_sync_message(&mut state) else {
+                return last;
+            };
+            let (status, reply) = app.post_bytes(&uri, &msg.encode()).await;
+            if status != StatusCode::OK || reply.is_empty() {
+                return (status, reply);
+            }
+            device
+                .doc_mut()
+                .sync()
+                .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
+                .unwrap();
+            last = (status, reply);
         }
-        device
-            .doc_mut()
-            .sync()
-            .receive_sync_message(&mut state, SyncMessage::decode(&reply).unwrap())
-            .unwrap();
-        last = (status, reply);
     }
-    panic!("sync did not converge");
+    panic!("sync did not converge in {EXCHANGES} exchanges");
 }
 
 /// Push `edit` made on a fresh copy and assert it is refused whole.
@@ -405,4 +417,88 @@ async fn a_project_that_cannot_be_checked_is_a_500_never_a_404() {
     app.flag_projects(&book);
     let (status, _) = app.get_bytes(&format!("/api/books/{book}/sync/{}", projects::doc_id(&book))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "a read error, retryable");
+}
+
+/// Phase P, P8a: a scene card reaches the server by sync (no REST route writes one), and
+/// `check_push` refuses one naming no node or holding a value of the wrong shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scene_card_is_synced_and_a_bad_one_is_refused() {
+    use plotweb_crdt::project::card::{self, CardPatch};
+    use plotweb_crdt::project::native;
+
+    let (mut app, book, chapters, note) = project_book().await;
+    let mut device = fetch(&mut app, &book).await;
+    let patch = CardPatch {
+        pov: Some(Some(note.clone())),
+        cast_add: vec![note.clone()],
+        status: Some(Some("draft".into())),
+        synopsis: Some(Some("Two lines of plan.".into())),
+        ..CardPatch::default()
+    };
+    native::apply(&mut device, |p| card::set(p, &chapters[0], patch)).unwrap();
+    let (status, reply) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    let stored = project.tree().record(&chapters[0]).unwrap().card.clone();
+    assert_eq!(stored.pov.as_ref().map(|n| n.as_str()), Some(note.as_str()));
+    assert_eq!(stored.synopsis.as_deref(), Some("Two lines of plan."));
+    // The book is as flat as it was: a card is not structure.
+    plotweb_crdt::project::check_legacy(&project).expect("still flat");
+
+    let one = chapters[0].clone();
+    assert_refused(&mut app, &book, "a POV naming no node", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "pov", "nobody").unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "a cast member that is not a node", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "cast:nobody", 1u64).unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "a cast order that is not an integer", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, format!("cast:{note}").as_str(), "first").unwrap();
+    })
+    .await;
+    assert_refused(&mut app, &book, "an over-long synopsis", |p| {
+        let obj = node_obj(p, &one);
+        p.doc_mut().put(&obj, "synopsis", "x".repeat(2_001)).unwrap();
+    })
+    .await;
+}
+
+/// P9d: a manuscript made on a device (`binder::create_manuscript`) is accepted, and so
+/// are deleting it and restoring it; a manuscript root pushed without a readable level
+/// stack is refused whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manuscript_made_on_a_device_needs_a_level_stack() {
+    use plotweb_common::tree::ManuscriptMeta;
+    use plotweb_crdt::project::binder;
+    let (mut app, book, _, _) = project_book().await;
+    let current = format!("schema={}; version=test; platform=test; device=test-device", plotweb_common::client::CLIENT_SCHEMA);
+    app.set_client(Some(&current));
+    let mut device = fetch(&mut app, &book).await;
+    let meta = ManuscriptMeta { levels: vec!["Chapter".into(), "Scene".into()], ..Default::default() };
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::create_manuscript(p, "tide", "Tidewater", &meta)).unwrap();
+    plotweb_crdt::project::native::apply(&mut device, |p| {
+        binder::create(p, "low", "Low water", "tide", 0, binder::NewNode::Section).map(|_| ())
+    })
+    .unwrap();
+    let (status, reply) = push(&mut app, &book, &mut device).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply));
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert_eq!(project.tree().manuscripts().len(), 2);
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::delete(p, "tide")).unwrap();
+    assert_eq!(push(&mut app, &book, &mut device).await.0, StatusCode::OK);
+    plotweb_crdt::project::native::apply(&mut device, |p| binder::restore(p, "tide").map(|_| ())).unwrap();
+    assert_eq!(push(&mut app, &book, &mut device).await.0, StatusCode::OK);
+    let (project, _) = projects::load_blocking(app.crdt_dir(), &book).unwrap().unwrap();
+    assert!(project.tree().is_live("low"));
+
+    assert_refused(&mut app, &book, "a manuscript with no level stack", |p| {
+        let pos = tree::after(&PosKey::first());
+        p.create_manuscript(&NodeId::new("bare"), "Bare", &ManuscriptMeta::default(), pos).unwrap();
+    })
+    .await;
 }

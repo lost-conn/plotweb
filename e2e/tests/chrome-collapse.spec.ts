@@ -2,6 +2,7 @@ import { test, expect, Page } from "@playwright/test";
 import {
   addChapter,
   createBook,
+  importChapters,
   openChapter,
   registerNewUser,
   returnChrome,
@@ -27,7 +28,8 @@ import {
  * The chrome comes back on Escape, or on a pointer move into a *reveal zone*
  * near where the collapsed chrome lives at rest — a strip down the left edge,
  * a band across the top, a strip down the right edge (see
- * `pages/book/chrome_zone.rs`). A move that stays over the prose in the
+ * `pages/book/chrome_zone.rs`) — unless it is over the text there, which the chrome would
+ * move from under it; pushed on past the window's edge it counts again. A move that stays over the prose in the
  * middle of the screen is a no-op — that's the whole point: reading back what
  * you just typed shouldn't un-collapse the chrome out from under you. There
  * is no idle-return timer, so once collapsed it stays collapsed indefinitely
@@ -230,4 +232,79 @@ test("the chrome-fade switch stays off across a reload (per-device, not per-sess
   await page.waitForTimeout(500);
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
   await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
+});
+
+/** A chapter that fills the window, typed in, its chrome gone: the text is under the top band. */
+async function writingInALongChapter(page: Page) {
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Long Lines");
+  await importChapters(page, bookId, [
+    { title: "Long", paragraphs: Array.from({ length: 60 }, (_, i) => `Line ${i + 1} of the harbour log.`) },
+  ]);
+  await openChapter(page, "Long");
+  await expect(line(page, 5)).toBeVisible();
+  await line(page, 5).click();
+  await page.keyboard.type("x");
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await expect.poll(() => editorTopbar(page).evaluate((el) => getComputedStyle(el).height)).toBe("0px");
+}
+
+/** The nth paragraph (from 1). */
+const line = (page: Page, n: number) => page.locator("#editor-main [data-pm-editor] p").nth(n - 1);
+
+/** The middle of the first line of text wholly below the window's top, inside the top band. */
+async function lineInTheTopBand(page: Page) {
+  const box = await line(page, 1).boundingBox();
+  if (!box) throw new Error("no first line");
+  const at = { x: box.x + 60, y: box.y + box.height / 2 };
+  expect(at.y).toBeLessThan(160);
+  return at;
+}
+
+test("a press on a line near the top puts the caret in that line", async ({ page }) => {
+  // The pointer on its way there used to bring the chrome back, which moved the text: the
+  // press landed on the toolbar, or on another line.
+  await writingInALongChapter(page);
+  const at = await lineInTheTopBand(page);
+  await page.mouse.move(at.x, at.y, { steps: 3 });
+  await page.waitForTimeout(200); // a hand's pause before the press
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.keyboard.type("@@");
+  await expect(line(page, 1)).toContainText("@@");
+});
+
+test("pushing the pointer past the text to the window's edge brings the chrome back", async ({ page }) => {
+  await writingInALongChapter(page);
+  const at = await lineInTheTopBand(page);
+  await page.mouse.move(at.x, at.y);
+  await page.waitForTimeout(400);
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await page.mouse.move(at.x, 0);
+  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+});
+
+test("the pointer leaving the window over the text brings the chrome back", async ({ page }) => {
+  await writingInALongChapter(page);
+  const at = await lineInTheTopBand(page);
+  await page.mouse.move(at.x, at.y);
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  // What the browser sends as the pointer goes out by the top, faster than a move is heard.
+  await page.locator("#editor-main [data-pm-editor]").evaluate((el) =>
+    el.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: null })),
+  );
+  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+});
+
+test("a finger's tap on a line near the top puts the caret there and brings the chrome back", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1000, height: 800 }, hasTouch: true });
+  const page = await context.newPage();
+  await writingInALongChapter(page);
+  const at = await lineInTheTopBand(page);
+  await page.touchscreen.tap(at.x, at.y);
+  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+  await page.waitForTimeout(400);
+  await page.keyboard.type("@@");
+  await expect(line(page, 1)).toContainText("@@");
+  await context.close();
 });

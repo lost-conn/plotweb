@@ -106,8 +106,11 @@ fn beta_link_sheet_fields(
     }
 }
 
-/// Open the import sheet, empty.
-pub(super) fn open_import(state: BookState) {
+/// Open the import sheet, empty, importing into the open manuscript (as a new one when
+/// there is none, P9d).
+pub(super) fn open_import(state: BookState, store: AppStore) {
+    let none = store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()));
+    state.import_into.set(crate::binder_model::import_default(none, super::open_ms::current(state, store)));
     state.import_preview.set(Vec::new());
     state.import_full_chapters.set(Vec::new());
     state.import_error.set(None);
@@ -117,7 +120,8 @@ pub(super) fn open_import(state: BookState) {
 
 /// Open the export sheet with the whole manuscript chosen.
 pub(super) fn open_export(state: BookState, store: AppStore) {
-    let all = crate::local_book::export_choices(&state.bid_signal.get(), &store.chapters.get())
+    let root = super::open_ms::current(state, store);
+    let all = crate::local_book::export_choices(&state.bid_signal.get(), &store.chapters.get(), root.as_deref())
         .into_iter()
         .map(|c| c.id)
         .collect();
@@ -126,6 +130,41 @@ pub(super) fn open_export(state: BookState, store: AppStore) {
     state.export_error.set(None);
     state.export_loading.set(false);
     state.show_export_modal.set(true);
+}
+
+/// The query an import's requests carry (P9d, Q1 (c)): where the author chose, the
+/// settings of a new one copied from the open manuscript.
+fn import_query(state: BookState, store: AppStore) -> String {
+    let several = store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+    let open = super::open_ms::current(state, store);
+    crate::binder_model::import_query(&state.import_into.get(), several, open.as_deref())
+}
+
+/// The import sheet's "Into …" / "As a new manuscript" choice, for a book with its binder
+/// (a book without one imports as it always did).
+fn render_import_into(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let choices = move || {
+        store.binder.with(|b| b.as_ref().map(crate::binder_model::import_choices).unwrap_or_default())
+    };
+    rsx! {
+        div { class: "mv-radio import-into", id: "import-into",
+            for (i, label) in choices().into_iter().map(|(_, label)| label).enumerate() {
+                div {
+                    key: format!("{i}-{label}"),
+                    class: {move || {
+                        let on = choices().get(i).is_some_and(|(into, _)| *into == state.import_into.get());
+                        if on { "mv-opt on" } else { "mv-opt" }
+                    }},
+                    onclick: move || {
+                        if let Some((into, _)) = choices().into_iter().nth(i) {
+                            state.import_into.set(into);
+                        }
+                    },
+                    {label.clone()}
+                }
+            }
+        }
+    }
 }
 
 /// Render the book page's overlays: one `Dialog` (restore) and four `Sheet`s (import,
@@ -150,12 +189,6 @@ where
     let BookState {
         show_restore_confirm,
         bid_signal,
-        history,
-        history_preview_commit,
-        history_preview_chapters,
-        history_preview_content,
-        history_diff,
-        active_pane,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -227,24 +260,45 @@ where
                         }
                         state.restore_busy.set(true);
                         state.restore_error.set(None);
+                        // A restore rewrites the book under every pane: what each holds
+                        // unwritten is written first (§7.4).
+                        super::flush::flush_all(state, store);
                         let project = crate::local_book::is_project(&bid);
                         let bid_book = bid.clone();
                         let bid_ch = bid.clone();
                         let bid_rest = bid.clone();
                         let bid_hist = bid.clone();
-                        api::post::<_, serde_json::Value>(
-                            &format!("/api/books/{}/history/{}/restore", bid, oid),
+                        // The History the version was chosen in (`BookState::restore_in`).
+                        let in_pane = state.pane(state.restore_in.get()).unwrap_or_else(|| state.focused());
+                        let of_pane = state.at(in_pane);
+                        // Onto the manuscript whose versions these are (P9c).
+                        let ms = of_pane.history.ms.get();
+                        api::post_keeping_error_body::<_, serde_json::Value>(
+                            &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
-                            move |result| {
+                            move |result, error_body| {
                                 if !state.live() {
                                     return;
                                 }
                                 state.restore_busy.set(false);
                                 if let Err(e) = &result {
                                     state.restore_error.set(Some(restore_error_text(e)));
+                                    // Stopped partway: what it took back from another
+                                    // manuscript was taken all the same (P9b), so it says so.
+                                    if let Some(text) = error_body.as_ref().and_then(taken_back_text) {
+                                        super::binder::toast(state, text, None);
+                                        crate::local_book::pull_soon(&bid_book);
+                                    }
                                     return;
                                 }
                                 show_restore_confirm.set(None);
+                                // A version that took back a node from another manuscript
+                                // says so (P9b's `taken_back`).
+                                if let Ok(reply) = &result
+                                    && let Some(text) = taken_back_text(reply)
+                                {
+                                    super::binder::toast(state, text, None);
+                                }
                                 crate::local_book::pull_soon(&bid_book);
                                 // Refresh book data
                                 api::get::<Book>(&format!("/api/books/{}", bid_book), move |book_result| {
@@ -257,7 +311,14 @@ where
                                     // A project's list is its included sections, nested
                                     // ones too (`/chapters` is only the top level, and
                                     // taking it would leave Find blind to nested text).
-                                    let list = if project { "sections" } else { "chapters" };
+                                    // Every manuscript's, when there are several (P9c: a
+                                    // version can take a node back from another).
+                                    let several = store.binder.with(|b| b.as_ref().is_some_and(|v| v.several()));
+                                    let list = match (project, several) {
+                                        (true, true) => "sections?manuscript=all",
+                                        (true, false) => "sections",
+                                        _ => "chapters",
+                                    };
                                     if project {
                                         crate::local_book::refresh_word_counts(&bid_ch, store);
                                     }
@@ -281,12 +342,16 @@ where
                                             crate::local_book::pull_soon(&bid_rest);
                                         }
                                         // Refresh history
-                                        history.reload(&bid_hist);
-                                        history_preview_commit.set(None);
-                                        history_preview_chapters.set(Vec::new());
-                                        history_preview_content.set(None);
-                                        history_diff.set(None);
-                                        active_pane.set(BookPane::Chapters);
+                                        of_pane.history.reload(&bid_hist, ms.clone());
+                                        of_pane.history_preview_commit.set(None);
+                                        of_pane.history_preview_chapters.set(Vec::new());
+                                        of_pane.history_preview_content.set(None);
+                                        of_pane.history_diff.set(None);
+                                        // The manuscript's view, as it reads now. Beside other
+                                        // panes the list stays: it shows the restore itself.
+                                        if state.layout.with(|l| l.pane_count()) == 1 {
+                                            super::surface::set_view(state, store, state.focused(), BookPane::Chapters);
+                                        }
                                     });
                                 });
                             },
@@ -472,6 +537,12 @@ where
                 },
                 title: "Import Manuscript",
 
+                // Where it goes (P9d, Q1 (c)): into a manuscript, or as a new one.
+                if store.binder.with(|b| b.is_some()) && !import_loading.get() {
+                    {render_import_into(__scope, state, store)}
+                    Space { h: "sm" }
+                }
+
                 if import_preview.get().is_empty() && !import_loading.get() {
                     // File picker step
                     Text { size: "sm", color: "dimmed",
@@ -505,10 +576,11 @@ where
                                         import_error.set(None);
                                         import_file.set(Some(file.clone()));
                                         let bid = bid_signal.get();
+                                        let ms = import_query(state, store);
                                         let input_remove = input_clone.clone();
                                         wasm_bindgen_futures::spawn_local(async move {
                                             match api::upload_file::<ImportPreviewResponse>(
-                                                &format!("/api/books/{}/import/preview", bid),
+                                                &format!("/api/books/{}/import/preview{ms}", bid),
                                                 &file,
                                             ).await {
                                                 Ok(resp) => {
@@ -599,12 +671,23 @@ where
                                     None => return,
                                 };
                                 import_loading.set(true);
+                                // An import writes the book's structure: every pane's
+                                // unwritten edits go first (§7.4).
+                                super::flush::flush_all(state, store);
+                                // Where the author chose (P9d, Q1 (c)): a manuscript, named
+                                // only when there are several, or a new one.
+                                let ms = import_query(state, store);
                                 wasm_bindgen_futures::spawn_local(async move {
-                                    match api::upload_file::<Vec<Chapter>>(
-                                        &format!("/api/books/{}/import/confirm", bid),
+                                    match api::upload_file::<serde_json::Value>(
+                                        &format!("/api/books/{}/import/confirm{ms}", bid),
                                         &file,
                                     ).await {
-                                        Ok(new_chapters) => {
+                                        Ok(reply) => {
+                                            // As a new manuscript the reply names it beside its
+                                            // chapters; into one it is the chapters.
+                                            let made = reply["manuscript"]["id"].as_str().map(str::to_string);
+                                            let chapters = if made.is_some() { reply["chapters"].clone() } else { reply };
+                                            let new_chapters: Vec<Chapter> = serde_json::from_value(chapters).unwrap_or_default();
                                             crate::local_book::rest_chapters(&bid, |ch| {
                                                 ch.extend(new_chapters.clone())
                                             });
@@ -617,6 +700,9 @@ where
                                                 return;
                                             }
                                             store.chapters.update(|ch| ch.extend(new_chapters));
+                                            if let Some(root) = made {
+                                                super::manuscripts::open_when_live(state, store, root);
+                                            }
                                             show_import_modal.set(false);
                                             import_preview.set(Vec::new());
                                             import_full_chapters.set(Vec::new());
@@ -686,8 +772,9 @@ where
                             size: "xs",
                             variant: "subtle",
                             onclick: move || {
+                                let root = super::open_ms::current(state, store);
                                 let all: std::collections::HashSet<String> =
-                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get())
+                                    crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get(), root.as_deref())
                                         .iter()
                                         .map(|c| c.id.clone())
                                         .collect();
@@ -708,7 +795,8 @@ where
                     style: "max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;",
                     // Its top-level sections: a nested scene goes
                     // with its chapter (the server's export selects by part).
-                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get()) {
+                    // Only the open manuscript's (P9c): the server exports one manuscript.
+                    for ch in crate::local_book::export_choices(&bid_signal.get(), &store.chapters.get(), super::open_ms::current(state, store).as_deref()) {
                         Checkbox {
                             key: ch.id.clone(),
                             label: ch.title.clone(),
@@ -756,19 +844,26 @@ where
                             }
                             let bid = bid_signal.get();
                             let fmt = export_format.get();
-                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get());
+                            let root = super::open_ms::current(state, store);
+                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get(), root.as_deref());
                             let total = offered.len();
+                            // Named only when the project has several (P9c, §5.3).
+                            let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '&');
                             // Whole book → omit the chapters param entirely.
-                            let url = if sel.len() >= total {
-                                format!("/api/books/{}/export?format={}", bid, fmt)
+                            let url = if sel.len() >= total && offered.iter().all(|c| sel.contains(&c.id)) {
+                                format!("/api/books/{}/export?format={}{ms}", bid, fmt)
                             } else {
                                 let ids: Vec<String> = offered
                                     .iter()
                                     .filter(|c| sel.contains(&c.id))
                                     .map(|c| c.id.clone())
                                     .collect();
+                                if ids.is_empty() {
+                                    export_error.set(Some("Select at least one chapter.".to_string()));
+                                    return;
+                                }
                                 format!(
-                                    "/api/books/{}/export?format={}&chapters={}",
+                                    "/api/books/{}/export?format={}&chapters={}{ms}",
                                     bid,
                                     fmt,
                                     ids.join(",")
@@ -798,6 +893,27 @@ where
                 }
             }
         }
+    }
+}
+
+/// What a restore that took nodes back from another manuscript says (phase P, P9b's
+/// `taken_back`), `None` when it took none.
+fn taken_back_text(reply: &serde_json::Value) -> Option<String> {
+    let taken = reply.get("taken_back")?.as_array()?;
+    let parts: Vec<String> = taken
+        .iter()
+        .map(|t| {
+            let title = t["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled");
+            match t["from_manuscript_title"].as_str().filter(|s| !s.is_empty()) {
+                Some(from) => format!("\u{201c}{title}\u{201d} from \u{201c}{from}\u{201d}"),
+                None => format!("\u{201c}{title}\u{201d}"),
+            }
+        })
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => Some(format!("Also took back {}.", parts[0])),
+        n => Some(format!("Also took back {} and {}.", parts[..n - 1].join(", "), parts[n - 1])),
     }
 }
 

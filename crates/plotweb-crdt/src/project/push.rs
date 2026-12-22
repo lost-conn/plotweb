@@ -44,6 +44,43 @@
 //!   writers (a checkpoint restore keeping a body aside, a migration) do not pass
 //!   through here and may name other bodies; what they stored is never held against a
 //!   later push that leaves it alone.
+//! - **A scene card names nodes and holds values of its shape** (phase P, P8a;
+//!   `docs/phase-p8-scene-card.md` §2.9), checked only for a card key this push wrote
+//!   (a value it holds now that it did not, conflicts included): a fresh `pov`,
+//!   `setting` or `cast:{id}` key names a node key of the merged document that is a
+//!   node id ([`PushRefusal::CardTarget`]; keys are never deleted, so a note a correct
+//!   writer saw is always there, trashed or not), and not a node with a card of its own
+//!   (a scene, cut or excluded ones included) **that the writer saw have one**: the op
+//!   giving it its role is in the writing change's history. A note another device made
+//!   a scene concurrently is not refused (no correct client could have known); a
+//!   `cast:` value is a non-negative
+//!   integer, a `synopsis` a string of at most 2,000 characters, and a `status` a string
+//!   of at most 32 bytes ([`PushRefusal::CardValue`]). Nothing else about a card: a card
+//!   on a node without a role is not refused (a role can change concurrently; such a
+//!   card is simply not shown), nor a status the project's list does not have (the
+//!   list can change concurrently too).
+//! - **The status list is a list of statuses** (P8d): a freshly written `meta.statuses`
+//!   value is a JSON array of `{key, label}` whose keys are non-empty, at most 32 bytes
+//!   and distinct ([`plotweb_common::tree::cards::check_status_list`], the rule the list
+//!   editor's op holds itself to; labels are free) ([`PushRefusal::StatusList`]). A value
+//!   already stored is never held against a later push.
+//!
+//! - **A new manuscript comes with readable settings** (P9d;
+//!   `docs/phase-p9-manuscripts.md` §3.1): a manuscript root this push made (a node key
+//!   the stored document did not have, of kind `manuscript`) has its `manuscripts.{id}`
+//!   entry, and that entry's `levels` reads as a level stack with at least one name
+//!   ([`PushRefusal::ManuscriptSettings`]). `binder::create_manuscript` writes both in
+//!   one change; a root without them would read as a manuscript whose new parts take no
+//!   role, which no correct client makes. A root already stored is never held to it.
+//!
+//! - **A copy's `source` is written only with its node** (P9e;
+//!   `docs/phase-p9-manuscripts.md` §4.3): a push that writes, changes or removes the
+//!   `source` of a node the stored document already had is refused
+//!   ([`PushRefusal::SourceWritten`]). The server makes copies (it writes `source` with
+//!   the node, in the same change); a node this push created may carry one (a device
+//!   carrying a copy it merged onto another history, say). A device can also forge one on
+//!   a node it creates: harmless, since `source` only numbers the next draft and gives
+//!   the "Copied from" line.
 //!
 //! # What is deliberately not checked
 //!
@@ -57,14 +94,15 @@
 //! already safe and visible (the "recovered" badge). Decided in P7's design pass (§2.3);
 //! not a gap to close.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use automerge::{AutoCommit, ObjId, ROOT, ReadDoc};
+use automerge::{AutoCommit, ChangeHash, ObjId, ROOT, ReadDoc};
 
-use plotweb_common::tree::{self, Loc, NodeId};
+use plotweb_common::tree::cards::{CAST_PREFIX, MAX_STATUS_LEN, MAX_SYNOPSIS_CHARS};
+use plotweb_common::tree::{self, Kind, Loc, NodeId};
 
-use super::{get_obj, get_str, raw_locs, read_took};
+use super::{cast_order, get_obj, get_str, raw_locs, read_took};
 
 /// Why a pushed project write was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +133,20 @@ pub enum PushRefusal {
     BodyRenamed { node: String, from: String, to: Option<String> },
     /// A node newly names a body that is not named after the node itself (P7a).
     NotOwnBody { node: String, body: String },
+    /// A freshly written `pov`, `setting` or `cast:` key of a scene card names no node
+    /// of the document (or a reserved id) (P8a).
+    CardTarget { node: String, field: String, target: String },
+    /// A freshly written scene card value is not of its field's shape (P8a).
+    CardValue { node: String, field: String },
+    /// A freshly written status list (`meta.statuses`) does not read, or holds a key
+    /// that is empty, too long or there twice (P8d).
+    StatusList(String),
+    /// A manuscript root this push made has no settings, or a level stack that does
+    /// not read or names no level (P9d).
+    ManuscriptSettings(String),
+    /// A node the stored document had has its `source` written, changed or removed
+    /// (P9e: provenance is written once, with the node).
+    SourceWritten(String),
 }
 
 impl fmt::Display for PushRefusal {
@@ -129,6 +181,19 @@ impl fmt::Display for PushRefusal {
             },
             PushRefusal::NotOwnBody { node, body } => {
                 write!(f, "node {node}: {body} is not named after the node")
+            }
+            PushRefusal::CardTarget { node, field, target } => {
+                write!(f, "node {node}: its card's {field} names {target:?}, which is not a note it may name")
+            }
+            PushRefusal::CardValue { node, field } => {
+                write!(f, "node {node}: its card's {field} holds a value of the wrong shape")
+            }
+            PushRefusal::StatusList(why) => write!(f, "the scene status list: {why}"),
+            PushRefusal::ManuscriptSettings(id) => {
+                write!(f, "manuscript {id}: made without a level stack that reads")
+            }
+            PushRefusal::SourceWritten(id) => {
+                write!(f, "node {id}: where it was copied from was rewritten")
             }
         }
     }
@@ -212,8 +277,11 @@ pub fn check_push(
         }
     }
 
+    refusals.extend(status_list_refusals(before, after));
+
     let old = nodes_of(before);
     let new = nodes_of(after);
+    let mut suspects: Vec<Suspect> = Vec::new();
     for (id, was) in &old {
         match new.get(id) {
             None => refusals.push(PushRefusal::NodeDeleted(id.clone())),
@@ -279,6 +347,15 @@ pub fn check_push(
                 refusals.push(PushRefusal::TookWithoutDelete(id.clone()));
             }
         }
+        if let Some(was) = was
+            && !same_ops(&source_ops(before, &was.obj), &source_ops(after, &now.obj))
+        {
+            refusals.push(PushRefusal::SourceWritten(id.clone()));
+        }
+        if was.is_none() && !fresh_manuscript_reads(after, &now.obj, id) {
+            refusals.push(PushRefusal::ManuscriptSettings(id.clone()));
+        }
+        card_refusals(before, was.map(|w| &w.obj), after, &now.obj, id, &new, &mut refusals, &mut suspects);
         // The node's body, if this push touched it (any value of it).
         let bodies_before = was.map(|w| w.bodies.as_slice()).unwrap_or_default();
         if now.bodies.as_slice() == bodies_before {
@@ -330,6 +407,217 @@ pub fn check_push(
             });
         }
     }
+    refusals.extend(names_a_card_it_saw(after, suspects));
 
     if refusals.is_empty() { Ok(()) } else { Err(refusals) }
+}
+
+/// The ops holding a node's `source` values (conflicts included): the same set exactly
+/// when nothing wrote, rewrote or removed it.
+fn source_ops(doc: &AutoCommit, obj: &ObjId) -> Vec<ObjId> {
+    doc.get_all(obj, "source").unwrap_or_default().into_iter().map(|(_, op)| op).collect()
+}
+
+fn same_ops(a: &[ObjId], b: &[ObjId]) -> bool {
+    a.len() == b.len() && a.iter().all(|op| b.contains(op))
+}
+
+/// The new-manuscript rule (see the module docs) for a node this push made: anything
+/// but a manuscript root passes; a root passes when `manuscripts.{id}.levels` reads as a
+/// JSON list of names with at least one that is not blank.
+fn fresh_manuscript_reads(after: &AutoCommit, obj: &ObjId, id: &str) -> bool {
+    let kind = get_str(after, obj, "kind").map(|k| Kind::parse(&k)).unwrap_or_default();
+    if kind != Kind::Manuscript {
+        return true;
+    }
+    get_obj(after, &ROOT, "manuscripts")
+        .and_then(|all| get_obj(after, &all, id))
+        .and_then(|m| get_str(after, &m, "levels"))
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .is_some_and(|levels| levels.iter().any(|l| !l.trim().is_empty()))
+}
+
+/// The status list rule (see the module docs): every `meta.statuses` value this push
+/// wrote (an op the stored document did not hold) reads as a list the op would store.
+fn status_list_refusals(before: &AutoCommit, after: &AutoCommit) -> Vec<PushRefusal> {
+    let values = |doc: &AutoCommit| -> Vec<(Option<String>, ObjId)> {
+        get_obj(doc, &ROOT, "meta")
+            .map(|meta| {
+                doc.get_all(&meta, "statuses")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(v, op)| (v.to_str().map(str::to_string), op))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let old: Vec<ObjId> = values(before).into_iter().map(|(_, op)| op).collect();
+    let mut out = Vec::new();
+    for (value, op) in values(after) {
+        if old.contains(&op) {
+            continue;
+        }
+        let list = value.and_then(|v| serde_json::from_str::<Vec<plotweb_common::tree::cards::Status>>(&v).ok());
+        let why = match &list {
+            None => Some("it is not a list of statuses"),
+            Some(list) => plotweb_common::tree::cards::check_status_list(list).err(),
+        };
+        if let Some(why) = why {
+            out.push(PushRefusal::StatusList(why.to_string()));
+        }
+    }
+    out
+}
+
+/// A freshly written card target that has a card of its own now (a scene: P8a's
+/// decision, a card names only notes without one), to be refused only if the writer
+/// saw it so ([`names_a_card_it_saw`]).
+struct Suspect {
+    refusal: PushRefusal,
+    /// The op that wrote the target.
+    wrote: automerge::ObjId,
+    /// The op that gave the target its role (the winning `role` value).
+    role: automerge::ObjId,
+}
+
+/// The suspects whose writer **saw** the target's role: the change holding the op that
+/// gave it the role is the writing change or one of its ancestors. A role given
+/// concurrently (another device made the note a scene while this one named it) is not
+/// the writer's fault and is never refused: such a target simply is not shown as one.
+fn names_a_card_it_saw(after: &AutoCommit, suspects: Vec<Suspect>) -> Vec<PushRefusal> {
+    if suspects.is_empty() {
+        return Vec::new();
+    }
+    // Rare (a correct client never names a node with a card), so the history is read
+    // only here, from a copy (reading changes needs `&mut`).
+    let mut doc = after.clone();
+    let changes = doc.get_changes(&[]);
+    let holding = |op: &automerge::ObjId| -> Option<ChangeHash> {
+        let automerge::ObjId::Id(counter, actor, _) = op else { return None };
+        changes
+            .iter()
+            .find(|c| c.actor_id() == actor && c.start_op().get() <= *counter && *counter <= c.max_op())
+            .map(|c| c.hash())
+    };
+    let deps: HashMap<ChangeHash, Vec<ChangeHash>> =
+        changes.iter().map(|c| (c.hash(), c.deps().to_vec())).collect();
+    let saw = |by: ChangeHash, seen: ChangeHash| {
+        let mut stack = vec![by];
+        let mut visited = HashSet::new();
+        while let Some(h) = stack.pop() {
+            if h == seen {
+                return true;
+            }
+            if visited.insert(h) {
+                stack.extend(deps.get(&h).into_iter().flatten().copied());
+            }
+        }
+        false
+    };
+    suspects
+        .into_iter()
+        .filter(|s| match (holding(&s.wrote), holding(&s.role)) {
+            (Some(by), Some(seen)) => saw(by, seen),
+            // An op in no change (not committed): nothing to tell, so nothing refused.
+            _ => false,
+        })
+        .map(|s| s.refusal)
+        .collect()
+}
+
+/// The winning `role` op of node `target` if it has a card in `doc` (a node, not a
+/// manuscript root, with a role).
+fn card_of(doc: &AutoCommit, nodes: &BTreeMap<String, NodeState>, target: &str) -> Option<automerge::ObjId> {
+    let obj = &nodes.get(target)?.obj;
+    let kind = get_str(doc, obj, "kind").map(|k| Kind::parse(&k)).unwrap_or_default();
+    if kind != Kind::Node {
+        return None;
+    }
+    match doc.get(obj, "role").ok().flatten() {
+        Some((v, op)) if v.to_str().is_some() => Some(op),
+        _ => None,
+    }
+}
+
+/// The scene card rules (see the module docs) for one node: `was` is its map in
+/// `before` (none for a node this push made), `now` its map in `after`.
+fn card_refusals(
+    before: &AutoCommit,
+    was: Option<&ObjId>,
+    after: &AutoCommit,
+    now: &ObjId,
+    id: &str,
+    nodes: &BTreeMap<String, NodeState>,
+    refusals: &mut Vec<PushRefusal>,
+    suspects: &mut Vec<Suspect>,
+) {
+    let names_a_node = |target: &str| NodeId::from(target).is_node_id() && nodes.contains_key(target);
+    for key in after.keys(now) {
+        let is_cast = key.starts_with(CAST_PREFIX);
+        if !is_cast && !matches!(key.as_str(), "pov" | "setting" | "status" | "synopsis") {
+            continue;
+        }
+        // The values this push wrote: op ids the stored node did not hold.
+        let old: Vec<automerge::ObjId> = was
+            .map(|w| {
+                before
+                    .get_all(w, key.as_str())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, op)| op)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fresh: Vec<(automerge::Value<'_>, automerge::ObjId)> = after
+            .get_all(now, key.as_str())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, op)| !old.contains(op))
+            .collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let value = || PushRefusal::CardValue { node: id.to_string(), field: key.clone() };
+        let target = |target: &str| PushRefusal::CardTarget {
+            node: id.to_string(),
+            field: key.clone(),
+            target: target.to_string(),
+        };
+        // A target naming a node that has a card now: refused only if the writer saw
+        // it have one (checked once every node is through, [`names_a_card_it_saw`]).
+        let mut suspect = |t: &str, wrote: &automerge::ObjId| {
+            if let Some(role) = card_of(after, nodes, t) {
+                suspects.push(Suspect { refusal: target(t), wrote: wrote.clone(), role });
+            }
+        };
+        if let Some(member) = key.strip_prefix(CAST_PREFIX) {
+            if !names_a_node(member) {
+                refusals.push(target(member));
+            } else if let Some((_, op)) = fresh.iter().find(|(v, _)| cast_order(v).is_some()) {
+                suspect(member, op);
+            }
+            if fresh.iter().any(|(v, _)| cast_order(v).is_none()) {
+                refusals.push(value());
+            }
+            continue;
+        }
+        let mut wrong_shape = false;
+        for (v, op) in &fresh {
+            let text = v.to_str();
+            match key.as_str() {
+                "pov" | "setting" => match text {
+                    Some(t) if !names_a_node(t) => refusals.push(target(t)),
+                    Some(t) => suspect(t, op),
+                    None => wrong_shape = true,
+                },
+                "synopsis" => {
+                    wrong_shape |= !text.is_some_and(|t| t.chars().count() <= MAX_SYNOPSIS_CHARS)
+                }
+                _ => wrong_shape |= !text.is_some_and(|t| t.len() <= MAX_STATUS_LEN),
+            }
+        }
+        if wrong_shape {
+            refusals.push(value());
+        }
+    }
 }

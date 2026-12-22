@@ -106,7 +106,15 @@ test("a comment on a line of dialogue leaves the whole chapter readable", async 
     await page.locator(".editor-topbar .rinch-action-icon").last().click();
     const rail = page.locator(".editor-feedback-sidebar.visible");
     await rail.getByText("“Yes,”").first().click();
-    await expect(page.locator("#editor-main mark.feedback-highlight")).toHaveText("“Yes,”");
+    await expect(page.locator("#editor-main .feedback-highlight")).toHaveText("“Yes,”");
+    // The one the comment was left on, here too.
+    const before = await page.locator("#editor-main .feedback-highlight").evaluate((words) => {
+      const range = document.createRange();
+      range.setStart(words.closest("p")!, 0);
+      range.setEndBefore(words);
+      return range.toString();
+    });
+    expect(before).toContain("never");
     expect(author).toEqual([]);
   } finally {
     await context.close();

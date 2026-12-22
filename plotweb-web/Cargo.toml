@@ -1,6 +1,6 @@
 [package]
 name = "plotweb-web"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -21,23 +21,23 @@ plotweb-crdt = { path = "../crates/plotweb-crdt" }
 # (see DEPLOY.md).
 # plotweb-common stays a path dep — it's in-repo and resolves via jkbase.toml's
 # `context = "."` (the build VM mounts the whole repo).
-rinch = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", default-features = false, features = ["components", "theme"] }
-rinch-core = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", features = ["theme"] }
-rinch-tabler-icons = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
+rinch = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", default-features = false, features = ["components", "theme"] }
+rinch-core = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", features = ["theme"] }
+rinch-tabler-icons = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd" }
 # Shared with the copy rinch-web already pulls; `serde` lights up DocNode
 # (durable JSON save shape) + `Schema::node_from_doc` / `Node::to_doc`.
-rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", features = ["serde"] }
+rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", features = ["serde"] }
 # Cross-platform HTTP client (web fetch / native ureq); replaces the web-only
 # fetch in api.rs so the frontend compiles for desktop too.
-rinch-http = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
+rinch-http = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd" }
 # Cross-platform durable local storage (native FsStore / web IdbStore). The local-
 # first seam for chapter-body Automerge docs (Phase 2). Cross-platform, so shared.
-rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
+rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd" }
 # The body CRDT itself. Pulled transitively by rinch-web's `collaboration` feature and
 # by rinch on desktop, but named directly so a *rescued* generation can be replayed and
 # projected back to text without an editor attached (`local_store::project_rescue` — the
 # viewer that shows an author what this device kept). Cross-platform, so shared.
-rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389" }
+rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd" }
 # The same yrs rinch-editor-collab builds on (locked to one version), read directly so a
 # *closed* body's stored document can be delivered without an editor (`sync::headless`):
 # its state vector, and the diff a peer lacks. Nothing is ever written back with it.
@@ -72,12 +72,13 @@ web-sys = { version = "0.3", features = [
     "Headers", "Request", "RequestInit", "RequestMode", "RequestCredentials",
     "Response",
     "History", "PopStateEvent",
-    "Navigator", "Clipboard",
+    "Navigator", "Clipboard", "MediaQueryList",
     "WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType",
     "TouchEvent", "TouchList", "Touch",
     "File", "FileList", "FileReader", "Blob", "FormData", "Url", "HtmlAnchorElement",
     "ClipboardEvent", "DataTransfer", "DragEvent",
     "Storage", # localStorage for the Automerge persistence spike
+    "VisualViewport", # a phone's keyboard on the screen (P10f: the stops' switcher)
 ] }
 
 serde = { version = "1", features = ["derive"] }
@@ -100,22 +101,32 @@ log = "0.4"
 # a release or deploy build; it opens a local control port.
 debug-mcp = ["rinch/debug"]
 
+# The P10a typing-latency harness (`src/pages/book/perf_panes.rs`, `e2e/perf/`): N live
+# chapter editors in a grid at `/perf-panes` (web) or under `PLOTWEB_PERF_PANES`
+# (desktop). Dev/test only, off by default: a build without it has no such page, route
+# or code. `docs/phase-p10-panes.md`, "P10a results", says how to run it.
+perf-harness = []
+
 # ── Render backend ───────────────────────────────────────────────────────────
 # Web: rinch-web (browser DOM). Desktop: rinch's native shell (winit/wgpu) via the
 # `desktop` feature. The editor + mount come from whichever backend is active for
 # the target — see `src/rinch_backend.rs`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rinch-web = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", features = ["collaboration"] }
+rinch-web = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", features = ["collaboration"] }
 # Browser randomness for the transitive automerge → uuid (Automerge actor ids).
 # Without a randomness feature, uuid refuses to compile on wasm32; on native it
 # uses the OS RNG by default (forcing the `js` feature there panics at startup).
 uuid = { version = "1", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rinch = { git = "https://github.com/lost-conn/rinch", rev = "f9e7389", features = ["desktop", "collaboration"] }
+rinch = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", features = ["desktop", "collaboration"] }
 # Desktop log file (`src/desktop_log.rs`). Already in the tree via rinch's desktop
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The local calendar date natively (`platform::local_date`). Already in the tree.
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = "0.2"
 
 # Native durability proof (local_store::tests): drive the chapter-body Automerge
 # round-trip against a tempdir FsStore, no GUI needed. `rinch-editor-collab` is a

@@ -33,6 +33,8 @@ use std::rc::Rc;
 
 use rinch_editor_core::{Attrs, Decoration, DecorationSet, EditorState, Plugin, PluginKey};
 
+use crate::panes_model::PaneId;
+
 use super::doc::find_in_doc;
 use super::matcher::FindOptions;
 
@@ -62,6 +64,9 @@ pub struct SearchShared {
     opts: Cell<FindOptions>,
     /// Which hit (by index, in document order) is the current one.
     current: Cell<Option<usize>>,
+    /// The editor (its pane) that hit is in: every pane's editor paints the hits, one the
+    /// current one.
+    current_in: Cell<Option<PaneId>>,
     /// Bumped whenever any of the above changes. The panel reads it to decide
     /// whether a cached result list is still the answer to the question being
     /// asked; nothing here caches on it, which is the point — see the module
@@ -120,6 +125,12 @@ impl SearchShared {
         self.bump();
     }
 
+    /// Say which editor the current hit is in.
+    pub fn set_current_in(&self, pane: PaneId) {
+        self.current_in.set(Some(pane));
+        self.bump();
+    }
+
     /// Stop painting and forget the query — what Escape does.
     pub fn clear(&self) {
         self.active.set(false);
@@ -138,12 +149,13 @@ impl SearchShared {
 /// Highlights the find panel's hits in a rinch editor.
 pub struct SearchHighlightPlugin {
     shared: Rc<SearchShared>,
+    pane: PaneId,
 }
 
 impl SearchHighlightPlugin {
-    /// A plugin reading `shared`.
-    pub fn new(shared: Rc<SearchShared>) -> SearchHighlightPlugin {
-        SearchHighlightPlugin { shared }
+    /// A plugin reading `shared`, for the editor of `pane`.
+    pub fn new(shared: Rc<SearchShared>, pane: PaneId) -> SearchHighlightPlugin {
+        SearchHighlightPlugin { shared, pane }
     }
 
     /// The shared state this plugin reads.
@@ -166,7 +178,7 @@ impl Plugin for SearchHighlightPlugin {
             return DecorationSet::empty();
         }
         let hits = find_in_doc(&state.doc, &query, self.shared.options());
-        let current = self.shared.current();
+        let current = self.shared.current().filter(|_| self.shared.current_in.get().is_none_or(|p| p == self.pane));
         let mut out = Vec::with_capacity(hits.len() + 1);
         for (i, hit) in hits.iter().enumerate() {
             out.push(Decoration::inline(
@@ -205,13 +217,13 @@ pub fn shared() -> Rc<SearchShared> {
     SHARED.with(Rc::clone)
 }
 
-/// Register the highlighter on `handle`.
+/// Register the highlighter on `handle`, the editor of `pane`.
 ///
 /// Call this on a freshly created editor, before any content is loaded:
 /// `EditorHandle::add_plugin` rebuilds the editor state, which discards the undo
 /// history. Registering twice is a no-op.
-pub fn register(handle: &crate::rinch_backend::EditorHandle) {
-    handle.add_plugin(Rc::new(SearchHighlightPlugin::new(shared())));
+pub fn register(handle: &crate::rinch_backend::EditorHandle, pane: PaneId) {
+    handle.add_plugin(Rc::new(SearchHighlightPlugin::new(shared(), pane)));
 }
 
 /// Make an editor re-pull its decorations.
@@ -251,7 +263,7 @@ mod tests {
 
     fn plugin() -> (Rc<SearchShared>, Rc<SearchHighlightPlugin>) {
         let shared = SearchShared::new();
-        (shared.clone(), Rc::new(SearchHighlightPlugin::new(shared)))
+        (shared.clone(), Rc::new(SearchHighlightPlugin::new(shared, 1)))
     }
 
     fn state_with(doc: Node, plugin: Rc<SearchHighlightPlugin>) -> EditorState {

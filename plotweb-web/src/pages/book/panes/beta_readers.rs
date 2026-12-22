@@ -7,11 +7,22 @@ use plotweb_common::BetaReaderLink;
 use crate::store::AppStore;
 
 use super::super::feedback::overview_feedback_item;
-use super::super::state::BookState;
+use super::super::state::{BookState, PaneState};
 use super::super::BookPane;
+
+/// The manuscript a link reads, by title, when the project has several (P9c, §2.5): its
+/// own, or (none named, every link from before P9) the stored primary's.
+fn link_manuscript(store: AppStore, link: &BetaReaderLink) -> Option<String> {
+    store.binder.with(|b| {
+        let v = b.as_ref().filter(|v| v.several())?;
+        let root = link.manuscript_id.clone().or_else(|| v.stored_primary.clone())?;
+        v.manuscript_title(&root)
+    })
+}
 
 fn render_beta_link_card<CB, TG, DL, CBO, TGO, DLO>(
     __scope: &mut RenderScope,
+    store: AppStore,
     link: BetaReaderLink,
     edit_beta_reader_name: Signal<String>,
     edit_beta_max_chapter: Signal<Option<i64>>,
@@ -49,6 +60,9 @@ where
         String::new()
     };
     let is_pinned = link.pinned_commit.is_some();
+    let manuscript = link_manuscript(store, &link);
+    let has_manuscript = manuscript.is_some();
+    let manuscript = manuscript.unwrap_or_default();
     let user_badge: Signal<Option<String>> = Signal::new(link.username.as_ref().map(|u| format!("@{}", u)));
     let edit_link = link;
 
@@ -114,6 +128,11 @@ where
                 }
             }
             div { class: "beta-link-meta",
+                if has_manuscript {
+                    span { class: "beta-link-ms",
+                        Badge { variant: "light", size: "xs", color: "teal", {manuscript.clone()} }
+                    }
+                }
                 Text { size: "xs", color: "dimmed", {meta_text} }
                 if let Some(ref ub) = user_badge.get() {
                     Badge { variant: "light", size: "xs", color: "violet", {ub.clone()} }
@@ -134,6 +153,7 @@ pub(in crate::pages::book) fn render<CB, TG, DL, AR, RF, DF, NF, CBO, TGO, DLO, 
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
+    pane: PaneState,
     copy_beta_link: CB,
     toggle_beta_link_active: TG,
     delete_beta_link: DL,
@@ -158,8 +178,8 @@ where
     DFO: Fn() + 'static,
     NFO: Fn() + 'static,
 {
+    let active_pane = pane.view;
     let BookState {
-        active_pane,
         new_beta_reader_name,
         new_beta_max_chapter,
         new_beta_max_chapter_text,
@@ -205,6 +225,19 @@ where
                 Text { size: "sm", color: "dimmed",
                     "Share these links with your beta readers. They can read and leave feedback without needing an account."
                 }
+                // Which manuscript a new link reads, once there are several (P9c).
+                if store.binder.with(|b| b.as_ref().is_some_and(|v| v.several())) {
+                    Space { h: "xs" }
+                    div { class: "beta-links-for", id: "beta-links-for",
+                        Text { size: "sm",
+                            {move || {
+                                let root = super::super::open_ms::current(state, store).unwrap_or_default();
+                                let title = store.binder.with(|b| b.as_ref().and_then(|v| v.manuscript_title(&root))).unwrap_or_default();
+                                format!("A new link reads {title}.")
+                            }}
+                        }
+                    }
+                }
                 Space { h: "md" }
 
                 if beta_links.get().is_empty() {
@@ -218,6 +251,7 @@ where
                     for link in beta_links.get() {
                         {render_beta_link_card(
                             __scope,
+                            store,
                             link,
                             edit_beta_reader_name,
                             edit_beta_max_chapter,
