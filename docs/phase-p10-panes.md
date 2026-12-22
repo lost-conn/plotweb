@@ -2713,23 +2713,21 @@ Each fault below was made to fail first in the browser, on the reviewed build
 5. **The safe area.** The stops are 52px **and** `env(safe-area-inset-bottom)`, both
    message lines above them move with it, and the stage is measured, so it is shorter by
    as much (tested with a 34px inset).
-6. **A stop pressed with a word half composed.** The press took the browser's focus, which
-   ended the word into the scene, which counted as writing, which put the stops away from
-   under the press: the tap was lost. A press on the strip no longer takes the keyboard
-   itself (`data-nofocus`); the pane left behind lets go of it (item 1), its word ends in
-   its own scene, and text arriving in a pane behind the one in front neither brings that
-   pane back nor counts as writing (`stage::behind`). Nothing was needed in rinch.
-   Nothing here ends a composition: that is `stage::end_composition`'s, which PR #140
-   replaces (`composing.rs`, a word ended at every press, before the page hears it). **To
-   check when the two meet**: #140 ends the word while its scene is still in front, so by
-   reading it counts as writing again and may put the stops away before the tap is heard
-   (390px; the tabs only fade). If the test "a tab or stop pressed with a word half
-   composed…" says so, keep the stops mounted and hidden while the author writes, instead
-   of taking them out. #140 also gives the keyboard back to that scene just before the
-   switch; `hidden_panes_let_go` runs after it, on the switch itself.
+6. **A stop pressed with a word half composed.** The press ends the word in its own scene,
+   which counted as writing, which put the stops away from under the press: the tap was
+   lost. #140 (merged here) ends the word at every press and by itself is enough for the
+   tabs, which only fade; on a phone the tap was still lost, since the scene is in front as
+   the word ends. So an edit the page itself ends as the author leaves a pane is saved like
+   any other, but is not the author writing on: it neither hides the chrome nor brings its
+   pane to the front (`composing::letting_go`, also round `hidden_panes_let_go`, which runs
+   after #140 has given that scene the keyboard back). A press inside the word's own pane
+   stays as #140 left it. `composing::watch` starts with no composition under way: one
+   ended with the last page (its title field) was still counted.
 7. **Smaller.** Pinch zoom is no keyboard (`keyboard_is_up` counts the viewport's scale). A
    refused long press no longer swallows the next click (`stop_released`). Only the main
-   button is a long press. Two stale comments.
+   button is a long press. Two stale comments. On Linux a middle click on a tab's ×, which
+   leaves the keyboard in the scene (item 4), pasted the selection there: refused
+   (`hear_stop_releases`; found by the full suite).
 
 **Noted, not changed.** The × of a tab is inside the `tablist` without being a tab, which
 ARIA does not allow for; it is out of the Tab order, and Delete on the tab does the same.
@@ -2744,6 +2742,8 @@ default on, and right without a change: the phone spine's Back; a card and a tic
 with one pane open; 1000px and 768px crossed with a sigil menu open and in the middle of a
 drag.
 
-**Found, older than this slice, left.** Choosing a sigil menu's row with the mouse drops
+**Found, older than this slice, left.** A touch in the text while the chrome is faded, near enough to
+an edge to bring it back (56px at the sides, 160px at the top), moves the text down under the finger
+before the tap is heard, and the caret lands on another line (seen on `main`, one pane). Choosing a sigil menu's row with the mouse drops
 the keyboard (the next word typed goes nowhere until the text is clicked), at any width; and
 the menu, opened at the caret, is not held to the window's right edge.

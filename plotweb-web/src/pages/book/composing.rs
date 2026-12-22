@@ -33,7 +33,7 @@ thread_local! {
 
 /// Run `f`, which takes the keyboard from an editor. A word left half composed is written as
 /// it goes: an edit, saved like any other, but not the author writing on. They have pressed
-/// something, or gone to another pane, and neither the chrome nor the pane in front may
+/// something outside the pane, or gone to another, and neither the chrome nor the pane in front may
 /// change under that ([`let_go`]).
 pub(super) fn letting_go(f: impl FnOnce()) {
     let before = LETTING_GO.with(|l| l.replace(true));
@@ -85,15 +85,21 @@ fn pressed(state: BookState, press: &web_sys::Event) {
         .and_then(|el| el.closest("[data-pane]").ok().flatten())
         .and_then(|el| el.get_attribute("data-pane"));
     for pane in state.all_panes() {
-        let elsewhere = pressed.as_ref().is_some_and(|id| *id != pane.id.to_string());
-        end(pane, !elsewhere);
+        let here = pressed.as_ref().is_some_and(|id| *id == pane.id.to_string());
+        let word = || end(pane, here || pressed.is_none());
+        // In the word's own pane the author writes on; anywhere else they have left it.
+        if here {
+            word();
+        } else {
+            letting_go(word);
+        }
     }
 }
 
 /// End the composition under way in `pane`'s editor, if there is one: its word is written
 /// into the document the editor holds now. Another pane's, or another field's, goes on.
 pub(super) fn end_in(pane: PaneState) {
-    end(pane, true);
+    letting_go(|| end(pane, true));
 }
 
 fn end(pane: PaneState, keep_keyboard: bool) {
@@ -103,7 +109,7 @@ fn end(pane: PaneState, keep_keyboard: bool) {
     // The browser ends a composition when its field loses the focus, and the engine lets
     // go only of the editor it is typing for: for any other pane's this does nothing.
     let handle = pane.handle.get();
-    letting_go(|| handle.blur());
+    handle.blur();
     if engine_has_keyboard() {
         return;
     }
