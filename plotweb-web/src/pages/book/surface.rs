@@ -708,10 +708,15 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
     // listener is asked before the editor's own keys and cannot see what has the keyboard;
     // this is asked before it, and only while this editor has it.
+    //
+    // The sigil menu's keys come here too: taken, they do nothing in the text.
     #[cfg(not(target_arch = "wasm32"))]
-    pane.handle.get().on_key(|_| {
-        KEY_IN_PROSE.with(|k| k.set(true));
-        false
+    pane.handle.get().on_key(move |key| {
+        let taken = state.live()
+            && super::panes::note_editor::handle_sigil_key(state, &state.bid_signal.get(), key.key);
+        // A key taken here is not asked about again, so nothing would clear the mark.
+        KEY_IN_PROSE.with(|k| k.set(!taken));
+        taken
     });
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
@@ -744,11 +749,16 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
                 pane.text_edited.set(true);
                 schedule_note_save(state, store, pane);
                 // A sigil only ever arrives by being typed, so the edit notification is
-                // also the completion menu's trigger — rinch has no selection-change
-                // callback, and this is the one moment it would need.
+                // also the completion menu's trigger.
                 super::panes::note_editor::refresh_sigil_menu(state, store);
             }
             _ => {}
+        }
+    });
+    // After the layout, which on the desktop comes after the hook above.
+    pane.handle.get().on_caret_moved(move || {
+        if state.live() {
+            super::panes::note_editor::place_sigil_menu(state);
         }
     });
 }

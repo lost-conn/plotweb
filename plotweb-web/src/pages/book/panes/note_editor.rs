@@ -46,11 +46,11 @@ fn open_note(state: BookState, store: AppStore) -> Option<Note> {
 
 /// Re-read the caret after an edit and decide whether a completion menu is owed.
 ///
-/// Called from the editor's `on_change`, which is the only notification rinch gives —
-/// there is no selection-change callback. That is enough here because a sigil only ever
-/// appears by being typed, which is a document change; moving the caret *into* an
-/// existing token deliberately does not reopen the menu, so clicking back into old
-/// prose does not pop a list over it.
+/// Called from the editor's `on_change`: a sigil only ever appears by being typed, which is
+/// a document change. Moving the caret *into* an existing token deliberately does not reopen
+/// the menu, so clicking back into old prose does not pop a list over it.
+///
+/// On the desktop the caret has no place to read yet here ([`place_sigil_menu`]).
 pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppStore) {
     let Some(doc) = state.sigil_doc.get() else {
         return;
@@ -80,6 +80,23 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     state.sigil_rows.set(rows);
     state.sigil_highlight.set(0);
     state.sigil_active.set(Some(active));
+}
+
+/// Give the menu the caret's place, where [`refresh_sigil_menu`] could not read it: on the
+/// desktop the text just typed is laid out after the edit's callbacks, so until then the
+/// block has no caret to measure. Called when the caret has been drawn somewhere new, in the
+/// same event. A menu that has its place keeps it.
+pub(in crate::pages::book) fn place_sigil_menu(state: BookState) {
+    if state.sigil_active.get().is_none() || state.sigil_caret.get().is_some() {
+        return;
+    }
+    let Some(doc) = state.sigil_doc.get() else {
+        return;
+    };
+    let caret = editor_utils::caret_anchor(&state.here().handle.get(), &doc);
+    if caret.is_some() {
+        state.sigil_caret.set(caret);
+    }
 }
 
 pub(in crate::pages::book) fn close_sigil_menu(state: BookState) {
@@ -123,10 +140,10 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
 ///
 /// Returns whether the key was consumed. Split out from the listener so the decision is
 /// plain logic rather than something only a browser can run.
-// Only reachable through the web-only key listener below, which is compiled out on
-// native — the menu is still fully usable there by clicking a row.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
+///
+/// Asked by the key listener below on the web and by the editor's own key hook on the
+/// desktop (`surface::install`).
+pub(in crate::pages::book) fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     let rows = state.sigil_rows.get();
     if state.sigil_active.get().is_none() || rows.is_empty() {
         return false;
@@ -853,8 +870,8 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
 /// untouched.
 ///
 /// Web-only and compiled out elsewhere: constructing a `Closure` *aborts* off-wasm (see
-/// `crate::platform`), so this cannot be a runtime guard. On desktop the menu is still
-/// fully usable by clicking a row.
+/// `crate::platform`), so this cannot be a runtime guard. The desktop's keys come through
+/// the editor's own hook (`surface::install`).
 ///
 /// Installed once per page (P10b: it used to be installed by the note editor's render,
 /// which now runs again whenever a pane's editor changes mode).

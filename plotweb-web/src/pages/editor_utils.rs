@@ -255,8 +255,9 @@ pub struct CaretAnchor {
 /// `None` when the caret is not in a textblock, or the block has no inline layout (an
 /// empty paragraph has no glyphs to measure).
 ///
-/// Safe to call from `on_change`: `EditorHandle::update` projects the change into the
-/// host **before** it notifies, so the geometry read here is already of the new text.
+/// From `on_change` this is of the new text on the web, where the browser lays out on
+/// demand, and `None` on the desktop, which lays out after the callbacks: ask again from
+/// `on_caret_moved` there.
 pub fn caret_anchor(handle: &EditorHandle, doc: &DocRef) -> Option<CaretAnchor> {
     let (block, byte) = handle.caret_address(handle.selection().head())?;
     let node = NodeHandle::new(rinch_core::dom::NodeId(block), doc.clone());
@@ -277,10 +278,9 @@ pub fn caret_anchor(handle: &EditorHandle, doc: &DocRef) -> Option<CaretAnchor> 
 
 /// The caret's viewport position, given an anchor taken earlier.
 ///
-/// The block's own position is summed from `query_node_layout`, which is
-/// **parent-relative** by the trait's contract, up the ancestor chain — so the terms
-/// telescope into the block's offset from the document root. `bounds_signal` would be
-/// the obvious way to ask for the same number in one call, but it is filled in by the
+/// The block's own place is read from its painted box, which counts how far the panes
+/// around it are scrolled on both platforms (a node's layout does not, on the desktop).
+/// `bounds_signal` would give the same box in one call, but it is filled in by the
 /// runtime's *next* layout pass and reads as a zero rect until then, which put the menu
 /// at the top-left corner of the window on the frame it opened.
 ///
@@ -290,23 +290,10 @@ pub fn caret_anchor(handle: &EditorHandle, doc: &DocRef) -> Option<CaretAnchor> 
 pub fn caret_viewport_point(anchor: &CaretAnchor, doc: &DocRef) -> (f32, f32) {
     let node = NodeHandle::new(rinch_core::dom::NodeId(anchor.block), doc.clone());
     let _track = node.bounds_signal().get();
-    let (mut x, mut y) = (anchor.dx, anchor.dy);
-    let Some(document) = doc.upgrade() else {
-        return (x, y);
-    };
-    let document = document.borrow();
-    let mut at = Some(rinch_core::dom::NodeId(anchor.block));
-    // Bounded: a runaway parent chain would hang the UI thread, and no editor nests
-    // anywhere near this deep.
-    for _ in 0..64 {
-        let Some(id) = at else { break };
-        if let Some((nx, ny, _, _)) = document.query_node_layout(id.0) {
-            x += nx;
-            y += ny;
-        }
-        at = document.parent_node(id);
+    match node.bounding_rect() {
+        Some(r) => (r.x + anchor.dx, r.y + anchor.dy),
+        None => (anchor.dx, anchor.dy),
     }
-    (x, y)
 }
 
 /// The document handle the caret helpers need, captured from a `RenderScope`
