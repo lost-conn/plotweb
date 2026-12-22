@@ -530,17 +530,18 @@ async fn a_review_comment_needs_a_real_quote_and_reaches_the_author() {
     let (book, ch) = book_with_prose(&mut app, "Reviewed").await;
     let token = mint(&mut app, "Claude Code", Value::Null).await;
 
-    // Author's rail listens on the author channel and the book's; readers on their
-    // manuscript's (P9a), here the book's one.
+    // Author's rail listens on the author channel and the book's; a reader on their
+    // link's.
+    let link = app.post(&format!("/api/books/{book}/beta-links"), &json!({ "reader_name": "Mara" })).await;
+    let reader = plotweb_server::reader_socket_channel(app.state(), link.json["token"].as_str().unwrap())
+        .await
+        .expect("the link opens");
     let mut author_rx = app
         .state()
         .broadcaster
         .subscribe(&plotweb_server::ws::author_channel(&book));
     let mut shared_rx = app.state().broadcaster.subscribe(&book);
-    let mut readers_rx = app
-        .state()
-        .broadcaster
-        .subscribe(&plotweb_server::ws::reader_channel(&book, &book));
+    let mut readers_rx = app.state().broadcaster.subscribe(&reader);
 
     // Made up: refused, nothing stored.
     let msg = call_err(
