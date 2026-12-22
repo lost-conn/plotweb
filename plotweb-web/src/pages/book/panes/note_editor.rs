@@ -64,6 +64,14 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
         close_sigil_menu(state);
         return;
     };
+    // A press on a row first writes a word left half composed (`composing`), which narrows the
+    // list: the row stays drawn until the press has reached it, or it would reach nothing.
+    if state.sigil_active.get().is_some() && row_being_pressed() {
+        state.sigil_active.set(Some(active));
+        #[cfg(not(target_arch = "wasm32"))]
+        redraw_after_press(state, store);
+        return;
+    }
     let self_id = open_note_id(state).unwrap_or_default();
     let rows = sigils::completions(
         active.sigil,
@@ -80,6 +88,43 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     state.sigil_rows.set(rows);
     state.sigil_highlight.set(0);
     state.sigil_active.set(Some(active));
+}
+
+thread_local! {
+    /// The pointer is down on a row of the menu (web: `sigil_menu_pressed`).
+    static ROW_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the edit being heard is the end of a word that a press on the menu brought about.
+/// The desktop engine says only that the press was outside the text, which will do: the
+/// press is over once the event is.
+fn row_being_pressed() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rinch::editor::composition_left() {
+        return true;
+    }
+    ROW_PRESSED.with(|p| p.get())
+}
+
+/// The page's pointer went down (`on_menu`: on the menu) or up, heard before anything else
+/// hears it. A finger's row is chosen as it lifts, so the rows wait for that.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::pages::book) fn sigil_menu_pressed(state: BookState, store: AppStore, on_menu: bool) {
+    if ROW_PRESSED.with(|p| p.replace(on_menu)) && !on_menu {
+        redraw_after_press(state, store);
+    }
+}
+
+/// Draw the menu for what the text says now, once the press under way has done its work, if
+/// it did not close the menu.
+fn redraw_after_press(state: BookState, store: AppStore) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live() && state.sigil_active.get().is_some() {
+                refresh_sigil_menu(state, store);
+            }
+        })
+    });
 }
 
 /// Give the menu the caret's place, where [`refresh_sigil_menu`] could not read it: on the

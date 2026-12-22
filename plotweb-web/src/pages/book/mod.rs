@@ -574,6 +574,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
 
+        // Before `composing` hears the press: what it writes narrows the sigil menu.
+        let menu_press = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+            bail_if_stale!();
+            let on_menu = event.type_() == "pointerdown"
+                && event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|el| el.closest(".sigil-menu").ok().flatten().is_some());
+            panes::note_editor::sigil_menu_pressed(state.at(state.focused()), store, on_menu);
+        }) as Box<dyn FnMut(_)>);
+        for name in ["pointerdown", "pointerup", "pointercancel"] {
+            window.add_event_listener_with_callback_and_bool(name, menu_press.as_ref().unchecked_ref(), true).ok();
+        }
+        menu_press.forget();
+
         // A word being composed is written where it was begun, before a press is anything
         // else's.
         composing::watch(state);

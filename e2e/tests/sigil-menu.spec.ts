@@ -68,6 +68,30 @@ test("choosing a row with the mouse leaves the keyboard in the note", async ({ p
   await expect(editorOf(page, 0)).toContainText("met @Tomas at glyph, met @Tomas at label, met @Tomas at kind,");
 });
 
+for (const how of ["mouse", "finger"]) {
+  test.describe(how, () => {
+    test.use({ hasTouch: how === "finger" });
+
+    test("the row pressed is the one taken, with a word half composed", async ({ page }) => {
+      await panesProject(page, "Sigil Composed");
+      await openInes(page);
+      await writeIn(page, editorOf(page, 0));
+      const cdp = await page.context().newCDPSession(page);
+      // The press writes the word first, which narrows the list it is pressed in.
+      for (const pick of ["Tomas", "Cliff"]) {
+        await page.keyboard.type("met @");
+        await expect(menu(page)).toBeVisible();
+        await cdp.send("Input.imeSetComposition", { text: "Tom", selectionStart: 3, selectionEnd: 3 });
+        const row = menu(page).locator(".sigil-row", { hasText: pick });
+        await (how === "finger" ? row.tap() : row.click());
+        await expect(menu(page)).toHaveCount(0);
+        await page.keyboard.type(`took ${pick}. `);
+        await expect(editorOf(page, 0)).toContainText(`met @${pick} took ${pick}.`);
+      }
+    });
+  });
+}
+
 test("choosing a row beside another pane leaves the keyboard in that note", async ({ page }) => {
   await panesProject(page, "Sigil Keys Beside");
   await openHarbour(page);
