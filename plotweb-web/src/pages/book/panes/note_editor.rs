@@ -46,11 +46,11 @@ fn open_note(state: BookState, store: AppStore) -> Option<Note> {
 
 /// Re-read the caret after an edit and decide whether a completion menu is owed.
 ///
-/// Called from the editor's `on_change`, which is the only notification rinch gives —
-/// there is no selection-change callback. That is enough here because a sigil only ever
-/// appears by being typed, which is a document change; moving the caret *into* an
-/// existing token deliberately does not reopen the menu, so clicking back into old
-/// prose does not pop a list over it.
+/// Called from the editor's `on_change`: a sigil only ever appears by being typed, which is
+/// a document change. Moving the caret *into* an existing token deliberately does not reopen
+/// the menu, so clicking back into old prose does not pop a list over it.
+///
+/// On the desktop the caret has no place to read yet here ([`place_sigil_menu`]).
 pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppStore) {
     let Some(doc) = state.sigil_doc.get() else {
         return;
@@ -64,6 +64,14 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
         close_sigil_menu(state);
         return;
     };
+    // A press on a row first writes a word left half composed (`composing`), which narrows the
+    // list: the row stays drawn until the press has reached it, or it would reach nothing.
+    if state.sigil_active.get().is_some() && row_being_pressed() {
+        state.sigil_active.set(Some(active));
+        #[cfg(not(target_arch = "wasm32"))]
+        redraw_after_press(state, store);
+        return;
+    }
     let self_id = open_note_id(state).unwrap_or_default();
     let rows = sigils::completions(
         active.sigil,
@@ -80,6 +88,60 @@ pub(in crate::pages::book) fn refresh_sigil_menu(state: BookState, store: AppSto
     state.sigil_rows.set(rows);
     state.sigil_highlight.set(0);
     state.sigil_active.set(Some(active));
+}
+
+thread_local! {
+    /// The pointer is down on a row of the menu (web: `sigil_menu_pressed`).
+    static ROW_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the edit being heard is the end of a word that a press on the menu brought about.
+/// The desktop engine says only that the press was outside the text, which will do: the
+/// press is over once the event is.
+fn row_being_pressed() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rinch::editor::composition_left() {
+        return true;
+    }
+    ROW_PRESSED.with(|p| p.get())
+}
+
+/// The page's pointer went down (`on_menu`: on the menu) or up, heard before anything else
+/// hears it. A finger's row is chosen as it lifts, so the rows wait for that.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::pages::book) fn sigil_menu_pressed(state: BookState, store: AppStore, on_menu: bool) {
+    if ROW_PRESSED.with(|p| p.replace(on_menu)) && !on_menu {
+        redraw_after_press(state, store);
+    }
+}
+
+/// Draw the menu for what the text says now, once the press under way has done its work, if
+/// it did not close the menu.
+fn redraw_after_press(state: BookState, store: AppStore) {
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, move || {
+            if state.live() && state.sigil_active.get().is_some() {
+                refresh_sigil_menu(state, store);
+            }
+        })
+    });
+}
+
+/// Give the menu the caret's place, where [`refresh_sigil_menu`] could not read it: on the
+/// desktop the text just typed is laid out after the edit's callbacks, so until then the
+/// block has no caret to measure. Called when the caret has been drawn somewhere new, in the
+/// same event. A menu that has its place keeps it.
+pub(in crate::pages::book) fn place_sigil_menu(state: BookState) {
+    if state.sigil_active.get().is_none() || state.sigil_caret.get().is_some() {
+        return;
+    }
+    let Some(doc) = state.sigil_doc.get() else {
+        return;
+    };
+    let caret = editor_utils::caret_anchor(&state.here().handle.get(), &doc);
+    if caret.is_some() {
+        state.sigil_caret.set(caret);
+    }
 }
 
 pub(in crate::pages::book) fn close_sigil_menu(state: BookState) {
@@ -123,10 +185,10 @@ fn take_completion(state: BookState, book_id: String, index: usize) {
 ///
 /// Returns whether the key was consumed. Split out from the listener so the decision is
 /// plain logic rather than something only a browser can run.
-// Only reachable through the web-only key listener below, which is compiled out on
-// native — the menu is still fully usable there by clicking a row.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
+///
+/// Asked by the key listener below on the web and by the editor's own key hook on the
+/// desktop (`surface::install`).
+pub(in crate::pages::book) fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     let rows = state.sigil_rows.get();
     if state.sigil_active.get().is_none() || rows.is_empty() {
         return false;
@@ -142,6 +204,39 @@ fn handle_sigil_key(state: BookState, book_id: &str, key: &str) -> bool {
     true
 }
 
+/// `left`/`top` for the completion list under a caret at `(x, y)` on a line `line` high,
+/// kept inside `window` (width, height; `None` where the host cannot say).
+///
+/// Where the widest list would not fit to the right of the caret, the list ends at the
+/// window's edge instead, and is at least wide enough to reach back to the caret: it needs
+/// no measuring, so it never shows in the wrong place first. Its height is an estimate, as
+/// the spelling menu's is; where that does not fit under the line the list goes above it, if
+/// there is more room there.
+fn sigil_menu_place(x: f32, y: f32, line: f32, window: Option<(f32, f32)>, rows: usize) -> String {
+    /// `.sigil-menu`'s `min-width` and `max-width`.
+    const MIN: f32 = 200.0;
+    const MAX: f32 = 320.0;
+    const GAP: f32 = 8.0;
+    const ROW: f32 = 36.0;
+    let under = y + line;
+    let Some((w, h)) = window.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
+        return format!("left:{}px; top:{}px;", x.round(), under.round());
+    };
+    let across = if x + MAX + GAP <= w {
+        format!("left:{}px;", x.max(GAP).round())
+    } else {
+        let back_to_caret = (w - GAP - x).clamp(MIN, MAX).min(w - 2.0 * GAP);
+        format!("left:auto; right:{GAP}px; min-width:{}px;", back_to_caret.round())
+    };
+    let tall = rows as f32 * ROW + 10.0;
+    let down = if under + tall + GAP > h && y > h - under {
+        format!("top:auto; bottom:{}px;", (h - y).round())
+    } else {
+        format!("top:{}px;", under.round())
+    };
+    format!("{across} {down}")
+}
+
 /// The completion list.
 ///
 /// Positioned `fixed` at the caret, which rinch can report (see
@@ -153,6 +248,9 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
     rsx! {
         div {
             class: "sigil-menu",
+            // A row takes the press, not the keyboard: the author types on after the link.
+            // Without this the pane, which can hold the keyboard itself, takes it.
+            data-nofocus: "true",
             style: {move || {
                 let Some(caret) = state.sigil_caret.get() else {
                     return "display:none;".to_string();
@@ -167,7 +265,8 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
                 // fills the block's bounds in, re-runs this and snaps the menu onto the
                 // caret rather than leaving it at the viewport origin.
                 let (x, y) = editor_utils::caret_viewport_point(&caret, &doc);
-                format!("left:{}px; top:{}px;", x.round(), (y + caret.height).round())
+                let window = NodeHandle::new(rinch_core::dom::NodeId(caret.block), doc).viewport_size();
+                sigil_menu_place(x, y, caret.height, window, state.sigil_rows.get().len())
             }},
             for (i, row) in state.sigil_rows.get().into_iter().enumerate() {
                 div {
@@ -816,8 +915,8 @@ fn context_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) ->
 /// untouched.
 ///
 /// Web-only and compiled out elsewhere: constructing a `Closure` *aborts* off-wasm (see
-/// `crate::platform`), so this cannot be a runtime guard. On desktop the menu is still
-/// fully usable by clicking a row.
+/// `crate::platform`), so this cannot be a runtime guard. The desktop's keys come through
+/// the editor's own hook (`surface::install`).
 ///
 /// Installed once per page (P10b: it used to be installed by the note editor's render,
 /// which now runs again whenever a pane's editor changes mode).
@@ -1016,5 +1115,22 @@ where
 
             {sigil_menu(__scope, state, book_id)}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_completion_list_stays_in_the_window() {
+        let at = |x, y, rows| sigil_menu_place(x, y, 28.0, Some((1000.0, 800.0)), rows);
+        assert_eq!(at(300.0, 100.0, 3), "left:300px; top:128px;");
+        // Too near the right edge for the widest list: held to it, reaching back to the caret.
+        assert_eq!(at(700.0, 100.0, 3), "left:auto; right:8px; min-width:292px; top:128px;");
+        assert_eq!(at(980.0, 100.0, 3), "left:auto; right:8px; min-width:200px; top:128px;");
+        // No room under the line: above it.
+        assert_eq!(at(300.0, 750.0, 3), "left:300px; top:auto; bottom:50px;");
+        assert_eq!(sigil_menu_place(30.0, 5.0, 28.0, None, 3), "left:30px; top:33px;");
     }
 }

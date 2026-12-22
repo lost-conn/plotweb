@@ -15,6 +15,14 @@
 //! phone-width viewport every move (i.e. every tap) still reveals. Escape
 //! always works regardless of pointer position — it doesn't go through this.
 //!
+//! **The text itself is not the chrome.** The band across the top is over the prose while the
+//! chrome is away, and bringing the chrome back moves the prose: a pointer on its way to a
+//! line there had the line move from under it, and the press landed on another line, or on
+//! the toolbar. So where the chrome takes room, a pointer over the text is not reaching
+//! ([`is_reaching`]) until it is pushed on past the window's edge ([`at_the_rim`], or the
+//! pointer leaving the window from the zone). A finger's tap is: it places the caret as it
+//! lifts, before the chrome moves anything.
+//!
 //! Pure function over plain coordinates, host-tested like [`super::notes_filter`]
 //! and [`super::sigils`], deliberately taking no `web_sys` types so the test below
 //! runs under plain `cargo test` (no wasm target, no browser).
@@ -61,6 +69,27 @@ pub fn in_reveal_zone(x: f64, y: f64, viewport_w: f64) -> bool {
     left || top || right
 }
 
+/// Within this of the window's left, top or right edge a pointer can go no further: what
+/// stands for leaving the window where it cannot be left (full screen).
+const RIM_PX: f64 = 2.0;
+
+/// Is `(x, y)` at the very edge of a window `viewport_w` wide, on a side the chrome is on?
+pub fn at_the_rim(x: f64, y: f64, viewport_w: f64) -> bool {
+    x < RIM_PX || y < RIM_PX || x >= viewport_w - RIM_PX
+}
+
+/// Does a pointer that moved to `(x, y)`, `near` the chrome's place, reach for the chrome?
+/// `over_text` is whether it is over prose that the chrome, coming back, would move.
+pub fn is_reaching(x: f64, y: f64, viewport_w: f64, near: bool, over_text: bool) -> bool {
+    near && (!over_text || at_the_rim(x, y, viewport_w))
+}
+
+/// Whether the chrome takes its room back from the text on a window this wide: on a phone
+/// it fades in place, and a tap anywhere brings it back.
+pub fn chrome_moves_text(viewport_w: f64) -> bool {
+    viewport_w > MOBILE_MAX_PX
+}
+
 /// How far below a stacked pane's top edge a pointer counts as reaching for that pane's
 /// strip and the editor's own header under it (P10d). A pane lower in a column has its
 /// strip in the middle of the window, which the top band never reaches.
@@ -89,6 +118,21 @@ mod tests {
     }
 
     const VW: f64 = 1440.0;
+
+    #[test]
+    fn a_pointer_over_the_text_reaches_only_at_the_rim() {
+        assert!(!is_reaching(700.0, 100.0, VW, true, true), "a line in the top band");
+        assert!(is_reaching(700.0, 100.0, VW, true, false), "beside the text");
+        assert!(is_reaching(700.0, 0.0, VW, true, true), "pushed to the window's edge");
+        assert!(is_reaching(VW - 1.0, 500.0, VW, true, true));
+        assert!(!is_reaching(700.0, 500.0, VW, false, false), "nowhere near");
+    }
+
+    #[test]
+    fn a_phones_chrome_moves_no_text() {
+        assert!(!chrome_moves_text(MOBILE_MAX_PX));
+        assert!(chrome_moves_text(MOBILE_MAX_PX + 1.0));
+    }
 
     #[test]
     fn left_edge_reveals() {

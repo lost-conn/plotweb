@@ -506,6 +506,29 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let stop_writing = move || {
         editor_writing.set(false);
     };
+    // The workspace's node, once drawn: where the text is, for the pointer over it.
+    let workspace_node: Signal<Option<NodeHandle>> = Signal::new(None);
+    // Where the pointer last was, and the window's width then, while the chrome is faded:
+    // where it was reaching when it leaves the window.
+    let pointer_was: Signal<Option<(f64, f64, f64)>> = Signal::new(None);
+    let near_chrome = move |x: f64, y: f64, w: f64| {
+        chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
+    };
+    // A pointer moved to `(x, y)` while the author writes. `finger`: a tap's own move, which
+    // comes after the caret is placed.
+    let pointer_moved = move |x: f64, y: f64, w: f64, finger: bool| {
+        pointer_was.set((!finger).then_some((x, y, w)));
+        let near = near_chrome(x, y, w);
+        // Beside another pane the chrome fades in place and moves nothing.
+        let over_text = near
+            && !finger
+            && chrome_zone::chrome_moves_text(w)
+            && !state.beside()
+            && over_the_text(state, workspace_node, x, y);
+        if chrome_zone::is_reaching(x, y, w, near, over_text) {
+            stop_writing();
+        }
+    };
 
     // ── Set up Ctrl+S, Escape-to-return, and auto-save (once, on mount) ──
     if let Some(window) = crate::platform::window() {
@@ -551,6 +574,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
 
+        // Before `composing` hears the press: what it writes narrows the sigil menu.
+        let menu_press = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+            bail_if_stale!();
+            let on_menu = event.type_() == "pointerdown"
+                && event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|el| el.closest(".sigil-menu").ok().flatten().is_some());
+            panes::note_editor::sigil_menu_pressed(state.at(state.focused()), store, on_menu);
+        }) as Box<dyn FnMut(_)>);
+        for name in ["pointerdown", "pointerup", "pointercancel"] {
+            window.add_event_listener_with_callback_and_bool(name, menu_press.as_ref().unchecked_ref(), true).ok();
+        }
+        menu_press.forget();
+
         // A word being composed is written where it was begun, before a press is anything
         // else's.
         composing::watch(state);
@@ -578,12 +616,27 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
         }
 
+        // A tap's `mousemove` does not say it was a finger's; the pointer event before it does.
+        let finger_last = std::rc::Rc::new(std::cell::Cell::new(false));
+        let kind = wasm_bindgen::closure::Closure::wrap(Box::new({
+            let finger_last = finger_last.clone();
+            move |event: web_sys::Event| {
+                if let Some(pointer) = event.dyn_ref::<web_sys::PointerEvent>() {
+                    finger_last.set(pointer.pointer_type() == "touch");
+                }
+            }
+        }) as Box<dyn FnMut(_)>);
+        for name in ["pointerdown", "pointermove"] {
+            window.add_event_listener_with_callback_and_bool(name, kind.as_ref().unchecked_ref(), true).ok();
+        }
+        kind.forget();
+
         // Pointer move — brings the chrome back, but only when it's a reach for
         // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the
         // left edge (the sidebar), a band across the top (topbar/toolbar/"Notes
         // here"), a strip down the right edge (the feedback rail). A move that
-        // stays over the prose in the middle of the screen — which is most of
-        // them, while reading back what was just typed — is a no-op. Only acts
+        // stays over the prose — which is most of them, while reading back what
+        // was just typed, or on the way to a line — is a no-op. Only acts
         // while collapsed (the `editor_writing.get()` check), so a mousemove
         // while the chrome is already showing is a no-op rather than a signal
         // write on every pixel of cursor travel. A layout shift from the
@@ -608,10 +661,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
             else {
                 return;
             };
-            let (x, y) = (event.client_x() as f64, event.client_y() as f64);
-            if chrome_zone::in_reveal_zone(x, y, viewport_w) || stage::reaching_for_a_strip(state, x, y) {
-                stop_writing();
-            }
+            pointer_moved(
+                event.client_x() as f64,
+                event.client_y() as f64,
+                viewport_w,
+                finger_last.get(),
+            );
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref()).ok();
         mousemove.forget();
@@ -1076,14 +1131,17 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             return;
                         }
                         let ctx = rinch_core::events::get_click_context();
-                        if chrome_zone::in_reveal_zone(
-                            ctx.mouse_x as f64,
-                            ctx.mouse_y as f64,
-                            ctx.viewport_width as f64,
-                        ) || stage::reaching_for_a_strip(state, ctx.mouse_x as f64, ctx.mouse_y as f64)
-                        {
-                            stop_writing();
-                        }
+                        pointer_moved(ctx.mouse_x as f64, ctx.mouse_y as f64, ctx.viewport_width as f64, false);
+                    }
+                },
+                // Out of the window from beside its edge: pushed past the text, to the chrome.
+                onmouseleave: move || {
+                    bail_if_stale!();
+                    if editor_writing.get()
+                        && let Some((x, y, w)) = pointer_was.get()
+                        && near_chrome(x, y, w)
+                    {
+                        stop_writing();
                     }
                 },
                 // ── Backdrop for mobile sidebar ──
@@ -1300,6 +1358,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             {panes::find::render(__scope, state, store)}
         }
     };
+    workspace_node.set(page_node.query_selector(".book-workspace"));
     if split && let Some(workspace) = page_node.query_selector(".book-workspace") {
         // How much room there is for the columns, the binder included (§6.1).
         let bounds = workspace.bounds_signal();
@@ -1311,6 +1370,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
         });
     }
     page_node
+}
+
+/// Whether `(x, y)` in the window is over the text of the pane the author writes in.
+fn over_the_text(state: BookState, workspace: Signal<Option<NodeHandle>>, x: f64, y: f64) -> bool {
+    let text = format!(".editor-content[data-surface=\"{}\"] [data-pm-editor]", state.focused().id);
+    workspace
+        .get()
+        .and_then(|w| w.query_selector(&text))
+        .and_then(|text| text.bounding_rect())
+        .is_some_and(|r| {
+            let (x, y) = (x as f32, y as f32);
+            x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
+        })
 }
 
 /// What the tools rail holds (P10c, §4.1): the binder's own button, then the tools strip's.

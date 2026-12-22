@@ -473,6 +473,8 @@ pub(super) const NOTES_CSS: &str = r#"
     left: 0;
     top: 0;
     z-index: 9000;
+    /* `sigil_menu_place` (note_editor.rs) counts on these widths. */
+    box-sizing: border-box;
     min-width: 200px;
     max-width: 320px;
     padding: 4px;
@@ -516,7 +518,7 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 
 /* Phone: the rail stacks under the prose rather than squeezing it to nothing,
-   and the menu takes the width it needs to stay readable. */
+   and the menu never grows wider than the window. */
 @media (max-width: 900px) {
     .note-editor-split {
         flex-direction: column;
@@ -528,7 +530,7 @@ pub(super) const NOTES_CSS: &str = r#"
         padding: 16px 24px;
     }
     .sigil-menu {
-        max-width: calc(100vw - 32px);
+        max-width: min(320px, calc(100vw - 32px));
     }
 }
 .note-color-picker {
