@@ -305,16 +305,15 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = 1bfe904…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = 3607ecd…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `1bfe904` is five commits on top of f9e7389 (a merge whose tree is exactly
-  upstream `main`, 01d6512): `EditorHandle::finish_composition`, on the fork's
-  branch `fix/editor-finish-composition` until it is merged into `plotweb`, when
-  the pin moves to that merge. Our PRs
+  `3607ecd` is the current tip of that branch: f9e7389 (a merge whose tree is
+  exactly upstream `main`, 01d6512) plus our fork's PR 1, not upstream yet, which
+  adds `EditorHandle::finish_composition`. Our PRs
   #836/#837/#838 landed upstream as #847/#846/#859, and #3042
   (`rinch::font::register_font`, which the desktop build uses to register the
   Typography panel's downloaded fonts) as d627e68. Repin every site above
@@ -328,7 +327,7 @@ source.
   5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
   stores an explicit `text_align: left` instead of leaving it unset. f9e7389 →
-  1bfe904 leaves both crates untouched. Server and
+  3607ecd leaves both crates untouched. Server and
   SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.
