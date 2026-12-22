@@ -235,6 +235,30 @@ test("closing a tab behind the one being written in leaves the keyboard there", 
   await paneCount(page, 1);
 });
 
+// On Linux a middle click pastes the selection into whatever has the keyboard.
+test("a middle click on a tab, its × or a stop pastes nothing into the scene", async ({ page }) => {
+  test.setTimeout(180_000);
+  await three(page, "Middle", 900);
+  await tabs(page).nth(0).click();
+  await focused(page, 0);
+  const select = async () => {
+    await chrome(page);
+    await pane(page, 0).locator(".editor-title-input input").click({ clickCount: 3 });
+    await editorOf(page, 0).locator("[data-pm-editor]").click();
+  };
+  await select();
+  await page.locator("#pane-tabs .pane-tab-x").nth(1).click({ button: "middle" });
+  await tabs(page).nth(1).click({ button: "middle" });
+  await page.waitForTimeout(500);
+  await expect(editorOf(page, 0)).toHaveText("Harbour text.");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await select();
+  await stops(page).nth(1).click({ button: "middle" });
+  await page.waitForTimeout(500);
+  await expect(editorOf(page, 0)).toHaveText("Harbour text.");
+  await expect(stops(page)).toHaveCount(3);
+});
+
 for (const width of [390, 900]) {
   test(`a tab or stop pressed with a word half composed stays in front, and the word where it was (${width}px)`, async ({ page }) => {
     test.setTimeout(180_000);

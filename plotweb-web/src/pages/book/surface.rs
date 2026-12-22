@@ -540,10 +540,10 @@ pub(super) const NOT_READ: &str =
 pub(super) const OPENING: &str = "Opening\u{2026}";
 
 /// The author typed: the chrome fades while they write, unless this device turned that
-/// off (`store.chrome_fade_enabled`). Not for the end of a word left half composed in a tab
-/// now behind another: the author has gone, and the stops must not go with them.
-fn start_writing(state: BookState, store: AppStore, pane: PaneState) {
-    if store.chrome_fade_enabled.get() && !super::stage::behind(state, pane) {
+/// off (`store.chrome_fade_enabled`). Not for the end of a word the page ended itself: the
+/// author has pressed something, and a phone's stops must not go from under the press.
+fn start_writing(state: BookState, store: AppStore) {
+    if store.chrome_fade_enabled.get() && !super::composing::let_go() {
         state.editor_writing.set(true);
     }
 }
@@ -725,7 +725,7 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
             BookPane::Editor(_) => {
                 if !state.read_only.get() {
                     schedule_scene_save(state, store, pane);
-                    start_writing(state, store, pane);
+                    start_writing(state, store);
                 }
                 // An open find panel is a question about the document, so an edit is a
                 // new answer: typing (or undoing a replace) has to move the counts.

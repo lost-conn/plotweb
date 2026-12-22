@@ -360,7 +360,7 @@ fn hidden_panes_let_go(__scope: &mut RenderScope, state: BookState) {
         let Some(front) = front.get() else { return };
         untracked(|| {
             for pane in state.all_panes().into_iter().filter(|p| p.id != front) {
-                pane.handle.get().blur();
+                super::composing::letting_go(|| pane.handle.get().blur());
             }
         });
     });
@@ -434,16 +434,10 @@ pub(super) fn sheet(state: BookState) -> bool {
     binder_as(state) == panes_model::BinderAs::Sheet
 }
 
-/// Whether `pane` is behind the one in front: drawn as tabs or stops, and not the focused one.
-pub(super) fn behind(state: BookState, pane: PaneState) -> bool {
-    state.split && drawn(state).one_at_a_time() && state.layout.with(|l| l.focus) != pane.id
-}
-
 /// The author typed in `pane`, in its text, its title or its card, before anything of it is
 /// saved: the pane stops following (§3.3), so nothing retargets it under what is being
-/// written, and it is the focused one, however the keyboard got there. One at a time, a pane
-/// not in front has no keyboard ([`hidden_panes_let_go`]): text arriving in it is the end of
-/// a word that was being composed as the author went to another tab, and stays behind.
+/// written, and it is the focused one, however the keyboard got there; but not
+/// for the end of a word the page ended as the author left it (`composing::let_go`).
 pub(super) fn author_typed(state: BookState, store: AppStore, pane: PaneState) {
     if !state.split {
         return;
@@ -451,7 +445,7 @@ pub(super) fn author_typed(state: BookState, store: AppStore, pane: PaneState) {
     untracked(|| {
         super::follow::pin(state, store, pane);
         // Not for Find's walk: its replacements are made in whatever pane shows a scene.
-        if state.find_busy.get().is_none() && !behind(state, pane) {
+        if state.find_busy.get().is_none() && !super::composing::let_go() {
             surface::focus(state, pane.id);
         }
     });
@@ -2410,11 +2404,6 @@ pub(super) fn render_switcher(__scope: &mut RenderScope, state: BookState, store
                         role: "tab",
                         id: {format!("pane-tab-{id}")},
                         data-tab: {id.to_string()},
-                        // A press does not take the keyboard itself: `select_tab` says where
-                        // it goes. Taken at the press, it would end a word being composed in
-                        // the pane in front, which counts as writing and puts the stops
-                        // away from under the press.
-                        data-nofocus: "true",
                         aria-controls: {format!("pane-{id}")},
                         aria-selected: {move || if state.layout.with(|l| l.focus) == id { "true" } else { "false" }},
                         tabindex: {move || if state.layout.with(|l| l.focus) == id { "0" } else { "-1" }},
@@ -2584,6 +2573,30 @@ fn hear_stop_releases() {
         window.add_event_listener_with_callback_and_bool(name, ended.as_ref().unchecked_ref(), true).ok();
     }
     ended.forget();
+    // On Linux a middle click pastes the selection into whatever has the keyboard: after a
+    // press that leaves it in the text, into the scene. There is no `mouseup` to refuse after
+    // such a press, so the paste is, up to the next press or key.
+    let refuse = std::cell::Cell::new(false);
+    let middle = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+        match event.type_().as_str() {
+            "pointerdown" => {
+                let button = event.dyn_ref::<web_sys::MouseEvent>().map(|e| e.button());
+                let on = event.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+                let nofocus = on.and_then(|el| el.closest("[data-nofocus]").ok().flatten()).is_some();
+                refuse.set(button == Some(1) && nofocus);
+            }
+            "keydown" => refuse.set(false),
+            _ if refuse.get() => {
+                event.prevent_default();
+                event.stop_immediate_propagation();
+            }
+            _ => {}
+        }
+    }) as Box<dyn FnMut(_)>);
+    for name in ["pointerdown", "keydown", "paste"] {
+        window.add_event_listener_with_callback_and_bool(name, middle.as_ref().unchecked_ref(), true).ok();
+    }
+    middle.forget();
 }
 
 /// The message line at the foot of the stage, said aloud too.
@@ -2940,13 +2953,12 @@ mod tests {
     fn text_that_arrives_late_in_a_hidden_pane_leaves_the_tab_in_front() {
         let (state, store) = page(&["harbour", "cliff"]);
         let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
-        for (width, front) in [(390.0, ids[1]), (900.0, ids[1]), (1600.0, ids[0])] {
+        for width in [390.0, 900.0, 1600.0] {
             state.workspace_px.set(width);
             surface::focus(state, ids[1]);
-            // As tabs or stops: the end of a word being composed as the author left. Side by
-            // side, typing says where the author is.
-            author_typed(state, store, state.pane(ids[0]).unwrap());
-            assert_eq!(state.layout.with(|l| l.focus), front, "at {width}px");
+            // The end of a word being composed as the author left.
+            super::super::composing::letting_go(|| author_typed(state, store, state.pane(ids[0]).unwrap()));
+            assert_eq!(state.layout.with(|l| l.focus), ids[1], "at {width}px");
         }
     }
 
