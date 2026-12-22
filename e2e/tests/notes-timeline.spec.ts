@@ -382,7 +382,7 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   await expect(page.locator("#tl-rail .tl-held")).toHaveCount(0);
   // And the note itself reads the same date.
   await openNote(page, "Letter");
-  await expect(page.locator("#note-facet-when")).toHaveText(String(y));
+  await expect(page.locator("[data-facet=when]")).toHaveText(String(y));
 });
 
 test("opening an event from the timeline saves the note being left", async ({ page }) => {

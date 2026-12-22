@@ -140,6 +140,11 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await expect(confirm).toBeHidden();
   await expect(page.locator(".binder-toast")).toContainText("Tidewater moved to the trash.");
   await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
+  // The pane showing Beta readers keeps it (split panes, on by default since P10f), and
+  // the manuscript's view is The Salt Road's.
+  await expect(page.locator(".pane .chapters-pane-header", { hasText: "Beta Readers" })).toHaveCount(1);
+  await chrome(page);
+  await row(page, "The Salt Road").locator(".brow").click();
   await expect(header(page)).toContainText("The Salt Road");
   await expect.poll(async () => (await manuscripts(page, bookId)).map((m) => m.id), { timeout: 30_000 }).toEqual([primary]);
 

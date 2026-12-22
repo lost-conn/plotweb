@@ -348,9 +348,9 @@ test("pinning a parent keeps its own dates under auto-fit, and survives a reload
   // The pin lives in the note's facet strip, beside its time.
   await barHit(page, "Siege").click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Siege");
-  await expect(page.locator("#note-facet-pin")).toHaveText(/Pin dates/);
-  await page.locator("#note-facet-pin").click();
-  await expect(page.locator("#note-facet-pin")).toHaveClass(/is-on/);
+  await expect(page.locator("[data-facet=pin]")).toHaveText(/Pin dates/);
+  await page.locator("[data-facet=pin]").click();
+  await expect(page.locator("[data-facet=pin]")).toHaveClass(/is-on/);
   await expect
     .poll(async () => (await notesJson(page, bookId)).notes.find((n) => n.id === ids.get("Siege"))?.pinned)
     .toBe(true);
@@ -366,8 +366,8 @@ test("pinning a parent keeps its own dates under auto-fit, and survives a reload
 
   // Unpinned: fitted again, and the stored value is a clear, not a leftover.
   await barHit(page, "Siege").click();
-  await page.locator("#note-facet-pin").click();
-  await expect(page.locator("#note-facet-pin")).not.toHaveClass(/is-on/);
+  await page.locator("[data-facet=pin]").click();
+  await expect(page.locator("[data-facet=pin]")).not.toHaveClass(/is-on/);
   await expect
     .poll(async () => (await notesJson(page, bookId)).notes.find((n) => n.id === ids.get("Siege"))?.pinned ?? false)
     .toBe(false);

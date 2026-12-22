@@ -153,7 +153,6 @@ fn sigil_menu(__scope: &mut RenderScope, state: BookState, book_id: String) -> N
     rsx! {
         div {
             class: "sigil-menu",
-            id: "sigil-menu",
             style: {move || {
                 let Some(caret) = state.sigil_caret.get() else {
                     return "display:none;".to_string();
@@ -453,7 +452,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                     let on = open_note(state, store).map(|n| n.is_event()).unwrap_or(false);
                     if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                 }},
-                id: "note-facet-event",
+                data-facet: "event",
                 // Event is not a toggle: a note becomes an event by being given a time,
                 // so this opens the time field rather than flipping a flag that would
                 // leave a note claiming to be an event with nothing to place it by.
@@ -467,7 +466,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                     let on = open_note(state, store).map(|n| n.is_entity).unwrap_or(false);
                     if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                 }},
-                id: "note-facet-entity",
+                data-facet: "entity",
                 onclick: {
                     let book_id = book_id.clone();
                     move || {
@@ -488,7 +487,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
                         let on = open_note(state, store).map(|n| n.pinned).unwrap_or(false);
                         if on { "note-facet is-on is-button" } else { "note-facet is-button" }
                     }},
-                    id: "note-facet-pin",
+                    data-facet: "pin",
                     title: "Pinned: the timeline draws this event across its own dates, never stretched to fit the events inside it",
                     onclick: {
                         let book_id = pin_book.clone();
@@ -505,7 +504,7 @@ fn facet_strip(__scope: &mut RenderScope, state: BookState, store: AppStore, boo
             }
             div {
                 class: "note-facet-span",
-                id: "note-facet-when",
+                data-facet: "when",
                 title: "When this happens — click to change",
                 onclick: move || open_time_editor(state, store),
                 {move || time_summary(state, store)}

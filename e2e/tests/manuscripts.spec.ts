@@ -4,6 +4,7 @@ import { createBetaLink, createNote, openChapter, openNote, serverNotes, typeInE
 import { binderBook, chrome, drag, row, typeTitle } from "./binder-helpers";
 import { asReader, contents, openContents, openPage } from "./reader-helpers";
 import { secondManuscript } from "./legacy-device";
+import { onePane } from "./panes-helpers";
 
 /**
  * Phase P, P9c: the client follows the open manuscript (`docs/phase-p9-manuscripts.md`
@@ -209,6 +210,9 @@ test("Find searches this manuscript or all of them, and Replace all touches only
 
 test("a project reopens into the manuscript last opened on this device", async ({ page }) => {
   test.setTimeout(240_000);
+  // The page with no layout to put up: with split panes on (P10f's default) a reload puts
+  // up the stored layout instead (panes.spec.ts, "opened with none for a layout").
+  await onePane(page);
   const { bookId } = await twoManuscripts(page);
   await openManuscript(page, "Tidewater");
   await page.reload();
@@ -241,7 +245,7 @@ test("\"Set the levels\" opens the stack of the scene's own manuscript", async (
   await openManuscript(page, "The Salt Road");
   await chrome(page);
   await row(page, "Spring tide").locator(".brow").click();
-  const banner = page.locator("#banner-beyond-stack");
+  const banner = page.locator("[data-banner=beyond-stack]");
   await expect(banner).toBeVisible({ timeout: 30_000 });
   await banner.locator(".binder-banner-act", { hasText: "Set the levels" }).click();
   await expect(view(page).locator(".chapters-pane-header")).toContainText("Tidewater");
@@ -271,7 +275,7 @@ test("\"Set the levels\" follows the scene, not the open manuscript", async ({ p
     .toContain("Spring tide");
   await expect(page.locator(".editor-title-input input")).toHaveValue("Spring tide");
   expect(await page.evaluate((k) => localStorage.getItem(k), `plotweb_open_ms/${bookId}`)).not.toBe(primary);
-  const banner = page.locator("#banner-beyond-stack");
+  const banner = page.locator("[data-banner=beyond-stack]");
   await expect(banner).toBeVisible({ timeout: 30_000 });
   await banner.locator(".binder-banner-act", { hasText: "Set the levels" }).click();
   await expect(view(page).locator(".chapters-pane-header")).toContainText("The Salt Road");

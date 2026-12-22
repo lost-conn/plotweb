@@ -540,9 +540,10 @@ pub(super) const NOT_READ: &str =
 pub(super) const OPENING: &str = "Opening\u{2026}";
 
 /// The author typed: the chrome fades while they write, unless this device turned that
-/// off (`store.chrome_fade_enabled`).
+/// off (`store.chrome_fade_enabled`). Not for the end of a word the page ended itself: the
+/// author has pressed something, and a phone's stops must not go from under the press.
 fn start_writing(state: BookState, store: AppStore) {
-    if store.chrome_fade_enabled.get() {
+    if store.chrome_fade_enabled.get() && !super::composing::let_go() {
         state.editor_writing.set(true);
     }
 }

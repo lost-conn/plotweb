@@ -36,7 +36,7 @@ const YEAR = 31_536_000;
 /** What the note `title` says its time is, read in its facet strip. */
 async function expectWhen(page: Page, title: string, reads: string) {
   await openNote(page, title);
-  await expect(page.locator("#note-facet-when")).toHaveText(reads);
+  await expect(page.locator("[data-facet=when]")).toHaveText(reads);
 }
 
 /** Type into a plain input at a human pace and check it arrived — see `typeInNote`. */
@@ -50,12 +50,12 @@ async function typeInto(page: Page, selector: string, text: string) {
 
 /** Date the open note by typing into its time field, and wait for the strip to say so. */
 async function setTime(page: Page, text: string, reads: string) {
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await expect(page.locator("#note-time-editor")).toBeVisible();
   await typeInto(page, "#note-time-editor input", text);
   await page.locator("#note-time-editor input").press("Enter");
   await expect(page.locator("#note-time-editor")).toBeHidden();
-  await expect(page.locator("#note-facet-when")).toHaveText(reads);
+  await expect(page.locator("[data-facet=when]")).toHaveText(reads);
 }
 
 /** Set one field of one row of the calendar form. */
@@ -113,9 +113,9 @@ test("a contemporary book dates a note with no setup at all", async ({ page }) =
   await createNote(page, "The wedding");
   await openNote(page, "The wedding");
 
-  await expect(page.locator("#note-facet-when")).toHaveText("Undated");
+  await expect(page.locator("[data-facet=when]")).toHaveText("Undated");
   // The hint names the default calendar's parts, so the author can see the shape.
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await expect(page.locator(".note-time-help")).toContainText("Year · Month · Day · Hour");
   await page.locator("#note-time-cancel button").click();
 
@@ -155,11 +155,11 @@ test("an invented calendar: all five time states round-trip through the server a
 
   // Approximate, typed loosely.
   await openNote(page, "The first frost");
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await typeInto(page, "#note-time-editor input", "c. 1206 low");
   await expect(page.locator(".note-time-preview")).toHaveText("Approximate · known to the Season");
   await page.locator("#note-time-set button").click();
-  await expect(page.locator("#note-facet-when")).toHaveText("~yr 1206, low");
+  await expect(page.locator("[data-facet=when]")).toHaveText("~yr 1206, low");
 
   // Open-ended.
   await openNote(page, "The exile");
@@ -172,17 +172,17 @@ test("an invented calendar: all five time states round-trip through the server a
   // Undated: dated, then taken back with the Undated button.
   await openNote(page, "Amberwork");
   await setTime(page, "1300", "yr 1300");
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await page.locator("#note-time-clear button").click();
-  await expect(page.locator("#note-facet-when")).toHaveText("Undated");
+  await expect(page.locator("[data-facet=when]")).toHaveText("Undated");
 
   // A mistake is refused with a reason, and nothing is written.
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await typeInto(page, "#note-time-editor input", "yr 1206, spring");
   await page.locator("#note-time-editor input").press("Enter");
   await expect(page.locator(".note-time-preview.is-error")).toContainText("spring");
   await page.locator("#note-time-cancel button").click();
-  await expect(page.locator("#note-facet-when")).toHaveText("Undated");
+  await expect(page.locator("[data-facet=when]")).toHaveText("Undated");
 
   const times = {
     "The breach": "yr 1206, dry, day 12, bell 9 – yr 1206, dry, day 13",
@@ -246,17 +246,17 @@ test("an invented calendar: all five time states round-trip through the server a
   await page.reload();
   await checkTimes();
   await openNote(page, "The first frost");
-  await expect(page.locator("#note-facet-when")).toHaveText("~yr 1206, low");
+  await expect(page.locator("[data-facet=when]")).toHaveText("~yr 1206, low");
   // The field is prefilled with what it reads as, so an unchanged Enter re-dates
   // nothing.
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await expect(page.locator("#note-time-editor input")).toHaveValue("~yr 1206, low");
   await page.locator("#note-time-editor input").press("Enter");
-  await expect(page.locator("#note-facet-when")).toHaveText("~yr 1206, low");
+  await expect(page.locator("[data-facet=when]")).toHaveText("~yr 1206, low");
 
   // The calendar screen reopens on the Accord, and resetting it re-reads every date
   // through the default calendar without touching a single stored tick.
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await page.locator("#note-time-calendar").click();
   await expect(page.locator("#calendar-name")).toHaveValue("The Accord");
   await page.locator("#calendar-reset button").click();
@@ -264,7 +264,7 @@ test("an invented calendar: all five time states round-trip through the server a
   await page.locator("#calendar-pane .calendar-head .rinch-action-icon").click();
   // Back to the note it was opened from.
   await expect(page.locator(".note-editor-topbar")).toContainText("The first frost");
-  await expect(page.locator("#note-facet-when")).toHaveText("~1206 Oct");
+  await expect(page.locator("[data-facet=when]")).toHaveText("~1206 Oct");
   expect((await bookJson(page, bookId)).calendar).toBeUndefined();
 });
 
@@ -287,7 +287,7 @@ test("the time field's calendar link is an exit that saves the note body", async
   await expect(surface).toContainText(text);
   expect(writes, "the 800ms debounce must still be pending").toEqual([]);
 
-  await page.locator("#note-facet-when").click();
+  await page.locator("[data-facet=when]").click();
   await page.locator("#note-time-calendar").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
   expectNoRestWrite(writes);
@@ -346,15 +346,15 @@ test.describe("on a phone", () => {
     await noteRow(page, "The ferry").locator(".brow").tap();
     await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
 
-    await page.locator("#note-facet-when").tap();
+    await page.locator("[data-facet=when]").tap();
     await expect(page.locator("#note-time-editor")).toBeVisible();
     await typeInto(page, "#note-time-editor input", "~1990 Jun");
     await page.locator("#note-time-set button").tap();
-    await expect(page.locator("#note-facet-when")).toHaveText("~1990 Jun");
+    await expect(page.locator("[data-facet=when]")).toHaveText("~1990 Jun");
 
-    await page.locator("#note-facet-when").tap();
+    await page.locator("[data-facet=when]").tap();
     await page.locator("#note-time-cancel button").tap();
     await expect(page.locator("#note-time-editor")).toBeHidden();
-    await expect(page.locator("#note-facet-when")).toHaveText("~1990 Jun");
+    await expect(page.locator("[data-facet=when]")).toHaveText("~1990 Jun");
   });
 });

@@ -30,6 +30,7 @@ import {
   setWhen,
   shows,
   typeIn,
+  SWITCH,
 } from "./panes-helpers";
 
 /**
@@ -136,6 +137,9 @@ test("one pane holds one editor, which opens a scene or a note, never one docume
 });
 
 test("the layout is kept on this device, one pane, and a later build's is never written over", async ({ page }) => {
+  // P10b's page: the switch off (on by default since P10f), so one pane whatever is stored.
+  // With it on, a layout this build cannot read is set aside (panes.spec.ts).
+  await page.addInitScript((k) => localStorage.setItem(k, "0"), SWITCH);
   await registerNewUser(page);
   const bookId = await createBook(page, "Panes kept");
   await importChapters(page, bookId, [{ title: "Only", paragraphs: ["One line."] }]);
@@ -233,7 +237,7 @@ test("every way of opening what a pane shows focuses that pane", async ({ page }
   await toLeft(page);
 
   // The scene's POV chip.
-  await pane(page, 0).locator("#scene-card .sc-full .sc-chip[data-field=pov] .sc-go, #scene-card .sc-full .sc-chip[data-field=pov]").first().click();
+  await pane(page, 0).locator(".scene-card .sc-full .sc-chip[data-field=pov] .sc-go, .scene-card .sc-full .sc-chip[data-field=pov]").first().click();
   await still(page, 1);
 
   // The note's "Appears in", the other way.
@@ -538,7 +542,7 @@ test("the timeline's ticks and the scene's Notes here open beside, or focus what
   // Ines says she is in Harbour.
   await clickRow(page, "Ines");
   await typeIn(page, 0, "@Harbour");
-  await page.locator("#sigil-menu .sigil-row").first().click();
+  await page.locator(".sigil-menu .sigil-row").first().click();
   await returnChrome(page);
   const tick = (title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
   await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
@@ -620,3 +624,68 @@ test("a scene deleted while another pane shows its note leaves that pane alone",
   await expect(row(page, "Ines")).toBeVisible();
   await oneEditorPerDocument(page);
 });
+
+// ── As tabs and as stops (P10f, §6, §8) ──────────────────────────────────────
+
+for (const [width, strip] of [
+  [900, "#pane-tabs"],
+  [390, "#pane-stops"],
+] as const) {
+  test(`as ${strip === "#pane-tabs" ? "tabs" : "stops"} (${width}px): opening what another one shows selects it`, async ({ page }) => {
+    test.setTimeout(240_000);
+    await sceneAndPov(page, `Once ${width}`);
+    await page.setViewportSize({ width, height: 800 });
+    const tabs = page.locator(`${strip} [role=tab]`);
+    await expect(tabs).toHaveText(["Harbour", "Ines"]);
+    const refetched: string[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "GET" && /\/(chapters|notes)\/[0-9a-f-]{36}$/.test(r.url())) refetched.push(r.url());
+    });
+    /** Tab `n` is selected, its pane the one drawn; nothing was opened twice. */
+    const at = async (n: number) => {
+      await expect(tabs.nth(n)).toHaveAttribute("aria-selected", "true");
+      await focused(page, n);
+      await expect(page.locator(".pane:visible")).toHaveCount(1);
+      await expect(pane(page, n)).toBeVisible();
+      await paneCount(page, 2);
+      await expect(tabs).toHaveText(["Harbour", "Ines"]);
+      await oneEditorPerDocument(page);
+    };
+    const toHarbour = async () => {
+      await returnChrome(page);
+      await tabs.nth(0).click();
+      await at(0);
+    };
+    await toHarbour();
+
+    // A binder row: plain, with Shift, with Alt.
+    await clickRow(page, "Ines");
+    await at(1);
+    await toHarbour();
+    await clickRow(page, "Ines", "Shift");
+    await at(1);
+    await toHarbour();
+    await clickRow(page, "Ines", "Alt");
+    await at(1);
+    await toHarbour();
+
+    // A row's ⋯ menu: Open beside.
+    await binderUp(page);
+    await menu(page, "Ines", "Open beside");
+    await at(1);
+    await toHarbour();
+
+    // The scene's POV chip (on a phone, in its card's sheet).
+    const front = pane(page, 0);
+    if (width <= 768) await front.locator(".sc-fold").click();
+    const card = width <= 768 ? front.locator(".sc-sheet") : front.locator(".scene-card .sc-full");
+    await card.locator(".sc-chip[data-field=pov] [role=button]").first().click();
+    await at(1);
+
+    // The note's "Appears in", the other way.
+    await returnChrome(page);
+    await pane(page, 1).locator("#note-appears").getByText("Harbour").first().click();
+    await at(0);
+    expect(refetched, "nothing shown was fetched again").toEqual([]);
+  });
+}

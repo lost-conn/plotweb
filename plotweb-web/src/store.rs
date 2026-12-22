@@ -57,7 +57,8 @@ pub struct AppStore {
     /// [`crate::chrome_settings`]). Defaults on.
     pub chrome_fade_enabled: Signal<bool>,
     /// Whether a project's page can show panes side by side on **this device** (phase P,
-    /// P10c; see [`crate::panes_settings`]). Off by default until P10f.
+    /// P10c; see [`crate::panes_settings`]). On by default since P10f; a device that turned
+    /// it off keeps it off.
     pub split_panes: Signal<bool>,
     /// Books this build is too old to sync: the server answered `426` for them, so the
     /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
@@ -131,7 +132,7 @@ impl AppStore {
             user_dictionary: Signal::new(Vec::new()),
             spellcheck_enabled: Signal::new(true),
             chrome_fade_enabled: Signal::new(true),
-            split_panes: Signal::new(false),
+            split_panes: Signal::new(true),
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
