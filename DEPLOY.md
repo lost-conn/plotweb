@@ -110,8 +110,17 @@ Rolling back past such a release then means one of:
   that manuscript's nodes into the primary, so tell authors with several manuscripts
   not to restore versions until it is rolled forward.
 
-Rolling forward again needs neither. Take a copy of the rhypedb directory before merging
-such a release into `release`.
+Rolling forward again needs neither.
+
+**The copy is taken by the server itself** (`src/schema_backup.rs`): the first boot of a
+build whose schema is new to the store copies the canonical store, rhypedb and SQLite into
+`/data/backups/pre-schema-<UTC>/` before opening any of them, and logs
+`[schema] backup /data/backups/pre-schema-<UTC> ok: …`. Check for that line after such a
+release. If the copy cannot be made the server logs `[schema] NOT STARTING` and exits with
+nothing changed, so `jkbase rollback` works: free some space, or roll back. To restore
+(server stopped), as under "Git freeze backup" below, with `B=/data/backups/pre-schema-<UTC>`.
+The schema a store was last opened with is stamped in `/data/rhypedb/PLOTWEB_SCHEMA`; do not
+delete it (the next boot would only take another copy). These copies are never pruned.
 
 ## Environment variables and secrets
 
