@@ -1983,8 +1983,9 @@ the account cannot open is never drawn, and its record is not touched.
   now ends it first, where it was written (`panes-ime.spec.ts`). Since 2026-12-21 so does
   any press, with one pane too, and any change of what the pane shows
   (`pages/book/composing.rs`; `composing-leave.spec.ts`).
-  The panes' own keys do nothing while a word is being composed. On the desktop rinch drops
-  an unfinished composition when its editor loses the keyboard, as with one pane.
+  The panes' own keys do nothing while a word is being composed. On the desktop rinch
+  dropped an unfinished composition when its editor lost the keyboard; since the pin with
+  `finish_composition` it writes the word where it was begun, as the web does.
 - Closing a pane, or a page with several, left its surface bound and its document counted as
   open for good (§18 item 10; 19.1 item 7).
 
@@ -2056,8 +2057,8 @@ To run the real page: §17.8's desktop steps with `;page=real` added to
   in it Bold, with the binder a sheet too, which stayed shut; the focused pane closed twice
   and typed on at once, each time into the neighbour.
 - **Not tried**: a real input method (the composition spec drives Chrome's own events), and
-  Firefox. On the desktop an unfinished composition is dropped when its editor loses the
-  keyboard, which is rinch's rule for every editor.
+  Firefox. On the desktop an unfinished composition was dropped when its editor lost the
+  keyboard, rinch's rule for every editor then (§19.4 says what replaced it).
 
 ---
 
@@ -2727,6 +2728,8 @@ Each fault below was made to fail first in the browser, on the reviewed build
    after #140 has given that scene the keyboard back). A press inside the word's own pane
    stays as #140 left it. `composing::watch` starts with no composition under way: one
    ended with the last page (its title field) was still counted.
+   On the desktop the engine ends the word, before the page hears of the press, and says
+   that the author left it (`rinch::editor::composition_left`), so the same holds there.
 7. **Smaller.** Pinch zoom is no keyboard (`keyboard_is_up` counts the viewport's scale). A
    refused long press no longer swallows the next click (`stop_released`). Only the main
    button is a long press. Two stale comments. On Linux a middle click on a tab's ×, which
