@@ -24,7 +24,7 @@ use serde_json::{Map, Value};
 
 /// Schema SDL baked into the binary so it always matches the code that queries
 /// it (the same approach as the bundled SQL migrations).
-const SCHEMA_SDL: &str = include_str!("../../../rhypedb/schema.rhype");
+pub(crate) const SCHEMA_SDL: &str = include_str!("../../../rhypedb/schema.rhype");
 
 #[derive(Debug)]
 pub enum RhypeError {
@@ -107,7 +107,7 @@ impl RhypeStore {
 
     /// [`Self::open`] with another schema: what an older build opened the store with
     /// (the schema-evolution tests).
-    fn open_with(data_dir: impl AsRef<Path>, sdl: &str) -> RhypeResult<Self> {
+    pub(crate) fn open_with(data_dir: impl AsRef<Path>, sdl: &str) -> RhypeResult<Self> {
         let schema = parse_schema(sdl)
             .map_err(|e| RhypeError::Open(format!("schema parse: {e}")))?;
         let db = Database::open(schema, data_dir).map_err(|e| RhypeError::Open(e.to_string()))?;

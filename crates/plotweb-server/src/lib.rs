@@ -31,6 +31,7 @@ pub mod rhype;
 pub mod rhype_migrate;
 pub mod reconcile;
 pub mod routes;
+pub mod schema_backup;
 pub mod shadow;
 pub mod structure;
 pub mod sync;
@@ -253,6 +254,27 @@ pub async fn boot_state(
     email: Option<Arc<EmailService>>,
     opts: &f6::Options,
 ) -> AppState {
+    // A build whose metadata schema is new to this store: everything is copied first, or the
+    // server stops here with the stores as the build before it left them.
+    {
+        let (db, rhype, crdt, root, reserve) = (
+            db_url.to_string(),
+            rhype_dir.as_ref().to_path_buf(),
+            crdt_dir.clone(),
+            opts.backup_root.clone(),
+            opts.reserve_bytes,
+        );
+        let copied =
+            tokio::task::spawn_blocking(move || schema_backup::prepare(&db, &rhype, &crdt, &root, reserve))
+                .await
+                .unwrap_or_else(|e| Err(format!("the backup worker panicked: {e}")));
+        if let Err(why) = copied {
+            panic!(
+                "[schema] NOT STARTING: the copy due before this build first opens the stores failed: {why}. \
+                 Nothing was changed: fix the cause (usually disk space), or go back to the build before."
+            );
+        }
+    }
     let decision = f6::prepare(db_url, &book_dir, rhype_dir.as_ref(), &crdt_dir, opts).await;
     let mode = match decision {
         f6::Decision::Frozen(_) => Mode::Frozen,
@@ -372,7 +394,11 @@ pub async fn build_state_with(
     }
     db::run_migration_003(&pool).await;
 
+    let rhype_dir = rhype_dir.as_ref();
     let rhype = rhype::RhypeStore::open(rhype_dir).expect("failed to open rhypedb store");
+    if let Err(e) = schema_backup::stamp(rhype_dir) {
+        eprintln!("[schema] could not record the store's schema (the next boot copies everything again): {e}");
+    }
     rhype_migrate::migrate_sqlite_to_rhype(&pool, &rhype).await;
 
     AppState {
