@@ -54,6 +54,7 @@ use rinch_storage::FsStore;
 use rinch_core::Signal;
 
 use crate::rinch_backend::EditorHandle;
+use crate::unstored::{Onto, Typed};
 
 /// IndexedDB database / object-store names for the web backend.
 #[cfg(target_arch = "wasm32")]
@@ -287,6 +288,10 @@ impl DocStore {
         }
     }
 
+    pub(crate) fn backend(&self) -> &Rc<dyn Store> {
+        &self.backend
+    }
+
     fn manifest_key(&self) -> String {
         format!("{}/manifest", self.doc_id)
     }
@@ -447,7 +452,7 @@ impl DocStore {
     }
 
     /// The document's line ([`Compacted`]), as stored.
-    async fn read_line(&self) -> StorageResult<Option<String>> {
+    pub(crate) async fn read_line(&self) -> StorageResult<Option<String>> {
         Ok(self
             .backend
             .get(&self.line_key())
@@ -555,6 +560,21 @@ impl DocStore {
         Ok(Appended::Stored)
     }
 
+    /// Append `deltas`, typed on a page that has gone ([`crate::unstored`]), to the live
+    /// generation, in order. The caller holds the lock and has checked that they continue
+    /// what is stored. Keyed as nobody's in this tab: if it holds the document open, its
+    /// editor has not seen them ([`Self::only_ours`]).
+    pub(crate) async fn append_kept(&self, deltas: &[Vec<u8>]) -> StorageResult<()> {
+        let _storing = Storing::begin(&self.doc_id);
+        let Some(generation) = self.read_manifest().await? else { return Ok(()) };
+        let whose = new_line();
+        for delta in deltas {
+            let key = format!("{}{:010}-{}", self.delta_prefix(&generation), next_delta_seq(), &whose[..12]);
+            self.backend.put(&key, delta).await?;
+        }
+        Ok(())
+    }
+
     /// Whether everything stored is this tab's own, by key alone: one generation, `ours`,
     /// whose deltas this tab appended. What the store holds is then what this tab holds
     /// (a cheap answer to "did another tab store anything?").
@@ -659,7 +679,7 @@ thread_local! {
     static TAB: String = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
 }
 
-fn tab_tag() -> String {
+pub(crate) fn tab_tag() -> String {
     TAB.with(Clone::clone)
 }
 
@@ -702,10 +722,15 @@ fn next_gen(prev: Option<&str>) -> String {
 /// without duplication.
 struct OutboundSink {
     store: DocStore,
+    book_id: String,
+    /// This session's number ([`Typed`]).
+    no: u64,
+    /// The document this session started from, until that is stored itself (on `line`).
+    base: RefCell<Option<Rc<[u8]>>>,
     generation: RefCell<Option<String>>,
     /// The line ([`Compacted`]) this session's document continues, once known.
     line: RefCell<Option<String>>,
-    pending: RefCell<Vec<Vec<u8>>>,
+    pending: RefCell<Vec<Typed>>,
     /// Something was typed while nothing counted it: the sync engine holds a body from its
     /// registration on, which comes after this sink's document is stored. Whoever
     /// registers the session (or finds its pane gone) counts it ([`register_body_session`]).
@@ -713,9 +738,12 @@ struct OutboundSink {
 }
 
 impl OutboundSink {
-    fn new(store: DocStore) -> Rc<Self> {
+    fn new(store: DocStore, book_id: &str) -> Rc<Self> {
         Rc::new(Self {
             store,
+            book_id: book_id.to_string(),
+            no: crate::unstored::next_sink(),
+            base: RefCell::new(None),
             generation: RefCell::new(None),
             line: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
@@ -724,8 +752,14 @@ impl OutboundSink {
     }
 
     /// Record one local-edit delta: persist it under the live generation, or buffer
-    /// it until the generation is known.
+    /// it until the generation is known. Listed until then as typed and not stored
+    /// ([`crate::unstored`]), so a page that goes first can keep it.
     fn record(&self, delta: Vec<u8>) {
+        let onto = match (self.line.borrow().clone(), self.base.borrow().clone()) {
+            (Some(line), _) => Some(Onto::Line(line)),
+            (None, base) => base.map(Onto::Base),
+        };
+        let delta = Typed::begin(self.store.doc_id(), &self.book_id, self.no, onto, delta);
         match self.generation.borrow().clone() {
             Some(generation) => self.persist(generation, delta),
             None => {
@@ -763,12 +797,15 @@ impl OutboundSink {
                 return true;
             }
             let line = self.line.borrow().clone();
-            for (at, delta) in pending.iter().enumerate() {
-                match self.store.append_unlocked(line.as_deref(), &generation, next_delta_seq(), delta).await {
-                    Ok(Appended::Stored) => {}
+            self.base.borrow_mut().take();
+            pending.iter().for_each(|typed| typed.on_line(line.as_deref()));
+            let mut pending = std::collections::VecDeque::from(pending);
+            while let Some(typed) = pending.pop_front() {
+                match self.store.append_unlocked(line.as_deref(), &generation, next_delta_seq(), &typed.delta).await {
+                    Ok(Appended::Stored) => typed.stored(),
                     Ok(Appended::LineMoved) => {
                         // In front of what was typed since: deltas stay in order.
-                        self.pending.borrow_mut().splice(0..0, pending[at..].iter().cloned());
+                        self.pending.borrow_mut().splice(0..0, std::iter::once(typed).chain(pending));
                         *self.generation.borrow_mut() = Some(generation);
                         return false;
                     }
@@ -786,8 +823,11 @@ impl OutboundSink {
             *self.line.borrow_mut() = line;
         }
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
-        for delta in pending {
-            self.persist(generation.clone(), delta);
+        let line = self.line.borrow().clone();
+        self.base.borrow_mut().take();
+        for typed in pending {
+            typed.on_line(line.as_deref());
+            self.persist(generation.clone(), typed);
         }
     }
 
@@ -795,18 +835,19 @@ impl OutboundSink {
     /// compacted the document since this one did, [`DocStore::append_live`]). If another
     /// tab put a different document in its place, this tab adopts that one instead
     /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside.
-    fn persist(&self, generation: String, delta: Vec<u8>) {
+    fn persist(&self, generation: String, typed: Typed) {
         let seq = next_delta_seq();
         let store = self.store.clone();
         let line = self.line.borrow().clone();
         spawn(async move {
-            match store.append_live(line.as_deref(), &generation, seq, &delta).await {
-                Ok(Appended::Stored) => {}
-                Ok(Appended::LineMoved) => {
-                    if let Err(e) = adopt_moved_line(store.doc_id()).await {
-                        log::warn!("local-first: {}: could not take the stored document: {e}", store.doc_id());
+            match store.append_live(line.as_deref(), &generation, seq, &typed.delta).await {
+                Ok(Appended::Stored) => typed.stored(),
+                Ok(Appended::LineMoved) => match adopt_moved_line(store.doc_id()).await {
+                    Ok(()) => typed.stored(),
+                    Err(e) => {
+                        log::warn!("local-first: {}: could not take the stored document: {e}", store.doc_id())
                     }
-                }
+                },
                 Err(e) => log::warn!("local-first: append delta failed: {e}"),
             }
         });
@@ -859,7 +900,8 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
         if !claim.stands() {
             return Ok(None);
         }
-        let sink = OutboundSink::new(store.clone());
+        let sink = OutboundSink::new(store.clone(), &book_id);
+        *sink.line.borrow_mut() = stored_line.clone();
         let out = sink.clone();
         if handle
             .start_collaboration_guest(&stored.snapshot, move |delta| out.record(delta))
@@ -1964,7 +2006,7 @@ pub(crate) async fn has_seed(doc_id: &str) -> bool {
 
 /// Record the document body `doc_id` was seeded with from the server's text. Not for a
 /// body made on this device: no other copy exists, so there is nothing to carry onto.
-async fn record_seed_in(backend: &Rc<dyn Store>, doc_id: &str, snapshot: &[u8]) -> StorageResult<()> {
+pub(crate) async fn record_seed_in(backend: &Rc<dyn Store>, doc_id: &str, snapshot: &[u8]) -> StorageResult<()> {
     if BORN_HERE.with(|b| b.borrow().contains(doc_id)) {
         return Ok(());
     }
@@ -2681,9 +2723,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
     // between would be in neither the kept copy nor the new one. A new line: every other tab
     // holding this body adopts the server's copy at its next write rather than merging
     // its own (unrelated) one into it.
-    let sink = OutboundSink::new(store.clone());
+    let sink = OutboundSink::new(store.clone(), &book_id);
     let unsent = body_unsent(doc_id).await;
     let outcome = crate::doc_lock::locked(doc_id, async {
+        crate::unstored::restore_unlocked(&store).await;
         let seed = read_seed_in(&store.backend, doc_id).await?;
         let stored_line = store.read_line().await?;
         let stored = store.load().await?;
@@ -2747,6 +2790,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                     (install, adopt, kept, carried)
                 }
             };
+        match adopt {
+            Some(_) => *sink.line.borrow_mut() = stored_line.clone(),
+            None => *sink.base.borrow_mut() = Some(install.as_slice().into()),
+        }
         let out = sink.clone();
         if handle
             .start_collaboration_guest(&install, move |delta| out.record(delta))
@@ -2776,7 +2823,11 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         // stored, and will find the line moved: this tab is on the new one already, so
         // [`adopt_moved_line`] has nothing to take. (It took the stored document a second
         // time, with what had been typed since set aside.)
-        with_body_session(doc_id, |s| *s.sink.line.borrow_mut() = sink.line.borrow().clone());
+        with_body_session(doc_id, |s| {
+            *s.sink.line.borrow_mut() = sink.line.borrow().clone();
+            // Carried onto the copy installed, or kept beside it.
+            crate::unstored::taken_in(s.sink.no);
+        });
         drop_seed_in(&store.backend, doc_id).await;
         Ok(Outcome::Installed { kept, carried })
     })
@@ -2966,6 +3017,7 @@ async fn carry_closed_body_in(
         if bound_anywhere(doc_id) {
             return Ok(ClosedCarry::Open);
         }
+        crate::unstored::restore_unlocked(&store).await;
         let Some(seed) = read_seed_in(backend, doc_id).await? else {
             return Ok::<_, rinch_storage::StorageError>(ClosedCarry::Cannot);
         };
@@ -3416,7 +3468,9 @@ pub(crate) fn sweep_kept_note_saves(drop: impl Fn(&str, &str, &str) -> bool) -> 
 /// JSON the editor saves), or `None` when there is none to read whole (not stored here,
 /// or being replaced by another tab) or it does not load.
 pub(crate) async fn stored_body_content(doc_id: &str) -> StorageResult<Option<String>> {
-    match DocStore::open(doc_id).await?.load_whole().await? {
+    let store = DocStore::open(doc_id).await?;
+    crate::unstored::restore(&store).await;
+    match store.load_whole().await? {
         Stored::Whole(doc) => Ok(project_rescue(&doc)),
         _ => Ok(None),
     }
@@ -3693,6 +3747,8 @@ async fn attach_body_locked(
     // One-time recovery for documents written before the surface-binding fix: what is
     // stored once it is over is this body's document.
     body_docs_swept(&store.backend).await?;
+    // What was typed as an earlier page went away, and is not in the stored document yet.
+    crate::unstored::restore_unlocked(store).await;
 
     loop {
         // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
@@ -3719,7 +3775,10 @@ async fn attach_body_locked(
         let Some(persisted) = loaded else {
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         };
-        let sink = OutboundSink::new(store.clone());
+        let sink = OutboundSink::new(store.clone(), book_id);
+        // Stored already, on this line: what is typed before the compaction below is done
+        // continues it.
+        *sink.line.borrow_mut() = line.clone();
         let out = sink.clone();
         // The author may have clicked into the text shown while this waited.
         let opened = crate::pages::editor_utils::keeping_caret(handle, || {
@@ -3792,13 +3851,16 @@ async fn keep_typed_aside(store: &DocStore, base: &PersistedDoc, sink: &Outbound
         if typed.is_empty() {
             return Ok(());
         }
-        copy.deltas.extend(typed);
+        copy.deltas.extend(typed.iter().map(|t| t.delta.to_vec()));
+        let done = || typed.iter().for_each(Typed::stored);
         if let Some(stored) = store.load().await?
             && body_adds_nothing(&copy, &stored, true)
         {
+            done();
             continue;
         }
         rescue_locked(store.doc_id(), keep_stored_copy(&store.backend, store.doc_id(), &copy)).await?;
+        done();
         announce_rescues().await;
     }
 }
@@ -3878,7 +3940,7 @@ async fn seed_and_host_kind(
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     crate::pages::editor_utils::keeping_caret(handle, || kind.seed_editor(handle, seed_content));
 
-    let sink = OutboundSink::new(store.clone());
+    let sink = OutboundSink::new(store.clone(), book_id);
     let out = sink.clone();
     let snapshot = match handle.start_collaboration_host(move |delta| out.record(delta)) {
         Ok(snapshot) => snapshot,
@@ -3900,6 +3962,7 @@ async fn seed_and_host_kind(
             return Ok(None);
         }
     };
+    *sink.base.borrow_mut() = Some(snapshot.as_slice().into());
     open_for_typing(claim, handle, book_id);
     // What it was seeded with, first: what the author types from here on is the difference,
     // carried onto the server's copy should that replace this one ([`install_server_body`]).
@@ -4703,7 +4766,7 @@ mod tests {
                     moves: RefCell::new(Some(Box::new(moves))),
                 });
                 use_test_backend(backend.clone());
-                let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc));
+                let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc), "book");
                 // For "adopt", this tab's line is not the stored one: another tab moved it.
                 sink.publish(generation, Some(if step == "adopt" { "an older line".to_string() } else { line }));
                 assert!(claim_surface(surface, doc));
@@ -4786,7 +4849,7 @@ mod tests {
                     moves: RefCell::new(Some(Box::new(types))),
                 });
                 use_test_backend(backend.clone());
-                let sink = OutboundSink::new(DocStore::with_backend(backend, doc));
+                let sink = OutboundSink::new(DocStore::with_backend(backend, doc), "book");
                 sink.publish(generation, Some(if adopts { "an older line".to_string() } else { line }));
                 assert!(claim_surface(surface, doc));
                 register_body_session(BodySession {
@@ -4863,7 +4926,7 @@ mod tests {
         assert!(handle.insert_text("Not stored yet. "));
         let (generation, line) = block_on(DocStore::with_backend(disk.clone(), doc).replace_unlocked(mine)).unwrap();
         use_test_backend(backend.clone());
-        let sink = OutboundSink::new(DocStore::with_backend(backend, doc));
+        let sink = OutboundSink::new(DocStore::with_backend(backend, doc), "book");
         sink.publish(generation, Some(line));
         assert!(claim_surface(surface, doc));
         register_body_session(BodySession {
@@ -5804,6 +5867,69 @@ mod tests {
         let extra = b.edited(&shown, &shown_node, &b.para("Written on device A. And more. Stored. Only this tab."));
         assert_eq!(tab_copy_to_keep(Some(extra.clone()), &stored, false), Some(extra), "an extra sentence: kept");
         assert!(tab_copy_to_keep(Some(b"not a document".to_vec()), &stored, false).is_some());
+    }
+
+    /// The page went while a body opened here for the first time was still on its way into
+    /// the store: what was typed is kept with the document it was typed into, and the next
+    /// page puts both where they belong, whatever it finds there, and only once.
+    #[test]
+    fn typing_kept_with_its_own_document_is_taken_in_wherever_that_got_to() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Finds {
+            /// Nothing: the document never reached the store.
+            Nothing,
+            /// The document, stored after all.
+            Itself,
+            /// The server's copy, swept in since.
+            Servers,
+            /// The server's copy, rewritten where this device typed.
+            Conflict,
+        }
+        let b = Bodies::new();
+        for finds in [Finds::Nothing, Finds::Itself, Finds::Servers, Finds::Conflict] {
+            crate::account::take_account_for_test(Some("ada"));
+            let canonical = match finds {
+                Finds::Conflict => b.hosted(&b.para("Rewritten on device A.")),
+                _ => b.canonical(),
+            };
+            let (seed, seeded_node) = b.seeded_from(&b.canonical());
+            let typed_node = b.para("Written on device A. And more. Typed.");
+            let typed = b.edited(&seed, &seeded_node, &typed_node);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            use_test_backend(backend.clone());
+            let doc = "chapter:first-open";
+            let store = DocStore::with_backend(backend.clone(), doc);
+
+            let sink = OutboundSink::new(store.clone(), "book");
+            *sink.base.borrow_mut() = Some(seed.as_slice().into());
+            sink.record(delta_between(&seed, &typed));
+            crate::unstored::keep_now();
+            let left = crate::unstored::page_gone_for_test();
+            assert_eq!(left.len(), 1, "{finds:?}");
+            match finds {
+                Finds::Nothing => {}
+                Finds::Itself => drop(block_on(store.replace_unlocked(&seed)).unwrap()),
+                Finds::Servers | Finds::Conflict => drop(block_on(store.replace_unlocked(&canonical)).unwrap()),
+            }
+            // Twice: the page may go again before the entry does.
+            for round in 0..2 {
+                crate::unstored::left_for_test(&left);
+                block_on(crate::unstored::restore(&store));
+                assert!(crate::unstored::page_gone_for_test().is_empty(), "{finds:?} {round}: forgotten");
+                let stored = crate::sync::body_whole(&block_on(store.load()).unwrap().expect("stored")).unwrap();
+                let shown: DocNode = serde_json::from_str(&project_rescue(&whole(stored)).unwrap()).unwrap();
+                let expected = if finds == Finds::Conflict { b.para("Rewritten on device A.") } else { typed_node.clone() };
+                assert_eq!(b.schema.node_from_doc(&shown).unwrap(), expected, "{finds:?} {round}");
+                let kept = block_on(rescued_copies_in(&backend)).unwrap().len();
+                assert_eq!(kept, usize::from(finds == Finds::Conflict), "{finds:?} {round}: kept aside once");
+            }
+            if finds == Finds::Nothing {
+                // What a 409 needs to carry the typing onto the server's copy.
+                assert_eq!(block_on(read_seed_in(&backend, doc)).unwrap(), Some(seed.clone()));
+            }
+            crate::sync::forget_unsent_label(doc);
+        }
     }
 
     /// A device typed into a chapter it had just seeded from the server's text, before its

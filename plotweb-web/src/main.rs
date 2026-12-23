@@ -31,6 +31,7 @@ pub(crate) mod open_page;
 pub(crate) mod account;
 pub(crate) mod logout;
 pub mod store;
+mod unstored;
 pub mod sync;
 pub mod router;
 pub mod pages;
@@ -175,6 +176,8 @@ fn app() -> NodeHandle {
 
     // Another tab of the browser signing out, or in as someone else, is this tab's too.
     crate::account::install(store);
+    // Typing the device's store has not taken yet is kept when the page is hidden or goes.
+    crate::unstored::install();
     // A sign-out the server did not hear is sent again, on a timer and whenever the tab
     // wakes, not only when the browser says it is back online.
     logout::install(store);

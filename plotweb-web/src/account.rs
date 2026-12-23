@@ -64,6 +64,8 @@ pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
         // Note saves kept in `localStorage` past their age, whoever made them.
         crate::local_project::sweep_kept_saves();
         crate::word_goals::sweep();
+        // What this account typed as an earlier page went away.
+        crate::unstored::restore_all();
         // A sign-in replaced the browser's session: a sign-out still owed for the last
         // one must not be sent now (it would end this one).
         crate::logout::settled_by_sign_in(store);
@@ -274,6 +276,7 @@ fn forget(store: AppStore) {
     // Nor may its custom spellcheck words be the next account's.
     crate::local_dictionary::forget_account(store);
     crate::sync::forget_account();
+    crate::unstored::forget_account();
     crate::local_store::release_surfaces();
     crate::local_book::forget_account(store);
     crate::local_user::forget_account();

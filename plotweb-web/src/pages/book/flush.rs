@@ -166,8 +166,9 @@ pub(in crate::pages::book) fn flush_all(state: BookState, store: AppStore) {
 
 /// The page is going away or out of sight (`pagehide`, or `visibilitychange` to hidden):
 /// write what is waiting for the project now, while the page can still issue writes. Only
-/// the structure's own writes (a chapter title, an open note's save, a synopsis being typed): a chapter's prose is
-/// in its document already, and its save on the debounce stays where it is. The note's save
+/// the structure's own writes (a chapter title, an open note's save, a synopsis being typed), and what was
+/// typed in the last moments and is still on its way into its document's store; a chapter's save
+/// on the debounce stays where it is. The note's save
 /// is kept in `localStorage` in the same moment (`local_project::keep_until_stored`): an
 /// IndexedDB write issued here does not survive the page going. Every pane's.
 pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
@@ -182,6 +183,9 @@ pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
         }
     }
     crate::word_goals::fold();
+    // Last, with everything above in the documents: the edits their store has not taken yet
+    // (`crate::unstored`). An append issued as the page goes is lost with it too.
+    crate::unstored::keep_now();
 }
 
 /// The scene half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that

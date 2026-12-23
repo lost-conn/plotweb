@@ -2067,6 +2067,17 @@ pub(crate) fn deliver_closed(doc_id: &str, book_id: &str) {
     }
 }
 
+/// What was typed into `doc_id` as an earlier page (or another tab's) went away is in its
+/// stored document now, and counted ([`crate::unstored`]): an open body takes it into its
+/// editor and sends it, a closed one is delivered.
+pub(crate) fn kept_typing_stored(doc_id: &str, book_id: &str) {
+    if crate::local_store::body_is_open(doc_id) {
+        merge_stored_into_open(doc_id);
+    } else {
+        closed_body_left(doc_id, book_id);
+    }
+}
+
 fn pending_seq(label: &str) -> u64 {
     PENDING.with(|p| p.borrow().get(label).map_or(0, |pending| pending.seq))
 }

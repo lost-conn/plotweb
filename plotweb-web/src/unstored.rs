@@ -1,0 +1,774 @@
+//! Typing that is not stored yet, kept over a page that goes away (web).
+//!
+//! Every edit of a body is a yrs update appended to the body's stored log
+//! ([`crate::local_store`]'s outbound sink). On the web that append is several round trips
+//! after the keystroke (the document's cross-tab lock, two reads, the write; and behind a
+//! compaction holding the lock, all of that too), and a page that goes in between takes it
+//! along: an IndexedDB write the page has issued does not survive the page going in the same
+//! moment. So what was typed just before a reload was on screen and then nowhere.
+//!
+//! `localStorage` is written before `setItem` returns. So each edit is listed here from the
+//! moment it is typed until the store has it ([`Typed`]), and when the page is hidden or
+//! goes ([`keep_now`]) whatever is still listed is written to `localStorage`, one entry for
+//! each session of a body: `plotweb_typing/{book}/{doc}/{tab}-{sink}`. Nothing is written
+//! per keystroke, and almost always there is nothing to write at the end either. (A page
+//! that dies with no such event, a crash, still loses what the store had not taken: those
+//! same milliseconds.)
+//!
+//! An entry holds the updates themselves, not the text, and the **line** of the stored
+//! document they continue. Where that document was still on its way into the store itself
+//! ([`Onto::Base`]: a body's first open on this device, which is where typing was lost in
+//! practice, one reload in three in a long chapter) it holds the document too, or the
+//! updates would be of nothing. It is taken in under the document's lock
+//! ([`restore_unlocked`]) before anything reads the document to open or replace it, and for
+//! closed bodies when their account is known at startup, and when another tab leaves an
+//! entry ([`restore_all`]); the body is then unsent, and delivered like any other. Taking an
+//! entry in twice changes nothing, so it is removed only once the store holds what it has,
+//! and a tab that was only hidden, and stored it after all, removes its own.
+//!
+//! - A document on another line by then shares no history with the updates. They are never
+//!   applied to it as they are: with the document they were typed into at hand, what was
+//!   typed is carried onto it by content, as a 409 carries it ([`crate::body_carry`]), and
+//!   kept as a rescued copy where it cannot be; with only its line, they are added to the
+//!   rescued copy of that document.
+//! - Entries carry their account. Only that account's tabs read them, and none is written
+//!   once another tab has switched account ([`crate::account::writes_allowed`]).
+//! - They are bounded ([`MAX_ENTRY`], [`MAX_ALL`]): past that, or with `localStorage` full,
+//!   the oldest updates that fit are kept (never one without those before it) and the log
+//!   says the rest was not.
+//!
+//! Natively an append completes inside the keystroke that made it, so nothing is ever
+//! listed when the window closes, and there is no `localStorage`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use rinch_storage::StorageResult;
+use serde::{Deserialize, Serialize};
+
+use crate::local_store::{DocStore, PersistedDoc, Stored};
+
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+const PREFIX: &str = "plotweb_typing/";
+
+/// The largest entry, in characters (an update byte is two): far more than is ever typed in
+/// the moment an entry covers. A whole novel pasted just before a reload does not fit.
+const MAX_ENTRY: usize = 512 * 1024;
+
+/// All entries together: `localStorage` holds about five million characters, and other
+/// things of this browser's need room there (the account key, `account.rs`).
+const MAX_ALL: usize = 2 * 1024 * 1024;
+
+/// An entry whose document is gone, and no rescued copy of it either, is dropped after this.
+const UNPLACED_FOR_SECS: i64 = 30 * 24 * 60 * 60;
+
+// ── What is typed and not stored ─────────────────────────────────────────────
+
+struct Unstored {
+    doc_id: String,
+    book_id: String,
+    account: Option<String>,
+    /// The session it was typed in ([`next_sink`]).
+    sink: u64,
+    onto: Option<Onto>,
+    delta: Rc<[u8]>,
+}
+
+/// The document an edit was typed into.
+#[derive(Clone)]
+pub(crate) enum Onto {
+    /// The stored one, on this line.
+    Line(String),
+    /// This one, which is on its way into the store itself: a body opened for the first time
+    /// on this device, or the server's copy just taken. (Storing it is a dozen steps, and
+    /// they wait while the page is busy with keystrokes: over a tenth of a second in a long
+    /// chapter.)
+    Base(Rc<[u8]>),
+}
+
+thread_local! {
+    /// In the order typed.
+    static UNSTORED: RefCell<BTreeMap<u64, Unstored>> = const { RefCell::new(BTreeMap::new()) };
+    static NEXT: Cell<u64> = const { Cell::new(0) };
+    /// The entries this tab has written, by session: removed once the store has their edits.
+    static KEPT: RefCell<BTreeMap<u64, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn next() -> u64 {
+    NEXT.with(|n| n.replace(n.get() + 1))
+}
+
+/// A number for one editing session of one body.
+pub(crate) fn next_sink() -> u64 {
+    next()
+}
+
+/// One edit on its way into the store. Listed until [`Typed::stored`]; dropping it without
+/// that (its append failed) leaves it listed.
+pub(crate) struct Typed {
+    no: u64,
+    pub delta: Rc<[u8]>,
+}
+
+impl Typed {
+    pub(crate) fn begin(doc_id: &str, book_id: &str, sink: u64, onto: Option<Onto>, delta: Vec<u8>) -> Typed {
+        let no = next();
+        let delta: Rc<[u8]> = delta.into();
+        let entry = Unstored {
+            doc_id: doc_id.to_string(),
+            book_id: book_id.to_string(),
+            account: crate::account::current(),
+            sink,
+            onto,
+            delta: delta.clone(),
+        };
+        UNSTORED.with(|u| u.borrow_mut().insert(no, entry));
+        Typed { no, delta }
+    }
+
+    /// The document it was typed into is stored now, on `line`.
+    pub(crate) fn on_line(&self, line: Option<&str>) {
+        UNSTORED.with(|u| {
+            if let Some(entry) = u.borrow_mut().get_mut(&self.no) {
+                entry.onto = line.map(|line| Onto::Line(line.to_string()));
+            }
+        });
+    }
+
+    /// The store has it (or a copy kept aside does).
+    pub(crate) fn stored(&self) {
+        let gone = UNSTORED.with(|u| u.borrow_mut().remove(&self.no));
+        if let Some(gone) = gone {
+            drop_entry_if_done(gone.sink);
+        }
+    }
+}
+
+/// Everything typed in session `sink` so far is in a document that took its place in the
+/// store (carried onto it, or kept beside it).
+pub(crate) fn taken_in(sink: u64) {
+    UNSTORED.with(|u| u.borrow_mut().retain(|_, entry| entry.sink != sink));
+    drop_entry_if_done(sink);
+}
+
+fn drop_entry_if_done(sink: u64) {
+    if KEPT.with(|k| k.borrow().is_empty())
+        || UNSTORED.with(|u| u.borrow().values().any(|entry| entry.sink == sink))
+    {
+        return;
+    }
+    if let Some(key) = KEPT.with(|k| k.borrow_mut().remove(&sink)) {
+        area::remove(&key);
+    }
+}
+
+/// The account signed out here, or was replaced: nothing more is kept for it.
+pub(crate) fn forget_account() {
+    UNSTORED.with(|u| u.borrow_mut().clear());
+}
+
+// ── Entries ──────────────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Entry {
+    account: String,
+    /// Epoch seconds.
+    at: i64,
+    /// The line of the stored document the updates continue ([`Onto::Line`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+    /// Or the document itself, in hex ([`Onto::Base`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    /// The body syncs on this device, so it is unsent once this is taken in.
+    syncs: bool,
+    /// The updates, in the order typed, in hex.
+    deltas: Vec<String>,
+}
+
+struct Found {
+    key: String,
+    book_id: String,
+    doc_id: String,
+    entry: Entry,
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
+}
+
+/// The page is hidden, or going: write what the store has not taken yet to `localStorage`.
+/// Synchronous. Called last of what a hidden page does (`flush::flush_on_hide`: a word
+/// being composed becomes an edit first).
+pub(crate) fn keep_now() {
+    if UNSTORED.with(|u| u.borrow().is_empty()) || !crate::account::writes_allowed() {
+        return;
+    }
+    let mut sessions: BTreeMap<u64, (String, String, Entry)> = BTreeMap::new();
+    let mut full: BTreeSet<u64> = BTreeSet::new();
+    UNSTORED.with(|u| {
+        for typed in u.borrow().values() {
+            let (Some(onto), Some(account)) = (&typed.onto, &typed.account) else { continue };
+            let (_, _, entry) = sessions.entry(typed.sink).or_insert_with(|| {
+                let (line, base) = match onto {
+                    Onto::Line(line) => (Some(line.clone()), None),
+                    Onto::Base(base) => (None, Some(to_hex(base))),
+                };
+                let entry = Entry {
+                    account: account.clone(),
+                    at: crate::platform::now_epoch_secs(),
+                    line,
+                    base,
+                    syncs: crate::sync::enabled_for_book(&typed.book_id),
+                    deltas: Vec::new(),
+                };
+                (typed.book_id.clone(), typed.doc_id.clone(), entry)
+            });
+            // Never one without those before it: it could not be applied.
+            let size = entry.base.iter().chain(&entry.deltas).map(String::len).sum::<usize>();
+            if full.contains(&typed.sink) || size + typed.delta.len() * 2 > MAX_ENTRY {
+                full.insert(typed.sink);
+                continue;
+            }
+            entry.deltas.push(to_hex(&typed.delta));
+        }
+    });
+    for (sink, (book_id, doc_id, entry)) in sessions {
+        if full.contains(&sink) {
+            log::warn!("local-first: {doc_id}: too much was typed at once to keep all of it over a reload");
+        }
+        if entry.deltas.is_empty() {
+            continue;
+        }
+        let key = format!("{PREFIX}{book_id}/{doc_id}/{}-{sink}", crate::local_store::tab_tag());
+        let text = serde_json::to_string(&entry).unwrap_or_default();
+        let others: usize = area::all().iter().filter(|(k, _)| *k != key).map(|(k, v)| k.len() + v.len()).sum();
+        if others + text.len() <= MAX_ALL && area::set(&key, &text) {
+            KEPT.with(|k| k.borrow_mut().insert(sink, key));
+        } else {
+            log::warn!("local-first: {doc_id}: no room to keep what was just typed over a reload");
+        }
+    }
+}
+
+/// The entries of the account signed in, oldest first.
+fn ours() -> Vec<Found> {
+    let Some(account) = crate::account::current() else { return Vec::new() };
+    let mut found: Vec<Found> = area::all()
+        .into_iter()
+        .filter_map(|(key, text)| {
+            let mut parts = key.strip_prefix(PREFIX)?.splitn(3, '/');
+            let (book_id, doc_id) = (parts.next()?.to_string(), parts.next()?.to_string());
+            let entry: Entry = serde_json::from_str(&text).ok()?;
+            (entry.account == account).then_some(Found { key, book_id, doc_id, entry })
+        })
+        .collect();
+    found.sort_by(|a, b| (a.entry.at, &a.key).cmp(&(b.entry.at, &b.key)));
+    found
+}
+
+// ── Taking them in ───────────────────────────────────────────────────────────
+
+/// Take what an earlier page left for `store`'s body into its stored document. The caller
+/// holds the document's lock, and calls this before it reads the document. Never fails the
+/// step it is part of: an entry that cannot be taken in now stays for the next time.
+pub(crate) async fn restore_unlocked(store: &DocStore) {
+    let mut rescued = false;
+    for found in ours().into_iter().filter(|found| found.doc_id == store.doc_id()) {
+        match take_in(store, &found).await {
+            Ok(Took::Stored) => {
+                log::info!("local-first: {}: took in what was typed as its page went away", found.doc_id);
+                area::remove(&found.key);
+            }
+            Ok(Took::Rescued) => {
+                rescued = true;
+                area::remove(&found.key);
+            }
+            Ok(Took::Unplaced) if crate::platform::now_epoch_secs() - found.entry.at > UNPLACED_FOR_SECS => {
+                log::warn!("local-first: {}: dropping typing whose document is long gone", found.doc_id);
+                area::remove(&found.key);
+            }
+            Ok(Took::Unplaced) => log::warn!(
+                "local-first: {}: typing kept over a reload continues a document this device no longer has",
+                found.doc_id
+            ),
+            Err(e) => log::warn!("local-first: {}: could not take in kept typing yet: {e}", found.doc_id),
+        }
+    }
+    if rescued {
+        crate::local_store::announce_rescues().await;
+    }
+}
+
+enum Took {
+    /// The stored document holds it, and is marked unsent.
+    Stored,
+    /// The document was replaced: it is in a rescued copy of the one it was typed into.
+    Rescued,
+    /// Nothing here holds the document it was typed into.
+    Unplaced,
+}
+
+async fn take_in(store: &DocStore, found: &Found) -> StorageResult<Took> {
+    let Some(deltas) = found.entry.deltas.iter().map(|d| from_hex(d)).collect::<Option<Vec<_>>>() else {
+        return Ok(Took::Unplaced);
+    };
+    if let Some(base) = &found.entry.base {
+        return match from_hex(base) {
+            Some(base) => take_in_based(store, found, base, deltas).await,
+            None => Ok(Took::Unplaced),
+        };
+    }
+    // Strictly: whole, with nothing left waiting for a change that is not there.
+    let with_deltas = |doc: &PersistedDoc| {
+        let mut all = doc.deltas.clone();
+        all.extend(deltas.iter().cloned());
+        let with = PersistedDoc { snapshot: doc.snapshot.clone(), deltas: all };
+        crate::sync::body_whole(&with).map(|whole| (with, whole))
+    };
+    if store.read_line().await? == found.entry.line
+        && let Stored::Whole(stored) = store.load_whole().await?
+        && with_deltas(&stored).is_some()
+    {
+        store.append_kept(&deltas).await?;
+        return mark_taken_in(store, found).await;
+    }
+    for (doc_id, slot) in crate::local_store::rescued_copies_in(store.backend()).await? {
+        if doc_id != found.doc_id {
+            continue;
+        }
+        let Some(copy) = crate::local_store::read_rescued_copy_in(store.backend(), &doc_id, &slot).await? else {
+            continue;
+        };
+        let Some((with, whole)) = with_deltas(&copy) else { continue };
+        if crate::sync::body_covers(&copy, &with) != Some(true) {
+            crate::local_store::preserve_local_bytes_in(store.backend(), &doc_id, &whole).await?;
+        }
+        return Ok(Took::Rescued);
+    }
+    Ok(Took::Unplaced)
+}
+
+/// The stored document holds it: mark the body unsent. Stored first, then marked, as every
+/// writer does (`sync.rs`, "The unsent marker, between tabs"); and marked before the entry
+/// goes.
+async fn mark_taken_in(store: &DocStore, found: &Found) -> StorageResult<Took> {
+    if found.entry.syncs {
+        crate::local_store::remember_unsent_in(store.backend(), &found.doc_id, &found.book_id).await?;
+        crate::sync::mark_unsent(&found.doc_id, &found.book_id);
+    }
+    Ok(Took::Stored)
+}
+
+/// [`take_in`] for updates to a document that was on its way into the store itself (`base`).
+async fn take_in_based(store: &DocStore, found: &Found, base: Vec<u8>, deltas: Vec<Vec<u8>>) -> StorageResult<Took> {
+    use crate::body_carry::{Carry, carry, update_since};
+    let typed = PersistedDoc { snapshot: base.clone(), deltas };
+    let Some(whole) = crate::sync::body_whole(&typed) else { return Ok(Took::Unplaced) };
+    let now = match store.load_whole().await? {
+        // It never arrived: put it there, with the document it was seeded with, as its
+        // attach would have (§D8).
+        Stored::Absent => {
+            crate::local_store::record_seed_in(store.backend(), &found.doc_id, &base).await?;
+            store.replace_unlocked(&whole).await?;
+            return mark_taken_in(store, found).await;
+        }
+        Stored::Torn => return Ok(Took::Unplaced),
+        Stored::Whole(now) => crate::sync::body_whole(&now),
+    };
+    // What is stored is this document (it did arrive), which takes the updates as they are;
+    // or another (the one it was about to replace, or the server's copy, swept in since),
+    // which takes what was typed by content, as a 409 carries it.
+    let update = match now.as_deref().map(|now| (now, carry(&base, &whole, now))) {
+        Some((_, Carry::Related)) => Some(whole.clone()),
+        Some((now, Carry::Carried(merged))) => update_since(&merged, now),
+        // Typed and taken out again: nothing to keep.
+        Some((_, Carry::Nothing)) => return Ok(Took::Stored),
+        Some((_, Carry::Cannot(_))) | None => None,
+    };
+    if let Some(update) = update {
+        store.append_kept(&[update]).await?;
+        return mark_taken_in(store, found).await;
+    }
+    // Unless a copy kept already holds it (the page went again before the entry did).
+    let whole = PersistedDoc { snapshot: whole, deltas: Vec::new() };
+    for (doc_id, slot) in crate::local_store::rescued_copies_in(store.backend()).await? {
+        if doc_id == found.doc_id
+            && let Some(copy) = crate::local_store::read_rescued_copy_in(store.backend(), &doc_id, &slot).await?
+            && crate::sync::body_covers(&copy, &whole) == Some(true)
+        {
+            return Ok(Took::Rescued);
+        }
+    }
+    crate::local_store::preserve_local_bytes_in(store.backend(), &found.doc_id, &whole.snapshot).await?;
+    Ok(Took::Rescued)
+}
+
+/// [`restore_unlocked`] for one body, taking its lock: for a reader that is about to use
+/// what is stored.
+pub(crate) async fn restore(store: &DocStore) {
+    if ours().iter().any(|found| found.doc_id == store.doc_id()) {
+        crate::doc_lock::locked(store.doc_id(), restore_unlocked(store)).await;
+    }
+}
+
+/// Take in everything an earlier page (or another tab) left for the account signed in, and
+/// see that it is sent: a closed body is delivered, an open one takes it into its editor.
+pub(crate) fn restore_all() {
+    let docs: BTreeMap<String, String> = ours().into_iter().map(|f| (f.doc_id, f.book_id)).collect();
+    if docs.is_empty() {
+        return;
+    }
+    crate::local_store::spawn(async move {
+        for (doc_id, book_id) in docs {
+            match DocStore::open(&doc_id).await {
+                Ok(store) => restore(&store).await,
+                Err(e) => {
+                    log::warn!("local-first: {doc_id}: could not take in kept typing yet: {e}");
+                    continue;
+                }
+            }
+            crate::sync::kept_typing_stored(&doc_id, &book_id);
+        }
+    });
+}
+
+/// Hear the page being hidden or going, on every page of the app, and another tab leaving
+/// an entry. A tab that was only hidden removes its own within moments, so an entry is
+/// looked at a little later.
+pub(crate) fn install() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::prelude::Closure;
+        let Some(window) = crate::platform::window() else { return };
+        let hide = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let hidden = event.type_() == "pagehide"
+                || crate::platform::window().and_then(|w| w.document()).is_some_and(|d| d.hidden());
+            if hidden {
+                keep_now();
+            }
+        });
+        let _ = window.add_event_listener_with_callback("pagehide", hide.as_ref().unchecked_ref());
+        if let Some(document) = window.document() {
+            let _ = document.add_event_listener_with_callback("visibilitychange", hide.as_ref().unchecked_ref());
+        }
+        hide.forget();
+        let left = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let get = |name: &str| {
+                js_sys::Reflect::get(&event, &wasm_bindgen::JsValue::from_str(name)).ok().and_then(|v| v.as_string())
+            };
+            if get("newValue").is_some() && get("key").is_some_and(|key| key.starts_with(PREFIX)) {
+                rinch_core::reactive::unowned(|| rinch_core::set_timeout(OTHER_TAB_WAIT_MS, restore_all));
+            }
+        });
+        let _ = window.add_event_listener_with_callback("storage", left.as_ref().unchecked_ref());
+        left.forget();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const OTHER_TAB_WAIT_MS: u32 = 2_000;
+
+/// Where entries are written: `localStorage`; nowhere natively; a map in unit tests.
+#[cfg(all(target_arch = "wasm32", not(test)))]
+mod area {
+    fn storage() -> Option<web_sys::Storage> {
+        crate::platform::window()?.local_storage().ok().flatten()
+    }
+
+    /// Every entry, whoever's.
+    pub(super) fn all() -> Vec<(String, String)> {
+        let Some(storage) = storage() else { return Vec::new() };
+        (0..storage.length().unwrap_or(0))
+            .filter_map(|i| storage.key(i).ok().flatten())
+            .filter(|key| key.starts_with(super::PREFIX))
+            .filter_map(|key| Some((storage.get_item(&key).ok().flatten()?, key)))
+            .map(|(value, key)| (key, value))
+            .collect()
+    }
+
+    pub(super) fn set(key: &str, value: &str) -> bool {
+        storage().is_some_and(|s| s.set_item(key, value).is_ok())
+    }
+
+    pub(super) fn remove(key: &str) {
+        if let Some(storage) = storage() {
+            let _ = storage.remove_item(key);
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+mod area {
+    pub(super) fn all() -> Vec<(String, String)> {
+        Vec::new()
+    }
+    pub(super) fn set(_key: &str, _value: &str) -> bool {
+        false
+    }
+    pub(super) fn remove(_key: &str) {}
+}
+
+#[cfg(test)]
+mod area {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    thread_local! {
+        static AREA: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    }
+    pub(super) fn all() -> Vec<(String, String)> {
+        AREA.with(|a| a.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+    pub(super) fn set(key: &str, value: &str) -> bool {
+        AREA.with(|a| a.borrow_mut().insert(key.to_string(), value.to_string()));
+        true
+    }
+    pub(super) fn remove(key: &str) {
+        AREA.with(|a| a.borrow_mut().remove(key));
+    }
+}
+
+/// The page went: nothing it held in memory is left, only what it kept (returned).
+#[cfg(test)]
+pub(crate) fn page_gone_for_test() -> Vec<(String, String)> {
+    UNSTORED.with(|u| u.borrow_mut().clear());
+    KEPT.with(|k| k.borrow_mut().clear());
+    area::all()
+}
+
+/// The entries are these again.
+#[cfg(test)]
+pub(crate) fn left_for_test(entries: &[(String, String)]) {
+    entries.iter().for_each(|(key, value)| assert!(area::set(key, value)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rinch_storage::{FsStore, Store};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    use yrs::updates::decoder::Decode;
+    use yrs::{GetString, ReadTxn, StateVector, Text, Transact, Update};
+
+    /// The `FsStore` futures resolve on their first poll.
+    fn now<T>(fut: impl Future<Output = T>) -> T {
+        match Box::pin(fut).as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("pended"),
+        }
+    }
+
+    fn type_in(doc: &yrs::Doc, words: &str) -> Vec<u8> {
+        let text = doc.get_or_insert_text("t");
+        let before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let len = text.len(&txn);
+            text.insert(&mut txn, len, words);
+        }
+        doc.transact().encode_diff_v1(&before)
+    }
+
+    fn whole(doc: &yrs::Doc) -> Vec<u8> {
+        doc.transact().encode_state_as_update_v1(&StateVector::default())
+    }
+
+    fn text_of(stored: &PersistedDoc) -> String {
+        let doc = yrs::Doc::new();
+        for blob in std::iter::once(&stored.snapshot).chain(&stored.deltas) {
+            doc.transact_mut().apply_update(Update::decode_v1(blob).unwrap()).unwrap();
+        }
+        doc.get_or_insert_text("t").get_string(&doc.transact())
+    }
+
+    struct Device {
+        _dir: tempfile::TempDir,
+        store: DocStore,
+        line: String,
+        typed: yrs::Doc,
+    }
+
+    /// Account `ada`, with a body stored that says "Before. ".
+    fn device(doc_id: &str) -> Device {
+        crate::account::take_account_for_test(Some("ada"));
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let store = DocStore::with_backend(backend, doc_id);
+        let typed = yrs::Doc::new();
+        type_in(&typed, "Before. ");
+        let (_, line) = now(store.replace_unlocked(&whole(&typed))).unwrap();
+        Device { _dir: dir, store, line, typed }
+    }
+
+    impl Device {
+        fn type_unstored(&self, sink: u64, words: &str) -> Typed {
+            Typed::begin(self.store.doc_id(), "book", sink, Some(Onto::Line(self.line.clone())), type_in(&self.typed, words))
+        }
+        fn text(&self) -> String {
+            text_of(&now(self.store.load()).unwrap().unwrap())
+        }
+        fn rescued(&self) -> Vec<String> {
+            now(crate::local_store::rescued_copies_in(self.store.backend()))
+                .unwrap()
+                .into_iter()
+                .map(|(doc, slot)| {
+                    let copy = crate::local_store::read_rescued_copy_in(self.store.backend(), &doc, &slot);
+                    text_of(&now(copy).unwrap().unwrap())
+                })
+                .collect()
+        }
+    }
+
+    fn gone() {
+        page_gone_for_test();
+    }
+
+    #[test]
+    fn what_was_typed_as_the_page_went_is_taken_in_once() {
+        let d = device("chapter:kept");
+        let sink = next_sink();
+        d.type_unstored(sink, "One ");
+        d.type_unstored(sink, "two.");
+        assert!(area::all().is_empty(), "nothing is written as it is typed");
+        keep_now();
+        let left = area::all();
+        assert_eq!(left.len(), 1);
+        assert!(!left[0].1.contains("One"), "updates, not text");
+        gone();
+        assert_eq!(d.text(), "Before. ");
+
+        now(restore(&d.store));
+        assert_eq!(d.text(), "Before. One two.");
+        assert!(area::all().is_empty(), "forgotten once stored");
+
+        // The page went again before the entry did: the same updates change nothing.
+        area::set(&left[0].0, &left[0].1);
+        now(restore(&d.store));
+        assert_eq!(d.text(), "Before. One two.");
+    }
+
+    #[test]
+    fn a_tab_that_was_only_hidden_removes_its_own_entry() {
+        let d = device("chapter:hidden");
+        let sink = next_sink();
+        let (one, two) = (d.type_unstored(sink, "One "), d.type_unstored(sink, "two."));
+        keep_now();
+        one.stored();
+        assert_eq!(area::all().len(), 1, "the second is not stored yet");
+        two.stored();
+        assert!(area::all().is_empty());
+        keep_now();
+        assert!(area::all().is_empty(), "nothing is waiting");
+    }
+
+    #[test]
+    fn typing_never_goes_onto_a_document_that_took_its_ones_place() {
+        let d = device("chapter:replaced");
+        // Kept aside as it was replaced by the server's copy, before what is typed here.
+        let ours = whole(&d.typed);
+        now(crate::local_store::preserve_local_bytes_in(d.store.backend(), d.store.doc_id(), &ours)).unwrap();
+        d.type_unstored(next_sink(), "After.");
+        keep_now();
+        gone();
+        let server = yrs::Doc::new();
+        type_in(&server, "The server's.");
+        now(d.store.replace_unlocked(&whole(&server))).unwrap();
+
+        now(restore(&d.store));
+        assert_eq!(d.text(), "The server's.");
+        assert!(d.rescued().contains(&"Before. After.".to_string()), "{:?}", d.rescued());
+        assert!(area::all().is_empty());
+    }
+
+    #[test]
+    fn typing_whose_document_is_nowhere_waits_and_is_not_applied() {
+        let d = device("chapter:nowhere");
+        d.type_unstored(next_sink(), "After.");
+        keep_now();
+        gone();
+        let server = yrs::Doc::new();
+        type_in(&server, "The server's.");
+        let (_, line) = now(d.store.replace_unlocked(&whole(&server))).unwrap();
+        now(restore(&d.store));
+        assert_eq!((d.text().as_str(), area::all().len()), ("The server's.", 1));
+
+        // Nor on the line's word alone: the change before it is not in this document.
+        let (key, text) = area::all().remove(0);
+        area::set(&key, &text.replace(&d.line, &line));
+        now(restore(&d.store));
+        assert_eq!((d.text().as_str(), area::all().len()), ("The server's.", 1));
+
+        // Not for ever.
+        let mut entry: Entry = serde_json::from_str(&text).unwrap();
+        entry.at -= UNPLACED_FOR_SECS + 1;
+        area::set(&key, &serde_json::to_string(&entry).unwrap());
+        now(restore(&d.store));
+        assert!(area::all().is_empty());
+    }
+
+    #[test]
+    fn typing_is_taken_in_only_for_the_account_that_typed_it() {
+        let d = device("chapter:whose");
+        d.type_unstored(next_sink(), "Ada's.");
+        keep_now();
+        gone();
+        crate::account::take_account_for_test(Some("bob"));
+        now(restore(&d.store));
+        assert_eq!((d.text().as_str(), area::all().len()), ("Before. ", 1));
+        crate::account::take_account_for_test(Some("ada"));
+        now(restore(&d.store));
+        assert_eq!(d.text(), "Before. Ada's.");
+    }
+
+    #[test]
+    fn nothing_is_kept_once_another_tab_switched_account() {
+        let d = device("chapter:switched");
+        d.type_unstored(next_sink(), "Ada's.");
+        crate::account::other_tab_for_test(Some("bob"));
+        keep_now();
+        assert!(area::all().is_empty());
+        forget_account();
+        crate::account::take_account_for_test(Some("bob"));
+        keep_now();
+        assert!(area::all().is_empty());
+    }
+
+    #[test]
+    fn past_the_bound_the_first_edits_are_kept() {
+        let d = device("chapter:long");
+        let sink = next_sink();
+        d.type_unstored(sink, "One. ");
+        d.type_unstored(sink, &"a pasted book ".repeat(MAX_ENTRY / 20));
+        d.type_unstored(sink, "Three.");
+        keep_now();
+        gone();
+        assert!(area::all()[0].1.len() < MAX_ENTRY);
+        now(restore(&d.store));
+        assert_eq!(d.text(), "Before. One. ", "never one without those before it");
+    }
+
+    #[test]
+    fn an_edit_of_nothing_known_is_not_kept() {
+        let d = device("chapter:new");
+        let typed = Typed::begin("chapter:new", "book", next_sink(), None, type_in(&d.typed, "x"));
+        keep_now();
+        assert!(area::all().is_empty());
+        typed.on_line(Some("a line"));
+        keep_now();
+        assert_eq!(area::all().len(), 1);
+    }
+}
