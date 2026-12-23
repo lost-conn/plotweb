@@ -241,15 +241,45 @@ pub async fn create_link(
     (StatusCode::CREATED, Json(serde_json::to_value(link).unwrap()))
 }
 
+/// An update's body as the patch it means.
+///
+/// Clients from before [`UpdateBetaLinkRequest`] left unchanged fields out (desktop 0.2.0,
+/// a tab not reloaded since) send all five every time, `null` for unchanged. A `null`
+/// `reader_name` or `active` marks such a body, since neither can be cleared. Its `null`
+/// username and pin are then "unchanged": its dialog writes an unpin or a detach the same
+/// way, and doing neither keeps the link tied to its account and its frozen copy. Its
+/// pause toggle (no `reader_name`) says nothing about the chapter limit either; its dialog
+/// save always does, so `null` there is "all chapters".
+fn update_patch(body: serde_json::Value) -> serde_json::Result<UpdateBetaLinkRequest> {
+    let is_null = |key: &str| body.get(key).is_some_and(serde_json::Value::is_null);
+    let no_name = is_null("reader_name");
+    let full_form = no_name || is_null("active");
+    let mut req: UpdateBetaLinkRequest = serde_json::from_value(body)?;
+    if full_form {
+        req.username = req.username.filter(Option::is_some);
+        req.pinned_commit = req.pinned_commit.filter(Option::is_some);
+    }
+    if no_name {
+        req.max_chapter_index = req.max_chapter_index.filter(Option::is_some);
+    }
+    Ok(req)
+}
+
 pub async fn update_link(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path((book_id, link_id)): Path<(String, String)>,
-    Json(req): Json<UpdateBetaLinkRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
+    let req = match update_patch(body) {
+        Ok(req) => req,
+        Err(e) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e.to_string() })));
+        }
+    };
 
     let mut fields = Fields::new();
     let mut any = false;

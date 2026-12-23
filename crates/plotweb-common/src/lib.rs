@@ -372,15 +372,33 @@ pub struct CreateBetaLinkRequest {
     pub manuscript_id: Option<String>,
 }
 
+/// A patch of a link: a field left out is left as it is, and `null` clears the ones that
+/// can be cleared. An unchanged field must not be written as `null`, hence the
+/// `skip_serializing_if`s. Clients from before that did write every field: the server
+/// reads theirs by its shape (`routes::beta::update_link`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateBetaLinkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reader_name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub max_chapter_index: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub pinned_commit: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub username: Option<Option<String>>,
 }
 
