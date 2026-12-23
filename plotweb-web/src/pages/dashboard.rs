@@ -598,6 +598,8 @@ pub fn dashboard_page() -> NodeHandle {
                         variant: "subtle",
                         size: "sm",
                         class: "dash-logout",
+                        title: "Sign out",
+                        aria_label: "Sign out",
                         onclick: logout,
                         {render_tabler_icon(__scope, TablerIcon::Logout, TablerIconStyle::Outline)}
                     }

@@ -170,7 +170,7 @@ test("a pane following When: the tick of each scene, and an excluded one's only 
   await menu(page, "Cliff", "Exclude");
   await clickRow(page, "Ford");
   await expect(editorOf(page, 0)).toContainText("Ford text.");
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
   await clickRow(page, "Harbour", "Shift");
   await paneCount(page, 2);

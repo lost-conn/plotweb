@@ -1405,6 +1405,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 
+.ws-book .bsec-add { align-self: flex-start; padding: 4px; margin: -2px 0 0; font-size: 16px; color: var(--rinch-color-placeholder); }
+
 .ws-book-words {
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-placeholder);
@@ -1458,7 +1460,9 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     z-index: var(--pw-z-popover);
 }
 
-.tool .badge {
+.tool:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+
+.bact .badge {
     position: absolute;
     top: 1px;
     right: 1px;
@@ -2143,13 +2147,16 @@ pub(super) const BINDER_CSS: &str = r#"
     color: var(--rinch-color-placeholder); user-select: none; border-radius: 6px;
 }
 .bsec.trash { cursor: pointer; margin-top: 8px; }
-/* A later manuscript's own header, among the rows (P9c). */
-.bsec.bsec-ms { margin-top: 8px; }
+/* A later manuscript's rows stand apart from the one before. */
+#binder-manuscript-rows > div:not(:first-child) > .brow-wrap.ms { margin-top: 10px; }
 .bsec.di { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); color: var(--rinch-color-text); }
 .bsec-label { flex: 1; }
 .bsec-count { font-variant-numeric: tabular-nums; }
-.bsec-add { display: inline-flex; cursor: pointer; opacity: .7; }
+.bsec-add { position: relative; display: inline-flex; padding: 3px; margin: -3px; font-size: 14px; cursor: pointer; opacity: .7; }
 .bsec-add:hover { opacity: 1; }
+.bsec-add:focus-visible, .bact:focus-visible {
+    opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px; border-radius: 5px;
+}
 .brows { display: flex; flex-direction: column; }
 .brow-wrap {
     position: relative; display: flex; align-items: center; min-height: 30px;
@@ -2191,12 +2198,27 @@ pub(super) const BINDER_CSS: &str = r#"
 .brestore { width: auto; padding: 0 6px; font-size: 11px; opacity: .8; }
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
+/* A row's own tools: a manuscript's (its readers, a new chapter), always there. */
+.bact {
+    position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    width: 24px; height: 24px; border-radius: 5px; font-size: 15px; cursor: pointer; opacity: .7; color: var(--rinch-color-placeholder);
+}
+.bact:hover { opacity: 1; }
+.brow-wrap .breaders { margin-left: 4px; }
+/* A chapter's or scene's preview stands exactly where its word count does, which gives way
+   to it under the pointer or the keyboard: nothing moves. */
+.bw.under-preview { min-width: 24px; text-align: right; }
+.brow-wrap .bprev { position: absolute; right: 26px; top: 3px; opacity: 0; }
+.brow-wrap:hover .bprev, .brow-wrap .bprev:focus-visible { opacity: 1; }
+.brow-wrap:hover .bw.under-preview, .bprev:focus-visible ~ .brow .bw.under-preview { visibility: hidden; }
 /* A stop on the keyboard's way (P10e): shown while it has it. */
 .bmore:focus-visible, .bmi:focus-visible {
     opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px;
 }
 .bmi:focus-visible { outline-offset: -2px; background: var(--pw-hover, rgba(127,127,127,.1)); }
-@media (hover: none) { .bmore { opacity: .8; } }
+/* With nothing to hover with, the preview is in the row's menu. */
+@media (hover: none) { .bmore { opacity: .8; } .brow-wrap .bprev { display: none; } }
+@media (hover: none) { .brow-wrap:hover .bw.under-preview { visibility: visible; } }
 .bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {
     position: absolute; right: 4px; top: 28px; z-index: calc(var(--pw-z-popover) + 1); min-width: 180px;
@@ -2213,11 +2235,9 @@ pub(super) const BINDER_CSS: &str = r#"
 .binder .crow-edit-input { flex: 1; min-width: 0; height: 26px; font-size: 13px; }
 .binder .notes-filter { padding: 0 6px 4px; }
 /* The manuscript filter (P8d): its toggle in the header, a dot while a filter is on. */
-.bsec-filter { position: relative; }
-.bsec-filter svg { width: 14px; height: 14px; }
 .bsec-filter.open, .bsec-filter.on { opacity: 1; color: var(--rinch-color-teal-6); }
 .bsec-filter-dot {
-    position: absolute; top: -1px; right: -3px; width: 6px; height: 6px; border-radius: 50%;
+    position: absolute; top: 2px; right: 0; width: 6px; height: 6px; border-radius: 50%;
     background: var(--rinch-color-teal-6); border: 1px solid var(--rinch-color-body);
 }
 .bsec-sub { padding: 0 8px 4px; font-size: 11px; color: var(--rinch-color-placeholder); font-variant-numeric: tabular-nums; }
@@ -2293,9 +2313,13 @@ pub(super) const BINDER_CSS: &str = r#"
     border: 1px solid var(--rinch-color-border); color: var(--rinch-color-text);
 }
 .plain-row {
-    padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    display: flex; align-items: center; min-height: 30px; padding: 2px 4px 2px 8px;
+    border-radius: 6px; cursor: pointer; font-size: 13px;
 }
+.plain-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plain-row .bprev { margin-left: auto; opacity: 0; }
+.plain-row:hover .bprev, .plain-row .bprev:focus-visible { opacity: 1; }
+@media (hover: none) { .plain-row .bprev { opacity: .8; } }
 .plain-row:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
 .plain-row.sel { background: var(--pw-selected, rgba(32,201,151,.14)); }
 .plain-mark { margin-left: 8px; font-size: 11px; color: var(--rinch-color-placeholder); }
@@ -2498,7 +2522,10 @@ pub(super) const BINDER_CSS: &str = r#"
     .plain-row { padding-top: 10px; padding-bottom: 10px; font-size: 15px; }
     .brow { height: 40px; font-size: 15px; }
     .brow-wrap { min-height: 40px; }
-    .bmore { width: 36px; height: 36px; }
+    .bmore, .bact { width: 36px; height: 36px; }
+    .brow-wrap .bprev { right: 38px; top: 2px; }
+    .bw.under-preview { min-width: 36px; }
+    .bsec-add { padding: 6px; margin: -6px 0; }
     .bmi { padding: 10px 12px; font-size: 15px; }
 }
 "#;

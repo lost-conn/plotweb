@@ -31,7 +31,7 @@ const BOOK = [
 ];
 
 async function addNote(page: Page, title: string) {
-  await page.locator("#binder > .bsec").nth(1).locator(".bsec-add").click();
+  await page.locator("#binder > .bsec").nth(1).locator("[title='New note']").click();
   await typeTitle(page, title);
 }
 

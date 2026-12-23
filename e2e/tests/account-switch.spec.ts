@@ -62,6 +62,16 @@ async function signOut(page: Page) {
   await expect(page).toHaveURL(/\/login/);
 }
 
+/** Sign out from the project's own page: the tools rail's, there while two panes leave the
+ *  binder no room. */
+async function signOutFromProject(page: Page) {
+  await returnChrome(page);
+  await page.locator("#binder .brow-wrap.ms .brow").click({ modifiers: ["Shift"] });
+  await expect(page.locator(".pane")).toHaveCount(2);
+  await page.setViewportSize({ width: 1040, height: 800 });
+  await page.locator('#tools-rail [aria-label="Sign out"]').click();
+}
+
 /** Sign in on the login page the tab is on, in the app. */
 async function signInHere(page: Page, creds: Creds) {
   await page.locator("input[placeholder='Your username']").fill(creds.username);
@@ -388,8 +398,7 @@ test("after a sign-out the server did not hear, Back opens neither the project n
 
   // Signed out from the project page; the server never hears it (its session stays open).
   await page.route(/\/api\/auth\/logout/, (route) => route.abort());
-  await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Sign out"]').click();
+  await signOutFromProject(page);
   await expect(page).toHaveURL(/\/login/);
   expect(await sessionStatus(page)).toBe(200);
   const fetched: string[] = [];
@@ -755,8 +764,7 @@ test("a project page's feedback socket is closed when the page is left and at si
   await expect.poll(open).toBe(1);
 
   // Signed out from the project page: closed, and nothing reconnects.
-  await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Sign out"]').click();
+  await signOutFromProject(page);
   await expect(page).toHaveURL(/\/login/);
   await expect.poll(open, { timeout: 10_000 }).toBe(0);
   const made = sockets.length;

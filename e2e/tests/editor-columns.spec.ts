@@ -345,7 +345,7 @@ for (const [value, opacity] of [["1", "0"], ["sidebar", "1"]] as const) {
   test(`writing in columns, "While writing, hide" ${value}: the bars' opacity is ${opacity}, no word moves`, async ({ page }) => {
     await onePane(page);
     await scene(page, true);
-    await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+    await page.locator("#tool-typography").click();
     await page.locator("#pw-chrome-fade").selectOption(value);
     await openChapter(page, "One");
     await opened(page);

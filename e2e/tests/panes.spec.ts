@@ -742,7 +742,7 @@ test("scenes of two manuscripts beside each other, each in its own fonts; the to
 
   // Typography opens on the focused pane's manuscript, and changes that pane alone.
   await chrome(page);
-  await page.locator('[data-tip="Typography"]:visible, #tools-rail [aria-label="Typography"]').first().click();
+  await page.locator('#tool-typography:visible, #tools-rail [aria-label="Typography"]').first().click();
   await expect(page.locator("#typography-of")).toHaveText("The typography of Tidewater.");
   const was = await gap(0);
   const options = await page.locator("#pw-paragraph-spacing option").evaluateAll((o) => o.map((x) => (x as HTMLOptionElement).value));
@@ -833,7 +833,9 @@ test("signed out with panes open and text unsent: stored, marked, and sent when 
   await typeIn(page, 0, " Left.");
   await typeIn(page, 1, " Right.");
   await chrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Sign out"]').click();
+  // Sign out is on the page only in the tools rail: two columns too narrow for the binder.
+  await page.setViewportSize({ width: 1040, height: 800 });
+  await page.locator('#tools-rail [aria-label="Sign out"]').click();
   await expect(page).toHaveURL(/\/login/);
   expect((await unsentLabels(page)).sort()).toEqual([`chapter:${scenes[0]}`, `chapter:${scenes[1]}`].sort());
   await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -854,7 +856,7 @@ test("the tools open beside the scene, and the rail has them all", async ({ page
   await clickRow(page, "Ines", "Shift");
   await shows(page, 1, "Ines");
   await pane(page, 0).locator(".pane-crumb").click();
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await paneCount(page, 3);
   await focused(page, 1);
   await expect(pane(page, 1).locator("#timeline-pane")).toBeVisible();

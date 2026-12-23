@@ -579,8 +579,8 @@ const READER_CSS: &str = r#"
 enum ReaderSource {
     Beta(String), // beta link token
     /// The book, and the manuscript to preview (phase P, P9c; `None`: the primary, and no
-    /// `manuscript=` on the request).
-    AuthorPreview(String, Option<String>),
+    /// `manuscript=` on the request), and the section to open it at, if any.
+    AuthorPreview(String, Option<String>, Option<String>),
 }
 
 /// Horizontal reading margin (px) for the paginated column, by viewport width.
@@ -1432,8 +1432,8 @@ pub fn reader_page(token: String) -> NodeHandle {
 }
 
 #[component]
-pub fn reader_preview_page(book_id: String, manuscript: Option<String>) -> NodeHandle {
-    reader_body(__scope, ReaderSource::AuthorPreview(book_id, manuscript))
+pub fn reader_preview_page(book_id: String, manuscript: Option<String>, section: Option<String>) -> NodeHandle {
+    reader_body(__scope, ReaderSource::AuthorPreview(book_id, manuscript, section))
 }
 
 /// The section the reader is in and the screen counted from its start: what reading
@@ -1469,8 +1469,8 @@ pub(crate) const PAUSED_TEXT: &str = "The author has taken this manuscript down 
 fn load_preview_from_lists(
     book_id: String,
     manuscript: Option<String>,
-    view_data: Signal<Option<BetaReaderView>>,
     error_msg: Signal<Option<String>>,
+    show: impl FnOnce(BetaReaderView) + 'static,
 ) {
     api::get::<Book>(&format!("/api/books/{book_id}"), move |book| {
         // A binder book (P7c) previews its included sections, nested scenes too: the
@@ -1495,7 +1495,7 @@ fn load_preview_from_lists(
                         })
                         .collect();
                     summaries.sort_by_key(|s| s.sort_order);
-                    view_data.set(Some(BetaReaderView {
+                    show(BetaReaderView {
                         book_title: book.title.clone(),
                         book_description: book.description.clone(),
                         reader_name: "Preview".to_string(),
@@ -1506,7 +1506,7 @@ fn load_preview_from_lists(
                         last_page: 0,
                         bookmarks: Vec::new(),
                         pages: None,
-                    }));
+                    });
                 }
                 (Err(e), _) | (_, Err(e)) => error_msg.set(Some(e.message)),
             }
@@ -1521,7 +1521,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let is_preview = matches!(source, ReaderSource::AuthorPreview(..));
     let (token, book_id) = match &source {
         ReaderSource::Beta(t) => (t.clone(), String::new()),
-        ReaderSource::AuthorPreview(b, _) => (String::new(), b.clone()),
+        ReaderSource::AuthorPreview(b, ..) => (String::new(), b.clone()),
     };
     let token_signal = Signal::new(token.clone());
     let book_id_signal = Signal::new(book_id.clone());
@@ -2033,20 +2033,28 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 __scope.on_cleanup(move || socket.close());
             }
         }
-        ReaderSource::AuthorPreview(bid, manuscript) => {
+        ReaderSource::AuthorPreview(bid, manuscript, section) => {
             // The view a beta reader with no limit would get, from the same server
             // code. No feedback / progress / bookmark writes in this mode. A page is
             // asked for by its section alone: the server finds its manuscript (P9a).
             let ms = crate::pages::book::manuscript_query(manuscript.as_deref(), '?');
+            // Opened at the section asked for, on the page it is part of; one that is on no
+            // page (left out of the manuscript since) opens none.
+            let show = move |view: BetaReaderView| {
+                view_data.set(Some(view));
+                if let Some(section) = section {
+                    open_chapter(section, 0);
+                }
+            };
             api::get::<BetaReaderView>(&format!("/api/books/{bid}/reader{ms}"), move |result| {
                 match result {
                     Ok(data) => {
                         if let Some(fs) = &data.font_settings {
                             fonts::load_book_fonts(fs);
                         }
-                        view_data.set(Some(data));
+                        show(data);
                     }
-                    Err(_) => load_preview_from_lists(bid.clone(), manuscript.clone(), view_data, error_msg),
+                    Err(_) => load_preview_from_lists(bid.clone(), manuscript.clone(), error_msg, show),
                 }
             });
         }

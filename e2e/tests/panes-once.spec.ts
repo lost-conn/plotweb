@@ -333,7 +333,7 @@ test("a tool is opened once for each manuscript, and typing after a focus goes t
   test.setTimeout(180_000);
   const { bookId, scenes } = await sceneAndPov(page, "Tools once");
   const timeline = page.locator("#timeline-pane");
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await paneCount(page, 3);
   await expect(timeline).toHaveCount(1);
   await crumbOf(page, 0).click();
@@ -432,7 +432,7 @@ test("feedback's quote is shown and scrolled to in the pane that has the scene",
   const quoted = page.locator(".editor-content[data-surface] p", { hasText: "The last cairn stood alone." });
   await expect(quoted).not.toBeInViewport();
   await crumbOf(page, 0).click();
-  await page.locator('.ws-tools .tool[data-tip="Beta readers"]').click();
+  await page.locator("#binder .breaders").click();
   await paneCount(page, 3);
   await pane(page, 1).locator(".feedback-quote").first().click();
   await focused(page, 2);
@@ -462,7 +462,7 @@ test("feedback on a scene this device does not have opens nothing, and no empty 
   await shows(page, 0, "Harbour");
   await shows(page, 1, "Ines");
   await toLeft(page);
-  await page.locator('.ws-tools .tool[data-tip="Beta readers"]').click();
+  await page.locator("#binder .breaders").click();
   await paneCount(page, 3);
   await closePane(page, 2);
   await paneCount(page, 2);
@@ -545,7 +545,7 @@ test("the timeline's ticks and the scene's Notes here open beside, or focus what
   await page.locator(".sigil-menu .sigil-row").first().click();
   await returnChrome(page);
   const tick = (title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
 
   await tick("Harbour").click({ modifiers: ["Shift"] });
@@ -592,7 +592,7 @@ test("a new manuscript, and a draft, open in the pane the author is in and leave
   const sheet = page.locator(".pw-sheet-body:visible");
   await typeIn(page, 0, " Before it.");
   await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="New manuscript"]').click();
+  await page.locator("#tool-new-manuscript").click();
   await sheet.locator("input[placeholder='A title']").fill("Tidewater");
   await sheet.getByRole("button", { name: "Make manuscript" }).click();
   await expect(sheet).toHaveCount(0);

@@ -214,7 +214,7 @@ test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
   const text = "Note text that must survive a detour through Typography.";
   const { bookId, writes } = await typeIntoFreshNote(page, "Typography Exit", text);
 
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
 
   await expectExitSaved(page, bookId, writes, "The siege", text);
 });
@@ -237,7 +237,7 @@ test("a note merely opened and left is never written", async ({ page }) => {
 
   await openNote(page, "Vess");
   await page.waitForTimeout(1500);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await page.waitForTimeout(1500);
 
   expect(writes, `no note should be written when nothing was edited: ${writes}`).toEqual([]);

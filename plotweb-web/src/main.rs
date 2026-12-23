@@ -125,7 +125,7 @@ fn app() -> NodeHandle {
     // session check with a neutral route.
     #[cfg(target_arch = "wasm32")]
     let initial_route = web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
+        .and_then(|w| router::address(&w))
         .map(|p| Route::from_path(&p))
         .unwrap_or(Route::Dashboard);
     #[cfg(not(target_arch = "wasm32"))]
@@ -187,8 +187,8 @@ fn app() -> NodeHandle {
     {
         let popstate_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
             if let Some(window) = web_sys::window() {
-                if let Ok(pathname) = window.location().pathname() {
-                    let asked = Route::from_path(&pathname);
+                if let Some(address) = router::address(&window) {
+                    let asked = Route::from_path(&address);
                     // Back to an account's page with nobody signed in: the sign-in page,
                     // and the address says so.
                     let route = router::guard(store, asked.clone());

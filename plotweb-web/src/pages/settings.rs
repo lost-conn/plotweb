@@ -1009,6 +1009,22 @@ pub fn settings_page() -> NodeHandle {
                         Space { h: "sm" }
                         {crate::pages::reports::entry_buttons(__scope, true)}
                     }
+
+                    div { class: "settings-section", id: "settings-sign-out",
+                        h2 { class: "settings-h", "Sign out" }
+                        p { class: "settings-lede",
+                            {move || match store.current_user.get() {
+                                Some(user) => format!("You are signed in as {}.", user.username),
+                                None => String::new(),
+                            }}
+                        }
+                        Space { h: "sm" }
+                        Button {
+                            variant: "default",
+                            onclick: move || crate::logout::sign_out(store),
+                            "Sign out"
+                        }
+                    }
                 }
             }
 

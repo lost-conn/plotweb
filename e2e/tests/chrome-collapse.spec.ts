@@ -195,7 +195,7 @@ test("moving the mouse into the top band brings the chrome back", async ({ page 
 /** Pick what goes while writing, in the Typography pane (`"1"` both, `"sidebar"`, `"0"`). */
 async function choose(page: Page, value: "1" | "sidebar" | "0") {
   await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await page.locator("#pw-chrome-fade").selectOption(value);
 }
 
@@ -294,7 +294,7 @@ test("the choice stays across a reload (per-device, not per-session), each of th
       await expect.poll(() => height(toolbar(page))).toBe(0);
     }
     await returnChrome(page);
-    await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+    await page.locator("#tool-typography").click();
     await expect(page.locator("#pw-chrome-fade")).toHaveValue(value);
     await openChapter(page, "Chapter One");
   }

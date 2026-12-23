@@ -192,8 +192,9 @@ pub enum Route {
     /// Author "preview as reader" for a book (by book_id), using the improved
     /// paginated reader without feedback/progress persistence. The second field names the
     /// manuscript (phase P, P9c; `/preview/{book}/{manuscript}`), only for a project with
-    /// several: `None` is the primary, the path as it always was.
-    ReaderPreview(String, Option<String>),
+    /// several: `None` is the primary, the path as it always was. The third is the section
+    /// to open it at (`?section={id}`), none for the contents.
+    ReaderPreview(String, Option<String>, Option<String>),
     ThemePreview,
     /// Phase-0 dev spike: the rinch-editor-view rich-text editor (`/editor-spike`).
     EditorSpike,
@@ -229,15 +230,20 @@ impl Route {
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
             Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
-            Route::ReaderPreview(book_id, None) => format!("/preview/{}", book_id),
-            Route::ReaderPreview(book_id, Some(ms)) => format!("/preview/{book_id}/{ms}"),
+            Route::ReaderPreview(book_id, ms, section) => {
+                let ms = ms.as_ref().map(|ms| format!("/{ms}")).unwrap_or_default();
+                let at = section.as_ref().map(|id| format!("?section={id}")).unwrap_or_default();
+                format!("/preview/{book_id}{ms}{at}")
+            }
             Route::ThemePreview => "/theme".into(),
             Route::EditorSpike => "/editor-spike".into(),
             Route::OpfsSpike => "/opfs-spike".into(),
         }
     }
 
+    /// The route of a path, with its query (`/preview/{book}?section={id}`) if it has one.
     pub fn from_path(path: &str) -> Self {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let path = path.trim_end_matches('/');
         match path {
             "" | "/" => Route::Dashboard,
@@ -286,7 +292,13 @@ impl Route {
                 let ms = parts.next();
                 match (id, ms) {
                     ("", _) | (_, Some("")) => Route::Dashboard,
-                    (id, ms) => Route::ReaderPreview(id.to_string(), ms.map(str::to_string)),
+                    (id, ms) => {
+                        let section = query
+                            .split('&')
+                            .find_map(|part| part.strip_prefix("section="))
+                            .filter(|id| !id.is_empty());
+                        Route::ReaderPreview(id.to_string(), ms.map(str::to_string), section.map(str::to_string))
+                    }
                 }
             }
             _ => Route::Dashboard,
@@ -321,13 +333,27 @@ mod route_paths {
     #[test]
     fn a_preview_names_its_manuscript_only_when_given_one() {
         let id = "0b5c47aa-1f3a-4b33-9c00-000000000001";
-        assert_eq!(Route::ReaderPreview(id.into(), None).to_path(), format!("/preview/{id}"));
-        assert_eq!(Route::from_path(&format!("/preview/{id}")), Route::ReaderPreview(id.into(), None));
-        assert_eq!(Route::ReaderPreview(id.into(), Some("ms2".into())).to_path(), format!("/preview/{id}/ms2"));
-        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2")), Route::ReaderPreview(id.into(), Some("ms2".into())));
-        assert_eq!(Route::from_path(&format!("/preview/{id}/")), Route::ReaderPreview(id.into(), None));
+        assert_eq!(Route::ReaderPreview(id.into(), None, None).to_path(), format!("/preview/{id}"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}")), Route::ReaderPreview(id.into(), None, None));
+        assert_eq!(Route::ReaderPreview(id.into(), Some("ms2".into()), None).to_path(), format!("/preview/{id}/ms2"));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2")), Route::ReaderPreview(id.into(), Some("ms2".into()), None));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/")), Route::ReaderPreview(id.into(), None, None));
         // More after the manuscript: that manuscript still, never the primary.
-        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2/extra")), Route::ReaderPreview(id.into(), Some("ms2".into())));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/ms2/extra")), Route::ReaderPreview(id.into(), Some("ms2".into()), None));
         assert_eq!(Route::from_path(&format!("/preview/{id}//extra")), Route::Dashboard);
+    }
+
+    #[test]
+    fn a_preview_can_name_the_section_it_opens_at() {
+        let id = "0b5c47aa-1f3a-4b33-9c00-000000000001";
+        for (ms, path) in [(None, format!("/preview/{id}?section=s1")), (Some("ms2".to_string()), format!("/preview/{id}/ms2?section=s1"))] {
+            let route = Route::ReaderPreview(id.into(), ms, Some("s1".into()));
+            assert_eq!(route.to_path(), path);
+            assert_eq!(Route::from_path(&path), route);
+        }
+        // A query that names none, and one on a page that takes none.
+        assert_eq!(Route::from_path(&format!("/preview/{id}?section=")), Route::ReaderPreview(id.into(), None, None));
+        assert_eq!(Route::from_path(&format!("/preview/{id}/?utm=x&section=s1")), Route::ReaderPreview(id.into(), None, Some("s1".into())));
+        assert_eq!(Route::from_path(&format!("/project/{id}?section=s1")), Route::Project(id.into()));
     }
 }
