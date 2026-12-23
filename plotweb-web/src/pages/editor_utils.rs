@@ -509,8 +509,8 @@ pub const EDITOR_CSS: &str = r#"
     flex-shrink: 0;
 }
 
-/* Wrapper around each alignment ActionIcon — it exists to carry `data-align`
-   and `title`, which the component itself has no prop for. Purely a pass-through
+/* Wrapper around each alignment button — it exists to carry `data-align`, what
+   tells the four apart from outside. Purely a pass-through
    box: it must not add its own metrics to the toolbar's flex row. */
 .toolbar-align {
     display: inline-flex;
@@ -879,14 +879,28 @@ pub fn separator() -> NodeHandle {
     rsx! { div { class: "toolbar-separator" } }
 }
 
+/// A toolbar button's tooltip: its name, and its key if the editor's keymap binds one.
+///
+/// The tooltip is the `title` attribute, on the button itself: the browser draws it on web and
+/// rinch on the desktop, neither clipped by the toolbar or its pane, neither on touch, and both
+/// take it down on a press or a key. A `data-tip` box like the workspace tools' would be cut off
+/// by the toolbar's own scroll.
+///
+/// `key` is empty for a button with no chord. rinch's default keymap has one only for bold,
+/// italic, underline, undo and redo: name no other without binding it.
+fn tooltip(name: &str, key: &str) -> String {
+    if key.is_empty() { name.to_string() } else { format!("{name} ({key})") }
+}
+
 /// Toolbar button without active state tracking.
 #[component]
-pub fn toolbar_button(icon: TablerIcon, tooltip: &str, on_click: impl Fn() + 'static) -> NodeHandle {
-    let _ = tooltip;
+pub fn toolbar_button(icon: TablerIcon, name: &str, key: &str, on_click: impl Fn() + 'static) -> NodeHandle {
     rsx! {
         ActionIcon {
             variant: "subtle",
             size: "sm",
+            title: tooltip(name, key),
+            aria_label: name.to_string(),
             onclick: on_click,
             {render_tabler_icon(__scope, icon, TablerIconStyle::Outline)}
         }
@@ -902,6 +916,8 @@ pub fn toolbar_button(icon: TablerIcon, tooltip: &str, on_click: impl Fn() + 'st
 fn fmt_button(
     __scope: &mut RenderScope,
     icon: TablerIcon,
+    name: &'static str,
+    key: &'static str,
     on_click: impl Fn() + 'static + Clone,
     active: Signal<bool>,
 ) -> NodeHandle {
@@ -912,6 +928,8 @@ fn fmt_button(
     rsx! {
         button {
             r#type: "button",
+            title: tooltip(name, key),
+            aria-label: name,
             class: {move || if active.get() { lit.clone() } else { plain.clone() }},
             onclick: on_click.clone(),
             {render_tabler_icon(__scope, icon, TablerIconStyle::Outline)}
@@ -1098,51 +1116,50 @@ pub fn editor_toolbar(
     let toolbar = rsx! {
         div { class: "toolbar", data-nofocus: "true",
             // Inline formatting marks
-            {fmt_button(__scope, TablerIcon::Bold, cmd_click!("toggleBold"), s_bold)}
-            {fmt_button(__scope, TablerIcon::Italic, cmd_click!("toggleItalic"), s_italic)}
-            {fmt_button(__scope, TablerIcon::Underline, cmd_click!("toggleUnderline"), s_underline)}
-            {fmt_button(__scope, TablerIcon::Strikethrough, cmd_click!("toggleStrike"), s_strike)}
-            {fmt_button(__scope, TablerIcon::Code, cmd_click!("toggleCode"), s_code)}
+            {fmt_button(__scope, TablerIcon::Bold, "Bold", "Ctrl+B", cmd_click!("toggleBold"), s_bold)}
+            {fmt_button(__scope, TablerIcon::Italic, "Italic", "Ctrl+I", cmd_click!("toggleItalic"), s_italic)}
+            {fmt_button(__scope, TablerIcon::Underline, "Underline", "Ctrl+U", cmd_click!("toggleUnderline"), s_underline)}
+            {fmt_button(__scope, TablerIcon::Strikethrough, "Strikethrough", "", cmd_click!("toggleStrike"), s_strike)}
+            {fmt_button(__scope, TablerIcon::Code, "Code", "", cmd_click!("toggleCode"), s_code)}
 
             {separator(__scope)}
 
             // Headings
-            {fmt_button(__scope, TablerIcon::H1, heading_click!(1, "setHeading1"), s_h1)}
-            {fmt_button(__scope, TablerIcon::H2, heading_click!(2, "setHeading2"), s_h2)}
-            {fmt_button(__scope, TablerIcon::H3, heading_click!(3, "setHeading3"), s_h3)}
+            {fmt_button(__scope, TablerIcon::H1, "Heading 1", "", heading_click!(1, "setHeading1"), s_h1)}
+            {fmt_button(__scope, TablerIcon::H2, "Heading 2", "", heading_click!(2, "setHeading2"), s_h2)}
+            {fmt_button(__scope, TablerIcon::H3, "Heading 3", "", heading_click!(3, "setHeading3"), s_h3)}
 
             {separator(__scope)}
 
             // Block elements
-            {fmt_button(__scope, TablerIcon::Blockquote, cmd_click!("wrapInBlockquote"), s_bquote)}
-            {fmt_button(__scope, TablerIcon::List, cmd_click!("toggleBulletList"), s_ul)}
-            {fmt_button(__scope, TablerIcon::ListNumbers, cmd_click!("toggleOrderedList"), s_ol)}
-            {toolbar_button(__scope, TablerIcon::SeparatorHorizontal, "Scene break", cmd_click!("insertHorizontalRule"))}
+            {fmt_button(__scope, TablerIcon::Blockquote, "Quote", "", cmd_click!("wrapInBlockquote"), s_bquote)}
+            {fmt_button(__scope, TablerIcon::List, "Bulleted list", "", cmd_click!("toggleBulletList"), s_ul)}
+            {fmt_button(__scope, TablerIcon::ListNumbers, "Numbered list", "", cmd_click!("toggleOrderedList"), s_ol)}
+            {toolbar_button(__scope, TablerIcon::SeparatorHorizontal, "Scene break", "", cmd_click!("insertHorizontalRule"))}
 
             {separator(__scope)}
 
             // Indent / Outdent (no active state)
-            {toolbar_button(__scope, TablerIcon::IndentIncrease, "Indent", cmd_click!("indent"))}
-            {toolbar_button(__scope, TablerIcon::IndentDecrease, "Outdent", cmd_click!("outdent"))}
+            {toolbar_button(__scope, TablerIcon::IndentIncrease, "Indent", "", cmd_click!("indent"))}
+            {toolbar_button(__scope, TablerIcon::IndentDecrease, "Outdent", "", cmd_click!("outdent"))}
 
             {separator(__scope)}
 
             // Text alignment — a four-way choice over the textblock(s) under the
             // selection, not four independent toggles.
             //
-            // The wrapper carries what tells the four apart (`data-align`) and the
-            // native `title` tooltip; the keystrokes come from rinch's default keymap.
-            span { class: "toolbar-align", data-align: "left", title: "Align left (Ctrl+Shift+L)",
-                {fmt_button(__scope, TablerIcon::AlignLeft, cmd_click!("setTextAlignLeft"), s_align_left)}
+            // The wrapper carries what tells the four apart (`data-align`).
+            span { class: "toolbar-align", data-align: "left",
+                {fmt_button(__scope, TablerIcon::AlignLeft, "Align left", "", cmd_click!("setTextAlignLeft"), s_align_left)}
             }
-            span { class: "toolbar-align", data-align: "center", title: "Align center (Ctrl+Shift+E)",
-                {fmt_button(__scope, TablerIcon::AlignCenter, cmd_click!("setTextAlignCenter"), s_align_center)}
+            span { class: "toolbar-align", data-align: "center",
+                {fmt_button(__scope, TablerIcon::AlignCenter, "Align center", "", cmd_click!("setTextAlignCenter"), s_align_center)}
             }
-            span { class: "toolbar-align", data-align: "right", title: "Align right (Ctrl+Shift+R)",
-                {fmt_button(__scope, TablerIcon::AlignRight, cmd_click!("setTextAlignRight"), s_align_right)}
+            span { class: "toolbar-align", data-align: "right",
+                {fmt_button(__scope, TablerIcon::AlignRight, "Align right", "", cmd_click!("setTextAlignRight"), s_align_right)}
             }
-            span { class: "toolbar-align", data-align: "justify", title: "Justify (Ctrl+Shift+J)",
-                {fmt_button(__scope, TablerIcon::AlignJustified, cmd_click!("setTextAlignJustify"), s_align_justify)}
+            span { class: "toolbar-align", data-align: "justify",
+                {fmt_button(__scope, TablerIcon::AlignJustified, "Justify", "", cmd_click!("setTextAlignJustify"), s_align_justify)}
             }
 
             {separator(__scope)}
@@ -1151,13 +1168,13 @@ pub fn editor_toolbar(
             // adding the "link" mark with an href attr via handle.update(...).
 
             // Undo / Redo
-            {toolbar_button(__scope, TablerIcon::ArrowBackUp, "Undo (Ctrl+Z)", cmd_click!("undo"))}
-            {toolbar_button(__scope, TablerIcon::ArrowForwardUp, "Redo (Ctrl+Shift+Z)", cmd_click!("redo"))}
+            {toolbar_button(__scope, TablerIcon::ArrowBackUp, "Undo", "Ctrl+Z", cmd_click!("undo"))}
+            {toolbar_button(__scope, TablerIcon::ArrowForwardUp, "Redo", "Ctrl+Shift+Z", cmd_click!("redo"))}
 
             {separator(__scope)}
 
             // Image insert (keeps the server-upload flow; inserts via handle.insert_image)
-            {toolbar_button(__scope, TablerIcon::Photo, "Insert Image", {
+            {toolbar_button(__scope, TablerIcon::Photo, "Insert image", "", {
                 let h = handle.clone();
                 let book_id = book_id.clone();
                 move || {
