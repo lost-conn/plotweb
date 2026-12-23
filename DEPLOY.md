@@ -253,6 +253,78 @@ no new backup, and the F6 build gives any body F5 wrote only to git a canonical 
 boot; check the F5 logs for `canonical edit failed, writing git first`. See
 `docs/phase-f-retire-git.md` (F6, Rollback).
 
+## Desktop updates
+
+The desktop app updates itself from the newest GitHub release. A minute or so after start,
+then twice a day, it fetches `PlotWeb-update.manifest` from `releases/latest/download/`. If
+that names a newer version, the app downloads the file for this computer in the background
+and puts it in at the next start. The code is `plotweb-web/src/update/`; `machine.rs`
+describes each step and what a crash or power cut leaves.
+
+- **Signed.** The manifest names the version and, per file, its platform, packaging, size
+  and SHA-256, and is signed with an Ed25519 key. The app holds the public key
+  (`plotweb-web/update-key.pub`), so a release nobody signed, a changed file, an older
+  version or another platform's file is refused.
+- **A version that does not start is never installed.** The old version starts the new one
+  from a staging directory (`updates/` in the app's data directory) and waits. Only once
+  the new one has been up for ten seconds, or was closed normally, does it replace the
+  installed file, by one rename. Otherwise the old version carries on. After two failed
+  tries the version is left alone and Settings says so. The previous file is kept until
+  the new version has started well once more; three starts in a row that die bring it back.
+- **Which copies update.** Release builds only (`PLOTWEB_SELF_UPDATE` in the workflow), in
+  a folder the user can write. A checkout's build, a package manager's, or one run as root
+  only says in Settings that a newer version exists.
+- **Settings → Desktop app → Automatic updates** turns it off; then nothing is requested.
+- **Version 0.2.0 and older have no updater.** Whoever has one must download the first
+  version with the updater by hand, once.
+
+### Setting up the key (once)
+
+Until this is done the app looks for no updates, and a release carries no manifest.
+
+1. `gh auth status`: signed in, with rights to the repository's secrets.
+2. `./scripts/desktop-update-key.sh new --backup <file>`, on your own machine. It stores the
+   private key in the repository secret `PLOTWEB_UPDATE_SIGNING_KEY` and writes the public
+   one to `plotweb-web/update-key.pub`. Move the backup off the computer, somewhere safe.
+3. Commit `plotweb-web/update-key.pub` and merge it **before** tagging: the key has to be in
+   the build.
+4. Raise `version` in `plotweb-web/Cargo.toml` (and `Cargo.lock`), merge, and push the tag
+   `desktop-v<version>`.
+
+What a tag build does: key and secret both there, it signs, and checks the signature against
+`update-key.pub`; neither, it publishes without a manifest, with a warning; only one, or two
+that do not belong together, it fails before publishing. After adding a missing secret,
+re-run the failed job. Pull request and manual builds never use the secret.
+
+### Changing the key
+
+Installed apps know only the keys they were built with, so the new one has to reach them in
+a release signed with the old one:
+
+1. `./scripts/desktop-update-key.sh next --backup <file>`, commit `update-key.pub` (now with
+   both keys) and publish a release. It is still signed with the old key.
+2. When everyone has that version, `./scripts/desktop-update-key.sh use <file>`. Later
+   releases are signed with the new key. Anyone who skipped the release in step 1 needs one
+   download by hand.
+3. Remove the old key's line from `update-key.pub` in a later release.
+
+**If the key is lost** (the secret deleted, no backup): nothing breaks, but no installed app
+will accept another update. Delete the line in `update-key.pub`, run `new`, release, and
+everyone downloads that version by hand once.
+
+**If the key leaks:** whoever has it also has to get a file into this repository's releases
+to reach anyone, since the app only downloads from there. Rotate at once, but remove the old
+line in the release of step 1, and treat access to the repository as the thing to check.
+Apps on older versions trust the leaked key until they have updated.
+
+### Testing the updater
+
+`cargo test update::` in `plotweb-web/` covers the manifest, every step, and a power cut at
+each write. `scripts/test-desktop-update.py` runs real builds end to end on Linux, with a
+throwaway key, a local server and scratch directories. It uses the `update-test` feature,
+which lets the environment name the server and key and does not compile without debug
+assertions.
+
 ## Keep the two lockfiles' wasm-bindgen in step
 
 The trunk buildpack downloads the exact `wasm-bindgen` CLI in its fetch phase so

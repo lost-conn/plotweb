@@ -395,7 +395,7 @@ fn token_rows(tokens: &[ApiTokenInfo], books: &[Book]) -> Vec<TokenRow> {
 // ── Desktop app downloads ───────────────────────────────────────────────────
 
 /// Where the desktop builds are published (`.github/workflows/desktop-release.yml`).
-const RELEASES_URL: &str = "https://github.com/lost-conn/plotweb/releases";
+pub(crate) const RELEASES_URL: &str = "https://github.com/lost-conn/plotweb/releases";
 
 /// A platform there is a desktop build for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,21 +492,53 @@ fn desktop_app_section(__scope: &mut RenderScope) -> NodeHandle {
     }
 }
 
-/// The desktop app's counterpart of the download section: which version this is and
-/// where newer ones are published. The desktop shell cannot open links, so the address
-/// is shown to be selected and copied.
+/// The desktop app's counterpart of the download section: which version this is, whether
+/// a newer one is on its way (`crate::update`), and where they are published. The desktop
+/// shell cannot open links, so the address is shown to be selected and copied.
 fn this_app_section(__scope: &mut RenderScope) -> NodeHandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::update;
+    /// The browser has no updater, and never draws this section.
+    #[cfg(target_arch = "wasm32")]
+    mod update {
+        pub fn available() -> bool { false }
+        pub fn enabled() -> bool { false }
+        pub fn set_enabled(_: bool) {}
+        pub fn message() -> Option<String> { None }
+    }
+    let automatic = Signal::new(update::enabled());
+    let how = if update::available() {
+        "New versions are published on GitHub:"
+    } else {
+        "New versions are published on GitHub: download the one for this computer and use it in place of this one. Your projects stay on this computer and sync again once you sign in."
+    };
     rsx! {
-        div { class: "settings-section",
+        div { class: "settings-section", id: "this-app",
             h2 { class: "settings-h", "Desktop app" }
             p { class: "settings-lede",
                 {format!(
-                    "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your projects stay on this computer and sync again once you sign in.",
+                    "This is PlotWeb {} (document schema {}). {how}",
                     crate::client_id::VERSION,
                     crate::client_id::schema(),
                 )}
             }
             div { class: "device-url", {format!("{RELEASES_URL}/latest")} }
+            if update::available() {
+                div { class: "settings-lede", id: "update-status",
+                    {|| { automatic.get(); update::message().unwrap_or_default() }}
+                }
+                Space { h: "sm" }
+                Switch {
+                    label: "Automatic updates",
+                    description: "Download new versions in the background and use them the next time PlotWeb starts.",
+                    checked_fn: move || automatic.get(),
+                    onchange: move || {
+                        let next = !automatic.get();
+                        update::set_enabled(next);
+                        automatic.set(next);
+                    },
+                }
+            }
         }
     }
 }

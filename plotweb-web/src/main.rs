@@ -41,6 +41,8 @@ pub mod ws;
 pub mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_log;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod update;
 pub mod rinch_backend;
 
 use std::rc::Rc;
@@ -61,6 +63,8 @@ use store::{AppStore, Route};
 fn app() -> NodeHandle {
     let store = AppStore::new();
     rinch_core::create_store(store);
+    #[cfg(not(target_arch = "wasm32"))]
+    update::mounted();
 
     // Did this device keep work the server replaced? Asked once at startup, before
     // anything else: a rescue is only useful if the author is told it exists, and until
@@ -268,6 +272,10 @@ const APP_ID: &str = "dev.lostconnection.plotweb";
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     desktop_log::init();
+    // A downloaded update is put in here, before anything of the app exists.
+    if update::at_start() == update::Start::HandedOver {
+        return;
+    }
 
     // `icon` covers X11/Windows, which take the bytes directly; `app_id` covers
     // Wayland, which resolves the icon through the desktop entry (see `APP_ID`).
@@ -291,6 +299,7 @@ fn main() {
         .fonts(fonts::APP_FONTS)
         .theme(theme_props())
         .run();
+    update::closed();
 }
 
 #[cfg(target_arch = "wasm32")]

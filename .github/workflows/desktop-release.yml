@@ -8,7 +8,12 @@ name: Desktop release
 #   Actions → Desktop release → Run workflow                   # build only (artifacts)
 #
 # The tag's version must equal plotweb-web/Cargo.toml's `version` — that is what the
-# binary reports in its log, and what a future update check will compare against.
+# binary reports in its log, and what the app's updater compares against.
+#
+# Installed apps update themselves from the newest release (DEPLOY.md, "Desktop
+# updates"). They accept only what `PlotWeb-update.manifest` names, which the release job
+# signs with the secret PLOTWEB_UPDATE_SIGNING_KEY. That job runs no third-party build
+# code; the build jobs, which do, never see the secret and cannot write to the repository.
 on:
   push:
     tags: ["desktop-v*"]
@@ -22,10 +27,12 @@ on:
       - crates/plotweb-crdt/Cargo.toml
       - plotweb-web/build.rs
       - plotweb-web/packaging/**
+      - plotweb-web/src/update/**
+      - plotweb-web/update-key.pub
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -76,7 +83,10 @@ jobs:
 
       # Never `--features debug-mcp`: that opens an unauthenticated control port.
       # Windows: static CRT so the .exe runs without the VC++ redistributable.
+      # PLOTWEB_SELF_UPDATE marks a build that may replace itself: a release's, only.
       - name: Build
+        env:
+          PLOTWEB_SELF_UPDATE: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '0' }}
         run: |
           if [ "${{ matrix.platform }}" = windows ]; then
             export RUSTFLAGS="-C target-feature=+crt-static"
@@ -117,6 +127,8 @@ jobs:
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$app" ../dist-desktop/PlotWeb-linux-x86_64.AppImage
           tar -C target/release -czf ../dist-desktop/PlotWeb-linux-x86_64.tar.gz plotweb-web
+          # The tarball's binary as it is: what the updater puts in place of one.
+          cp target/release/plotweb-web ../dist-desktop/PlotWeb-linux-x86_64.bin
 
       - name: Package (Windows exe)
         if: matrix.platform == 'windows'
@@ -133,12 +145,25 @@ jobs:
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    # 24.04: signing needs OpenSSL 3.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
+      # For the signing script and the public key; nothing is built here.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # With no key set up at all this warns and the release has no manifest; with only
+      # half of it set up it fails here, before anything is published. Never unsigned.
+      - name: Sign the update manifest
+        env:
+          PLOTWEB_UPDATE_SIGNING_KEY: ${{ secrets.PLOTWEB_UPDATE_SIGNING_KEY }}
+        run: ./scripts/sign-desktop-update.sh dist "${GITHUB_REF_NAME#desktop-v}" plotweb-web/update-key.pub
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,4 +172,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "PlotWeb desktop ${GITHUB_REF_NAME#desktop-v}" \
-            --notes "Linux: download the AppImage, \`chmod +x\` it, run it (needs GTK 3). The tarball is the bare binary: it also needs libxdo (\`libxdo3\`). Windows: run the .exe — it is unsigned, so SmartScreen asks first (More info → Run anyway)."
+            --notes "Linux: download the AppImage, \`chmod +x\` it, run it (needs GTK 3). The tarball is the bare binary: it also needs libxdo (\`libxdo3\`); the .bin is the same file, for the app's own updates. Windows: run the .exe — it is unsigned, so SmartScreen asks first (More info → Run anyway)."

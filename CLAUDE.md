@@ -558,6 +558,18 @@ its own log (`src/desktop_log.rs`) to `$XDG_STATE_HOME/plotweb/` or
 `%LOCALAPPDATA%\PlotWeb\logs`. Data lives under `platform::native_data_dir()`
 (`%LOCALAPPDATA%\PlotWeb` on Windows). Builds are unsigned: SmartScreen warns.
 
+**The app updates itself** (`plotweb-web/src/update/`, native only; DEPLOY.md, "Desktop
+updates"): a signed manifest (`PlotWeb-update.manifest`, Ed25519, signed in the release job
+by `scripts/sign-desktop-update.sh`) names the version and each file's platform, size and
+hash; `plotweb-web/update-key.pub` holds the public key (**empty = no updates**, until the
+user has run `scripts/desktop-update-key.sh`). `machine.rs` is the state machine: the staged
+build is **started from the staging directory by the old one and replaces the installed file
+only once it has stayed up**, so what a launcher points at has always started here before.
+Every state is written before its step. `state.json` and the `PLOTWEB_UPDATE_TRIAL` hand-over
+are read by the versions on both sides: add to them, never change them, and never remove
+`update::at_start`/`mounted`/`closed` from the app (the old version ends a build that never
+says its page is up). Only a tag build (`PLOTWEB_SELF_UPDATE=1`) replaces itself.
+
 ## Driving the native app (rinch MCP)
 
 The desktop window can't be driven by Playwright. Build it with the opt-in

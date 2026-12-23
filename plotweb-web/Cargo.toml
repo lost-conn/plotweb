@@ -109,6 +109,11 @@ debug-mcp = ["rinch/debug"]
 # or code. `docs/phase-p10-panes.md`, "P10a results", says how to run it.
 perf-harness = []
 
+# Lets the updater be driven end to end against a local server with a throwaway key
+# (`scripts/test-desktop-update.py`). Refuses to compile without
+# debug assertions, so no release build can carry it.
+update-test = []
+
 # ── Render backend ───────────────────────────────────────────────────────────
 # Web: rinch-web (browser DOM). Desktop: rinch's native shell (winit/wgpu) via the
 # `desktop` feature. The editor + mount come from whichever backend is active for
@@ -125,6 +130,12 @@ rinch = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", features 
 # Desktop log file (`src/desktop_log.rs`). Already in the tree via rinch's desktop
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The desktop updater (`src/update/`): signature and hash, version order, download. All
+# already in the tree (ring and ureq under rinch-http), so no new crate is compiled.
+ring = "0.17"
+semver = "1"
+hex = "0.4"
+ureq = "3"
 
 # The local calendar date natively (`platform::local_date`). Already in the tree.
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
