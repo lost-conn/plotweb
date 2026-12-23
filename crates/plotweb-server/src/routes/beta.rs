@@ -162,34 +162,7 @@ pub async fn create_link(
         return refusal;
     }
 
-    let id = Uuid::new_v4().to_string();
-    let token = Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
-
-    // Pinning freezes a copy of the book for this link (F4): "HEAD" means the book
-    // as it is now; anything else is a git commit (the pre-F4 API).
-    let pinned_commit = match req.pinned_commit.as_deref() {
-        None => None,
-        Some(pc) => {
-            let pinned = if pc.eq_ignore_ascii_case("HEAD") {
-                crate::beta_frozen::pin_now(&state, &book_id, &id, which).await
-            } else {
-                crate::beta_frozen::pin_commit(&state, &book_id, &id, pc).await
-            };
-            match pinned {
-                Ok(marker) => Some(marker),
-                Err(e) => {
-                    eprintln!("[beta] could not pin a new link for book {book_id}: {e}");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": "could not pin this version" })),
-                    );
-                }
-            }
-        }
-    };
-
-    // Resolve optional username to user_id
+    // Everything that can refuse is asked before a copy is frozen.
     let resolved_user_id = match resolve_username(&state, req.username.as_deref()).await {
         Ok(uid) => uid,
         Err(()) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "user not found" }))),
@@ -198,6 +171,26 @@ pub async fn create_link(
         req.username.as_ref().map(|u| u.trim().to_string())
     } else {
         None
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let token = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    // Pinning freezes a copy of the book for this link (F4): "HEAD" means the book
+    // as it is now; anything else is a git commit (the pre-F4 API).
+    let pinned_commit = match req.pinned_commit.as_deref() {
+        None => None,
+        Some(pc) => match crate::beta_frozen::pin(&state, &book_id, &id, which, pc).await {
+            Ok(marker) => Some(marker),
+            Err(e) => {
+                eprintln!("[beta] could not pin a new link for book {book_id}: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "could not pin this version" })),
+                );
+            }
+        },
     };
 
     let fields = Fields::new()
@@ -265,6 +258,13 @@ fn update_patch(body: serde_json::Value) -> serde_json::Result<UpdateBetaLinkReq
     Ok(req)
 }
 
+/// A reply to a change of an existing link.
+type LinkReply = (StatusCode, Json<serde_json::Value>);
+
+fn refused(status: StatusCode, error: &str) -> LinkReply {
+    (status, Json(json!({ "error": error })))
+}
+
 pub async fn update_link(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -272,20 +272,64 @@ pub async fn update_link(
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
+        return refused(StatusCode::NOT_FOUND, "book not found");
     }
     let req = match update_patch(body) {
         Ok(req) => req,
+        Err(e) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
+    };
+    // In a task of its own: a client that hangs up never stops a change halfway between
+    // the link's row and its frozen copy.
+    tokio::spawn(apply_update(state, book_id, link_id, req))
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("[beta] link update failed: {e}");
+            refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save the link")
+        })
+}
+
+/// Change a link of `book_id`. Everything that can refuse is asked first; then the row
+/// and the frozen copy are written in an order that never leaves a pinned link without
+/// a copy, nor loses the copy of one still pinned:
+///
+/// - **first pin**: the copy, then the row (a copy no row names is never read);
+/// - **re-pin**: the row, then the copy, which is replaced atomically (and the row put
+///   back if it cannot be), so the old copy stands until the new one is whole;
+/// - **unpin**: the row, then the copy is dropped.
+async fn apply_update(
+    state: AppState,
+    book_id: String,
+    link_id: String,
+    req: UpdateBetaLinkRequest,
+) -> LinkReply {
+    let failed = || refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save the link");
+    let _writes = crate::beta_frozen::LINK_WRITES.lock().await;
+    let filter = format!(
+        "BetaLink.filter(.uuid == {} && .book_id == {})",
+        quote(&link_id),
+        quote(&book_id)
+    );
+    let row = match state.rhype.find_one(format!("{filter}.limit(1)")).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "link not found"),
         Err(e) => {
-            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e.to_string() })));
+            eprintln!("[beta] link {link_id}: could not be read: {e}");
+            return failed();
         }
     };
 
+    // The change, and what puts the row back as it was.
     let mut fields = Fields::new();
+    let mut undo = Fields::new();
     let mut any = false;
+    let old_str = |fields: Fields, key: &str| match row.str(key) {
+        Some(v) => fields.str(key, v),
+        None => fields.null(key),
+    };
 
     if let Some(name) = &req.reader_name {
         fields = fields.str("reader_name", name.trim());
+        undo = old_str(undo, "reader_name");
         any = true;
     }
     if let Some(max_ch) = &req.max_chapter_index {
@@ -293,98 +337,117 @@ pub async fn update_link(
             Some(v) => fields.int("max_chapter_index", *v),
             None => fields.null("max_chapter_index"),
         };
+        undo = match row.i64("max_chapter_index") {
+            Some(v) => undo.int("max_chapter_index", v),
+            None => undo.null("max_chapter_index"),
+        };
         any = true;
     }
     if let Some(active) = req.active {
         fields = fields.bool("active", active);
-        any = true;
-    }
-    if let Some(ref pinned) = req.pinned_commit {
-        // A frozen copy is keyed by the link alone, so make sure this link is this
-        // book's before writing one for it.
-        let row = state
-            .rhype
-            .find_one(format!(
-                "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
-                quote(&link_id),
-                quote(&book_id)
-            ))
-            .await
-            .ok()
-            .flatten();
-        let Some(row) = row else {
-            return (StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" })));
-        };
-        // A pin freezes the link's own manuscript (P9a; a link with none: the stored
-        // primary, never a fallback).
-        let manuscript_id =
-            match crate::beta_frozen::link_root(&state, &book_id, &manuscript_of(&row), true).await {
-                crate::beta_frozen::LinkRoot::Reads(root) => root,
-                // Not expected for a pin (never paused), but never a panic.
-                crate::beta_frozen::LinkRoot::Paused => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({ "error": "this link's manuscript is not available right now" })),
-                    );
-                }
-            };
-        if let Some(pc) = pinned.as_deref()
-            && let Some(refusal) = git_pin_refused(&state, &book_id, pc, &manuscript_id).await
-        {
-            return refusal;
-        }
-        let which = crate::beta_frozen::link_manuscript(&manuscript_id);
-        let resolved = match pinned.as_deref() {
-            Some(pc) => {
-                let frozen = if pc.eq_ignore_ascii_case("HEAD") {
-                    crate::beta_frozen::pin_now(&state, &book_id, &link_id, which).await
-                } else {
-                    crate::beta_frozen::pin_commit(&state, &book_id, &link_id, pc).await
-                };
-                match frozen {
-                    Ok(marker) => Some(marker),
-                    Err(e) => {
-                        eprintln!("[beta] link {link_id}: could not pin: {e}");
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "error": "could not pin this version" })),
-                        );
-                    }
-                }
-            }
-            None => {
-                crate::beta_frozen::delete_frozen(&state, &link_id).await;
-                None
-            }
-        };
-        fields = match resolved {
-            Some(v) => fields.str("pinned_commit", &v),
-            None => fields.null("pinned_commit"),
-        };
+        undo = undo.bool("active", row.bool("active").unwrap_or(false));
         any = true;
     }
     if let Some(ref username_opt) = req.username {
         let resolved_user_id = match resolve_username(&state, username_opt.as_deref()).await {
             Ok(uid) => uid,
-            Err(()) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "user not found" }))),
+            Err(()) => return refused(StatusCode::BAD_REQUEST, "user not found"),
         };
         fields = match resolved_user_id {
             Some(uid) => fields.str("user_id", &uid),
             None => fields.null("user_id"),
         };
+        undo = old_str(undo, "user_id");
         any = true;
     }
 
-    if any {
-        let _ = state
-            .rhype
-            .exec(format!(
-                "BetaLink.filter(.uuid == {} && .book_id == {}).update({})",
-                quote(&link_id),
-                quote(&book_id),
-                fields.render()
-            ))
-            .await;
+    // The new copy, rendered but not stored, and whether it replaces one the link reads.
+    let mut pin = None;
+    let mut replaces = false;
+    let mut unpin = false;
+    match req.pinned_commit.as_ref().map(Option::as_deref) {
+        None => {}
+        Some(None) => {
+            fields = fields.null("pinned_commit");
+            undo = old_str(undo, "pinned_commit");
+            unpin = true;
+            any = true;
+        }
+        Some(Some(pc)) => {
+            // A pin freezes the link's own manuscript (P9a; a link with none: the stored
+            // primary, never a fallback).
+            let manuscript_id =
+                match crate::beta_frozen::link_root(&state, &book_id, &manuscript_of(&row), true).await {
+                    crate::beta_frozen::LinkRoot::Reads(root) => root,
+                    // Not expected for a pin (never paused), but never a panic.
+                    crate::beta_frozen::LinkRoot::Paused => {
+                        return refused(
+                            StatusCode::CONFLICT,
+                            "this link's manuscript is not available right now",
+                        );
+                    }
+                };
+            if let Some(refusal) = git_pin_refused(&state, &book_id, pc, &manuscript_id).await {
+                return refusal;
+            }
+            let which = crate::beta_frozen::link_manuscript(&manuscript_id);
+            let frozen = match crate::beta_frozen::prepare_pin(&state, &book_id, which, pc).await {
+                Ok(frozen) => frozen,
+                Err(e) => {
+                    eprintln!("[beta] link {link_id}: could not pin: {e}");
+                    return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version");
+                }
+            };
+            if row.str("pinned_commit").is_some_and(|p| !p.is_empty()) {
+                replaces = match crate::beta_frozen::has_frozen(&state, &link_id).await {
+                    Ok(there) => there,
+                    Err(e) => {
+                        eprintln!("[beta] link {link_id}: could not look for its copy: {e}");
+                        return failed();
+                    }
+                };
+            }
+            fields = fields.str("pinned_commit", &frozen.marker);
+            undo = old_str(undo, "pinned_commit");
+            pin = Some(frozen);
+            any = true;
+        }
+    }
+
+    if !any {
+        return (StatusCode::OK, Json(json!({ "ok": true })));
+    }
+
+    // A first pin's copy goes in before the row says the link is pinned.
+    if !replaces && let Some(frozen) = pin.take() {
+        if let Err(e) = crate::beta_frozen::store_frozen(&state, &link_id, frozen).await {
+            eprintln!("[beta] link {link_id}: could not pin: {e}");
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version");
+        }
+        if let Err(e) = state.rhype.exec(format!("{filter}.update({})", fields.render())).await {
+            eprintln!("[beta] link {link_id}: could not be saved: {e}");
+            // A pin from before F4 with no copy goes back to being read from git.
+            crate::beta_frozen::delete_frozen(&state, &link_id).await;
+            return failed();
+        }
+        return (StatusCode::OK, Json(json!({ "ok": true })));
+    }
+
+    if let Err(e) = state.rhype.exec(format!("{filter}.update({})", fields.render())).await {
+        eprintln!("[beta] link {link_id}: could not be saved: {e}");
+        return failed();
+    }
+    if let Some(frozen) = pin
+        && let Err(e) = crate::beta_frozen::store_frozen(&state, &link_id, frozen).await
+    {
+        eprintln!("[beta] link {link_id}: could not pin again: {e}");
+        if let Err(e) = state.rhype.exec(format!("{filter}.update({})", undo.render())).await {
+            eprintln!("[beta] link {link_id}: could not be put back: {e}");
+        }
+        return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version");
+    }
+    if unpin {
+        crate::beta_frozen::delete_frozen(&state, &link_id).await;
     }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
@@ -399,9 +462,10 @@ pub async fn delete_link(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
 
+    let _writes = crate::beta_frozen::LINK_WRITES.lock().await;
     // Only delete a link that actually belongs to this book (the old query
     // scoped the DELETE by id AND book_id).
-    let belongs = state
+    let deleted = match state
         .rhype
         .exists(format!(
             "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
@@ -409,10 +473,17 @@ pub async fn delete_link(
             quote(&book_id)
         ))
         .await
-        .unwrap_or(false);
-    if belongs {
-        crate::beta_frozen::delete_frozen(&state, &link_id).await;
-        delete_link_cascade(&state, &link_id).await;
+    {
+        Ok(true) => delete_link_cascade(&state, &link_id).await,
+        Ok(false) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = deleted {
+        eprintln!("[beta] link {link_id}: could not be deleted: {e}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "could not delete the link" })),
+        );
     }
 
     (StatusCode::OK, Json(json!({ "ok": true })))

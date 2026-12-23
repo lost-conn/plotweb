@@ -196,3 +196,126 @@ async fn a_pre_f4_git_pin_is_served_from_git_then_frozen_once() {
     let second = plotweb_server::beta_frozen::convert_git_pins(app.state()).await;
     assert_eq!((second.converted, second.already), (0, 1), "idempotent: {second:?}");
 }
+
+// ── What a refused or failed change leaves behind ───────────────────────────
+
+async fn link_row(app: &mut TestApp, book: &str) -> serde_json::Value {
+    app.get(&format!("/api/books/{book}/beta-links")).await.json[0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpin_with_an_unknown_username_changes_nothing() {
+    let mut app = TestApp::new().await;
+    let (book, a, _) = book(&mut app).await;
+    canonical_body(&app, &a, "<p>at pin time</p>");
+    let (id, token, _) =
+        link(&mut app, &book, json!({ "reader_name": "Rae", "pinned_commit": "HEAD" })).await;
+    canonical_body(&app, &a, "<p>after the pin</p>");
+    let before = link_row(&mut app, &book).await;
+
+    let r = app
+        .put(
+            &format!("/api/books/{book}/beta-links/{id}"),
+            &json!({ "pinned_commit": null, "username": "nobody", "reader_name": "Other" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+    assert_eq!(link_row(&mut app, &book).await, before);
+    assert!(plotweb_server::beta_frozen::read_frozen(app.state(), &id).await.is_some());
+    assert!(reader_text(&mut app, &token, &a).await.1.contains("at pin time"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updating_a_link_that_does_not_exist_is_not_found() {
+    let mut app = TestApp::new().await;
+    let (book, _, _) = book(&mut app).await;
+    for body in [
+        json!({ "reader_name": "Ghost" }),
+        json!({ "active": false }),
+        json!({ "pinned_commit": null }),
+        json!({}),
+    ] {
+        let r = app.put(&format!("/api/books/{book}/beta-links/no-such-link"), &body).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{body}: {}", r.json);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_books_link_is_not_found_and_untouched() {
+    let mut app = TestApp::new().await;
+    let (book, a, _) = book(&mut app).await;
+    canonical_body(&app, &a, "<p>at pin time</p>");
+    let (id, token, _) =
+        link(&mut app, &book, json!({ "reader_name": "Rae", "pinned_commit": "HEAD" })).await;
+    let before = link_row(&mut app, &book).await;
+    let other = app.create_book("Another").await;
+
+    for body in [json!({ "active": false }), json!({ "reader_name": "Stolen" }), json!({ "pinned_commit": null })] {
+        let r = app.put(&format!("/api/books/{other}/beta-links/{id}"), &body).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{body}: {}", r.json);
+    }
+    assert_eq!(link_row(&mut app, &book).await, before);
+    assert!(reader_text(&mut app, &token, &a).await.1.contains("at pin time"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinning_again_replaces_the_copy() {
+    let mut app = TestApp::new().await;
+    let (book, a, _) = book(&mut app).await;
+    canonical_body(&app, &a, "<p>first draft</p>");
+    let (id, token, first) =
+        link(&mut app, &book, json!({ "reader_name": "Rae", "pinned_commit": "HEAD" })).await;
+    canonical_body(&app, &a, "<p>second draft</p>");
+
+    let r = app
+        .put(&format!("/api/books/{book}/beta-links/{id}"), &json!({ "pinned_commit": "HEAD" }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    canonical_body(&app, &a, "<p>third draft</p>");
+    assert!(reader_text(&mut app, &token, &a).await.1.contains("second draft"));
+    let pinned = link_row(&mut app, &book).await["pinned_commit"].clone();
+    assert!(pinned.is_string() && pinned.as_str() != first.as_deref(), "{pinned}");
+}
+
+/// A copy that cannot be written (here: a store that takes no new files) leaves the
+/// link as it was, on the copy it had.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_cannot_be_written_leaves_the_link_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |dir: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let mut app = TestApp::new().await;
+    let (book, a, _) = book(&mut app).await;
+    canonical_body(&app, &a, "<p>at pin time</p>");
+    let (pinned_id, token, _) =
+        link(&mut app, &book, json!({ "reader_name": "Rae", "pinned_commit": "HEAD" })).await;
+    let (live_id, _, _) = link(&mut app, &book, json!({ "reader_name": "Lee" })).await;
+    canonical_body(&app, &a, "<p>after the pin</p>");
+    // Both read once, so nothing is left to cache when the store is shut.
+    assert!(reader_text(&mut app, &token, &a).await.1.contains("at pin time"));
+    let before = app.get(&format!("/api/books/{book}/beta-links")).await.json;
+
+    let dir = app.crdt_dir().clone();
+    mode(&dir, 0o500);
+    let writable = std::fs::write(dir.join(".probe"), b"").is_ok();
+    let mut replies = Vec::new();
+    for id in [&pinned_id, &live_id] {
+        let body = json!({ "pinned_commit": "HEAD", "reader_name": "Renamed" });
+        replies.push(app.put(&format!("/api/books/{book}/beta-links/{id}"), &body).await);
+    }
+    mode(&dir, 0o700);
+    // Root ignores the permissions; there is nothing to test then.
+    if writable {
+        return;
+    }
+
+    for r in &replies {
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);
+    }
+    assert_eq!(app.get(&format!("/api/books/{book}/beta-links")).await.json, before);
+    assert!(reader_text(&mut app, &token, &a).await.1.contains("at pin time"));
+    assert!(plotweb_server::beta_frozen::read_frozen(app.state(), &live_id).await.is_none());
+}

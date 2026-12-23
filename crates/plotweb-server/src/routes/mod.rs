@@ -998,8 +998,9 @@ async fn delete_feedback_for_link(state: &AppState, link_id: &str) {
         .await;
 }
 
-/// Delete a beta link and everything under it (feedback + replies).
-pub async fn delete_link_cascade(state: &AppState, link_id: &str) {
+/// Delete a beta link and everything under it (feedback + replies). Its frozen copy
+/// goes last, and only once the link itself has gone.
+pub async fn delete_link_cascade(state: &AppState, link_id: &str) -> crate::rhype::RhypeResult<()> {
     delete_feedback_for_link(state, link_id).await;
     let _ = state
         .rhype
@@ -1008,10 +1009,12 @@ pub async fn delete_link_cascade(state: &AppState, link_id: &str) {
             quote(link_id)
         ))
         .await;
-    let _ = state
+    state
         .rhype
         .exec(format!("BetaLink.filter(.uuid == {}).delete()", quote(link_id)))
-        .await;
+        .await?;
+    crate::beta_frozen::delete_frozen(state, link_id).await;
+    Ok(())
 }
 
 /// Delete a book's beta metadata (links → feedback → replies, and the agent's review

@@ -30,6 +30,7 @@ fn render_beta_link_card<CB, TG, DL, CBO, TGO, DLO>(
     edit_beta_pinned: Signal<bool>,
     edit_beta_username: Signal<String>,
     editing_beta_link: Signal<Option<BetaReaderLink>>,
+    beta_link_error: Signal<Option<String>>,
     copy_beta_link: CB,
     toggle_beta_link_active: TG,
     delete_beta_link: DL,
@@ -98,6 +99,7 @@ where
                             );
                             edit_beta_pinned.set(edit_link.pinned_commit.is_some());
                             edit_beta_username.set(edit_link.username.clone().unwrap_or_default());
+                            beta_link_error.set(None);
                             editing_beta_link.set(Some(edit_link.clone()));
                         },
                         {render_tabler_icon(__scope, TablerIcon::Pencil, TablerIconStyle::Outline)}
@@ -186,6 +188,7 @@ where
         new_beta_pin_version,
         new_beta_username,
         beta_link_error,
+        beta_list_error,
         show_beta_link_modal,
         beta_links,
         beta_feedback,
@@ -240,6 +243,11 @@ where
                 }
                 Space { h: "md" }
 
+                if let Some(ref err) = beta_list_error.get() {
+                    Text { size: "sm", color: "red", {err.clone()} }
+                    Space { h: "xs" }
+                }
+
                 if beta_links.get().is_empty() {
                     Center {
                         style: "padding: 40px 0;",
@@ -259,6 +267,7 @@ where
                             edit_beta_pinned,
                             edit_beta_username,
                             editing_beta_link,
+                            beta_link_error,
                             copy_beta_link,
                             toggle_beta_link_active,
                             delete_beta_link,

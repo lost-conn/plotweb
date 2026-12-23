@@ -335,6 +335,8 @@ pub(super) struct BookState {
     pub new_beta_username: Signal<String>,
     pub edit_beta_username: Signal<String>,
     pub beta_link_error: Signal<Option<String>>,
+    /// Why a pause, resume or delete in the Beta readers pane did not happen.
+    pub beta_list_error: Signal<Option<String>>,
 
     // ── Import/export state ──────────────────────────────────────
     pub show_import_modal: Signal<bool>,
@@ -712,6 +714,7 @@ impl BookState {
             new_beta_username: Signal::new(String::new()),
             edit_beta_username: Signal::new(String::new()),
             beta_link_error: Signal::new(None),
+            beta_list_error: Signal::new(None),
 
             show_import_modal: Signal::new(false),
             import_preview: Signal::new(Vec::new()),

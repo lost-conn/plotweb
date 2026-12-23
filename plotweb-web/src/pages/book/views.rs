@@ -137,11 +137,16 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
 
 fn delete_beta_link(state: BookState, link_id: &str) {
     let lid = link_id.to_string();
+    state.beta_list_error.set(None);
     api::delete_req::<serde_json::Value>(
         &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
         move |result| {
-            if state.live() && result.is_ok() {
-                state.beta_links.update(|l| l.retain(|x| x.id != lid));
+            if !state.live() {
+                return;
+            }
+            match result {
+                Ok(_) => state.beta_links.update(|l| l.retain(|x| x.id != lid)),
+                Err(e) => state.beta_list_error.set(Some(format!("{}", e))),
             }
         },
     );
@@ -156,16 +161,21 @@ fn toggle_beta_link_active(state: BookState, link_id: &str, currently_active: bo
         pinned_commit: None,
         username: None,
     };
+    state.beta_list_error.set(None);
     api::put::<_, serde_json::Value>(
         &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
         &req,
         move |result| {
-            if state.live() && result.is_ok() {
-                state.beta_links.update(|l| {
+            if !state.live() {
+                return;
+            }
+            match result {
+                Ok(_) => state.beta_links.update(|l| {
                     if let Some(link) = l.iter_mut().find(|x| x.id == lid) {
                         link.active = !currently_active;
                     }
-                });
+                }),
+                Err(e) => state.beta_list_error.set(Some(format!("{}", e))),
             }
         },
     );
