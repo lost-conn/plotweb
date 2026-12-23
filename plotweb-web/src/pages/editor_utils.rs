@@ -1040,9 +1040,13 @@ pub fn editor_toolbar(
         });
     }
 
-    // The same, on both platforms, for whatever moves the caret (the desktop has none of the
-    // events above).
+    // The same, on both platforms, for whatever moves the caret or, with nothing selected,
+    // presses a mark for the next character (the desktop has none of the events above).
     handle.on_selection_change({
+        let r = refresh.clone();
+        move |_| r()
+    });
+    handle.on_stored_marks_change({
         let r = refresh.clone();
         move |_| r()
     });

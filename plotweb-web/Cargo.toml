@@ -15,29 +15,29 @@ plotweb-crdt = { path = "../crates/plotweb-crdt" }
 # rinch as GIT deps (pinned) so the trunk buildpack's sealed build VM — which
 # can't see the sibling `../../rinch` path — fetches it from github in the fetch
 # phase. Pinned to our fork `lost-conn/rinch`, branch `plotweb` (upstream main
-# plus any unmerged upstream PRs we depend on; currently joeleaver/rinch#3878).
+# plus any unmerged upstream PRs we depend on; currently joeleaver/rinch#3878, #3880, #3881).
 # Repin as that branch advances (kept in sync with the Dockerfile's RINCH_COMMIT,
 # and the `yrs` rev below with rinch's own). For local rinch co-dev, add an UNCOMMITTED [patch]
 # (see DEPLOY.md).
 # plotweb-common stays a path dep — it's in-repo and resolves via jkbase.toml's
 # `context = "."` (the build VM mounts the whole repo).
-rinch = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", default-features = false, features = ["components", "theme"] }
-rinch-core = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", features = ["theme"] }
-rinch-tabler-icons = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91" }
+rinch = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", default-features = false, features = ["components", "theme"] }
+rinch-core = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["theme"] }
+rinch-tabler-icons = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30" }
 # Shared with the copy rinch-web already pulls; `serde` lights up DocNode
 # (durable JSON save shape) + `Schema::node_from_doc` / `Node::to_doc`.
-rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", features = ["serde"] }
+rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["serde"] }
 # Cross-platform HTTP client (web fetch / native ureq); replaces the web-only
 # fetch in api.rs so the frontend compiles for desktop too.
-rinch-http = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91" }
+rinch-http = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30" }
 # Cross-platform durable local storage (native FsStore / web IdbStore). The local-
 # first seam for chapter-body Automerge docs (Phase 2). Cross-platform, so shared.
-rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91" }
+rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30" }
 # The body CRDT itself. Pulled transitively by rinch-web's `collaboration` feature and
 # by rinch on desktop, but named directly so a *rescued* generation can be replayed and
 # projected back to text without an editor attached (`local_store::project_rescue` — the
 # viewer that shows an author what this device kept). Cross-platform, so shared.
-rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91" }
+rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30" }
 # The same yrs rinch-editor-collab builds on (locked to one version), read directly so a
 # *closed* body's stored document can be delivered without an editor (`sync::headless`):
 # its state vector, and the diff a peer lacks. Nothing is ever written back with it.
@@ -122,14 +122,14 @@ update-test = []
 # `desktop` feature. The editor + mount come from whichever backend is active for
 # the target — see `src/rinch_backend.rs`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rinch-web = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", features = ["collaboration"] }
+rinch-web = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["collaboration"] }
 # Browser randomness for the transitive automerge → uuid (Automerge actor ids).
 # Without a randomness feature, uuid refuses to compile on wasm32; on native it
 # uses the OS RNG by default (forcing the `js` feature there panics at startup).
 uuid = { version = "1", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rinch = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", features = ["desktop", "collaboration"] }
+rinch = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["desktop", "collaboration"] }
 # Desktop log file (`src/desktop_log.rs`). Already in the tree via rinch's desktop
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

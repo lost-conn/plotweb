@@ -432,7 +432,7 @@ test("opening an event from the timeline saves the note being left", async ({ pa
   const surface = page.locator(NOTE_EDITOR);
   await surface.click();
   await page.keyboard.press("End");
-  await page.keyboard.type(text, { delay: 10 });
+  await page.keyboard.type(text);
   await expect(surface).toContainText(text);
   expect(writes, "the 800ms debounce must still be pending").toEqual([]);
 

@@ -39,12 +39,12 @@ async function expectWhen(page: Page, title: string, reads: string) {
   await expect(page.locator("[data-facet=when]")).toHaveText(reads);
 }
 
-/** Type into a plain input at a human pace and check it arrived — see `typeInNote`. */
+/** Type into a plain input and check it arrived. */
 async function typeInto(page: Page, selector: string, text: string) {
   const input = page.locator(selector);
   await input.click();
   await input.fill("");
-  await input.pressSequentially(text, { delay: 10 });
+  await input.pressSequentially(text);
   await expect(input).toHaveValue(text);
 }
 
@@ -284,7 +284,7 @@ test("the time field's calendar link is an exit that saves the note body", async
   const text = "Written just before reaching for the calendar.";
   const surface = page.locator(NOTE_EDITOR);
   await surface.click();
-  await page.keyboard.type(text, { delay: 10 });
+  await page.keyboard.type(text);
   await expect(surface).toContainText(text);
   expect(writes, "the 800ms debounce must still be pending").toEqual([]);
 
