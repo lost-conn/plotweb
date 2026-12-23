@@ -214,6 +214,19 @@ fn chip_node(__scope: &mut RenderScope, state: BookState, row: ChipRow) -> NodeH
     }
 }
 
+/// The status chips, or the POV ones, for the timeline's Filter menu.
+pub(super) fn render_chips(__scope: &mut RenderScope, state: BookState, store: AppStore, statuses: bool) -> NodeHandle {
+    rsx! {
+        div { class: "notes-filter-chips",
+            for row in chip_rows(state, store, statuses) {
+                div { key: {row.key.clone()}, style: "display: contents;",
+                    {chip_node(__scope, state, row.clone())}
+                }
+            }
+        }
+    }
+}
+
 /// The chip bar (shown while open, or while a filter is on so it can be cleared): the
 /// status chips, the POV chips, **clear**, and the counts.
 pub(super) fn render_bar(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {

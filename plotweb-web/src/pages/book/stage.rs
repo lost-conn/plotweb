@@ -103,9 +103,8 @@ impl How {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BackEntry {
     pub view: View,
-    /// The scroll place it was left at, and the timeline's sideways one.
+    /// The scroll place it was left at.
     pub top: f64,
-    pub across: f64,
 }
 
 /// A handle being dragged: between columns (§4.1), or between the panes of column `col`
@@ -375,7 +374,7 @@ fn took_keyboard(state: BookState, pane: PaneState) {
 }
 
 /// A press in `pane` (§3.1): it is focused before the press does anything else.
-fn pressed_in(state: BookState, pane: PaneState) {
+pub(super) fn pressed_in(state: BookState, pane: PaneState) {
     untracked(|| {
         state.focus_guard.set(None);
         if state.pane_menu.get().is_some_and(|open| open != pane.id) {
@@ -797,7 +796,6 @@ pub(super) fn remember_place(state: BookState, _store: AppStore, pane: PaneState
     let entry = BackEntry {
         view,
         top: scroller(pane).map_or(0.0, |s| s.scroll_top()),
-        across: pane.find(".tl-scroll").map_or(0.0, |s| s.scroll_left()),
     };
     pane.back.update(|stack| {
         stack.push(entry);
@@ -865,7 +863,7 @@ const SCROLL_TRIES: u32 = 40;
 /// Put `pane` back at `entry`'s scroll place once what it shows is there, unless the pane
 /// or its reader has moved on.
 fn scroll_to(state: BookState, pane: PaneState, entry: BackEntry, tried: u32) {
-    if entry.top <= 0.0 && entry.across <= 0.0 {
+    if entry.top <= 0.0 {
         return;
     }
     rinch_core::reactive::unowned(|| {
@@ -884,9 +882,6 @@ fn scroll_to(state: BookState, pane: PaneState, entry: BackEntry, tried: u32) {
             };
             if there && let Some(s) = scroller(pane) {
                 s.set_scroll_top(entry.top);
-                if let Some(drawing) = pane.find(".tl-scroll") {
-                    drawing.set_scroll_left(entry.across);
-                }
                 // Drawn this moment, its content may not be as tall yet.
                 if (s.scroll_top() - entry.top).abs() < 2.0 {
                     return;

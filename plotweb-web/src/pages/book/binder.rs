@@ -46,6 +46,11 @@ pub(super) enum Undo {
     /// Put `id` back in the trash (it was restored, by Restore or a drag), and take off
     /// the roles the restore gave (still held as given), in one change.
     Delete { id: String, roles: crate::local_project::GivenRoles },
+    /// Give a note, or a scene, the date it had before the timeline gave it another.
+    NoteWhen { id: String, was: Option<plotweb_common::TimeSpan> },
+    SceneWhen { id: String, was: Option<plotweb_common::TimeSpan> },
+    /// Put an event back in the one it was in (or in none).
+    EventParent { id: String, was: Option<String> },
 }
 
 const TOAST_MS: u32 = 8000;
@@ -68,12 +73,21 @@ pub(super) fn toast(state: BookState, text: String, undo: Option<Undo>) {
     });
 }
 
-fn run_undo(state: BookState, undo: Undo) {
+fn run_undo(state: BookState, store: AppStore, undo: Undo) {
     let b = bid(state);
     state.binder_toast.set(None);
     match undo {
         Undo::MoveBack { id, parent, index, roles } => {
             crate::local_project::binder_move_back(&b, &id, &parent, index, &roles);
+        }
+        Undo::NoteWhen { id, was } => {
+            super::panes::note_editor::write_note_time(store, &b, &id, Some(was), None);
+        }
+        Undo::SceneWhen { id, was } => {
+            super::panes::timeline::set_scene_when(state, &id, was);
+        }
+        Undo::EventParent { id, was } => {
+            super::panes::note_editor::write_event_parent(store, &b, &id, was);
         }
         Undo::Restore { id } => {
             crate::local_project::binder_restore(&b, &id);
@@ -1030,11 +1044,17 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
 }
 
 /// The toast (under the binder, over the page on a phone).
-pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
+pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     rsx! {
         div {
             // Above a phone's switcher, never over it (P10f).
-            class: {move || if super::stage::switcher_shown(state, super::stage::Switcher::Stops) { "binder-toast above-stops" } else { "binder-toast" }},
+            class: {move || match (state.split, super::stage::switcher_shown(state, super::stage::Switcher::Stops)) {
+                (false, false) => "binder-toast",
+                (false, true) => "binder-toast above-stops",
+                // The page's own, over the panes: with split panes on it is not in the binder.
+                (true, false) => "binder-toast of-page",
+                (true, true) => "binder-toast of-page above-stops",
+            }},
             role: "status",
             style: {move || if state.binder_toast.get().is_some() { "" } else { "display:none;" }},
             span { class: "binder-toast-text", {move || state.binder_toast.get().map(|t| t.text).unwrap_or_default()} }
@@ -1043,7 +1063,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeH
                 style: {move || if state.binder_toast.get().is_some_and(|t| t.undo.is_some()) { "" } else { "display:none;" }},
                 onclick: move || {
                     if let Some(undo) = state.binder_toast.get().and_then(|t| t.undo) {
-                        run_undo(state, undo);
+                        run_undo(state, store, undo);
                     }
                 },
                 "Undo"

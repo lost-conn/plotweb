@@ -88,24 +88,35 @@ none to carry (`book:` has no card and legacy writes leave the keys alone).
 project write in `binder_model::build`, `BinderView.scenes` (every live card node, binder order,
 with its place: included / excluded / cut), `appears` (every named note's "Appears in", one
 `cards::appearances` walk, never per note) and `manuscript_titles`. The timeline
-(`timeline_layout`, `spine_layout`) takes them as `SceneInput`: a Manuscripts zone between ribbon
-and lanes (a row per manuscript, colour = binder index mod 4, a Cut row; scenes whose targets would
-overlap stack onto extra lines of their row; only the first manuscript's band opens the manuscript
-view until P9), excluded and cut only
-under "excluded & cut" (`timeline_unread`), relative-only scenes ticked softly beside their
-anchor; **notes zones drop every scene id** (`timeline_layout::notes_only`: a cut scene sits in the
+takes them as `SceneInput` (see "The timeline" below); excluded and cut ones show only with the
+View menu's "Excluded and cut scenes" (`timeline_unread`), relative-only scenes softly beside their
+anchor; **notes rows drop every scene id** (`timeline_layout::notes_only`: a cut scene sits in the
 notes list and must not be an event too). The note rail shows "Appears in" and, for a dated
-non-entity note, "Scenes during this event" (`cards::during_event` with the ribbon's drawn extent).
-A tick, spine entry or rail entry opens the scene (`scene_nav`); the editor's Back returns there
+non-entity note, "Scenes during this event" (`cards::during_event` with the event's drawn extent).
+A tick, a phone list entry or a rail entry opens the scene (`scene_nav`); the editor's Back returns there
 (`scene_return`, only while that scene is shown; a binder open clears it), focus on what was
 pressed (`scene_nav::focus_once_drawn`: tried until drawn, about 2 s, stopping once the author
 has put the keyboard elsewhere). A *When* chip opens the timeline at its tick ("Back to …",
-turning "excluded & cut" on if needed) only when `timeline_layout::tick_place` says it has one;
+showing excluded and cut scenes if needed) only when `timeline_layout::tick_place` says it has one;
 its ▾ edits. A scene's *When* may name a scene (`scene_targets`, parsed by
 `time_entry::parse_entry_in` after the notes: a name a note and a scene share is the note's); a
-note's own time names notes only (the ribbon cannot draw a note placed against a scene), and
-reads a scene's title only where one is already there (`format_entry_in`). The timeline and spine layouts
-are memos, kept as they are while the timeline is not the pane shown. Reading never writes.
+note's own time names notes only (the timeline cannot draw a note placed against a scene), and
+reads a scene's title only where one is already there (`format_entry_in`). Reading never writes.
+**The timeline** (`design/07-timeline-mockup.html`): events, manuscripts and entities in rows on one
+time axis that zooms. `timeline_layout` and `ribbon` hold the rules both drawings share (what is an
+event, how long, what a filter keeps, where a scene goes; pure). The wide one is
+`timeline_rows` (pure: `story` reads the book once per change, `draw` places it for one window and
+plot width in pixels) drawn by `panes/timeline.rs`, one element per `Item` **keyed by what it is**, so
+zooming moves elements and never rebuilds them (the keyboard stays on what had it). Never read notes
+in `draw`, nor decide anything in the pane. At ≤768px it is `spine_layout::list` over the same `Story`,
+drawn by `panes/timeline_spine.rs` (both are mounted on web, CSS shows one; the desktop is always
+wide). The window (`None` = the whole story) and the folded sections are kept per project on this
+device (`plotweb_timeline/{book}`). Scenes with no room for a name are one number (`Kind::Count`): a
+press zooms until they part, or lists them (`#tl-more-list`) when they share a moment. An entity's row
+carries a mark per event naming it and per scene with it on the card; "follow" dims the rest. What has
+no date waits in the tray (`#tl-rail`); dropped on the line it is dated (`write_note_time`, or a
+scene's *When* by `card::set`), and an event dropped on another is nested (`event_parent`), each with
+an Undo in the binder's toast. These drops are the timeline's only writes.
 **The manuscript filter and the status list (P8d)**: a filter toggle beside the binder's
 Manuscript header opens chips by status (the list, keys scenes still hold that it no longer has,
 *no status*) and POV (notes some scene names, *no POV*) with the notes filter's states (the one
@@ -116,11 +127,11 @@ manuscript's **units** (`is_unit`: included leaves with a card, so scenes in a n
 chapters in a flat one; parts and chapters holding scenes are only ever dimmed ancestors; the
 chips come from units only), and the header reads "12 of 48 scenes · X of Y words" (X the
 matching units' own bodies, Y the manuscripts' included words, as the root rows count them);
-the timeline's and spine's counts are of units too (`SceneLine.unit`: a container keeps its
+the timeline's counts are of units too (`SceneLine.unit`: a container keeps its
 own tick but is never counted); under a filter the
 binder shows collapsed rows' children (`BinderView.open_rows`, display only, the notes filter
-too); the manuscript view's outline (`filter_outline`), the timeline and the spine
-(`SceneInput.only`, the rest counted) follow it. While it is on a drop among the manuscript's
+too); the manuscript view's outline (`filter_outline`), the timeline
+(`SceneInput.only`) follow it. While it is on a drop among the manuscript's
 rows is refused (`plan_drop_filtered`, `FILTER_DRAG`); Move to… is not. The status list is edited
 in the manuscript view (`#status-list`, rows keyed by status key: rename, ↑ ↓, remove, add,
 add back a stray key; a new status's key is never one a scene holds, `ListEdit::Add.held`, so
@@ -133,11 +144,7 @@ edit comes back; a label both renamed reads as the winner's) and the next write 
 `check_push` refuses a freshly written list that does not parse or pass `check_status_list`. The
 409 rescue carries list edits three-way, reorders too, before the cards
 (`scene_card_model::carry_statuses`); what it cannot carry is named in its notice
-(`cards::ListConflict`). A
-manuscript row on the timeline stops at `MS_MAX_LINES` (5) lines of ticks; the rest sit behind
-one **+N** per crowd (`SceneMore`, a button opening `#tl-more-list`; Escape returns the
-keyboard, Tab stays inside, a press outside closes it; it opens on the side with more room,
-held to it; a scene opened from it comes back to its +N).
+(`cards::ListConflict`).
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 

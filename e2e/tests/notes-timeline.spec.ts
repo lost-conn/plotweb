@@ -2,29 +2,22 @@ import { test, expect, Page, CDPSession } from "@playwright/test";
 import { expectNoRestWrite, noteTitles, openNote, openTimeline as openTimelineTool, registerNewUser } from "./helpers";
 
 /**
- * The notes timeline — entity lanes (notes revamp, card 5).
+ * The timeline: events, entities and the tray (`design/07-timeline-mockup.html`).
  *
  * What is guarded here:
  *
- * 1. **One lane per entity, one tie per event.** Each event joins the lanes of every
- *    entity it `$ref`s, with a dot per participant; lanes stack by first appearance
- *    and flip to alphabetical on request.
- * 2. **An event naming nobody does not vanish.** Card 6 gave it a home: it is a bar on
- *    the event ribbon with no tie (card 5's "no one" row is gone). With the ribbon off
- *    the status line counts it.
- * 3. **Selecting an entity highlights its lane and every event it takes part in**, and
- *    that selection is the tree's selection too — it survives switching view.
- * 4. **The shared filter applies as it does to the tree.** A tag chip narrows the
- *    events, and the lanes those events need stay, muted.
- * 5. **The holding rail.** Relative and undated notes wait beneath the line; dragging
- *    one onto it dates it through the time field's own write path, and the date
- *    survives a reload. Driven by mouse and by a real long-press touch drag.
+ * 1. **A row per entity, a mark per event it is in**, by first appearance or A to Z; an
+ *    event naming nobody is still drawn, and everything drawn has a name.
+ * 2. **Following an entity** dims what it is not in.
+ * 3. **The shared filter** narrows the events, and the rows those need stay, muted.
+ * 4. **The tray.** Relative and undated notes wait at the bottom; dragging one onto the
+ *    line dates it, Undo takes the date back, and it survives a reload. By mouse and by a
+ *    long-press.
+ * 5. **The window.** Zoom, pan and the overview move it, by mouse, wheel and keyboard; it
+ *    and the folded sections are where they were left after a reload.
  * 6. **Opening a note from the timeline is an exit that saves** (`pages/book/flush.rs`).
- * 7. **Touch, at a width that still shows the drawing.** The drawing scrolls sideways
- *    inside its own box; the page body never does, and a tap on an event still opens
- *    it. Card 7 (notes revamp) gave *phone* width (≤768px) a different drawing — the
- *    vertical spine, `notes-timeline-spine.spec.ts` — so this touch coverage of the
- *    ribbon/lanes drawing's own horizontal scroll now runs at a wider touch viewport.
+ *
+ * The phone's list is `notes-timeline-spine.spec.ts`; scenes, `timeline-scenes.spec.ts`.
  */
 
 const NOTE_EDITOR = "#note-editor-main [data-pm-editor]";
@@ -32,8 +25,7 @@ const YEAR = 31_536_000;
 
 /**
  * Fail on any wasm panic. A panic kills the app without failing whatever assertion
- * happens to come next — an SVG click handler did exactly that during this card (see
- * `Hit` in `panes/timeline.rs`) — so every test here listens for one.
+ * happens to come next, so every test here listens for one.
  */
 function watchPanics(page: Page): string[] {
   const panics: string[] = [];
@@ -130,40 +122,30 @@ async function openTimeline(page: Page) {
   await expect(page.locator("#notes-timeline")).toBeVisible();
 }
 
-/** The timeline's page (its filter bar is the binder's too, showing the same filter). */
-function pane(page: Page) {
-  return page.locator("#timeline-pane");
+const event = (page: Page, title: string) => page.locator(`#notes-timeline .tl-event[data-title="${title}"]`);
+const names = (page: Page) => page.locator("#notes-timeline .tl-entity-name");
+/** An entity's row. */
+const lane = (page: Page, title: string) =>
+  page.locator("#notes-timeline .tl-row", { has: page.locator(".tl-entity-name", { hasText: title }) });
+/** The mark for `eventId` on an entity's row. */
+const mark = (page: Page, entity: string, eventId: string) =>
+  lane(page, entity).locator(`.tl-mark[data-ids~="${eventId}"]`);
+const held = (page: Page, title: string) => page.locator(`#tl-rail .tl-held[data-title="${title}"]`);
+const ticks = (page: Page) => page.locator("#notes-timeline .tl-tick").allInnerTexts();
+const width = async (page: Page, title: string) => (await event(page, title).boundingBox())!.width;
+
+/** Do something in one of the header's menus, and close it. */
+async function inMenu(page: Page, menu: "filter" | "view", act: () => Promise<void>) {
+  await page.locator(`#tl-${menu}-button`).click();
+  await expect(page.locator(`#tl-${menu}-menu`)).toBeVisible();
+  await act();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".tl-pop")).toHaveCount(0);
+  await expect(page.locator(`#tl-${menu}-button`)).toBeFocused();
 }
 
-function lanes(page: Page) {
-  return page.locator("#notes-timeline .tl-lane");
-}
-
-function mark(page: Page, title: string) {
-  return page.locator(`#notes-timeline .tl-mark[data-title="${title}"]`);
-}
-
-/** An event's bar on the ribbon (card 6). */
-function bar(page: Page, title: string) {
-  return page.locator(`#notes-timeline .tl-event[data-title="${title}"]`);
-}
-
-function lane(page: Page, title: string) {
-  return page.locator(`#notes-timeline .tl-lane[data-title="${title}"]`);
-}
-
-/** A click target laid over the drawing — `bar`, `label`, `mark`, `caption` or `lane`. */
-function hit(page: Page, kind: string, title: string) {
-  return page.locator(`#notes-timeline .tl-hit-${kind}[data-title="${title}"]`);
-}
-
-function held(page: Page, title: string) {
-  return page.locator(`#tl-rail .tl-held[data-title="${title}"]`);
-}
-
-async function laneOrder(page: Page) {
-  return lanes(page).evaluateAll((els) => els.map((e) => e.getAttribute("data-title")));
-}
+const filterChip = (page: Page, name: RegExp) =>
+  page.locator("#tl-filter-menu .fchip", { has: page.locator(".lbl", { hasText: name }) });
 
 async function notesJson(page: Page, bookId: string): Promise<Array<Record<string, any>>> {
   const r = await page.request.get(`/api/books/${bookId}/notes`);
@@ -171,138 +153,180 @@ async function notesJson(page: Page, bookId: string): Promise<Array<Record<strin
   return (await r.json()).notes;
 }
 
-test("a lane per entity, a tie per event, and nothing silently dropped", async ({ page }) => {
+test("a row per entity, a mark per event, and nothing silently dropped", async ({ page }) => {
   await registerNewUser(page);
-  const { bookId } = await seedCast(page, "Lanes Novel");
+  const { bookId, ids } = await seedCast(page, "Lanes Novel");
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
 
-  // By first appearance: Vess at Harrowgate (1204), Corin at the siege (1206), Maera
-  // in the winter (1208).
-  await expect(lanes(page)).toHaveCount(3);
-  expect(await laneOrder(page)).toEqual(["Vess", "Corin", "Maera"]);
+  // By first appearance: Vess at Harrowgate (1204), Corin at the siege (1206), Maera in
+  // the winter (1208).
+  await expect(names(page)).toHaveText(["Vess", "Corin", "Maera"]);
+  const [siege, harrowgate] = [ids.get("Siege")!, ids.get("Harrowgate")!];
+  await expect(mark(page, "Vess", siege)).toHaveCount(1);
+  await expect(mark(page, "Corin", siege)).toHaveCount(1);
+  await expect(mark(page, "Maera", siege)).toHaveCount(0);
+  await expect(mark(page, "Vess", harrowgate)).toHaveCount(1);
+  await expect(mark(page, "Corin", harrowgate)).toHaveCount(0);
+  // The mark is under the start of its event.
+  const at = (await mark(page, "Vess", siege).boundingBox())!;
+  expect(Math.abs(at.x + at.width / 2 - (await event(page, "Siege").boundingBox())!.x)).toBeLessThan(2);
 
-  // Each event ties the lanes it $refs, a dot per participant.
-  await expect(mark(page, "Siege").locator(".tl-dot")).toHaveCount(2);
-  await expect(mark(page, "Harrowgate").locator(".tl-dot")).toHaveCount(1);
-  await expect(mark(page, "Winter").locator(".tl-dot")).toHaveCount(2);
-  // The tie runs down to the lowest lane of the people in it, from the bottom of the
-  // event's bar on the ribbon (card 6: the tie rises into the bar), and a dot sits on
-  // each of their lanes.
-  const tie = await mark(page, "Siege").locator(".tl-tie").evaluate((l) => [
-    Number(l.getAttribute("y1")),
-    Number(l.getAttribute("y2")),
-  ]);
-  const laneY = async (t: string) =>
-    Number(await lane(page, t).locator("line").first().getAttribute("y1"));
-  const barBottom = await bar(page, "Siege")
-    .locator(".tl-event-bar")
-    .evaluate((r) => Number(r.getAttribute("y")) + Number(r.getAttribute("height")));
-  expect(tie).toEqual([barBottom, await laneY("Corin")]);
-  const dots = await mark(page, "Siege")
-    .locator(".tl-dot")
-    .evaluateAll((cs) => cs.map((c) => Number(c.getAttribute("cy"))).sort((a, b) => a - b));
-  expect(dots).toEqual([await laneY("Vess"), await laneY("Corin")]);
-
-  // The comet names no one: it is a bar on the ribbon, with no tie — not dropped.
-  await expect(bar(page, "Comet")).toBeVisible();
-  await expect(mark(page, "Comet")).toHaveCount(0);
-  // Every event has a bar, and each bar is named on the ribbon.
+  // Every event is drawn and named, the comet, which names no one, too.
   for (const t of ["Harrowgate", "Siege", "Winter", "Comet"]) {
-    await expect(bar(page, t)).toHaveCount(1);
-    await expect(page.locator(".tl-event-label", { hasText: t })).toHaveCount(1);
+    await expect(event(page, t).locator(".tl-lbl")).toHaveText(t);
   }
-
-  // Ribbon off is card 5's view: captions carry the tied events' titles, each with a
-  // leader line, and the comet is counted rather than silently dropped.
-  await page.locator("#tl-ribbon").click();
-  for (const t of ["Harrowgate", "Siege", "Winter"]) {
-    await expect(page.locator(".tl-caption text", { hasText: t })).toHaveCount(1);
-  }
-  await expect(page.locator(".tl-caption .tl-leader")).toHaveCount(3);
-  await expect(page.locator(".tl-status")).toContainText("1 with no one in them");
-  await page.locator("#tl-ribbon").click();
-
+  await expect(page.locator("#tl-head-events .tl-status")).toHaveText("4");
   // The axis reads through the calendar: years, for a span of years.
-  await expect(page.locator(".tl-tick text", { hasText: "1206" })).toHaveCount(1);
+  expect(await ticks(page)).toContain("1206");
 
-  // The holding rail: the relative note and the undated one that names Vess — and
-  // not the entities, which are lanes, not waiting events.
+  // The tray: the relative note and the undated one that names Vess, and not the
+  // entities, which have rows.
   await expect(page.locator("#tl-rail .tl-held")).toHaveCount(2);
   await expect(held(page, "Aftermath")).toContainText("after Siege");
-  await expect(held(page, "Letter")).toContainText("undated");
+  await expect(held(page, "Letter")).toContainText("no date");
 
-  // Alphabetical on request, and back.
-  await page.locator("#tl-order").click();
-  await expect(page.locator("#tl-order")).toHaveText("order: alphabetical");
-  await expect.poll(() => laneOrder(page)).toEqual(["Corin", "Maera", "Vess"]);
-  await page.locator("#tl-order").click();
-  await expect.poll(() => laneOrder(page)).toEqual(["Vess", "Corin", "Maera"]);
+  // A to Z on request, and back.
+  await inMenu(page, "view", () => page.locator("#tl-order").click());
+  await expect(names(page)).toHaveText(["Corin", "Maera", "Vess"]);
+  await inMenu(page, "view", () => page.locator("#tl-order").click());
+  await expect(names(page)).toHaveText(["Vess", "Corin", "Maera"]);
+
+  // Under the pointer: what it is, when, and who is in it.
+  await event(page, "Siege").hover();
+  await expect(page.locator("#tl-tip")).toContainText("Siege");
+  await expect(page.locator("#tl-tip")).toContainText("1206");
+  await expect(page.locator("#tl-tip")).toContainText(/Corin.*Vess|Vess.*Corin/);
+  await expect(page.locator(".tl-cross-d")).toContainText("1206");
 });
 
-test("selecting an entity highlights its lane and every event it is in", async ({ page }) => {
+test("following an entity dims everything it is not in", async ({ page }) => {
   await registerNewUser(page);
-  const { bookId } = await seedCast(page, "Highlight Novel");
+  const { bookId, ids } = await seedCast(page, "Highlight Novel");
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
+  const follow = (t: string) => page.getByRole("button", { name: `Follow ${t}` });
 
-  await page.locator('.tl-chip', { hasText: "Corin" }).click();
-  await expect(page.locator('.tl-chip.is-on')).toHaveText("Corin");
-  await expect(lane(page, "Corin")).toHaveClass(/is-on/);
-  await expect(lane(page, "Vess")).not.toHaveClass(/is-on/);
-  await expect(mark(page, "Siege")).toHaveClass(/is-on/);
-  await expect(mark(page, "Winter")).toHaveClass(/is-on/);
-  await expect(mark(page, "Harrowgate")).not.toHaveClass(/is-on/);
-  // Corin's dots light, the others on the same ties do not.
-  await expect(page.locator(".tl-dot.is-on")).toHaveCount(2);
-  // And the same events light on the ribbon.
-  await expect(page.locator(".tl-event.is-on")).toHaveCount(2);
-  await expect(bar(page, "Siege")).toHaveClass(/is-on/);
-  await expect(bar(page, "Comet")).not.toHaveClass(/is-on/);
+  await follow("Corin").click();
+  await expect(follow("Corin")).toHaveAttribute("aria-pressed", "true");
+  await expect(event(page, "Harrowgate")).toHaveClass(/is-dim/);
+  await expect(event(page, "Comet")).toHaveClass(/is-dim/);
+  await expect(event(page, "Siege")).not.toHaveClass(/is-dim/);
+  await expect(event(page, "Winter")).not.toHaveClass(/is-dim/);
+  await expect(mark(page, "Vess", ids.get("Harrowgate")!)).toHaveClass(/is-dim/);
+  await expect(mark(page, "Vess", ids.get("Siege")!)).not.toHaveClass(/is-dim/);
 
-  // It is kept while the author is elsewhere: opening the note and coming back.
+  // It is kept while the author is elsewhere: opening a note and coming back.
   await openNote(page, "Corin");
   await openTimeline(page);
-  await expect(lane(page, "Corin")).toHaveClass(/is-on/);
-
-  // Following nothing: a second click lets go.
-  await page.locator('.tl-chip', { hasText: "Corin" }).click();
-  await expect(page.locator(".tl-chip.is-on")).toHaveCount(0);
-  await expect(page.locator(".tl-mark.is-on")).toHaveCount(0);
-  await expect(page.locator(".tl-event.is-on")).toHaveCount(0);
+  await expect(follow("Corin")).toHaveAttribute("aria-pressed", "true");
+  // A second press, here by keyboard, lets go.
+  await follow("Corin").focus();
+  await page.keyboard.press("Enter");
+  await expect(follow("Corin")).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator("#notes-timeline .is-dim")).toHaveCount(0);
 });
 
-test("the shared filter narrows the events and keeps the lanes they need, muted", async ({
-  page,
-}) => {
+test("the shared filter narrows the events and keeps the rows they need, muted", async ({ page }) => {
   await registerNewUser(page);
   const { bookId } = await seedCast(page, "Filter Novel");
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(4);
-  await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(3);
+  const events = page.locator("#notes-timeline .tl-event");
+  await expect(events).toHaveCount(4);
 
   // #siege: must.
-  await pane(page).locator(".fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(1);
-  await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(1);
-  await expect(mark(page, "Siege")).toBeVisible();
-  // Its people keep their lanes — dimmed.
-  await expect.poll(() => laneOrder(page)).toEqual(["Corin", "Vess"]);
-  await expect(page.locator(".tl-lane.is-muted")).toHaveCount(2);
-  // And the rail is filtered too.
-  await expect(page.locator("#tl-rail .tl-held")).toHaveCount(0);
-
+  await inMenu(page, "filter", () => filterChip(page, /^#siege$/).click());
+  await expect(page.locator("#tl-filter-button")).toHaveText("Filter \u00b7 1");
+  await expect(events).toHaveCount(1);
+  await expect(event(page, "Siege")).toBeVisible();
+  // Its people keep their rows, dimmed, and the tray is filtered too.
+  await expect(names(page)).toHaveText(["Corin", "Vess"]);
+  await expect(page.locator("#notes-timeline .tl-row.is-muted")).toHaveCount(2);
+  await expect(page.locator("#tl-rail")).toHaveCount(0);
   // The same filter, the same answer, in the binder's notes.
   await expect(noteTitles(page)).toHaveText(["Siege"]);
 
-  // "entity: must" instead: every lane, no event.
-  await pane(page).locator(".notes-filter-clear").click();
-  await pane(page).locator(".fchip", { has: page.locator(".lbl", { hasText: /^entity$/ }) }).click();
-  await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(0);
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(0);
-  await expect(lanes(page)).toHaveCount(3);
-  await expect(page.locator(".tl-lane.is-muted")).toHaveCount(0);
+  // "entity: must" instead: every row, no event.
+  await inMenu(page, "filter", async () => {
+    await page.locator("#tl-filter-clear").click();
+    await filterChip(page, /^entity$/).click();
+  });
+  await expect(events).toHaveCount(0);
+  await expect(names(page)).toHaveCount(3);
+  await expect(page.locator("#notes-timeline .tl-row.is-muted")).toHaveCount(0);
+});
+
+test("the window zooms, pans and follows the overview, and stays where it was left", async ({ page }) => {
+  await registerNewUser(page);
+  const { bookId } = await seedCast(page, "Window Novel");
+  await page.goto(`/book/${bookId}`);
+  await openTimeline(page);
+  const plot = (await page.locator(".tl-axis .tl-plot").boundingBox())!;
+  const whole = await width(page, "Siege");
+  const strip = page.locator("#tl-window");
+  const x = async () => (await event(page, "Siege").boundingBox())!.x;
+
+  // The wheel with Ctrl zooms where the pointer is: what is under it stays put.
+  const at = await x();
+  await page.mouse.move(at, plot.y + 10);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -150);
+  await page.keyboard.up("Control");
+  await expect.poll(() => width(page, "Siege")).toBeGreaterThan(whole * 1.5);
+  expect(Math.abs((await x()) - at)).toBeLessThan(3);
+  expect((await strip.boundingBox())!.width).toBeLessThan(plot.width * 0.8);
+
+  // A drag on the empty plot, and a sideways wheel, move along.
+  await page.mouse.move(plot.x + 300, plot.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(plot.x + 240, plot.y + 10, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(async () => Math.round((await x()) - at)).toBe(-60);
+  await page.mouse.wheel(60, 0);
+  await expect.poll(async () => Math.round((await x()) - at)).toBe(-120);
+
+  // Its keys, once it has the keyboard; and the buttons.
+  await page.locator("#notes-timeline").focus();
+  await page.keyboard.press("0");
+  await expect.poll(() => width(page, "Siege")).toBeCloseTo(whole, 0);
+  await page.keyboard.press("+");
+  await expect.poll(() => width(page, "Siege")).toBeCloseTo(whole * 1.6, 0);
+  await page.keyboard.press("-");
+  await expect.poll(() => width(page, "Siege")).toBeCloseTo(whole, 0);
+  await page.locator("#tl-zoom-in").click();
+  await page.locator("#tl-zoom-in").click();
+  const near = await width(page, "Siege");
+  expect(near).toBeGreaterThan(whole * 2);
+
+  // The strip's window drags, and its edge resizes it.
+  const before = await x();
+  const w = (await strip.boundingBox())!;
+  await page.mouse.move(w.x + w.width / 2, w.y + w.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(w.x + w.width / 2 + 40, w.y + w.height / 2, { steps: 4 });
+  await page.mouse.up();
+  expect(await x()).toBeLessThan(before - 40);
+  await expect.poll(() => width(page, "Siege")).toBeCloseTo(near, 0);
+  const r = (await strip.boundingBox())!;
+  await page.mouse.move(r.x + r.width - 3, r.y + r.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(r.x + r.width - 60, r.y + r.height / 2, { steps: 4 });
+  await page.mouse.up();
+  expect(await width(page, "Siege")).toBeGreaterThan(near * 1.1);
+
+  // A section folds away, and both are as they were left after a reload.
+  await page.locator("#tl-head-entities").click();
+  await expect(names(page)).toHaveCount(0);
+  await expect(page.locator("#tl-head-entities")).toHaveAttribute("aria-expanded", "false");
+  const left = await ticks(page);
+  await expect
+    .poll(() => page.evaluate((id) => localStorage.getItem(`plotweb_timeline/${id}`) ?? "", bookId))
+    .toContain("entities");
+  await page.goto(`/book/${bookId}`);
+  await openTimeline(page);
+  await expect(page.locator("#tl-head-entities")).toHaveAttribute("aria-expanded", "false");
+  await expect.poll(() => ticks(page)).toEqual(left);
 });
 
 /** Drag a held note by mouse to `frac` of the way along the plot. */
@@ -314,14 +338,14 @@ async function mouseDropHeld(page: Page, title: string, frac: number) {
   await page.mouse.move(cx, cy);
   await page.mouse.down();
   await page.mouse.move(cx + 8, cy - 4, { steps: 2 });
-  await expect(page.locator("#tl-drop")).toHaveClass(/is-armed/);
+  await expect(page.locator("#tl-drop")).toBeVisible();
   const d = await page.locator("#tl-drop").boundingBox();
   if (!d) throw new Error("drop target has no box");
   const tx = d.x + d.width * frac;
   const ty = d.y + d.height / 2;
   await page.mouse.move(tx, ty, { steps: 10 });
-  // The guide says what the drop will write before it is written.
-  await expect(page.locator(".tl-drop-label")).toContainText("to the Year");
+  // It says what the drop will write before it is written.
+  await expect(page.locator(".note-drag-ghost")).toHaveText(new RegExp(`^${title} \u00b7 12\\d\\d`));
   await page.mouse.up();
 }
 
@@ -340,14 +364,18 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   });
 
   await mouseDropHeld(page, "Letter", 0.5);
-
-  // It left the rail and is on the line, tied to Vess, and selected.
+  // It left the tray and is on the line, marked on Vess's row. Undo puts it back.
+  await expect(event(page, "Letter")).toBeVisible();
   await expect(held(page, "Letter")).toHaveCount(0);
-  await expect(mark(page, "Letter")).toBeVisible();
-  await expect(mark(page, "Letter").locator(".tl-dot")).toHaveCount(1);
-  await expect(mark(page, "Letter")).toHaveClass(/is-on/);
+  await expect(page.locator(".binder-toast-text")).toHaveText(/^\u201cLetter\u201d is now 12\d\d/);
+  await page.locator(".binder-toast-undo").click();
+  await expect(held(page, "Letter")).toBeVisible();
+  await expect(event(page, "Letter")).toHaveCount(0);
+
+  await mouseDropHeld(page, "Letter", 0.5);
+  await expect(mark(page, "Vess", ids.get("Letter")!)).toHaveCount(1);
   await expect(page.locator(".note-drag-ghost")).toBeHidden();
-  await expect(page.locator("#tl-drop")).not.toHaveClass(/is-armed/);
+  await expect(page.locator("#tl-drop")).toHaveCount(0);
   // No REST write: the date travels in the project (the server read-back below is what
   // shows it landed).
   expectNoRestWrite(writes);
@@ -357,17 +385,13 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
     .poll(async () => (await notesJson(page, bookId)).find((n) => n.id === ids.get("Letter"))?.span)
     .toBeTruthy();
   const span = (await notesJson(page, bookId)).find((n) => n.id === ids.get("Letter"))!.span;
-  expect(span.start.precision).toBe(0);
-  expect(span.start.tick % YEAR).toBe(0);
-  const y = span.start.tick / YEAR;
+  const y = Math.floor(span.start.tick / YEAR);
   expect(y).toBeGreaterThanOrEqual(1204);
   expect(y).toBeLessThanOrEqual(1208);
 
   // A relative note dropped keeps its relation: the author said "after the siege".
   await mouseDropHeld(page, "Aftermath", 0.9);
-  // It names no one, so it is a bar on the ribbon with no tie.
-  await expect(bar(page, "Aftermath")).toBeVisible();
-  await expect(mark(page, "Aftermath")).toHaveCount(0);
+  await expect(event(page, "Aftermath")).toBeVisible();
   await expect
     .poll(async () => (await notesJson(page, bookId)).find((n) => n.id === ids.get("Aftermath"))?.span)
     .toBeTruthy();
@@ -377,12 +401,12 @@ test("dragging a held note onto the line dates it, and the date survives a reloa
   // Survives a reload — the local document and the server agree.
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
-  await expect(mark(page, "Letter")).toBeVisible();
-  await expect(bar(page, "Aftermath")).toBeVisible();
-  await expect(page.locator("#tl-rail .tl-held")).toHaveCount(0);
+  await expect(event(page, "Letter")).toBeVisible();
+  await expect(event(page, "Aftermath")).toBeVisible();
+  await expect(page.locator("#tl-rail")).toHaveCount(0);
   // And the note itself reads the same date.
   await openNote(page, "Letter");
-  await expect(page.locator("[data-facet=when]")).toHaveText(String(y));
+  await expect(page.locator("[data-facet=when]")).toContainText(String(y));
 });
 
 test("opening an event from the timeline saves the note being left", async ({ page }) => {
@@ -393,8 +417,8 @@ test("opening an event from the timeline saves the note being left", async ({ pa
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
 
-  // Open the siege from its band.
-  await hit(page, "mark", "Siege").click();
+  // Open the siege from its bar.
+  await event(page, "Siege").click();
   await page.locator(NOTE_EDITOR).waitFor({ state: "visible", timeout: 15_000 });
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Siege");
 
@@ -412,18 +436,16 @@ test("opening an event from the timeline saves the note being left", async ({ pa
   await expect(surface).toContainText(text);
   expect(writes, "the 800ms debounce must still be pending").toEqual([]);
 
-  // Back to the timeline, then straight into a lane's name.
+  // Back to the timeline, then straight into an entity's name.
   await openTimeline(page);
-  await hit(page, "lane", "Vess").click();
+  await names(page).filter({ hasText: "Vess" }).click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Vess");
   expectNoRestWrite(writes);
 
   // And it is on the server.
   await page.goto(`/book/${bookId}`);
   await openTimeline(page);
-  // With the ribbon on, an event opens from its bar (card 6); captions are the
-  // lanes-only view's.
-  await hit(page, "bar", "Siege").click();
+  await event(page, "Siege").click();
   await expect(page.locator(NOTE_EDITOR)).toContainText(text);
 });
 
@@ -435,10 +457,8 @@ test.describe("touch", () => {
     });
   }
 
-  // 800px, not 390px: see the docstring's point 7. This spec exercises the
-  // ribbon/lanes drawing's own touch handling (its horizontal scroller, its holding
-  // rail drag), which only shows at widths above card 7's phone breakpoint.
-  test("the drawing scrolls in its own box, and touch opens and drops", async ({
+  // 800px, not 390px: a phone shows the list instead.
+  test("a long press drags from the tray onto the line, and a tap opens", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -453,20 +473,19 @@ test.describe("touch", () => {
     const { bookId, ids } = await seedCast(page, "Phone Timeline Novel");
     await page.goto(`/book/${bookId}`);
     await openTimeline(page);
-    await expect(mark(page, "Siege")).toBeAttached();
+    await expect(event(page, "Siege")).toBeVisible();
 
-    // The page body never scrolls sideways; the drawing's box does.
+    // Nothing scrolls sideways.
     const body = await page.evaluate(() => ({
       scroll: document.documentElement.scrollWidth,
       client: document.documentElement.clientWidth,
     }));
     expect(body.scroll).toBeLessThanOrEqual(body.client);
-    const box = page.locator(".tl-scroll");
-    expect(await box.evaluate((el) => el.scrollWidth > el.clientWidth + 10)).toBe(true);
+    expect(await page.locator("#timeline-pane").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
-    // A long-press drag from the rail onto the visible part of the line dates it.
+    // A long-press drag from the tray onto the line dates it.
     const chip = await held(page, "Letter").boundingBox();
-    const drop = await page.locator(".tl-scroll").boundingBox();
+    const drop = await page.locator(".tl-rows").boundingBox();
     if (!chip || !drop) throw new Error("no boxes");
     const sx = chip.x + chip.width / 2;
     const sy = chip.y + chip.height / 2;
@@ -478,7 +497,7 @@ test.describe("touch", () => {
       await touch(cdp, "touchMove", sx + ((tx - sx) * i) / 8, sy + ((ty - sy) * i) / 8);
     }
     await touch(cdp, "touchEnd");
-    await expect(mark(page, "Letter")).toBeAttached();
+    await expect(event(page, "Letter")).toBeVisible();
     await expect(held(page, "Letter")).toHaveCount(0);
     await expect
       .poll(async () => (await notesJson(page, bookId)).find((n) => n.id === ids.get("Letter"))?.span)
@@ -492,16 +511,14 @@ test.describe("touch", () => {
     await expect(page.locator(".note-editor-topbar-left")).toContainText("Aftermath");
 
     // Back (the editor's own arrow — the sidebar is a drawer at this width), and a tap
-    // on the siege's bar opens it (its caption, before card 6's ribbon).
+    // on the siege's bar opens it.
     await page.locator(".note-editor-topbar .rinch-action-icon").first().click();
     await expect(page.locator("#notes-timeline")).toBeVisible();
     // The dropped note's drag ended cleanly: no ghost left floating, no armed target.
     await expect(page.locator(".note-drag-ghost")).toBeHidden();
-    await expect(page.locator("#tl-drop")).not.toHaveClass(/is-armed/);
-    // The siege is off to the right in the drawing's own scroller — bring it in.
-    await hit(page, "bar", "Siege").scrollIntoViewIfNeeded();
-    const cap = await hit(page, "bar", "Siege").boundingBox();
-    if (!cap) throw new Error("no caption");
+    await expect(page.locator("#tl-drop")).toHaveCount(0);
+    const cap = await event(page, "Siege").boundingBox();
+    if (!cap) throw new Error("no bar");
     await touch(cdp, "touchStart", cap.x + cap.width / 2, cap.y + cap.height / 2);
     await touch(cdp, "touchEnd");
     await expect(page.locator(".note-editor-topbar-left")).toContainText("Siege");

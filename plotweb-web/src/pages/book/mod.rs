@@ -49,6 +49,7 @@ mod time_entry;
 mod views;
 mod ribbon;
 mod timeline_layout;
+mod timeline_rows;
 
 use state::BookState;
 
@@ -235,6 +236,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     stage::install(__scope, state, store);
     // Where the author left this project on this device (P9c, Q6).
     open_ms::restore(state);
+    panes::timeline::restore(state);
     // The manuscript filter's result, once per write or filter change (P8d).
     ms_filter::install(state, store);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
@@ -1222,7 +1224,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         {binder::render(__scope, state, store)}
                         // Over a sheet it would go with it: then it is the page's, below.
                         if !split {
-                            {binder::render_toast(__scope, state)}
+                            {binder::render_toast(__scope, state, store)}
                         }
                     }
 
@@ -1330,7 +1332,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 }
                 {main_pane}
                 if split {
-                    {binder::render_toast(__scope, state)}
+                    {binder::render_toast(__scope, state, store)}
                     {stage::render_toast(__scope, state, store)}
                     if state.presets_open.get() {
                         {stage::render_presets(__scope, state, store)}

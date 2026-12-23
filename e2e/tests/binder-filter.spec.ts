@@ -155,7 +155,7 @@ test("while filtered a drag among the rows is refused, Move to… moves, the tim
   const tick = (title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
   await expect(tick("Dawn")).toBeAttached();
   await expect(tick("Noon")).toHaveCount(0);
-  await expect(page.locator("#timeline-pane .tl-status")).toContainText("filtered out (manuscript filter)");
+  await expect(page.locator("#tl-head-manuscripts .tl-status")).toHaveText(/^\d+ of \d+ scenes$/);
 
   // A drag: "after Dawn" is ambiguous with Noon hidden between, so it is refused.
   await drag(page, "Dusk", { title: "Dawn", frac: 0.9 });
@@ -287,7 +287,8 @@ test("a nested book counts its scenes, never the chapters holding them; a match 
 
   await openTimeline(page);
   // Gulls drawn, Tide and Ember with no date; the chapters' own ticks are not scenes.
-  await expect(page.locator("#timeline-pane .tl-status")).toContainText("1 scene · 2 scenes have no date");
+  await expect(page.locator("#tl-head-manuscripts .tl-status")).toHaveText("1 scene");
+  await expect(page.locator("#tl-rail .tl-held:not(.is-note)")).toHaveCount(2);
   await page.locator("#ms-filter-toggle").click();
   await expect(chip(page, "status:draft")).toBeVisible();
   await expect(povChip(page, "Mara Quill")).toHaveCount(0);
@@ -296,7 +297,8 @@ test("a nested book counts its scenes, never the chapters holding them; a match 
   // manuscript's words, never "0 of 0".
   await expect(page.locator("#ms-filter-counts")).toHaveText(/^2 of 3 scenes · 0 of [1-9][\d,]* words$/);
   // On the timeline only Tide, a scene, is filtered out; Dawn's tick is not counted.
-  await expect(page.locator("#timeline-pane .tl-status")).toContainText("1 scene · 1 scene has no date · 1 filtered out");
+  await expect(page.locator("#tl-head-manuscripts .tl-status")).toHaveText("1 scene");
+  await expect(page.locator("#tl-rail .tl-held:not(.is-note)")).toHaveText([/^Ember/]);
   const titles = () => titlesIn(page, 0).then((t) => t.slice(1));
   await expect.poll(titles).toEqual(["Dawn", "Gulls", "Noon", "Ember"]);
   // The chapters are there only as the way to their scenes: drawn faint.
