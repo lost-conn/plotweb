@@ -53,7 +53,7 @@ test("the switch: off the page is as it was, on it opens one pane with no strip"
   await openSettings(page);
   const split = page.locator("#this-device");
   await expect(split).toContainText("Split panes");
-  await split.locator(".rinch-switch").click();
+  await split.locator(".rinch-switch", { hasText: "Split panes" }).click();
   expect(await page.evaluate((k) => localStorage.getItem(k), SWITCH)).toBe("1");
   await page.goto(`/project/${bookId}`);
   await paneCount(page, 1);
@@ -585,7 +585,7 @@ test("the switch turned off with three panes open and unsent text in each", asyn
   // Settings is a page of its own: leave by the rail, without a moment to save.
   await page.locator('#tools-rail .tool[aria-label="All projects"]').click();
   await openSettings(page);
-  await page.locator("#this-device .rinch-switch").click();
+  await page.locator("#this-device .rinch-switch", { hasText: "Split panes" }).click();
   await storedHere(page, [`chapter:${scenes[0]}`, `note:${ines}`, `chapter:${scenes[1]}`]);
   await page.goto("/");
   await page.unrouteAll({ behavior: "ignoreErrors" });
