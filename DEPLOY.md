@@ -227,7 +227,9 @@ git clone "$B/git/<book>/manuscript.bundle" /data/books/<book>/manuscript
 # the stores, wholesale
 mv /data/crdt /data/crdt.bad && cp -a "$B/crdt" /data/crdt
 mv /data/rhypedb /data/rhypedb.bad && cp -a "$B/rhypedb" /data/rhypedb
-cp -a "$B/sqlite/plotweb.db" /data/plotweb.db
+# SQLite: move its -wal away too (it would be replayed over the copy), and take the whole
+# directory back (the copy's own -wal, if it has one, holds its latest rows)
+mkdir /data/sqlite.bad && mv /data/plotweb.db* /data/sqlite.bad/ && cp -a "$B/sqlite/." /data/
 ```
 
 Restoring the stores takes the server back to the moment before F6 (anything written since is

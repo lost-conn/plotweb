@@ -86,12 +86,11 @@ pub fn prepare(
     }
     println!("{TAG} this build's metadata schema is new to this store: copying everything before opening it");
     let started = std::time::Instant::now();
-    let sqlite = crate::backup::sqlite_files(db_url);
     std::fs::create_dir_all(backup_root)
         .map_err(|e| format!("cannot create the backup directory {}: {e}", backup_root.display()))?;
-    crate::backup::check_space(backup_root, crate::backup::stores_size(crdt_dir, rhype_dir, &sqlite), reserve)?;
+    crate::backup::check_space(backup_root, crate::backup::stores_size(crdt_dir, rhype_dir, db_url), reserve)?;
     let staging = Staging::begin(backup_root, PREFIX, TAG)?;
-    let copied = crate::backup::copy_stores(crdt_dir, rhype_dir, &sqlite, &staging.partial).and_then(|copies| {
+    let copied = crate::backup::copy_stores(crdt_dir, rhype_dir, db_url, &staging.partial).and_then(|copies| {
         let manifest = serde_json::json!({
             "completed_at": crate::sync::now_stamp(),
             "why": "before a build with another metadata schema opened the stores",

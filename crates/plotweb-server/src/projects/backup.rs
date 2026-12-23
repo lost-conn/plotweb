@@ -10,8 +10,8 @@
 //!   no project is covered by no backup, a **full** backup is taken into
 //!   `{backups}/pre-projects-<UTC>/`: the whole canonical store (`crdt/`: every `book:`,
 //!   chapter and note document, `_history/`, `_owners/`, `_projects/`), the rhypedb
-//!   directory (`rhypedb/`) and the SQLite database with its WAL side files (`sqlite/`),
-//!   each checked file-for-file, plus a `MANIFEST.json`. It covers what the flag names
+//!   directory (`rhypedb/`) and the SQLite database with its `-wal`, if it has one
+//!   (`sqlite/`), each checked against its source, plus a `MANIFEST.json`. It covers what the flag names
 //!   (`*`, or the listed ids). Git is not copied: since F6 it is a frozen archive already
 //!   bundled in `pre-f6-*`, and nothing in phase P writes it. **Nothing flagged** (an empty
 //!   list, a missing or empty `@file`) **takes nothing.**
@@ -22,7 +22,7 @@
 //!   (`projects::cover_unlocked`; one at a time per process), so the copy never holds
 //!   up the book's other requests behind the lock. **It is best-effort, not a
 //!   consistent snapshot**: the store is open and being written, and the copy is checked
-//!   only by file count and total bytes (retried three times if a write lands mid-copy).
+//!   only by file count and total bytes (three attempts if a write lands mid-copy).
 //!   Only the boot backup, taken before the stores open, is consistent. Runtime `@file`
 //!   flips are for testing; production flips by setting the variable and restarting.
 //! - **Durable before it counts**: built as `pre-projects-<UTC>.partial`, fsynced,
@@ -354,8 +354,7 @@ pub fn prepare_kind(
         needing.len(),
         kind.needing
     );
-    let sqlite = crate::backup::sqlite_files(db_url);
-    match take(kind, backup_root, crdt_dir, Some((rhype_dir, &sqlite)), wanted, reserve) {
+    match take(kind, backup_root, crdt_dir, Some((rhype_dir, db_url)), wanted, reserve) {
         Ok(m) => coverage.backups.push(m),
         Err(why) => {
             log_failed_kind(kind, &why);
@@ -415,7 +414,7 @@ fn take(
     kind: &Kind,
     backup_root: &Path,
     crdt_dir: &Path,
-    full: Option<(&Path, &[PathBuf])>,
+    full: Option<(&Path, &str)>,
     wanted: &Wanted,
     reserve: u64,
 ) -> Result<Marker, String> {
@@ -428,7 +427,7 @@ fn take(
         _ => None,
     };
     let estimate = match (full, one) {
-        (Some((rhype, sqlite)), _) => crate::backup::stores_size(crdt_dir, rhype, sqlite),
+        (Some((rhype, db_url)), _) => crate::backup::stores_size(crdt_dir, rhype, db_url),
         // Small beside the space kept free.
         (None, Some(_)) => 0,
         (None, None) => crate::backup::tree_size(crdt_dir).1,
@@ -437,8 +436,8 @@ fn take(
     let staging = Staging::begin(backup_root, kind.prefix, kind.tag)?;
     let filled = (|| -> Result<Marker, String> {
         let (copies, scope) = match (full, one) {
-            (Some((rhype, sqlite)), _) => {
-                (crate::backup::copy_stores(crdt_dir, rhype, sqlite, &staging.partial)?, "full")
+            (Some((rhype, db_url)), _) => {
+                (crate::backup::copy_stores(crdt_dir, rhype, db_url, &staging.partial)?, "full")
             }
             (None, Some(book)) => (copy_book(crdt_dir, &staging.partial, book)?, "book"),
             (None, None) => (copy_canonical(crdt_dir, &staging.partial)?, "canonical"),
@@ -516,21 +515,10 @@ fn take(
 }
 
 /// The canonical store alone, into `dest/crdt`, checked against its source. The store is
-/// open at runtime: a copy that does not match (a write landed meanwhile) is retried.
+/// open at runtime, so a write may land meanwhile ([`crate::backup::copy_tree_settled`]).
 fn copy_canonical(crdt_dir: &Path, dest: &Path) -> Result<crate::backup::StoreCopies, String> {
-    let target = dest.join("crdt");
-    let mut last = String::new();
-    for _ in 0..3 {
-        let _ = std::fs::remove_dir_all(&target);
-        let (files, bytes) = crate::backup::copy_tree(crdt_dir, &target)?;
-        match crate::backup::check_copy(crdt_dir, &target, files, bytes) {
-            Ok(()) => {
-                return Ok(crate::backup::StoreCopies { crdt_files: files, crdt_bytes: bytes, ..Default::default() });
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    let (crdt_files, crdt_bytes) = crate::backup::copy_tree_settled(crdt_dir, &dest.join("crdt"))?;
+    Ok(crate::backup::StoreCopies { crdt_files, crdt_bytes, ..Default::default() })
 }
 
 /// One book's documents alone, into `dest/crdt` in the store's own layout: its `book:` and
