@@ -241,11 +241,12 @@ test("the filter is the timeline's too", async ({ page }) => {
   await expect(titles(page)).toHaveText(["The siege"]);
   await openTimeline(page);
   await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(1);
+  await page.locator("#tl-filter-button").click();
   const there = page.locator("#timeline-pane .fchip", { has: page.locator(".lbl", { hasText: /^#war$/ }) });
   await expect(there).toHaveAttribute("data-state", "must");
 
   // And let go there, it is let go in the binder.
-  await page.locator("#timeline-pane .notes-filter-clear").click();
+  await page.locator("#tl-filter-clear").click();
   await expect(titles(page)).toHaveText(["A note", "The siege", "The wedding"]);
   await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(2);
 });

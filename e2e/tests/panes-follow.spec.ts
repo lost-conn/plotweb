@@ -178,8 +178,15 @@ test("a pane following When: the tick of each scene, and an excluded one's only 
   await paneMenu(page, 0, "When");
   await expect(badge(page, 0)).toHaveText("Following time of Harbour");
   await expect(tick(page, "Harbour")).toBeInViewport();
-  const toggle = page.locator("#tl-unread");
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  /** The switch in the View menu, looked at and (with `flip`) pressed. */
+  const unread = async (says: "true" | "false", flip = false) => {
+    await page.locator("#tl-view-button").click();
+    const toggle = page.locator("#tl-unread");
+    if (flip) await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-checked", says);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".tl-pop")).toHaveCount(0);
+  };
 
   // Ford has no time: the timeline stays as it is, and the badge offers one.
   await crumbOf(page, 1).click();
@@ -187,23 +194,21 @@ test("a pane following When: the tick of each scene, and an excluded one's only 
   await shows(page, 1, "Ford");
   await expect(badge(page, 0)).toHaveText("Ford has no time");
 
-  // Cliff has one, behind "excluded & cut": the page's choice is not changed for it.
+  // Cliff has one, with the excluded and cut scenes: the page's choice is not changed for it.
   await clickRow(page, "Cliff");
   await shows(page, 1, "Cliff");
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
-  await expect(badge(page, 0)).toHaveText("Cliff is hidden: “excluded & cut” is off");
+  await expect(badge(page, 0)).toHaveText("Cliff is hidden: excluded and cut scenes are not shown");
   await expect(tick(page, "Cliff")).toHaveCount(0);
   await clickRow(page, "Harbour");
   await shows(page, 1, "Harbour");
   await expect(badge(page, 0)).toHaveText("Following time of Harbour");
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
 
   // With those shown, it is followed like any other.
   await clickRow(page, "Cliff");
   await shows(page, 1, "Cliff");
-  await toggle.click();
+  await unread("true", true);
   await expect(badge(page, 0)).toHaveText("Following time of Cliff");
-  // The toggle is the author in the timeline, which is left where it is until they leave.
+  // The menu is the author in the timeline, which is left where it is until they leave.
   await focused(page, 0);
   await crumbOf(page, 1).click();
   await expect(tick(page, "Cliff")).toBeInViewport();

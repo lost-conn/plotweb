@@ -1853,9 +1853,9 @@ resizing; `surface.rs` the `Move` a view changes by, `let_go` and the last of `c
    longer shows a scene, the scene pane the author was in before it is followed
    (`Layout::follow_source`). Of two follow panes, one takes up what the other has just
    left; when each wants what the other shows, both keep theirs and point at each other.
-   **When** never turns "excluded & cut" on, which is the author's choice for the whole
-   page: for a scene behind it the badge says "*Cliff* is hidden: “excluded & cut” is
-   off", and the timeline goes to its tick once it is turned on. (The *When* chip itself
+   **When** never turns excluded and cut scenes on, which is the author's choice for the whole
+   page: for a scene behind it the badge says "*Cliff* is hidden: excluded and cut scenes
+   are not shown", and the timeline goes to its tick once it is turned on. (The *When* chip itself
    still turns it on: there the author asked to be shown that scene.)
 10. **Deleted here**, a node leaves an empty pane saying "“Ines” is in the trash." (the
     manuscript's view if it is the only pane, as before). **Deleted elsewhere**, its pane

@@ -5,9 +5,10 @@ import { binderBook, menu } from "./binder-helpers";
 
 /**
  * Phase P, P8c: scenes on the timeline (`docs/phase-p8-scene-card.md` §3, decisions 5 and
- * 8). A Manuscripts zone between the event ribbon and the character lanes, a row per
- * manuscript, a tick per dated scene; excluded and cut scenes behind a toggle; a tick
- * opens its scene and Back returns to the timeline. A cut scene is never a note there.
+ * 8). A row per manuscript between the events and the entities, a tick per dated scene;
+ * excluded and cut scenes behind a switch in the View menu; a tick opens its scene and Back
+ * returns to the timeline. A cut scene is never a note there. An undated scene waits in the
+ * tray, and dragging it onto the line dates its card.
  */
 
 const BOOK = [
@@ -44,6 +45,17 @@ async function dateOnPhone(page: Page, when: string) {
   await expect(sheet).toBeHidden();
 }
 
+/** Whether excluded and cut scenes show; `flip` presses the switch first. */
+async function unread(page: Page, flip: boolean, says: "true" | "false") {
+  await page.locator("#tl-view-button").click();
+  const toggle = page.locator("#tl-unread");
+  if (flip) await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", says);
+  if (says === "false") await expect(toggle).toContainText("2 hidden");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".tl-pop")).toHaveCount(0);
+}
+
 const tick = (page: Page, title: string) => page.locator(`#timeline-pane .tl-hit-scene[data-title="${title}"]`);
 
 test("date a scene from its card, see its tick, open it, and come back", async ({ page }) => {
@@ -65,9 +77,7 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   // A book with dated scenes and no notes still has a timeline.
   await openTimeline(page);
   await expect(page.locator("#timeline-pane .notes-empty")).toHaveCount(0);
-  const zone = page.locator("#timeline-pane .tl-ms-zone");
-  await expect(zone).toBeVisible();
-  await expect(zone).toContainText("manuscripts");
+  await expect(page.locator("#tl-head-manuscripts")).toContainText("Manuscript");
   await expect(page.locator("#timeline-pane .tl-ms-name")).toHaveText(["The Salt Road"]);
   await expect(tick(page, "Dawn")).toHaveAttribute("role", "button");
   await expect(tick(page, "Dawn")).toHaveAttribute("aria-label", /Open scene: Dawn.*1206/);
@@ -75,20 +85,19 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   // Excluded and cut: hidden until asked for, and the count says so.
   await expect(tick(page, "Dusk")).toHaveCount(0);
   await expect(tick(page, "Night")).toHaveCount(0);
-  await expect(page.locator("#timeline-pane .tl-status")).toContainText("2 excluded or cut, hidden");
-  // The cut scene sits in the notes tree, but is not an event on the ribbon.
-  await expect(page.locator("#timeline-pane .tl-hit[data-id]").filter({ hasText: "Night" })).toHaveCount(0);
+  await expect(page.locator("#tl-head-manuscripts .tl-status")).toHaveText("2 scenes");
+  // The cut scene sits in the notes tree, but is not an event.
+  await expect(page.locator("#timeline-pane .tl-event")).toHaveCount(0);
 
-  const toggle = page.locator("#tl-unread");
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await unread(page, false, "false");
+  await unread(page, true, "true");
   await expect(tick(page, "Dusk")).toHaveAttribute("aria-label", /excluded/);
   await expect(tick(page, "Night")).toHaveAttribute("aria-label", /cut/);
-  await expect(page.locator("#timeline-pane .tl-ms-name")).toHaveText(["The Salt Road", "Cut"]);
-  await expect(page.locator("#timeline-pane .tl-scene.is-excluded")).toHaveCount(1);
-  await expect(page.locator("#timeline-pane .tl-scene.is-cut")).toHaveCount(1);
-  await toggle.click();
+  await expect(page.locator("#timeline-pane .tl-ms-name")).toHaveText(["The Salt Road"]);
+  await expect(page.locator("#timeline-pane .tl-name.is-cut")).toHaveText("Cut");
+  await expect(page.locator("#timeline-pane .tl-hit-scene.is-excluded")).toHaveCount(1);
+  await expect(page.locator("#timeline-pane .tl-hit-scene.is-cut")).toHaveCount(1);
+  await unread(page, true, "false");
   await expect(tick(page, "Dusk")).toHaveCount(0);
 
   // Left to right by date: Dawn (1206) before Noon (1208).
@@ -99,6 +108,7 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await tick(page, "Noon").click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Noon");
   await expect(page.locator("#timeline-pane")).toBeHidden();
+  await expect(page.locator("#editor-main [data-pm-editor]")).toContainText("The flats shimmered.");
   await page.locator(".editor-topbar-left button").first().click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
   // The open scene's tick is marked, and has the keyboard back.
@@ -128,14 +138,12 @@ test("date a scene from its card, see its tick, open it, and come back", async (
   await page.keyboard.press("Escape");
   await expect(page.locator(".sc-picker")).toBeHidden();
 
-  // An excluded scene's When: its tick shows only with "excluded & cut" on, so the chip
+  // An excluded scene's When: its tick shows only with excluded and cut scenes shown, so the chip
   // turns that on rather than opening a timeline without it.
-  await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await openChapter(page, "Dusk");
   await expect(chip(page, "when").locator(".sc-val")).toHaveAttribute("aria-label", /Show on the timeline/);
   await chip(page, "when").locator(".sc-val").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
-  await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await expect(tick(page, "Dusk")).toBeInViewport();
   await expect(tick(page, "Dusk")).toBeFocused();
 });
@@ -150,10 +158,15 @@ test("scenes on one date each keep a tick of their own", async ({ page }) => {
   await openChapter(page, "Noon");
   await date(page, "1206");
   await openTimeline(page);
-  const [a, b] = [await tick(page, "Dawn").boundingBox(), await tick(page, "Noon").boundingBox()];
-  expect(a!.x).toBeCloseTo(b!.x, 0);
-  // One above the other: the two targets do not overlap.
-  expect(a!.y + a!.height <= b!.y || b!.y + b!.height <= a!.y).toBe(true);
+  await expect(tick(page, "Dawn")).toBeVisible();
+  await expect(tick(page, "Noon")).toBeVisible();
+  // (Tried again while the page settles.)
+  await expect(async () => {
+    const [a, b] = [await tick(page, "Dawn").boundingBox(), await tick(page, "Noon").boundingBox()];
+    expect(a!.x).toBeCloseTo(b!.x, 0);
+    // One above the other: the two targets do not overlap.
+    expect(a!.y + a!.height <= b!.y || b!.y + b!.height <= a!.y).toBe(true);
+  }).toPass({ timeout: 10_000 });
   // A click on each opens that one.
   for (const title of ["Dawn", "Noon"]) {
     await tick(page, title).click();
@@ -180,7 +193,7 @@ test("a scene's When can name another scene, and is ticked softly after it", asy
   await expect(tick(page, "Noon")).toBeAttached();
   const x = async (t: string) => (await tick(page, t).boundingBox())!.x;
   expect(await x("Dawn")).toBeLessThanOrEqual(await x("Noon"));
-  await expect(page.locator("#timeline-pane .tl-scene.is-fuzzy")).toHaveCount(1);
+  await expect(page.locator("#timeline-pane .tl-hit-scene.is-fuzzy")).toHaveCount(1);
 
   // A prefix a note and a scene share is the note's, as it was before scenes could be
   // named: "after Daw" is the note "Dawn patrol", not the scene "Dawn".
@@ -193,6 +206,43 @@ test("a scene's When can name another scene, and is ticked softly after it", asy
   await expect(chip(page, "when")).toContainText("after Dawn patrol");
   // Placed against a note the timeline does not draw: no tick, so its value edits.
   await expect(chip(page, "when").locator(".sc-val")).toHaveAttribute("aria-label", /^Change When/);
+});
+
+test("an undated scene is dragged from the tray onto the line, and undone", async ({ page }) => {
+  test.setTimeout(240_000);
+  await onePane(page);
+  await binderBook(page, "Tray Road", BOOK.slice(0, 3));
+  await openChapter(page, "Dawn");
+  await date(page, "1206");
+  await openChapter(page, "Noon");
+  await date(page, "1210");
+  await openTimeline(page);
+  const held = page.locator('#tl-rail .tl-held[data-title="Dusk"]');
+  await expect(held).toContainText("scene, no date");
+  await expect(tick(page, "Dusk")).toHaveCount(0);
+
+  const from = (await held.boundingBox())!;
+  const a = (await tick(page, "Dawn").boundingBox())!;
+  const b = (await tick(page, "Noon").boundingBox())!;
+  const drop = async () => {
+    await page.mouse.move(from.x + 20, from.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(from.x + 30, from.y, { steps: 3 });
+    await page.mouse.move((a.x + b.x) / 2 + 9, a.y + 10, { steps: 8 });
+    await expect(page.locator(".note-drag-ghost")).toHaveText(/^Dusk \u00b7 1208/);
+    await page.mouse.up();
+    await expect(tick(page, "Dusk")).toBeVisible();
+    await expect(page.locator("#tl-rail")).toHaveCount(0);
+  };
+  await drop();
+  await page.locator(".binder-toast-undo").click();
+  await expect(held).toBeVisible();
+  await expect(tick(page, "Dusk")).toHaveCount(0);
+  await drop();
+  // It is the scene's own When, on its card.
+  await tick(page, "Dusk").click();
+  await expect(page.locator(".editor-title-input input")).toHaveValue("Dusk");
+  await expect(chip(page, "when")).toContainText("1208");
 });
 
 test.describe("on a phone", () => {
@@ -209,8 +259,8 @@ test.describe("on a phone", () => {
     const entry = page.locator("#notes-timeline-spine .spine-scene", { hasText: "Dawn" });
     await expect(entry).toBeVisible();
     await expect(entry).toHaveClass(/tone-0/);
-    await expect(entry).toContainText("Phone Road");
     await expect(entry).toHaveAttribute("role", "button");
+    await expect(page.locator("#notes-timeline-spine .spine-year")).toHaveText(["1206"]);
     await entry.tap();
     await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
     await page.locator(".editor-topbar-left button").first().click();

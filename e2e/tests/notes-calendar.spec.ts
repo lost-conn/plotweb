@@ -66,7 +66,8 @@ async function calField(page: Page, rowIndex: number, field: string, value: stri
 /** Turn the default calendar into the Accord through the calendar screen. */
 async function defineTheAccord(page: Page) {
   await openTimeline(page);
-  await page.locator("#notes-calendar button").click();
+  await page.locator("#tl-view-button").click();
+  await page.locator("#notes-calendar").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
   // Four rows to start with: the default Year / Month / Day / Hour.
   await expect(page.locator(".cal-row")).toHaveCount(4);

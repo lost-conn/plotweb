@@ -2,27 +2,22 @@ import { test, expect, Page, CDPSession } from "@playwright/test";
 import { expectNoRestWrite, noteTitles, openTimeline as openTimelineTool, registerNewUser } from "./helpers";
 
 /**
- * The notes timeline — the event ribbon (notes revamp, card 6).
+ * The timeline's events: nesting them, and the book's span rule.
  *
  * What is guarded here:
  *
- * 1. **Nesting is a drag, and only a drag.** Dragging a bar's handle onto another bar
- *    sets its `event_parent`; dragging it onto empty ribbon clears it. Both survive a
- *    reload, and neither moves the note in the tree — `event_parent` and the tree parent
- *    are separate hierarchies. Overlapping spans never nest by themselves.
+ * 1. **Nesting is a drag, and only a drag.** Dragging a bar onto another sets its
+ *    `event_parent`; dragging it onto the empty row clears it; Undo takes either back.
+ *    Both survive a reload, and neither moves the note in the tree: `event_parent` and the
+ *    tree parent are separate hierarchies. Overlapping spans never nest by themselves.
  * 2. **A drop that would make a loop is refused**, and writes nothing.
- * 3. **The book's span rule.** Under auto-fit the siege stretches over the breach;
- *    under clamp the breach is cut off at the siege's edge, marked; under free it pokes
- *    out, flagged. Switching the rule (Calendar pane) redraws without a reload and is
- *    stored on the book; auto-fit stores nothing.
+ * 3. **The book's span rule.** Under auto-fit the siege stretches over the breach; under
+ *    clamp the breach is cut off at the siege's edge, marked; under free it pokes out,
+ *    flagged. Switching the rule (Calendar pane) redraws without a reload and is stored on
+ *    the book; auto-fit stores nothing.
  * 4. **Pinning** keeps a parent's own dates under auto-fit, and survives a reload.
- * 5. **Ribbon / lanes toggles** collapse either zone, and never both.
- * 6. **Labels that have nowhere to go are counted aloud.**
- * 7. **Touch, at a width that still shows the ribbon:** a long-press on a handle drags
- *    a bar into another. Card 7 (notes revamp) gave the *phone* width (≤768px) a
- *    different drawing — the vertical spine, `notes-timeline-spine.spec.ts` — so this
- *    drag-by-handle touch coverage now runs at a wider touch viewport, where `.tl` is
- *    still the one on screen.
+ * 5. **Touch, at a width that still shows the drawing:** a long press drags a bar into
+ *    another (a phone's list, `notes-timeline-spine.spec.ts`, has no dragging).
  */
 
 const YEAR = 31_536_000;
@@ -123,14 +118,6 @@ function bar(page: Page, title: string) {
   return page.locator(`#notes-timeline .tl-event[data-title="${title}"]`);
 }
 
-function barHit(page: Page, title: string) {
-  return page.locator(`#notes-timeline .tl-hit-bar[data-title="${title}"]`);
-}
-
-function handle(page: Page, title: string) {
-  return page.locator(`#notes-timeline .tl-handle[data-title="${title}"]`);
-}
-
 async function notesJson(page: Page, bookId: string): Promise<{ notes: any[]; tree: any }> {
   const r = await page.request.get(`/api/books/${bookId}/notes`);
   expect(r.ok()).toBeTruthy();
@@ -141,43 +128,37 @@ async function eventParent(page: Page, bookId: string, id: string) {
   return (await notesJson(page, bookId)).notes.find((n) => n.id === id)?.event_parent ?? null;
 }
 
-/** Where a bar is drawn, in the SVG's own units. */
+/** Where a bar is drawn. */
 async function barX(page: Page, title: string) {
-  return bar(page, title)
-    .locator(".tl-event-bar")
-    .evaluate((r) => {
-      const x = Number(r.getAttribute("x"));
-      return { x0: x, x1: x + Number(r.getAttribute("width")) };
-    });
+  const b = (await bar(page, title).boundingBox())!;
+  return { x0: b.x, x1: b.x + b.width };
 }
 
-/** Drag a bar by its handle, by mouse, onto `target` (a bar title) or the empty ribbon. */
-async function mouseDragBar(page: Page, title: string, target: string | null) {
-  const h = await handle(page, title).boundingBox();
-  if (!h) throw new Error(`no handle for ${title}`);
-  const sx = h.x + h.width / 2;
-  const sy = h.y + h.height / 2;
+/** Drag a bar by mouse onto `target` (a bar title) or the empty row. */
+async function mouseDragBar(page: Page, title: string, target: string | null, says: string | RegExp) {
+  const h = await bar(page, title).boundingBox();
+  if (!h) throw new Error(`no bar for ${title}`);
+  const [sx, sy] = [h.x + Math.min(h.width / 2, 20), h.y + h.height / 2];
   await page.mouse.move(sx, sy);
   await page.mouse.down();
   await page.mouse.move(sx + 6, sy + 4, { steps: 2 });
-  await expect(page.locator("#tl-ribbon-drop")).toHaveClass(/is-armed/);
-  let tx: number;
-  let ty: number;
+  await expect(page.locator(".note-drag-ghost")).toBeVisible();
+  let to: [number, number];
   if (target) {
-    const t = await barHit(page, target).boundingBox();
-    if (!t) throw new Error(`no bar for ${target}`);
-    tx = t.x + t.width / 2;
-    ty = t.y + t.height / 2;
+    const t = (await bar(page, target).boundingBox())!;
+    to = [t.x + t.width / 2, t.y + t.height / 2];
   } else {
-    // Empty ribbon: the drop zone's bottom-right corner, clear of every bar.
-    const z = await page.locator("#tl-ribbon-drop").boundingBox();
-    if (!z) throw new Error("no ribbon drop zone");
-    tx = z.x + z.width - 12;
-    ty = z.y + z.height - 4;
+    // The empty row's bottom-left corner, clear of every bar.
+    const z = (await page.locator("#tl-ribbon-drop").boundingBox())!;
+    to = [z.x + 5, z.y + z.height - 3];
   }
-  await page.mouse.move(tx, ty, { steps: 10 });
+  await page.mouse.move(...to, { steps: 10 });
+  // It says what the drop will do before it is done.
+  await expect(page.locator(".note-drag-ghost")).toHaveText(says);
   await page.mouse.up();
 }
+
+const said = (page: Page) => page.locator(".binder-toast-text");
 
 test("dragging a bar into another nests it, dragging it out un-nests it, and the tree never moves", async ({
   page,
@@ -199,7 +180,15 @@ test("dragging a bar into another nests it, dragging it out un-nests it, and the
     if (r.method() === "PUT" && /\/notes\//.test(r.url())) writes.push(r.postData() ?? "");
   });
 
-  await mouseDragBar(page, "Breach", "Siege");
+  await mouseDragBar(page, "Breach", "Siege", "Put inside \u201cSiege\u201d");
+  await expect(said(page)).toHaveText("\u201cBreach\u201d is now part of \u201cSiege\u201d. Its own dates stay as typed.");
+  await expect(bar(page, "Breach")).toHaveClass(/depth-1/);
+  // The message lies over the page, and takes no room from the drawing.
+  expect((await page.locator(".binder-toast").boundingBox())!.height).toBeLessThan(120);
+  expect((await page.locator(".tl-rows").boundingBox())!.width).toBeGreaterThan(900);
+  await page.locator(".binder-toast-undo").click();
+  await expect(bar(page, "Breach")).toHaveClass(/depth-0/);
+  await mouseDragBar(page, "Breach", "Siege", "Put inside \u201cSiege\u201d");
   await expect(bar(page, "Breach")).toHaveClass(/depth-1/);
   await expect(page.locator(`.tl-contain[data-id="${ids.get("Siege")}"]`)).toHaveCount(1);
   // Auto-fit, the default: the siege now spans the breach.
@@ -207,7 +196,6 @@ test("dragging a bar into another nests it, dragging it out un-nests it, and the
   const [s, b] = [await barX(page, "Siege"), await barX(page, "Breach")];
   expect(s.x1).toBeGreaterThanOrEqual(b.x1 - 0.1);
   await expect(page.locator(".note-drag-ghost")).toBeHidden();
-  await expect(page.locator("#tl-ribbon-drop")).not.toHaveClass(/is-armed/);
   // No REST note write: the event parent travels in the project. That only the event
   // parent changed is read off the server's copy, once it arrives.
   expectNoRestWrite(writes);
@@ -225,8 +213,9 @@ test("dragging a bar into another nests it, dragging it out un-nests it, and the
   await openTimeline(page);
   await expect(bar(page, "Breach")).toHaveClass(/depth-1/);
 
-  // Out onto empty ribbon: a clear.
-  await mouseDragBar(page, "Breach", null);
+  // Out onto the empty row: a clear.
+  await mouseDragBar(page, "Breach", null, "Take out");
+  await expect(said(page)).toHaveText("\u201cBreach\u201d stands on its own.");
   await expect(bar(page, "Breach")).toHaveClass(/depth-0/);
   await expect(page.locator(".tl-contain")).toHaveCount(0);
   await expect(bar(page, "Siege")).not.toHaveClass(/is-fitted/);
@@ -258,21 +247,29 @@ test("a drop that would make a loop is refused and writes nothing", async ({ pag
     if (r.method() === "PUT" && /\/notes\//.test(r.url())) writes.push(r.url());
   });
   // The siege into the breach, which is inside it.
-  await mouseDragBar(page, "Siege", "Breach");
-  await expect(page.locator("#tl-refusal")).toContainText("cannot hold what holds it");
+  await mouseDragBar(page, "Siege", "Breach", "Cannot go here");
+  await expect(said(page)).toHaveText("\u201cBreach\u201d is already inside \u201cSiege\u201d.");
+  await expect(page.locator(".binder-toast-undo")).toBeHidden();
   await expect(bar(page, "Siege")).toHaveClass(/depth-0/);
   expect(writes).toEqual([]);
   expect(await eventParent(page, bookId, ids.get("Siege")!)).toBe(null);
 });
 
 async function setRule(page: Page, rule: "fit" | "clamp" | "free") {
-  await page.locator("#tl-rule").click();
+  await page.locator("#tl-view-button").click();
+  await page.locator("#notes-calendar").click();
   await expect(page.locator("#calendar-pane")).toBeVisible();
   await page.locator(`#span-rule-${rule}`).click();
   await expect(page.locator(`#span-rule-${rule}`)).toHaveClass(/is-on/);
   await expect(page.locator("#span-rule-status")).toHaveText("Saved");
   await page.locator(".calendar-head .rinch-action-icon").click();
   await expect(page.locator("#notes-timeline")).toBeVisible();
+}
+
+async function expectRule(page: Page, says: string) {
+  await page.locator("#tl-view-button").click();
+  await expect(page.locator("#tl-rule")).toHaveText(says);
+  await page.keyboard.press("Escape");
 }
 
 async function bookJson(page: Page, bookId: string) {
@@ -290,7 +287,7 @@ test("each span rule contains, clips or flags, and switching redraws without a r
   await openTimeline(page);
   // A book that never chose stores nothing, and reads as auto-fit.
   expect((await bookJson(page, bookId)).span_rule).toBeUndefined();
-  await expect(page.locator("#tl-rule")).toHaveText("nesting: auto-fit");
+  await expectRule(page, "nesting: auto-fit");
 
   // Auto-fit: contained.
   await expect(bar(page, "Siege")).toHaveClass(/is-fitted/);
@@ -300,24 +297,23 @@ test("each span rule contains, clips or flags, and switching redraws without a r
 
   // Clamp: the breach is cut at the siege's edge, and marked.
   await setRule(page, "clamp");
-  await expect(page.locator("#tl-rule")).toHaveText("nesting: clamp");
+  await expectRule(page, "nesting: clamp");
   await expect(bar(page, "Siege")).not.toHaveClass(/is-fitted/);
   await expect(bar(page, "Breach")).toHaveClass(/is-clipped/);
-  await expect(bar(page, "Breach").locator(".tl-clip-end")).toHaveCount(1);
+  await expect(bar(page, "Breach")).toHaveClass(/clip-end/);
   [s, b] = [await barX(page, "Siege"), await barX(page, "Breach")];
-  expect(Math.abs(s.x1 - b.x1)).toBeLessThan(0.2);
-  await expect(barHit(page, "Breach")).toHaveAttribute("title", /cut off/);
+  expect(Math.abs(s.x1 - b.x1)).toBeLessThan(1);
+  await expect(bar(page, "Breach")).toHaveAttribute("aria-label", /cut off/);
 
   // Free: the breach pokes out past the band, flagged.
   await setRule(page, "free");
   await expect(bar(page, "Breach")).toHaveClass(/is-escaping/);
-  await expect(bar(page, "Breach").locator(".tl-escape-end")).toHaveCount(1);
+  await expect(bar(page, "Breach")).toHaveClass(/escape-end/);
+  await expect(bar(page, "Breach")).toHaveAttribute("aria-label", /runs outside/);
   [s, b] = [await barX(page, "Siege"), await barX(page, "Breach")];
   expect(b.x1).toBeGreaterThan(s.x1 + 10);
-  const band = await page.locator(".tl-contain").evaluate((r) =>
-    Number(r.getAttribute("x")) + Number(r.getAttribute("width")),
-  );
-  expect(b.x1).toBeGreaterThan(band);
+  const band = (await page.locator(".tl-contain").boundingBox())!;
+  expect(b.x1).toBeGreaterThan(band.x + band.width);
 
   // Stored on the book, and still there after a reload.
   expect((await bookJson(page, bookId)).span_rule).toBe("free");
@@ -346,7 +342,7 @@ test("pinning a parent keeps its own dates under auto-fit, and survives a reload
   await expect(bar(page, "Siege")).toHaveClass(/is-fitted/);
 
   // The pin lives in the note's facet strip, beside its time.
-  await barHit(page, "Siege").click();
+  await bar(page, "Siege").click();
   await expect(page.locator(".note-editor-topbar-left")).toContainText("Siege");
   await expect(page.locator("[data-facet=pin]")).toHaveText(/Pin dates/);
   await page.locator("[data-facet=pin]").click();
@@ -365,7 +361,7 @@ test("pinning a parent keeps its own dates under auto-fit, and survives a reload
   await expect(bar(page, "Siege")).toHaveClass(/is-pinned/);
 
   // Unpinned: fitted again, and the stored value is a clear, not a leftover.
-  await barHit(page, "Siege").click();
+  await bar(page, "Siege").click();
   await page.locator("[data-facet=pin]").click();
   await expect(page.locator("[data-facet=pin]")).not.toHaveClass(/is-on/);
   await expect
@@ -373,76 +369,6 @@ test("pinning a parent keeps its own dates under auto-fit, and survives a reload
     .toBe(false);
   await openTimeline(page);
   await expect(bar(page, "Siege")).toHaveClass(/is-fitted/);
-});
-
-test("the ribbon and lanes toggles collapse either zone, never both", async ({ page }) => {
-  await registerNewUser(page);
-  const { bookId } = await seedSiege(page, "Zones Novel", true);
-  await page.goto(`/book/${bookId}`);
-  await openTimeline(page);
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(3);
-  await expect(page.locator("#notes-timeline .tl-lane")).toHaveCount(2);
-  // The ties rise from the lanes into the bars: the siege's tie starts at its bar.
-  const tieTop = await page
-    .locator(`#notes-timeline .tl-mark[data-title="Siege"] .tl-tie`)
-    .evaluate((l) => Number(l.getAttribute("y1")));
-  const barBottom = await bar(page, "Siege")
-    .locator(".tl-event-bar")
-    .evaluate((r) => Number(r.getAttribute("y")) + Number(r.getAttribute("height")));
-  expect(Math.abs(tieTop - barBottom)).toBeLessThan(0.2);
-  await expect(page.locator(".tl-caption")).toHaveCount(0);
-
-  // Ribbon off: card 5's lanes, with captions.
-  await page.locator("#tl-ribbon").click();
-  await expect(page.locator("#tl-ribbon")).toHaveAttribute("aria-pressed", "false");
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(0);
-  await expect(page.locator(".tl-caption")).toHaveCount(3);
-
-  // Lanes off too would leave nothing: the ribbon comes back instead.
-  await page.locator("#tl-lanes").click();
-  await expect(page.locator("#tl-lanes")).toHaveAttribute("aria-pressed", "false");
-  await expect(page.locator("#tl-ribbon")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(3);
-  await expect(page.locator("#notes-timeline .tl-lane")).toHaveCount(0);
-  await expect(page.locator("#notes-timeline .tl-mark")).toHaveCount(0);
-
-  // Selection still lights the ribbon with the lanes off (via the follow chips).
-  await page.locator(".tl-chip", { hasText: "Corin" }).click();
-  await expect(bar(page, "Siege")).toHaveClass(/is-on/);
-  await expect(bar(page, "Breach")).toHaveClass(/is-on/);
-  await expect(bar(page, "Parley")).not.toHaveClass(/is-on/);
-
-  await page.locator("#tl-ribbon").click();
-  await expect(page.locator("#tl-lanes")).toHaveAttribute("aria-pressed", "true");
-});
-
-test("labels with nowhere to go are counted, and keep their name as a tooltip", async ({ page }) => {
-  await registerNewUser(page);
-  const bookId = await seedBook(page, "Crowd Novel");
-  const notes: Array<{ title: string; patch?: (ids: Map<string, string>) => Record<string, unknown> }> = [
-    { title: "The long war", patch: () => ({ span: years(1200, 1230) }) },
-  ];
-  // Twelve month-long scenes, six months apart: they share one row (none overlaps the
-  // next), each far too narrow to hold its name, with too little gap between them.
-  for (let d = 1; d <= 12; d++) {
-    notes.push({
-      title: `A rather long scene name ${d}`,
-      patch: () => ({
-        span: {
-          start: { tick: 1210 * YEAR + (d * YEAR) / 2, precision: 1 },
-          end: null,
-          approximate: false,
-          open_ended: false,
-        },
-      }),
-    });
-  }
-  await seedNotes(page, bookId, notes);
-  await page.goto(`/book/${bookId}`);
-  await openTimeline(page);
-  await expect(page.locator(".tl-status")).toContainText(/labels? with nowhere to go/);
-  const title = await barHit(page, "A rather long scene name 7").getAttribute("title");
-  expect(title).toContain("A rather long scene name 7");
 });
 
 test.describe("touch", () => {
@@ -453,12 +379,8 @@ test.describe("touch", () => {
     });
   }
 
-  // 800px, not 390px: card 7 (notes revamp) swaps the Timeline tab to the vertical
-  // spine at ≤768px, which has no drag-to-nest handle (see `spine_layout.rs` and
-  // `notes-timeline-spine.spec.ts`). This spec is about the ribbon's own touch-drag
-  // nesting, so it now runs at a width that still shows `.tl`, hasTouch/isMobile kept
-  // so the gesture itself is still exercised on a touch viewport.
-  test("a long-press on a handle drags a bar into another, and a tap opens one", async ({
+  // 800px, not 390px: a phone shows the list instead, which has no dragging.
+  test("a long press drags a bar into another, and a tap opens one", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -482,9 +404,8 @@ test.describe("touch", () => {
     }));
     expect(body.scroll).toBeLessThanOrEqual(body.client);
 
-    await handle(page, "Breach").scrollIntoViewIfNeeded();
-    const h = await handle(page, "Breach").boundingBox();
-    const t = await barHit(page, "Siege").boundingBox();
+    const h = await bar(page, "Breach").boundingBox();
+    const t = await bar(page, "Siege").boundingBox();
     if (!h || !t) throw new Error("no boxes");
     const sx = h.x + h.width / 2;
     const sy = h.y + h.height / 2;
@@ -499,11 +420,9 @@ test.describe("touch", () => {
     await expect(bar(page, "Breach")).toHaveClass(/depth-1/);
     await expect.poll(() => eventParent(page, bookId, ids.get("Breach")!)).toBe(ids.get("Siege"));
     await expect(page.locator(".note-drag-ghost")).toBeHidden();
-    await expect(page.locator("#tl-ribbon-drop")).not.toHaveClass(/is-armed/);
 
     // A tap on a bar opens it — a tap is not a drag.
-    await barHit(page, "Parley").scrollIntoViewIfNeeded();
-    const p = await barHit(page, "Parley").boundingBox();
+    const p = await bar(page, "Parley").boundingBox();
     if (!p) throw new Error("no bar");
     await touch(cdp, "touchStart", p.x + p.width / 2, p.y + p.height / 2);
     await touch(cdp, "touchEnd");

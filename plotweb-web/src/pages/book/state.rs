@@ -404,22 +404,19 @@ pub(super) struct BookState {
     /// How the entity lanes are stacked. Here rather than in the timeline so it survives
     /// leaving it and coming back, like the filter.
     pub timeline_order: Signal<super::timeline_layout::LaneOrder>,
-    /// The holding-rail note being dragged onto the line.
+    /// The undated scene or note being dragged onto the line.
     pub timeline_dragging: Signal<Option<String>>,
-    /// Where on the plot a drag is hovering, as a fraction of its width — what a drop
-    /// turns into a date. `None` off the plot.
+    /// Where on the plot that drag is, in pixels: what a drop turns into a date. `None`
+    /// off the plot.
     pub timeline_drop: Signal<Option<f32>>,
-    /// Which timeline zones are on (card 6). The pane keeps at least one on.
-    pub timeline_ribbon: Signal<bool>,
-    pub timeline_lanes: Signal<bool>,
-    /// The Manuscripts zone's "Show excluded and cut" (P8c, §3.3): off by default.
+    /// The window it shows, what is folded, followed or open in it.
+    pub timeline: super::panes::timeline::TimelineView,
+    /// Whether excluded and cut scenes show too (P8c, §3.3): off by default.
     pub timeline_unread: Signal<bool>,
-    /// The ribbon bar being dragged by its handle, to nest it or take it out.
+    /// The event being dragged, to nest it or take it out.
     pub ribbon_dragging: Signal<Option<String>>,
-    /// What that drag is over: `Some(Some(id))` a bar, `Some(None)` the empty ribbon.
+    /// What that drag is over: `Some(Some(id))` an event, `Some(None)` the empty row.
     pub ribbon_over: Signal<Option<Option<String>>>,
-    /// Why the last drop was refused, shown until the next drag starts.
-    pub ribbon_refusal: Signal<Option<String>>,
 
     // ── History state ─────────────────────────────────────────────
     /// The history list: recent versions and the archive, each paged on its own.
@@ -489,8 +486,6 @@ pub(super) struct BookState {
     /// saves it first, so a click on ↑ ↓ ✕ (rinch fires it on press, before the field's
     /// blur) never loses it.
     pub status_pending: Signal<Option<(String, String)>>,
-    /// The timeline's open "+N" list (P8d): the key of the target it belongs to.
-    pub timeline_more: Signal<Option<String>>,
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
@@ -752,12 +747,10 @@ impl BookState {
             timeline_order: Signal::new(Default::default()),
             timeline_dragging: Signal::new(None),
             timeline_drop: Signal::new(None),
-            timeline_ribbon: Signal::new(true),
-            timeline_lanes: Signal::new(true),
+            timeline: super::panes::timeline::TimelineView::new(),
             timeline_unread: Signal::new(false),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
-            ribbon_refusal: Signal::new(None),
             ghost_visible: Signal::new(false),
             ghost_pos: Signal::new((0.0, 0.0)),
             ghost_label: Signal::new(String::new()),
@@ -801,7 +794,6 @@ impl BookState {
             status_new_text: tools.status_new_text,
             status_error: tools.status_error,
             status_pending: tools.status_pending,
-            timeline_more: Signal::new(None),
 
             show_book_settings_modal: Signal::new(false),
             edit_book_title: Signal::new(String::new()),

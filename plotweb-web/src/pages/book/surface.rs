@@ -118,9 +118,9 @@ pub(in crate::pages::book) struct PaneState {
     /// The timeline was opened from a scene's *When* chip: that scene and the chapter
     /// editor's scroll place, for the timeline's "Back to …" (P8c).
     pub timeline_back: Signal<Option<(String, f64)>>,
-    /// The timeline's place when a tick opened a scene (its page's scroll, and the
-    /// drawing's sideways scroll), restored by Back.
-    pub timeline_scroll: Signal<Option<(f64, f64)>>,
+    /// How far down the timeline's page was when a tick opened a scene, restored by Back
+    /// (the window of time it shows is the page's own: `panes::timeline::TimelineView`).
+    pub timeline_scroll: Signal<Option<f64>>,
     /// What the pane showed before, the latest last (P10c, split panes on): Back goes to
     /// the latest that no pane shows now ([`super::stage::back`]).
     pub back: Signal<Vec<super::stage::BackEntry>>,

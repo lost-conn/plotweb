@@ -1,5 +1,5 @@
-//! The timeline page's frame, the filter bar it shares with the binder's Notes, and
-//! opening a note.
+//! The timeline page's frame, the binder's notes filter bar (whose chips the timeline's
+//! Filter menu shows too), and opening a note.
 //!
 //! The notes themselves are listed in the binder (P7c), which took over from the Tree
 //! view this file used to hold (P7d). What is left here is what the binder does not do:
@@ -261,6 +261,31 @@ fn filter_summary(state: BookState, store: AppStore) -> String {
     out
 }
 
+/// The chips alone, for the timeline's Filter menu.
+pub(super) fn render_chips(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    rsx! {
+        div { class: "notes-filter-chips",
+            for row in chip_rows(state, store) {
+                div {
+                    key: {row.key.clone()},
+                    class: "fchip",
+                    data-state: {row.state},
+                    title: {row.title.clone()},
+                    onclick: {
+                        let term = row.term.clone();
+                        move || {
+                            let next = state.notes_filter.get().cycled(&term);
+                            state.notes_filter.set(next);
+                        }
+                    },
+                    span { class: "op", {row.op} }
+                    span { class: "lbl", {row.label.clone()} }
+                }
+            }
+        }
+    }
+}
+
 pub(in crate::pages::book) fn render_filter_bar(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     rsx! {
         div { class: "notes-filter",
@@ -303,53 +328,14 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
     let BookState { ghost_visible, ghost_pos, ghost_label, ghost_color, .. } = state;
     // Anything to draw: a note, or a scene (P8c: a book can have dated scenes and no
     // notes).
-    let anything = move || !store.notes.get().is_empty() || super::timeline::has_scenes(state, store);
-    let back = move || super::super::scene_nav::back_to_scene(state, store);
+    let anything = move || !store.notes.with(|n| n.is_empty()) || super::timeline::has_scenes(state, store);
     let root = rsx! {
         div {
             class: "notes-pane",
             id: "timeline-pane",
             style: {move || if matches!(active_pane.get(), BookPane::Timeline) { "" } else { "display:none;" }},
 
-            div { class: "notes-pane-header",
-                div { class: "notes-pane-title",
-                    // Opened from a scene's When chip: back to it (P8c).
-                    if super::super::scene_nav::back_title(state, store).is_some() {
-                        div {
-                            class: "tl-back",
-                            id: "timeline-back",
-                            role: "button",
-                            tabindex: "0",
-                            aria-label: {move || format!("Back to {}", super::super::scene_nav::back_title(state, store).unwrap_or_default())},
-                            onclick: back,
-                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
-                                if e.key == "Enter" || e.is_space() {
-                                    back();
-                                    return true;
-                                }
-                                false
-                            },
-                            {move || format!("\u{2190} {}", super::super::scene_nav::back_title(state, store).unwrap_or_default())}
-                        }
-                    }
-                    Title { order: 3, "Timeline" }
-                }
-                div { class: "notes-pane-header-actions",
-                    // The book's calendar lives with the notes it dates. A quiet text
-                    // button, because a book on the default calendar never needs it.
-                    div { id: "notes-calendar", style: "display: contents;",
-                        Button {
-                            size: "sm",
-                            variant: "subtle",
-                            color: "gray",
-                            onclick: move || super::calendar::open_calendar(state, store),
-                            "Calendar"
-                        }
-                    }
-                }
-            }
-
-            {render_filter_bar(__scope, state, store)}
+            {super::timeline::render_header(__scope, state, store)}
 
             if !anything() {
                 div { class: "notes-empty",
@@ -357,20 +343,17 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 }
             }
 
-            // Both the desktop drawing and the phone spine are mounted together; only
-            // CSS (`.tl` / `.tl-spine`, the `@media (max-width: 768px)` rule in
-            // `pages/book/css.rs`) decides which one shows. See
-            // `panes::timeline_spine`'s module header for why this is a CSS flag
-            // rather than a Rust-side width check.
+            // The drawing and the phone's list are mounted together; only CSS (`.tl` /
+            // `.tl-spine`, the `@media (max-width: 768px)` rule in `pages/book/css.rs`)
+            // decides which one shows. See `panes::timeline_spine`'s module header for why
+            // this is a CSS flag rather than a Rust-side width check.
             if anything() {
-                {super::timeline::render(__scope, state, store)}
+                {super::timeline::render(__scope, state, store, pane)}
                 {super::timeline_spine::render(__scope, state, store)}
             }
 
-            // Floating drag ghost — follows the cursor during a drag.
-            // Positioned imperatively from ondragmove via signals; a
-            // reactive style binding is fine (only node swaps must use
-            // if/match). pointer-events:none so it never eats events.
+            // What is being dragged, at the pointer. `pointer-events: none`, so it never
+            // eats events.
             div {
                 class: "note-drag-ghost",
                 style: {move || {
