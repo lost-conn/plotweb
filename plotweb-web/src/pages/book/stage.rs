@@ -782,6 +782,11 @@ fn scroller(pane: PaneState) -> Option<NodeHandle> {
         BookPane::Editor(_) => ".editor-scroll",
         BookPane::NoteEditor(_) => ".note-editor-body",
         BookPane::Timeline => "#timeline-pane",
+        // The manuscript page's cards, or its settings (`ms_halves`); a page of another kind
+        // while the project has no binder or no manuscript.
+        BookPane::Chapters => {
+            return pane.find("[data-scrolls=\"true\"]").or_else(|| pane.find(".book-main-scroll"));
+        }
         _ => ".book-main-scroll",
     })
 }
@@ -1836,6 +1841,13 @@ fn rect_of(state: BookState, (width, height): (f32, f32), id: PaneId) -> Option<
         return front.then_some(panes_model::PaneRect { id, col: 0, row: 0, left: 0.0, top: 0.0, width, height });
     }
     state.layout.with(|l| panes_model::pane_rects(width, height, l).into_iter().find(|r| r.id == id))
+}
+
+/// The width pane `id` is drawn at, in whole pixels: the one its column is given, whatever
+/// its content does. `None` while it is not drawn (behind another tab or stop, or the stage
+/// not measured yet). Reactive. What a view that lays itself out by its pane's width asks.
+pub(super) fn drawn_width(state: BookState, id: PaneId) -> Option<f32> {
+    rect_of(state, (state.stage_px.get(), state.stage_h.get()), id).map(|r| r.width).filter(|w| *w > 0.0)
 }
 
 /// A pane's place: its column's cell, at its own top and height (§4.2). Drawn one at a time

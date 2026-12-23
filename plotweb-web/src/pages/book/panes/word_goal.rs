@@ -127,8 +127,8 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
     let counts = move |c: Counting| draft.with(|d| d.as_ref().is_some_and(|d| d.counting == c));
     let error = move || draft.with(|d| d.as_ref().and_then(|d| d.error));
     rsx! {
-        div { class: "mv-section", id: "word-goal",
-            div { class: "mv-label", "Word goal" }
+        div { class: "mv-group", id: "word-goal",
+            h4 { class: "mv-group-title", "Word goals" }
             if !editing.get() && goal().is_none() {
                 button { class: "mv-link", id: "word-goal-open", onclick: open, "Set a word goal" }
             }

@@ -1,6 +1,6 @@
 import { expect, Page, test } from "@playwright/test";
 import { addChapter, openChapter, openSheet, unsentLabels } from "./helpers";
-import { binderBook, chrome, dismissToast, menu, row } from "./binder-helpers";
+import { binderBook, chrome, dismissToast, menu, row, showSettings } from "./binder-helpers";
 
 /**
  * Word count goals: an optional daily and weekly goal of a manuscript, set in its view and
@@ -33,6 +33,7 @@ async function openManuscript(page: Page, title: string) {
   await openSheet(page);
   await row(page, title).locator(".brow").click();
   await expect(view(page)).toBeVisible();
+  await showSettings(page);
 }
 
 async function setGoal(page: Page, goal: { day?: string; week?: string; added?: boolean }) {

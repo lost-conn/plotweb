@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, openChapter, openTimeline } from "./helpers";
-import { binderBook, drag, menu, moveTo, row, serverSections, setLevels, titlesIn, toast, typeTitle } from "./binder-helpers";
+import { binderBook, drag, menu, moveTo, row, serverSections, setLevels, showSettings, titlesIn, toast, typeTitle } from "./binder-helpers";
 
 /**
  * Phase P, P8d: the manuscript filter and the status list (`docs/phase-p8-scene-card.md`
@@ -179,6 +179,7 @@ test("the status list: rename shows on every scene, a removed status shows its k
   test.setTimeout(240_000);
   await book(page);
   await row(page, "The Salt Road").locator(".brow").click();
+  await showSettings(page);
   const list = page.locator("#status-list");
   await expect(list).toBeVisible();
   const statusRow = (key: string) => list.locator(`.mv-status-row[data-key="${key}"]`);
@@ -233,6 +234,7 @@ test("the status list: rename shows on every scene, a removed status shows its k
   // It is the project's: after a reload, the same list.
   await page.reload();
   await row(page, "The Salt Road").locator(".brow").click();
+  await showSettings(page);
   await expect(page.locator("#status-list .mv-status-row")).toHaveCount(4);
   await expect(page.locator('#status-list .mv-status-row[data-key="draft"] input')).toHaveValue("Rough");
 

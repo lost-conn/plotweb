@@ -1527,7 +1527,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     }
 }
 
-/* ── The manuscript view, typography, calendar: one centred column ── */
+/* ── Typography, calendar and the like: one centred column ── */
 
 .chapters-pane {
     max-width: var(--pw-pane-max);
@@ -2278,18 +2278,60 @@ pub(super) const BINDER_CSS: &str = r#"
 .binder-children-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); }
 .binder-child { font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; cursor: pointer; }
 
+/* The manuscript page (`panes/manuscript.rs`): a header over Content and Settings
+   (`ms_halves`), side by side (`.is-wide`) or as tabs. The header stays put and each half
+   scrolls by itself. */
+.mv-page {
+    flex: 1; min-height: 0; width: 100%; max-width: 2000px; margin: 0 auto; box-sizing: border-box;
+    display: flex; flex-direction: column;
+}
+.mv-top { flex: none; padding: 24px 48px 0; }
+.mv-header { flex-wrap: wrap; row-gap: 4px; }
+.mv-header > :first-child { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.mv-page.is-wide .mv-top { padding-top: 32px; }
+.mv-page .mv-stats { margin-bottom: 8px; }
+.mv-tabs {
+    display: flex; gap: 4px; height: 38px; border-bottom: 1px solid var(--rinch-color-border);
+    user-select: none; -webkit-user-select: none;
+}
+.mv-tab {
+    display: flex; align-items: center; padding: 0 14px; font-size: 14px; cursor: pointer; outline: none;
+    color: var(--rinch-color-dimmed); box-sizing: border-box;
+}
+.mv-tab:hover { color: var(--rinch-color-text); }
+.mv-tab.on { color: var(--rinch-color-text); font-weight: 600; box-shadow: inset 0 -2px 0 var(--rinch-color-teal-6); }
+.mv-tab:focus-visible { box-shadow: var(--pw-focus-ring); border-radius: 4px; }
+.mv-halves { flex: 1; min-height: 0; display: flex; }
+.mv-half { flex: 1 1 0; min-width: 0; overflow-y: auto; box-sizing: border-box; padding: 14px 48px 32px; }
+.mv-page.is-wide .mv-content { padding: 6px 36px 32px 48px; }
+.mv-page.is-wide .mv-settings { flex: 0 0 376px; padding: 12px 48px 32px 28px; border-left: 1px solid var(--pw-hairline); }
+.pane.is-narrow .mv-top { padding: 16px 20px 0; }
+.pane.is-narrow .mv-half { padding: 14px 20px 24px; }
+@media (max-width: 768px) {
+    .mv-top { padding: 14px 16px 0; }
+    .mv-half { padding: 14px 16px 24px; }
+}
+/* In little room the three sit on the title's line. */
+.pane.is-narrow .mv-header .chapters-pane-actions { margin-right: -8px; gap: 0; }
+.pane.is-narrow .mv-header .chapters-pane-actions button { padding: 0 8px; }
+.mv-settings > .mv-group { max-width: 640px; }
+.mv-group { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--pw-hairline); }
+.mv-group:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: none; }
+.mv-group > .mv-section:last-child { margin-bottom: 0; }
+.mv-group-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+.mv-group-of { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--rinch-color-placeholder); }
 .manuscript-view .mv-stats { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--rinch-color-placeholder); font-size: 13px; margin: 4px 0 18px; }
 .manuscript-view .mv-section { margin-bottom: 22px; }
 .manuscript-view .mv-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); margin-bottom: 6px; }
 .manuscript-view .mv-help { font-size: 12px; color: var(--rinch-color-placeholder); margin-bottom: 8px; }
 .manuscript-view .mv-stack { font-family: var(--pw-font-display); font-size: 18px; margin-bottom: 8px; }
 .manuscript-view .mv-stack-edit { display: flex; gap: 8px; align-items: center; }
-.manuscript-view .mv-input { flex: 1; max-width: 320px; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; }
+.manuscript-view .mv-input { flex: 1; min-width: 0; max-width: 320px; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; }
 .manuscript-view .mv-hint { margin-top: 8px; font-size: 12px; color: var(--rinch-color-orange-7); }
 .manuscript-view .mv-radio { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .manuscript-view .mv-switch { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
 .manuscript-view .mv-switch > span { cursor: pointer; }
-.manuscript-view .mv-opt { padding: 5px 12px; border-radius: 14px; border: 1px solid var(--rinch-color-border); cursor: pointer; font-size: 13px; }
+.manuscript-view .mv-opt { white-space: nowrap; padding: 5px 12px; border-radius: 14px; border: 1px solid var(--rinch-color-border); cursor: pointer; font-size: 13px; }
 .manuscript-view .mv-opt.on { border-color: var(--rinch-color-teal-6); background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
 .manuscript-view .mv-row { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid var(--pw-hairline); cursor: pointer; }
 .manuscript-view .mv-row.ex { opacity: .55; font-style: italic; }
@@ -2430,7 +2472,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view .mv-head.d1 { font-family: var(--pw-font-display); font-weight: 400; font-size: 19px; padding-bottom: 4px; border-bottom: 1px solid var(--pw-hairline); }
 .manuscript-view .mv-head.ex { opacity: .55; font-style: italic; }
 .manuscript-view .mv-head-words, .manuscript-view .mv-head-line { color: var(--rinch-color-placeholder); font-weight: 400; font-size: 12px; font-family: var(--pw-font-ui, inherit); }
-.manuscript-view .mv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.manuscript-view .mv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin: 6px 0 10px; }
 .manuscript-view .mv-card-slot { display: flex; }
 .manuscript-view .mv-card {
     flex: 1; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; cursor: pointer; font-size: 13px;
@@ -2453,7 +2495,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .editor-goal { flex: 1 1 0; font-size: 12px; color: var(--rinch-color-dimmed); }
 .goal-part, .editor-word-count { white-space: nowrap; }
 .manuscript-view .mv-goal-set { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 13px; }
-#word-goal .mv-link { font-size: 13px; }
+#word-goal .mv-link, #ms-typography .mv-link { font-size: 13px; }
 .manuscript-view .mv-goal-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 .manuscript-view .mv-goal-form .mv-help { margin-bottom: 0; }
 .manuscript-view .mv-goal-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; }
@@ -2463,17 +2505,18 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view #word-goal-count .mv-opt.on { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
 .manuscript-view .mv-goal-acts { display: flex; gap: 8px; }
 /* The status list editor (P8d). */
-.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }
+.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.manuscript-view .mv-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
 .manuscript-view .mv-status-row .bdot { width: 9px; height: 9px; margin-left: 0; }
-.manuscript-view .mv-status-label { max-width: 220px; }
-.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; width: 150px; flex-shrink: 0; overflow: hidden; }
+.manuscript-view .mv-status-label { min-width: 0; }
+.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; flex: 0 0 100%; padding-left: 26px; box-sizing: border-box; overflow: hidden; }
 .manuscript-view .mv-status-key { font-size: 11px; color: var(--rinch-color-placeholder); }
 .manuscript-view .mv-status-uses { margin: 0; white-space: nowrap; }
 .manuscript-view .mv-stray .mv-link { font-size: 12px; }
 .manuscript-view .mv-icon-btn {
     width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--rinch-color-border);
     background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
 }
 .manuscript-view .mv-icon-btn:disabled { opacity: .35; cursor: default; }
 .manuscript-view .mv-icon-btn.danger { color: var(--rinch-color-red-6); }

@@ -1,11 +1,14 @@
 //! The manuscript view (phase P, P7c; `docs/phase-p7-binder.md` §1.1, §1.3): what a
-//! click on the binder's manuscript row opens. Title,
-//! words, how many of each role, the **level stack** and the numbering rule (both the
-//! author's, decision 1: nothing rewrites them), how readers see it in pages (§10), and
-//! the top level as a list, with Import and Export. It is what `BookPane::Chapters` shows
-//! (without a binder, `plain_list`'s page is).
+//! click on the binder's manuscript row opens. A header (title, words, how many of each
+//! role, the goal's progress; Preview, Import, Export) over two halves
+//! ([`super::ms_halves`]): **Content**, the outline and its cards, and **Settings**, in
+//! groups: the **level stack** and the numbering rule (both the author's, decision 1:
+//! nothing rewrites them), how readers see it in pages (§10), typography, the word goal,
+//! and the project's statuses. It is what `BookPane::Chapters` shows (without a binder,
+//! `plain_list`'s page is).
 
 use rinch::prelude::*;
+use rinch_core::events::ScrollEvent;
 
 use plotweb_common::tree::Numbering;
 
@@ -16,6 +19,8 @@ use crate::store::AppStore;
 use super::super::stage::How;
 use super::super::BookPane;
 use super::super::state::{BookState, PaneState};
+use super::super::tools;
+use super::ms_halves::{self, Half, Halves};
 
 /// The open manuscript (P9c, §5.1: `open_ms`) with its settings.
 fn manuscript(state: BookState, store: AppStore) -> Option<(String, plotweb_common::tree::ManuscriptMeta)> {
@@ -115,8 +120,177 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
         })
     };
     let no_manuscript = move || store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()));
+    let halves = Halves::new(__scope, state, pane);
+    let drawn = move || matches!(active_pane.get(), BookPane::Chapters) && store.binder.with(|b| b.is_some()) && !no_manuscript();
     rsx! {
-      Fragment {
+      // Not a `Fragment`: that is a block of its own, as tall as what it holds, and nothing
+      // could scroll inside it.
+      div {
+        style: "display: contents;",
+        div {
+            class: {move || if halves.wide() { "manuscript-view mv-page is-wide" } else { "manuscript-view mv-page" }},
+            id: "manuscript-view",
+            style: {move || if drawn() { "" } else { "display:none;" }},
+            div { class: "mv-top",
+                div { class: "chapters-pane-header mv-header",
+                    Title { order: 3, {move || title()} }
+                    div { class: "chapters-pane-actions",
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || tools::preview(state, store), "Preview" }
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state, store), "Import" }
+                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_export(state, store), "Export" }
+                    }
+                }
+                div { class: "mv-stats",
+                    span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }
+                    span { class: "mv-counts", {move || counts()} }
+                    {super::word_goal::stats(__scope, state, store)}
+                }
+                if copied_from().is_some() {
+                    div { class: "mv-help", id: "copied-from", {move || copied_from().unwrap_or_default()} }
+                }
+                {ms_halves::render_tabs(__scope, halves)}
+            }
+            div { class: "mv-halves",
+                div {
+                    class: "mv-half mv-content",
+                    id: {halves.panel_id(Half::Content)},
+                    data-half: "content",
+                    role: {move || ms_halves::role(halves)},
+                    aria-label: Half::Content.label(),
+                    style: {move || if halves.shown(Half::Content) { "" } else { "display:none;" }},
+                    data-scrolls: {move || if drawn() && halves.main() == Half::Content { "true" } else { "false" }},
+                    onscroll: move |_: ScrollEvent| halves.scrolled(Half::Content),
+                    div { id: "manuscript-outline",
+                        if filtering() {
+                            div { class: "mv-filtered", id: "mv-filtered", role: "status",
+                                span { {move || format!("Filtered: {}. ", super::super::ms_filter::header_counts(state, store))} }
+                                button {
+                                    class: "mv-link",
+                                    id: "mv-filter-clear",
+                                    onclick: move || state.ms_filter.set(Default::default()),
+                                    "Clear the filter"
+                                }
+                            }
+                        }
+                        for item in outline.get() {
+                            div { key: format!("{item:?}"), class: "mv-item",
+                                {render_item(__scope, state, store, item.clone())}
+                            }
+                        }
+                        if outline.get().is_empty() && !filtering() {
+                            div { class: "bempty", "Nothing here yet: add a chapter with the + on the manuscript's row." }
+                        }
+                        if outline.get().is_empty() && filtering() {
+                            div { class: "bempty", "Nothing in the manuscript matches the filter." }
+                        }
+                    }
+                }
+                div {
+                    class: "mv-half mv-settings",
+                    id: {halves.panel_id(Half::Settings)},
+                    data-half: "settings",
+                    role: {move || ms_halves::role(halves)},
+                    aria-label: Half::Settings.label(),
+                    style: {move || if halves.shown(Half::Settings) { "" } else { "display:none;" }},
+                    data-scrolls: {move || if drawn() && halves.main() == Half::Settings { "true" } else { "false" }},
+                    onscroll: move |_: ScrollEvent| halves.scrolled(Half::Settings),
+                    div { class: "mv-group", id: "ms-structure",
+                        h4 { class: "mv-group-title", "Structure" }
+                        div { class: "mv-section",
+                            div { class: "mv-label", "Levels" }
+                            div { class: "mv-help",
+                                "What each depth of the manuscript is called. A new part takes the name of its depth; nothing already written is renamed when this changes."
+                            }
+                            div { class: "mv-stack", id: "level-stack", {move || stack_text(&levels())} }
+                            div { class: "mv-stack-edit",
+                                input {
+                                    id: "level-stack-input",
+                                    class: "mv-input",
+                                    placeholder: "Part \u{203a} Chapter \u{203a} Scene",
+                                    value: {move || binder_levels_text.get()},
+                                    oninput: move |v: String| binder_levels_text.set(v),
+                                    onkeydown: move |e: &rinch::prelude::KeyEventData| {
+                                        if e.key == "Enter" {
+                                            save_levels();
+                                            return true;
+                                        }
+                                        false
+                                    },
+                                }
+                                Button { size: "xs", variant: "light", onclick: move || save_levels(), "Set levels" }
+                            }
+                            if beyond() {
+                                div { class: "mv-hint", id: "level-stack-hint",
+                                    "Some parts sit deeper than the stack goes, so they take its last level. Add a level to name them."
+                                }
+                            }
+                        }
+                        div { class: "mv-section",
+                            div { class: "mv-label", "Numbering" }
+                            div { class: "mv-radio",
+                                for n in [Numbering::Continuous, Numbering::PerParent] {
+                                    div {
+                                        key: format!("{n:?}"),
+                                        class: {move || if numbering() == n { "mv-opt on" } else { "mv-opt" }},
+                                        onclick: move || set_numbering(n),
+                                        {binder_model::numbering_label(n)}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // With a single level there is nothing to choose: each of it is a page.
+                    if levels().len() > 1 {
+                        div { class: "mv-group", id: "reader-pages",
+                            h4 { class: "mv-group-title", "What readers see" }
+                            div { class: "mv-help",
+                                "How Preview, beta readers and exports divide the manuscript. What sits below the level you pick reads on within the page; what sits above it gets a title page."
+                            }
+                            div { class: "mv-radio", id: "page-level",
+                                span { "Each" }
+                                for (i, level) in levels().into_iter().enumerate() {
+                                    div {
+                                        key: format!("{i}-{level}"),
+                                        class: {move || if page_level() == i + 1 { "mv-opt on" } else { "mv-opt" }},
+                                        onclick: {
+                                            let level = level.clone();
+                                            move || set_page_level(&level)
+                                        },
+                                        {level.clone()}
+                                    }
+                                }
+                                span { "starts a new page" }
+                            }
+                            if below().is_some() {
+                                div { class: "mv-switch", id: "show-titles",
+                                    Switch {
+                                        size: "sm",
+                                        checked_fn: show_titles,
+                                        onchange: toggle_titles,
+                                    }
+                                    span { onclick: toggle_titles,
+                                        {move || format!("Show {} titles to readers", below().unwrap_or_default())}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Beta readers: its group goes here, after what they see.
+
+                    div { class: "mv-group", id: "ms-typography",
+                        h4 { class: "mv-group-title", "Typography" }
+                        div { class: "mv-help", "The fonts, spacing and indents you write in and readers see." }
+                        button { class: "mv-link", id: "ms-typography-open", onclick: move || tools::typography(state, store), "Open Typography" }
+                    }
+
+                    {super::word_goal::render(__scope, state, store, pane)}
+
+                    {render_statuses(__scope, state, store)}
+                }
+            }
+        }
         // Every manuscript deleted (P9d, §3.2): P6's card state, and the way back.
         div {
             class: "book-main-scroll",
@@ -131,139 +305,6 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 Group {
                     Button { size: "sm", onclick: move || super::super::manuscripts::open_new(state, store), "New manuscript" }
                     Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state, store), "Import" }
-                }
-            }
-        }
-        div {
-            class: "book-main-scroll",
-            id: "manuscript-view",
-            style: {move || if matches!(active_pane.get(), BookPane::Chapters) && store.binder.with(|b| b.is_some()) && !no_manuscript() { "" } else { "display:none;" }},
-            div { class: "chapters-pane manuscript-view",
-                div { class: "chapters-pane-header",
-                    Title { order: 3, {move || title()} }
-                    div { class: "chapters-pane-actions",
-                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_import(state, store), "Import" }
-                        Button { size: "sm", variant: "subtle", color: "gray", onclick: move || super::super::modals::open_export(state, store), "Export" }
-                    }
-                }
-                div { class: "mv-stats",
-                    span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }
-                    span { class: "mv-counts", {move || counts()} }
-                    {super::word_goal::stats(__scope, state, store)}
-                }
-                if copied_from().is_some() {
-                    div { class: "mv-help", id: "copied-from", {move || copied_from().unwrap_or_default()} }
-                }
-
-                div { class: "mv-section",
-                    div { class: "mv-label", "Level stack" }
-                    div { class: "mv-help",
-                        "What each depth of the manuscript is called. A new part takes the name of its depth; nothing already written is renamed when this changes."
-                    }
-                    div { class: "mv-stack", id: "level-stack", {move || stack_text(&levels())} }
-                    div { class: "mv-stack-edit",
-                        input {
-                            id: "level-stack-input",
-                            class: "mv-input",
-                            placeholder: "Part \u{203a} Chapter \u{203a} Scene",
-                            value: {move || binder_levels_text.get()},
-                            oninput: move |v: String| binder_levels_text.set(v),
-                            onkeydown: move |e: &rinch::prelude::KeyEventData| {
-                                if e.key == "Enter" {
-                                    save_levels();
-                                    return true;
-                                }
-                                false
-                            },
-                        }
-                        Button { size: "xs", variant: "light", onclick: move || save_levels(), "Set levels" }
-                    }
-                    if beyond() {
-                        div { class: "mv-hint", id: "level-stack-hint",
-                            "Some parts sit deeper than the stack goes, so they take its last level. Add a level to name them."
-                        }
-                    }
-                }
-
-                // With a single level there is nothing to choose: each of it is a page.
-                if levels().len() > 1 {
-                    div { class: "mv-section", id: "reader-pages",
-                        div { class: "mv-label", "Reader pages" }
-                        div { class: "mv-help",
-                            "How Preview, beta readers and exports divide the manuscript. What sits below the level you pick reads on within the page; what sits above it gets a title page."
-                        }
-                        div { class: "mv-radio", id: "page-level",
-                            span { "Each" }
-                            for (i, level) in levels().into_iter().enumerate() {
-                                div {
-                                    key: format!("{i}-{level}"),
-                                    class: {move || if page_level() == i + 1 { "mv-opt on" } else { "mv-opt" }},
-                                    onclick: {
-                                        let level = level.clone();
-                                        move || set_page_level(&level)
-                                    },
-                                    {level.clone()}
-                                }
-                            }
-                            span { "starts a new page" }
-                        }
-                        if below().is_some() {
-                            div { class: "mv-switch", id: "show-titles",
-                                Switch {
-                                    size: "sm",
-                                    checked_fn: show_titles,
-                                    onchange: toggle_titles,
-                                }
-                                span { onclick: toggle_titles,
-                                    {move || format!("Show {} titles to readers", below().unwrap_or_default())}
-                                }
-                            }
-                        }
-                    }
-                }
-
-                div { class: "mv-section",
-                    div { class: "mv-label", "Numbering" }
-                    div { class: "mv-radio",
-                        for n in [Numbering::Continuous, Numbering::PerParent] {
-                            div {
-                                key: format!("{n:?}"),
-                                class: {move || if numbering() == n { "mv-opt on" } else { "mv-opt" }},
-                                onclick: move || set_numbering(n),
-                                {binder_model::numbering_label(n)}
-                            }
-                        }
-                    }
-                }
-
-                {super::word_goal::render(__scope, state, store, pane)}
-
-                {render_statuses(__scope, state, store)}
-
-                div { class: "mv-section", id: "manuscript-outline",
-                    div { class: "mv-label", "Contents" }
-                    if filtering() {
-                        div { class: "mv-filtered", id: "mv-filtered", role: "status",
-                            span { {move || format!("Filtered: {}. ", super::super::ms_filter::header_counts(state, store))} }
-                            button {
-                                class: "mv-link",
-                                id: "mv-filter-clear",
-                                onclick: move || state.ms_filter.set(Default::default()),
-                                "Clear the filter"
-                            }
-                        }
-                    }
-                    for item in outline.get() {
-                        div { key: format!("{item:?}"), class: "mv-item",
-                            {render_item(__scope, state, store, item.clone())}
-                        }
-                    }
-                    if outline.get().is_empty() && !filtering() {
-                        div { class: "bempty", "Nothing here yet: add a chapter with the + beside Manuscript." }
-                    }
-                    if outline.get().is_empty() && filtering() {
-                        div { class: "bempty", "Nothing in the manuscript matches the filter." }
-                    }
                 }
             }
         }
@@ -403,8 +444,8 @@ fn render_statuses(__scope: &mut RenderScope, state: BookState, store: AppStore)
     let BookState { status_new_text, status_error, .. } = state;
     let strays = Memo::new(move || stray_rows(store));
     rsx! {
-        div { class: "mv-section", id: "status-list",
-            div { class: "mv-label", "Statuses" }
+        div { class: "mv-group", id: "status-list",
+            h4 { class: "mv-group-title", "Statuses" span { class: "mv-group-of", "for the whole project" } }
             div { class: "mv-help",
                 "How far along a scene is. Its colour is its place in the list: the first dim, the last teal. Renaming one renames it on every scene; a scene whose status you remove keeps it, shown as its key, until you give it another."
             }
@@ -501,12 +542,6 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                 },
                 onblur: move || rename(),
             }
-            span { class: "mv-status-meta",
-                if status_row(store, &k.get()).is_some_and(|r| r.label != r.key) {
-                    code { class: "mv-status-key", title: "The key scenes store", {shown_key.clone()} }
-                }
-                span { class: "mv-help mv-status-uses", {move || scenes_phrase(status_row(store, &k.get()).map_or(0, |r| r.uses))} }
-            }
             button {
                 class: "mv-icon-btn",
                 aria-label: {move || format!("Move {} up", saved(store, &k.get()))},
@@ -529,6 +564,12 @@ fn render_status_row(__scope: &mut RenderScope, state: BookState, store: AppStor
                 title: "Remove",
                 onclick: move || edit_statuses(state, store, model::ListEdit::Remove { key: k_rm.clone() }),
                 "\u{2715}"
+            }
+            span { class: "mv-status-meta",
+                if status_row(store, &k.get()).is_some_and(|r| r.label != r.key) {
+                    code { class: "mv-status-key", title: "The key scenes store", {shown_key.clone()} }
+                }
+                span { class: "mv-help mv-status-uses", {move || scenes_phrase(status_row(store, &k.get()).map_or(0, |r| r.uses))} }
             }
         }
     }

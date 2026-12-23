@@ -133,7 +133,7 @@ binder shows collapsed rows' children (`BinderView.open_rows`, display only, the
 too); the manuscript view's outline (`filter_outline`), the timeline
 (`SceneInput.only`) follow it. While it is on a drop among the manuscript's
 rows is refused (`plan_drop_filtered`, `FILTER_DRAG`); Move to… is not. The status list is edited
-in the manuscript view (`#status-list`, rows keyed by status key: rename, ↑ ↓, remove, add,
+in the manuscript view's Settings (`#status-list`, the one group there that is the whole project's; rows keyed by status key: rename, ↑ ↓, remove, add,
 add back a stray key; a new status's key is never one a scene holds, `ListEdit::Add.held`, so
 only Add back re-adopts a removed one's scenes) and
 written **whole** by `card::set_statuses` (refuses an empty, over-32-byte or repeated key; writes
@@ -145,6 +145,20 @@ edit comes back; a label both renamed reads as the winner's) and the next write 
 409 rescue carries list edits three-way, reorders too, before the cards
 (`scene_card_model::carry_statuses`); what it cannot carry is named in its notice
 (`cards::ListConflict`).
+
+**The manuscript page** (`panes/manuscript.rs`, `panes/ms_halves.rs`) is a header over two halves,
+**Content** (the outline of cards) and **Settings** (groups: Structure, What readers see, Typography,
+Word goals, Statuses), side by side from 1100px of the **pane's** width (`ms_halves::side_by_side`
+over `stage::drawn_width`, never the window's nor a container query, which rinch's desktop lacks), two
+tabs below it. Each half is mounted once and only its styles change with the width: never put one
+under an `if` on the width (it would drop what is half typed and build every card again). The header
+and tabs stay put and each half scrolls by itself (never `position: sticky`: rinch's desktop only
+paints it, a press lands on what is under it; nor a `Fragment` around them, a block nothing scrolls in); a
+half's place is the card or group at the top (`Place`), put back whenever the pane's width changes,
+since pixels mean nothing once the cards flow anew. A new group of settings is a `.mv-group` with an
+`id` (its place goes by it). The tab chosen is remembered per pane while the project is open
+(`ms_half`); a pane getting narrow puts the half with the keyboard in front, so it is never in a
+hidden one.
 
 **Word count goals** — a manuscript may have a daily and/or weekly goal, synced with the project. Keys on its own
 map `manuscripts.{root}` (never part of `ManuscriptMeta`): `goal_day`, `goal_week` (integers, 1 to 1,000,000; absent =
@@ -164,7 +178,7 @@ a whole manuscript trashed or restored not at all. Counts go to the project 20 s
 minutes (desktop 2) and on every leave or hide (`word_goals::fold`, through `local_book::edit_bookkeeping`: no relink,
 no redraw), never per keystroke: each write is a snapshot, a sync round and history kept for good (a year at 24 writes a
 day on each of two devices: about 20 KB, 50 ms more to load natively). Meanwhile the web keeps them in `localStorage`
-(`plotweb_word_goal/{book}/{writer}`). Shown beside the word count (`panes/word_goal.rs`), set in the manuscript view.
+(`plotweb_word_goal/{book}/{writer}`). Shown beside the word count (`panes/word_goal.rs`), set in the manuscript view's Settings.
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 

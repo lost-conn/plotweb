@@ -112,6 +112,9 @@ pub(super) struct PaneTools {
     pub status_new_text: Signal<String>,
     pub status_error: Signal<Option<String>>,
     pub status_pending: Signal<Option<(String, String)>>,
+    /// The manuscript page's half in front where it is drawn as tabs; `None` until this
+    /// pane has shown the page ([`BookState::ms_half`] then says).
+    pub ms_half: Signal<Option<super::panes::ms_halves::Half>>,
 }
 
 impl PaneTools {
@@ -142,6 +145,7 @@ impl PaneTools {
             status_new_text: Signal::new(String::new()),
             status_error: Signal::new(None),
             status_pending: Signal::new(None),
+            ms_half: Signal::new(None),
         }
     }
 }
@@ -490,6 +494,9 @@ pub(super) struct BookState {
     /// saves it first, so a click on ↑ ↓ ✕ (rinch fires it on press, before the field's
     /// blur) never loses it.
     pub status_pending: Signal<Option<(String, String)>>,
+    /// The tab of the manuscript page chosen last (`panes::ms_halves`): what a pane that
+    /// has not shown the page yet opens it on, while the project is open.
+    pub ms_half: Signal<super::panes::ms_halves::Half>,
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
@@ -799,6 +806,7 @@ impl BookState {
             status_new_text: tools.status_new_text,
             status_error: tools.status_error,
             status_pending: tools.status_pending,
+            ms_half: Signal::new(Default::default()),
 
             show_book_settings_modal: Signal::new(false),
             edit_book_title: Signal::new(String::new()),

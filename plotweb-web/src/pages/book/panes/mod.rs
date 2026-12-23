@@ -15,6 +15,7 @@ pub(super) mod editor;
 pub(super) mod find;
 pub(super) mod history;
 pub(super) mod manuscript;
+pub(super) mod ms_halves;
 pub(super) mod note_editor;
 pub(super) mod notes;
 pub(super) mod timeline;

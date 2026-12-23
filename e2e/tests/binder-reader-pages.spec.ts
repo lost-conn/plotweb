@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { binderReady, createBetaLink, openSheet } from "./helpers";
-import { row, setLevels } from "./binder-helpers";
+import { row, setLevels, showSettings } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, pieces, select } from "./reader-helpers";
 
 /**
@@ -49,6 +49,7 @@ test("Preview reads a nested manuscript as chapters under their part, and the se
   await page.goto(`/project/${bookId}`);
   await expect(page.locator("#binder")).toBeVisible({ timeout: 30_000 });
   await row(page, BOOK).locator(".brow").click();
+  await showSettings(page);
   await expect(page.locator("#page-level .mv-opt.on")).toHaveText("Chapter");
   await page.locator("#show-titles").getByText("Show scene titles to readers").click();
   const server = async () => (await page.request.get(`/api/books/${bookId}/reader`)).json();
@@ -69,6 +70,7 @@ test("Preview reads a nested manuscript as chapters under their part, and the se
   await page.goto(`/project/${bookId}`);
   await expect(page.locator("#binder")).toBeVisible({ timeout: 30_000 });
   await row(page, BOOK).locator(".brow").click();
+  await showSettings(page);
   await page.locator("#page-level .mv-opt", { hasText: "Part" }).click();
   await expect(page.locator("#show-titles")).toContainText("Show chapter and scene titles to readers");
   await expect.poll(async () => (await server()).pages.length, { timeout: 30_000 }).toBe(1);
@@ -201,6 +203,7 @@ for (const width of [390, 360]) {
     await binderReady(page);
     await openSheet(page);
     await row(page, BOOK).locator(".brow").click();
+    await showSettings(page);
     await expect(page.locator("#page-level")).toBeVisible({ timeout: 30_000 });
     for (const el of await page.locator("#reader-pages > *").all()) {
       const b = (await el.boundingBox())!;
