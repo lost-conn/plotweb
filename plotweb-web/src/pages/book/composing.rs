@@ -22,15 +22,35 @@
 //! begun before the page hears of them. The second is the page's on both platforms: a pane
 //! that changes for any other reason (a shortcut, a layout) ends it here.
 
-use std::cell::Cell;
+//!
+//! A mark pressed before the word (Bold, then a word) is the page's to put on it too, on the
+//! web: the engine sets the caret where it already is before it writes a composed word, which
+//! drops the marks waiting for the next character ([`note_marks`], [`give_marks`]).
+
+use std::cell::{Cell, RefCell};
+
+use rinch_editor_core::{Mark, Node, Pos};
 
 use super::state::{BookState, PaneState};
+use crate::pages::editor_utils::text_before_caret;
+use crate::rinch_backend::EditorHandle;
 
 thread_local! {
     /// A composition is under way, in an editor or any other field.
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
     /// The page is taking the keyboard from an editor ([`letting_go`]).
     static LETTING_GO: Cell<bool> = const { Cell::new(false) };
+    /// The editors with marks waiting, as a composition ends ([`note_marks`]).
+    static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks pressed with nothing selected, for the next text written at the caret.
+struct Waiting {
+    handle: EditorHandle,
+    marks: Vec<Mark>,
+    doc: Node,
+    at: Pos,
+    before: String,
 }
 
 /// Run `f`, which takes the keyboard from an editor. A word left half composed is written as
@@ -68,7 +88,10 @@ pub(super) fn watch(state: BookState) {
         }
         match event.type_().as_str() {
             "compositionstart" => COMPOSING.with(|c| c.set(true)),
-            "compositionend" => COMPOSING.with(|c| c.set(false)),
+            "compositionend" => {
+                COMPOSING.with(|c| c.set(false));
+                note_marks(state.all_panes().iter().map(|p| p.handle.get()));
+            }
             _ => pressed(state, &event),
         }
     }) as Box<dyn FnMut(_)>);
@@ -76,6 +99,58 @@ pub(super) fn watch(state: BookState) {
         window.add_event_listener_with_callback_and_bool(name, watch.as_ref().unchecked_ref(), true).ok();
     }
     watch.forget();
+    // After the engine, whose own listener is on the field itself, has written the word.
+    let written = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
+        let waiting = WAITING.with(|w| w.take());
+        if state.live() {
+            let word = js_sys::Reflect::get(&event, &"data".into()).ok().and_then(|d| d.as_string()).unwrap_or_default();
+            waiting.iter().for_each(|w| give_marks(w, &word));
+        }
+    }) as Box<dyn FnMut(_)>);
+    window.add_event_listener_with_callback("compositionend", written.as_ref().unchecked_ref()).ok();
+    written.forget();
+}
+
+/// A composition is ending and its word is about to be written: note the marks waiting for it.
+fn note_marks(handles: impl Iterator<Item = EditorHandle>) {
+    let waiting = handles.filter_map(|handle| {
+        let state = handle.state();
+        let marks = state.stored_marks.clone().filter(|_| state.selection.is_empty())?;
+        let before = text_before_caret(&handle)?;
+        Some(Waiting { handle, marks, doc: state.doc.clone(), at: state.selection.head(), before })
+    });
+    WAITING.with(|w| w.replace(waiting.collect()));
+}
+
+/// Put the marks that waited on the `word` written since, and take off any other it was
+/// given by the text before it. Nothing if it went in as anything but itself at the caret
+/// (the input method rewrote an earlier word).
+fn give_marks(waited: &Waiting, word: &str) {
+    let Waiting { handle, marks, doc, at, before } = waited;
+    let length = word.chars().count();
+    let state = handle.state();
+    if length == 0
+        || state.doc.same_ref(doc)
+        || state.selection.head().0 != at.0 + length
+        || text_before_caret(handle).as_deref() != Some(&format!("{before}{word}"))
+    {
+        return;
+    }
+    let (from, to) = (at.0, at.0 + length);
+    let Ok(given) = state.doc.resolve(Pos(to)).map(|r| r.marks()) else { return };
+    if given == *marks {
+        return;
+    }
+    handle.update(|state| {
+        let mut tr = state.tr();
+        for mark in given.iter().filter(|m| !marks.contains(m)) {
+            tr.remove_mark(from, to, mark.clone()).ok()?;
+        }
+        for mark in marks.iter().filter(|m| !given.contains(m)) {
+            tr.add_mark(from, to, mark.clone()).ok()?;
+        }
+        Some(tr)
+    });
 }
 
 /// A press anywhere: the word being composed is written first. The editor keeps the
@@ -147,6 +222,40 @@ fn engine_has_keyboard() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "old ", with the caret after it, `pressed` waiting, and `word` written as the engine
+    /// writes a composed one: the caret set where it is first.
+    fn composed(html: &str, pressed: &str, word: &str) -> EditorHandle {
+        let handle = crate::rinch_backend::create_editor();
+        handle.load_html(html);
+        let end = rinch_editor_core::Selection::at_end(&handle.doc());
+        handle.set_selection(end.clone());
+        handle.command(pressed);
+        note_marks(std::iter::once(handle.clone()));
+        handle.set_selection(end);
+        handle.insert_text(word);
+        WAITING.with(|w| w.take()).iter().for_each(|w| give_marks(w, "new"));
+        handle
+    }
+
+    fn html(handle: &EditorHandle) -> String {
+        handle.command("selectAll");
+        handle.selection_clipboard().map(|(html, _)| html).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_composed_word_takes_the_mark_pressed_before_it() {
+        let on = html(&composed("<p>old</p>", "toggleBold", "new"));
+        assert!(on.contains("old<strong>new</strong>"), "{on}");
+        let off = html(&composed("<p><strong>old</strong></p>", "toggleBold", "new"));
+        assert!(off.contains("<strong>old</strong>new"), "{off}");
+    }
+
+    #[test]
+    fn a_mark_is_not_put_on_text_that_is_not_the_word() {
+        let other = html(&composed("<p>old</p>", "toggleBold", "news"));
+        assert!(!other.contains("strong"), "{other}");
+    }
 
     #[test]
     fn a_page_does_not_start_with_the_last_ones_composition() {
