@@ -226,8 +226,8 @@ pub(super) struct BookState {
     /// width/height) while this is set. Set on `EditorHandle::on_change` (a real
     /// content edit — cross-platform, unlike guessing at DOM `keydown` on a
     /// surface that isn't `contenteditable`), but only when
-    /// `store.chrome_fade_enabled` is on (the per-device off switch — see
-    /// `crate::chrome_settings` — makes this a no-op); cleared on Escape or a
+    /// `store.chrome_fade` fades something (the per-device choice — see
+    /// `crate::chrome_settings`, which also says whether only the sidebar goes); cleared on Escape or a
     /// pointer move into a reveal zone (`chrome_zone::in_reveal_zone`) — no idle
     /// timeout, and a move over the prose itself does not count, so the chrome
     /// stays collapsed for as long as the author keeps looking at the page.

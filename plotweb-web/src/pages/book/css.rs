@@ -2826,11 +2826,12 @@ pub(super) const STAGE_CSS: &str = r#"
 /* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
    no other pane's prose moves ── */
 .pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
-.has-panes.is-writing .pane-strip,
-.has-panes.is-writing .tools-rail,
-.has-panes.is-writing .pane.on .toolbar,
-.has-panes.is-writing .pane.on .editor-topbar { opacity: 0; pointer-events: none; }
-.has-panes.is-writing .book-sidebar { opacity: 0; pointer-events: none; }
+.has-panes.is-writing:not(.keeps-bars) .pane-strip,
+.has-panes.is-writing:not(.keeps-bars) .pane.on .toolbar,
+.has-panes.is-writing:not(.keeps-bars) .pane.on .editor-topbar,
+.has-panes.is-writing .tools-rail { opacity: 0; pointer-events: none; }
+/* Not the binder asked for as a sheet: with the toolbar kept it can be opened while writing. */
+.has-panes.is-writing .book-sidebar:not(.is-sheet) { opacity: 0; pointer-events: none; }
 @media (min-width: 769px) {
     .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
 }
@@ -2905,6 +2906,6 @@ pub(super) const STAGE_CSS: &str = r#"
 }
 .pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
 .pane-tab-x svg { width: 14px; height: 14px; }
-.has-panes.is-writing .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
+.has-panes.is-writing:not(.keeps-bars) .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
 .pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

@@ -232,8 +232,8 @@ where
     let layout = rsx! {
         div {
             // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
-            // because one is written in.
-            class: {move || if editor_writing.get() && !state.beside() { "editor-layout is-writing" } else { "editor-layout" }},
+            // because one is written in. With only the sidebar fading, nothing here does.
+            class: {move || if editor_writing.get() && !state.beside() && store.chrome_fade.get().fades_toolbar() { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 

@@ -2301,9 +2301,9 @@ pub(super) enum Switcher {
 }
 
 /// Whether `which` is drawn now: the panes drawn one at a time that way, more than one of
-/// them, and for the stops, not while the author writes (the chrome is away) or a phone's
-/// keyboard is up (§6.3).
-pub(super) fn switcher_shown(state: BookState, which: Switcher) -> bool {
+/// them, and for the stops, not while the author writes with the chrome away (not where
+/// only the sidebar fades) or a phone's keyboard is up (§6.3).
+pub(super) fn switcher_shown(state: BookState, store: AppStore, which: Switcher) -> bool {
     let want = match which {
         Switcher::Tabs => Drawing::Tabs,
         Switcher::Stops => Drawing::Stops,
@@ -2311,7 +2311,8 @@ pub(super) fn switcher_shown(state: BookState, which: Switcher) -> bool {
     state.split
         && drawn(state) == want
         && state.layout.with(|l| l.pane_count()) > 1
-        && !(which == Switcher::Stops && (state.editor_writing.get() || state.keyboard_up.get()))
+        && !(which == Switcher::Stops
+            && ((state.editor_writing.get() && store.chrome_fade.get().fades_toolbar()) || state.keyboard_up.get()))
 }
 
 /// Bring pane `id` to the front (its tab or stop pressed): focused, and the keyboard put
@@ -2605,7 +2606,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     rsx! {
         div {
             // Above a phone's switcher, never over it: found covering the stop it named.
-            class: {move || if switcher_shown(state, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
+            class: {move || if switcher_shown(state, store, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
             role: "status",
             aria-live: "polite",
             style: {move || if state.pane_toast.get().is_some() { "" } else { "display:none;" }},
@@ -2874,7 +2875,7 @@ mod tests {
 
     #[test]
     fn a_width_draws_tabs_or_stops_and_loses_nothing() {
-        let (state, _store) = page(&["harbour", "cliff", "ford"]);
+        let (state, store) = page(&["harbour", "cliff", "ford"]);
         let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
         // Typed into, inside its save's delay.
         let typed = state.pane(ids[2]).unwrap();
@@ -2882,8 +2883,8 @@ mod tests {
         let before = state.layout.with(|l| l.to_json());
         for (width, tabs, stops) in [(1440.0, false, false), (900.0, true, false), (390.0, false, true), (360.0, false, true), (1440.0, false, false)] {
             state.workspace_px.set(width);
-            assert_eq!(switcher_shown(state, Switcher::Tabs), tabs, "tabs at {width}px");
-            assert_eq!(switcher_shown(state, Switcher::Stops), stops, "stops at {width}px");
+            assert_eq!(switcher_shown(state, store, Switcher::Tabs), tabs, "tabs at {width}px");
+            assert_eq!(switcher_shown(state, store, Switcher::Stops), stops, "stops at {width}px");
             assert_eq!(state.layout.with(|l| l.to_json()), before, "the same layout at {width}px");
             assert_eq!(state.panes.with(|p| p.len()), 3, "every pane kept at {width}px");
             assert!(typed.dirty.get(), "nothing flushed at {width}px");
@@ -2891,20 +2892,23 @@ mod tests {
         // The stops are put away while the author writes or the keyboard is up.
         state.workspace_px.set(390.0);
         state.editor_writing.set(true);
-        assert!(!switcher_shown(state, Switcher::Stops));
+        assert!(!switcher_shown(state, store, Switcher::Stops));
+        // With only the sidebar fading, the stops stay.
+        store.chrome_fade.set(crate::chrome_settings::ChromeFade::Sidebar);
+        assert!(switcher_shown(state, store, Switcher::Stops));
         state.editor_writing.set(false);
         state.keyboard_up.set(true);
-        assert!(!switcher_shown(state, Switcher::Stops));
+        assert!(!switcher_shown(state, store, Switcher::Stops));
         state.keyboard_up.set(false);
-        assert!(switcher_shown(state, Switcher::Stops));
+        assert!(switcher_shown(state, store, Switcher::Stops));
     }
 
     #[test]
     fn one_pane_has_no_switcher() {
-        let (state, _store) = page(&["harbour"]);
+        let (state, store) = page(&["harbour"]);
         for width in [390.0, 900.0, 1440.0] {
             state.workspace_px.set(width);
-            assert!(!switcher_shown(state, Switcher::Tabs) && !switcher_shown(state, Switcher::Stops), "{width}px");
+            assert!(!switcher_shown(state, store, Switcher::Tabs) && !switcher_shown(state, store, Switcher::Stops), "{width}px");
         }
     }
 

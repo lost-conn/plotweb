@@ -403,7 +403,7 @@ pub(crate) fn page(__scope: &mut RenderScope, store: AppStore, cfg: Config) -> N
         let p = pane.clone();
         pane.handle.on_change(move || {
             schedule_autosave(&p, store, &bid);
-            if store.chrome_fade_enabled.get() {
+            if store.chrome_fade.get().fades() {
                 writing.set(true);
             }
         });

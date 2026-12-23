@@ -514,7 +514,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // where it was reaching when it leaves the window.
     let pointer_was: Signal<Option<(f64, f64, f64)>> = Signal::new(None);
     let near_chrome = move |x: f64, y: f64, w: f64| {
-        chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
+        if store.chrome_fade.get().fades_toolbar() {
+            chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
+        } else {
+            // Only the sidebar is away: a reach for the toolbar or a pane's strip is not one.
+            chrome_zone::in_sidebar_zone(x, y, w, state.beside())
+        }
     };
     // A pointer moved to `(x, y)` while the author writes. `finger`: a tap's own move, which
     // comes after the caret is placed.
@@ -1032,14 +1037,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div { class: "book-main-pane",
                 {topbar}
                 // Drawn one at a time (P10f, §6.2): the tabs above the pane in front.
-                if stage::switcher_shown(state, stage::Switcher::Tabs) {
+                if stage::switcher_shown(state, store, stage::Switcher::Tabs) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Tabs)}
                 }
                 {stage::render(__scope, state, store, book_id.clone())}
                 {binder::render_move_to(__scope, state, store)}
                 // On a phone (§6.3): the stops along the bottom, away while the author
                 // writes.
-                if stage::switcher_shown(state, stage::Switcher::Stops) {
+                if stage::switcher_shown(state, store, stage::Switcher::Stops) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Stops)}
                 }
             }
@@ -1110,6 +1115,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     let mut c = "book-workspace".to_string();
                     if editor_writing.get() {
                         c.push_str(" is-writing");
+                    }
+                    if !store.chrome_fade.get().fades_toolbar() {
+                        c.push_str(" keeps-bars");
                     }
                     if state.read_only.get() {
                         c.push_str(" is-read-only");
