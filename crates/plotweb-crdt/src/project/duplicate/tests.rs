@@ -227,3 +227,19 @@ fn a_device_may_not_write_a_source_but_keeps_the_servers() {
 }
 
 use crate::project::PushRefusal;
+
+#[test]
+fn a_draft_takes_the_word_goal_and_none_of_the_progress() {
+    use crate::project::goal;
+    use plotweb_common::word_goal::{Counting, Day, DayWords, WordGoal};
+    let mut p = salt();
+    let want = WordGoal { daily: Some(400), weekly: None, counting: Counting::Added };
+    p.change(|p| goal::set(p, "b", &want)).unwrap();
+    let mine = [((Day(20_808), "a".to_string()), DayWords { rev: 1, net: 9, added: 9 })].into();
+    p.change(|p| goal::record(p, "b", &mine, Day(20_808))).unwrap();
+    let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+    apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+    assert_eq!(goal::goal(&p, "d"), want);
+    assert!(goal::entries(&p, "d").is_empty());
+    assert_eq!(goal::entries(&p, "b"), mine);
+}

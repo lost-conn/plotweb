@@ -98,6 +98,9 @@ pub struct AppStore {
     /// Word counts by body document (`GET /api/books/{id}/word-counts`), with the open
     /// body's live count laid over them. Read by the binder only.
     pub word_counts: Signal<std::collections::HashMap<String, u64>>,
+    /// The open project's word count goals and where each stands, by manuscript: only
+    /// manuscripts that have one, so empty for most projects (`crate::word_goals`).
+    pub word_goals: Signal<std::collections::BTreeMap<String, crate::word_goals::Shown>>,
 }
 
 /// A problem or an idea being written (`AppStore::report_draft`).
@@ -158,6 +161,7 @@ impl AppStore {
             sections: Signal::new(Vec::new()),
             report_draft: Signal::new(ReportDraft::default()),
             word_counts: Signal::new(std::collections::HashMap::new()),
+            word_goals: Signal::new(std::collections::BTreeMap::new()),
         }
     }
 }

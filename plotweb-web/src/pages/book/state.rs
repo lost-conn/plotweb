@@ -63,6 +63,8 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     // Distinct `PluginKey`s, so neither displaces the other, and a decoration
     // from each over the same word lands as one span carrying both classes.
     crate::find::plugin::register(&handle, pane);
+    // The word tally, off until the project has a word goal (`crate::word_goals`).
+    crate::word_goals::register(&handle);
     // And the empty-editor prompt, for the same reason: its first non-empty text is what
     // installs it. Nothing shows until `book_page` gives it a text to show.
     handle.set_placeholder(CONTAINER_PLACEHOLDER);

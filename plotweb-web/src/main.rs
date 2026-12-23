@@ -36,6 +36,7 @@ pub mod router;
 pub mod pages;
 pub mod components;
 pub mod fonts;
+pub mod word_goals;
 pub mod ws;
 pub mod platform;
 #[cfg(not(target_arch = "wasm32"))]

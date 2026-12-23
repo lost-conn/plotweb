@@ -17,7 +17,10 @@
 //!                      by `card::set_statuses`, read as the union of its conflicting
 //!                      values, P8d) }
 //!   manuscripts: Map<root node id, Map { levels (JSON array str), numbering (word),
-//!                                        font_settings (JSON str) }>
+//!                                        font_settings (JSON str),
+//!                                        goal_day?, goal_week? (integer), goal_count?
+//!                                        (word), words:{date}:{writer}? (JSON array
+//!                                        str): word count goals, [`goal`] }>
 //!   nodes:       Map<node id, Map {
 //!     title, kind ("manuscript" | "node"), role?, numbered (bool), excluded (bool),
 //!     body? (body document id), loc (Loc JSON — see below),
@@ -2695,6 +2698,7 @@ pub mod native;
 pub mod binder;
 pub mod card;
 pub mod duplicate;
+pub mod goal;
 
 #[cfg(test)]
 mod tests;

@@ -954,6 +954,9 @@ pub(crate) fn edit_native<T>(
 ) -> Native<T> {
     // Asked before the borrow below: `is_binder` reads the page's store.
     let read_only = !is_binder(book_id);
+    let store = VIEW.with(|v| *v.borrow());
+    // What the write takes out of a manuscript with a word goal, or puts in.
+    let mut words = Vec::new();
     let outcome = BOOK.with(|b| {
         let mut slot = b.borrow_mut();
         let Some(state) = slot.as_mut().filter(|s| s.book_id == book_id) else {
@@ -968,10 +971,14 @@ pub(crate) fn edit_native<T>(
             Mode::Book => return Native::NotOpen,
         };
         let heads = project.doc_mut().get_heads();
+        let goals = crate::word_goals::Before::of(book_id, project);
         match plotweb_crdt::project::native::apply(project, op) {
             Ok(value) => {
                 let changed = project.doc_mut().get_heads() != heads;
                 if changed {
+                    if let (Some(goals), Some(store)) = (goals, store) {
+                        words = goals.moved(project, |doc| crate::word_goals::body_words(doc, store));
+                    }
                     state.persister.persist(project.save());
                     state.doc = shadow_of(project);
                 }
@@ -980,10 +987,14 @@ pub(crate) fn edit_native<T>(
             Err(e) => Native::Refused(e),
         }
     });
-    let store = VIEW.with(|v| *v.borrow());
     match &outcome {
         Native::Landed { changed: true, .. } => {
             crate::sync::nudge(book_id, true);
+            if let Some(store) = store {
+                for (root, net) in words {
+                    crate::word_goals::moved(book_id, &root, net, store);
+                }
+            }
             if let Some(store) = store {
                 on_settled(book_id, move || project(store));
             }
@@ -996,6 +1007,38 @@ pub(crate) fn edit_native<T>(
         _ => {}
     }
     outcome
+}
+
+/// Write bookkeeping the tree knows nothing of (the words counted toward a goal,
+/// `crate::word_goals`) into the open project: one change, stored and synced like any
+/// other, with no relink and nothing drawn again. `false`: not written (`book_id` is not
+/// open here with its binder, or the write was refused), so the caller still has it.
+pub(crate) fn edit_bookkeeping(
+    book_id: &str,
+    op: impl FnOnce(&mut Project) -> Result<(), plotweb_crdt::project::native::NativeError>,
+) -> bool {
+    if !can_edit(book_id) {
+        return false;
+    }
+    let changed = BOOK.with(|b| {
+        let mut slot = b.borrow_mut();
+        let state = slot.as_mut().filter(|s| s.book_id == book_id)?;
+        let Mode::Project(project) = &mut state.mode else { return None };
+        let heads = project.doc_mut().get_heads();
+        if let Err(e) = project.change(op) {
+            log::warn!("local-first: {book_id}: bookkeeping not written: {e}");
+            return None;
+        }
+        let changed = project.doc_mut().get_heads() != heads;
+        if changed {
+            state.persister.persist(project.save());
+        }
+        Some(changed)
+    });
+    if changed == Some(true) {
+        crate::sync::nudge(book_id, true);
+    }
+    changed.is_some()
 }
 
 /// The body document node `node_id` names in the open project, if it is open as one and
@@ -1397,6 +1440,11 @@ pub(crate) fn rescue(
     // may name a status this device added.
     dropped.extend(crate::scene_card_model::carry_statuses(&base_project, ours, &mut fresh));
     dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
+    // Word goals and what was counted toward them: nothing to list, since an entry is one
+    // copy of the app's own, and a goal changed on both sides is the server's.
+    if let Err(e) = plotweb_crdt::project::goal::carry(&base_project, ours, &mut fresh) {
+        log::warn!("local-first: rescue: the word goals were not carried: {e}");
+    }
     Ok(Rescue { project: fresh, dropped, structure })
 }
 
@@ -1738,6 +1786,7 @@ pub(crate) fn forget_account(store: AppStore) {
     HELD.with(|h| *h.borrow_mut() = None);
     SHOWN.with(|s| s.set(0));
     PENDING_SECTIONS.with(|p| *p.borrow_mut() = None);
+    crate::word_goals::forget_account(store);
     rinch_core::untracked(|| {
         store.current_book.set(None);
         store.binder.set(None);
@@ -2189,6 +2238,8 @@ fn open_project(
     crate::sync::register_book(&book_id, store);
     // Note saves made in an earlier session while this project had not loaded here.
     crate::local_project::apply_queued_note_saves(&book_id);
+    // And words counted toward a goal that never got into it.
+    crate::word_goals::recover(&book_id);
 }
 
 fn open_waiting(
@@ -2575,6 +2626,8 @@ pub fn project(store: AppStore) {
     }
     let opened = BOOK.with(|b| b.borrow().as_ref().map(|s| s.book_id.clone()))
         .and_then(|id| structure_of(&id).map(|structure| (id, structure)));
+    let editable = opened.as_ref().map(|(id, _)| id.clone()).filter(|id| can_edit(id));
+    crate::word_goals::refresh(editable.as_deref(), store);
     store.opened.set(opened);
 }
 
@@ -4303,6 +4356,27 @@ mod tests {
         assert_eq!(rescued(&store, "project:b"), 1, "this device's nested copy is kept");
         // Its structure work set aside: nothing is carried from a stored copy after it.
         assert!(SET_ASIDE_NODES.with(|n| n.borrow().get("project:b").is_none()), "structure set aside");
+    }
+
+    /// A manuscript's word goal, and what this device counted toward it, outlive a 409,
+    /// beside what the server's copy counted meanwhile.
+    #[test]
+    fn a_409_carries_the_word_goal_and_the_words_counted() {
+        use plotweb_common::word_goal::{Day, DayWords, WordGoal};
+        use plotweb_crdt::project::{goal, native};
+        let mut server = sample_project();
+        let root = server.manuscripts().into_keys().next().unwrap().0;
+        let want = WordGoal { daily: Some(500), ..Default::default() };
+        server.change(|p| goal::set(p, &root, &want)).unwrap();
+        let mut ours = Project::load(&server.save()).unwrap();
+        let today = Day::from_civil(2026, 12, 22);
+        let entry = |writer: &str, net| ((today, writer.to_string()), DayWords { rev: 1, net, added: 9 });
+        server.change(|p| goal::record(p, &root, &[entry("phone", 5)].into(), today)).unwrap();
+        ours.change(|p| goal::record(p, &root, &[entry("laptop", 7)].into(), today)).unwrap();
+        native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
+        let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;
+        assert_eq!(goal::goal(&got, &root), want);
+        assert_eq!(goal::entries(&got, &root), [entry("phone", 5), entry("laptop", 7)].into());
     }
 
     /// Natively a replacement's publish (and its keep, which asks the open book for the

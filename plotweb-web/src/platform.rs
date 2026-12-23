@@ -204,7 +204,7 @@ pub fn touch_first() -> bool {
 }
 
 /// The calendar date `(year, month, day)` at `epoch_secs` (UTC seconds) where this
-/// device is: the browser's time zone, or natively the system's (Unix: `localtime_r`).
+/// device is: the browser's time zone, or natively the system's.
 /// `None` where it cannot be told (the caller shows the UTC date).
 pub fn local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
     #[cfg(target_arch = "wasm32")]
@@ -227,11 +227,42 @@ pub fn local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
         }
         Some((tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32))
     }
-    #[cfg(not(any(unix, target_arch = "wasm32")))]
+    #[cfg(windows)]
+    {
+        windows_local_date(epoch_secs)
+    }
+    #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
     {
         let _ = epoch_secs;
         None
     }
+}
+
+/// [`local_date`] by the system's current time zone and its rules for that date.
+#[cfg(windows)]
+fn windows_local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
+    /// `SYSTEMTIME`: year, month, day of the week, day, hour, minute, second, ms.
+    type SystemTime = [u16; 8];
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file: *const [u32; 2], system: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+    }
+    // A `FILETIME`: 100 ns since 1601-01-01, as its low and high halves.
+    let ticks = u64::try_from(epoch_secs.checked_add(11_644_473_600)?).ok()?.checked_mul(10_000_000)?;
+    let file = [ticks as u32, (ticks >> 32) as u32];
+    let (mut utc, mut local) = ([0u16; 8], [0u16; 8]);
+    // SAFETY: both functions only read and write the values passed, which outlive the
+    // calls and have the layouts they expect; a null zone means the current one.
+    let ok = unsafe {
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    ok.then(|| (i32::from(local[0]), u32::from(local[1]), u32::from(local[3])))
 }
 
 /// The browser's `navigator.userAgent`; `None` natively or if unreadable.

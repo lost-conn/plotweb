@@ -273,6 +273,9 @@ where
                         let of_pane = state.at(in_pane);
                         // Onto the manuscript whose versions these are (P9c).
                         let ms = of_pane.history.ms.get();
+                        // What the version puts in or takes out counts toward the
+                        // manuscript's word goal, if it has one.
+                        let counted = crate::word_goals::Restoring::of(&bid, ms.as_deref(), store);
                         api::post_keeping_error_body::<_, serde_json::Value>(
                             &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
@@ -292,6 +295,9 @@ where
                                     return;
                                 }
                                 show_restore_confirm.set(None);
+                                if let Some(counted) = counted {
+                                    counted.done(store);
+                                }
                                 // A version that took back a node from another manuscript
                                 // says so (P9b's `taken_back`).
                                 if let Ok(reply) = &result
@@ -691,6 +697,13 @@ where
                                             crate::local_book::rest_chapters(&bid, |ch| {
                                                 ch.extend(new_chapters.clone())
                                             });
+                                            // Into a manuscript with a word goal they count.
+                                            if state.live()
+                                                && made.is_none()
+                                                && let crate::binder_model::ImportInto::Manuscript(root) = state.import_into.get()
+                                            {
+                                                crate::word_goals::imported(&bid, &root, &new_chapters, store);
+                                            }
                                             // A project-backed book learns them through
                                             // its project: fetch that now.
                                             crate::local_book::pull_soon(&bid);

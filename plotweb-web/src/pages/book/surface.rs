@@ -731,8 +731,9 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
             return;
         }
         match pane.view.get() {
-            BookPane::Editor(_) => {
+            BookPane::Editor(id) => {
                 if !state.read_only.get() {
+                    crate::word_goals::typed(&state.bid_signal.get(), &id, &pane.handle.get(), store);
                     schedule_scene_save(state, store, pane);
                     start_writing(state, store);
                 }

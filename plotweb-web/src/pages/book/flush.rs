@@ -161,6 +161,7 @@ pub(in crate::pages::book) fn flush_all(state: BookState, store: AppStore) {
     for pane in state.all_panes() {
         flush_surface(state, store, pane);
     }
+    crate::word_goals::fold();
 }
 
 /// The page is going away or out of sight (`pagehide`, or `visibilitychange` to hidden):
@@ -180,6 +181,7 @@ pub(in crate::pages::book) fn flush_on_hide(state: BookState, store: AppStore) {
             flush_note(state, pane, id);
         }
     }
+    crate::word_goals::fold();
 }
 
 /// The scene half, also what the debounced save and Ctrl+S run — PR #62's `flush_editor_if_active`, plus the dirty guard that

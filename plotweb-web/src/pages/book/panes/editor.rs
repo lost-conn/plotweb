@@ -449,6 +449,7 @@ where
                     class: "editor-word-count",
                     {move || format!("{} words", editor_word_count.get())}
                 }
+                {super::word_goal::footer(__scope, store, pane)}
                 if pages.get().is_some() {
                     div { class: "columns-pager",
                         button {

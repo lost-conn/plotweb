@@ -502,3 +502,100 @@ async fn a_manuscript_made_on_a_device_needs_a_level_stack() {
     })
     .await;
 }
+
+// ── Word count goals ─────────────────────────────────────────────────────────
+
+/// Everything a reader can be shown of the book, and its list entry.
+async fn surfaces(app: &mut TestApp, book: &str, link: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (status, md) = app.get_bytes(&format!("/api/books/{book}/export?format=md")).await;
+    assert_eq!(status, StatusCode::OK);
+    out.push(("export".to_string(), String::from_utf8(md).unwrap()));
+    for url in [
+        format!("/api/books/{book}"),
+        "/api/books".to_string(),
+        format!("/api/books/{book}/sections"),
+        format!("/api/books/{book}/reader"),
+        format!("/api/books/{book}/history"),
+        format!("/api/beta/{link}"),
+    ] {
+        let r = app.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.json);
+        out.push((url, r.json.to_string()));
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_goal_is_synced_and_is_no_edit_of_the_book() {
+    use plotweb_common::word_goal::{progress, Counting, Day, DayWords, Progress, WordGoal};
+    use plotweb_crdt::project::goal;
+    use plotweb_server::checkpoint::{self, Trigger};
+
+    let (mut app, book, _, _) = project_book().await;
+    let r = app
+        .post(&format!("/api/books/{book}/beta-links"), &json!({ "reader_name": "Ada", "max_chapter_index": null }))
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let link = r.json["token"].as_str().expect("a token").to_string();
+    checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    let before = surfaces(&mut app, &book, &link).await;
+    let writes = sync::project_writes(&projects::doc_id(&book));
+    // The dates are to the second: a move of one would show.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    // A device sets a goal, then two write toward it, each knowing nothing of the other.
+    let day = Day::parse("2026-12-21").unwrap();
+    let mut a = fetch(&mut app, &book).await;
+    a.change(|p| goal::set(p, &book, &WordGoal { daily: Some(500), ..Default::default() })).unwrap();
+    assert_eq!(push(&mut app, &book, &mut a).await.0, StatusCode::OK);
+    let mut b = fetch(&mut app, &book).await;
+    for (device, writer, net) in [(&mut a, "aa", 120), (&mut b, "bb", 45)] {
+        let mine = [((day, writer.to_string()), DayWords { rev: 1, net, added: 200 })].into();
+        device.change(|p| goal::record(p, &book, &mine, day)).unwrap();
+    }
+    assert_eq!(push(&mut app, &book, &mut a).await.0, StatusCode::OK);
+    assert_eq!(push(&mut app, &book, &mut b).await.0, StatusCode::OK);
+
+    let now = fetch(&mut app, &book).await;
+    assert_eq!(goal::goal(&now, &book).daily, Some(500));
+    let sum = progress(&goal::entries(&now, &book), day, Counting::Net);
+    assert_eq!(sum, Progress { today: 165, week: 165 });
+    assert!(sync::project_writes(&projects::doc_id(&book)) > writes, "stored");
+
+    // Nothing a reader or the dashboard shows moved, the "edited" date included, and
+    // there is no new version, nor one due.
+    assert_eq!(surfaces(&mut app, &book, &link).await, before);
+    let r = checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    assert_eq!(r, None, "a goal is not a new version");
+
+    // Pushed with an edit, it is an edit.
+    let mut c = fetch(&mut app, &book).await;
+    c.change(|p| goal::set(p, &book, &WordGoal::default())).unwrap();
+    plotweb_crdt::project::native::apply(&mut c, |p| {
+        plotweb_crdt::project::native::create_note(p, "n9", "Gulls", None, None, None)
+    })
+    .unwrap();
+    assert_eq!(push(&mut app, &book, &mut c).await.0, StatusCode::OK);
+    let edited = app.get(&format!("/api/books/{book}")).await.json["updated_at"].to_string();
+    assert!(!before[1].1.contains(&edited), "an edit moves the date");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_word_goal_of_the_wrong_shape_is_refused() {
+    let (mut app, book, _, _) = project_book().await;
+    let bad: [(&str, automerge::ScalarValue); 4] = [
+        ("goal_day", 0u64.into()),
+        ("goal_count", "pages".into()),
+        ("words:2026-12-21:aa", "lots".into()),
+        ("words:2026-02-31:aa", "[1,5,5]".into()),
+    ];
+    for (key, value) in bad {
+        assert_refused(&mut app, &book, key, |p| {
+            let (_, all) = p.doc().get(ROOT, "manuscripts").unwrap().unwrap();
+            let (_, obj) = p.doc().get(&all, book.as_str()).unwrap().unwrap();
+            p.doc_mut().put(&obj, key, value.clone()).unwrap();
+        })
+        .await;
+    }
+}

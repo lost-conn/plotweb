@@ -2258,7 +2258,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .binder-children-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); }
 .binder-child { font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; cursor: pointer; }
 
-.manuscript-view .mv-stats { display: flex; gap: 14px; color: var(--rinch-color-placeholder); font-size: 13px; margin: 4px 0 18px; }
+.manuscript-view .mv-stats { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--rinch-color-placeholder); font-size: 13px; margin: 4px 0 18px; }
 .manuscript-view .mv-section { margin-bottom: 22px; }
 .manuscript-view .mv-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); margin-bottom: 6px; }
 .manuscript-view .mv-help { font-size: 12px; color: var(--rinch-color-placeholder); margin-bottom: 8px; }
@@ -2424,6 +2424,20 @@ pub(super) const BINDER_CSS: &str = r#"
     background: none; border: 0; padding: 0; font: inherit; color: var(--rinch-color-teal-7, #087f5b);
     text-decoration: underline; cursor: pointer;
 }
+/* A manuscript's word goal (`panes/word_goal.rs`). */
+.editor-goal, .mv-goal { display: flex; flex-wrap: wrap; column-gap: 14px; min-width: 0; }
+.editor-goal { flex: 1 1 0; font-size: 12px; color: var(--rinch-color-dimmed); }
+.goal-part, .editor-word-count { white-space: nowrap; }
+.manuscript-view .mv-goal-set { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 13px; }
+#word-goal .mv-link { font-size: 13px; }
+.manuscript-view .mv-goal-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.manuscript-view .mv-goal-form .mv-help { margin-bottom: 0; }
+.manuscript-view .mv-goal-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.manuscript-view .mv-goal-field { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.manuscript-view .mv-goal-field .mv-input { flex: 0 0 auto; width: 96px; }
+.manuscript-view #word-goal-count .mv-opt { background: transparent; color: inherit; font: inherit; }
+.manuscript-view #word-goal-count .mv-opt.on { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
+.manuscript-view .mv-goal-acts { display: flex; gap: 8px; }
 /* The status list editor (P8d). */
 .manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }

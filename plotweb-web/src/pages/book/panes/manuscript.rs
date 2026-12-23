@@ -149,6 +149,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                 div { class: "mv-stats",
                     span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }
                     span { class: "mv-counts", {move || counts()} }
+                    {super::word_goal::stats(__scope, state, store)}
                 }
                 if copied_from().is_some() {
                     div { class: "mv-help", id: "copied-from", {move || copied_from().unwrap_or_default()} }
@@ -234,6 +235,8 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         }
                     }
                 }
+
+                {super::word_goal::render(__scope, state, store, pane)}
 
                 {render_statuses(__scope, state, store)}
 

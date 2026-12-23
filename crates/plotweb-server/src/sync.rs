@@ -284,11 +284,30 @@ fn save_snapshot(
     heads: Vec<String>,
     synced_at: Option<String>,
 ) -> Result<(), SyncError> {
+    save_snapshot_dated(store, doc_id, doc_type, prev, snapshot, heads, synced_at, true)
+}
+
+/// [`save_snapshot`]; `edited`: whether a change of content moves `updated_at` (all but
+/// word count bookkeeping: [`SyncRoundResult::only_goals`]).
+#[allow(clippy::too_many_arguments)]
+fn save_snapshot_dated(
+    store: &FsStore,
+    doc_id: &str,
+    doc_type: &str,
+    prev: Option<&DocManifest>,
+    snapshot: &[u8],
+    heads: Vec<String>,
+    synced_at: Option<String>,
+    edited: bool,
+) -> Result<(), SyncError> {
     let generation = next_gen(prev.and_then(|m| m.generation.as_deref()));
     let snap_key = format!("{doc_id}/{generation}/snapshot");
     block_on(store.put(&snap_key, snapshot)).map_err(|e| SyncError::Store(e.to_string()))?;
 
-    let (created_at, updated_at) = DocManifest::times_after_save(prev, &heads);
+    let (created_at, updated_at) = match prev {
+        Some(m) if !edited => (m.created_at.clone(), m.updated_at.clone()),
+        _ => DocManifest::times_after_save(prev, &heads),
+    };
     let manifest = DocManifest {
         doc_id: doc_id.to_string(),
         doc_type: prev
@@ -764,6 +783,10 @@ pub fn adopt_doc(
 pub struct SyncRoundResult {
     pub reply: Vec<u8>,
     pub changed: bool,
+    /// Whether it did only word count bookkeeping (a word goal, or the words written
+    /// toward one: [`plotweb_crdt::project::goal`]). Stored and synced as any change,
+    /// but no edit of the project: its `updated_at` stays, and no version is recorded.
+    pub only_goals: bool,
 }
 
 pub fn sync_round(
@@ -851,11 +874,15 @@ fn sync_round_inner(
         .unwrap_or_default();
 
     let changed = doc.get_heads() != before;
+    let only_goals = changed
+        && doc_type == PROJECT_DOC_TYPE
+        && manifest.is_some()
+        && plotweb_crdt::project::goal::moved_only_goals(&mut doc, &before);
     if changed {
         // The client moved the canonical doc: republish it.
         let heads = doc.get_heads().iter().map(|h| h.to_string()).collect();
         let snapshot = doc.save();
-        save_snapshot(
+        save_snapshot_dated(
             &store,
             doc_id,
             doc_type,
@@ -863,6 +890,7 @@ fn sync_round_inner(
             &snapshot,
             heads,
             Some(now_stamp()),
+            !only_goals,
         )?;
     } else if let Some(m) = manifest.as_ref().filter(|m| m.synced_at.is_none()) {
         // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned,
@@ -879,7 +907,7 @@ fn sync_round_inner(
             .map_err(|e| SyncError::Store(e.to_string()))?;
     }
 
-    Ok(SyncRoundResult { reply, changed })
+    Ok(SyncRoundResult { reply, changed, only_goals })
 }
 
 /// The document's origins: every change with no dependencies.
