@@ -396,19 +396,24 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = 3607ecd…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = e37dc91…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `3607ecd` is the current tip of that branch: f9e7389 (a merge whose tree is
-  exactly upstream `main`, 01d6512) plus our fork's PR 1, not upstream yet, which
-  adds `EditorHandle::finish_composition`. Our PRs
-  #836/#837/#838 landed upstream as #847/#846/#859, and #3042
-  (`rinch::font::register_font`, which the desktop build uses to register the
-  Typography panel's downloaded fonts) as d627e68. Repin every site above
-  as the `plotweb` branch advances; all sites must name the same rev.
+  `e37dc91` is the current tip of that branch: upstream `main` at ba98c4f98 plus
+  joeleaver/rinch#3878, still open upstream, which adds
+  `EditorHandle::finish_composition` and writes a composed word where it was begun
+  when the author leaves it. Repin every site above as the `plotweb` branch
+  advances; all sites must name the same rev.
+- **yrs moves with rinch.** rinch builds its editor CRDT on yrs 0.28.2 from
+  `joeleaver/yrs-fork`, pinned by rev in rinch's own root `Cargo.toml`. We read body
+  documents with yrs directly, so the root `Cargo.toml` (`[workspace.dependencies]`)
+  and `plotweb-web/Cargo.toml` name **the same git URL and rev**. When a rinch repin
+  moves its yrs, move both of ours in the same commit; a different rev still
+  compiles, with two copies of yrs in one binary. `cargo tree -i yrs` must
+  show one version, in the root and in `plotweb-web`.
 - **Collab coordinated upgrades:** rinch-editor-collab changes what it writes
   without moving its format tag, and an older peer is poisoned by what a newer one
   writes (`SessionPoisoned`). The 172f1d7 → 5ff256a bump crosses several: since
@@ -418,7 +423,14 @@ source.
   5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
   stores an explicit `text_align: left` instead of leaving it unset. f9e7389 →
-  3607ecd leaves both crates untouched. Server and
+  3607ecd leaves both crates untouched. 3607ecd → e37dc91 moves yrs from 0.27 to
+  the 0.28.2 fork and leaves the format tag alone. Checked with 30 sample documents
+  (each version read the other's bytes, and edits made by both converged on all 30)
+  and 12 stored bodies, which read the same: old and new peers can share a document.
+  Whole-number attributes are encoded differently, and both versions read both
+  encodings. Two Markdown conversions changed, both for the better: the text on the
+  line under a lone `<br>` is kept on import, and overlapping marks nest properly on
+  export. The advice below still holds for every bump. Server and
   SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.

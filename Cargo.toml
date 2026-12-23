@@ -53,7 +53,11 @@ rhypedb-schema = { git = "https://github.com/joeleaver/rhypedb", rev = "680de58d
 # `serde` (DocNode wire shape) and `markdown` (pulldown-cmark I/O) features is all
 # import/export need; no rinch-dom/winit/web_sys is pulled in. rev must match the
 # Dockerfile RINCH_COMMIT pin.
-rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", default-features = false, features = ["serde", "markdown"] }
+rinch-editor-core = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", default-features = false, features = ["serde", "markdown"] }
+# rinch-editor-collab takes yrs from this fork at this rev (rinch root Cargo.toml,
+# `[workspace.dependencies]`): name the very same one, or two copies are built into
+# one binary. Moves with the rinch pin.
+yrs = { version = "0.28.2", git = "https://github.com/joeleaver/yrs-fork", rev = "6c272c93a8d9349d2037158dcd32b74784b3ffb7" }
 git2 = "0.20"
 thiserror = "2"
 chrono = "0.4"

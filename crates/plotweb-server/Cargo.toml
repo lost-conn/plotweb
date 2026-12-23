@@ -29,10 +29,10 @@ automerge = "0.5"
 # Body documents are the editor's CRDT, which rinch-editor-collab moved to yrs
 # (rinch #190). Structure docs (`book:` / `user:`) are ours and stay Automerge, so the
 # canonical store speaks both — routed by doc-id prefix in `sync.rs`.
-yrs = "0.27"
+yrs.workspace = true
 # Cross-platform durable blob store — the CRDT backfill's write target (FsStore).
 # Pinned to the SAME rinch rev as rinch-editor-collab (via plotweb-crdt).
-rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", default-features = false }
+rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "e37dc91", default-features = false }
 rhypedb-engine.workspace = true
 rhypedb-query.workspace = true
 rhypedb-schema.workspace = true
@@ -61,7 +61,7 @@ tempfile = "3"
 # Integration tests act as sync *clients*: Automerge for structure documents, yrs for
 # bodies (rinch #190 moved the editor's CRDT).
 automerge = "0.5"
-yrs = "0.27"
+yrs.workspace = true
 # Tests inspect repositories directly (HEADs, tags) to prove nothing wrote them.
 git2 = "0.20"
 # Export parity tests unzip DOCX/EPUB output (the same line plotweb-export tests with).
