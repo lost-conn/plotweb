@@ -795,7 +795,7 @@ pub(super) fn remember_place(state: BookState, _store: AppStore, pane: PaneState
     };
     let entry = BackEntry {
         view,
-        top: scroller(pane).map_or(0.0, |s| s.scroll_top()),
+        top: scroller(pane).map_or(0.0, |s| super::columns::place_of(&s)),
     };
     pane.back.update(|stack| {
         stack.push(entry);
@@ -881,9 +881,9 @@ fn scroll_to(state: BookState, pane: PaneState, entry: BackEntry, tried: u32) {
                 None => true,
             };
             if there && let Some(s) = scroller(pane) {
-                s.set_scroll_top(entry.top);
+                super::columns::go_to_place(&s, entry.top);
                 // Drawn this moment, its content may not be as tall yet.
-                if (s.scroll_top() - entry.top).abs() < 2.0 {
+                if super::columns::shows_place(&s, entry.top) {
                     return;
                 }
             }

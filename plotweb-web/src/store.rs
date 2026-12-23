@@ -54,6 +54,9 @@ pub struct AppStore {
     /// P10c; see [`crate::panes_settings`]). On by default since P10f; a device that turned
     /// it off keeps it off.
     pub split_panes: Signal<bool>,
+    /// Whether **this device** lays a scene out in two columns where the pane has room
+    /// (experimental, web only, off by default; see [`crate::editor_columns_settings`]).
+    pub editor_columns: Signal<bool>,
     /// Books this build is too old to sync: the server answered `426` for them, so the
     /// sync engine holds them (no requests, nothing replaced, edits kept here) until a
     /// reload. Drives the "needs a newer PlotWeb" banner. See `sync`'s upgrade hold.
@@ -127,6 +130,7 @@ impl AppStore {
             spellcheck_enabled: Signal::new(true),
             chrome_fade: Signal::new(Default::default()),
             split_panes: Signal::new(true),
+            editor_columns: Signal::new(false),
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),

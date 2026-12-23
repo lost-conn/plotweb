@@ -17,6 +17,9 @@ use crate::store::{AppStore, Route};
 mod binder;
 mod calendar_form;
 mod chrome_zone;
+mod columns;
+#[cfg(any(target_arch = "wasm32", test))]
+mod columns_motion;
 mod composing;
 mod css;
 mod feedback;
@@ -1109,6 +1112,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if split {
                 style { {css::STAGE_CSS} }
             }
+            if store.editor_columns.get() {
+                style { {columns::COLUMNS_CSS} }
+            }
 
             div {
                 class: {move || {
@@ -1124,6 +1130,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     }
                     if state.beside() {
                         c.push_str(" has-panes");
+                    }
+                    if store.editor_columns.get() {
+                        c.push_str(" keeps-size");
                     }
                     if stage::sheet(state) {
                         c.push_str(" has-rail");

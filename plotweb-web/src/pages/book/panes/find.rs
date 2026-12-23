@@ -467,6 +467,9 @@ fn scroll_current_hit_into_view(pane: crate::panes_model::PaneId) {
             let Ok(Some(hit)) = doc.query_selector(&format!("[data-pane=\"{pane}\"] #editor-main .pm-search-hit-current")) else {
                 return;
             };
+            if super::super::columns::reveal(pane, &hit) {
+                return;
+            }
             let view = container.get_bounding_client_rect();
             let target = hit.get_bounding_client_rect();
             if target.top() >= view.top() && target.bottom() <= view.bottom() {

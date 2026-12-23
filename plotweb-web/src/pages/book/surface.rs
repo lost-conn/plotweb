@@ -718,6 +718,10 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
         KEY_IN_PROSE.with(|k| k.set(!taken));
         taken
     });
+    #[cfg(target_arch = "wasm32")]
+    if rinch_core::untracked(|| store.editor_columns.get()) {
+        pane.handle.get().on_key(move |key| state.live() && super::columns::key(pane.id, key));
+    }
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so

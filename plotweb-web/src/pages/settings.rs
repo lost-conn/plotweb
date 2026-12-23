@@ -754,6 +754,20 @@ pub fn settings_page() -> NodeHandle {
                                 crate::panes_settings::persist(next);
                             },
                         }
+                        // The browser's columns; the desktop has none to lay text out in.
+                        if crate::platform::is_web() {
+                            Space { h: "sm" }
+                            Switch {
+                                label: "Two columns in the editor (experimental)",
+                                description: "Lay a scene out like an open book when its pane is wide enough: two columns side by side, turned instead of scrolled.",
+                                checked_fn: move || store.editor_columns.get(),
+                                onchange: move || {
+                                    let next = !store.editor_columns.get();
+                                    store.editor_columns.set(next);
+                                    crate::editor_columns_settings::persist(next);
+                                },
+                            }
+                        }
                     }
 
                     div { class: "settings-section devices-section",

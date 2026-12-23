@@ -229,11 +229,30 @@ where
         spell_menu.set(None);
     };
 
+    // The experimental two columns: which ones the footer says are shown.
+    let pages: Signal<Option<(i32, i32)>> = Signal::new(None);
+    #[cfg(target_arch = "wasm32")]
+    if rinch_core::untracked(|| store.editor_columns.get()) {
+        // Once the editor is in the page.
+        rinch_core::set_timeout(0, move || super::super::columns::attach(pane, pages));
+        __scope.on_cleanup(move || super::super::columns::detach(pane.id));
+    }
+    let turn = move |by: i32| {
+        let _ = by;
+        #[cfg(target_arch = "wasm32")]
+        super::super::columns::turn(pane.id, by);
+    };
+
     let layout = rsx! {
         div {
             // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
-            // because one is written in. With only the sidebar fading, nothing here does.
-            class: {move || if editor_writing.get() && !state.beside() && store.chrome_fade.get().fades_toolbar() { "editor-layout is-writing" } else { "editor-layout" }},
+            // because one is written in. Nor with the two-column switch on (COLUMNS_CSS), and with
+            // only the sidebar fading nothing here does.
+            class: {move || if editor_writing.get()
+                && !state.beside()
+                && !store.editor_columns.get()
+                && store.chrome_fade.get().fades_toolbar()
+            { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 
@@ -429,6 +448,27 @@ where
                 div {
                     class: "editor-word-count",
                     {move || format!("{} words", editor_word_count.get())}
+                }
+                if pages.get().is_some() {
+                    div { class: "columns-pager",
+                        button {
+                            title: "Earlier columns",
+                            aria-label: "Earlier columns",
+                            disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
+                            onclick: move || turn(-1),
+                            "\u{2039}"
+                        }
+                        span {
+                            {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
+                        }
+                        button {
+                            title: "Later columns",
+                            aria-label: "Later columns",
+                            disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
+                            onclick: move || turn(1),
+                            "\u{203a}"
+                        }
+                    }
                 }
                 div {
                     class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},

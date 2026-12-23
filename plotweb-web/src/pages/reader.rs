@@ -588,6 +588,41 @@ fn side_pad(vw: f64) -> f64 {
     if vw < 640.0 { 18.0 } else { 48.0 }
 }
 
+/// How the columns of `#reader-content` stand, in px.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct Columns {
+    /// Shown at once: 1, or 2 on a spread (`reader_place::spread_width`).
+    count: i32,
+    /// The margin either side of them.
+    pad: f64,
+    /// Between two of them.
+    gap: f64,
+    /// From the start of one to the start of the next.
+    stride: f64,
+}
+
+/// The columns as [`measure_and_style`] last set them. A page frame wider than one page
+/// (its `data-page` says how wide one is) shows a spread, whose columns are as wide as the
+/// single one: a screen is the same text either way.
+fn columns_of(el: &web_sys::HtmlElement) -> Columns {
+    let page = el
+        .parent_element()
+        .and_then(|frame| frame.get_attribute("data-page"))
+        .and_then(|w| w.parse::<f64>().ok());
+    match page {
+        Some(page) => {
+            let (pad, gap) = (side_pad(page), reader_place::GUTTER);
+            Columns { count: 2, pad, gap, stride: page - 2.0 * pad + gap }
+        }
+        None => {
+            let vw = el.client_width() as f64;
+            let pad = side_pad(vw);
+            Columns { count: 1, pad, gap: pad, stride: (vw - pad).max(1.0) }
+        }
+    }
+}
+
 fn reader_content_el() -> Option<web_sys::HtmlElement> {
     crate::platform::window()?
         .document()?
@@ -624,46 +659,103 @@ fn reader_content_node(
     el
 }
 
-/// Apply the multi-column styling to `#reader-content` (sized to the live
-/// viewport) and return the resulting total page count. Reading `scroll_width`
-/// forces the synchronous reflow we need before counting pages.
-// Web-only: pagination is measured out of the DOM's multi-column layout.
-#[cfg(target_arch = "wasm32")]
-fn measure_and_style() -> i32 {
-    let Some(el) = reader_content_el() else { return 1 };
-    let vw = el.client_width() as f64;
-    if vw <= 1.0 {
-        return 1;
+/// Desktop: the right-hand page of a spread, `#reader-content`'s text again
+/// (`show_native_pages`). No box while one page shows.
+fn native_second_page(
+    __scope: &mut RenderScope,
+    content_el: Signal<Option<NodeHandle>>,
+    second_el: Signal<Option<NodeHandle>>,
+    columns: Signal<i32>,
+) -> NodeHandle {
+    let el = rsx! { div { class: "reader-content" } };
+    second_el.set(Some(el.clone()));
+    // The pages' own margins meet at the gutter: this one moves by what they leave of it.
+    let moved = move || {
+        let page = content_el.get().and_then(|el| el.parent_node()).map_or(0.0, |frame| frame.client_width());
+        reader_place::GUTTER - 2.0 * side_pad(page)
+    };
+    rsx! {
+        div {
+            class: "reader-page-frame",
+            id: "reader-second-page",
+            style: {move || if columns.get() > 1 {
+                format!("margin-left: {}px;", moved())
+            } else {
+                "display: none;".to_string()
+            }},
+            {el}
+        }
     }
-    let pad = side_pad(vw);
-    let col_w = (vw - 2.0 * pad).max(1.0);
-    let style = el.style();
-    let _ = style.set_property("column-width", &format!("{}px", col_w));
-    let _ = style.set_property("column-gap", &format!("{}px", pad));
-    let _ = style.set_property("padding-left", &format!("{}px", pad));
-    let _ = style.set_property("padding-right", &format!("{}px", pad));
-    let stride = vw - pad; // = col_w + gap
-    let sw = el.scroll_width() as f64;
-    // scroll_width == pad + n * stride, so (sw - pad) / stride == n.
-    (((sw - pad) / stride) - 0.01).ceil().max(1.0) as i32
 }
 
-/// The screens each section of the open page is on. The wrappers and their container
-/// move together under the page-turn transform, so the difference is the layout.
+/// Apply the multi-column styling to `#reader-content` (sized to the live
+/// viewport) and return the resulting total page count and how many of them show at
+/// once. Reading `scroll_width` forces the synchronous reflow we need before counting
+/// pages.
+// Web-only: pagination is measured out of the DOM's multi-column layout.
+#[cfg(target_arch = "wasm32")]
+fn measure_and_style() -> (i32, i32) {
+    let Some(el) = reader_content_el() else { return (1, 1) };
+    let frame = el.parent_element().and_then(|f| f.dyn_into::<web_sys::HtmlElement>().ok());
+    if let Some(frame) = &frame {
+        // One page's width first: what the stylesheet gives the frame.
+        let _ = frame.remove_attribute("data-page");
+        let _ = frame.style().remove_property("max-width");
+        let page = frame.client_width() as f64;
+        let room = frame.parent_element().map_or(0.0, |viewport| viewport.client_width() as f64);
+        if let Some(width) = reader_place::spread_width(room, page, side_pad(page)) {
+            let _ = frame.set_attribute("data-page", &page.to_string());
+            let _ = frame.style().set_property("max-width", &format!("{width}px"));
+        }
+    }
+    let vw = el.client_width() as f64;
+    if vw <= 1.0 {
+        return (1, 1);
+    }
+    let columns = columns_of(&el);
+    let Columns { count, pad, gap, stride } = columns;
+    let style = el.style();
+    let _ = style.set_property("column-count", if count > 1 { "2" } else { "auto" });
+    let _ = style.set_property("column-width", &format!("{}px", (stride - gap).max(1.0)));
+    let _ = style.set_property("column-gap", &format!("{}px", gap));
+    let _ = style.set_property("padding-left", &format!("{}px", pad));
+    let _ = style.set_property("padding-right", &format!("{}px", pad));
+    let sw = el.scroll_width() as f64;
+    // The columns end at pad + n * stride - gap, and the right padding may or may not be
+    // counted: either way (sw - pad) / stride is just under or at n.
+    let mut total = (((sw - pad) / stride) - 0.01).ceil().max(1.0) as i32;
+    if count > 1 && total <= count {
+        // Nothing scrolls, so the width says nothing: the last column with text does.
+        let children = el.child_nodes();
+        total = (0..children.length())
+            .filter_map(|i| children.item(i)?.dyn_into::<web_sys::Element>().ok())
+            .map(|child| last_column(&child, &el, columns) + 1)
+            .fold(1, i32::max);
+    }
+    (total, count)
+}
+
+/// The column the box of `child` ends in. It moves with `el` under the page-turn
+/// transform, so the difference is the layout.
+#[cfg(target_arch = "wasm32")]
+fn last_column(child: &web_sys::Element, el: &web_sys::HtmlElement, columns: Columns) -> i32 {
+    let origin = el.get_bounding_client_rect().left() + columns.pad;
+    ((child.get_bounding_client_rect().right() - origin) / columns.stride - 0.01).ceil().max(1.0) as i32 - 1
+}
+
+/// The screens each section of the open page is on.
 #[cfg(target_arch = "wasm32")]
 fn section_spans() -> Vec<Span> {
     let Some(el) = reader_content_el() else { return Vec::new() };
-    let vw = el.client_width() as f64;
-    let pad = side_pad(vw);
-    let stride = (vw - pad).max(1.0);
-    let origin = el.get_bounding_client_rect().left() + pad;
+    let columns = columns_of(&el);
+    let origin = el.get_bounding_client_rect().left() + columns.pad;
     section_els(&el)
         .iter()
         .map(|section| {
             // One box around all of the section's columns.
             let rect = section.get_bounding_client_rect();
-            let first = ((rect.left() - origin) / stride).round().max(0.0) as i32;
-            let last = ((rect.right() - origin) / stride - 0.01).ceil().max(1.0) as i32 - 1;
+            let first = ((rect.left() - origin) / columns.stride).round().max(0.0) as i32;
+            let last = last_column(section, &el, columns);
             Span { first, last: last.max(first), empty: rect.height() <= 0.5 }
         })
         .collect()
@@ -678,9 +770,7 @@ fn section_els(root: &web_sys::Element) -> Vec<web_sys::Element> {
 /// Translate the columns element so `page` is the visible page.
 fn apply_page_transform(page: i32) {
     if let Some(el) = reader_content_el() {
-        let vw = el.client_width() as f64;
-        let pad = side_pad(vw);
-        let stride = (vw - pad).max(0.0);
+        let stride = columns_of(&el).stride;
         let _ = el
             .style()
             .set_property("transform", &format!("translateX(-{}px)", (page as f64) * stride));
@@ -702,6 +792,9 @@ fn later(ms: i32, f: impl FnOnce() + 'static) {
 #[derive(Clone, Copy)]
 struct NativePager {
     content_el: Signal<Option<NodeHandle>>,
+    /// The right-hand page of a spread: the same text again, showing the next slice.
+    second_el: Signal<Option<NodeHandle>>,
+    columns: Signal<i32>,
     page_ranges: Signal<Vec<(f64, f64)>>,
     total_pages: Signal<i32>,
     current_page: Signal<i32>,
@@ -749,10 +842,21 @@ fn native_repaginate(
             retry();
             return;
         }
+        // Two pages side by side where there is room, else one. The second has no box until
+        // it is shown, so its text is laid out before anything is cut.
+        let room = frame.parent_node().map_or(0.0, |viewport| viewport.client_width());
+        let columns = if reader_place::spread_width(room, vw, side_pad(vw)).is_some() { 2 } else { 1 };
+        if pager.columns.get() != columns {
+            pager.columns.set(columns);
+            retry();
+            return;
+        }
         let pad = format!("{}px", side_pad(vw));
         if el.get_attribute("data-pager-pad").as_deref() != Some(pad.as_str()) {
             el.set_attribute("data-pager-pad", &pad);
-            el.set_styles(&[("padding-left", &pad), ("padding-right", &pad)]);
+            for el in [Some(el), pager.second_el.get()].into_iter().flatten() {
+                el.set_styles(&[("padding-left", &pad), ("padding-right", &pad)]);
+            }
             retry();
             return;
         }
@@ -767,7 +871,8 @@ fn native_repaginate(
             Some(open) => reader_place::screen_of(&target, &open, &spans, total),
             None => 0,
         };
-        reader_pager::show_page(&el, ranges[page as usize]);
+        let page = reader_place::spread_of(page, columns);
+        show_native_pages(pager.content_el, pager.second_el, &ranges, page, columns);
         pager.page_ranges.set(ranges);
         pager.spans.set(spans);
         pager.total_pages.set(total);
@@ -775,6 +880,83 @@ fn native_repaginate(
         on_placed(&target);
     });
 }
+
+/// Desktop: show page `page` of `ranges`, and on a spread the one after it beside it (a
+/// page's last spread can have only its left one filled).
+#[cfg(not(target_arch = "wasm32"))]
+fn show_native_pages(
+    content_el: Signal<Option<NodeHandle>>,
+    second_el: Signal<Option<NodeHandle>>,
+    ranges: &[(f64, f64)],
+    page: i32,
+    columns: i32,
+) {
+    use crate::pages::reader_pager::show_page;
+    if let (Some(el), Some(range)) = (content_el.get(), ranges.get(page as usize)) {
+        show_page(&el, *range);
+    }
+    if let (2, Some(el)) = (columns, second_el.get()) {
+        match ranges.get(page as usize + 1) {
+            Some(range) => {
+                el.set_styles(&[("visibility", "visible")]);
+                show_page(&el, *range);
+            }
+            None => el.set_styles(&[("visibility", "hidden")]),
+        }
+    }
+}
+
+/// The part of `rects` (a quote's or a selection's pieces, `(left, top, right, bottom)`)
+/// in the first column of the frame `left..right` that shows any: the box around pieces in
+/// two columns is around neither's words.
+#[cfg(any(target_arch = "wasm32", test))]
+fn first_column_box(
+    rects: &[(f64, f64, f64, f64)],
+    left: f64,
+    right: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let shown = |r: &&(f64, f64, f64, f64)| r.2 > r.0 && r.3 > r.1 && r.0 >= left - 1.0 && r.2 <= right + 1.0;
+    let first = rects.iter().find(shown)?;
+    // Later lines of the same column overlap it or run on below; the next column starts
+    // higher up and further right.
+    let mut out = *first;
+    for r in rects.iter().filter(shown).skip(1) {
+        if r.0 > out.2 && r.1 < out.1 {
+            break;
+        }
+        out = (out.0.min(r.0), out.1.min(r.1), out.2.max(r.2), out.3.max(r.3));
+    }
+    Some(out)
+}
+
+/// Where a mark or a selection is, for the popover: `whole`, or on a spread the part of it
+/// in one column.
+#[cfg(target_arch = "wasm32")]
+fn anchor_box(
+    pieces: Option<web_sys::DomRectList>,
+    whole: web_sys::DomRect,
+    frame: &web_sys::DomRect,
+    columns: i32,
+) -> (f64, f64, f64) {
+    let pieces: Vec<_> = pieces
+        .filter(|_| columns > 1)
+        .map(|list| (0..list.length()).filter_map(|i| list.item(i)).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .iter()
+        .map(|r| (r.left(), r.top(), r.right(), r.bottom()))
+        .collect();
+    let (left, top, bottom) = match first_column_box(&pieces, frame.left(), frame.right()) {
+        Some((left, top, _, bottom)) => (left, top, bottom),
+        None => (whole.left(), whole.top(), whole.bottom()),
+    };
+    // The right-hand column ends near the window's edge, where the box would run off it.
+    let left = if columns > 1 { left.min(frame.right() - POPOVER_WIDTH - 12.0) } else { left };
+    (left, top, bottom)
+}
+
+/// `.feedback-tooltip`'s width.
+#[cfg(target_arch = "wasm32")]
+const POPOVER_WIDTH: f64 = 280.0;
 
 /// Compute where to anchor the feedback popover/tooltip given the clicked/
 /// selected rect (`anchor`, viewport coordinates) and the reading viewport's
@@ -1366,8 +1548,11 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let error_msg: Signal<Option<String>> = Signal::new(None);
 
     // Pagination state
+    // `current_page` is the first screen shown; a spread shows `columns` of them, and
+    // starts at a multiple of it.
     let current_page: Signal<i32> = Signal::new(0);
     let total_pages: Signal<i32> = Signal::new(1);
+    let columns: Signal<i32> = Signal::new(1);
     // Desktop only: each page's `[start, end)` slice of the single laid-out
     // column (see `reader_pager`), and a counter that retires a measurement
     // still waiting on layout when a newer one starts.
@@ -1375,6 +1560,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let page_ranges: Signal<Vec<(f64, f64)>> = Signal::new(Vec::new());
     #[cfg(not(target_arch = "wasm32"))]
     let pager_generation: Signal<u32> = Signal::new(0);
+    // Desktop only: a spread's right-hand page (`NativePager::second_el`).
+    let second_el: Signal<Option<NodeHandle>> = Signal::new(None);
     // Handle to the `#reader-content` element, published by `reader_content_node`
     // when the chapter branch renders. Chapter HTML is injected through this.
     let content_el: Signal<Option<NodeHandle>> = Signal::new(None);
@@ -1474,6 +1661,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             native_repaginate(
                 NativePager {
                     content_el,
+                    second_el,
+                    columns,
                     page_ranges,
                     total_pages,
                     current_page,
@@ -1490,13 +1679,15 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         crate::web_only! {
             let closure = wasm_bindgen::closure::Closure::once(move || {
                 let Some(open) = current_chapter.try_get() else { return }; // the reader left
-                let total = measure_and_style();
+                let (total, shown) = measure_and_style();
                 total_pages.set(total);
+                columns.set(shown);
                 let laid_out = section_spans();
                 let screen = match open {
                     Some(open) => reader_place::screen_of(&target, &open, &laid_out, total),
                     None => 0,
                 };
+                let screen = reader_place::spread_of(screen, shown);
                 spans.set(laid_out);
                 current_page.set(screen);
                 apply_page_transform(screen);
@@ -1527,16 +1718,21 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let open_feedback_popover = move |feedback_id: String, anchor: web_sys::Element| {
         tooltip_visible.set(false);
         popover_feedback_id.set(Some(feedback_id));
-        let rect = anchor.get_bounding_client_rect();
-        let _ = &rect;
+        let _ = &anchor;
         crate::web_only! {
             if let Some(frame) = crate::platform::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.query_selector("#reader-viewport").ok().flatten())
             {
                 let frame_rect = frame.get_bounding_client_rect();
+                let (left, top, bottom) = anchor_box(
+                    Some(anchor.get_client_rects()),
+                    anchor.get_bounding_client_rect(),
+                    &frame_rect,
+                    columns.get(),
+                );
                 let (x, y, _flip) = compute_popover_position(
-                    rect.left(), rect.top(), rect.bottom(),
+                    left, top, bottom,
                     frame_rect.top(), frame_rect.bottom(),
                     180.0,
                 );
@@ -1615,6 +1811,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             rinch_core::reactive::flush_pending_effects();
             let Some(el) = content_el.get() else { return };
             el.set_inner_html(&html);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(second) = second_el.get() {
+                second.set_inner_html(&html);
+            }
             repaginate(target.clone(), true);
             // Marks in a callback of their own: whatever goes wrong painting one cannot
             // take the pagination with it. A mark only underlines, so the page measures
@@ -1653,6 +1853,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let refresh_marks = mark_feedback;
 
     // ── Turn to a page; paging off either end flips to the adjacent chapter ───
+    // What turns pages turns by all the columns shown (`turn`).
     let go_to_page = move |page: i32| {
         let total = total_pages.get();
         // Past the last page → open the next chapter at its first page.
@@ -1669,7 +1870,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             }
             return;
         }
-        let clamped = page.max(0).min((total - 1).max(0));
+        let clamped = reader_place::spread_of(page.max(0).min((total - 1).max(0)), columns.get());
         if clamped == current_page.get() {
             return;
         }
@@ -1680,16 +1881,14 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         current_page.set(clamped);
         apply_page_transform(clamped);
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(el), Some(range)) =
-            (content_el.get(), page_ranges.get().get(clamped as usize).copied())
-        {
-            crate::pages::reader_pager::show_page(&el, range);
-        }
+        show_native_pages(content_el, second_el, &page_ranges.get(), clamped, columns.get());
         if let Some((section, screen)) = here(current_chapter, spans, current_page) {
             place.set(Some(Place::Section { section: section.clone(), screen }));
             save_progress((section, screen));
         }
     };
+
+    let turn = move |direction: i32| go_to_page(current_page.get() + direction * columns.get());
 
     // ── Bookmarks (beta only) ────────────────────────────────────────────────
     let add_bookmark = move || {
@@ -1937,6 +2136,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         };
         if let Some(frame) = doc.query_selector("#reader-viewport").ok().flatten() {
             let frame_rect = frame.get_bounding_client_rect();
+            #[cfg(target_arch = "wasm32")]
+            let (left, top, bottom) = if columns.get() > 1 {
+                anchor_box(range.get_client_rects(), range.get_bounding_client_rect(), &frame_rect, columns.get())
+            } else {
+                (left, top, bottom)
+            };
             let (x, y, _flip) = compute_popover_position(
                 left, top, bottom,
                 frame_rect.top(), frame_rect.bottom(),
@@ -2028,8 +2233,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 return;
             }
             match event.key().as_str() {
-                "ArrowLeft" => go_to_page(current_page.get() - 1),
-                "ArrowRight" => go_to_page(current_page.get() + 1),
+                "ArrowLeft" => turn(-1),
+                "ArrowRight" => turn(1),
                 _ => {}
             }
         }) as Box<dyn FnMut(_)>);
@@ -2075,9 +2280,9 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 let dx = end_x - s.get();
                 if dx.abs() > 45.0 {
                     if dx < 0.0 {
-                        go_to_page(current_page.get() + 1);
+                        turn(1);
                     } else {
-                        go_to_page(current_page.get() - 1);
+                        turn(-1);
                     }
                 }
             }) as Box<dyn FnMut(_)>);
@@ -2097,16 +2302,23 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // it reports is the initial layout, which `open_chapter` already paginates.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let last_size = std::cell::Cell::new((0.0f32, 0.0f32));
+        let last_size = std::cell::Cell::new((0.0f32, 0.0f32, 0.0f32));
         let _ = rinch_core::Effect::new(move || {
+            // The page is not in its frame yet when it is made: asked again once it has
+            // been cut, or nothing here would ever watch it.
+            page_ranges.with(|_| ());
             let Some(el) = content_el.get() else { return };
             let Some(frame) = el.parent_node() else { return };
             let b = frame.bounds_signal().get();
-            let size = (b.width.round(), b.height.round());
+            // The page keeps its width as the window widens past it; what is around it
+            // decides whether a second one fits.
+            let Some(viewport) = frame.parent_node() else { return };
+            let room = viewport.bounds_signal().get();
+            let size = (b.width.round(), b.height.round(), room.width.round());
             if size.0 < 1.0 || size.1 < 1.0 || size == last_size.get() {
                 return;
             }
-            let first = last_size.get() == (0.0, 0.0);
+            let first = last_size.get() == (0.0, 0.0, 0.0);
             last_size.set(size);
             if !first {
                 rinch_core::untracked(reflow);
@@ -2353,15 +2565,18 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 // the primary way to turn a page.
                                 div {
                                     class: {move || if current_page.get() <= 0 && adjacent_chapter_id(pages, active_chapter_id, -1).is_none() { "reader-turn l disabled" } else { "reader-turn l" }},
-                                    onclick: move || go_to_page(current_page.get() - 1),
+                                    onclick: move || turn(-1),
                                     "\u{2039}"
                                 }
                                 div { class: "reader-page-frame",
                                     {reader_content_node(__scope, content_el)}
                                 }
+                                if !crate::platform::is_web() {
+                                    {native_second_page(__scope, content_el, second_el, columns)}
+                                }
                                 div {
-                                    class: {move || if current_page.get() >= total_pages.get() - 1 && adjacent_chapter_id(pages, active_chapter_id, 1).is_none() { "reader-turn r disabled" } else { "reader-turn r" }},
-                                    onclick: move || go_to_page(current_page.get() + 1),
+                                    class: {move || if current_page.get() + columns.get() >= total_pages.get() && adjacent_chapter_id(pages, active_chapter_id, 1).is_none() { "reader-turn r disabled" } else { "reader-turn r" }},
+                                    onclick: move || turn(1),
                                     "\u{203a}"
                                 }
                             }
@@ -2371,7 +2586,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             // bar (two chevrons + "1 / 1").
                             div { class: "reader-folio",
                                 div { class: "reader-folio-progress",
-                                    i { style: {move || format!("width: {}%", if total_pages.get() > 1 { (current_page.get() + 1) as f64 / total_pages.get() as f64 * 100.0 } else { 100.0 })} }
+                                    i { style: {move || format!("width: {}%", reader_place::last_shown(current_page.get(), columns.get(), total_pages.get()) as f64 / total_pages.get().max(1) as f64 * 100.0)} }
                                 }
                                 div { class: "reader-folio-row",
                                     span {
@@ -2379,7 +2594,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                     }
                                     div { class: "reader-topbar-sp" }
                                     span {
-                                        {move || format!("{} / {}", current_page.get() + 1, total_pages.get())}
+                                        {move || reader_place::folio(current_page.get(), columns.get(), total_pages.get())}
                                     }
                                     div { class: "reader-topbar-sp" }
                                     span {
@@ -2559,5 +2774,27 @@ mod paused_tests {
         assert_eq!(beta_error_text(&other), "This link has been deactivated");
         let gone = api::ApiError { status: 404, message: plotweb_common::MANUSCRIPT_PAUSED.to_string() };
         assert_eq!(beta_error_text(&gone), plotweb_common::MANUSCRIPT_PAUSED);
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::first_column_box;
+
+    /// Words that run from the left column's foot to the right one's head are answered at
+    /// the left ones; pieces on another spread do not count.
+    #[test]
+    fn a_popover_stands_by_one_columns_words() {
+        let frame = (100.0, 1300.0);
+        let before = (-500.0, 40.0, -200.0, 60.0);
+        let foot = [(300.0, 700.0, 660.0, 720.0), (120.0, 730.0, 660.0, 750.0)];
+        let head = (730.0, 40.0, 900.0, 60.0);
+        let pieces = [before, foot[0], foot[1], head];
+        assert_eq!(first_column_box(&pieces, frame.0, frame.1), Some((120.0, 700.0, 660.0, 750.0)));
+        assert_eq!(first_column_box(&[before, head], frame.0, frame.1), Some(head));
+        // Two pieces of one line are one place.
+        let line = [(120.0, 40.0, 200.0, 60.0), (210.0, 40.0, 300.0, 60.0)];
+        assert_eq!(first_column_box(&line, frame.0, frame.1), Some((120.0, 40.0, 300.0, 60.0)));
+        assert_eq!(first_column_box(&[before], frame.0, frame.1), None);
     }
 }
