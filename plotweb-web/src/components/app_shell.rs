@@ -895,6 +895,16 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
                         {crate::pages::settings::settings_page(__scope)}
                     },
+                    Route::Reports => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::reports::reports_page(__scope)}
+                    },
+                    Route::ReportsInbox => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::reports::inbox_page(__scope)}
+                    },
                     Route::Project(_id) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",

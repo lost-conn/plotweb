@@ -11,6 +11,7 @@ pub mod images;
 pub mod import;
 pub mod manuscripts;
 pub mod notes;
+pub mod reports;
 pub mod sync;
 pub mod tokens;
 pub mod user_dictionary;

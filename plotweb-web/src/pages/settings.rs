@@ -1,4 +1,4 @@
-//! Account settings (`/settings`). Three sections: **Desktop app** (download links
+//! Account settings (`/settings`). Its main sections: **Desktop app** (download links
 //! for the native builds on the web; on the desktop app, which version this is and
 //! where newer ones are), **Devices** — every device that has synced with the
 //! account and the PlotWeb version it last used (phase P, P0) — and **Agent access**:
@@ -22,7 +22,7 @@ use crate::components::dialog::{DIALOG_CSS, Dialog};
 use crate::router;
 use crate::store::{AppStore, Route};
 
-const SETTINGS_CSS: &str = r#"
+pub(crate) const SETTINGS_CSS: &str = r#"
 .settings-page {
     height: 100%;
     display: flex;
@@ -323,7 +323,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// `"2026-09-23 14:05:00"` → `"23 Sep 2026"`; anything unparseable is shown as-is.
-fn format_date(ts: &str) -> String {
+pub(crate) fn format_date(ts: &str) -> String {
     let date = ts.split(' ').next().unwrap_or(ts);
     let mut parts = date.split('-');
     let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
@@ -523,7 +523,7 @@ struct DeviceRow {
     needs_update: bool,
 }
 
-fn platform_name(platform: &str) -> &'static str {
+pub(crate) fn platform_name(platform: &str) -> &'static str {
     match platform {
         "web" => "Web browser",
         "linux" => "Linux app",
@@ -967,6 +967,15 @@ pub fn settings_page() -> NodeHandle {
                             }
                         }
                     }
+                    }
+
+                    div { class: "settings-section", id: "settings-reports",
+                        h2 { class: "settings-h", "Send feedback" }
+                        p { class: "settings-lede",
+                            "Tell the people who run PlotWeb about a problem or an idea, and read their replies."
+                        }
+                        Space { h: "sm" }
+                        {crate::pages::reports::entry_buttons(__scope, true)}
                     }
                 }
             }

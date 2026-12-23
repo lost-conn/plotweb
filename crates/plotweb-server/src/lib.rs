@@ -30,6 +30,7 @@ pub mod quarantine;
 pub mod rhype;
 pub mod rhype_migrate;
 pub mod reconcile;
+pub mod reports;
 pub mod routes;
 pub mod schema_backup;
 pub mod shadow;
@@ -97,6 +98,9 @@ pub struct AppState {
     /// Books whose binder is switched on (phase P, P7a; `PLOTWEB_BINDER_BOOKS`, every
     /// project-backed book by default) — see [`binder`].
     pub binder: binder::Binder,
+    /// The accounts that may read every report users send (`PLOTWEB_INBOX_ACCOUNTS`, nobody
+    /// by default) — see [`reports`].
+    pub inbox: reports::InboxAccounts,
 }
 
 impl AppState {
@@ -432,6 +436,7 @@ pub async fn build_state_with(
         client_gate: client_gate::ClientGate::from_env(),
         projects: projects::Projects::from_env(),
         binder: binder::Binder::from_env(),
+        inbox: reports::InboxAccounts::from_env(),
     }
 }
 
@@ -541,6 +546,24 @@ pub fn api_router(state: AppState) -> Router {
         // The devices this account syncs from (phase P, P0). Session-only.
         .route("/api/devices", get(routes::devices::list))
         .route("/api/devices/{device_id}", delete(routes::devices::forget))
+        // Problems and ideas sent to whoever runs this server (not beta feedback): one's
+        // own, and the whole inbox for the accounts named in PLOTWEB_INBOX_ACCOUNTS.
+        .route(
+            "/api/reports",
+            get(routes::reports::mine)
+                .post(routes::reports::create)
+                .layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
+        .route(
+            "/api/reports/seen",
+            post(routes::reports::seen).layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
+        .route("/api/reports/summary", get(routes::reports::summary))
+        .route("/api/reports/inbox", get(routes::reports::inbox))
+        .route(
+            "/api/reports/inbox/{id}",
+            put(routes::reports::update).layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
         .route("/api/books", get(routes::books::list))
         .route("/api/books", post(routes::books::create))
         .route("/api/books/missing", post(routes::books::missing))

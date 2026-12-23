@@ -140,6 +140,9 @@ jkbase secret set DATABASE_URL=sqlite:/data/plotweb.db
 jkbase secret set RESEND_API_KEY=<resend-api-key>
 jkbase secret set RESEND_FROM='PlotWeb <noreply@pw.lostconnection.dev>'
 jkbase secret set APP_URL=https://pw.lostconnection.dev
+
+# --- reports inbox — optional; nobody can read what users send if unset ---
+jkbase secret set PLOTWEB_INBOX_ACCOUNTS=<account id>
 ```
 
 Notes:
@@ -148,6 +151,11 @@ Notes:
   only delivers env via the secret mechanism, so they go through `secret set` too.
   All three point under `/data`, the mounted volume — so git book repos, the
   rhypedb metadata store, and the SQLite db all persist across redeploys.
+- **`PLOTWEB_INBOX_ACCOUNTS`** takes account **ids** (comma-separated), not usernames. To find
+  yours, open `/api/auth/me` while signed in, or set your username once: it is ignored, and the
+  boot log's `[reports]` line gives that account's id. Every MCP token of a named account that is
+  not limited to some projects can then read and answer the inbox too: limit or revoke the ones
+  that should not.
 - **`DIST_DIR`** is intentionally NOT set. The static SPA is served by jkbase's
   static server (the built `[sites.app]`), not by the backend binary, so the
   server's built-in `ServeDir` fallback is never hit by routed traffic.

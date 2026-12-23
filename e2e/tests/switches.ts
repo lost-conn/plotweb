@@ -23,6 +23,11 @@ function write(list: "projects-books" | "binder-books", text: string) {
   fs.writeFileSync(path.join(stateDir(), list), text);
 }
 
+/** Let these accounts, by id, read the reports inbox (`PLOTWEB_INBOX_ACCOUNTS`). */
+export function inboxAccounts(...ids: string[]) {
+  fs.writeFileSync(path.join(stateDir(), "inbox-accounts"), ids.join("\n"));
+}
+
 /** Make `bookId` project-backed, and no other book (`PLOTWEB_PROJECTS_BOOKS`). */
 export function projectOn(bookId: string) {
   write("projects-books", `off\n${bookId}\n`);

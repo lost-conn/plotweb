@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod client;
 pub mod markdown;
+pub mod reports;
 pub use markdown::markdown_to_html;
 
 /// Custom deserializer for `Option<Option<T>>` fields in update requests.

@@ -92,6 +92,10 @@ esac
 # without a restart.
 export PLOTWEB_REQUIRE_SCHEMA="@${E2E_STATE}/require-schema"
 
+# Who may read the reports users send: ids from a file in the state dir, absent (nobody)
+# unless a spec writes it (reports.spec.ts).
+export PLOTWEB_INBOX_ACCOUNTS="@${E2E_STATE}/inbox-accounts"
+
 # Publish the state directory so a spec can reach the stores behind the server.
 # A test that has to corrupt a canonical document — to prove the server survives one it
 # cannot read — has no other way to find it, and guessing `data/crdt` would quietly

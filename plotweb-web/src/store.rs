@@ -92,9 +92,25 @@ pub struct AppStore {
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
     pub sections: Signal<Vec<Chapter>>,
+    /// What is typed on the Send feedback page and not sent yet (`pages::reports`): kept
+    /// while the author looks elsewhere, dropped with the account (`account::forget`).
+    pub report_draft: Signal<ReportDraft>,
     /// Word counts by body document (`GET /api/books/{id}/word-counts`), with the open
     /// body's live count laid over them. Read by the binder only.
     pub word_counts: Signal<std::collections::HashMap<String, u64>>,
+}
+
+/// A problem or an idea being written (`AppStore::report_draft`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportDraft {
+    pub kind: plotweb_common::reports::ReportKind,
+    pub text: String,
+}
+
+impl Default for ReportDraft {
+    fn default() -> Self {
+        Self { kind: plotweb_common::reports::ReportKind::Bug, text: String::new() }
+    }
 }
 
 /// One book held for an upgrade (`AppStore::sync_holds`).
@@ -140,6 +156,7 @@ impl AppStore {
             signed_elsewhere: Signal::new(false),
             logout_unconfirmed: Signal::new(false),
             sections: Signal::new(Vec::new()),
+            report_draft: Signal::new(ReportDraft::default()),
             word_counts: Signal::new(std::collections::HashMap::new()),
         }
     }
@@ -156,6 +173,12 @@ pub enum Route {
     Dashboard,
     /// Account settings (`/settings`) — currently agent access tokens.
     Settings,
+    /// Send a problem or an idea to whoever runs PlotWeb, and read their replies
+    /// (`/reports`).
+    Reports,
+    /// Every report users sent (`/reports/inbox`): the server lets only the accounts it
+    /// names read them.
+    ReportsInbox,
     /// A project (phase P, P6), by its id (the book id: the REST API keeps `/api/books`).
     /// A one-manuscript project — every project until P9 — opens straight into its
     /// manuscript, exactly as a book did. `/project/{id}`; the old `/book/{id}` still
@@ -179,13 +202,23 @@ impl Route {
     /// to whoever is signed in. The beta reader, the sign-in pages and the dev previews do
     /// not ([`crate::router::guard`]).
     pub fn needs_account(&self) -> bool {
-        matches!(self, Route::Dashboard | Route::Settings | Route::Project(_) | Route::ReaderPreview(..))
+        matches!(
+            self,
+            Route::Dashboard
+                | Route::Settings
+                | Route::Reports
+                | Route::ReportsInbox
+                | Route::Project(_)
+                | Route::ReaderPreview(..)
+        )
     }
 
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),
             Route::Settings => "/settings".into(),
+            Route::Reports => "/reports".into(),
+            Route::ReportsInbox => "/reports/inbox".into(),
             Route::Login => "/login".into(),
             Route::Register => "/register".into(),
             Route::ForgotPassword => "/forgot-password".into(),
@@ -207,6 +240,8 @@ impl Route {
             "/login" => Route::Login,
             "/register" => Route::Register,
             "/settings" => Route::Settings,
+            "/reports" => Route::Reports,
+            "/reports/inbox" => Route::ReportsInbox,
             "/forgot-password" => Route::ForgotPassword,
             "/theme" => Route::ThemePreview,
             "/editor-spike" => Route::EditorSpike,
@@ -269,6 +304,14 @@ mod route_paths {
         assert_eq!(Route::from_path(&format!("/book/{id}")), Route::Project(id.into()));
         assert_eq!(Route::from_path("/project/"), Route::Dashboard);
         assert_eq!(Route::from_path("/book/"), Route::Dashboard);
+    }
+
+    #[test]
+    fn the_report_pages_have_paths_and_need_an_account() {
+        for route in [Route::Reports, Route::ReportsInbox] {
+            assert_eq!(Route::from_path(&route.to_path()), route);
+            assert!(route.needs_account());
+        }
     }
 
     #[test]

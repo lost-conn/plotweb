@@ -20,6 +20,20 @@ const DASHBOARD_CSS: &str = r#"
     flex-shrink: 0;
 }
 
+.dash-report {
+    position: relative;
+}
+
+.dash-report-dot {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    width: 7px;
+    height: 7px;
+    border-radius: var(--pw-radius-full);
+    background: var(--rinch-color-teal-6);
+}
+
 .dash-topbar-right {
     display: flex;
     align-items: center;
@@ -446,6 +460,10 @@ pub fn dashboard_page() -> NodeHandle {
         });
     });
 
+    // Whether something waits on the Send feedback page: a reply, or (for an inbox
+    // account) new reports.
+    let reports = crate::pages::reports::summary();
+
     let logout = move || crate::logout::sign_out(store);
 
     let toggle_dark = move || {
@@ -556,6 +574,18 @@ pub fn dashboard_page() -> NodeHandle {
                                 .map(|u| u.username.clone())
                                 .unwrap_or_default()
                         }}
+                    }
+                    ActionIcon {
+                        variant: "subtle",
+                        size: "sm",
+                        class: "dash-report",
+                        title: {move || crate::pages::reports::entry_label(&reports.get())},
+                        aria_label: {move || crate::pages::reports::entry_label(&reports.get())},
+                        onclick: move || router::navigate(Route::Reports),
+                        {render_tabler_icon(__scope, TablerIcon::MessageReport, TablerIconStyle::Outline)}
+                        if crate::pages::reports::is_marked(&reports.get()) {
+                            span { class: "dash-report-dot" }
+                        }
                     }
                     ActionIcon {
                         variant: "subtle",
