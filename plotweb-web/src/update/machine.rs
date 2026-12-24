@@ -189,8 +189,10 @@ impl Machine {
         signed: &str,
         download: impl FnOnce(&Asset, &mut dyn Write) -> io::Result<()>,
     ) -> io::Result<bool> {
-        // Another copy of the app downloading holds this for as long as it takes.
-        let _lock = self.lock(Duration::ZERO)?;
+        // Another copy of the app downloading holds this for as long as it takes: not waited
+        // for. A program being started holds every open file of this one for a moment, a lock
+        // just let go included: that is.
+        let _lock = self.lock(Duration::from_secs(1))?;
         let manifest = Manifest::open(signed, &self.keys).map_err(io::Error::other)?;
         let version = manifest.version.to_string();
         let mut state = self.load();
