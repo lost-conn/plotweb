@@ -772,6 +772,7 @@ pub const EDITOR_CSS: &str = r#"
    the block) before anything they type leaves this tab. */
 .save-indicator.unsupported,
 .save-indicator.not-opened,
+.save-indicator.not-stored,
 .save-indicator.not-read {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;

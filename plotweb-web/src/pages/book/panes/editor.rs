@@ -482,6 +482,7 @@ where
                     class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
                     {move || match super::super::surface::shown_status(pane.id, save_status) {
                         "opening" => super::super::surface::OPENING.to_string(),
+                        "not-stored" => super::super::surface::NOT_STORED.to_string(),
                         "saving" => "Saving...".to_string(),
                         // "Saved" has to mean the same thing everywhere. For a
                         // cut-over book sync is how an edit reaches the server,

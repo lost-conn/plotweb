@@ -44,6 +44,12 @@
 //! `project:{book}`. They are made on the stored copy only if it holds what they depend on
 //! ([`take_in_project`]).
 //!
+//! **What the store refuses** (it is full, say) is tried again in the same session, after a
+//! growing delay and as the page is left: a project's publish (`local_book::Persister`), a
+//! body's edit (`local_store::retry_refused`) and an entry here that could not be taken in
+//! ([`restore_later`]). Meanwhile the author is told, and whether the server has the work
+//! ([`publish_not_stored`]).
+//!
 //! Natively an append completes inside the keystroke that made it, so nothing is ever
 //! listed when the window closes, and there is no `localStorage`.
 
@@ -106,6 +112,11 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(0) };
     /// The entries this tab has written, by session: removed once the store has their edits.
     static KEPT: RefCell<BTreeMap<u64, String>> = const { RefCell::new(BTreeMap::new()) };
+    /// Documents with an entry the store would not take in when it was last tried.
+    static REFUSED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// The next [`restore_all`] owed for them: its timer, and the tries so far.
+    static AGAIN: Cell<Option<rinch_core::TimeoutHandle>> = const { Cell::new(None) };
+    static TRIES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn next() -> u64 {
@@ -288,6 +299,103 @@ fn drop_entry_if_done(sink: u64) {
 /// The account signed out here, or was replaced: nothing more is kept for it.
 pub(crate) fn forget_account() {
     UNSTORED.with(|u| u.borrow_mut().clear());
+    crate::local_store::forget_refused();
+    REFUSED.with(|r| r.borrow_mut().clear());
+    cancel_again();
+    TRIES.with(|t| t.set(0));
+}
+
+// ── What the store refused ───────────────────────────────────────────────────
+
+fn cancel_again() {
+    if let Some(timer) = AGAIN.with(Cell::take) {
+        rinch_core::clear_timeout(timer);
+    }
+}
+
+/// An entry could not be taken in: see to it that it is tried again.
+fn restore_later() {
+    if AGAIN.with(Cell::get).is_some() {
+        return;
+    }
+    let tries = TRIES.with(|t| t.replace(t.get().saturating_add(1)));
+    // A test tries again itself: its timers would fire on another thread.
+    #[cfg(test)]
+    let _ = tries;
+    #[cfg(not(test))]
+    AGAIN.with(|a| {
+        a.set(Some(rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(crate::open_page::delay_ms(tries), || {
+                AGAIN.with(|a| a.set(None));
+                restore_all();
+            })
+        })))
+    });
+}
+
+/// Try everything the store has refused now, not at its delay.
+pub(crate) fn try_again_now() {
+    crate::local_book::retry_unstored();
+    crate::local_store::retry_refused();
+    if REFUSED.with(|r| !r.borrow().is_empty()) {
+        cancel_again();
+        restore_all();
+    }
+}
+
+/// `doc_id`'s entries were tried: `refused`, one could not be taken in.
+fn tried(doc_id: &str, refused: bool) {
+    let moved = REFUSED.with(|r| {
+        let mut set = r.borrow_mut();
+        if refused { set.insert(doc_id.to_string()) } else { set.remove(doc_id) }
+    });
+    if refused {
+        restore_later();
+    } else if REFUSED.with(|r| r.borrow().is_empty()) {
+        TRIES.with(|t| t.set(0));
+    }
+    if moved {
+        publish_not_stored();
+    }
+}
+
+/// Mirror what this device could not store when it last tried into `AppStore::not_stored`,
+/// each with whether the server has it: the banner, and a save line that would say "Saved"
+/// of it. Called when a write is refused or lands after that, and by sync whenever its
+/// unsent set changes.
+pub(crate) fn publish_not_stored() {
+    // The app's own: on the dashboard after a reload no project page has run yet.
+    let Some(store) = crate::account::app_store() else { return };
+    let shown = rinch_core::untracked(|| store.not_stored.get());
+    // Refused because another tab switched account: this one is letting go of it all.
+    let mut docs: BTreeMap<String, bool> = BTreeMap::new();
+    for doc_id in crate::local_book::not_stored().into_iter().chain(crate::local_store::refused_docs()) {
+        let on_server = crate::sync::server_has(&doc_id);
+        docs.insert(doc_id, on_server);
+    }
+    REFUSED.with(|r| docs.extend(r.borrow().iter().map(|doc_id| (doc_id.clone(), false))));
+    if docs.is_empty() && shown.is_empty() {
+        return;
+    }
+    if !crate::account::writes_allowed() {
+        docs.clear();
+    }
+    let now: Vec<_> =
+        docs.into_iter().map(|(doc_id, on_server)| crate::store::NotStored { doc_id, on_server }).collect();
+    if shown != now {
+        store.not_stored.set(now);
+    }
+}
+
+/// What the banner says of `docs`.
+pub(crate) fn not_stored_message(docs: &[crate::store::NotStored]) -> &'static str {
+    if docs.iter().all(|d| d.on_server) {
+        "This device can\u{2019}t store your latest changes (its storage may be full). The server has them, \
+         and PlotWeb keeps trying here."
+    } else {
+        "This device can\u{2019}t store your latest changes (its storage may be full), and the server \
+         doesn\u{2019}t have them yet. Keep PlotWeb open: it keeps trying."
+    }
 }
 
 // ── Entries ──────────────────────────────────────────────────────────────────
@@ -351,8 +459,8 @@ pub(crate) fn keep_now() {
     if !crate::account::writes_allowed() {
         return;
     }
-    let project = crate::local_book::unstored_changes();
-    if project.is_none() && UNSTORED.with(|u| u.borrow().is_empty()) {
+    let projects = crate::local_book::unstored_changes();
+    if projects.is_empty() && UNSTORED.with(|u| u.borrow().is_empty()) {
         return;
     }
     let mut sessions: BTreeMap<u64, (String, String, Entry)> = BTreeMap::new();
@@ -380,7 +488,8 @@ pub(crate) fn keep_now() {
             }
         }
     });
-    if let (Some(project), Some(account)) = (project, crate::account::current()) {
+    let account = crate::account::current();
+    for (project, account) in projects.into_iter().filter_map(|p| Some((p, account.clone()?))) {
         let mut entry = Entry {
             account,
             at: crate::platform::now_epoch_secs(),
@@ -433,33 +542,63 @@ fn ours() -> Vec<Found> {
 
 /// Take what an earlier page left for `store`'s document into its stored document. The caller
 /// holds the document's lock, and calls this before it reads the document. Never fails the
-/// step it is part of: an entry that cannot be taken in now stays for the next time.
-pub(crate) async fn restore_unlocked(store: &DocStore) {
+/// step it is part of: an entry that cannot be taken in now stays, and one the store refused
+/// is tried again soon ([`restore_later`]). `false`: the store refused one.
+pub(crate) async fn restore_unlocked(store: &DocStore) -> bool {
+    let mut refused = false;
+    loop {
+        let (took, unplaced);
+        (took, unplaced, refused) = restore_pass(store, refused).await;
+        // One entry may hold what another continues (typed in one pane, then in the next,
+        // none of it stored): round again while that gets anywhere.
+        if !(took && unplaced) {
+            break;
+        }
+    }
+    let known = REFUSED.with(|r| r.borrow().contains(store.doc_id()));
+    if refused || known {
+        tried(store.doc_id(), refused);
+    }
+    !refused
+}
+
+/// One pass over the entries of `store`'s document: whether any was taken in, any left
+/// unplaced, and any (or `refused` already) refused by the store.
+async fn restore_pass(store: &DocStore, mut refused: bool) -> (bool, bool, bool) {
+    let (mut took, mut unplaced) = (false, false);
     let mut rescued = false;
     for found in ours().into_iter().filter(|found| found.doc_id == store.doc_id()) {
         match take_in(store, &found).await {
             Ok(Took::Stored) => {
                 log::info!("local-first: {}: took in what was typed as its page went away", found.doc_id);
+                took = true;
                 area::remove(&found.key);
             }
             Ok(Took::Rescued) => {
-                rescued = true;
+                (rescued, took) = (true, true);
                 area::remove(&found.key);
             }
             Ok(Took::Unplaced) if crate::platform::now_epoch_secs() - found.entry.at > UNPLACED_FOR_SECS => {
                 log::warn!("local-first: {}: dropping typing whose document is long gone", found.doc_id);
                 area::remove(&found.key);
             }
-            Ok(Took::Unplaced) => log::warn!(
-                "local-first: {}: typing kept over a reload continues a document this device no longer has",
-                found.doc_id
-            ),
-            Err(e) => log::warn!("local-first: {}: could not take in kept typing yet: {e}", found.doc_id),
+            Ok(Took::Unplaced) => {
+                unplaced = true;
+                log::warn!(
+                    "local-first: {}: typing kept over a reload continues a document this device no longer has",
+                    found.doc_id
+                )
+            }
+            Err(e) => {
+                refused = true;
+                log::warn!("local-first: {}: could not take in kept typing yet: {e}", found.doc_id)
+            }
         }
     }
     if rescued {
         crate::local_store::announce_rescues().await;
     }
+    (took, unplaced, refused)
 }
 
 enum Took {
@@ -643,16 +782,18 @@ async fn take_in_based(store: &DocStore, found: &Found, base: Vec<u8>, deltas: V
 }
 
 /// [`restore_unlocked`] for one body, taking its lock: for a reader that is about to use
-/// what is stored.
-pub(crate) async fn restore(store: &DocStore) {
+/// what is stored. `false`: the store refused one.
+pub(crate) async fn restore(store: &DocStore) -> bool {
     if ours().iter().any(|found| found.doc_id == store.doc_id()) {
-        crate::doc_lock::locked(store.doc_id(), restore_unlocked(store)).await;
+        return crate::doc_lock::locked(store.doc_id(), restore_unlocked(store)).await;
     }
+    true
 }
 
 /// The project of `book_id` has just opened here: if an earlier page left changes that its
 /// stored copy did not take (there was none yet: the page went before the copy it had
-/// fetched was stored), take them in once the copy just opened is stored.
+/// fetched was stored), take them in once the copy just opened is stored. (If that fails,
+/// once it is stored after all: [`try_again_now`].)
 pub(crate) fn restore_project_later(book_id: &str) {
     let doc_id = format!("{PROJECT}{book_id}");
     if !ours().iter().any(|found| found.doc_id == doc_id) {
@@ -662,6 +803,8 @@ pub(crate) fn restore_project_later(book_id: &str) {
     crate::local_book::on_stored(&book_id.clone(), move |stored| {
         if stored {
             restore_docs(BTreeMap::from([(doc_id, book_id)]));
+        } else {
+            tried(&doc_id, true);
         }
     });
 }
@@ -670,6 +813,9 @@ pub(crate) fn restore_project_later(book_id: &str) {
 /// see that it is sent: a closed body is delivered, an open one takes it into its editor.
 pub(crate) fn restore_all() {
     let docs: BTreeMap<String, String> = ours().into_iter().map(|f| (f.doc_id, f.book_id)).collect();
+    // One the store refused here, and another tab has taken in since.
+    let gone: Vec<String> = REFUSED.with(|r| r.borrow().iter().filter(|d| !docs.contains_key(*d)).cloned().collect());
+    gone.iter().for_each(|doc_id| tried(doc_id, false));
     restore_docs(docs);
 }
 
@@ -681,9 +827,12 @@ fn restore_docs(docs: BTreeMap<String, String>) {
     crate::local_store::spawn(async move {
         for (doc_id, book_id) in docs {
             match DocStore::open(&doc_id).await {
-                Ok(store) => restore(&store).await,
+                // Nothing was taken in: nothing to send yet.
+                Ok(store) if !restore(&store).await => continue,
+                Ok(_) => {}
                 Err(e) => {
                     log::warn!("local-first: {doc_id}: could not take in kept typing yet: {e}");
+                    tried(&doc_id, true);
                     continue;
                 }
             }
@@ -806,6 +955,11 @@ pub(crate) fn forget_for_test(key: &str) {
     area::remove(key);
 }
 
+#[cfg(test)]
+pub(crate) fn refused_for_test() -> Vec<String> {
+    REFUSED.with(|r| r.borrow().iter().cloned().collect())
+}
+
 /// The entries are these again.
 #[cfg(test)]
 pub(crate) fn left_for_test(entries: &[(String, String)]) {
@@ -820,6 +974,16 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use yrs::updates::decoder::Decode;
     use yrs::{GetString, ReadTxn, StateVector, Text, Transact, Update};
+
+    /// The banner never says the server has work it lacks, nor the reverse.
+    #[test]
+    fn the_message_says_whether_the_server_has_the_work() {
+        let doc = |id: &str, on_server| crate::store::NotStored { doc_id: id.to_string(), on_server };
+        let has = not_stored_message(&[doc("project:b", true)]);
+        assert!(has.contains("The server has them"), "{has}");
+        let lacks = not_stored_message(&[doc("project:b", true), doc("chapter:c", false)]);
+        assert!(lacks.contains("doesn\u{2019}t have them yet"), "{lacks}");
+    }
 
     /// The `FsStore` futures resolve on their first poll.
     fn now<T>(fut: impl Future<Output = T>) -> T {

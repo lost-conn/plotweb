@@ -818,6 +818,20 @@ fn structure_notice_banner(store: AppStore) -> NodeHandle {
     }
 }
 
+/// This device cannot store the author's work just now (`AppStore::not_stored`). One line,
+/// whatever could not be stored, gone when all of it is.
+#[component]
+fn not_stored_banner(store: AppStore) -> NodeHandle {
+    rsx! {
+        div {
+            class: "not-stored",
+            role: "status",
+            style: "background: #5C3A3A; color: #FFF3F0; padding: 10px 16px; font-size: 14px;",
+            {move || crate::unstored::not_stored_message(&store.not_stored.get()).to_string()}
+        }
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -849,6 +863,9 @@ pub fn app_shell() -> NodeHandle {
                     store.sync_holds.get().iter().any(|h| h.book_id == b.id)
                 }) {
                     {upgrade_banner(__scope, store)}
+                }
+                if !store.not_stored.get().is_empty() {
+                    {not_stored_banner(__scope, store)}
                 }
                 if store.structure_notice.get().is_some() {
                     {structure_notice_banner(__scope, store)}

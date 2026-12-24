@@ -73,6 +73,10 @@ pub struct AppStore {
     /// last attempt to send them failed or was refused. "Saved" says "on this device" for
     /// them until the server takes them. See `sync::publish_bodies_kept`.
     pub bodies_kept: Signal<Vec<String>>,
+    /// Documents holding work this device could not store when it last tried (its storage is
+    /// full, say), until it can. Drives the banner that says so, on every page. See
+    /// `unstored::publish_not_stored`.
+    pub not_stored: Signal<Vec<NotStored>>,
     /// The open book's binder (phase P, P7c): `Some` only for a book whose binder is
     /// switched on (`Book::binder`) and whose project is open here. Built from the
     /// project after every local op and every merged sync round
@@ -120,6 +124,15 @@ impl Default for ReportDraft {
     }
 }
 
+/// A document with work this device could not store (`AppStore::not_stored`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotStored {
+    /// `project:…`, `chapter:…`, `note:…`, `node:…`.
+    pub doc_id: String,
+    /// The server has confirmed that it holds all of it.
+    pub on_server: bool,
+}
+
 /// One book held for an upgrade (`AppStore::sync_holds`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncHold {
@@ -157,6 +170,7 @@ impl AppStore {
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
             bodies_kept: Signal::new(Vec::new()),
+            not_stored: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
             opened: Signal::new(None),

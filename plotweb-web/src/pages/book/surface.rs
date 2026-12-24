@@ -522,6 +522,9 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// the server's, which may be older, and that is worth knowing before a word is typed into
 /// it. Once one is, `status` says what became of it ("not-opened", `super::stall`).
 ///
+/// "Saved" is not said of an edit this device could not store and the server does not have
+/// ("not-stored", `crate::unstored::publish_not_stored`).
+///
 /// Or unless there is no text to show ("unreadable", `crate::unreadable`).
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
     let status = status.get();
@@ -531,10 +534,26 @@ pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'stat
         "unreadable"
     } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
         "not-read"
+    } else if status == "saved" && not_stored(pane) {
+        "not-stored"
     } else {
         status
     }
 }
+
+/// Whether what `pane` holds is in no store at all: this device refused it, and the server
+/// has not confirmed it.
+fn not_stored(pane: PaneId) -> bool {
+    let Some(store) = crate::local_book::view_store() else { return false };
+    store.not_stored.with(|docs| {
+        !docs.is_empty()
+            && crate::local_store::doc_on(pane)
+                .is_some_and(|doc| docs.iter().any(|d| d.doc_id == doc && !d.on_server))
+    })
+}
+
+/// The save line's "not-stored" ([`shown_status`]). The banner says the rest.
+pub(super) const NOT_STORED: &str = "Not saved yet \u{2014} trying again";
 
 /// The save line's "not-read" ([`shown_status`]).
 pub(super) const NOT_READ: &str =

@@ -117,11 +117,27 @@ use crate::store::AppStore;
 /// reverted (see [`on_settled`]). [`Persister::when_settled`] is how a caller
 /// closes that window: it defers running something until the queue this edit just
 /// joined has actually drained.
+///
+/// **A publish that fails is owed** (the storage is full, say): it goes back to `pending`
+/// as it was, a replacement still as one, and is tried again after a growing delay
+/// ([`Persister::try_later`]), at the next publish, and when the page is left
+/// ([`retry_unstored`]). Until it lands the persister is listed in [`UNSETTLED`], open or
+/// not: a project opened again goes on from the copy it owes ([`enter_project`]), a closed
+/// one's courier sends that copy ([`with_owed`]), the page going keeps it
+/// ([`unstored_changes`]) and the author is told ([`crate::unstored::publish_not_stored`]).
 #[derive(Clone)]
 struct Persister {
     store: DocStore,
     pending: Rc<RefCell<Option<Outgoing>>>,
+    /// What the running publish took from `pending`.
+    writing: Rc<RefCell<Option<Outgoing>>>,
     busy: Rc<Cell<bool>>,
+    /// Publishes failed in a row.
+    failed: Rc<Cell<u32>>,
+    /// The timer of the next try.
+    again: Rc<Cell<Option<rinch_core::TimeoutHandle>>>,
+    /// The account it wrote for is gone ([`forget_account`]): nothing more is tried.
+    let_go: Rc<Cell<bool>>,
     /// Whether the last publish landed (`true` before any): each snapshot is whole, so
     /// the last one holding is all that matters to [`Persister::when_stored`].
     last_ok: Rc<Cell<bool>>,
@@ -139,6 +155,7 @@ struct Persister {
 }
 
 /// The next publish a [`Persister`] owes.
+#[derive(Clone)]
 struct Outgoing {
     /// This tab's copy when it was queued: what is published if the book is no longer
     /// open by then (with what is stored merged in).
@@ -158,12 +175,62 @@ impl Persister {
         Self {
             store,
             pending: Rc::new(RefCell::new(None)),
+            writing: Rc::new(RefCell::new(None)),
             busy: Rc::new(Cell::new(false)),
+            failed: Rc::new(Cell::new(0)),
+            again: Rc::new(Cell::new(None)),
+            let_go: Rc::new(Cell::new(false)),
             last_ok: Rc::new(Cell::new(true)),
             waiters: Rc::new(RefCell::new(Vec::new())),
             last: Rc::new(RefCell::new(None)),
             stored: Rc::new(RefCell::new(Vec::new())),
             sink: crate::unstored::next_sink(),
+        }
+    }
+
+    /// The writer of a project just opened as `project`: the copy this device stored, or the
+    /// server's. Either way it is not lost with the page.
+    fn opened(store: DocStore, project: &mut Project) -> Self {
+        let persister = Self::new(store);
+        *persister.stored.borrow_mut() = project.doc_mut().get_heads();
+        persister
+    }
+
+    /// The copy the store has not taken yet, if there is one.
+    fn owed(&self) -> Option<Outgoing> {
+        self.pending.borrow().clone().or_else(|| self.writing.borrow().clone())
+    }
+
+    /// Try an owed publish again after a delay, unless one is owed no more by then.
+    fn try_later(&self) {
+        let tries = self.failed.get();
+        self.failed.set(tries.saturating_add(1));
+        self.cancel_again();
+        // A test tries again itself ([`retry_unstored`]): its timers would fire on another
+        // thread.
+        #[cfg(not(test))]
+        {
+            let persister = self.clone();
+            // Unowned: it outlives the page and whatever ran this.
+            self.again.set(Some(rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(crate::open_page::delay_ms(tries), move || {
+                    persister.again.set(None);
+                    persister.try_now();
+                })
+            })));
+        }
+    }
+
+    /// Try an owed publish now.
+    fn try_now(&self) {
+        if self.pending.borrow().is_some() {
+            self.drain();
+        }
+    }
+
+    fn cancel_again(&self) {
+        if let Some(timer) = self.again.take() {
+            rinch_core::clear_timeout(timer);
         }
     }
 
@@ -234,6 +301,10 @@ impl Persister {
             return;
         }
         self.busy.set(true);
+        if self.pending.borrow().is_some() {
+            UNSETTLED.with(|u| u.borrow_mut().insert(self.sink, self.clone()));
+        }
+        let this = self.clone();
         let store = self.store.clone();
         let pending = self.pending.clone();
         let busy = self.busy.clone();
@@ -242,29 +313,29 @@ impl Persister {
         let last_ok = self.last_ok.clone();
         let (stored_heads, sink) = (self.stored.clone(), self.sink);
         spawn(async move {
+            // Publishes failed before this run, and one landed in it.
+            let mut recovered = false;
             loop {
                 let next = pending.borrow_mut().take();
                 match next {
                     Some(outgoing) => {
                         let label = store.doc_id().to_string();
                         let decided = Decided::default();
-                        // A replacement is owed until it is published (and the copies it
-                        // replaced kept): put back if this attempt fails.
+                        // Owed until it is published (and the copies a replacement replaced
+                        // kept): put back if this attempt fails.
                         let heads = outgoing.heads.clone();
-                        let retry = outgoing.replace.then(|| Outgoing {
-                            bytes: outgoing.bytes.clone(),
-                            heads: outgoing.heads.clone(),
-                            replace: true,
-                            keep: outgoing.keep.clone(),
-                        });
+                        *this.writing.borrow_mut() = Some(outgoing.clone());
                         let unchanged = last.borrow().clone();
                         let published = store
                             .publish_with(unchanged.as_deref(), |stored| {
                                 decide_publish(&label, outgoing, stored, &decided)
                             })
                             .await;
+                        let written = this.writing.borrow_mut().take();
                         match published {
                             Ok(done) => {
+                                recovered |= this.failed.replace(0) > 0;
+                                this.cancel_again();
                                 // Stored: the document as it stood when this was queued,
                                 // and more if another tab's work was taken in.
                                 last_ok.set(true);
@@ -299,20 +370,30 @@ impl Persister {
                             Err(e) => {
                                 log::warn!("local-first book: publish failed: {e}");
                                 last_ok.set(false);
-                                if let Some(owed) = retry {
-                                    // Merged with anything queued since: the newer copy is
-                                    // published, still as a replacement, keeping every copy.
-                                    let mut slot = pending.borrow_mut();
-                                    *slot = Some(match slot.take() {
-                                        Some(newer) => Outgoing {
-                                            bytes: newer.bytes,
-                                            heads: newer.heads,
-                                            replace: true,
-                                            keep: owed.keep.into_iter().chain(newer.keep).collect(),
-                                        },
-                                        None => owed,
-                                    });
-                                    // Tried again at the next publish, not in a loop here.
+                                if this.let_go.get() {
+                                    break;
+                                }
+                                // What another tab stored is in the open copy by now, and the
+                                // next try finds nothing new in it: shown and sent all the same.
+                                if decided.merged.get() {
+                                    after_store_merge(&label);
+                                }
+                                let mut slot = pending.borrow_mut();
+                                let newer = slot.take();
+                                let queued_since = newer.is_some();
+                                // With anything queued since, the newer copy is published, still
+                                // as a replacement if either is one, keeping every copy.
+                                *slot = match (written, newer) {
+                                    (Some(owed), Some(newer)) => Some(Outgoing {
+                                        bytes: newer.bytes,
+                                        heads: newer.heads,
+                                        replace: owed.replace || newer.replace,
+                                        keep: owed.keep.into_iter().chain(newer.keep).collect(),
+                                    }),
+                                    (owed, newer) => newer.or(owed),
+                                };
+                                // Tried again later, not in a loop here.
+                                if !queued_since {
                                     break;
                                 }
                             }
@@ -322,11 +403,100 @@ impl Persister {
                 }
             }
             busy.set(false);
-            for f in waiters.borrow_mut().drain(..) {
+            if this.let_go.get() {
+                pending.borrow_mut().take();
+            }
+            if pending.borrow().is_none() {
+                // Not a writer that took this one's place since: there is none, by sink.
+                UNSETTLED.with(|u| u.borrow_mut().remove(&sink));
+            } else {
+                this.try_later();
+            }
+            crate::unstored::publish_not_stored();
+            // Taken out first: one may queue another.
+            let told: Vec<_> = waiters.borrow_mut().drain(..).collect();
+            for f in told {
                 f();
+            }
+            if recovered && !this.let_go.get() {
+                there_is_room(store.doc_id());
             }
         });
     }
+}
+
+thread_local! {
+    /// The writers, by [`Persister::sink`], whose newest copy the store has not taken: one on
+    /// its way, or one that failed and is owed. Kept here because the book may be closed, or
+    /// another opened in its place, before it lands.
+    static UNSETTLED: RefCell<std::collections::BTreeMap<u64, Persister>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// The writer of `label` whose newest copy the store has not taken yet, and that copy.
+fn unsettled(label: &str) -> Option<(Persister, Outgoing)> {
+    let newest = UNSETTLED.with(|u| u.borrow().values().rev().find(|p| p.store.doc_id() == label).cloned())?;
+    let owed = newest.owed()?;
+    Some((newest, owed))
+}
+
+/// The structure documents this device could not store when it last tried.
+pub(crate) fn not_stored() -> Vec<String> {
+    UNSETTLED.with(|u| {
+        u.borrow().values().filter(|p| p.failed.get() > 0).map(|p| p.store.doc_id().to_string()).collect()
+    })
+}
+
+/// Try every publish still owed now, not at its delay (the page is being left).
+pub(crate) fn retry_unstored() {
+    let owed: Vec<Persister> = UNSETTLED.with(|u| u.borrow().values().cloned().collect());
+    owed.iter().for_each(Persister::try_now);
+}
+
+/// A publish of `label` landed after others had failed: whatever else waited for room is
+/// tried too, and a closed project's unsent work is sent if nothing could be until now.
+fn there_is_room(label: &str) {
+    let label = label.to_string();
+    let then = move || {
+        crate::unstored::try_again_now();
+        let open = BOOK.with(|b| b.try_borrow().map(|b| b.as_ref().map(|s| s.book_id.clone())));
+        if let (Some(book_id), Ok(open)) = (label.strip_prefix("project:"), open)
+            && open.as_deref() != Some(book_id)
+        {
+            crate::sync::closed_project_stored(book_id);
+        }
+    };
+    // Natively a publish runs inside the write that queued it, which holds the open book.
+    #[cfg(not(test))]
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(0, then);
+    });
+    #[cfg(test)]
+    then();
+}
+
+/// `book_id`'s project as this device holds it, `stored` being what its store has: with a
+/// change the store has not taken made on it, so a closed project's courier sends that too
+/// and never takes the server to hold everything without it. Refused where the two cannot
+/// simply be put together (a replacement is owed, or the stored copy may not be merged):
+/// only the publish settles that, and the courier waits for it.
+pub(crate) fn with_owed(book_id: &str, stored: Option<Project>) -> rinch_storage::StorageResult<Option<Project>> {
+    use crate::stored_merge::{Merge, merge_stored};
+    let label = format!("project:{book_id}");
+    let Some((_, owed)) = unsettled(&label) else { return Ok(stored) };
+    let waits = |why: String| rinch_storage::StorageError::Backend(format!("a newer copy waits to be stored: {why}"));
+    if owed.replace {
+        return Err(waits("it replaces the stored one".to_string()));
+    }
+    let mut ours = AutoCommit::load(&owed.bytes).map_err(|e| waits(e.to_string()))?;
+    if let Some(mut stored) = stored {
+        let set_aside = SET_ASIDE.with(|s| s.borrow().get(&label).cloned().unwrap_or_default());
+        match merge_stored(&mut ours, stored.doc_mut(), &set_aside) {
+            Merge::Nothing | Merge::Added => {}
+            other => return Err(waits(format!("{other:?}"))),
+        }
+    }
+    Project::load(&ours.save()).map(Some).map_err(|e| waits(e.to_string()))
 }
 
 thread_local! {
@@ -841,9 +1011,7 @@ pub(crate) fn open_book_doc_for_test(book_id: &str, doc: AutoCommit, store: DocS
 /// [`open_book_doc_for_test`]).
 #[cfg(test)]
 pub(crate) fn open_project_for_test(book_id: &str, mut project: Project, store: DocStore) {
-    let persister = Persister::new(store);
-    // As `open_project`: what it opens with is stored, or the server's.
-    *persister.stored.borrow_mut() = project.doc_mut().get_heads();
+    let persister = Persister::opened(store, &mut project);
     BOOK.with(|b| {
         *b.borrow_mut() = Some(BookState {
             book_id: book_id.into(),
@@ -1095,27 +1263,43 @@ pub(crate) struct UnstoredChanges {
 
 /// What the open project holds that its store has not taken: a structure write is several
 /// round trips behind the edit, and a page that goes takes it along ([`crate::unstored`]).
-pub(crate) fn unstored_changes() -> Option<UnstoredChanges> {
-    BOOK.with(|b| {
+///
+/// And what a project closed since still owes its store ([`UNSETTLED`]).
+pub(crate) fn unstored_changes() -> Vec<UnstoredChanges> {
+    let open = BOOK.with(|b| {
         let mut slot = b.try_borrow_mut().ok()?;
         let state = slot.as_mut()?;
         let Mode::Project(project) = &mut state.mode else { return None };
-        let stored = state.persister.stored.borrow();
-        let doc = project.doc_mut();
-        if stored.is_empty() || doc.get_heads() == *stored {
-            return None;
+        let changes = beyond_stored(&state.book_id, &state.persister, project.doc_mut());
+        Some((state.persister.sink, changes))
+    });
+    let open_sink = open.as_ref().map(|(sink, _)| *sink);
+    let mut all: Vec<UnstoredChanges> = open.into_iter().filter_map(|(_, changes)| changes).collect();
+    let closed: Vec<Persister> =
+        UNSETTLED.with(|u| u.borrow().values().filter(|p| Some(p.sink) != open_sink).cloned().collect());
+    for persister in closed {
+        if let Some(book_id) = persister.store.doc_id().strip_prefix("project:")
+            && let Some(owed) = persister.owed()
+            && let Ok(mut doc) = AutoCommit::load(&owed.bytes)
+        {
+            all.extend(beyond_stored(book_id, &persister, &mut doc));
         }
-        if stored.iter().any(|head| doc.get_change_by_hash(head).is_none()) {
-            log::warn!("local-first: project:{}: cannot tell what is not stored yet", state.book_id);
-            return None;
-        }
-        let changes: Vec<Vec<u8>> = doc.get_changes(&stored).into_iter().map(|c| c.raw_bytes().to_vec()).collect();
-        (!changes.is_empty()).then(|| UnstoredChanges {
-            book_id: state.book_id.clone(),
-            sink: state.persister.sink,
-            changes,
-        })
-    })
+    }
+    all
+}
+
+/// What `doc`, `persister`'s newest copy of `book_id`'s project, holds beyond the stored one.
+fn beyond_stored(book_id: &str, persister: &Persister, doc: &mut AutoCommit) -> Option<UnstoredChanges> {
+    let stored = persister.stored.borrow();
+    if stored.is_empty() || doc.get_heads() == *stored {
+        return None;
+    }
+    if stored.iter().any(|head| doc.get_change_by_hash(head).is_none()) {
+        log::warn!("local-first: project:{book_id}: cannot tell what is not stored yet");
+        return None;
+    }
+    let changes: Vec<Vec<u8>> = doc.get_changes(&stored).into_iter().map(|c| c.raw_bytes().to_vec()).collect();
+    (!changes.is_empty()).then(|| UnstoredChanges { book_id: book_id.to_string(), sink: persister.sink, changes })
 }
 
 /// Changes kept over a reload continue `before`, a copy of `book_id`'s project that was
@@ -1900,6 +2084,13 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
 /// not need it) and every project page signal emptied. Nothing stored is touched.
 pub(crate) fn forget_account(store: AppStore) {
     BOOK.with(|b| *b.borrow_mut() = None);
+    // Nothing more is stored for this account: what it still owed was kept for its next
+    // sign-in just before this (`account::signed_in_as`).
+    for owed in UNSETTLED.with(|u| std::mem::take(&mut *u.borrow_mut())).into_values() {
+        owed.let_go.set(true);
+        owed.pending.borrow_mut().take();
+        owed.cancel_again();
+    }
     HELD.with(|h| *h.borrow_mut() = None);
     SHOWN.with(|s| s.set(0));
     PENDING_SECTIONS.with(|p| *p.borrow_mut() = None);
@@ -2221,7 +2412,21 @@ fn enter_project(
         };
         // What was changed as an earlier page went away, and is not in the stored copy yet.
         crate::unstored::restore(&ds).await;
-        let local = match stored_project(&ds).await {
+        let local = stored_project(&ds).await;
+        // Another project's page was opened meanwhile.
+        if !crate::open_page::is_current(page) {
+            return;
+        }
+        // This tab holds a newer copy, which the store has not taken: go on from that, by the
+        // writer that owes it, never from the stored one, which would drop it. (Its next
+        // publish takes in what another tab stored, like any other.)
+        if let Some((persister, owed)) = unsettled(&doc_id)
+            && let Ok(project) = Project::load(&owed.bytes)
+        {
+            open_project(book_id, project, persister, chapters, page, store);
+            return;
+        }
+        let local = match local {
             Ok(local) => local,
             Err(e) => {
                 log::warn!("local-first project: load {doc_id}: {e}");
@@ -2229,12 +2434,11 @@ fn enter_project(
                 return;
             }
         };
-        // Another project's page was opened meanwhile.
-        if !crate::open_page::is_current(page) {
-            return;
-        }
         match local {
-            Some(project) => open_project(book_id, project, ds, chapters, page, store),
+            Some(mut project) => {
+                let persister = Persister::opened(ds, &mut project);
+                open_project(book_id, project, persister, chapters, page, store)
+            }
             None => fetch_project(book_id, ds, Unopened::First(chapters, Box::new(fallback)), page, 0, store),
         }
     });
@@ -2297,7 +2501,7 @@ fn open_fetched(
 ) {
     spawn(async move {
         let doc_id = format!("project:{book_id}");
-        let project = match stored_project(&ds).await {
+        let mut project = match stored_project(&ds).await {
             Ok(Some(local)) => local,
             Ok(None) => {
                 if let Err(e) = crate::local_store::record_identity(&doc_id, lineage.as_deref(), epoch).await {
@@ -2322,14 +2526,15 @@ fn open_fetched(
                 slot.as_ref().filter(|s| s.book_id == book_id).map(|s| s.rest.clone()).unwrap_or_default()
             }),
         };
-        open_project(book_id, project, ds, chapters, page, store);
+        let persister = Persister::opened(ds, &mut project);
+        open_project(book_id, project, persister, chapters, page, store);
     });
 }
 
 fn open_project(
     book_id: String,
     mut project: Project,
-    ds: DocStore,
+    persister: Persister,
     mut chapters: Vec<Chapter>,
     page: u64,
     store: AppStore,
@@ -2337,9 +2542,6 @@ fn open_project(
     if let Some((_, sections)) = PENDING_SECTIONS.with(|p| p.borrow_mut().take()).filter(|(b, _)| *b == book_id) {
         merge_sections(&mut chapters, sections);
     }
-    let persister = Persister::new(ds);
-    // What this device stored, or the server's copy: either way not lost with the page.
-    *persister.stored.borrow_mut() = project.doc_mut().get_heads();
     persister.persist_project(&mut project);
     let doc = shadow_of(&project);
     BOOK.with(|b| {
@@ -4998,6 +5200,152 @@ mod tests {
         block_on(crate::unstored::restore(&ds));
         assert_eq!(chapters_stored(&ds), titled(&[("c1", "Stored elsewhere"), ("c2", "Mine")]));
         assert!(crate::unstored::page_gone_for_test().is_empty());
+    }
+
+    // ── A store that is full for a while ─────────────────────────────────────
+
+    /// `project:b` stored, open here, and a rename the store then refused.
+    fn renamed_with_no_room() -> (tempfile::TempDir, Rc<dyn Store>, DocStore, Rc<Cell<bool>>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let fail = Rc::new(Cell::new(false));
+        let store: Rc<dyn Store> =
+            Rc::new(RescueFails { inner: disk.clone(), fail: fail.clone(), prefix: "project:" });
+        let ds = DocStore::with_backend(store, "project:b");
+        let (mut server, device) = server_and_device();
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        crate::account::take_account_for_test(Some("ada"));
+        open_project_for_test("b", device, ds.clone());
+        fail.set(true);
+        rename_open("c1", "Mine");
+        (dir, disk, ds, fail)
+    }
+
+    fn rename_open(id: &str, title: &str) {
+        BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => {
+                let named = |p: &mut Project| plotweb_crdt::project::native::rename_chapter(p, id, title);
+                plotweb_crdt::project::native::apply(p, named).map(|_| ()).unwrap()
+            }
+            _ => panic!("project"),
+        });
+        persist_project("b");
+    }
+
+    fn generation(ds: &DocStore) -> Option<String> {
+        block_on(ds.read_manifest()).unwrap()
+    }
+
+    #[test]
+    fn a_publish_that_failed_is_made_once_there_is_room_and_only_once() {
+        let (_dir, _disk, ds, fail) = renamed_with_no_room();
+        let before = generation(&ds);
+        assert_eq!(not_stored(), ["project:b"]);
+        retry_unstored();
+        assert_eq!(not_stored(), ["project:b"], "still full");
+        assert_eq!(generation(&ds), before);
+        // Another edit joins the one owed: one publish for both.
+        rename_open("c2", "Mine too");
+        fail.set(false);
+        retry_unstored();
+        assert!(not_stored().is_empty());
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "Mine"), ("c2", "Mine too")]));
+        let landed = generation(&ds);
+        assert_ne!(landed, before);
+        retry_unstored();
+        assert_eq!(generation(&ds), landed, "nothing is owed: nothing is published again");
+        assert!(unsettled("project:b").is_none());
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// The project is closed (another took its place) while its rename is owed.
+    #[test]
+    fn a_closed_projects_owed_publish_is_held_kept_and_sent() {
+        let (_dir, _disk, ds, fail) = renamed_with_no_room();
+        BOOK.with(|b| *b.borrow_mut() = None);
+        // What its next opening goes on from, and what its courier sends.
+        let (_, owed) = unsettled("project:b").expect("owed");
+        let mine = titled(&[("c1", "Mine"), ("c2", "Two")]);
+        assert_eq!(legacy_view(&Project::load(&owed.bytes).unwrap()).chapters, mine);
+        let stored = block_on(stored_project(&ds)).unwrap();
+        assert_eq!(legacy_view(&with_owed("b", stored).unwrap().unwrap()).chapters, mine);
+        // The page going keeps it.
+        crate::unstored::keep_now();
+        assert_eq!(crate::unstored::entries_for_test().len(), 1);
+        fail.set(false);
+        retry_unstored();
+        assert_eq!(chapters_stored(&ds), mine);
+        assert!(crate::unstored::entries_for_test().is_empty(), "stored: the entry is forgotten");
+    }
+
+    /// Another tab stored a change meanwhile: the owed publish takes it in, as any does.
+    #[test]
+    fn an_owed_publish_takes_in_what_another_tab_stored() {
+        let (_dir, disk, ds, fail) = renamed_with_no_room();
+        let mut other = block_on(stored_project(&ds)).unwrap().unwrap();
+        plotweb_crdt::project::native::apply(&mut other, |p| {
+            plotweb_crdt::project::native::rename_chapter(p, "c2", "Theirs")
+        })
+        .unwrap();
+        block_on(DocStore::with_backend(disk, "project:b").publish_snapshot(&other.save())).unwrap();
+        fail.set(false);
+        retry_unstored();
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "Mine"), ("c2", "Theirs")]));
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// Signed out: kept for the account's next sign-in, and stored under nobody's name.
+    #[test]
+    fn an_owed_publish_is_let_go_of_with_its_account() {
+        let (_dir, _disk, ds, fail) = renamed_with_no_room();
+        crate::unstored::keep_now();
+        crate::unstored::forget_account();
+        forget_account(AppStore::new());
+        fail.set(false);
+        retry_unstored();
+        assert!(not_stored().is_empty());
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "One"), ("c2", "Two")]));
+        assert_eq!(crate::unstored::entries_for_test().len(), 1);
+        block_on(crate::unstored::restore(&ds));
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "Mine"), ("c2", "Two")]));
+    }
+
+    /// A replacement whose copy was kept but whose publish failed, again and again, keeps
+    /// that copy once, and is never sent past the stored one.
+    #[test]
+    fn an_owed_replacement_keeps_its_copy_once() {
+        let (_dir, disk, ds, fail) = renamed_with_no_room();
+        let (mut server, mut mine) = server_and_device();
+        rename_chapter(&mut mine, "c2", "Replaced");
+        BOOK.with(|b| {
+            let slot = b.borrow();
+            slot.as_ref().unwrap().persister.replace(server.save(), Some(mine.save()));
+        });
+        for _ in 0..3 {
+            retry_unstored();
+        }
+        assert!(with_owed("b", None).is_err(), "only its publish settles it");
+        fail.set(false);
+        retry_unstored();
+        assert!(not_stored().is_empty());
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "One"), ("c2", "Two")]));
+        assert_eq!(rescued(&disk, "project:b"), 1);
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// What an earlier page kept and the store will not take in is tried again.
+    #[test]
+    fn a_kept_change_the_store_refused_is_tried_again() {
+        let (_dir, _disk, ds, fail) = renamed_with_no_room();
+        crate::unstored::keep_now();
+        crate::unstored::forget_account();
+        forget_account(AppStore::new());
+        assert!(!block_on(crate::unstored::restore(&ds)));
+        assert_eq!(crate::unstored::refused_for_test(), ["project:b"]);
+        fail.set(false);
+        assert!(block_on(crate::unstored::restore(&ds)));
+        assert!(crate::unstored::refused_for_test().is_empty());
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "Mine"), ("c2", "Two")]));
     }
 
     // ── Two tabs, one store ──────────────────────────────────────────────────

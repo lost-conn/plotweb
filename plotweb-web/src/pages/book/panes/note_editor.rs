@@ -1005,6 +1005,7 @@ where
                         class: {|| format!("note-save-indicator {}", super::super::surface::shown_status(pane.id, note_save_status))},
                         {move || match super::super::surface::shown_status(pane.id, note_save_status) {
                             "opening" => super::super::surface::OPENING.to_string(),
+                            "not-stored" => super::super::surface::NOT_STORED.to_string(),
                             "saved" if saved_here_only() => {
                                 "Saved on this device".to_string()
                             }

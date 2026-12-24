@@ -319,7 +319,7 @@ impl DocStore {
         format!("{}/line", self.doc_id)
     }
 
-    async fn read_manifest(&self) -> StorageResult<Option<String>> {
+    pub(crate) async fn read_manifest(&self) -> StorageResult<Option<String>> {
         match self.backend.get(&self.manifest_key()).await? {
             Some(bytes) => Ok(String::from_utf8(bytes).ok()),
             None => Ok(None),
@@ -438,7 +438,10 @@ impl DocStore {
             let publish = decide(stored);
             let mut kept = 0;
             for keep in &publish.keep {
-                if preserve_local_bytes_in(&self.backend, &self.doc_id, keep).await? {
+                // Kept already by a try whose publish then failed: not once a try.
+                if rescue_holds(&self.backend, &self.doc_id, keep).await?
+                    || preserve_local_bytes_in(&self.backend, &self.doc_id, keep).await?
+                {
                     kept += 1;
                 }
             }
@@ -809,7 +812,10 @@ impl OutboundSink {
                         *self.generation.borrow_mut() = Some(generation);
                         return false;
                     }
-                    Err(e) => log::warn!("local-first: append delta failed: {e}"),
+                    Err(e) => {
+                        log::warn!("local-first: {}: append delta failed: {e}", self.store.doc_id());
+                        refused(Rc::new(self.edit(generation.clone(), typed)));
+                    }
                 }
             }
         }
@@ -837,29 +843,180 @@ impl OutboundSink {
     /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside; or, once the
     /// pane has let go of it, the copy it left is kept ([`crate::unstored::place_left`]).
     fn persist(&self, generation: String, typed: Typed) {
-        let seq = next_delta_seq();
-        let store = self.store.clone();
-        let line = self.line.borrow().clone();
-        let book_id = self.book_id.clone();
+        let edit = Rc::new(self.edit(generation, typed));
         spawn(async move {
-            match store.append_live(line.as_deref(), &generation, seq, &typed.delta).await {
-                Ok(Appended::Stored) => typed.stored(),
-                Ok(Appended::LineMoved) => {
-                    let doc_id = store.doc_id();
-                    if let Err(e) = adopt_moved_line(doc_id).await {
-                        log::warn!("local-first: {doc_id}: could not take the stored document: {e}");
-                    }
-                    // Taken in with the editor's copy, unless the pane moved on first.
-                    if typed.is_listed()
-                        && let Err(e) = crate::unstored::place_left(&store, &book_id, &typed).await
-                    {
-                        log::warn!("local-first: {doc_id}: could not keep what was typed as it closed: {e}");
-                    }
-                }
-                Err(e) => log::warn!("local-first: append delta failed: {e}"),
+            if !append_edit(&edit).await {
+                refused(edit);
             }
         });
     }
+
+    fn edit(&self, generation: String, typed: Typed) -> Edit {
+        let line = self.line.borrow().clone();
+        Edit { store: self.store.clone(), book_id: self.book_id.clone(), line, generation, typed }
+    }
+}
+
+// ── Edits the store refused ──────────────────────────────────────────────────
+
+/// One edit on its way into its document's stored log. If the store refuses it (it is full,
+/// say) it is tried again: with it missing, the log has a gap that what was typed after it
+/// waits on. It stays listed as not stored ([`Typed`]) too, so a page that goes keeps it.
+struct Edit {
+    store: DocStore,
+    book_id: String,
+    line: Option<String>,
+    generation: String,
+    typed: Typed,
+}
+
+thread_local! {
+    /// The edits the store has refused and not taken since, in the order they were refused.
+    static REFUSED: RefCell<Vec<Rc<Edit>>> = const { RefCell::new(Vec::new()) };
+    /// The timer of the next try, the tries so far, and whether one is running.
+    static REFUSED_AGAIN: Cell<Option<rinch_core::TimeoutHandle>> = const { Cell::new(None) };
+    static REFUSED_TRIES: Cell<u32> = const { Cell::new(0) };
+    static REFUSED_TRYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Append `edit` to its document's log. `false`: the store refused it.
+async fn append_edit(edit: &Rc<Edit>) -> bool {
+    let Edit { store, book_id, line, generation, typed } = edit.as_ref();
+    match store.append_live(line.as_deref(), generation, next_delta_seq(), &typed.delta).await {
+        Ok(Appended::Stored) => typed.stored(),
+        Ok(Appended::LineMoved) => {
+            let doc_id = store.doc_id();
+            if let Err(e) = adopt_moved_line(doc_id).await {
+                log::warn!("local-first: {doc_id}: could not take the stored document: {e}");
+            }
+            // Taken in with the editor's copy, unless the pane moved on first.
+            if typed.is_listed()
+                && let Err(e) = crate::unstored::place_left(store, book_id, typed).await
+            {
+                log::warn!("local-first: {doc_id}: could not keep what was typed as it closed: {e}");
+            }
+        }
+        Err(e) => {
+            log::warn!("local-first: {}: append delta failed: {e}", store.doc_id());
+            return false;
+        }
+    }
+    true
+}
+
+/// The store refused `edit`: keep it, and see to it that it is tried again.
+fn refused(edit: Rc<Edit>) {
+    // Its account is gone from this tab: nothing more is stored for it.
+    if !edit.typed.is_listed() {
+        return;
+    }
+    REFUSED.with(|r| r.borrow_mut().push(edit));
+    refused_again_later();
+    crate::unstored::publish_not_stored();
+}
+
+fn refused_again_later() {
+    if REFUSED_AGAIN.with(Cell::get).is_some() || REFUSED_TRYING.with(Cell::get) {
+        return;
+    }
+    let tries = REFUSED_TRIES.with(|t| t.replace(t.get().saturating_add(1)));
+    // A test tries again itself: its timers would fire on another thread.
+    #[cfg(test)]
+    let _ = tries;
+    #[cfg(not(test))]
+    REFUSED_AGAIN.with(|a| {
+        a.set(Some(rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(crate::open_page::delay_ms(tries), || {
+                REFUSED_AGAIN.with(|a| a.set(None));
+                retry_refused();
+            })
+        })))
+    });
+}
+
+/// Drop from [`REFUSED`] what is stored by now (appended, or with the rest of its document),
+/// or was let go of with its account.
+fn settle_refused() {
+    REFUSED.with(|r| r.borrow_mut().retain(|edit| edit.typed.is_listed()));
+}
+
+/// Append every refused edit again, in order, now.
+pub(crate) fn retry_refused() {
+    settle_refused();
+    let edits = REFUSED.with(|r| r.borrow().clone());
+    if edits.is_empty() || REFUSED_TRYING.with(|t| t.replace(true)) {
+        return;
+    }
+    if let Some(timer) = REFUSED_AGAIN.with(Cell::take) {
+        rinch_core::clear_timeout(timer);
+    }
+    spawn(async move {
+        for edit in edits.iter().filter(|edit| edit.typed.is_listed()) {
+            append_edit(edit).await;
+        }
+        REFUSED_TRYING.with(|t| t.set(false));
+        settle_refused();
+        if REFUSED.with(|r| r.borrow().is_empty()) {
+            REFUSED_TRIES.with(|t| t.set(0));
+        } else {
+            refused_again_later();
+        }
+        crate::unstored::publish_not_stored();
+        // Sent by now, most likely, without waiting for this. If not, a closed one goes now.
+        let docs: std::collections::BTreeMap<&str, &str> = edits
+            .iter()
+            .filter(|edit| !edit.typed.is_listed() && !body_is_bound(edit.store.doc_id()))
+            .map(|edit| (edit.store.doc_id(), edit.book_id.as_str()))
+            .collect();
+        for (doc_id, book_id) in docs {
+            crate::sync::closed_body_left(doc_id, book_id);
+        }
+    });
+}
+
+/// The bodies holding an edit the store refused.
+pub(crate) fn refused_docs() -> Vec<String> {
+    settle_refused();
+    REFUSED.with(|r| r.borrow().iter().map(|edit| edit.store.doc_id().to_string()).collect())
+}
+
+/// The account was let go of: nothing more is stored for it.
+pub(crate) fn forget_refused() {
+    REFUSED.with(|r| r.borrow_mut().clear());
+    REFUSED_TRIES.with(|t| t.set(0));
+    if let Some(timer) = REFUSED_AGAIN.with(Cell::take) {
+        rinch_core::clear_timeout(timer);
+    }
+}
+
+/// The edits to body `doc_id`, on `line`, that the store has refused so far.
+fn refused_on(doc_id: &str, line: Option<&str>) -> Vec<Rc<Edit>> {
+    settle_refused();
+    REFUSED.with(|r| {
+        let refused = r.borrow();
+        refused.iter().filter(|e| e.store.doc_id() == doc_id && e.line.as_deref() == line).cloned().collect()
+    })
+}
+
+/// `stored`, `store`'s document, with the edits to it that the store has refused so far: what
+/// this tab holds of the body once no editor does. For a reader that only sends it.
+pub(crate) async fn with_refused(store: &DocStore, mut stored: PersistedDoc) -> StorageResult<PersistedDoc> {
+    if refused_docs().iter().any(|doc_id| doc_id == store.doc_id()) {
+        let line = store.read_line().await?;
+        let refused = refused_on(store.doc_id(), line.as_deref());
+        stored.deltas.extend(refused.iter().map(|edit| edit.typed.delta.to_vec()));
+    }
+    Ok(stored)
+}
+
+/// `edits` are stored, with the whole of their document.
+fn refused_are_stored(edits: &[Rc<Edit>]) {
+    if edits.is_empty() {
+        return;
+    }
+    edits.iter().for_each(|edit| edit.typed.stored());
+    settle_refused();
+    crate::unstored::publish_not_stored();
 }
 
 /// Another tab put a different document in place of the body this tab holds open (the
@@ -1725,7 +1882,7 @@ thread_local! {
     static PENDING_NAMES: RefCell<HashMap<String, PendingName>> = RefCell::new(HashMap::new());
 }
 
-fn name_is_pending(doc_id: &str) -> bool {
+pub(crate) fn name_is_pending(doc_id: &str) -> bool {
     PENDING_NAMES.with(|p| p.borrow().contains_key(doc_id))
 }
 
@@ -2486,6 +2643,25 @@ pub(crate) async fn preserve_local_bytes_in(
         Ok(true)
     })
     .await
+}
+
+/// Whether a rescued copy of `doc_id` kept for this account is exactly `bytes`.
+async fn rescue_holds(backend: &Rc<dyn Store>, doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
+    let account = crate::account::current();
+    for (doc, slot) in rescued_copies_in(backend).await? {
+        if doc != doc_id {
+            continue;
+        }
+        let whose = backend.get(&rescue_account_key(&format!("{}{slot}", rescue_prefix(doc_id)))).await?;
+        if whose.as_deref() == account.as_deref().map(str::as_bytes)
+            && let Some(copy) = read_rescued_copy_in(backend, doc_id, &slot).await?
+            && copy.deltas.is_empty()
+            && copy.snapshot == bytes
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where a rescue records the account it was kept for (signed in when it was kept).
@@ -3853,9 +4029,14 @@ async fn attach_body_locked(
         }
 
         let Some(persisted) = loaded else {
+            // (An edit the store refused has nothing to go into: it stays listed.)
             let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         };
+        // With what an earlier pane typed into it and the store refused.
+        let mut persisted = persisted;
+        let refused = refused_on(doc_id, line.as_deref());
+        persisted.deltas.extend(refused.iter().map(|edit| edit.typed.delta.to_vec()));
         let sink = OutboundSink::new(store.clone(), book_id);
         // Stored already, on this line: what is typed before the compaction below is done
         // continues it.
@@ -3897,7 +4078,10 @@ async fn attach_body_locked(
             .compact_unlocked(line.as_deref(), |_| {}, || if claim.stands() { handle.collab_snapshot() } else { None })
             .await;
         let stored = match compacted {
-            Ok(Compacted::Published { generation, line }) => sink.settle(generation, Some(line)).await,
+            Ok(Compacted::Published { generation, line }) => {
+                refused_are_stored(&refused);
+                sink.settle(generation, Some(line)).await
+            }
             Ok(Compacted::LineMoved) => false,
             other => {
                 if let Err(e) = other {
@@ -5618,6 +5802,75 @@ mod tests {
         }
         fn list(&self, _: &str) -> rinch_storage::StorageFuture<Vec<String>> {
             Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+        }
+    }
+
+    /// A store that takes nothing while `full`, and counts the writes it was asked for.
+    struct Full {
+        inner: Rc<dyn Store>,
+        full: Rc<Cell<bool>>,
+        asked: Rc<Cell<u32>>,
+    }
+
+    impl Store for Full {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.asked.set(self.asked.get() + 1);
+            if self.full.get() {
+                return Box::pin(async { Err(rinch_storage::StorageError::Backend("full".into())) });
+            }
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// Typing the store refused: sent with the stored copy meanwhile, stored once there is
+    /// room with nothing typed again, once, and dropped with its account.
+    #[test]
+    fn typing_the_store_refused_is_stored_once_there_is_room() {
+        let b = Bodies::new();
+        let doc = "chapter:full";
+        let base_node = b.para("Base.");
+        let base = b.hosted(&base_node);
+        let typed = b.edited(&base, &base_node, &b.para("Base. Typed."));
+        let delta = delta_between(&base, &typed);
+        for signs_out in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let (full, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+            let ds = DocStore::with_backend(
+                Rc::new(Full { inner: disk, full: full.clone(), asked: asked.clone() }),
+                doc,
+            );
+            let (generation, line) = block_on(ds.replace_unlocked(&base)).unwrap();
+            let sink = OutboundSink::new(ds.clone(), "book");
+            sink.publish(generation, Some(line));
+            full.set(true);
+            sink.record(delta.clone());
+            assert_eq!(refused_docs(), [doc]);
+            let stored = block_on(ds.load()).unwrap().unwrap();
+            assert!(stored.deltas.is_empty());
+            assert_eq!(block_on(with_refused(&ds, stored)).unwrap().deltas, [delta.clone()], "sent all the same");
+            retry_refused();
+            assert_eq!(refused_docs(), [doc], "still owed, once");
+            full.set(false);
+            if signs_out {
+                crate::unstored::forget_account();
+            }
+            retry_refused();
+            assert!(refused_docs().is_empty());
+            let deltas = block_on(ds.load()).unwrap().unwrap().deltas;
+            assert_eq!(deltas.len(), usize::from(!signs_out), "signs out: {signs_out}");
+            let before = asked.get();
+            retry_refused();
+            assert_eq!(asked.get(), before, "nothing is owed any more");
         }
     }
 

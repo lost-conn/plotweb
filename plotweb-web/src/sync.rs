@@ -696,6 +696,7 @@ fn register(doc: Doc, store: AppStore) {
     let held = doc.book_id().is_some_and(book_is_held);
     let phase = if held { Phase::Upgrade } else { Phase::Idle };
     DROPPED.with(|d| d.borrow_mut().remove(&label));
+    UNSERVED.with(|u| u.borrow_mut().remove(&label));
     ENGINE.with(|e| {
         if let Some(old) = e.borrow_mut().insert(label.clone(), Entry::new(doc, phase))
             && let Some(timer) = old.timer
@@ -1440,6 +1441,7 @@ pub(crate) fn forget_account() {
     BODY_RETRIES.with(|r| r.borrow_mut().clear());
     NOT_TAKEN.with(|n| n.borrow_mut().clear());
     DROPPED.with(|d| d.borrow_mut().clear());
+    UNSERVED.with(|u| u.borrow_mut().clear());
 }
 
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
@@ -1507,6 +1509,8 @@ fn unregister(label: &str, status: u16) {
         let Some(entry) = map.remove(label) else { return };
         if let Doc::Body { doc_id, book_id } = entry.doc {
             DROPPED.with(|d| d.borrow_mut().insert(doc_id, book_id));
+        } else {
+            UNSERVED.with(|u| u.borrow_mut().insert(label.to_string()));
         }
         if let Some(timer) = entry.timer {
             rinch_core::clear_timeout(timer);
@@ -1913,6 +1917,7 @@ fn publish_structure_unsent() {
     {
         store.structure_unsent.set(labels);
     }
+    crate::unstored::publish_not_stored();
 }
 
 thread_local! {
@@ -1924,6 +1929,10 @@ thread_local! {
     /// hold one still, and what is typed into it is on this device only: counted unsent, so
     /// the footer says so and nothing fetches over it.
     static DROPPED: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Structure documents the server would not have ([`unregister`]), until they are
+    /// registered again: edits to them are counted nowhere ([`server_has`]).
+    static UNSERVED: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// How an exchange of `label` ended, if it is a body: what [`publish_bodies_kept`] goes by.
@@ -1956,6 +1965,7 @@ fn publish_bodies_kept() {
     {
         store.bodies_kept.set(labels);
     }
+    crate::unstored::publish_not_stored();
 }
 
 /// The document `book_id`'s structure and settings are written to on this device.
@@ -2083,6 +2093,19 @@ thread_local! {
     /// answer.
     static TOLD_TO_WAIT: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether the server has confirmed everything this device holds in `label`, as far as this
+/// tab knows. `false` where nothing is counted, or carried, any more.
+pub(crate) fn server_has(label: &str) -> bool {
+    let counted = match label.strip_prefix("project:").or_else(|| label.strip_prefix("book:")) {
+        Some(book_id) => enabled_for_book(book_id),
+        None => !crate::local_store::name_is_pending(label),
+    };
+    counted
+        && !has_unsent(label)
+        && !UNSERVED.with(|u| u.borrow().contains(label))
+        && !DROPPED.with(|d| d.borrow().contains_key(label))
 }
 
 /// Record how the server last answered `label` (`None`: it did not, or it succeeded).
@@ -2846,9 +2869,14 @@ fn confirm_delivered(label: &str, seq: u64) -> bool {
     true
 }
 
-/// `doc_id`'s stored copy, read whole ([`Stored`]).
+/// `doc_id`'s stored copy, read whole ([`Stored`]), with the edits to it that the store has
+/// refused so far ([`crate::local_store::with_refused`]): they are sent all the same.
 async fn stored_body(doc_id: &str) -> rinch_storage::StorageResult<Stored> {
-    crate::local_store::DocStore::open(doc_id).await?.load_whole().await
+    let store = crate::local_store::DocStore::open(doc_id).await?;
+    match store.load_whole().await? {
+        Stored::Whole(stored) => Ok(Stored::Whole(crate::local_store::with_refused(&store, stored).await?)),
+        other => Ok(other),
+    }
 }
 
 /// The server holds `sent`, all that `doc_id`'s delivery read from the store.
@@ -3222,6 +3250,19 @@ fn deliver_closed_books() {
     }
 }
 
+/// Closed book `book_id`'s project is stored at last, after the store had refused it: its
+/// courier, which may have given up waiting for that, goes now.
+pub(crate) fn closed_project_stored(book_id: &str) {
+    COURIERS.with(|c| {
+        let mut map = c.borrow_mut();
+        // `0`: it was the stored copy that was the trouble, not the server's answer.
+        if matches!(map.get(book_id), Some(Courier::Stopped { status: 0 })) {
+            map.remove(book_id);
+        }
+    });
+    deliver_closed_book(book_id);
+}
+
 /// A closed book's body met passing trouble: its courier tries again on the backoff curve.
 /// One timer, however many of its bodies failed at once.
 fn retry_closed_bodies(book_id: &str) {
@@ -3485,13 +3526,15 @@ impl Parcel {
     }
 }
 
-/// The project this device has stored for `book_id`.
+/// The project this device holds for closed book `book_id`: the stored one, with what the
+/// store has not taken yet ([`crate::local_book::with_owed`]).
 #[cfg_attr(test, allow(dead_code))]
 async fn stored_project(
     book_id: &str,
 ) -> rinch_storage::StorageResult<Option<plotweb_crdt::project::Project>> {
     let store = crate::local_store::DocStore::open(&format!("project:{book_id}")).await?;
-    crate::local_book::stored_project(&store).await
+    let stored = crate::local_book::stored_project(&store).await?;
+    crate::local_book::with_owed(book_id, stored)
 }
 
 #[cfg(not(test))]
