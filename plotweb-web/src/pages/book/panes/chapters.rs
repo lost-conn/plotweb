@@ -201,6 +201,7 @@ fn fetch_chapter(
         // The server has its text and cannot read it: what follows shows this device's copy,
         // or says so, and never takes a blank for it (`crate::unreadable`).
         let unreadable = rinch_core::untracked(|| crate::unreadable::is(&new_cid));
+        let from_device = result.is_err();
         let result = match result {
             Err(_) if unreadable || crate::local_book::is_project(&bid) => store
                 .chapters
@@ -223,6 +224,10 @@ fn fetch_chapter(
             if unreadable {
                 chapter.content.clear();
             }
+            // Known only from the project's document (it has no dates): its text is not the
+            // blank in this row. With none stored here either, the page says so
+            // (`crate::unreadable::missing`).
+            let no_text = unreadable || (from_device && chapter.created_at.is_empty());
             // Bail if the user switched away while this fetch was in flight, so a
             // slow stale response can't clobber the now-current chapter's editor. The
             // pane must still show it, and this must still be the pane's latest open
@@ -268,7 +273,7 @@ fn fetch_chapter(
                 handle.clone(),
                 bid.clone(),
                 new_cid.clone(),
-                (!unreadable).then(|| chapter.content.clone()),
+                (!no_text).then(|| chapter.content.clone()),
             );
 
             // The comment's quote the scene was opened at, if it was (once it is attached).

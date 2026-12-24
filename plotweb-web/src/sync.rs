@@ -3407,6 +3407,37 @@ pub(crate) fn back_online() {
     }
 }
 
+/// The server confirmed `user_id`, whose work was open here without its word
+/// ([`crate::session`]): every document it could not exchange meanwhile goes now, whatever
+/// delay it was waiting out, and so do the couriers.
+pub(crate) fn session_confirmed(user_id: &str) {
+    let waiting: Vec<String> = ENGINE.with(|e| {
+        e.borrow_mut()
+            .iter_mut()
+            .filter_map(|(label, entry)| {
+                entry.failures = 0;
+                match entry.phase {
+                    Phase::Upgrade => return None,
+                    // Its answer (none) is on its way: at once again after that.
+                    Phase::Running => {
+                        entry.again = true;
+                        return None;
+                    }
+                    Phase::Unauthed | Phase::Idle => entry.phase = Phase::Idle,
+                }
+                Some(label.clone())
+            })
+            .collect()
+    });
+    for label in waiting {
+        // From the top: a body opened meanwhile has not settled whose document it is.
+        begin(&label);
+    }
+    couriers_signed_in(user_id);
+    deliver_closed_books();
+    back_online();
+}
+
 /// A courier's request failed. Never drops the marker or touches the stored copy.
 fn courier_failed(book_id: &str, e: &BinError) {
     match courier_reaction(e) {
@@ -3732,18 +3763,42 @@ mod headless {
 // exactly which URLs it tried — and that a held book's never appear. Under test
 // nothing is sent and no callback runs.
 
+//
+// While the account was opened without the server's word (`crate::session`) none is made:
+// the server may hold another account's session by now, or none. They fail as when offline,
+// so each document backs off and its work is said to be on this device;
+// [`session_confirmed`] starts them again.
+
+/// Whether a request may be made; if not, `on_done` hears that nothing answered (later, as
+/// from a real one).
+#[cfg(not(test))]
+fn may_send<T: 'static, F: FnOnce(Result<T, BinError>) + 'static>(on_done: F) -> Option<F> {
+    if !crate::session::unconfirmed() {
+        return Some(on_done);
+    }
+    detached(|| {
+        rinch_core::set_timeout(0, move || {
+            on_done(Err(BinError { status: 0, message: "the account is not confirmed yet".into() }))
+        });
+    });
+    None
+}
+
 #[cfg(not(test))]
 fn send_post(url: &str, body: Vec<u8>, on_done: impl FnOnce(Result<Vec<u8>, BinError>) + 'static) {
+    let Some(on_done) = may_send(on_done) else { return };
     crate::api::post_bytes(url, body, on_done);
 }
 
 #[cfg(not(test))]
 fn send_get_bytes(url: &str, on_done: impl FnOnce(Result<Option<Vec<u8>>, BinError>) + 'static) {
+    let Some(on_done) = may_send(on_done) else { return };
     crate::api::get_bytes(url, on_done);
 }
 
 #[cfg(not(test))]
 fn send_get_canonical(url: &str, on_done: impl FnOnce(Result<CanonicalDoc, BinError>) + 'static) {
+    let Some(on_done) = may_send(on_done) else { return };
     crate::api::get_canonical(url, on_done);
 }
 

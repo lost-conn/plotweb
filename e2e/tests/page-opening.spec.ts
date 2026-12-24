@@ -75,11 +75,51 @@ async function expectNothingOfSalt(page: Page) {
   await expect(page.locator("#binder")).toHaveCount(0);
 }
 
-test("a second project that cannot be loaded says so, shows nothing of the first, and opens by itself later", async ({
+/** A project with one chapter, made on the server by nobody's open page. */
+async function madeElsewhere(page: Page, title: string, chapter: string): Promise<string> {
+  const made = await page.request.post("/api/books", { data: { title, description: "" } });
+  expect(made.ok(), `create ${title}: ${made.status()}`).toBeTruthy();
+  const { id } = await made.json();
+  const imported = await page.request.post(`/api/books/${id}/import/confirm`, {
+    multipart: { file: { name: "seed.md", mimeType: "text/markdown", buffer: Buffer.from(`# ${chapter}\n\nWords.`) } },
+  });
+  expect(imported.ok(), `import into ${title}: ${imported.status()}`).toBeTruthy();
+  return id;
+}
+
+test("a stored project that cannot be loaded opens from this device, as it is, and nothing of the first shows", async ({
   page,
 }) => {
   test.setTimeout(120_000);
   const [, iron] = await twoProjects(page);
+  await jacket(page, "Salt").click();
+  await binderReady(page);
+  await toDashboard(page);
+  // Not held in memory either: only what the device stored.
+  await page.reload();
+  await page.route(of(iron), (route) => route.abort());
+  await jacket(page, "Iron").click();
+  await binderReady(page);
+  expect(await chapterTitles(page)).toEqual(["Only in Iron"]);
+  await expect(title(page)).toHaveText("Iron");
+  // Made while it could not be loaded, and still there once it could.
+  await addChapter(page, "Made meanwhile");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await serverChapterId(page, iron, "Made meanwhile");
+  expect(await chapterTitles(page)).toEqual(["Only in Iron", "Made meanwhile"]);
+});
+
+test("a second project that cannot be loaded says so, shows nothing of the first, and opens by itself later", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await registerNewUser(page);
+  await createBook(page, "Salt");
+  await addChapter(page, "Only in Salt");
+  // Made elsewhere, so nothing of it is stored here: one that is opens from this device
+  // (`open-offline.spec.ts`, and below).
+  const iron = await madeElsewhere(page, "Iron", "Only in Iron");
+  await page.goto("/");
   await jacket(page, "Salt").click();
   await binderReady(page);
   expect(await chapterTitles(page)).toEqual(["Only in Salt"]);

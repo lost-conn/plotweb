@@ -99,7 +99,7 @@ pub(in crate::pages::book) fn veto_if_stalled(
             let (status, text) = match why {
                 NotAttached::Unsupported(text) => ("unsupported", text),
                 NotAttached::NotOpened(text) => ("not-opened", text),
-                NotAttached::Unreadable => ("unreadable", crate::unreadable::EXPLAINED.to_string()),
+                NotAttached::Unreadable => ("unreadable", "there is no text of it here to go with".to_string()),
             };
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.

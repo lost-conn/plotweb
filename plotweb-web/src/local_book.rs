@@ -2124,6 +2124,106 @@ pub(crate) fn reopen_held(book_id: &str, store: AppStore) -> bool {
     true
 }
 
+/// Whether the page now open shows `book_id`'s project already.
+pub(crate) fn opened_here(book_id: &str) -> bool {
+    structure_of(book_id) == Some(Structure::Project) && SHOWN.with(Cell::get) == crate::open_page::current()
+}
+
+/// The server cannot be reached and `book_id` is not open: open the project this device
+/// stores, as the server last described it to this account. `opened` hears that record once
+/// it is; nothing is called, or shown, if this device has not both, or the server answers
+/// first. Editable as the record says; every other rule of an open project holds.
+pub(crate) fn open_stored(book_id: &str, store: AppStore, opened: impl FnOnce(&Book) + 'static) {
+    let page = crate::open_page::current();
+    let Some(account) = crate::account::current() else { return };
+    if opened_here(book_id) || !crate::client_id::speaks_projects() {
+        return;
+    }
+    let book_id = book_id.to_string();
+    let doc_id = format!("project:{book_id}");
+    spawn(async move {
+        let book = match crate::local_store::remembered_book(&account, &book_id).await {
+            Ok(Some(book)) if book.model.is_project() => book,
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("local-first project: {doc_id}: its record does not read: {e}");
+                return;
+            }
+        };
+        let words = crate::local_store::remembered_words(&book_id).await.unwrap_or_default();
+        let ds = match DocStore::open(&doc_id).await {
+            Ok(ds) => ds,
+            Err(e) => {
+                log::warn!("local-first project: open {doc_id}: {e}");
+                return;
+            }
+        };
+        crate::unstored::restore(&ds).await;
+        let local = stored_project(&ds).await;
+        let still = crate::open_page::is_current(page)
+            && crate::account::current().as_deref() == Some(account.as_str())
+            // The server answered meanwhile, or an earlier attempt opened it.
+            && rinch_core::untracked(|| store.current_book.get().is_none())
+            && !opened_here(&book_id);
+        if !still {
+            return;
+        }
+        // As at any open ([`enter_project`]): the newer copy this tab owes the store, else
+        // the stored one.
+        let owed = unsettled(&doc_id).and_then(|(persister, owed)| Some((persister, Project::load(&owed.bytes).ok()?)));
+        let (persister, project) = match (owed, local) {
+            (Some((persister, project)), _) => (persister, project),
+            (None, Ok(Some(mut project))) => (Persister::opened(ds, &mut project), project),
+            (None, Ok(None)) => return,
+            (None, Err(e)) => {
+                log::warn!("local-first project: load {doc_id}: {e}");
+                return;
+            }
+        };
+        log::info!("local-first project: {doc_id}: opened from this device");
+        crate::sync::note_cutover(&book_id, book.cutover, store);
+        crate::sync::note_model(&book_id, true);
+        store.current_book.set(Some(book.clone()));
+        store.word_counts.set(words);
+        open_project(book_id, project, persister, Vec::new(), page, store);
+        opened(&book);
+    });
+}
+
+/// The server answered for a project this page shows already, opened from this device: what
+/// it knows beside the project's document (`book`, texts for Find, counts). The project
+/// itself goes on as it is, and syncs.
+pub(crate) fn caught_up(book: Book, store: AppStore) {
+    let book_id = book.id.clone();
+    crate::sync::note_model(&book_id, book.model.is_project());
+    remember(&book);
+    store.current_book.set(Some(book));
+    load_tree_extras(&book_id, store);
+    project(store);
+}
+
+/// Keep the server's record of `book` for a start without the server ([`open_stored`]).
+pub(crate) fn remember(book: &Book) {
+    let Some(account) = crate::account::current().filter(|_| book.model.is_project()) else { return };
+    let book = book.clone();
+    spawn(async move {
+        if let Err(e) = crate::local_store::remember_book(&account, &book).await {
+            log::warn!("local-first project: could not keep the record of {}: {e}", book.id);
+        }
+    });
+}
+
+/// `book_id` is not this account's any more, says the server: it is not opened from this
+/// device either. What is stored of it stays.
+pub(crate) fn forget_record(book_id: &str) {
+    let book_id = book_id.to_string();
+    spawn(async move {
+        if let Err(e) = crate::local_store::forget_book(&book_id).await {
+            log::warn!("local-first project: could not forget the record of {book_id}: {e}");
+        }
+    });
+}
+
 /// [`BOOK`] is page `page`'s content from here on.
 fn shown(page: u64) {
     SHOWN.with(|s| s.set(page));
@@ -3164,6 +3264,12 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
         if let Ok(counts) = r
             && store.current_book.get().is_some_and(|b| b.id == bid)
         {
+            let (book_id, kept) = (bid.clone(), counts.clone());
+            spawn(async move {
+                if let Err(e) = crate::local_store::remember_words(&book_id, &kept).await {
+                    log::warn!("local-first project: could not keep the word counts of {book_id}: {e}");
+                }
+            });
             store.word_counts.update(|w| {
                 for (doc, n) in counts {
                     w.entry(doc).or_insert(n);

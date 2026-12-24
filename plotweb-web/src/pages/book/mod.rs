@@ -1,3 +1,7 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use wasm_bindgen::JsCast;
 use rinch::prelude::*;
 use rinch_core::use_store;
@@ -10,6 +14,7 @@ use plotweb_common::{
 
 use crate::api;
 use crate::fonts;
+use crate::local_store::SurfaceId;
 use crate::pages::editor_utils;
 use crate::store::AppStore;
 
@@ -88,9 +93,10 @@ enum BookPane {
 
 /// Fetch the book, its chapters, notes and feedback, and open its structure document. If
 /// the server does not send the book or its chapters the page says so (`load_failed`), and
-/// all of it is asked for again, unless the answer was one that will not change.
+/// all of it is asked for again, unless the answer was one that will not change. Meanwhile
+/// the page shows what this device holds of the project, if it holds it.
 fn load_book(state: BookState, store: AppStore, tries: u32) {
-    let BookState { beta_links, beta_feedback, font_settings, bid_signal, .. } = state;
+    let BookState { font_settings, bid_signal, .. } = state;
     let bid = bid_signal.get();
     api::get::<Book>(&format!("/api/books/{}", bid), move |book_result| {
         if !state.live() {
@@ -103,6 +109,16 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 // Loaded by the page's effect (every manuscript's, P9c), once the book is set.
                 let fs = book.font_settings.clone().unwrap_or_default();
                 font_settings.set(fs);
+                if crate::local_book::opened_here(&bid) {
+                    // Opened from this device while the server could not be asked: the
+                    // project stays as it is, and only what comes beside it is taken.
+                    crate::sync::note_cutover(&book.id, book.cutover, store);
+                    crate::local_book::caught_up(book, store);
+                    state.load_failed.set(false);
+                    load_feedback(state, bid);
+                    return;
+                }
+                crate::local_book::remember(&book);
                 // Before the signal that renders the page, not after: the gate is read
                 // from plain state rather than a signal (as the flag always was), so
                 // the render triggered by `current_book` has to see the answer already
@@ -113,6 +129,9 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 Some(book)
             }
             Err(e) => {
+                if matches!(e.status, 403 | 404 | 410) {
+                    crate::local_book::forget_record(&bid);
+                }
                 failed = Some(e.status);
                 None
             }
@@ -128,7 +147,9 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             // take an empty list harmlessly; the document cannot.
             let chapters = match ch_result {
                 Ok(chapters) => {
-                    store.chapters.set(chapters.clone());
+                    if !crate::local_book::opened_here(&bid) {
+                        store.chapters.set(chapters.clone());
+                    }
                     Some(chapters)
                 }
                 Err(e) => {
@@ -147,14 +168,23 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 // account may not, or can no longer, open it (signed out, another account, the
                 // book deleted elsewhere), and that is what the page then shows.
                 Some(status)
-                    if crate::open_page::may_pass(status) && crate::local_book::reopen_held(&bid, store) =>
+                    if crate::open_page::may_pass(status)
+                        && (crate::local_book::opened_here(&bid) || crate::local_book::reopen_held(&bid, store)) =>
                 {
+                    crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     return;
                 }
                 Some(status) => {
                     state.load_failed.set(true);
                     state.load_refused.set(!crate::open_page::may_pass(status));
                     if crate::open_page::may_pass(status) {
+                        // Not open in this session: from what this device stores, if it can.
+                        crate::local_book::open_stored(&bid, store, move |book| {
+                            if state.live() {
+                                state.load_failed.set(false);
+                                font_settings.set(book.font_settings.clone().unwrap_or_default());
+                            }
+                        });
                         crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     }
                 }
@@ -166,6 +196,10 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             let bid_book = bid.clone();
             crate::unreadable::get_notes(&format!("/api/books/{}/notes", bid), move |notes_result| {
                 if !state.live() {
+                    return;
+                }
+                // Opened from this device meanwhile: the project's own notes are shown.
+                if crate::local_book::opened_here(&bid_book) {
                     return;
                 }
                 state.notes_failed.set(notes_result.is_err());
@@ -189,22 +223,71 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 }
             });
 
-            api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
-                if !state.live() {
-                    return;
-                }
-                if let Ok(links) = links_result {
-                    beta_links.set(links);
-                }
-                api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
-                    if !state.live() {
-                        return;
-                    }
-                    if let Ok(fb) = fb_result {
-                        beta_feedback.set(fb);
-                    }
-                });
-            });
+            load_feedback(state, bid);
+        });
+    });
+}
+
+/// `pane` has no text to show for node `id`, which could not be asked for: open it again
+/// after a delay, unless it shows something else by then. `asked`: how often each was, and
+/// whether its timer runs.
+fn ask_again(
+    state: BookState,
+    store: AppStore,
+    pane: surface::PaneState,
+    id: String,
+    asked: Rc<RefCell<HashMap<(SurfaceId, String), (u32, bool)>>>,
+) {
+    let key = (pane.id, id);
+    let tries = {
+        let mut asked = asked.borrow_mut();
+        let (tries, waiting) = asked.entry(key.clone()).or_default();
+        if std::mem::replace(waiting, true) {
+            return;
+        }
+        *tries
+    };
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(crate::open_page::delay_ms(tries), move || {
+            if !state.live() {
+                return;
+            }
+            // Nothing is asked while the server has not said who is signed in.
+            let ask = !crate::session::unconfirmed();
+            asked.borrow_mut().insert(key.clone(), (if ask { tries.saturating_add(1) } else { tries }, false));
+            let waits = state.all_panes().iter().any(|p| p.id == pane.id)
+                && matches!(pane.view.get(), BookPane::Editor(id) | BookPane::NoteEditor(id) if id == key.1)
+                && crate::local_store::no_text(pane.id)
+                && !crate::unreadable::is(&key.1);
+            if !waits {
+                return;
+            }
+            if ask {
+                surface::reopen(state, store, pane);
+            } else {
+                ask_again(state, store, pane, key.1, asked);
+            }
+        })
+    });
+}
+
+/// The project's beta links, then its feedback.
+fn load_feedback(state: BookState, bid: String) {
+    let BookState { beta_links, beta_feedback, .. } = state;
+    api::get::<Vec<BetaReaderLink>>(&format!("/api/books/{}/beta-links", bid), move |links_result| {
+        if !state.live() {
+            return;
+        }
+        if let Ok(links) = links_result {
+            beta_links.set(links);
+        }
+        api::get::<Vec<BetaFeedback>>(&format!("/api/books/{}/feedback", bid), move |fb_result| {
+            if !state.live() {
+                return;
+            }
+            if let Ok(fb) = fb_result {
+                beta_feedback.set(fb);
+            }
         });
     });
 }
@@ -346,23 +429,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
     });
 
     // A text the server could not read can be read again: a pane that had nothing to show
-    // for it opens it.
+    // for it opens it. So does one whose text could not be asked for, once it can.
+    let asked: Rc<RefCell<HashMap<(SurfaceId, String), (u32, bool)>>> = Rc::default();
     __scope.create_effect(move || {
-        let waiting: Vec<_> = state
-            .all_panes()
-            .into_iter()
-            .filter(|p| match p.view.get() {
-                BookPane::Editor(id) | BookPane::NoteEditor(id) => !crate::unreadable::is(&id),
-                _ => false,
-            })
-            .collect();
-        rinch_core::untracked(|| {
-            for p in waiting {
-                if crate::local_store::no_text(p.id) {
-                    surface::reopen(state, store, p);
-                }
+        store.reached.get();
+        for p in state.all_panes() {
+            let (BookPane::Editor(id) | BookPane::NoteEditor(id)) = p.view.get() else { continue };
+            if !crate::unreadable::is(&id) && rinch_core::untracked(|| crate::local_store::no_text(p.id)) {
+                rinch_core::untracked(|| surface::reopen(state, store, p));
             }
-        });
+        }
+    });
+    // Nor does the server have to have been away for long enough to be noticed: a text that
+    // did not come is asked for again by itself, ever more slowly.
+    __scope.create_effect(move || {
+        for p in state.all_panes() {
+            let (BookPane::Editor(id) | BookPane::NoteEditor(id)) = p.view.get() else { continue };
+            if crate::local_store::no_text(p.id) && !crate::unreadable::is(&id) {
+                ask_again(state, store, p, id, asked.clone());
+            }
+        }
     });
 
     // The "no text of its own" line (phase P, P7b) is about the node it was opened for:

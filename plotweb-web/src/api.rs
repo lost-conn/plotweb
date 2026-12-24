@@ -27,6 +27,11 @@ pub struct ApiError {
 /// counts it as saved on this device rather than failed.
 pub const HELD_MESSAGE: &str = "This project needs a newer PlotWeb. Update to keep syncing.";
 
+/// What a request that got no answer says, wherever it is shown.
+pub const NOT_REACHED: &str = "PlotWeb could not be reached. Check your connection and try again.";
+/// The same for one the server, or something before it, could not answer properly.
+const IN_TROUBLE: &str = "PlotWeb is not answering properly just now. Try again in a moment.";
+
 impl ApiError {
     /// Whether this is the 426 hold ([`HELD_MESSAGE`]).
     pub fn is_held(&self) -> bool {
@@ -113,9 +118,9 @@ fn ours(req: Request) -> Request {
 /// Runs inside the fetch callback (on the UI thread). A 4xx/5xx response carries
 /// its body, so we surface the server's `{ "error": ... }` message when present.
 fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) -> Result<T, ApiError> {
-    let resp = result.map_err(|e| ApiError {
-        status: 0,
-        message: e.to_string(),
+    let resp = result.map_err(|e| {
+        log::info!("{url}: {e}");
+        ApiError { status: 0, message: NOT_REACHED.to_string() }
     })?;
     let status = resp.status;
     let text = resp.text();
@@ -129,19 +134,20 @@ fn parse<T: DeserializeOwned>(url: &str, result: Result<Response, HttpError>) ->
         if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
             return Err(ApiError { status, message: err.error });
         }
+        if status >= 500 {
+            // A proxy's page, or an error the server did not word.
+            log::warn!("{url}: HTTP {status}");
+            return Err(ApiError { status, message: IN_TROUBLE.to_string() });
+        }
         return Err(ApiError {
             status,
             message: format!("HTTP {}: {}", status, text),
         });
     }
 
-    serde_json::from_str(&text).map_err(|e| ApiError {
-        status: 0,
-        message: format!(
-            "JSON parse error: {} (body: {})",
-            e,
-            text.get(..200).unwrap_or(&text)
-        ),
+    serde_json::from_str(&text).map_err(|e| {
+        log::warn!("{url}: the answer does not read: {e}");
+        ApiError { status: 0, message: NOT_REACHED.to_string() }
     })
 }
 
@@ -150,6 +156,14 @@ pub fn get<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T
     let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
     let url = url.to_string();
     fetch(req, move |res| on_done(parse::<T>(&url, res)));
+}
+
+/// [`get`], given up on when nothing comes, as a document's request is (below): a failure
+/// with status 0.
+pub fn get_patiently<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
+    let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
+    let url = url.to_string();
+    fetch_patiently(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
 /// `POST url` with a JSON `body`, deserializing the JSON response into `T`.

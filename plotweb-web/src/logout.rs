@@ -234,6 +234,8 @@ fn send(store: AppStore, on_done: impl FnOnce(bool) + 'static) {
 /// lets go of the account whatever the server answers; if it did not answer, the sign-in
 /// page says so and the sign-out is sent again until it is heard.
 pub(crate) fn sign_out(store: AppStore) {
+    // Nor does this device open the account again by itself (`session`).
+    crate::session::signing_out();
     // Owed from before it is sent: a reload while it is on its way still ends it.
     set_pending(true);
     // A sign-out already on its way (a second click, sent again on coming back online)
@@ -369,12 +371,12 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
         return;
     }
     if !pending() {
-        api::get::<plotweb_common::User>("/api/auth/me", on_done);
+        api::get_patiently::<plotweb_common::User>("/api/auth/me", on_done);
         return;
     }
     send(store, move |ended| {
         if ended {
-            api::get::<plotweb_common::User>("/api/auth/me", on_done);
+            api::get_patiently::<plotweb_common::User>("/api/auth/me", on_done);
         } else {
             unheard(store);
             on_done(Err(ApiError { status: 0, message: "signed out on this device".into() }));

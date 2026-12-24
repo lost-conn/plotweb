@@ -2011,7 +2011,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 if store.current_user.get().is_none() {
                     crate::logout::check_session(store, move |result| {
                         if let Ok(user) = result {
-                            crate::account::set_user(store, Some(user));
+                            crate::session::confirm(store, user);
                         }
                         if store.current_user.get().is_some() {
                             api::post::<_, serde_json::Value>(&format!("/api/beta/{}/claim", tokc), &serde_json::json!({}), move |_result| {});

@@ -216,15 +216,6 @@ fn status_name(status: ReportStatus) -> &'static str {
     }
 }
 
-/// A failed request in words: the server's own, or that it was not reached.
-fn why(e: &api::ApiError) -> String {
-    if e.status == 0 {
-        "PlotWeb could not be reached. Check your connection and try again.".to_string()
-    } else {
-        e.message.clone()
-    }
-}
-
 /// `GET /api/reports/summary`, empty until it answers (and if it does not: the entry then
 /// marks nothing).
 pub(crate) fn summary() -> Signal<ReportsSummary> {
@@ -374,7 +365,7 @@ pub fn reports_page() -> NodeHandle {
                     api::post::<_, serde_json::Value>("/api/reports/seen", &seen, |_| {});
                 }
             }
-            Err(e) => list_error.set(Some(why(&e))),
+            Err(e) => list_error.set(Some(e.message)),
         });
     };
     load();
@@ -412,7 +403,7 @@ pub fn reports_page() -> NodeHandle {
                         load();
                     }
                 }
-                Err(e) => send_error.set(Some(why(&e))),
+                Err(e) => send_error.set(Some(e.message)),
             }
         });
     };
@@ -556,7 +547,7 @@ impl Inbox {
                     });
                     Ok("Saved. The sender sees it.")
                 }
-                Err(e) => Err(why(&e)),
+                Err(e) => Err(e.message),
             };
             if self.open.get().as_ref() == Some(&id) {
                 self.said.set(Some(said));
@@ -705,7 +696,7 @@ pub fn inbox_page() -> NodeHandle {
                     }
                 }
                 Err(e) if e.status == 404 => nothing_here.set(true),
-                Err(e) => error.set(Some(why(&e))),
+                Err(e) => error.set(Some(e.message)),
             }
         });
     };

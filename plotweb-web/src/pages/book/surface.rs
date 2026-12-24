@@ -559,16 +559,24 @@ pub(super) const NOT_STORED: &str = "Not saved yet \u{2014} trying again";
 pub(super) const NOT_READ: &str =
     "This device could not open its copy, so this may be an older one. Open it again.";
 
-/// Said where `pane`'s text would be, when the server cannot read it and this device has no
-/// copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
+/// Why `pane` has no text to show ([`crate::unreadable::missing`]). Reactive.
+pub(super) fn missing(pane: PaneState) -> crate::unreadable::Missing {
+    crate::unreadable::missing(match pane.view.get() {
+        BookPane::Editor(id) | BookPane::NoteEditor(id) => Some(id),
+        _ => None,
+    }.as_deref())
+}
+
+/// Said where `pane`'s text would be, when the server cannot read it (or be asked for it)
+/// and this device has no copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
 pub(super) fn render_no_text(__scope: &mut RenderScope, pane: PaneState) -> NodeHandle {
     rsx! {
         div {
             class: "text-unreadable",
             role: "status",
             style: {move || if crate::local_store::no_text(pane.id) { "" } else { "display:none;" }},
-            div { class: "text-unreadable-title", {crate::unreadable::TITLE} }
-            div { {crate::unreadable::EXPLAINED} }
+            div { class: "text-unreadable-title", {move || missing(pane).title.to_string()} }
+            div { {move || missing(pane).explained.to_string()} }
         }
     }
 }

@@ -502,7 +502,7 @@ where
                         "unsupported" => "Unsaved — unsupported content".to_string(),
                         "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                         "not-read" => super::super::surface::NOT_READ.to_string(),
-                        "unreadable" => crate::unreadable::STATUS.to_string(),
+                        "unreadable" => super::super::surface::missing(pane).status.to_string(),
                         _ => "Unsaved".to_string(),
                     }}
                 }

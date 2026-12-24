@@ -96,6 +96,10 @@ pub struct AppStore {
     /// The author signed out but the server could not be reached, so the session there is
     /// still open until it is (`logout`): the sign-in page says so.
     pub logout_unconfirmed: Signal<bool>,
+    /// Whether the account shown is the server's word or this device's (`crate::session`).
+    pub session: Signal<crate::session::Phase>,
+    /// Moves when the server can be reached again after it could not.
+    pub reached: Signal<u32>,
     /// The open book's included sections as the server lists them (`/sections`: nested
     /// ones too, in reading order), without their text: what a book whose project is not
     /// on this device lists beside its chapters (`pages/book/plain_list.rs`).
@@ -177,6 +181,8 @@ impl AppStore {
             no_storage: Signal::new(false),
             signed_elsewhere: Signal::new(false),
             logout_unconfirmed: Signal::new(false),
+            session: Signal::new(Default::default()),
+            reached: Signal::new(0),
             sections: Signal::new(Vec::new()),
             report_draft: Signal::new(ReportDraft::default()),
             word_counts: Signal::new(std::collections::HashMap::new()),

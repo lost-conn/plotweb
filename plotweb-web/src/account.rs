@@ -27,6 +27,10 @@
 //! the previous one: what it had stored before stays, and goes to its owner's books as
 //! after any switch; an edit made in between (only the moment the event takes to arrive) is
 //! not stored, and goes to neither account's book.
+//!
+//! An account opened without the server's word ([`open_unconfirmed`], `crate::session`) is
+//! held by the same rules, but is not recorded: the record says already that it is the
+//! browser's, which is what lets it open.
 
 use std::cell::{Cell, RefCell};
 
@@ -57,20 +61,52 @@ const SHARED_KEY: &str = "plotweb_account";
 pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
     let user_id = user.as_ref().map(|u| u.id.clone());
     signed_in_as(user_id.as_deref(), store);
+    if user.is_none() {
+        crate::session::signed_out(store, None);
+    }
     // Every other tab learns of it before anything is fetched or stored for this account.
     publish(user_id.as_deref());
     if user.is_some() {
-        store.signed_elsewhere.set(false);
-        // Note saves kept in `localStorage` past their age, whoever made them.
-        crate::local_project::sweep_kept_saves();
-        crate::word_goals::sweep();
-        // What this account typed as an earlier page went away.
-        crate::unstored::restore_all();
+        settle_in(store);
         // A sign-in replaced the browser's session: a sign-out still owed for the last
         // one must not be sent now (it would end this one).
         crate::logout::settled_by_sign_in(store);
     }
     store.current_user.set(user);
+}
+
+/// `user` is the browser's account ([`is_browsers`]) and the server cannot be asked: open
+/// what this device holds of it. Nothing is recorded for the other tabs, and a sign-out in
+/// any of them from now on is this tab's too.
+pub(crate) fn open_unconfirmed(store: AppStore, user: plotweb_common::User) {
+    signed_in_as(Some(&user.id), store);
+    SEEN.with(|s| s.set(read_shared().map(|(seq, _)| seq)));
+    settle_in(store);
+    store.current_user.set(Some(user));
+}
+
+/// An account is signed in here now: what waited on this device for one.
+fn settle_in(store: AppStore) {
+    store.signed_elsewhere.set(false);
+    // Note saves kept in `localStorage` past their age, whoever made them.
+    crate::local_project::sweep_kept_saves();
+    crate::word_goals::sweep();
+    // What this account typed as an earlier page went away.
+    crate::unstored::restore_all();
+}
+
+/// What the browser records of its account now: it differs once a tab signs out, or in.
+pub(crate) fn shared() -> Option<(u64, String)> {
+    read_shared()
+}
+
+/// Whether `user_id` is the account the browser was last signed in as, by any tab: not if
+/// that is not recorded. (The desktop app is one window, and has only its own word.)
+pub(crate) fn is_browsers(user_id: &str) -> bool {
+    if cfg!(all(not(test), not(target_arch = "wasm32"))) {
+        return true;
+    }
+    read_shared().is_some_and(|(_, account)| account == user_id)
 }
 
 /// Record `user_id` (`None`: signed out) as the browser's account, moving the counter only
@@ -182,7 +218,8 @@ fn follow_other_tab() {
     }
     let Some(store) = STORE.with(Cell::get) else { return };
     log::info!("account: another tab signed out or in as someone else; dropping what this tab held");
-    LAST.with(|l| *l.borrow_mut() = None);
+    let last = LAST.with(|l| l.borrow_mut().take());
+    crate::session::signed_out(store, last.as_deref());
     forget(store);
     rinch_core::untracked(|| {
         store.current_user.set(None);

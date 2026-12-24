@@ -2,6 +2,7 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 
 use crate::store::{AppStore, Route};
+use crate::session::Phase;
 
 /// The design scales that do not change with the theme.
 ///
@@ -832,6 +833,40 @@ fn not_stored_banner(store: AppStore) -> NodeHandle {
     }
 }
 
+/// Opened from this device, the server not having answered yet (`crate::session`): what the
+/// author writes stays here meanwhile. Gone once it answers.
+#[component]
+fn offline_banner() -> NodeHandle {
+    rsx! {
+        div {
+            id: "opened-offline",
+            role: "status",
+            style: "background: #3F3A5C; color: #F3F0FF; padding: 10px 16px; font-size: 14px;",
+            "PlotWeb can\u{2019}t be reached. This is the copy on this device: you can go on writing, \
+             and it is sent once PlotWeb answers."
+        }
+    }
+}
+
+/// The server answered, after the app was opened without it, that nobody is signed in. The
+/// open work stays; it goes once the author signs in.
+#[component]
+fn session_ended_banner() -> NodeHandle {
+    rsx! {
+        div {
+            id: "session-ended",
+            role: "status",
+            style: "background: #5C3A3A; color: #FFF3F0; padding: 10px 16px; display: flex; align-items: center; gap: 12px; font-size: 14px; flex-wrap: wrap;",
+            span { "You have been signed out. What you write is kept on this device, and sent once you sign in again." }
+            button {
+                style: "background: transparent; color: #FFF3F0; border: 1px solid #FFF3F0; border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 13px;",
+                onclick: move || crate::router::navigate(Route::Login),
+                "Sign in"
+            }
+        }
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -851,6 +886,12 @@ pub fn app_shell() -> NodeHandle {
                 }
                 if store.rescue_open.get().is_some() {
                     {rescue_viewer(__scope, store)}
+                }
+                if store.session.get() == Phase::Offline && store.current_route.get().needs_account() {
+                    {offline_banner(__scope)}
+                }
+                if store.session.get() == Phase::Ended && store.current_route.get().needs_account() {
+                    {session_ended_banner(__scope)}
                 }
                 if store
                     .current_book

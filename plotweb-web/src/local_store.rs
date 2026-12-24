@@ -1549,8 +1549,9 @@ pub enum NotAttached {
     /// The document stored on this device could not be opened (its storage failed): the
     /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
     NotOpened(String),
-    /// The server's copy cannot be read and this device has none (`crate::unreadable`): the
-    /// editor is empty, takes no typing, and is not what the page shows.
+    /// The server's copy cannot be read, or the server not reached, and this device has none
+    /// (`crate::unreadable::missing`): the editor is empty, takes no typing, and is not what
+    /// the page shows.
     Unreadable,
 }
 
@@ -1726,7 +1727,7 @@ pub fn attach_chapter(
 
 /// Attach `handle` on `surface` to chapter body `doc_id` of `book_id` (the document its
 /// node names, already resolved), seeding from `seed_content` if nothing is stored (never
-/// with `None`: the server has the text and cannot read it, `crate::unreadable`).
+/// with `None`: the server cannot read the text, or could not be asked for it).
 ///
 /// Also how the P10a harness attaches its panes (`pages::book::perf_panes`): one surface
 /// each, through exactly this path.
@@ -3454,6 +3455,54 @@ pub async fn remember_model(book_id: &str, project: bool) -> StorageResult<()> {
     if project { backend.put(&key, b"project").await } else { backend.delete(&key).await }
 }
 
+// The server's record of each project opened here, with the account it was given to: what
+// the page needs beside the project's document to open it with no server to ask
+// (`local_book::open_stored`), and only for that account.
+
+const BOOK_PREFIX: &str = "_book/";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RememberedBook {
+    account: String,
+    book: plotweb_common::Book,
+}
+
+/// Remember `book` as the server just gave it to `account`.
+pub(crate) async fn remember_book(account: &str, book: &plotweb_common::Book) -> StorageResult<()> {
+    let backend = backend().await?;
+    let record = RememberedBook { account: account.to_string(), book: book.clone() };
+    let bytes = serde_json::to_vec(&record).map_err(|e| rinch_storage::StorageError::Backend(e.to_string()))?;
+    backend.put(&format!("{BOOK_PREFIX}{}", book.id), &bytes).await
+}
+
+/// `book_id` as the server last gave it to `account`, if this device was told.
+pub(crate) async fn remembered_book(account: &str, book_id: &str) -> StorageResult<Option<plotweb_common::Book>> {
+    let backend = backend().await?;
+    let Some(bytes) = backend.get(&format!("{BOOK_PREFIX}{book_id}")).await? else { return Ok(None) };
+    let record: Option<RememberedBook> = serde_json::from_slice(&bytes).ok();
+    Ok(record.filter(|r| r.account == account).map(|r| r.book))
+}
+
+/// The server says `book_id` is not the account's (any more), or it was deleted here.
+pub(crate) async fn forget_book(book_id: &str) -> StorageResult<()> {
+    let backend = backend().await?;
+    backend.delete(&format!("{WORDS_PREFIX}{book_id}")).await?;
+    backend.delete(&format!("{BOOK_PREFIX}{book_id}")).await
+}
+
+/// Beside a [`remember_book`] record: the word count of each of its texts, by document.
+const WORDS_PREFIX: &str = "_book_words/";
+
+pub(crate) async fn remember_words(book_id: &str, counts: &HashMap<String, u64>) -> StorageResult<()> {
+    let bytes = serde_json::to_vec(counts).map_err(|e| rinch_storage::StorageError::Backend(e.to_string()))?;
+    backend().await?.put(&format!("{WORDS_PREFIX}{book_id}"), &bytes).await
+}
+
+pub(crate) async fn remembered_words(book_id: &str) -> StorageResult<HashMap<String, u64>> {
+    let bytes = backend().await?.get(&format!("{WORDS_PREFIX}{book_id}")).await?;
+    Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
+}
+
 /// Every book this device was last told is project-backed.
 pub async fn project_books() -> StorageResult<Vec<String>> {
     let backend = backend().await?;
@@ -4009,9 +4058,20 @@ async fn attach_body_locked(
     loop {
         // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
         let mut line = store.read_line().await?;
+        let mut absent = false;
         let loaded = match store.load_whole().await? {
             Stored::Whole(doc) => Some(doc),
-            Stored::Absent | Stored::Torn => None,
+            Stored::Absent => {
+                absent = true;
+                None
+            }
+            Stored::Torn => None,
+        };
+        // Its text did not come, and nothing is stored. Made on this device and never
+        // written in, it is empty; any other's text is elsewhere, and is not a blank.
+        let seed_content = match seed_content {
+            None if absent && !server_cannot_read(doc_id) && body_shares_server_history(doc_id).await? => Some(""),
+            seed_content => seed_content,
         };
         if loaded.is_some() && line.is_none() {
             // Stored before lines were: give it one, so what is typed now can be told from
@@ -4107,9 +4167,16 @@ async fn attach_body_locked(
     }
 }
 
-/// The server cannot read this body and this device holds no copy that opens: there is no
-/// text to show, and a document made here would be a blank passing for it. Nothing is stored,
-/// the editor takes no typing, and the page says why ([`NotAttached::Unreadable`]).
+/// Whether the server said it cannot read body `doc_id` of the open project.
+fn server_cannot_read(doc_id: &str) -> bool {
+    crate::local_book::node_of_body(doc_id)
+        .is_some_and(|node| rinch_core::untracked(|| crate::unreadable::is(&node)))
+}
+
+/// The server cannot read this body, or could not be asked for it, and this device holds no
+/// copy that opens: there is no text to show, and a document made here would be a blank
+/// passing for it. Nothing is stored, the editor takes no typing, and the page says why
+/// ([`NotAttached::Unreadable`]).
 fn no_text_to_show(claim: Claim, handle: &EditorHandle) -> Option<Rc<OutboundSink>> {
     if claim.stands() {
         hold_read_only(claim.surface, handle);
@@ -4173,6 +4240,9 @@ pub fn attach_note(
         }
         BodyOpen::NameOnSave(doc) => {
             expect_name(&doc, &book_id, &note_id);
+            // It has no text anywhere yet, whether or not the server could be asked.
+            let unreadable = rinch_core::untracked(|| crate::unreadable::is(&note_id));
+            let seed_content = seed_content.or_else(|| (!unreadable).then(String::new));
             attach_note_body(surface, handle, book_id, doc, seed_content);
         }
         BodyOpen::NoText => {
