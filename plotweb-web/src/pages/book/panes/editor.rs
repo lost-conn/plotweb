@@ -478,15 +478,15 @@ where
                         "saving" => "Saving...".to_string(),
                         // "Saved" has to mean the same thing everywhere. For a
                         // cut-over book sync is how an edit reaches the server,
-                        // so with sync off this save reached this device and
-                        // nothing else — say so.
+                        // so with sync off, or while the server does not take it,
+                        // this save reached this device and nothing else — say so.
                         "saved" if saved_here_only() => {
                             "Saved on this device".to_string()
                         }
                         "saved" => "Saved".to_string(),
                         "error" => "Save failed — retry".to_string(),
                         // Sync is stalled: rinch cannot project this document onto
-                        // the CRDT (a blockquote, a table), and in a cut-over book
+                        // the CRDT (a task list), and in a cut-over book
                         // sync is the only thing that carries the body. Saying
                         // "Saved" here is the lie — the text is in this tab and
                         // nowhere else until the content comes out. See

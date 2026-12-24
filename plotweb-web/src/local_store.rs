@@ -1124,6 +1124,11 @@ pub(crate) fn surface_is_open(surface: SurfaceId) -> bool {
         || SESSIONS.with(|s| s.borrow().get(&surface).is_some_and(|session| session.claim.stands()))
 }
 
+/// The document `surface` is bound to, if any.
+pub(crate) fn doc_on(surface: SurfaceId) -> Option<String> {
+    BOUND.with(|b| b.borrow().get(&surface).map(|bound| bound.doc_id.clone())).filter(|d| !d.is_empty())
+}
+
 /// Whether some surface is bound to `doc_id` (its attach may still be running).
 fn bound_anywhere(doc_id: &str) -> bool {
     !doc_id.is_empty() && BOUND.with(|b| b.borrow().values().any(|d| d.doc_id == doc_id))

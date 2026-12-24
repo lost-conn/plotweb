@@ -1410,10 +1410,12 @@ pub(crate) fn forget_account() {
     AWAITING_STRUCTURE.with(|a| a.borrow_mut().clear());
     DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
     BODY_RETRIES.with(|r| r.borrow_mut().clear());
+    NOT_TAKEN.with(|n| n.borrow_mut().clear());
 }
 
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
 fn park_unauthed(label: &str) {
+    body_answered(label, false);
     ENGINE.with(|eng| {
         if let Some(entry) = eng.borrow_mut().get_mut(label) {
             // An upgrade hold outranks a sign-out: signing in again cannot fix it.
@@ -1478,6 +1480,7 @@ fn unregister(label: &str, status: u16) {
             rinch_core::clear_timeout(timer);
         }
     });
+    body_answered(label, false);
 }
 
 /// What to tell the author when the server stops serving `label` (`status`), if it is a
@@ -1733,6 +1736,8 @@ fn note_local_edit(label: &str) {
         }
         if is_structure_label(label) {
             publish_structure_unsent();
+        } else {
+            publish_bodies_kept();
         }
     }
 }
@@ -1873,6 +1878,44 @@ fn publish_structure_unsent() {
         && store.structure_unsent.get() != labels
     {
         store.structure_unsent.set(labels);
+    }
+}
+
+thread_local! {
+    /// Open bodies whose last exchange failed or was refused.
+    static NOT_TAKEN: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// How an exchange of `label` ended, if it is a body: what [`publish_bodies_kept`] goes by.
+fn body_answered(label: &str, taken: bool) {
+    if !is_body_label(label) {
+        return;
+    }
+    NOT_TAKEN.with(|n| {
+        let mut set = n.borrow_mut();
+        if taken {
+            set.remove(label);
+        } else {
+            set.insert(label.to_string());
+        }
+    });
+    publish_bodies_kept();
+}
+
+/// Mirror which bodies' edits the server would not take, or could not be asked to, into
+/// `AppStore::bodies_kept`: unsent, and the last exchange failed. Not merely unsent, which
+/// every body is for the second or two an edit takes to go. Without this a body the server
+/// answers with an error reads "Saved" for as long as it goes on failing.
+fn publish_bodies_kept() {
+    let mut labels: Vec<String> =
+        NOT_TAKEN.with(|n| n.borrow().iter().filter(|label| has_unsent(label)).cloned().collect());
+    labels.sort();
+    let store = STORE.with(|s| *s.borrow());
+    if let Some(store) = store
+        && rinch_core::untracked(|| store.bodies_kept.get()) != labels
+    {
+        store.bodies_kept.set(labels);
     }
 }
 
@@ -2247,6 +2290,8 @@ fn confirm_sent(label: &str) {
         }
         if is_structure_label(label) {
             publish_structure_unsent();
+        } else {
+            publish_bodies_kept();
         }
     }
 }
@@ -2722,6 +2767,8 @@ fn confirm_delivered(label: &str, seq: u64) -> bool {
     }
     if is_structure_label(label) {
         publish_structure_unsent();
+    } else {
+        publish_bodies_kept();
     }
     true
 }
@@ -3850,6 +3897,7 @@ fn take_server_structure(label: String, reason: String) {
 
 /// End an exchange: reset or advance the backoff, then arm the next attempt.
 fn finish(label: &str, success: bool) {
+    body_answered(label, success);
     if success {
         note_answer(label, None);
     }
@@ -4545,6 +4593,31 @@ mod upgrade_tests {
         PENDING.with(|p| p.borrow_mut().remove("project:pa"));
         publish_structure_unsent();
         assert!(store.structure_unsent.get().is_empty());
+    }
+
+    /// A body the server answers with an error is listed as kept on this device while it
+    /// holds unsent edits, and no longer once an exchange goes through. One merely on its
+    /// way (unsent, nothing failed) is not.
+    #[test]
+    fn a_body_the_server_does_not_take_is_kept_here_until_it_does() {
+        let store = AppStore::new();
+        STORE.with(|s| *s.borrow_mut() = Some(store));
+        ENGINE.with(|e| {
+            let doc = Doc::Body { doc_id: "chapter:nt".into(), book_id: "nt".into() };
+            e.borrow_mut().insert("chapter:nt".into(), Entry::new(doc, Phase::Upgrade));
+        });
+        note_local_edit("chapter:nt");
+        assert!(store.bodies_kept.get().is_empty(), "on its way, nothing has failed");
+        fail("chapter:nt", &BinError { status: 500, message: String::new() });
+        assert_eq!(store.bodies_kept.get(), vec!["chapter:nt".to_string()]);
+        // Nothing unsent any more, though the last answer was an error: nothing is kept.
+        confirm_delivered("chapter:nt", u64::MAX);
+        assert!(store.bodies_kept.get().is_empty());
+        // The next edit while the server still fails is kept here from the start.
+        note_local_edit("chapter:nt");
+        assert_eq!(store.bodies_kept.get(), vec!["chapter:nt".to_string()]);
+        finish("chapter:nt", true);
+        assert!(store.bodies_kept.get().is_empty());
     }
 
     /// P7b review round 3: "Saved on this device" counts only the document the book is

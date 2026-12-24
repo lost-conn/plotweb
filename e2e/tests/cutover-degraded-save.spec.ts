@@ -1,25 +1,29 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Browser, Page } from "@playwright/test";
 import * as fs from "fs";
 import * as path from "path";
-import { addChapter, createBook, openChapter, registerNewUser, typeInEditor } from "./helpers";
+import {
+  addChapter,
+  chapterRow,
+  createBook,
+  openChapter,
+  registerNewUser,
+  serverChapterId,
+  typeInEditor,
+} from "./helpers";
 
 /**
- * What an author sees when a save reaches the server and is not stored.
+ * What an author sees when the server cannot store what they write.
  *
- * Under cutover a syncing client tells the server "my sync engine is carrying this
- * body", and the server withholds the write from git. If the canonical document is one
- * the server cannot read, honouring that leaves both writers standing down and the edit
- * lives only in the browser. In production the response was `200` throughout and the
- * editor said "Saved" for two days.
+ * Sync is the only thing that carries a body to the server. If the canonical document is
+ * one the server can neither read nor replace, every push is answered 500, and the edit
+ * lives only in the browser. In production the editor once said "Saved" for two days over
+ * exactly that.
  *
- * The server now takes the write to git and reports the degradation; this is the half
- * that decides whether anyone finds out.
- *
- * One writer briefly made this unreachable rather than fixed: the client stopped sending
- * body content for a cut-over book at all, so the server had nothing to take to git and
- * the receipt carried no warning — the save landed nowhere, quietly, which is the very
- * thing this file exists to catch. The client now answers a non-durable receipt once,
- * with the content (`save_chapter_body`), which is what puts the alert below back.
+ * It was first told by an alert fed by the REST body save's receipt. The binder (P7d)
+ * removed that save, the alert went with it, and the footer was back to "Saved". What says
+ * it now is what says it for a held or never-synced book: "Saved on this device", for as
+ * long as the server does not take the body (`sync::publish_bodies_kept`), and "Saved" only
+ * once it has.
  */
 
 /** The throwaway state directory the launch script published. */
@@ -33,8 +37,9 @@ function stateDir(): string {
  *
  * The corruption is the production shape (a document in a projection this build cannot
  * open). Dropping write permission on the store afterwards is what makes the test
- * deterministic rather than a race: a syncing client would otherwise notice the
- * unreadable document, adopt it, and repair the very condition under test.
+ * deterministic rather than a race: the server takes an unreadable document as absent, so
+ * the client's next push would otherwise replace it and repair the very condition under
+ * test.
  */
 function breakCanonicalStore(): string {
   const crdt = path.join(stateDir(), "crdt");
@@ -47,61 +52,101 @@ function breakCanonicalStore(): string {
   return crdt;
 }
 
-async function editorSaysSaved(page: Page) {
-  await expect(page.locator(".save-indicator")).toHaveText("Saved", { timeout: 15_000 });
+const saveIndicator = (page: Page) => page.locator(".editor-layout .save-indicator");
+
+interface Broken {
+  page: Page;
+  /** The chapter as the server gives it. */
+  onServer: () => Promise<string>;
+  /** Let the server store again. The body it holds stays unreadable until it is replaced. */
+  mend: () => void;
 }
 
-test("a save the server cannot store is shown to the author, not reported as saved", async ({
-  browser,
-  baseURL,
-}) => {
-  test.setTimeout(120_000);
-
-  // Sync on: that is what makes the client declare `sync_owned`, which is the whole
-  // premise of the bug.
+/**
+ * A chapter whose first paragraph the server has, and whose every later word it cannot
+ * store, the footer having said so.
+ */
+async function writtenAfterTheBreak(
+  browser: Browser,
+  baseURL: string,
+  then: (broken: Broken) => Promise<void>,
+) {
+  // Sync on, said out loud: a device with it off says "on this device" for its own reason.
   const context = await browser.newContext();
   await context.addInitScript(() => {
     window.localStorage.setItem("plotweb_sync", "1");
   });
   const page = await context.newPage();
-  await page.goto(baseURL!);
+  await page.goto(baseURL);
 
   await registerNewUser(page);
-  await createBook(page, "Degraded Save");
+  const bookId = await createBook(page, "Degraded Save");
   await addChapter(page, "One");
   await openChapter(page, "One");
+  const chapterId = await serverChapterId(page, bookId, "One");
+  const onServer = async () => {
+    const reply = await page.request.get(`/api/books/${bookId}/chapters/${chapterId}`);
+    return reply.ok() ? ((await reply.json()).content as string) : `HTTP ${reply.status()}`;
+  };
   await typeInEditor(page, "the first paragraph");
-  await editorSaysSaved(page);
+  await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 15_000 });
+  await expect.poll(onServer, { timeout: 15_000 }).toContain("the first paragraph");
 
   const crdt = breakCanonicalStore();
+  const mend = () => fs.chmodSync(crdt, 0o755);
   try {
-    await typeInEditor(page, " and more written after the break");
-
-    // The point of the change: the author is told, in the editor, that this writing is
-    // not where they think it is. Scoped to the editor pane — the note editor carries
-    // the same alert, so an unscoped match is ambiguous rather than wrong.
-    const editorPane = page.locator(".editor-layout");
-    await expect(editorPane.getByText("Your writing isn't reaching the server")).toBeVisible({
-      timeout: 20_000,
-    });
-    await expect(editorPane.getByText(/syncing is paused for it/)).toBeVisible();
-    await expect(editorPane.getByRole("button", { name: "Retry save" })).toBeVisible();
-
-    // The indicator still reads "Saved", and that is correct rather than a leftover:
-    // git did take this write. "Saved" answers where the words are, the alert answers
-    // what stopped working. Asserted so a change that quietly downgrades a stored save
-    // to an error has to argue with this line.
-    await expect(page.locator(".save-indicator")).toHaveText("Saved");
-
-    // And the writing itself survived: degraded is not the same as lost, so a reload
-    // has to bring the words back.
-    await page.reload();
-    await openChapter(page, "One");
-    await expect(page.locator("#editor-main [data-pm-editor]")).toContainText(
-      "written after the break",
-    );
+    // On from where the caret is (`typeInEditor` presses in the middle of the text first).
+    await page.keyboard.type(" and more written after the break");
+    // The point: the author is told that this writing is not where they think it is.
+    await expect(saveIndicator(page)).toHaveText("Saved on this device", { timeout: 20_000 });
+    await then({ page, onServer, mend });
   } finally {
-    fs.chmodSync(crdt, 0o755);
+    mend();
     await context.close();
   }
+}
+
+test("a body the server cannot store is said to be on this device only, until it is stored", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await writtenAfterTheBreak(browser, baseURL!, async ({ page, onServer, mend }) => {
+    // Not taken back by a later save that reached nothing either.
+    await page.keyboard.type(" and more again");
+    await page.waitForTimeout(6000);
+    await expect(saveIndicator(page)).toHaveText("Saved on this device");
+    expect(await onServer(), "the footer is right: the server has none of it").not.toContain(
+      "written after the break",
+    );
+
+    // The server can store again: the text goes by itself (the engine's backoff), and only
+    // then does the footer say so.
+    mend();
+    await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 60_000 });
+    expect(await onServer()).toContain(
+      "the first paragraph and more written after the break and more again",
+    );
+  });
+});
+
+test("writing the server could not store survives a reload, and reaches it once it can", async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(120_000);
+  await writtenAfterTheBreak(browser, baseURL!, async ({ page, onServer, mend }) => {
+    // The project does not open while the server cannot read one of its bodies (its chapter
+    // list is refused whole), so the words can only be looked for after that. This tab holds
+    // no copy in memory any more: what comes back, comes from the device's store.
+    await page.reload();
+    await expect(page.getByText("This project could not be loaded").first()).toBeVisible();
+    mend();
+    await expect(chapterRow(page, "One")).toBeVisible({ timeout: 60_000 });
+    await openChapter(page, "One");
+    await expect(page.locator("#editor-main [data-pm-editor]")).toContainText(
+      "the first paragraph and more written after the break",
+    );
+    await expect.poll(onServer, { timeout: 30_000 }).toContain("written after the break");
+  });
 });

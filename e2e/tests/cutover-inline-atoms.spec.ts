@@ -5,6 +5,7 @@ import {
   openChapter,
   registerNewUser,
   returnChrome,
+  serverChapterId,
   typeInEditor,
 } from "./helpers";
 
@@ -19,15 +20,16 @@ import {
  * say "Saved" over a document the server had never seen. An author could write for an
  * hour into one browser tab with the indicator agreeing the whole way.
  *
- * Two halves, one spec:
- *
  * - **hard_break** (Shift+Enter) used to be one of those refusals, so in a cut-over
  *   book *nothing* reached the server from the first Shift+Enter onward. rinch PR #838
- *   brought inline atoms into scope; this half proves the whole body now round-trips.
- * - **blockquote** is still out of scope and cannot be brought in from here. This half
- *   proves the remaining failure mode is at least honest — the footer says
- *   "Unsaved — unsupported content" and never "Saved" — and that removing the
- *   offending block resumes normal saving.
+ *   brought inline atoms into scope; the first test proves the whole body round-trips.
+ * - **blockquote** was another, and this file used it as the example of a refusal. It
+ *   entered the scope with rinch 5ff256a (DEPLOY.md, "Collab coordinated upgrades"), so
+ *   it is now held to the same proof: written, sent, read on another device.
+ * - **a task list** is still out of scope. No button makes one, but pasting one does
+ *   (from another editor's checklist). The last test proves that failure is honest: the
+ *   footer says "Unsaved — unsupported content" and never "Saved", and taking the list
+ *   out again resumes normal saving, with what was typed meanwhile sent.
  */
 
 /** A browser context with sync switched on, as `cutover-sync.spec.ts` does. */
@@ -100,62 +102,108 @@ test("a hard break syncs, so the whole chapter survives a reload", async ({
   await expect(brokenParagraph).toContainText(second);
 });
 
-test("a blockquote says it is not saving, and saves again once it is removed", async ({
-  browser,
-  baseURL,
-}) => {
-  // Blockquote is still outside the collab projection's scope, so this edit genuinely
-  // does not reach the server. The bug was never that — it was the footer saying
-  // "Saved" about it.
+/** The chapter's text as the server holds it, which only sync could have carried there. */
+async function onServer(page: Page, bookId: string, chapterId: string): Promise<string> {
+  const reply = await page.request.get(`/api/books/${bookId}/chapters/${chapterId}`);
+  return reply.ok() ? (await reply.json()).content : `HTTP ${reply.status()}`;
+}
+
+test("a quotation syncs, so the server has it and a reload keeps it", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
 
   const page = await openDevice(browser, baseURL!);
   await registerNewUser(page);
-  await createBook(page, "Blockquote Honesty Novel");
+  const bookId = await createBook(page, "Quotation Novel");
   await addChapter(page, "Chapter One");
   await openChapter(page, "Chapter One");
-
+  const chapterId = await serverChapterId(page, bookId, "Chapter One");
   await typeInEditor(page, "A line that is about to become a quotation.");
+  await returnChrome(page);
+  await blockquoteButton(page).click();
+  const quote = page.locator("#editor-main [data-pm-editor] blockquote");
+  await expect(quote).toHaveCount(1);
+  await page.keyboard.press("End");
+  await page.keyboard.type(" And its end.");
+
+  const said = "A line that is about to become a quotation. And its end.";
+  await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 20_000 });
+  // As a quotation, not only its words.
+  await expect
+    .poll(() => onServer(page, bookId, chapterId), { timeout: 20_000 })
+    .toMatch(new RegExp(`blockquote.*${said}`, "s"));
+
+  await page.reload();
+  await openChapter(page, "Chapter One");
+  await expect(quote).toHaveText(said, { timeout: 15_000 });
+});
+
+test("a pasted task list says it is not saving, and saves again once it is removed", async ({
+  browser,
+  baseURL,
+}) => {
+  // A task list is outside the collab projection's scope, so this edit genuinely does not
+  // reach the server. The bug was never that — it was the footer saying "Saved" about it.
+  test.setTimeout(120_000);
+
+  const page = await openDevice(browser, baseURL!);
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Task List Honesty Novel");
+  await addChapter(page, "Chapter One");
+  await openChapter(page, "Chapter One");
+  const chapterId = await serverChapterId(page, bookId, "Chapter One");
+
+  await typeInEditor(page, "A line before the list.");
   // Normal prose still saves normally — this is the baseline the stall has to break
   // away from, so that reaching "Saved" later proves recovery rather than inertia.
   await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 20_000 });
 
-  // Typing collapsed the chrome; the toolbar is `pointer-events: none` until it comes
-  // back, so Playwright would retry the click until the test timed out.
-  await returnChrome(page);
-  await expect(blockquoteButton(page)).toBeVisible();
-  await blockquoteButton(page).click();
-  await expect(page.locator("#editor-main [data-pm-editor] blockquote")).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData(
+      "text/html",
+      '<ul data-type="taskList"><li data-type="taskItem" data-checked="false"><p>Find the map</p></li>' +
+        '<li data-type="taskItem" data-checked="true"><p>Sell the boat</p></li></ul>',
+    );
+    data.setData("text/plain", "Find the map\nSell the boat");
+    document.activeElement!.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+  const list = page.locator('#editor-main [data-pm-editor] [data-pm-type="task_list"]');
+  await expect(list).toHaveCount(1);
 
   // The indicator flips as soon as the edit is refused — not at the end of the 3s
   // autosave debounce.
   await expect(saveIndicator(page)).toHaveText("Unsaved — unsupported content", {
-    timeout: 10_000,
+    timeout: 2_000,
   });
 
-  // And it stays that way well past the debounce. This is the whole point: the REST
-  // round trip *does* complete, durably, having carried no body at all, and that
-  // receipt must not be allowed to write "Saved" over this.
+  // And it stays that way well past the debounce: the save that runs then must not be
+  // allowed to write "Saved" over this.
   const until = Date.now() + 6000;
   while (Date.now() < until) {
     await expect(saveIndicator(page)).toHaveText("Unsaved — unsupported content");
     await page.waitForTimeout(500);
   }
+  expect(await onServer(page, bookId, chapterId), "the footer is right: it was not sent").not.toContain(
+    "Find the map",
+  );
 
-  // Remove the blockquote. rinch's wrap is a real, invertible transaction, so undo
-  // lifts it; more than one step may be on the history stack (the typing coalesces
-  // separately from the wrap), so press until the quote is gone.
-  await page.locator("#editor-main [data-pm-editor] blockquote p").last().click();
-  for (let i = 0; i < 4; i++) {
-    if ((await page.locator("#editor-main [data-pm-editor] blockquote").count()) === 0) {
-      break;
-    }
+  // Take the list out again. A paste is a real, invertible transaction, so undo lifts it.
+  for (let i = 0; i < 4 && (await list.count()) > 0; i++) {
     await page.keyboard.press("Control+z");
     await page.waitForTimeout(300);
   }
-  await expect(page.locator("#editor-main [data-pm-editor] blockquote")).toHaveCount(0);
+  await expect(list).toHaveCount(0);
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" Written after it went.");
 
   // The stall clears on the first edit that projects again, and rinch broadcasts
   // everything that accumulated meanwhile — so the next save is a real one.
   await expect(saveIndicator(page)).toHaveText("Saved", { timeout: 20_000 });
+  await expect
+    .poll(() => onServer(page, bookId, chapterId), { timeout: 20_000 })
+    .toContain("Written after it went.");
+  expect(await onServer(page, bookId, chapterId)).toContain("A line before the list.");
 });

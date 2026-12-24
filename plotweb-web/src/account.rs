@@ -287,6 +287,7 @@ fn forget(store: AppStore) {
         store.rescue_open.set(None);
         store.rescue_text.set(None);
         store.structure_unsent.set(Vec::new());
+        store.bodies_kept.set(Vec::new());
         store.report_draft.set(Default::default());
     });
 }

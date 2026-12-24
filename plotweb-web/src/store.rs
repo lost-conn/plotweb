@@ -69,6 +69,10 @@ pub struct AppStore {
     /// not confirmed yet (phase P, P7b): what a settings save says "Saved on this
     /// device" by while it is offline, until sync confirms it.
     pub structure_unsent: Signal<Vec<String>>,
+    /// Body documents (`chapter:`/`note:`/`node:`) whose edits are on this device only: the
+    /// last attempt to send them failed or was refused. "Saved" says "on this device" for
+    /// them until the server takes them. See `sync::publish_bodies_kept`.
+    pub bodies_kept: Signal<Vec<String>>,
     /// The open book's binder (phase P, P7c): `Some` only for a book whose binder is
     /// switched on (`Book::binder`) and whose project is open here. Built from the
     /// project after every local op and every merged sync round
@@ -152,6 +156,7 @@ impl AppStore {
             editor_columns: Signal::new(false),
             sync_holds: Signal::new(Vec::new()),
             structure_unsent: Signal::new(Vec::new()),
+            bodies_kept: Signal::new(Vec::new()),
             structure_notice: Signal::new(None),
             binder: Signal::new(None),
             opened: Signal::new(None),

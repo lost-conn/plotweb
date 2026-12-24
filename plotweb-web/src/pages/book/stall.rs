@@ -8,7 +8,7 @@
 //! body is how deleted text comes back. That makes the CRDT the single seam every
 //! keystroke must pass through, and it makes any refusal at that seam total.
 //!
-//! rinch's collab projection is staged: some content (a table, a blockquote wrap)
+//! rinch's collab projection is staged: some content (a task list)
 //! cannot be projected onto the CRDT. When it can't, outbound **stalls** — that edit
 //! and every edit after it stays in this tab until the offending content is removed.
 //! Nothing errors: the REST PUT still goes out, still carries no body, still comes
@@ -17,8 +17,9 @@
 //! agrees with them the whole time.
 //!
 //! rinch PR #838 shrank the reachable set — inline atoms (`hard_break` from
-//! Shift+Enter, `image`) now project — but blockquote and tables remain out of
-//! scope, so the failure mode is still reachable. It cannot be made impossible here;
+//! Shift+Enter, `image`) now project, and later blockquote and tables did — but a task
+//! list (which a paste can bring) remains out of scope, so the failure mode is still
+//! reachable. It cannot be made impossible here;
 //! it can be made **honest**. That is all this module does.
 //!
 //! ## Two ways a body stops syncing

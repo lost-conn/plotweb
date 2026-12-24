@@ -17,10 +17,16 @@ use super::state::{BookState, PaneState};
 use super::{flush, panes, scene_card, scene_nav, surface};
 
 /// Whether "Saved" must say "on this device": the book does not sync here, or is held for
-/// an upgrade (the server answered 426), so the edit is in this device's store and goes no
-/// further. "Saved" meaning two different things depending on a flag the author cannot see
+/// an upgrade (the server answered 426), or the server does not take what `pane` shows (its
+/// last exchange failed: offline, or the server cannot store it), so the edit is in this
+/// device's store and goes no further for now. "Saved" meaning two different things
+/// depending on a flag the author cannot see
 /// is how a lost session looks like a finished one.
-pub(super) fn saved_here_only(store: AppStore) -> bool {
+pub(super) fn saved_here_only(store: AppStore, pane: PaneState) -> bool {
+    let kept = store.bodies_kept.get();
+    if !kept.is_empty() && crate::local_store::doc_on(pane.id).is_some_and(|doc| kept.contains(&doc)) {
+        return true;
+    }
     store.current_book.get().is_some_and(|b| {
         (b.cutover && !crate::sync::enabled_for_book(&b.id)) || store.sync_holds.get().iter().any(|h| h.book_id == b.id)
     })
@@ -52,7 +58,7 @@ pub(super) fn scene(__scope: &mut RenderScope, state: BookState, store: AppStore
         pane,
         open_note,
         book_id,
-        move || saved_here_only(store),
+        move || saved_here_only(store, pane),
         back,
         move |new_title: String| surface::title_typed(state, store, pane, new_title),
         move || surface::schedule_scene_save(state, store, pane),
@@ -84,7 +90,7 @@ pub(super) fn note(__scope: &mut RenderScope, state: BookState, store: AppStore,
         store,
         pane,
         book_id,
-        move || saved_here_only(store),
+        move || saved_here_only(store, pane),
         back,
         move || surface::schedule_note_save(state, store, pane),
     )
