@@ -24,7 +24,9 @@
 //!   browser (or the app) only for a sign-in with "Remember me", whose session outlives it
 //!   too. On web any other sign-in's is kept for the tab (`sessionStorage`), so a reload
 //!   opens and a browser started again does not: the page cannot see the session cookie, so
-//!   where it cannot tell it asks for a sign-in. On the desktop the others are not kept.
+//!   where it cannot tell it asks for a sign-in. On the desktop the others are not kept, and
+//!   a remembered one's session cookie is kept with it (`crate::kept_session`), so that the
+//!   next launch is signed in.
 //! - **It is forgotten** by a sign-out as it is asked for, before the server hears of it, and
 //!   by a `401`/`403`. On web it also counts for nothing unless the browser's shared record
 //!   (`crate::account`) names the same account, so no tab opens an account another signed
@@ -191,6 +193,9 @@ fn stop_asking() {
 /// The app starts, for page `requested`: find out who is signed in, and open it.
 pub(crate) fn start(store: AppStore, requested: Route) {
     enter(store, Phase::Checking);
+    // Desktop: under the session of the last launch, if that was to be remembered.
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    crate::kept_session::resume();
     CHECK.with(|c| c.borrow_mut().requested = Some(requested));
     ask(store);
     let no = CHECK.with(|c| c.borrow().no);
@@ -267,7 +272,7 @@ fn answered(store: AppStore, result: Result<User, ApiError>, moved: bool) {
         }
         Next::SignIn { forget } => {
             if forget {
-                kept::forget(None);
+                kept::refused();
             }
             enter(store, Phase::SignedOut);
             let route = match CHECK.with(|c| c.borrow_mut().requested.take()) {
@@ -281,7 +286,7 @@ fn answered(store: AppStore, result: Result<User, ApiError>, moved: bool) {
         Next::End => {
             log::info!("session: signed out on the server; what was typed here stays here");
             stop_asking();
-            kept::forget(None);
+            kept::refused();
             enter(store, Phase::Ended);
         }
         Next::Nothing => {}
@@ -470,6 +475,11 @@ mod kept {
         keep(user, lasting);
     }
 
+    /// The server says nobody is signed in.
+    pub(super) fn refused() {
+        forget(None);
+    }
+
     /// Forget `account`, or whichever is kept.
     pub(super) fn forget(account: Option<&str>) {
         for place in places() {
@@ -504,6 +514,10 @@ mod kept {
         kept_session::refresh(user);
     }
 
+    pub(super) fn refused() {
+        kept_session::refused();
+    }
+
     pub(super) fn forget(account: Option<&str>) {
         if account.is_none_or(|id| kept_session::read().is_some_and(|kept| kept.user.id == id)) {
             kept_session::forget();
@@ -530,6 +544,10 @@ mod kept {
 
     pub(super) fn refresh(user: &User) {
         keep(user, false);
+    }
+
+    pub(super) fn refused() {
+        forget(None);
     }
 
     pub(super) fn forget(account: Option<&str>) {

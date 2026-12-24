@@ -12,7 +12,9 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use rinch_http::{fetch, HttpError, Request, Response};
+#[cfg(target_arch = "wasm32")]
+use rinch_http::fetch;
+use rinch_http::{HttpError, Request, Response};
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -110,7 +112,32 @@ pub fn server_origin() -> String {
 /// server can record the device and gate sync by schema. Every request built in this
 /// module goes through here; requests to anyone else (Google Fonts) must not.
 fn ours(req: Request) -> Request {
-    req.header(plotweb_common::client::CLIENT_HEADER, crate::client_id::header_value())
+    let req = req.header(plotweb_common::client::CLIENT_HEADER, crate::client_id::header_value());
+    // Desktop: the session kept from the last launch, which the cookie jar does not have.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cookie) = crate::kept_session::cookie_to_send() {
+        return req.header("Cookie", cookie);
+    }
+    req
+}
+
+/// Desktop: `rinch_http::fetch`, for a request to our server ([`ours`]). A session cookie its
+/// answer sets goes into the app's cookie jar, and `kept_session` hears of it.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch(req: Request, on_done: impl FnOnce(Result<Response, HttpError>) + 'static) {
+    rinch_http::fetch(req, move |res| {
+        if let Some(set) = res.as_ref().ok().and_then(|r| r.header("set-cookie")) {
+            crate::kept_session::heard(set);
+        }
+        on_done(res)
+    });
+}
+
+/// The session is over, or the author left it: desktop, the app holds it no more. (A
+/// browser's cookie is the server's to remove.)
+pub(crate) fn let_session_go() {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::kept_session::let_go();
 }
 
 /// Turn a raw [`rinch_http`] result into the deserialized `T` or an [`ApiError`].
