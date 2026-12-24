@@ -133,6 +133,10 @@ uuid = { version = "1", features = ["js"] }
 # `clipboard` (arboard: pure Rust, no system library) puts copy and paste in the app and
 # lets `platform::copy_text` write the system clipboard.
 rinch = { git = "https://github.com/lost-conn/rinch", rev = "3e1caf0", features = ["desktop", "collaboration", "clipboard"] }
+# The browser's own HTML parsing rules (Servo's), natively: `src/pages/sanitize.rs` reads
+# stored content as the web build's `innerHTML` does before showing it. Its `web_atoms` is
+# the one rinch-dom already builds.
+html5ever = "0.40"
 # Desktop log file (`src/desktop_log.rs`). Already in the tree via rinch's desktop
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -152,6 +156,8 @@ libc = "0.2"
 # regular dependency now (see above), so only the tempdir helper is test-only.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3"
+# rinch's own fragment parser, to check what the sanitizer hands it (`pages/sanitize.rs`).
+rinch-dom = { git = "https://github.com/lost-conn/rinch", rev = "3e1caf0", default-features = false }
 
 # Icon + version info for the Windows .exe (build.rs). Keyed on the *host*: only
 # a Windows host compiles it, which is where Windows builds are made.

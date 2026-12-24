@@ -13,6 +13,7 @@ pub mod reader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reader_pager;
 pub mod reader_place;
+pub mod sanitize;
 pub mod theme_preview;
 pub mod editor_spike;
 pub mod opfs_spike;

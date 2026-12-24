@@ -223,6 +223,9 @@ const READER_CSS: &str = r#"
     .reader-content .rd-title-page { padding: 0 0 16px; }
 }
 
+/* A code block's long line wraps: unwrapped it would run over the next column. */
+.reader-content pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .reader-content strong { font-weight: 700; }
 .reader-content em { font-style: italic; }
 
