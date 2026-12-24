@@ -2185,6 +2185,7 @@ pub(crate) fn open_stored(book_id: &str, store: AppStore, opened: impl FnOnce(&B
         crate::sync::note_model(&book_id, true);
         store.current_book.set(Some(book.clone()));
         store.word_counts.set(words);
+        count_unsent_bodies(&book_id, store);
         open_project(book_id, project, persister, Vec::new(), page, store);
         opened(&book);
     });
@@ -3241,6 +3242,7 @@ pub(crate) fn fresh_rest_sections(book_id: &str, sections: Vec<Chapter>) {
 /// A second manuscript that turns up later is fetched then ([`all_sections_once`]).
 pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
     store.word_counts.set(Default::default());
+    count_unsent_bodies(book_id, store);
     store.sections.set(Vec::new());
     let bid = book_id.to_string();
     let several = store
@@ -3275,6 +3277,30 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
                     w.entry(doc).or_insert(n);
                 }
             });
+        }
+    });
+}
+
+/// The bodies of `book_id` this device holds unsent edits of: their words as stored here,
+/// which the server's counts do not know of. Only those are read, once per opening (few, and
+/// most often none); an open one is counted by its editor.
+fn count_unsent_bodies(book_id: &str, store: AppStore) {
+    let (bid, page) = (book_id.to_string(), crate::open_page::current());
+    spawn(async move {
+        let unsent = crate::sync::stored_unsent_among(&bid, |label| {
+            !label.starts_with("project:") && !label.starts_with("book:")
+        });
+        for doc in unsent.await.unwrap_or_default() {
+            let Ok(Some(text)) = crate::local_store::stored_body_content(&doc).await else { continue };
+            if !crate::open_page::is_current(page) {
+                return;
+            }
+            let Some(words) = crate::pages::editor_utils::content_word_count(&text) else { continue };
+            if !crate::local_store::body_is_bound(&doc) && store.word_counts.with(|w| w.get(&doc) != Some(&words)) {
+                store.word_counts.update(|w| {
+                    w.insert(doc, words);
+                });
+            }
         }
     });
 }

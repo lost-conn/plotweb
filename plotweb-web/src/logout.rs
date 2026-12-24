@@ -373,12 +373,12 @@ pub(crate) fn check_session(store: AppStore, on_done: impl api::ApiCallback<plot
         return;
     }
     if !pending() {
-        api::get_patiently::<plotweb_common::User>("/api/auth/me", on_done);
+        api::get::<plotweb_common::User>("/api/auth/me", on_done);
         return;
     }
     send(store, move |ended| {
         if ended {
-            api::get_patiently::<plotweb_common::User>("/api/auth/me", on_done);
+            api::get::<plotweb_common::User>("/api/auth/me", on_done);
         } else {
             unheard(store);
             on_done(Err(ApiError { status: 0, message: "signed out on this device".into() }));

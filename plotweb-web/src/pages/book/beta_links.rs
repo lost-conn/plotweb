@@ -356,7 +356,7 @@ fn render_fields(
 // ── The list ─────────────────────────────────────────────────────────────────
 
 /// What manuscript `root`'s top-level parts are called, which is what a limit counts.
-fn unit_of(store: AppStore, root: &str) -> String {
+pub(super) fn unit_of(store: AppStore, root: &str) -> String {
     store.binder.with(|b| binder_model::link_unit(b.as_ref().and_then(|v| v.meta_of(root))))
 }
 

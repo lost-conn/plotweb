@@ -11,6 +11,7 @@ import {
   typeInEditor,
   unsentLabels,
 } from "./helpers";
+import { setLevels } from "./binder-helpers";
 
 /**
  * Getting things out of the app: the export dialog's download (which first sends what this
@@ -220,4 +221,19 @@ test("offline, an export is refused and says why", async ({ page, context }) => 
   await expect(sheet.getByRole("button", { name: "Export 1 chapter" })).toBeVisible();
   expect(downloads).toBe(0);
   await context.setOffline(false);
+});
+
+test("the export sheet calls what it offers by the manuscript's own level", async ({ page }) => {
+  await registerNewUser(page);
+  await createBook(page, "Parted");
+  await addChapter(page, "The first");
+  await setLevels(page, "Parted", "Part › Chapter");
+  await page.locator("#manuscript-view").getByRole("button", { name: "Export" }).click();
+  const sheet = page.locator(".pw-sheet-body:visible");
+  await expect(sheet).toContainText("which parts to include");
+  await expect(sheet.getByText("PARTS", { exact: true })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "Export 1 part" })).toBeVisible();
+  await sheet.getByRole("button", { name: "None" }).click();
+  await sheet.getByRole("button", { name: "Export 0 parts" }).click();
+  await expect(sheet.getByRole("alert")).toHaveText("Select at least one part.");
 });

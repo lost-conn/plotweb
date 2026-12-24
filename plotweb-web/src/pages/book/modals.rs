@@ -573,7 +573,10 @@ where
                 title: "Export Manuscript",
 
                 Text { size: "sm", color: "dimmed",
-                    "Choose a format and which chapters to include, then download your manuscript."
+                    {move || format!(
+                        "Choose a format and which {} to include, then download your manuscript.",
+                        crate::binder_model::plural(&super::export::unit(state, store)),
+                    )}
                 }
                 Space { h: "md" }
 
@@ -605,7 +608,9 @@ where
 
                 Group {
                     justify: "space-between",
-                    Text { size: "xs", weight: "600", color: "dimmed", "CHAPTERS" }
+                    Text { size: "xs", weight: "600", color: "dimmed",
+                        {move || crate::binder_model::plural(&super::export::unit(state, store)).to_uppercase()}
+                    }
                     Group {
                         gap: "xs",
                         Button {
@@ -691,7 +696,7 @@ where
                         {move || if export_loading.get() {
                             "Exporting...".to_string()
                         } else {
-                            crate::binder_model::export_button_label(export_selected.get().len())
+                            crate::binder_model::export_button_label(export_selected.get().len(), &super::export::unit(state, store))
                         }}
                     }
                 }
@@ -729,6 +734,8 @@ pub(super) fn restore_error_text(e: &crate::api::ApiError) -> String {
         e.message.clone()
     } else if e.is_held() {
         e.message.clone()
+    } else if e.is_unsure() {
+        "PlotWeb did not answer in time, so this version may have been restored all the same. Look at the text before trying again.".to_string()
     } else {
         "This version could not be restored. Nothing was changed; try again in a moment.".to_string()
     }

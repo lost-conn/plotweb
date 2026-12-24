@@ -891,11 +891,12 @@ fn exchange_body(label: String, doc: Doc) {
     };
     let doc_id = doc_id.clone();
 
-    let Some(Some(state_vector)) =
-        crate::local_store::with_body_session(&doc_id, |s| s.handle.collab_state_vector())
-    else {
-        finish(&label, true);
-        return;
+    let state_vector = match crate::local_store::with_body_session(&doc_id, |s| s.handle.collab_state_vector()) {
+        Some(Some(state_vector)) => state_vector,
+        // Closed: nothing to exchange here.
+        None => return finish(&label, true),
+        // Open, but it cannot be read just now: nothing was asked, so nothing was taken.
+        Some(None) => return finish(&label, false),
     };
 
     let update_url = format!("{}/update", doc.url());
@@ -961,9 +962,15 @@ fn exchange_body(label: String, doc: Doc) {
                         confirm_sent(&label);
                         finish(&label, true);
                     }
-                    // The diff could not be computed, or the body closed under us: nothing
-                    // was confirmed, so whatever is unsent stays counted.
-                    _ => finish(&label, true),
+                    // The body closed under us: nothing was confirmed, so whatever is unsent
+                    // stays counted, and goes as a closed body's does.
+                    None => finish(&label, true),
+                    // What the server lacks could not be worked out: nothing went, so the
+                    // footer must not say "Saved", and it is tried again.
+                    Some(None) => {
+                        log::warn!("sync {label}: what the server lacks could not be worked out");
+                        finish(&label, false);
+                    }
                 }
             }
             // The server can see, from the documents themselves, that ours descends from

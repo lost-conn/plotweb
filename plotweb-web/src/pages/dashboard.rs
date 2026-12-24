@@ -542,7 +542,7 @@ pub fn dashboard_page() -> NodeHandle {
                     store.books.update(|books| books.insert(0, book));
                 }
                 Err(e) if failed.is_alive() => {
-                    failed.set(Some(format!("\u{201c}{named}\u{201d} was not created. {}", e.message)));
+                    failed.set(Some(e.after(&format!("\u{201c}{named}\u{201d} was not created."))));
                 }
                 Err(_) => {}
             }
@@ -584,7 +584,7 @@ pub fn dashboard_page() -> NodeHandle {
                     store.books.update(|books| books.retain(|b| b.id != id));
                 }
                 Err(e) if failed.is_alive() => {
-                    failed.set(Some(format!("\u{201c}{title}\u{201d} was not deleted. {}", e.message)));
+                    failed.set(Some(e.after(&format!("\u{201c}{title}\u{201d} was not deleted."))));
                 }
                 Err(_) => {}
             }

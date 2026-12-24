@@ -1503,9 +1503,10 @@ pub fn export_docs(tree: &Tree, root: &str, chosen: Option<&[String]>) -> BTreeS
         .collect()
 }
 
-/// The export sheet's button.
-pub fn export_button_label(chosen: usize) -> String {
-    format!("Export {chosen} chapter{}", if chosen == 1 { "" } else { "s" })
+/// The export sheet's button, `unit` being what it offers ([`link_unit`]: the open
+/// manuscript's top-level sections).
+pub fn export_button_label(chosen: usize, unit: &str) -> String {
+    format!("Export {chosen} {}", if chosen == 1 { unit.to_string() } else { plural(unit) })
 }
 
 #[cfg(test)]
@@ -1602,9 +1603,12 @@ mod tests {
         plotweb_crdt::project::binder::set_excluded(&mut p, "c2", true).unwrap();
         assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c3"], "an excluded one is not printed");
 
-        assert_eq!(export_button_label(0), "Export 0 chapters");
-        assert_eq!(export_button_label(1), "Export 1 chapter");
-        assert_eq!(export_button_label(2), "Export 2 chapters");
+        assert_eq!(export_button_label(0, "chapter"), "Export 0 chapters");
+        assert_eq!(export_button_label(1, "chapter"), "Export 1 chapter");
+        assert_eq!(export_button_label(2, "chapter"), "Export 2 chapters");
+        let parts = ManuscriptMeta { levels: vec!["Part".into(), "Chapter".into()], ..Default::default() };
+        assert_eq!(export_button_label(1, &link_unit(Some(&parts))), "Export 1 part");
+        assert_eq!(export_button_label(3, &link_unit(Some(&parts))), "Export 3 parts");
         let one = ["\u{201c}One\u{201d}".to_string()];
         assert!(stuck_message(SendFor::Export, &one, false).starts_with("Nothing was exported: "));
         assert!(stuck_message(SendFor::Export, &one, true).ends_with("Sign in again to send them, then export."));

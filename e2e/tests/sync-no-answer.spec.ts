@@ -1,5 +1,5 @@
 import { test, expect, Page } from "@playwright/test";
-import { createBook, importChapters, openChapter, registerNewUser, uniqueUser, unsentLabels } from "./helpers";
+import { chapterCount, createBook, importChapters, openChapter, registerNewUser, uniqueUser, unsentLabels } from "./helpers";
 import { FLIPS, GIT } from "./switches";
 
 /**
@@ -79,6 +79,49 @@ test("an update the server took without saying so stays unsent, and is not doubl
   await expect.poll(() => onServer(page, id, chapter, "Taken in silence. And more."), { timeout: 20_000 }).toBe(1);
   await expect(page.locator(CHAPTER)).toHaveText("Before. Taken in silence. And more.");
   await expect.poll(() => unsentLabels(page)).toEqual([]);
+});
+
+test("an answer nothing can be worked out from is no \"Saved\"", async ({ page }) => {
+  test.setTimeout(90_000);
+  const { id, chapter } = await openInStep(page);
+  let asked = 0;
+  // Well framed: no changes for this device, and a state vector that is none.
+  await page.route(new RegExp(`/sync/chapter:${chapter}$`), (route) => {
+    asked += 1;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/octet-stream",
+      body: Buffer.from([0, 0, 0, 0, 0xff, 0xff, 0xff]),
+    });
+  });
+  await type(page, " Out of nothing.");
+  await expect.poll(() => asked, { timeout: 15_000 }).toBeGreaterThan(0);
+  await expect(saved(page)).toHaveText("Saved on this device", { timeout: 15_000 });
+  await expect.poll(() => asked, { message: "tried again", timeout: 30_000 }).toBeGreaterThan(1);
+  await expect(saved(page)).toHaveText("Saved on this device");
+  expect(asked, "and not at once").toBeLessThan(6);
+  expect(await unsentLabels(page)).toContain(`chapter:${chapter}`);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await expect(saved(page)).toHaveText("Saved", { timeout: 60_000 });
+  expect(await onServer(page, id, chapter, "Out of nothing.")).toBe(1);
+});
+
+test("a change that is never answered is not said to have failed", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("plotweb_sync_wait_ms", "1500"));
+  await registerNewUser(page, uniqueUser("unsure"));
+  let asked = 0;
+  await page.route(/\/api\/books$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    asked += 1;
+    await route.fetch();
+  });
+  await page.getByRole("button", { name: "New project" }).or(page.locator(".bk-new")).first().click();
+  await page.locator("input[placeholder='Project title']").fill("Heard or not");
+  await page.locator(".rinch-modal__body:visible").getByRole("button", { name: "Create" }).click();
+  await expect(page.getByText("may have been done all the same")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("was not created")).toHaveCount(0);
+  await page.waitForTimeout(4000);
+  expect(asked, "never asked again by itself").toBe(1);
 });
 
 test("a closed chapter whose delivery is never answered is delivered all the same", async ({ page }) => {
@@ -165,7 +208,7 @@ test("a chapter refused with nothing unsent counts what is typed after", async (
 
 test("the word count is of the text shown, not of the server's", async ({ page }) => {
   test.setTimeout(90_000);
-  await openInStep(page);
+  const { id } = await openInStep(page);
   const words = page.locator(".editor-layout .editor-word-count");
   await expect(words).toHaveText("1 word");
   await page.route(/\/sync\//, (route) => route.abort());
@@ -176,4 +219,7 @@ test("the word count is of the text shown, not of the server's", async ({ page }
   await expect(page.locator(CHAPTER)).toHaveText("Before. Typed offline.");
   await expect(words).toHaveText("3 words");
   await expect(page.locator(".sc-chip.words").first()).toContainText("3");
+  // Not opened since, it is counted from what this device holds of it.
+  await page.goto(`/project/${id}`);
+  await expect(chapterCount(page, "One")).toHaveText("3", { timeout: 15_000 });
 });

@@ -16,7 +16,12 @@ use super::send_first::{Refusal, SendFirst};
 use super::state::BookState;
 
 const OFFLINE: &str = "Exporting needs a connection. Try again when you are back online.";
-const NONE_CHOSEN: &str = "Select at least one chapter.";
+
+/// What the sheet offers, by the name the open manuscript gives its top level.
+pub(super) fn unit(state: BookState, store: AppStore) -> String {
+    let root = super::open_ms::current(state, store).unwrap_or_default();
+    super::beta_links::unit_of(store, &root)
+}
 
 pub(super) fn start(state: BookState, store: AppStore) {
     // One file at a time.
@@ -32,7 +37,7 @@ pub(super) fn start(state: BookState, store: AppStore) {
     let offered = crate::local_book::export_choices(&bid, &store.chapters.get(), root.as_deref());
     let chosen: Vec<String> = offered.iter().filter(|c| sel.contains(&c.id)).map(|c| c.id.clone()).collect();
     if chosen.is_empty() {
-        state.export_error.set(Some(NONE_CHOSEN.to_string()));
+        state.export_error.set(Some(format!("Select at least one {}.", unit(state, store))));
         return;
     }
     // Named only when the project has several (P9c, §5.3).

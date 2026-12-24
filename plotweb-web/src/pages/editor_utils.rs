@@ -159,6 +159,11 @@ pub fn editor_word_count(handle: &EditorHandle) -> u64 {
     }
 }
 
+/// The words of a body as it is stored and sent: the `DocNode` JSON the editor saves.
+pub fn content_word_count(content: &str) -> Option<u64> {
+    serde_json::from_str::<DocNode>(content).ok().map(|doc| count_docnode_words(&doc))
+}
+
 fn count_docnode_words(node: &DocNode) -> u64 {
     let mut count = node
         .text
