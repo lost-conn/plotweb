@@ -2712,9 +2712,11 @@ Each fault below was made to fail first in the browser, on the reviewed build
    (`pointercancel`: a swipe, a system gesture) or lets go off the stop with no move first
    left the long press running, and the stop closed under nobody's finger. On the web the
    window hears every release and cancel, once per thread for whichever page is open
-   (`hear_stop_releases`, beside `hear_drag_ends`). The desktop hears a mouse's release or
-   leave on the stop; a cancelled touch on a desktop touch screen is not reported to an
-   element by rinch, so there the long press can still run out (no touch screen to try).
+   (`hear_stop_releases`, beside `hear_drag_ends`). On the
+   desktop the press holds the pointer (a rinch `Drag`, `hold_stop`), so its release is
+   heard anywhere, and so is a press taken away with none. That the system cancelled a
+   *touch* is told to it only by a rinch that sends `PointerCancel` for one; before that
+   the long press can still run out (no touch screen to try).
 3. **A long press on another stop goes back** to the pane that was in front as the press
    began, with the keyboard where there is one: a mouse's click selects the stop at the
    press, and its neighbour used to be what was left in front. The stop in front, held,

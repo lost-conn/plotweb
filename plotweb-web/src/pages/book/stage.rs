@@ -2543,6 +2543,8 @@ fn press_stop(state: BookState, store: AppStore, id: PaneId) {
     let n = state.stop_press.get().map_or(1, |(_, _, n)| n.wrapping_add(1));
     state.stop_pressed_long.set(None);
     state.stop_press.set(Some((id, (at.mouse_x, at.mouse_y), n)));
+    #[cfg(not(target_arch = "wasm32"))]
+    hold_stop(state, (at.mouse_x, at.mouse_y));
     rinch_core::reactive::unowned(|| {
         rinch_core::set_timeout(LONG_PRESS_MS, move || {
             if !state.live() || state.stop_press.get().is_none_or(|(p, _, m)| p != id || m != n) {
@@ -2583,6 +2585,27 @@ fn stop_released(state: BookState) {
                 })
             });
         }
+    });
+}
+
+/// Desktop: the press on a stop holds the pointer, so that its end is heard wherever it
+/// comes and however: let go, moved away, or taken away with no release (the window lost
+/// the keyboard, the system took the touch over). The stop's own handlers hear only what
+/// happens over it, and never a press taken away.
+///
+/// As the page: a press that closes its stop outlives it.
+#[cfg(not(target_arch = "wasm32"))]
+fn hold_stop(state: BookState, (x, y): (f32, f32)) {
+    state.owner.run(|| {
+        Drag::absolute()
+            .on_move(move |to_x, to_y| {
+                if (to_x - x).abs() > LONG_PRESS_SLOP_PX || (to_y - y).abs() > LONG_PRESS_SLOP_PX {
+                    state.stop_press.set_if_changed(None);
+                }
+            })
+            .on_end(move |_, _| stop_released(state))
+            .on_cancel(move |_, _| stop_released(state))
+            .start();
     });
 }
 
@@ -3052,5 +3075,33 @@ mod tests {
         // The stop in front itself: its neighbour, as with any close.
         close_pressed(state, store, ids[0], ids[0]);
         assert_eq!(state.layout.with(|l| (l.pane_count(), l.focus)), (1, ids[1]));
+    }
+
+    #[test]
+    fn a_press_on_a_stop_ends_wherever_and_however_it_is_let_go() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        state.workspace_px.set(390.0);
+        let id = state.layout.with(|l| l.panes().next().unwrap().id);
+        let held = || state.stop_press.get().is_some();
+        let press = || {
+            press_stop(state, store, id);
+            assert!(held());
+        };
+        let at = rinch_core::events::get_click_context();
+        // Taken away with no release: a cancelled touch, the window losing the keyboard.
+        press();
+        Drag::cancel();
+        assert!(!held(), "cancelled");
+        // Let go over something else, which the stop itself does not hear.
+        press();
+        rinch_core::finish_drag(at.mouse_x, at.mouse_y);
+        assert!(!held(), "let go");
+        // Moved: a little is still a press, more is not.
+        press();
+        rinch_core::update_drag(at.mouse_x + 4.0, at.mouse_y);
+        assert!(held());
+        rinch_core::update_drag(at.mouse_x + 40.0, at.mouse_y);
+        assert!(!held(), "moved away");
+        Drag::cancel();
     }
 }
