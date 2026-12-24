@@ -619,16 +619,21 @@ pub async fn write_frozen(
     Ok(marker)
 }
 
-/// Drop a link's frozen copy (unpinned or deleted). Best-effort: a leftover copy is
-/// only unreachable bytes.
-pub async fn delete_frozen(state: &AppState, link_id: &str) {
+/// Drop a link's frozen copy, if it has one.
+pub(crate) async fn drop_frozen(state: &AppState, link_id: &str) -> Result<(), String> {
     let crdt_dir = state.crdt_dir.clone();
     let key = frozen_key(link_id);
-    let id = link_id.to_string();
-    match tokio::task::spawn_blocking(move || crate::sync::store_delete(&crdt_dir, &key)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("[beta] {id}: could not drop the frozen copy: {e}"),
-        Err(e) => eprintln!("[beta] {id}: could not drop the frozen copy: {e}"),
+    tokio::task::spawn_blocking(move || crate::sync::store_delete(&crdt_dir, &key))
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// [`drop_frozen`] for a link that no longer reads it (unpinned, or never made).
+/// Best-effort: a leftover copy is only unreachable bytes.
+pub async fn delete_frozen(state: &AppState, link_id: &str) {
+    if let Err(e) = drop_frozen(state, link_id).await {
+        eprintln!("[beta] {link_id}: could not drop the frozen copy: {e}");
     }
 }
 
@@ -809,8 +814,10 @@ pub async fn convert_git_pins(state: &AppState) -> ConvertSummary {
     summary
 }
 
-/// The boot hook: convert pre-F4 pins in the background and log the result.
+/// The boot hook, in the background: finish the link deletions an earlier run began, then
+/// convert pre-F4 pins and log the result.
 pub async fn run_boot(state: AppState) {
+    crate::beta_delete::finish(&state).await;
     let s = convert_git_pins(&state).await;
     println!(
         "[beta] {} pinned link(s): {} frozen now, {} already frozen, {} failed",

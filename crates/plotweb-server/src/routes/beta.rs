@@ -10,7 +10,7 @@ use tower_sessions::Session;
 
 use crate::auth::AuthSession;
 use crate::rhype::{quote, Fields};
-use crate::routes::{delete_link_cascade, verify_book_ownership};
+use crate::routes::verify_book_ownership;
 use crate::ws::WsMessage;
 use crate::AppState;
 
@@ -31,9 +31,9 @@ fn rewrite_cover_for_beta(cover: Option<String>, token: &str) -> Option<String> 
 }
 
 /// Resolve an optional username to its user UUID. Returns `Ok(None)` for an
-/// absent/blank username, `Ok(Some(uuid))` when found, `Err(())` when a
-/// non-blank username doesn't match a user.
-async fn resolve_username(state: &AppState, username: Option<&str>) -> Result<Option<String>, ()> {
+/// absent/blank username, `Ok(Some(uuid))` when found, else the refusal: 400 when a
+/// non-blank username matches no user, 500 when that could not be looked up.
+async fn resolve_username(state: &AppState, username: Option<&str>) -> Result<Option<String>, LinkReply> {
     let Some(name) = username else { return Ok(None) };
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -44,8 +44,12 @@ async fn resolve_username(state: &AppState, username: Option<&str>) -> Result<Op
         .find_one(format!("User.filter(.username == {}).limit(1)", quote(trimmed)))
         .await
     {
-        Ok(Some(u)) => Ok(u.string("uuid").map(Some).unwrap_or(None)),
-        _ => Err(()),
+        Ok(Some(u)) => Ok(u.string("uuid")),
+        Ok(None) => Err(refused(StatusCode::BAD_REQUEST, "user not found")),
+        Err(e) => {
+            eprintln!("[beta] a username could not be looked up: {e}");
+            Err(refused(StatusCode::INTERNAL_SERVER_ERROR, "could not look up this username"))
+        }
     }
 }
 
@@ -168,7 +172,7 @@ pub async fn create_link(
     // Everything that can refuse is asked before a copy is frozen.
     let resolved_user_id = match resolve_username(&state, req.username.as_deref()).await {
         Ok(uid) => uid,
-        Err(()) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "user not found" }))),
+        Err(refusal) => return refusal,
     };
     let resolved_username = if resolved_user_id.is_some() {
         req.username.as_ref().map(|u| u.trim().to_string())
@@ -288,6 +292,9 @@ pub async fn update_link(
         Ok(req) => req,
         Err(e) => return refused(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string()),
     };
+    if req.reader_name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+        return refused(StatusCode::BAD_REQUEST, "reader_name is required");
+    }
     // In a task of its own: a client that hangs up never stops a change halfway between
     // the link's row and its frozen copy.
     tokio::spawn(apply_update(state, book_id, link_id, req))
@@ -383,7 +390,7 @@ async fn apply_row_update(
     if let Some(ref username_opt) = req.username {
         let resolved_user_id = match resolve_username(state, username_opt.as_deref()).await {
             Ok(uid) => uid,
-            Err(()) => return refused(StatusCode::BAD_REQUEST, "user not found"),
+            Err(refusal) => return refusal,
         };
         fields = match resolved_user_id {
             Some(uid) => fields.str("user_id", &uid),
@@ -494,22 +501,11 @@ pub async fn delete_link(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
 
-    let _writes = crate::beta_frozen::LINK_WRITES.lock().await;
-    // Only delete a link that actually belongs to this book (the old query
-    // scoped the DELETE by id AND book_id).
-    let deleted = match state
-        .rhype
-        .exists(format!(
-            "BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)",
-            quote(&link_id),
-            quote(&book_id)
-        ))
+    // In a task of its own, as an update: a client that hangs up leaves nothing half done.
+    let link = link_id.clone();
+    let deleted = tokio::spawn(async move { crate::beta_delete::delete_link(&state, &book_id, &link).await })
         .await
-    {
-        Ok(true) => delete_link_cascade(&state, &link_id).await,
-        Ok(false) => Ok(()),
-        Err(e) => Err(e),
-    };
+        .unwrap_or_else(|e| Err(e.to_string()));
     if let Err(e) = deleted {
         eprintln!("[beta] link {link_id}: could not be deleted: {e}");
         return (
