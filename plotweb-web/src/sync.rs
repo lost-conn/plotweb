@@ -135,15 +135,15 @@ impl Doc {
         match self {
             Doc::User(id) => crate::local_user::with_user_doc(id, |d| {
                 let before = d.get_heads();
-                d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
+                receive_reply(d, state, message).is_ok() && d.get_heads() != before
             }),
             Doc::Book(id) => crate::local_book::with_book_doc(id, |d| {
                 let before = d.get_heads();
-                d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
+                receive_reply(d, state, message).is_ok() && d.get_heads() != before
             }),
             Doc::Project(id) => crate::local_book::with_project_doc(id, |d| {
                 let before = d.get_heads();
-                d.sync().receive_sync_message(state, message).is_ok() && d.get_heads() != before
+                receive_reply(d, state, message).is_ok() && d.get_heads() != before
             }),
             // Integrating through the *attached session* is what keeps the editor and
             // the CRDT in step: it rebuilds the model from the converged document and
@@ -3421,6 +3421,26 @@ fn courier_unreadable(book_id: &str) {
     }
 }
 
+/// Merge the server's `message` into `doc`.
+///
+/// What it asks for it does not have, whatever `state` says was sent. The protocol's filter
+/// of "what I hold" is wrong about one change in a hundred: a change is then left out, those
+/// made on top of it are sent without it, and the server, which cannot apply them and keeps
+/// nothing between requests, forgets them. It is given the missing one next, but the rest
+/// counted as sent, so the exchange went round empty until it was given up on. All of what
+/// was sent is forgotten, not only what is asked for: it asks for the last of a chain, and
+/// the whole chain is gone.
+fn receive_reply(
+    doc: &mut automerge::AutoCommit,
+    state: &mut SyncState,
+    message: SyncMessage,
+) -> Result<(), automerge::AutomergeError> {
+    if message.need.iter().any(|hash| state.sent_hashes.contains(hash)) {
+        state.sent_hashes.clear();
+    }
+    doc.sync().receive_sync_message(state, message)
+}
+
 /// A closed book's project on its way to the server: an in-memory copy of the stored
 /// document and this exchange's protocol state. Never persisted.
 struct Parcel {
@@ -3449,11 +3469,7 @@ impl Parcel {
     /// Merge a reply into this copy only.
     fn receive(&mut self, reply: &[u8]) -> Result<(), String> {
         let message = SyncMessage::decode(reply).map_err(|e| e.to_string())?;
-        self.project
-            .doc_mut()
-            .sync()
-            .receive_sync_message(&mut self.state, message)
-            .map_err(|e| e.to_string())
+        receive_reply(self.project.doc_mut(), &mut self.state, message).map_err(|e| e.to_string())
     }
 
     /// Whether this copy, all of which the server now holds, has every change `stored`
@@ -5584,6 +5600,44 @@ mod courier_tests {
         native::apply(&mut stored, |p| native::add_chapter(p, "late", "Made since")).unwrap();
         assert!(!parcel.covers(&stored));
         assert!(parcel.receive(b"not a message").is_err());
+    }
+
+    /// The filter is wrong about a change now and then ([`receive_reply`]). Projects are made
+    /// until one is, and everything still arrives, in the one exchange.
+    #[test]
+    fn a_change_the_filter_wrongly_counts_as_held_does_not_lose_those_made_on_it() {
+        use plotweb_crdt::project::native;
+        let base = sample().save();
+        let mut dropped = 0;
+        for _ in 0..20_000 {
+            let mut held = base.clone();
+            let mut ours = Project::load(&base).unwrap();
+            for id in ["c2", "c3", "c4"] {
+                native::apply(&mut ours, |p| native::add_chapter(p, id, id)).unwrap();
+            }
+            let mut parcel = Parcel::new(ours);
+            let mut rounds = 0;
+            while let Some(message) = parcel.generate() {
+                // As the server: from its store each time, stored only if something applied.
+                let mut server = Project::load(&held).unwrap();
+                let before = server.doc_mut().get_heads();
+                let reply = serve(&mut server, &message);
+                if server.doc_mut().get_heads() != before {
+                    held = server.save();
+                } else if !server.doc_mut().get_missing_deps(&[]).is_empty() {
+                    dropped += 1;
+                }
+                parcel.receive(&reply).unwrap();
+                rounds += 1;
+                assert!(rounds < MAX_ROUNDS, "settles");
+            }
+            let server = Project::load(&held).unwrap();
+            assert_eq!(titles(&server), ["One", "c2", "c3", "c4"]);
+            if dropped == 3 {
+                return;
+            }
+        }
+        panic!("the filter was never wrong");
     }
 
     // ── Two tabs, one store ─────────────────────────────────────────────────
