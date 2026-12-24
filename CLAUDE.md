@@ -213,6 +213,11 @@ figures, the server never looks, and a link already made never changes.
 toolbar's scroll clips) beside a chordless `aria-label`, and shows a chord only where the keymap has
 one: rinch's binds bold, italic, underline, undo and redo, none for headings, lists or alignment.
 
+**A tap that opens something is spent by it** (web; `pages/book/tap_through.rs`): the row or card is gone as the
+finger lifts, so the second tap of a double tap, and the mouse press browsers make up after a tap, would land on the text
+that took its place and raise the soft keyboard. `stage::place` and `surface::move_view` say something opened
+(`tap_through::opened`); for 400 ms after that tap, touches and made-up mouse events within 32px of it reach nobody.
+
 **Two columns** — the reader shows a **spread** (two pages of text side by side, turned two at a
 time) wherever its viewport has room for two whole pages (`reader_place::spread_width`, the one rule),
 else its single column. A *screen* is one column of the same width either way, so a stored place

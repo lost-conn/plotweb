@@ -283,6 +283,10 @@ pub(super) enum Move {
 
 /// [`set_view`], saying why.
 pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: BookPane, why: Move) -> Opened {
+    // Whatever was tapped for this is spent, before what it opens is under the finger.
+    if why != Move::Quiet {
+        super::tap_through::opened();
+    }
     // As `pane` has it: the manuscript, and the manuscript of a tool, are the pane's own.
     let state = state.at(pane);
     let view = model_view(state, store, &to);

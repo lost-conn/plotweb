@@ -509,6 +509,9 @@ fn new_pane(state: BookState, store: AppStore, from: PaneId, below: bool) -> Opt
 /// Nothing but the focus (and a new, empty pane) changes here: the opener goes through
 /// [`surface::set_view`], which writes the pane out first.
 pub(super) fn place(state: BookState, store: AppStore, view: &View, how: How) -> Option<PaneState> {
+    // Here as well as in `surface::move_view`: a view shown already changes nothing there,
+    // but its row's sheet still goes away from under the finger.
+    super::tap_through::opened();
     let here = state.here();
     if !state.split {
         return Some(here);

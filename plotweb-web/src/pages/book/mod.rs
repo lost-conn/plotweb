@@ -56,6 +56,7 @@ mod stage;
 mod stall;
 mod state;
 mod surface;
+mod tap_through;
 mod time_entry;
 mod views;
 mod ribbon;
@@ -682,6 +683,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("keydown", keydown.as_ref().unchecked_ref()).ok();
         keydown.forget();
+
+        // Before anything else hears a press: a tap is spent by what it opened.
+        tap_through::watch(state);
 
         // Before `composing` hears the press: what it writes narrows the sigil menu.
         let menu_press = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
