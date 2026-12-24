@@ -96,8 +96,8 @@ pub fn cutover_body(
             return CutoverRead::Git;
         }
     }
-    let bytes = match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
-        Ok(Some(bytes)) => bytes,
+    let bytes = match crate::sync::canonical_body(&state.crdt_dir, doc_id) {
+        Ok(Some((bytes, _))) => bytes,
         Ok(None) => {
             eprintln!("[cutover] {doc_id}: no canonical copy, serving git");
             return CutoverRead::Git;
@@ -217,6 +217,46 @@ pub enum BodyRead {
     Unreadable(String),
 }
 
+/// What a list does with a body that cannot be read ([`BodyRead::Unreadable`]).
+///
+/// Refusing is the default, and what everything that hands the book on does (export, beta
+/// readers, the preview, the agent's tools, version history): a book with a hole in it must
+/// not pass for the book. Only a list whose reader said it can show such a body
+/// (`?unreadable=mark`, the author's own client) is served with it marked.
+pub struct OnUnreadable {
+    mark: bool,
+    /// The nodes marked so far.
+    pub marked: std::collections::BTreeSet<String>,
+}
+
+impl OnUnreadable {
+    /// The whole read fails.
+    pub fn refuse() -> OnUnreadable {
+        OnUnreadable { mark: false, marked: Default::default() }
+    }
+
+    /// As the request asks: `mark`, and nothing else, marks.
+    pub fn param(value: Option<&str>) -> OnUnreadable {
+        OnUnreadable { mark: value == Some("mark"), ..OnUnreadable::refuse() }
+    }
+
+    /// Node `id`'s body cannot be read (`why`): noted, or the read fails.
+    pub fn met(&mut self, id: &str, why: String) -> Result<(), String> {
+        if !self.mark {
+            return Err(why);
+        }
+        self.marked.insert(id.to_string());
+        Ok(())
+    }
+}
+
+/// `?unreadable=` on the author's lists ([`OnUnreadable`]).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct UnreadableQuery {
+    #[serde(default)]
+    pub unreadable: Option<String>,
+}
+
 /// A body document's content from the canonical store, distinguishing "none" from
 /// "there is one and it cannot be read".
 pub fn read_canonical_body(state: &AppState, book_id: &str, doc_id: &str) -> BodyRead {
@@ -235,8 +275,8 @@ pub fn read_canonical_body(state: &AppState, book_id: &str, doc_id: &str) -> Bod
             return BodyRead::Unreadable(format!("{doc_id}: its owner cannot be read: {e}"));
         }
     }
-    match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
-        Ok(Some(bytes)) => match plotweb_crdt::materialize_body(&bytes) {
+    match crate::sync::canonical_body(&state.crdt_dir, doc_id) {
+        Ok(Some((bytes, _))) => match plotweb_crdt::materialize_body(&bytes) {
             Ok(content) => BodyRead::Content(content),
             Err(e) => {
                 eprintln!("[cutover] {doc_id}: canonical copy unreadable: {e}");
@@ -319,20 +359,12 @@ pub fn canonical_times(
 /// canonical structure, body, count and timestamps from the canonical store, each
 /// falling back to git's copy (`git`, when git has this chapter at all). `Err` when the
 /// body's canonical copy is unreadable and there is nothing to serve instead.
-pub fn canonical_chapter(
-    state: &AppState,
-    book_id: &str,
-    position: usize,
-    id: &str,
-    title: &str,
-    git: Option<plotweb_git::ChapterData>,
-) -> Result<plotweb_common::Chapter, String> {
-    canonical_chapter_from(state, book_id, position, id, title, git, &format!("chapter:{id}"))
-}
-
-/// [`canonical_chapter`] with its body read from `doc_id`: for a project-backed book the
-/// body its node names (phase P, P7a, [`body_names`]), which for a top-level node that is
-/// not a migrated chapter is not `chapter:{id}`.
+///
+/// Its body is read from `doc_id`: for a project-backed book the body its node names (phase P,
+/// P7a, [`body_names`]), which for a top-level node that is not a migrated chapter is not
+/// `chapter:{id}`. One that cannot be read is `unreadable`'s to decide: marked, its text is
+/// blank and its count the last one taken.
+#[allow(clippy::too_many_arguments)]
 pub fn canonical_chapter_from(
     state: &AppState,
     book_id: &str,
@@ -341,6 +373,7 @@ pub fn canonical_chapter_from(
     title: &str,
     git: Option<plotweb_git::ChapterData>,
     doc_id: &str,
+    unreadable: &mut OnUnreadable,
 ) -> Result<plotweb_common::Chapter, String> {
     let doc_id = doc_id.to_string();
     let (created_at, updated_at) = canonical_times(state, book_id, &doc_id);
@@ -355,7 +388,10 @@ pub fn canonical_chapter_from(
             .unwrap_or_default(),
         BodyRead::Unreadable(e) => match git.as_ref() {
             Some(c) => (c.content.clone(), c.word_count),
-            None => return Err(e),
+            None => {
+                unreadable.met(id, e)?;
+                (String::new(), canonical_word_count(state, book_id, &doc_id).unwrap_or(0))
+            }
         },
     };
     Ok(plotweb_common::Chapter {
@@ -438,8 +474,8 @@ pub fn canonical_is_authoritative(state: &AppState, book_id: &str, doc_id: &str)
         // fall through and let the load decide.
         Ok(_) => {}
     }
-    match crate::sync::canonical_snapshot(&state.crdt_dir, doc_id) {
-        Ok(Some(bytes)) => plotweb_crdt::materialize_body(&bytes).is_ok(),
+    match crate::sync::canonical_body(&state.crdt_dir, doc_id) {
+        Ok(Some((bytes, _))) => plotweb_crdt::materialize_body(&bytes).is_ok(),
         _ => false,
     }
 }

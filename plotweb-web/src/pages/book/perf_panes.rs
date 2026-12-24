@@ -715,7 +715,7 @@ fn when_structure_open(
         let bid = bid.clone();
         crate::api::get::<Chapter>(&format!("/api/books/{bid}/chapters/{}", ch.id), move |full| {
             let seed = full.map(|c| c.content).unwrap_or_default();
-            crate::local_store::attach_chapter_doc(surface_of(&p), p.handle.clone(), bid, doc, seed);
+            crate::local_store::attach_chapter_doc(surface_of(&p), p.handle.clone(), bid, doc, Some(seed));
         });
     }
     wait_ready(docs, started, cfg.read_views, panes, 0);

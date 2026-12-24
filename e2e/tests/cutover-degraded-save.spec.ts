@@ -136,17 +136,16 @@ test("writing the server could not store survives a reload, and reaches it once 
 }) => {
   test.setTimeout(120_000);
   await writtenAfterTheBreak(browser, baseURL!, async ({ page, onServer, mend }) => {
-    // The project does not open while the server cannot read one of its bodies (its chapter
-    // list is refused whole), so the words can only be looked for after that. This tab holds
-    // no copy in memory any more: what comes back, comes from the device's store.
+    // The server still cannot read this body, and the project opens all the same
+    // (`damaged-body.spec.ts`). This tab holds no copy in memory any more: what comes back,
+    // comes from the device's store.
     await page.reload();
-    await expect(page.getByText("This project could not be loaded").first()).toBeVisible();
-    mend();
     await expect(chapterRow(page, "One")).toBeVisible({ timeout: 60_000 });
     await openChapter(page, "One");
     await expect(page.locator("#editor-main [data-pm-editor]")).toContainText(
       "the first paragraph and more written after the break",
     );
+    mend();
     await expect.poll(onServer, { timeout: 30_000 }).toContain("written after the break");
   });
 });

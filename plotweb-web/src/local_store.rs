@@ -1338,21 +1338,28 @@ thread_local! {
     /// The surfaces whose stored document could not be opened, for the page to say so
     /// before anything is typed. App lifetime, as [`SLOW`].
     static NOT_OPENED: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+    /// The surfaces with no text to show ([`NotAttached::Unreadable`]). App lifetime.
+    static UNREADABLE: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
 }
 
 /// Record why `surface`'s body reaches no document, or (`None`) that nothing is known
 /// against it.
 fn set_seed_stall(surface: SurfaceId, why: Option<NotAttached>) {
     let failed = matches!(why, Some(NotAttached::NotOpened(_)));
+    let unreadable = matches!(why, Some(NotAttached::Unreadable));
     SEED_STALL.with(|s| match why {
         Some(why) => s.borrow_mut().insert(surface, why),
         None => s.borrow_mut().remove(&surface),
     });
-    let not_opened = NOT_OPENED.with(|s| *s);
-    if rinch_core::untracked(|| not_opened.with(|n| n.contains(&surface))) != failed {
-        not_opened.update(|n| {
+    list_surface(NOT_OPENED.with(|s| *s), surface, failed);
+    list_surface(UNREADABLE.with(|s| *s), surface, unreadable);
+}
+
+fn list_surface(list: Signal<Vec<SurfaceId>>, surface: SurfaceId, on: bool) {
+    if rinch_core::untracked(|| list.with(|n| n.contains(&surface))) != on {
+        list.update(|n| {
             n.retain(|s| *s != surface);
-            if failed {
+            if on {
                 n.push(surface);
             }
         });
@@ -1371,6 +1378,12 @@ pub(crate) fn could_not_open(surface: SurfaceId) -> bool {
     NOT_OPENED.with(|s| *s).with(|n| n.contains(&surface))
 }
 
+/// Whether there is no text to show for what `surface` shows
+/// ([`NotAttached::Unreadable`]). Reactive.
+pub(crate) fn no_text(surface: SurfaceId) -> bool {
+    UNREADABLE.with(|s| *s).with(|n| n.contains(&surface))
+}
+
 /// Why what is typed into a surface goes nowhere but its editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAttached {
@@ -1379,6 +1392,9 @@ pub enum NotAttached {
     /// The document stored on this device could not be opened (its storage failed): the
     /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
     NotOpened(String),
+    /// The server's copy cannot be read and this device has none (`crate::unreadable`): the
+    /// editor is empty, takes no typing, and is not what the page shows.
+    Unreadable,
 }
 
 /// Why this surface's body reaches no CRDT at all — the seed-time collaboration
@@ -1520,7 +1536,7 @@ pub fn attach_chapter(
     handle: EditorHandle,
     book_id: String,
     chapter_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     // The body the node names (phase P, P7b): never built from the id for a project
     // book, whose tree is the authority (a chapter cut to the notes keeps `chapter:X`, a
@@ -1530,6 +1546,9 @@ pub fn attach_chapter(
     use crate::local_project::BodyOpen;
     if !structure_is_open(&book_id) {
         hold_read_only(surface, &handle);
+        if seed_content.is_none() {
+            set_seed_stall(surface, Some(NotAttached::Unreadable));
+        }
         return;
     }
     let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
@@ -1549,7 +1568,8 @@ pub fn attach_chapter(
 }
 
 /// Attach `handle` on `surface` to chapter body `doc_id` of `book_id` (the document its
-/// node names, already resolved), seeding from `seed_content` if nothing is stored.
+/// node names, already resolved), seeding from `seed_content` if nothing is stored (never
+/// with `None`: the server has the text and cannot read it, `crate::unreadable`).
 ///
 /// Also how the P10a harness attaches its panes (`pages::book::perf_panes`): one surface
 /// each, through exactly this path.
@@ -1558,7 +1578,7 @@ pub(crate) fn attach_chapter_doc(
     handle: EditorHandle,
     book_id: String,
     doc_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Chapter);
 }
@@ -1570,7 +1590,7 @@ fn attach_body(
     handle: EditorHandle,
     book_id: String,
     doc_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
     kind: BodyKind,
 ) {
     let claimed = claim_surface(surface, &doc_id);
@@ -1586,7 +1606,7 @@ fn attach_body(
     handle.set_read_only(true);
     wait_for_text(surface, false);
     spawn(async move {
-        let attached = attach_claimed(claim, &handle, &book_id, &doc_id, &seed_content, kind).await;
+        let attached = attach_claimed(claim, &handle, &book_id, &doc_id, seed_content.as_deref(), kind).await;
         claim.attach_ended();
         // Also when it failed or attached nothing: the text on screen can be typed into, as
         // it always could, and the page says that it is not saved.
@@ -3518,6 +3538,25 @@ pub(crate) async fn stored_body_content(doc_id: &str) -> StorageResult<Option<St
 }
 
 
+/// Whether this device's stored copy of closed body `doc_id` may be sent to take the place
+/// of a server copy that cannot be read, though nothing in it is unsent
+/// (`crate::unreadable`): it is one the server's own history was exchanged with (marked
+/// shared, and the document it may have been seeded with let go of, which an answered
+/// exchange does), it reads to the last byte, and there is text in it. A copy this device
+/// made for itself from the server's text is not sent unasked: opening it does that, as ever.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn may_put_back(doc_id: &str) -> StorageResult<bool> {
+    if !body_shares_server_history(doc_id).await? || has_seed(doc_id).await {
+        return Ok(false);
+    }
+    let store = DocStore::open(doc_id).await?;
+    crate::unstored::restore(&store).await;
+    Ok(match store.load_whole().await? {
+        Stored::Whole(doc) => read_body_strictly(&doc).is_some_and(|text| has_content(&text)),
+        _ => false,
+    })
+}
+
 const UNSENT_PREFIX: &str = "_unsent/";
 
 fn unsent_key(label: &str) -> String {
@@ -3737,7 +3776,7 @@ async fn attach_claimed(
     handle: &EditorHandle,
     book_id: &str,
     doc_id: &str,
-    seed_content: &str,
+    seed_content: Option<&str>,
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     // Superseded before it began: the editor is another attach's already.
@@ -3766,7 +3805,7 @@ async fn attach_body_inner(
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     let claim = claim_on(surface, doc_id).expect("claimed first");
     handle.set_read_only(true); // As `attach_body` does.
-    attach_claimed(claim, handle, "book", doc_id, seed_content, kind).await
+    attach_claimed(claim, handle, "book", doc_id, Some(seed_content), kind).await
 }
 
 /// [`attach_claimed`]'s step under the document's lock.
@@ -3781,7 +3820,7 @@ async fn attach_body_locked(
     handle: &EditorHandle,
     book_id: &str,
     store: &DocStore,
-    seed_content: &str,
+    seed_content: Option<&str>,
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     let doc_id = store.doc_id();
@@ -3814,6 +3853,7 @@ async fn attach_body_locked(
         }
 
         let Some(persisted) = loaded else {
+            let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         };
         let sink = OutboundSink::new(store.clone(), book_id);
@@ -3840,6 +3880,7 @@ async fn attach_body_locked(
         if !opened {
             // Base snapshot unreadable / out of the staged collab scope — the
             // editor is still untouched, so re-seed from REST and host afresh.
+            let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         }
         // Typing has a document to go into from here on, buffered in the sink until that
@@ -3882,6 +3923,17 @@ async fn attach_body_locked(
     }
 }
 
+/// The server cannot read this body and this device holds no copy that opens: there is no
+/// text to show, and a document made here would be a blank passing for it. Nothing is stored,
+/// the editor takes no typing, and the page says why ([`NotAttached::Unreadable`]).
+fn no_text_to_show(claim: Claim, handle: &EditorHandle) -> Option<Rc<OutboundSink>> {
+    if claim.stands() {
+        hold_read_only(claim.surface, handle);
+        set_seed_stall(claim.surface, Some(NotAttached::Unreadable));
+    }
+    None
+}
+
 /// Keep what is buffered in `sink`, typed into `base`, as a rescued copy, unless the
 /// document stored in `base`'s place holds all of it.
 async fn keep_typed_aside(store: &DocStore, base: &PersistedDoc, sink: &OutboundSink) -> StorageResult<()> {
@@ -3916,7 +3968,7 @@ pub fn attach_note(
     handle: EditorHandle,
     book_id: String,
     note_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     // By the node's body name, as for a chapter (phase P, P7b). A bodiless note edits
     // `note:{id}` here and is given that name when text is first written into it
@@ -3925,6 +3977,9 @@ pub fn attach_note(
     if !structure_is_open(&book_id) {
         drop_unwritten_names();
         hold_read_only(surface, &handle);
+        if seed_content.is_none() {
+            set_seed_stall(surface, Some(NotAttached::Unreadable));
+        }
         return;
     }
     match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
@@ -3943,7 +3998,7 @@ pub fn attach_note(
     }
 }
 
-fn attach_note_body(surface: SurfaceId, handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
+fn attach_note_body(surface: SurfaceId, handle: EditorHandle, book_id: String, doc_id: String, seed_content: Option<String>) {
     STRANDED.with(|s| s.borrow_mut().remove(&doc_id));
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
     attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Note);
@@ -5125,7 +5180,7 @@ mod tests {
                                     assert!(claim_surface(375, doc));
                                     let claim = claim_on(375, doc).unwrap();
                                     let again =
-                                        block_on(attach_claimed(claim, &handle, "book", doc, "", BodyKind::Chapter));
+                                        block_on(attach_claimed(claim, &handle, "book", doc, Some(""), BodyKind::Chapter));
                                     register_body_session(BodySession {
                                         doc_id: doc.into(),
                                         book_id: "book".into(),
@@ -5318,7 +5373,7 @@ mod tests {
                     });
                     use_test_backend(backend.clone());
                     crate::sync::take_sent_for_test();
-                    attach_body(311, handle.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                    attach_body(311, handle.clone(), book.into(), doc.into(), Some("<p>Seeded.</p>".into()), BodyKind::Chapter);
                     let sent = crate::sync::take_sent_for_test();
                     let unsent = crate::sync::label_has_unsent(doc);
                     let case = format!("{doc} {goes:?} at call {at}");
@@ -5339,7 +5394,7 @@ mod tests {
                     if goes == Goes::Back && ran.get() {
                         // The attach that brought the author back, once it has the lock.
                         let again = crate::rinch_backend::create_editor();
-                        attach_body(311, again.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                        attach_body(311, again.clone(), book.into(), doc.into(), Some("<p>Seeded.</p>".into()), BodyKind::Chapter);
                         let shown = shows(&again).expect("attached");
                         assert!(!typed.get() || shown.contains("During it."), "{case}: shown {shown}");
                     }
@@ -5449,7 +5504,7 @@ mod tests {
         let handle = crate::rinch_backend::create_editor();
         assert!(claim_surface(331, doc));
         let first = claim_on(331, doc).unwrap();
-        let first_sink = block_on(attach_claimed(first, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        let first_sink = block_on(attach_claimed(first, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().unwrap();
         let session = |claim, sink: &Rc<OutboundSink>| BodySession {
             doc_id: doc.into(),
             book_id: "book".into(),
@@ -5471,10 +5526,10 @@ mod tests {
         assert!(!body_is_open(doc), "its session was made under the first claim");
         assert!(surface_is_open(331), "being attached");
 
-        let sink = block_on(attach_claimed(second, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        let sink = block_on(attach_claimed(second, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().unwrap();
         register_body_session(session(second, &sink));
         // The first attach, run late: before it begins, and as it registers.
-        assert!(block_on(attach_claimed(first, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().is_none());
+        assert!(block_on(attach_claimed(first, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().is_none());
         assert!(handle.is_collaborating(), "the editor stays attached");
         register_body_session(session(first, &first_sink));
         let current = with_body_session(doc, |s| Rc::ptr_eq(&s.sink, &sink));
@@ -5486,6 +5541,66 @@ mod tests {
         assert!(!surface_is_open(331), "held read-only: opening it again may do better");
         release_surface(331);
         crate::sync::forget_unsent_label(doc);
+    }
+
+    /// The server cannot read a body (`crate::unreadable`): with no copy here, nothing is
+    /// made in its place, and the editor takes no typing. With one, it opens as ever.
+    #[test]
+    fn a_text_nobody_can_show_is_not_opened_as_an_empty_one() {
+        let b = Bodies::new();
+        let doc = "chapter:unreadable";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+        use_test_backend(disk.clone());
+        let handle = crate::rinch_backend::create_editor();
+        assert!(claim_surface(341, doc));
+        let claim = claim_on(341, doc).unwrap();
+        assert!(block_on(attach_claimed(claim, &handle, "book", doc, None, BodyKind::Chapter)).unwrap().is_none());
+        assert!(no_text(341) && !surface_is_open(341) && !handle.is_collaborating());
+        assert!(handle.is_read_only());
+        assert_eq!(block_on(disk.list(doc)).unwrap(), Vec::<String>::new(), "nothing is stored for it");
+
+        // The text arrives by the sweep, and the pane opens it again.
+        let base = b.hosted(&b.para("Here again."));
+        block_on(DocStore::with_backend(disk, doc).replace_unlocked(&base)).unwrap();
+        assert!(claim_surface(341, doc));
+        assert!(!no_text(341));
+        let claim = claim_on(341, doc).unwrap();
+        assert!(block_on(attach_claimed(claim, &handle, "book", doc, None, BodyKind::Chapter)).unwrap().is_some());
+        assert_eq!(shows(&handle), Some(project_rescue(&whole(base)).unwrap()));
+        release_surface(341);
+        crate::sync::forget_unsent_label(doc);
+    }
+
+    /// What a device may send unasked in place of a body the server cannot read.
+    #[test]
+    fn only_a_copy_of_the_servers_own_text_is_put_back() {
+        let b = Bodies::new();
+        let may = |doc: &str, node: &rinch_editor_core::Node, shared: bool, seed: bool| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+            use_test_backend(disk.clone());
+            let bytes = b.hosted(node);
+            block_on(DocStore::with_backend(disk.clone(), doc).replace_unlocked(&bytes)).unwrap();
+            if shared {
+                block_on(mark_body_shares_server_history(doc)).unwrap();
+            }
+            if seed {
+                block_on(record_seed_in(&disk, doc, &bytes)).unwrap();
+            }
+            block_on(may_put_back(doc)).unwrap()
+        };
+        let text = b.para("Salt on the wind.");
+        assert!(may("chapter:theirs", &text, true, false));
+        assert!(!may("chapter:never-exchanged", &text, false, false));
+        assert!(!may("chapter:seeded", &text, true, true));
+        assert!(!may("chapter:blank", &b.doc(r#"{"type":"paragraph"}"#), true, false));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        use_test_backend(Rc::new(FsStore::open(dir.path()).unwrap()));
+        assert!(!block_on(may_put_back("chapter:none-here")).unwrap());
     }
 
     /// A store that cannot be read or written.
@@ -5591,7 +5706,7 @@ mod tests {
                     };
                     use_test_backend(backend);
                     BODY_RECOVERY.with(|r| r.set(Recovery::NotStarted));
-                    attach_body(361, handle.clone(), book.into(), doc.into(), rest.into(), BodyKind::Note);
+                    attach_body(361, handle.clone(), book.into(), doc.into(), Some(rest.into()), BodyKind::Note);
                     over.set(true);
 
                     assert_eq!(handle.is_read_only(), !can, "{case}");
@@ -5660,7 +5775,7 @@ mod tests {
                         at: Cell::new(at),
                         moves: RefCell::new(Some(Box::new(moves))),
                     }));
-                    attach_body(371, handle.clone(), "book".into(), doc.into(), "<p>Base.</p>".into(), BodyKind::Chapter);
+                    attach_body(371, handle.clone(), "book".into(), doc.into(), Some("<p>Base.</p>".into()), BodyKind::Chapter);
                     if ran.get() {
                         moves_seen += 1;
                         assert_eq!(handle.is_read_only(), read_only, "{next}, fails {fails}, at call {at}");
@@ -5748,7 +5863,7 @@ mod tests {
                 }
             };
             use_test_backend(Rc::new(Replaces { inner: disk.clone(), at: Cell::new(at), each: Box::new(each) }));
-            attach_body(381, handle.clone(), "book".into(), doc.into(), "<p>Base.</p>".into(), BodyKind::Chapter);
+            attach_body(381, handle.clone(), "book".into(), doc.into(), Some("<p>Base.</p>".into()), BodyKind::Chapter);
             assert!(!handle.is_read_only(), "at call {at}");
             let shown = text_in(&handle);
             release_surface(381);
@@ -5865,7 +5980,7 @@ mod tests {
         let (_dir, disk, _) = typed_and_unsent(&b, doc);
         let handle = crate::rinch_backend::create_editor();
         let attach =
-            || attach_body(341, handle.clone(), "book".into(), doc.into(), "<p>Served.</p>".into(), BodyKind::Chapter);
+            || attach_body(341, handle.clone(), "book".into(), doc.into(), Some("<p>Served.</p>".into()), BodyKind::Chapter);
         editable_for_test("book");
         use_test_backend(Rc::new(Fails));
         attach();
@@ -5898,7 +6013,7 @@ mod tests {
             let (_dir, disk, _) = typed_and_unsent(&b, doc);
             use_test_backend(disk);
             let handle = crate::rinch_backend::create_editor();
-            attach_body(351, handle.clone(), book.into(), doc.into(), String::new(), BodyKind::Chapter);
+            attach_body(351, handle.clone(), book.into(), doc.into(), Some(String::new()), BodyKind::Chapter);
             assert!(crate::sync::is_registered_for_test(doc), "{what}: open, its editor's exchange carries it");
             assert!(handle.insert_text("More. "));
             assert!(crate::sync::label_has_unsent(doc));

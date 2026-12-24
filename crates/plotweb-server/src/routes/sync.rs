@@ -145,6 +145,7 @@ pub async fn adopt_book_doc(
             .into_response()
         }
         Ok(Err(SyncError::BadMessage(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Ok(Err(e @ SyncError::Damaged(_))) => unreadable_body(&doc_id, &e),
         Ok(Err(e)) => {
             eprintln!("[sync] adopt {doc_id}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -213,8 +214,14 @@ pub async fn get_canonical_doc(
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.clone();
     let result =
-        tokio::task::spawn_blocking(move || sync::canonical_snapshot(&crdt_dir, &doc_id_owned))
-            .await;
+        tokio::task::spawn_blocking(move || {
+            // A body that cannot be read is never handed out as if it were a document.
+            if sync::is_body_doc(&doc_id_owned) {
+                return Ok(sync::canonical_body(&crdt_dir, &doc_id_owned)?.map(|(bytes, _)| bytes));
+            }
+            sync::canonical_snapshot(&crdt_dir, &doc_id_owned)
+        })
+        .await;
 
     match result {
         Ok(Ok(Some(bytes))) => {
@@ -232,6 +239,7 @@ pub async fn get_canonical_doc(
             response
         }
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e @ SyncError::Damaged(_))) => unreadable_body(&doc_id, &e),
         Ok(Err(e)) => {
             eprintln!("[sync] read {doc_id}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -487,8 +495,18 @@ async fn run_body_exchange(state: &AppState, doc_id: &str, body: Bytes) -> Respo
     }
 }
 
-/// `POST /api/books/{book_id}/sync/{doc_id}/update` — apply a client's yrs update to
-/// a body document. The other half of [`run_body_exchange`].
+/// The stored copy of a body cannot be read, and this request cannot help
+/// (`crate::stored_body`). A 500 on purpose: every client backs off from one and keeps what
+/// it has, where a 404 would make it forget the document and a 409 replace its own copy.
+fn unreadable_body(doc_id: &str, e: &SyncError) -> Response {
+    eprintln!("[sync] {doc_id}: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({ "error": plotweb_common::BODY_UNREADABLE })),
+    )
+        .into_response()
+}
+
 /// Record that a sync write moved the canonical copy of `doc_id`, so the background
 /// mirror pass writes it back to git (see [`crate::mirror`]).
 ///
@@ -507,6 +525,11 @@ fn note_canonical_change(state: &AppState, book_id: &str, doc_id: &str) {
     }
 }
 
+/// `POST /api/books/{book_id}/sync/{doc_id}/update` — apply a client's yrs update to
+/// a body document. The other half of [`run_body_exchange`].
+///
+/// Answers `{"restored": "whole" | "older" | "unknown"}` when the update took the place of a
+/// copy that could not be read, else an empty body.
 pub async fn apply_body_update(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
@@ -542,13 +565,13 @@ pub async fn apply_body_update(
     let doc_id_owned = doc_id.clone();
     let doc_type = doc_type.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        sync::body_apply(&crdt_dir, &doc_id_owned, &doc_type, &body)
+        sync::body_apply_told(&crdt_dir, &doc_id_owned, &doc_type, &body)
     })
     .await;
 
     match result {
-        Ok(Ok(changed)) => {
-            if changed {
+        Ok(Ok(applied)) => {
+            if applied.changed {
                 note_canonical_change(&state, &book_id, &doc_id);
                 // A note's text moved: its link index is derived again once it is quiet,
                 // in case the device that wrote it never delivers its own (`note_index`).
@@ -556,9 +579,14 @@ pub async fn apply_body_update(
                 // lock, never inside this request's hold of the body's.
                 state.note_index.mark(&book_id, &doc_id);
             }
-            StatusCode::OK.into_response()
+            match applied.restored {
+                None => StatusCode::OK.into_response(),
+                // Older clients do not read this reply.
+                Some(how) => axum::Json(serde_json::json!({ "restored": how.word() })).into_response(),
+            }
         }
         Ok(Err(SyncError::BadMessage(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Ok(Err(e @ SyncError::Damaged(_))) => unreadable_body(&doc_id, &e),
         Ok(Err(e)) => {
             eprintln!("[sync] update {doc_id}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

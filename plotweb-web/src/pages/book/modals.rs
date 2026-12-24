@@ -217,7 +217,7 @@ where
                                     if project {
                                         crate::local_book::refresh_word_counts(&bid_ch, store);
                                     }
-                                    api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                    crate::unreadable::get_chapters(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
                                         if !state.live() {
                                             return;
                                         }

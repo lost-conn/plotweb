@@ -526,6 +526,10 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                         span { class: if previews { "bw under-preview" } else { "bw" },
                             {move || {
                                 let n = binder_model::words_of(&counted, &store.word_counts.get());
+                                // Not known, which is not none.
+                                if n == 0 && crate::unreadable::is(&rid.get()) {
+                                    return "\u{2014}".to_string();
+                                }
                                 super::panes::chapters::abbreviate_word_count(n)
                             }}
                         }

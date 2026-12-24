@@ -520,6 +520,38 @@ by `apply_cutover_body`, and by sync membership for a body nobody owns yet (a ch
 device, first pushed). A duplicated manuscript's bodies (P9e) are new documents claimed for the
 same book by `apply_cutover_body` as they are written, and released again if the copy is refused. A book delete releases its records. Tests: `tests/owners.rs`.
 
+## A body the server cannot read (`crates/plotweb-server/src/stored_body.rs`)
+
+A stored body is read in one place, `stored_body::read`: `Absent`, `Whole`, or `Damaged` (a manifest
+that does not parse, one half without the other, bytes that do not decode, or bytes that are not
+the ones its manifest names and do not cover the `state_vector` it records). Damaged is never
+absent and never empty.
+
+- **One damaged text does not close the project.** `/chapters`, `/sections` and `/notes` take
+  `?unreadable=mark` (what the client asks): the item is listed with `"unreadable": true` and
+  empty `content` (`plotweb_common::Listed`; `/notes` lists the ids in `unreadable`). Without it
+  they answer 500 as before, since an older client would take the empty `content` for the text.
+  **Whatever hands text on refuses** (export, beta, `/reader`, MCP reads, checkpoint capture,
+  *Duplicate as draft*): never a book with a hole in it. `/word-counts` gives the last count kept,
+  or leaves the body out.
+- **Only a device's copy takes its place, by sync** (`stored_body::accept`, for `/update` and
+  `/adopt`): it must decode, miss nothing it depends on, and hold text, unless it covers the state
+  the manifest recorded. REST text writes and checkpoint restores onto it stay refused. There is
+  nothing left to merge with, so another lineage is accepted, and devices of the old one meet the
+  ordinary 409 and carry. The damaged keys are copied to `_quarantine/{doc}/damaged-<UTC>/` first,
+  and nothing is replaced if that fails; they are never deleted. The reply says how the copy
+  compares with what was lost: `{"restored":"whole"|"older"|"unknown"}`.
+- **In the client** (`plotweb-web/src/unreadable.rs`): the marked nodes of the open project. Such a
+  node opens from this device's stored copy, edited and synced as ever; with none, nothing is
+  seeded or stored (`NotAttached::Unreadable`) and `.text-unreadable` stands where the text would
+  be until the text is readable again. **Never seed an editor from a marked node's `content`.**
+- **A device with nothing unsent puts a closed body back only if** (`local_store::may_put_back`)
+  its stored copy is marked as sharing the server's history, has no `{doc}/seed` left, reads to the
+  last byte and holds text, and the book syncs and is not held. It is then marked unsent and
+  delivered like any other. An older copy is safe to send: it is the same history, so a device
+  holding more merges the rest in at its next exchange. A copy the device made from REST text is
+  not sent unasked.
+
 ## Connecting an AI agent
 
 Create a token in Settings (gear on the dashboard; optionally limit it to some books), then point any MCP client at `/api/mcp` with it:

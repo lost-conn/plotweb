@@ -210,8 +210,16 @@ fn fetch_chapter(
         // here, its project not yet pushed: 404), or the server be out of reach: open
         // it from what this device has — the chapter row, and the body's local copy,
         // which `attach_chapter` adopts (phase P, P3: structure edits are offline-first).
+        match &result {
+            Ok(_) => crate::unreadable::read(&new_cid),
+            Err(e) if crate::unreadable::says_so(e) => crate::unreadable::mark(&new_cid),
+            Err(_) => {}
+        }
+        // The server has its text and cannot read it: what follows shows this device's copy,
+        // or says so, and never takes a blank for it (`crate::unreadable`).
+        let unreadable = rinch_core::untracked(|| crate::unreadable::is(&new_cid));
         let result = match result {
-            Err(_) if crate::local_book::is_project(&bid) => store
+            Err(_) if unreadable || crate::local_book::is_project(&bid) => store
                 .chapters
                 .get()
                 .into_iter()
@@ -228,7 +236,10 @@ fn fetch_chapter(
                 crate::local_store::text_did_not_come(pane.id);
             }
         }
-        if let Ok(chapter) = result {
+        if let Ok(mut chapter) = result {
+            if unreadable {
+                chapter.content.clear();
+            }
             // Bail if the user switched away while this fetch was in flight, so a
             // slow stale response can't clobber the now-current chapter's editor. The
             // pane must still show it, and this must still be the pane's latest open
@@ -274,7 +285,7 @@ fn fetch_chapter(
                 handle.clone(),
                 bid.clone(),
                 new_cid.clone(),
-                chapter.content.clone(),
+                (!unreadable).then(|| chapter.content.clone()),
             );
 
             // The comment's quote the scene was opened at, if it was (once it is attached).

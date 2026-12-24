@@ -947,11 +947,17 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
         .with(|b| b.as_ref().and_then(|v| v.row(&card.id).map(|r| r.counted.clone())))
         .map(|docs| crate::binder_model::words_of(&docs, &store.word_counts.get()))
         .unwrap_or_else(|| state.here().word_count.get() as u64);
+    // Not known, which is not none.
+    let words = if words == 0 && crate::unreadable::is(&card.id) {
+        "\u{2014}".to_string()
+    } else {
+        crate::binder_model::group(words)
+    };
     rows.push(ChipRow {
         key: format!("words:{words}"),
         name: "words",
         label: "Words",
-        value: crate::binder_model::group(words),
+        value: words,
         class: "sc-chip words".into(),
         add: false,
         pill: None,

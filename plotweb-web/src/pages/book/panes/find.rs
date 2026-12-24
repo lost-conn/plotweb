@@ -172,8 +172,10 @@ pub(in crate::pages::book) fn run_search(state: BookState, store: AppStore) {
         let (hits, readable) = if let Some(pane) = pane_with(state, &chapter.id) {
             (
                 find::find_in_doc(&pane.handle.get().doc(), &query, opts),
-                true,
+                !crate::local_store::no_text(pane.id),
             )
+        } else if crate::unreadable::is(&chapter.id) {
+            (Vec::new(), false)
         } else {
             match find::find_in_chapter_content(&chapter.content, &query, opts) {
                 Some(hits) => (hits, true),
@@ -826,6 +828,8 @@ fn group_block(
     };
     let count = if group.readable {
         group.hits.len().to_string()
+    } else if crate::unreadable::is(&group.chapter_id) {
+        "can\u{2019}t be read — not searched".to_string()
     } else {
         "legacy format — not searched".to_string()
     };

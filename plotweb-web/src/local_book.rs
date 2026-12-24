@@ -1890,6 +1890,7 @@ pub(crate) fn open_page(book_id: &str, store: AppStore) -> u64 {
         store.note_tree.set(None);
         store.word_counts.set(Default::default());
     });
+    crate::unreadable::forget();
     page
 }
 
@@ -1903,6 +1904,7 @@ pub(crate) fn forget_account(store: AppStore) {
     SHOWN.with(|s| s.set(0));
     PENDING_SECTIONS.with(|p| *p.borrow_mut() = None);
     crate::word_goals::forget_account(store);
+    crate::unreadable::forget();
     rinch_core::untracked(|| {
         store.current_book.set(None);
         store.binder.set(None);
@@ -2945,7 +2947,7 @@ pub(crate) fn load_tree_extras(book_id: &str, store: AppStore) {
         .is_some_and(|b| b.id == bid && b.manuscripts.as_ref().is_some_and(|m| m.len() > 1));
     ALL_SECTIONS.with(|a| *a.borrow_mut() = several.then(|| bid.clone()));
     let path = if several { "sections?manuscript=all" } else { "sections" };
-    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{book_id}/{path}"), move |r| {
+    crate::unreadable::get_chapters(&format!("/api/books/{book_id}/{path}"), move |r| {
         if let Ok(sections) = r {
             if store.current_book.get().is_some_and(|b| b.id == bid) {
                 store.sections.set(
@@ -2991,7 +2993,7 @@ fn all_sections_once(book_id: &str, store: AppStore) {
 /// asked for again while the page is open ([`crate::open_page::retry`]), and one that will
 /// not (an older server) is left: Find then reads what the page loaded.
 fn fetch_all_sections(bid: String, store: AppStore, page: u64, tries: u32) {
-    crate::api::get::<Vec<Chapter>>(&format!("/api/books/{bid}/sections?manuscript=all"), move |r| {
+    crate::unreadable::get_chapters(&format!("/api/books/{bid}/sections?manuscript=all"), move |r| {
         if !crate::open_page::is_current(page) || !store.current_book.get().is_some_and(|b| b.id == bid) {
             return;
         }
@@ -3022,6 +3024,37 @@ pub(crate) fn refresh_word_counts(book_id: &str, store: AppStore) {
             }
         },
     );
+}
+
+thread_local! {
+    /// The page [`read_texts_again`] is about to ask for.
+    static READING_AGAIN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A text the server could not read is whole again there: ask for the project's texts and
+/// counts once more, for what reads them from the page (Find, the binder's counts). Several
+/// in a row ask once.
+pub(crate) fn read_texts_again(book_id: &str) {
+    let page = crate::open_page::current();
+    if !is_project(book_id) || READING_AGAIN.with(|r| r.replace(Some(page))) == Some(page) {
+        return;
+    }
+    let bid = book_id.to_string();
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(1_000, move || {
+            READING_AGAIN.with(|r| r.set(None));
+            if let Some(store) = view_store().filter(|_| crate::open_page::is_current(page)) {
+                refresh_word_counts(&bid, store);
+                crate::unreadable::get_chapters(&format!("/api/books/{bid}/sections?manuscript=all"), move |r| {
+                    if crate::open_page::is_current(page)
+                        && let Ok(sections) = r
+                    {
+                        fresh_rest_sections(&bid, sections);
+                    }
+                });
+            }
+        });
+    });
 }
 
 fn replace_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {

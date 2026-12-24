@@ -66,7 +66,7 @@ thread_local! {
 /// `content` and a collab refusal costs nothing but the local-first cache.
 fn reason(surface: SurfaceId, handle: &EditorHandle, book_id: &str) -> Option<NotAttached> {
     let seed = crate::local_store::seed_stall(surface);
-    if matches!(seed, Some(NotAttached::NotOpened(_))) {
+    if matches!(seed, Some(NotAttached::NotOpened(_) | NotAttached::Unreadable)) {
         return seed;
     }
     if !crate::sync::enabled_for_book(book_id) {
@@ -99,6 +99,7 @@ pub(in crate::pages::book) fn veto_if_stalled(
             let (status, text) = match why {
                 NotAttached::Unsupported(text) => ("unsupported", text),
                 NotAttached::NotOpened(text) => ("not-opened", text),
+                NotAttached::Unreadable => ("unreadable", crate::unreadable::EXPLAINED.to_string()),
             };
             // The error names the node type, which is the only actionable part of
             // this for whoever reads the console.

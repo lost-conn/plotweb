@@ -1022,6 +1022,7 @@ where
                             "unsupported" => "Unsaved — unsupported content".to_string(),
                             "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                             "not-read" => super::super::surface::NOT_READ.to_string(),
+                            "unreadable" => crate::unreadable::STATUS.to_string(),
                             // The note is in the trash: its text goes with it, nothing else is
                             // written there.
                             "heading-refused" => {
@@ -1096,13 +1097,17 @@ where
                     {editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save)}
                     }
 
+                    {super::super::surface::render_no_text(__scope, pane)}
                     div {
                         class: "editor-content",
                         id: "note-editor-main",
                         data-surface: {pane.id.to_string()},
                         data-mode: "note",
                         data-doc: {move || doc_attr(state, pane)},
-                        style: "min-height: 200px; padding: 12px; border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);",
+                        style: {move || super::super::surface::text_style(
+                            pane.id,
+                            "min-height: 200px; padding: 12px; border: 1px solid var(--rinch-color-border); border-radius: var(--rinch-radius-sm);",
+                        )},
                         Editor {
                             editor: note_handle.get(),
                             content: String::new(),

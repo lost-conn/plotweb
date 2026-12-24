@@ -369,12 +369,14 @@ where
             div {
                 style: "display: flex; flex: 1; overflow: hidden; position: relative;",
                 div { class: "editor-scroll",
+                    {super::super::surface::render_no_text(__scope, pane)}
                     // Wrapper keeps the `#editor-main` id the feedback
                     // scroll-to-text feature queries; the model-first
                     // editor renders its text nodes inside it.
                     div {
                         class: "editor-content",
                         id: "editor-main",
+                        style: {move || super::super::surface::text_style(pane.id, "")},
                         data-surface: {pane.id.to_string()},
                         data-mode: "scene",
                         data-doc: {move || super::note_editor::doc_attr(state, pane)},
@@ -447,7 +449,11 @@ where
             div { class: "editor-footer",
                 div {
                     class: "editor-word-count",
-                    {move || format!("{} words", editor_word_count.get())}
+                    {move || if crate::local_store::no_text(pane.id) {
+                        String::new()
+                    } else {
+                        format!("{} words", editor_word_count.get())
+                    }}
                 }
                 {super::word_goal::footer(__scope, store, pane)}
                 if pages.get().is_some() {
@@ -494,6 +500,7 @@ where
                         "unsupported" => "Unsaved — unsupported content".to_string(),
                         "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                         "not-read" => super::super::surface::NOT_READ.to_string(),
+                        "unreadable" => crate::unreadable::STATUS.to_string(),
                         _ => "Unsaved".to_string(),
                     }}
                 }

@@ -279,6 +279,38 @@ pub struct Chapter {
     pub updated_at: String,
 }
 
+/// A chapter as the author's lists give it (`/chapters`, `/sections`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Listed {
+    #[serde(flatten)]
+    pub chapter: Chapter,
+    /// The server holds its text and cannot read it: `content` is empty and is not the
+    /// chapter's. Only in the answer to `?unreadable=mark`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+impl Listed {
+    /// `chapters`, those among `unreadable` marked.
+    pub fn mark(chapters: Vec<Chapter>, unreadable: &std::collections::BTreeSet<String>) -> Vec<Listed> {
+        chapters
+            .into_iter()
+            .map(|chapter| Listed { unreadable: unreadable.contains(&chapter.id), chapter })
+            .collect()
+    }
+}
+
+/// What `GET …/chapters/{id}` says (500) of a chapter whose text it holds and cannot read.
+/// The client knows the case by it: never reworded.
+pub const CHAPTER_UNREADABLE: &str = "this chapter could not be read";
+
+/// [`CHAPTER_UNREADABLE`], for `GET …/notes/{id}`.
+pub const NOTE_UNREADABLE: &str = "this note could not be read";
+
+/// What the sync routes say (500) of a body whose stored copy cannot be read, when the
+/// request cannot replace it.
+pub const BODY_UNREADABLE: &str = "unreadable_body";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChapterRequest {
     pub title: String,
@@ -762,6 +794,10 @@ pub struct NoteTree {
 pub struct NotesResponse {
     pub notes: Vec<Note>,
     pub tree: NoteTree,
+    /// The notes above whose text the server holds and cannot read; their `content` is empty
+    /// and is not the note's. Only in the answer to `?unreadable=mark`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

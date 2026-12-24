@@ -109,7 +109,7 @@ pub async fn export_book(
             eprintln!("export: failed to read the manuscript: {}", e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "failed to load chapters" })),
+                Json(json!({ "error": "a chapter of this book could not be read" })),
             )
                 .into_response();
         }

@@ -1820,8 +1820,12 @@ impl PlotwebMcp {
             return Ok(e);
         }
         // Every manuscript's sections (P9a): feedback follows a scene anywhere.
-        let titles: HashMap<String, String> = crate::manuscript::every_chapter(&self.state, &p.book_id)
+        // Titles only, so one whose text cannot be read is no reason to have none.
+        let mut mark = crate::routes::OnUnreadable::param(Some("mark"));
+        let titles: HashMap<String, String> = crate::manuscript::chapters(&self.state, &p.book_id, None, &mut mark)
             .await
+            .ok()
+            .flatten()
             .unwrap_or_default()
             .into_iter()
             .map(|c| (c.id, c.title))

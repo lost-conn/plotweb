@@ -2407,6 +2407,12 @@ pub(super) const BINDER_CSS: &str = r#"
     border: 1px solid var(--rinch-color-border);
 }
 .plain-notice-title { font-weight: 600; margin-bottom: 4px; }
+/* Where a text would be that neither the server nor this device can read. */
+.text-unreadable {
+    max-width: 560px; margin: 24px auto; padding: 12px 14px; border-radius: 8px;
+    font-size: 14px; line-height: 1.5; border: 1px solid var(--rinch-color-border);
+}
+.text-unreadable-title { font-weight: 600; margin-bottom: 4px; }
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }

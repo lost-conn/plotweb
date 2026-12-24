@@ -938,7 +938,10 @@ fn exchange_body(label: String, doc: Doc) {
                     Some(Some(update)) if !update.is_empty() => {
                         let book = book.clone();
                         send_post(&update_url, update, move |result| match result {
-                            Ok(_) => update_acknowledged(&label, cycle),
+                            Ok(reply) => {
+                                crate::unreadable::readable(&doc_id, &reply);
+                                update_acknowledged(&label, cycle)
+                            }
                             Err(e) => {
                                 if !superseded(&label, cycle, book.as_deref(), Some(&e)) {
                                     fail(&label, &e);
@@ -1111,6 +1114,7 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
             _ => {}
         }
     }
+    crate::unreadable::offer(book_id);
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
         match sweep_action(&doc_id, open, has_unsent(&doc_id)) {
@@ -1165,7 +1169,9 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
                 match crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint)
                     .await
                 {
-                    Ok(HeadlessInstall::Installed | HeadlessInstall::Open) => {}
+                    Ok(HeadlessInstall::Installed | HeadlessInstall::Open) => {
+                        crate::unreadable::readable(&doc_id, &[]);
+                    }
                     Ok(HeadlessInstall::LocalAhead) => local_copy_is_ahead(&doc_id, &book_id),
                     Ok(HeadlessInstall::Unreadable) => log::warn!(
                         "sync sweep {doc_id}: this device's copy does not load; not replacing it"
@@ -2535,6 +2541,32 @@ fn deliver_unsent(book_id: &str) {
     for doc_id in docs {
         deliver_body(&doc_id, book_id);
     }
+    crate::unreadable::offer(book_id);
+}
+
+/// The server holds closed body `doc_id` and cannot read it: send it this device's copy, if
+/// that may take its place ([`crate::local_store::may_put_back`]). It counts as unsent until
+/// the server has it, which is true.
+pub(crate) fn offer_body(doc_id: &str, book_id: &str) {
+    // Unsent already, and it is delivered; open, and its own exchange sends it.
+    if !enabled_for_book(book_id)
+        || book_is_held(book_id)
+        || !unsent_hydrated()
+        || has_unsent(doc_id)
+        || crate::local_store::body_is_open(doc_id)
+    {
+        return;
+    }
+    let (doc_id, book_id) = (doc_id.to_string(), book_id.to_string());
+    crate::local_store::spawn(async move {
+        match crate::local_store::may_put_back(&doc_id).await {
+            Ok(true) if !has_unsent(&doc_id) && !crate::local_store::body_is_open(&doc_id) => {
+                local_copy_is_ahead(&doc_id, &book_id)
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("sync {doc_id}: could not tell whether it can be put back: {e}"),
+        }
+    });
 }
 
 /// Send `doc_id`'s unconfirmed changes, if nothing else is carrying them.
@@ -2747,10 +2779,11 @@ fn retry_after_structure(book_id: &str) {
 
 /// The sweep fetched a closed body's server copy and found this device's copy holds
 /// something it lacks — edits the unsent set never heard of (made by a build older
-/// than the set, or while the body was not registered). Keep it, mark it unsent so no
+/// than the set, or while the body was not registered) — or the server cannot read its own
+/// ([`offer_body`]). Keep it, mark it unsent so no
 /// later sweep fetches over it either, and deliver it.
 fn local_copy_is_ahead(doc_id: &str, book_id: &str) {
-    log::info!("sync sweep {doc_id}: this device holds changes the server lacks; delivering");
+    log::info!("sync {doc_id}: this device holds what the server lacks; delivering");
     mark_unsent(doc_id, book_id);
     deliver_body(doc_id, book_id);
 }
@@ -2887,9 +2920,12 @@ fn start_delivery(doc_id: String, book_id: String, seq: u64) {
                     return;
                 }
                 send_post(&update_url, update, move |result| match result {
-                    Ok(_) => crate::local_store::spawn(async move {
-                        body_delivered(&doc_id, &book_id, seq, Some(persisted)).await;
-                    }),
+                    Ok(reply) => {
+                        crate::unreadable::readable(&doc_id, &reply);
+                        crate::local_store::spawn(async move {
+                            body_delivered(&doc_id, &book_id, seq, Some(persisted)).await;
+                        })
+                    }
                     Err(e) => delivery_failed(&doc_id, &book_id, Some(&e)),
                 });
             });

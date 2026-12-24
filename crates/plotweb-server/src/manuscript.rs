@@ -10,7 +10,7 @@
 //!
 //! A flat book — every book today — reads as its chapters, in order, each with its
 //! `chapter:` body, exactly as `routes::chapters::list_chapters_inner` lists them: a
-//! `chapter:{id}` body is read through the very same `routes::canonical_chapter`
+//! `chapter:{id}` body is read through the very same `routes::canonical_chapter_from`
 //! (git fallback while git is live included), so every surface's output for such a
 //! book is unchanged byte for byte. Other bodies (`node:` bodies, a body on a
 //! container, a note moved into a manuscript) are read from the canonical store, owner
@@ -37,6 +37,7 @@ use plotweb_common::Chapter;
 use plotweb_common::tree::{FlowSection, ManuscriptMeta, NodeId, Section};
 use plotweb_crdt::BookStructure;
 use plotweb_crdt::project::ManuscriptView;
+use crate::routes::OnUnreadable;
 
 use crate::AppState;
 
@@ -361,24 +362,42 @@ pub struct Walk {
 /// `Ok(None)` when `which` names no live manuscript of the book. A body that exists but
 /// cannot be read fails the whole read (never a blank section), as the chapter list does.
 pub async fn manuscript(state: &AppState, book_id: &str, which: Which<'_>) -> Result<Option<Walk>, String> {
+    manuscript_marking(state, book_id, which, &mut OnUnreadable::refuse()).await
+}
+
+/// [`manuscript`], a body that cannot be read left to `unreadable`.
+async fn manuscript_marking(
+    state: &AppState,
+    book_id: &str,
+    which: Which<'_>,
+    unreadable: &mut OnUnreadable,
+) -> Result<Option<Walk>, String> {
     let Some(read) = read(state, book_id).await else {
         if !legacy_is(book_id, which) {
             return Ok(None);
         }
-        let parts = legacy_parts(state, book_id).await?;
+        let parts = legacy_parts(state, book_id, unreadable).await?;
         return Ok(Some(Walk { parts, rules: PageRules::LEGACY, view: None, own: None }));
     };
     let Some(read) = read.select(which) else {
         return Ok(None);
     };
-    Ok(Some(walk(state, book_id, read).await?))
+    Ok(Some(walk(state, book_id, read, unreadable).await?))
 }
 
 /// Every live manuscript of the book in the project's order, each walked as
 /// [`manuscript`] walks it (a book with no tree: its chapter list, as one).
 pub async fn every_manuscript(state: &AppState, book_id: &str) -> Result<Vec<Walk>, String> {
+    every_manuscript_marking(state, book_id, &mut OnUnreadable::refuse()).await
+}
+
+async fn every_manuscript_marking(
+    state: &AppState,
+    book_id: &str,
+    unreadable: &mut OnUnreadable,
+) -> Result<Vec<Walk>, String> {
     let Some(read) = read(state, book_id).await else {
-        let parts = legacy_parts(state, book_id).await?;
+        let parts = legacy_parts(state, book_id, unreadable).await?;
         return Ok(vec![Walk { parts, rules: PageRules::LEGACY, view: None, own: None }]);
     };
     let roots: Vec<NodeId> = read.view.tree.manuscripts().to_vec();
@@ -392,7 +411,7 @@ pub async fn every_manuscript(state: &AppState, book_id: &str) -> Result<Vec<Wal
             stored_primary: stored_primary.clone(),
         };
         if let Some(one) = one.select(Which::Named(root.as_str())) {
-            out.push(walk(state, book_id, one).await?);
+            out.push(walk(state, book_id, one, unreadable).await?);
         }
     }
     Ok(out)
@@ -406,7 +425,7 @@ fn legacy_is(book_id: &str, which: Which<'_>) -> bool {
     }
 }
 
-async fn walk(state: &AppState, book_id: &str, read: Read) -> Result<Walk, String> {
+async fn walk(state: &AppState, book_id: &str, read: Read, unreadable: &mut OnUnreadable) -> Result<Walk, String> {
     let rules = PageRules::of(&read.view);
     let git = match state.live_git() {
         Some(git) if read.view.is_primary() => git.list_chapters(book_id).await.unwrap_or_default(),
@@ -416,7 +435,7 @@ async fn walk(state: &AppState, book_id: &str, read: Read) -> Result<Walk, Strin
     let top = read.top_level();
     for (index, section) in read.view.sections().into_iter().enumerate() {
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
-        out.push(build_part(state, book_id, &read, &top, index, &section, git)?);
+        out.push(build_part(state, book_id, &read, &top, index, &section, git, unreadable)?);
     }
     let own = (!read.view.is_primary()).then(|| (read.title(), read.view.font_settings_json.clone()));
     Ok(Walk { parts: out, rules, view: Some(read.view), own })
@@ -511,7 +530,7 @@ pub async fn page(
             }
             _ => None,
         };
-        parts.push(build_part(state, book_id, &read, &top, *index, section, git)?);
+        parts.push(build_part(state, book_id, &read, &top, *index, section, git, &mut OnUnreadable::refuse())?);
     }
     Ok(PageRead::Page(PageParts { kind: page.kind, parts, rules }))
 }
@@ -553,24 +572,29 @@ pub async fn part_and_view(
         }
         _ => None,
     };
-    let part = build_part(state, book_id, &read, &read.top_level(), index, &section, git)?;
+    let refuse = &mut OnUnreadable::refuse();
+    let part = build_part(state, book_id, &read, &read.top_level(), index, &section, git, refuse)?;
     Ok(Some((Some(part), Some(read.view))))
 }
 
-/// The sections of manuscript `which` as plain chapters, in reading order (`sort_order`
-/// = place in that manuscript); `Ok(None)` when it is not a live manuscript.
-pub async fn chapters(state: &AppState, book_id: &str, which: Which<'_>) -> Result<Option<Vec<Chapter>>, String> {
-    Ok(manuscript(state, book_id, which).await?.map(|w| w.parts.into_iter().map(|p| p.chapter).collect()))
-}
-
-/// Every manuscript's sections as plain chapters, manuscript by manuscript in the
-/// project's order (each `sort_order` its place in its own manuscript).
-pub async fn every_chapter(state: &AppState, book_id: &str) -> Result<Vec<Chapter>, String> {
-    Ok(every_manuscript(state, book_id)
-        .await?
-        .into_iter()
-        .flat_map(|w| w.parts.into_iter().map(|p| p.chapter))
-        .collect())
+/// The sections of manuscript `which` as plain chapters, in reading order (`sort_order` =
+/// place in that manuscript), or with `None` every manuscript's, manuscript by manuscript in
+/// the project's order. `Ok(None)` when `which` is not a live manuscript. A section whose
+/// body cannot be read is left to `unreadable`.
+pub async fn chapters(
+    state: &AppState,
+    book_id: &str,
+    which: Option<Which<'_>>,
+    unreadable: &mut OnUnreadable,
+) -> Result<Option<Vec<Chapter>>, String> {
+    let walks = match which {
+        Some(which) => match manuscript_marking(state, book_id, which, unreadable).await? {
+            Some(walk) => vec![walk],
+            None => return Ok(None),
+        },
+        None => every_manuscript_marking(state, book_id, unreadable).await?,
+    };
+    Ok(Some(walks.into_iter().flat_map(|w| w.parts.into_iter().map(|p| p.chapter)).collect()))
 }
 
 /// Whether a section's body is the `chapter:{id}` document a chapter list would read.
@@ -578,6 +602,7 @@ fn is_own_chapter_body(view: &ManuscriptView, section: &Section) -> bool {
     view.body(section.id.as_str()) == Some(format!("chapter:{}", section.id).as_str())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_part(
     state: &AppState,
     book_id: &str,
@@ -586,14 +611,15 @@ fn build_part(
     index: usize,
     section: &Section,
     git: Option<plotweb_git::ChapterData>,
+    unreadable: &mut OnUnreadable,
 ) -> Result<Part, String> {
     let view = &read.view;
     let id = section.id.as_str();
     let title = view.title(id);
     let chapter = match view.body(id) {
         // A chapter's own body: exactly what the chapter list serves for it.
-        Some(_) if is_own_chapter_body(view, section) => {
-            crate::routes::canonical_chapter(state, book_id, index, id, title, git)?
+        Some(body) if is_own_chapter_body(view, section) => {
+            crate::routes::canonical_chapter_from(state, book_id, index, id, title, git, body, unreadable)?
         }
         Some(body) => {
             let (content, word_count) = match crate::routes::read_canonical_body(state, book_id, body) {
@@ -602,7 +628,10 @@ fn build_part(
                     (c, n)
                 }
                 crate::routes::BodyRead::Absent => (String::new(), 0),
-                crate::routes::BodyRead::Unreadable(e) => return Err(e),
+                crate::routes::BodyRead::Unreadable(e) => {
+                    unreadable.met(id, e)?;
+                    (String::new(), crate::routes::canonical_word_count(state, book_id, body).unwrap_or(0))
+                }
             };
             let (created_at, updated_at) = crate::routes::canonical_times(state, book_id, body);
             Chapter {
@@ -665,8 +694,8 @@ fn legacy_part(chapter: Chapter) -> Part {
 }
 
 /// A book with no tree to walk (not cut over): its git chapter list, each a chapter.
-async fn legacy_parts(state: &AppState, book_id: &str) -> Result<Vec<Part>, String> {
-    Ok(crate::routes::chapters::list_chapters_inner(state, book_id)
+async fn legacy_parts(state: &AppState, book_id: &str, unreadable: &mut OnUnreadable) -> Result<Vec<Part>, String> {
+    Ok(crate::routes::chapters::list_chapters_inner(state, book_id, unreadable)
         .await?
         .into_iter()
         .map(legacy_part)

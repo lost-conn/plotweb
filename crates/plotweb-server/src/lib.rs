@@ -35,6 +35,7 @@ pub mod reports;
 pub mod routes;
 pub mod schema_backup;
 pub mod shadow;
+pub mod stored_body;
 pub mod structure;
 pub mod sync;
 pub mod token_auth;

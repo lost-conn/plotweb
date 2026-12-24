@@ -3,8 +3,8 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
-    BetaFeedback, BetaReaderLink, Book, Chapter,
-    NoteTree, NotesResponse,
+    BetaFeedback, BetaReaderLink, Book,
+    NoteTree,
     UpdateBookRequest,
 };
 
@@ -114,7 +114,7 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 None
             }
         };
-        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
+        crate::unreadable::get_chapters(&format!("/api/books/{}/chapters", bid), move |ch_result| {
             if !state.live() {
                 return;
             }
@@ -161,7 +161,7 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             // or `book:` where it has none) and project it over the REST signals. On
             // divergence the document wins.
             let bid_book = bid.clone();
-            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
+            crate::unreadable::get_notes(&format!("/api/books/{}/notes", bid), move |notes_result| {
                 if !state.live() {
                     return;
                 }
@@ -339,6 +339,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
             // Last: the stored layout waits for it (`stage::install`).
             state.opened_as.set(now);
+        });
+    });
+
+    // A text the server could not read can be read again: a pane that had nothing to show
+    // for it opens it.
+    __scope.create_effect(move || {
+        let waiting: Vec<_> = state
+            .all_panes()
+            .into_iter()
+            .filter(|p| match p.view.get() {
+                BookPane::Editor(id) | BookPane::NoteEditor(id) => !crate::unreadable::is(&id),
+                _ => false,
+            })
+            .collect();
+        rinch_core::untracked(|| {
+            for p in waiting {
+                if crate::local_store::no_text(p.id) {
+                    surface::reopen(state, store, p);
+                }
+            }
         });
     });
 

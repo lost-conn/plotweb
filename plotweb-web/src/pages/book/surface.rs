@@ -14,6 +14,7 @@
 //! the exits stop naming a pane at all, as 9d1311c made them stop naming an editor.
 //! An exit that leaves the page calls `flush::flush_all` instead.
 
+use rinch::prelude::*;
 use rinch_core::Signal;
 
 use crate::panes_model::{Opened, PaneId, Placement, View};
@@ -520,10 +521,14 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// Or unless this device could not open its copy of the body ("not-read"): what is shown is
 /// the server's, which may be older, and that is worth knowing before a word is typed into
 /// it. Once one is, `status` says what became of it ("not-opened", `super::stall`).
+///
+/// Or unless there is no text to show ("unreadable", `crate::unreadable`).
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
     let status = status.get();
     if crate::local_store::slow_to_open(pane) {
         "opening"
+    } else if crate::local_store::no_text(pane) {
+        "unreadable"
     } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
         "not-read"
     } else {
@@ -534,6 +539,25 @@ pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'stat
 /// The save line's "not-read" ([`shown_status`]).
 pub(super) const NOT_READ: &str =
     "This device could not open its copy, so this may be an older one. Open it again.";
+
+/// Said where `pane`'s text would be, when the server cannot read it and this device has no
+/// copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
+pub(super) fn render_no_text(__scope: &mut RenderScope, pane: PaneState) -> NodeHandle {
+    rsx! {
+        div {
+            class: "text-unreadable",
+            role: "status",
+            style: {move || if crate::local_store::no_text(pane.id) { "" } else { "display:none;" }},
+            div { class: "text-unreadable-title", {crate::unreadable::TITLE} }
+            div { {crate::unreadable::EXPLAINED} }
+        }
+    }
+}
+
+/// `style` for `pane`'s editor, hidden while it has no text to show ([`render_no_text`]).
+pub(super) fn text_style(pane: PaneId, style: &'static str) -> &'static str {
+    if crate::local_store::no_text(pane) { "display:none;" } else { style }
+}
 
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";

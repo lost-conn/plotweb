@@ -31,6 +31,7 @@ pub(crate) mod open_page;
 pub(crate) mod account;
 pub(crate) mod logout;
 pub mod store;
+mod unreadable;
 mod unstored;
 pub mod sync;
 pub mod router;
