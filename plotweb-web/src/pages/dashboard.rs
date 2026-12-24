@@ -238,7 +238,7 @@ fn format_word_count(count: u64) -> String {
 fn format_book_stats(word_count: Option<u64>, chapter_count: Option<i64>) -> String {
     let words = word_count.map(format_word_count).unwrap_or_else(|| "0".to_string());
     let chapters = chapter_count.unwrap_or(0);
-    format!("{words} words · {chapters} chapter{}", if chapters == 1 { "" } else { "s" })
+    format!("{words} {} · {chapters} chapter{}", crate::binder_model::word_noun(word_count.unwrap_or(0)), if chapters == 1 { "" } else { "s" })
 }
 
 /// "2 manuscripts · 8 notes" — a project card's footer (phase P, P6). The notes half
@@ -282,7 +282,7 @@ fn card_details(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
 /// bar's width as a percentage of the longest manuscript's (at least a sliver for a
 /// non-empty one, so a short story beside a novel still shows).
 fn manuscript_row(m: &ManuscriptSummary, longest: u64) -> (String, String, u32) {
-    let words = format!("{} words", format_word_count(m.word_count));
+    let words = format!("{} {}", format_word_count(m.word_count), crate::binder_model::word_noun(m.word_count));
     let pct = if longest == 0 || m.word_count == 0 {
         0
     } else {
@@ -748,7 +748,7 @@ pub fn dashboard_page() -> NodeHandle {
                     {|| {
                         delete_target.get()
                             .and_then(|(_, _, wc)| wc)
-                            .map(|w| format!("{} words.", format_word_count(w)))
+                            .map(|w| format!("{} {}.", format_word_count(w), crate::binder_model::word_noun(w)))
                             .unwrap_or_default()
                     }}
                 }

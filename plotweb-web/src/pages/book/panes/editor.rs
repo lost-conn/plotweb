@@ -452,7 +452,8 @@ where
                     {move || if crate::local_store::no_text(pane.id) {
                         String::new()
                     } else {
-                        format!("{} words", editor_word_count.get())
+                        let n = editor_word_count.get();
+                        format!("{n} {}", crate::binder_model::word_noun(n))
                     }}
                 }
                 {super::word_goal::footer(__scope, store, pane)}

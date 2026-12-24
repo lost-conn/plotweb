@@ -245,6 +245,9 @@ struct Entry {
     /// re-registered mid-cycle gets a fresh `Entry` and `sent_seq`, and a late reply
     /// from the cycle it replaced must not confirm, finish or re-arm the new one.
     cycle: u64,
+    /// A body's exchange was refused as another document (409), what that asks for was done
+    /// ([`rerun`]), and no exchange has been answered since.
+    took_copy: bool,
 }
 
 impl Entry {
@@ -259,6 +262,7 @@ impl Entry {
             timer: None,
             sent_seq: 0,
             cycle: next_cycle(),
+            took_copy: false,
         }
     }
 }
@@ -691,6 +695,7 @@ fn register(doc: Doc, store: AppStore) {
     // its edits are counted, and REST stays off it), but never started.
     let held = doc.book_id().is_some_and(book_is_held);
     let phase = if held { Phase::Upgrade } else { Phase::Idle };
+    DROPPED.with(|d| d.borrow_mut().remove(&label));
     ENGINE.with(|e| {
         if let Some(old) = e.borrow_mut().insert(label.clone(), Entry::new(doc, phase))
             && let Some(timer) = old.timer
@@ -907,6 +912,7 @@ fn exchange_body(label: String, doc: Doc) {
                     finish(&label, false);
                     return;
                 };
+                forget_taken_copy(&label);
                 // Answered, not refused: the body shares history with the server's copy, and
                 // the document it was seeded with has nothing more to say (§D8).
                 crate::local_store::forget_seed(&doc_id);
@@ -965,6 +971,11 @@ fn exchange_body(label: String, doc: Doc) {
             // provenance flag is only a memory: after a reconcile resolves a document in
             // git's favour, our flag still says "synced" and would be wrong.
             Err(e) if react(&e) == Reaction::Conflict => {
+                if forget_taken_copy(&label) {
+                    log::warn!("sync {label}: refused again after taking the canonical document");
+                    finish(&label, false);
+                    return;
+                }
                 log::info!("sync {label}: unrelated to the canonical document; replacing ours");
                 take_server_body(label, doc, doc_id);
             }
@@ -1377,9 +1388,20 @@ fn take_server_body(label: String, doc: Doc, doc_id: String) {
                             rerun(&label);
                         }
                         // The body closed, or the server's document is outside the collab
-                        // scope. Leave it unsynced rather than risk a duplicate merge.
-                        Ok(false) => {}
-                        Err(e) => log::warn!("sync {doc_id}: install failed: {e}"),
+                        // scope. Leave it unsynced rather than risk a duplicate merge, and an
+                        // open one's "Saved" says so.
+                        Ok(false) => {
+                            if !superseded(&label, cycle, None, None) {
+                                body_answered(&label, false);
+                            }
+                        }
+                        // This device's store failed: nothing was replaced. Tried again.
+                        Err(e) => {
+                            log::warn!("sync {doc_id}: install failed: {e}");
+                            if !superseded(&label, cycle, None, None) {
+                                finish(&label, false);
+                            }
+                        }
                     }
                 });
             }
@@ -1417,6 +1439,7 @@ pub(crate) fn forget_account() {
     DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
     BODY_RETRIES.with(|r| r.borrow_mut().clear());
     NOT_TAKEN.with(|n| n.borrow_mut().clear());
+    DROPPED.with(|d| d.borrow_mut().clear());
 }
 
 /// Park a document as signed-out: stop, quietly, until the next sign-in.
@@ -1435,7 +1458,8 @@ fn park_unauthed(label: &str) {
     });
 }
 
-/// Drop a document that isn't ours or no longer exists — retrying cannot help.
+/// Drop a document that isn't ours or no longer exists — retrying cannot help. What is typed
+/// into a dropped body from here on is still counted unsent ([`DROPPED`]).
 ///
 /// Not while held: a 404 answered before the hold says nothing a newer build would
 /// agree with, and the registration is what keeps REST off the document and its edits
@@ -1480,9 +1504,11 @@ fn unregister(label: &str, status: u16) {
             return;
         }
         log::warn!("sync {label}: rejected ({status}); unregistering");
-        if let Some(entry) = map.remove(label)
-            && let Some(timer) = entry.timer
-        {
+        let Some(entry) = map.remove(label) else { return };
+        if let Doc::Body { doc_id, book_id } = entry.doc {
+            DROPPED.with(|d| d.borrow_mut().insert(doc_id, book_id));
+        }
+        if let Some(timer) = entry.timer {
             rinch_core::clear_timeout(timer);
         }
     });
@@ -1712,14 +1738,16 @@ fn is_held_label(label: &str) -> bool {
 
 /// A local edit landed on `label`: count it until an exchange confirms it.
 ///
-/// Only for documents the engine carries (registered, held or not). A book that does
-/// not sync on this device has nothing for the server to confirm.
+/// Only for documents the engine carries (registered, held or not), and bodies it dropped
+/// ([`DROPPED`]). A book that does not sync on this device has nothing for the server to
+/// confirm.
 fn note_local_edit(label: &str) {
     let book = ENGINE.with(|e| {
         e.borrow()
             .get(label)
             .and_then(|entry| entry.doc.book_id().map(str::to_string))
     });
+    let book = book.or_else(|| DROPPED.with(|d| d.borrow().get(label).cloned()));
     let Some(book_id) = book else { return };
     let seq = next_edit();
     let first = PENDING.with(|p| {
@@ -1891,6 +1919,11 @@ thread_local! {
     /// Open bodies whose last exchange failed or was refused.
     static NOT_TAKEN: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Bodies the server would not have (403, 404, or another document under their name:
+    /// [`unregister`]), with their books, until they are registered again. An editor may
+    /// hold one still, and what is typed into it is on this device only: counted unsent, so
+    /// the footer says so and nothing fetches over it.
+    static DROPPED: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
 }
 
 /// How an exchange of `label` ended, if it is a body: what [`publish_bodies_kept`] goes by.
@@ -1990,6 +2023,7 @@ pub(crate) fn mark_unsent(doc_id: &str, book_id: &str) {
         if book_is_held(book_id) {
             publish_holds();
         }
+        publish_bodies_kept();
     }
 }
 
@@ -3714,13 +3748,36 @@ fn start_cycle(label: &str) {
 /// nothing ends it. The document then never synced again for the rest of the session
 /// (every poll and nudge just re-set the flag), which is what a fresh device saw after
 /// its first `409`: its own changes stayed local and no other device's arrived.
+///
+/// For a body nothing is confirmed by it, so neither its "Saved" nor its backoff moves, and
+/// a second `409` straight after is a failure ([`forget_taken_copy`]).
 fn rerun(label: &str) {
+    if is_body_label(label) {
+        ENGINE.with(|e| {
+            if let Some(entry) = e.borrow_mut().get_mut(label)
+                && entry.phase == Phase::Running
+            {
+                entry.phase = Phase::Idle;
+                entry.again = false;
+                entry.took_copy = true;
+            }
+        });
+        start_cycle(label);
+        return;
+    }
     ENGINE.with(|e| {
         if let Some(entry) = e.borrow_mut().get_mut(label) {
             entry.again = true;
         }
     });
     finish(label, true);
+}
+
+/// Whether the exchange before this one of `label` ended in [`rerun`]; forgotten by asking. A
+/// copy just taken should have settled the `409`: taken for the same again, the two went
+/// round without a pause, and "Saved" was said all the while.
+fn forget_taken_copy(label: &str) -> bool {
+    ENGINE.with(|e| e.borrow_mut().get_mut(label).is_some_and(|entry| std::mem::take(&mut entry.took_copy)))
 }
 
 /// Run `f` with no ambient owner, so the requests it issues belong to the engine.
@@ -4660,6 +4717,94 @@ mod upgrade_tests {
         assert_eq!(store.bodies_kept.get(), vec!["chapter:nt".to_string()]);
         finish("chapter:nt", true);
         assert!(store.bodies_kept.get().is_empty());
+    }
+
+    /// A body the server would not have is dropped by the engine, but its editor may hold it
+    /// still: what is typed then is counted unsent, and said to be on this device.
+    #[test]
+    fn typing_into_a_body_the_server_dropped_is_counted_and_said_to_be_here() {
+        for code in [403, 404, 409] {
+            let store = AppStore::new();
+            STORE.with(|s| *s.borrow_mut() = Some(store));
+            let (label, book) = (format!("chapter:dropped{code}"), format!("dropped{code}"));
+            add(body(&label, &book), Phase::Running);
+            unregister(&label, code);
+            assert_eq!(phase(&label), None);
+            assert!(store.bodies_kept.get().is_empty(), "nothing typed since the server had it all");
+
+            nudge_body(&label);
+            assert!(has_unsent(&label));
+            assert_eq!(store.bodies_kept.get(), vec![label.clone()]);
+            // Nothing in flight can confirm it, and a sweep never fetches over it.
+            assert!(!confirm_delivered(&label, pending_seq(&label) - 1));
+            finish(&label, true);
+            assert!(has_unsent(&label));
+            assert_eq!(sweep_action(&label, false, has_unsent(&label)), SweepAction::Deliver);
+
+            // Registered again (its editor opened it again), the engine counts for itself.
+            CUTOVER.with(|c| c.borrow_mut().insert(book.clone()));
+            register(body(&label, &book), store);
+            assert!(DROPPED.with(|d| d.borrow().is_empty()));
+            assert!(has_unsent(&label), "still to be sent");
+        }
+        // A document the engine never held is nobody's to count.
+        nudge_body("chapter:stranger");
+        assert!(!has_unsent("chapter:stranger"));
+    }
+
+    /// A request given up on ends as one that failed offline: said, backed off, and an
+    /// answer to it that came after all would find another cycle.
+    #[test]
+    fn a_request_with_no_answer_is_a_failure_and_its_answer_is_late() {
+        let store = AppStore::new();
+        STORE.with(|s| *s.borrow_mut() = Some(store));
+        let label = add(body("chapter:hung", "hung"), Phase::Idle);
+        ENGINE.with(|e| {
+            let mut map = e.borrow_mut();
+            let entry = map.get_mut(&label).unwrap();
+            entry.phase = Phase::Running;
+            entry.cycle = next_cycle();
+        });
+        let hung = cycle_of(&label);
+        note_local_edit(&label);
+        fail(&label, &BinError { status: 0, message: "the server did not answer in time".into() });
+        assert_eq!(phase(&label), Some(Phase::Idle), "free to go again");
+        assert!(armed(&label));
+        assert_eq!(store.bodies_kept.get(), vec![label.clone()]);
+        ENGINE.with(|e| {
+            let mut map = e.borrow_mut();
+            let entry = map.get_mut(&label).unwrap();
+            entry.phase = Phase::Running;
+            entry.cycle = next_cycle();
+            entry.sent_seq = pending_seq(&label);
+        });
+        update_acknowledged(&label, hung);
+        assert!(has_unsent(&label), "the old attempt confirms nothing");
+        assert_eq!(phase(&label), Some(Phase::Running), "nor ends the new one");
+    }
+
+    /// A `409` that taking the server's copy does not settle is a failure: said, and backed
+    /// off, not taken again at once for ever.
+    #[test]
+    fn a_body_refused_again_after_taking_the_servers_copy_has_failed() {
+        let store = AppStore::new();
+        STORE.with(|s| *s.borrow_mut() = Some(store));
+        let label = add(body("chapter:again", "again"), Phase::Running);
+        note_local_edit(&label);
+        body_answered(&label, false);
+        ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().failures = 2);
+        assert!(!forget_taken_copy(&label), "the first refusal");
+        // No editor holds it here, so the exchange it starts ends at once; what the step
+        // itself does is seen on one that is not running.
+        ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().phase = Phase::Upgrade);
+        rerun(&label);
+        assert_eq!(phase(&label), Some(Phase::Upgrade), "a hold stands");
+        assert!(!forget_taken_copy(&label));
+        ENGINE.with(|e| e.borrow_mut().get_mut(&label).unwrap().phase = Phase::Running);
+        rerun(&label);
+        assert!(forget_taken_copy(&label), "the next refusal is a second one");
+        assert!(!forget_taken_copy(&label), "and the one after its backoff a first");
+        assert!(has_unsent(&label), "nothing was confirmed");
     }
 
     /// P7b review round 3: "Saved on this device" counts only the document the book is

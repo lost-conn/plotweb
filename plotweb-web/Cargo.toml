@@ -83,6 +83,7 @@ web-sys = { version = "0.3", features = [
     "Storage", # localStorage for the Automerge persistence spike
     "WheelEvent", "AddEventListenerOptions", "ResizeObserver", "MutationObserver",
     "MutationObserverInit", # the editor's two columns (`pages/book/columns.rs`)
+    "AbortController", "AbortSignal", "ReadableStream", "ReadableStreamDefaultReader", # `api::patient`
     "VisualViewport", # a phone's keyboard on the screen (P10f: the stops' switcher)
 ] }
 

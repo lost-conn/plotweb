@@ -1039,11 +1039,14 @@ pub fn move_message(
     }
 }
 
-fn words_phrase(words: u64) -> String {
-    match words {
-        1 => "1 word".to_string(),
-        n => format!("{} words", group(n)),
-    }
+/// "1 word", "1,980 words".
+pub fn words_phrase(words: u64) -> String {
+    format!("{} {}", group(words), word_noun(words))
+}
+
+/// "word" for one, else "words", after a count written another way.
+pub fn word_noun(n: u64) -> &'static str {
+    if n == 1 { "word" } else { "words" }
 }
 
 /// `1980` → `1,980`.

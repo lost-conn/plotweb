@@ -40,6 +40,7 @@ mod panes;
 pub(crate) mod perf_panes;
 mod plain_list;
 mod quote_highlight;
+mod recount;
 mod scene_card;
 mod scene_nav;
 pub(crate) mod sigils;
@@ -1036,7 +1037,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                         ),
                                         None => store.chapters.get().iter().map(|c| c.word_count).sum(),
                                     };
-                                    format!("{} words", panes::chapters::format_word_count_full(words))
+                                    crate::binder_model::words_phrase(words)
                                 }}
                             }
                         }

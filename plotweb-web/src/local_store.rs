@@ -1387,7 +1387,7 @@ pub(crate) fn no_text(surface: SurfaceId) -> bool {
 /// Why what is typed into a surface goes nowhere but its editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAttached {
-    /// The text could not start a collaboration session (a table, a blockquote).
+    /// The text could not start a collaboration session (a task list).
     Unsupported(String),
     /// The document stored on this device could not be opened (its storage failed): the
     /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
@@ -4041,9 +4041,9 @@ async fn seed_and_host_kind(
     let snapshot = match handle.start_collaboration_host(move |delta| out.record(delta)) {
         Ok(snapshot) => snapshot,
         Err(e) => {
-            // Content outside the staged flat-text collab scope (a table, a
-            // blockquote). Leave the editor in normal REST-only mode — no local doc,
-            // no regression to editing/autosave where REST carries the body.
+            // Content outside the staged collab scope (a task list). Leave the editor in
+            // normal REST-only mode — no local doc, no regression to editing/autosave where
+            // REST carries the body.
             //
             // Where it does not (a cut-over book with sync on) this is the silent
             // half of the invisible-write bug: nothing downstream fails, so nothing

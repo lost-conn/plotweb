@@ -55,23 +55,6 @@ pub(in crate::pages::book) fn record_chapter_word_count(
     }
 }
 
-/// "3,140" — full comma-grouped count, where there's room
-/// for the exact number (the project's total). The binder rows' abbreviated "3.1k" is a different
-/// helper ([`abbreviate_word_count`]) because the two surfaces have different
-/// space budgets, not because the underlying count differs.
-pub(in crate::pages::book) fn format_word_count_full(count: u64) -> String {
-    let s = count.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    out
-}
-
 /// "3.1k" — abbreviated count for a binder row, which has one line and no
 /// room for "3,140". Mirrors `pages/dashboard.rs`'s private `format_word_count`
 /// (same rounding rule) rather than sharing it, since that one isn't public.

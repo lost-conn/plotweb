@@ -141,7 +141,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                     }
                 }
                 div { class: "mv-stats",
-                    span { class: "mv-words", {move || format!("{} words", binder_model::group(words()))} }
+                    span { class: "mv-words", {move || binder_model::words_phrase(words())} }
                     span { class: "mv-counts", {move || counts()} }
                     {super::word_goal::stats(__scope, state, store)}
                 }
@@ -700,7 +700,7 @@ fn render_words(__scope: &mut RenderScope, store: AppStore, words: Vec<String>, 
             {move || {
                 let n = binder_model::words_of(&words, &store.word_counts.get());
                 match (heading, n) {
-                    (true, n) => format!("{} words", binder_model::group(n)),
+                    (true, n) => binder_model::words_phrase(n),
                     (false, 0) => String::new(),
                     (false, n) => binder_model::group(n),
                 }

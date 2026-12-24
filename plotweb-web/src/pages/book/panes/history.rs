@@ -61,7 +61,7 @@ fn render_aside(__scope: &mut RenderScope, oid: Signal<String>, history_aside: S
                             class: "history-aside-passage",
                             div { class: "history-aside-head",
                                 Text { size: "sm", weight: "500", {passage.title.clone()} }
-                                Text { size: "xs", color: "dimmed", {format!("{} words", passage.word_count)} }
+                                Text { size: "xs", color: "dimmed", {format!("{} {}", passage.word_count, crate::binder_model::word_noun(passage.word_count))} }
                                 Button {
                                     variant: "subtle",
                                     size: "xs",

@@ -467,7 +467,7 @@ where
                                     style: "display: flex; align-items: center; gap: 8px; margin-bottom: 4px;",
                                     Badge { variant: "light", size: "sm", {format!("{}", i + 1)} }
                                     Text { weight: "600", size: "sm", {ch.title.clone()} }
-                                    Text { size: "xs", color: "dimmed", {format!("{} words", ch.word_count)} }
+                                    Text { size: "xs", color: "dimmed", {format!("{} {}", ch.word_count, crate::binder_model::word_noun(ch.word_count as u64))} }
                                 }
                                 Text { size: "xs", color: "dimmed",
                                     {ch.content_preview.clone()}
