@@ -91,6 +91,46 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+// ── Spreads ──────────────────────────────────────────────────────────────────
+//
+// Where the window has room, two screens are shown side by side, each exactly the column
+// a narrower window shows by itself. So a **screen stays one column**, whatever shows it:
+// the number in a stored place, a bookmark or the folio names the same text in both
+// layouts, and only turning (two at a time) and which screen stands on the left know
+// about spreads.
+
+/// Between the two columns of a spread (px).
+pub const GUTTER: f64 = 56.0;
+
+/// Kept clear at either edge of the window: the margins that turn the page
+/// (`.reader-turn`).
+const TURN_MARGIN: f64 = 64.0;
+
+/// How wide two pages side by side are, if they fit in `room`: `page` is one page's width
+/// with its `pad` either side. Where a page is as wide as the window (a phone), they never
+/// do.
+pub fn spread_width(room: f64, page: f64, pad: f64) -> Option<f64> {
+    let width = 2.0 * (page - 2.0 * pad) + GUTTER + 2.0 * pad;
+    (page > 1.0 && width + 2.0 * TURN_MARGIN <= room).then_some(width)
+}
+
+/// The first screen shown when `screen` is, `columns` at a time.
+pub fn spread_of(screen: i32, columns: i32) -> i32 {
+    let screen = screen.max(0);
+    screen - screen % columns.max(1)
+}
+
+/// The number (from 1) of the last screen shown with `first`.
+pub fn last_shown(first: i32, columns: i32, total: i32) -> i32 {
+    (first + columns.max(1)).min(total.max(1))
+}
+
+/// "3 / 9", or "3–4 / 9" on a spread.
+pub fn folio(first: i32, columns: i32, total: i32) -> String {
+    let (from, to) = (first + 1, last_shown(first, columns, total));
+    if to > from { format!("{from}\u{2013}{to} / {total}") } else { format!("{from} / {total}") }
+}
+
 // ── Places ───────────────────────────────────────────────────────────────────
 
 /// Where to open a page, or where the reader is in it.
@@ -317,6 +357,52 @@ mod tests {
         // Nothing measured (or a part with only a title): still somewhere.
         assert_eq!(place_at(0, &page, &[]), Some(at("c", 0)));
         assert_eq!(screen_of(&at("s", 1), &page, &[], 1), 0);
+    }
+
+    #[test]
+    fn a_spread_needs_room_for_two_whole_pages() {
+        // Two columns as wide as the one, the gutter, the margins and the page turns.
+        assert_eq!(spread_width(1332.0, 592.0, 18.0), Some(1204.0));
+        assert_eq!(spread_width(1331.0, 592.0, 18.0), None);
+        // A window no wider than its page: a phone, or anything before it is laid out.
+        assert_eq!(spread_width(375.0, 375.0, 18.0), None);
+        assert_eq!(spread_width(1440.0, 0.0, 18.0), None);
+    }
+
+    #[test]
+    fn a_stored_place_is_the_same_text_in_both_layouts() {
+        let page = content(
+            PageKind::Text,
+            &[("c", Opening::Plain, "a"), ("s1", Opening::Break, "b"), ("s2", Opening::Break, "c")],
+        );
+        let (spans, total) = ([span(0, 2), span(2, 5), span(5, 6)], 7);
+        let shows = |columns: i32, place: &Place| {
+            let first = spread_of(screen_of(place, &page, &spans, total), columns);
+            first..first + columns
+        };
+        for screen in 0..total {
+            // Saved in one column: the spread that opens there shows that screen.
+            let saved = place_at(screen, &page, &spans).unwrap();
+            assert_eq!(shows(1, &saved), screen..screen + 1);
+            assert!(shows(2, &saved).contains(&screen), "{saved:?}");
+            // Saved on a spread (its left screen): opens as its left screen, and on it again.
+            let left = spread_of(screen, 2);
+            let saved = place_at(left, &page, &spans).unwrap();
+            assert_eq!(shows(1, &saved), left..left + 1);
+            assert_eq!(shows(2, &saved), left..left + 2);
+        }
+        // The end of an odd number of screens: a spread with its left one filled.
+        assert_eq!(shows(2, &Place::End), 6..8);
+    }
+
+    #[test]
+    fn the_folio_counts_screens_not_spreads() {
+        assert_eq!(folio(2, 1, 7), "3 / 7");
+        assert_eq!(folio(2, 2, 7), "3\u{2013}4 / 7");
+        assert_eq!(folio(6, 2, 7), "7 / 7");
+        assert_eq!(folio(0, 2, 1), "1 / 1");
+        assert_eq!((last_shown(6, 2, 7), last_shown(0, 2, 7), last_shown(3, 1, 7)), (7, 2, 4));
+        assert_eq!((spread_of(5, 1), spread_of(5, 2), spread_of(4, 2), spread_of(-3, 2)), (5, 4, 4, 0));
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub mod audit;
 pub mod auth;
 pub mod backfill;
 pub mod backup;
+pub mod beta_downloads;
 pub mod beta_frozen;
 pub mod binder;
 pub mod checkpoint;
@@ -30,9 +31,11 @@ pub mod quarantine;
 pub mod rhype;
 pub mod rhype_migrate;
 pub mod reconcile;
+pub mod reports;
 pub mod routes;
 pub mod schema_backup;
 pub mod shadow;
+pub mod stored_body;
 pub mod structure;
 pub mod sync;
 pub mod token_auth;
@@ -97,6 +100,11 @@ pub struct AppState {
     /// Books whose binder is switched on (phase P, P7a; `PLOTWEB_BINDER_BOOKS`, every
     /// project-backed book by default) — see [`binder`].
     pub binder: binder::Binder,
+    /// The accounts that may read every report users send (`PLOTWEB_INBOX_ACCOUNTS`, nobody
+    /// by default) — see [`reports`].
+    pub inbox: reports::InboxAccounts,
+    /// How often each beta link may make a file to download.
+    pub downloads: beta_downloads::Limits,
 }
 
 impl AppState {
@@ -432,6 +440,8 @@ pub async fn build_state_with(
         client_gate: client_gate::ClientGate::from_env(),
         projects: projects::Projects::from_env(),
         binder: binder::Binder::from_env(),
+        inbox: reports::InboxAccounts::from_env(),
+        downloads: beta_downloads::Limits::default(),
     }
 }
 
@@ -541,6 +551,24 @@ pub fn api_router(state: AppState) -> Router {
         // The devices this account syncs from (phase P, P0). Session-only.
         .route("/api/devices", get(routes::devices::list))
         .route("/api/devices/{device_id}", delete(routes::devices::forget))
+        // Problems and ideas sent to whoever runs this server (not beta feedback): one's
+        // own, and the whole inbox for the accounts named in PLOTWEB_INBOX_ACCOUNTS.
+        .route(
+            "/api/reports",
+            get(routes::reports::mine)
+                .post(routes::reports::create)
+                .layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
+        .route(
+            "/api/reports/seen",
+            post(routes::reports::seen).layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
+        .route("/api/reports/summary", get(routes::reports::summary))
+        .route("/api/reports/inbox", get(routes::reports::inbox))
+        .route(
+            "/api/reports/inbox/{id}",
+            put(routes::reports::update).layer(DefaultBodyLimit::max(routes::reports::MAX_BODY)),
+        )
         .route("/api/books", get(routes::books::list))
         .route("/api/books", post(routes::books::create))
         .route("/api/books/missing", post(routes::books::missing))
@@ -661,6 +689,7 @@ pub fn api_router(state: AppState) -> Router {
             "/api/beta/{token}/pages/{id}",
             get(routes::beta::reader_page),
         )
+        .route("/api/beta/{token}/download", get(routes::export::reader_download))
         .route(
             "/api/beta/{token}/feedback",
             get(routes::beta::reader_list_feedback),

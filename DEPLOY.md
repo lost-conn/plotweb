@@ -140,6 +140,9 @@ jkbase secret set DATABASE_URL=sqlite:/data/plotweb.db
 jkbase secret set RESEND_API_KEY=<resend-api-key>
 jkbase secret set RESEND_FROM='PlotWeb <noreply@pw.lostconnection.dev>'
 jkbase secret set APP_URL=https://pw.lostconnection.dev
+
+# --- reports inbox — optional; nobody can read what users send if unset ---
+jkbase secret set PLOTWEB_INBOX_ACCOUNTS=<account id>
 ```
 
 Notes:
@@ -148,6 +151,11 @@ Notes:
   only delivers env via the secret mechanism, so they go through `secret set` too.
   All three point under `/data`, the mounted volume — so git book repos, the
   rhypedb metadata store, and the SQLite db all persist across redeploys.
+- **`PLOTWEB_INBOX_ACCOUNTS`** takes account **ids** (comma-separated), not usernames. To find
+  yours, open `/api/auth/me` while signed in, or set your username once: it is ignored, and the
+  boot log's `[reports]` line gives that account's id. Every MCP token of a named account that is
+  not limited to some projects can then read and answer the inbox too: limit or revoke the ones
+  that should not.
 - **`DIST_DIR`** is intentionally NOT set. The static SPA is served by jkbase's
   static server (the built `[sites.app]`), not by the backend binary, so the
   server's built-in `ServeDir` fallback is never hit by routed traffic.
@@ -219,7 +227,9 @@ git clone "$B/git/<book>/manuscript.bundle" /data/books/<book>/manuscript
 # the stores, wholesale
 mv /data/crdt /data/crdt.bad && cp -a "$B/crdt" /data/crdt
 mv /data/rhypedb /data/rhypedb.bad && cp -a "$B/rhypedb" /data/rhypedb
-cp -a "$B/sqlite/plotweb.db" /data/plotweb.db
+# SQLite: move its -wal away too (it would be replayed over the copy), and take the whole
+# directory back (the copy's own -wal, if it has one, holds its latest rows)
+mkdir /data/sqlite.bad && mv /data/plotweb.db* /data/sqlite.bad/ && cp -a "$B/sqlite/." /data/
 ```
 
 Restoring the stores takes the server back to the moment before F6 (anything written since is
@@ -244,6 +254,78 @@ during a rollback can revert a book's chapter list, titles and notes tree to the
 no new backup, and the F6 build gives any body F5 wrote only to git a canonical copy on
 boot; check the F5 logs for `canonical edit failed, writing git first`. See
 `docs/phase-f-retire-git.md` (F6, Rollback).
+
+## Desktop updates
+
+The desktop app updates itself from the newest GitHub release. A minute or so after start,
+then twice a day, it fetches `PlotWeb-update.manifest` from `releases/latest/download/`. If
+that names a newer version, the app downloads the file for this computer in the background
+and puts it in at the next start. The code is `plotweb-web/src/update/`; `machine.rs`
+describes each step and what a crash or power cut leaves.
+
+- **Signed.** The manifest names the version and, per file, its platform, packaging, size
+  and SHA-256, and is signed with an Ed25519 key. The app holds the public key
+  (`plotweb-web/update-key.pub`), so a release nobody signed, a changed file, an older
+  version or another platform's file is refused.
+- **A version that does not start is never installed.** The old version starts the new one
+  from a staging directory (`updates/` in the app's data directory) and waits. Only once
+  the new one has been up for ten seconds, or was closed normally, does it replace the
+  installed file, by one rename. Otherwise the old version carries on. After two failed
+  tries the version is left alone and Settings says so. The previous file is kept until
+  the new version has started well once more; three starts in a row that die bring it back.
+- **Which copies update.** Release builds only (`PLOTWEB_SELF_UPDATE` in the workflow), in
+  a folder the user can write. A checkout's build, a package manager's, or one run as root
+  only says in Settings that a newer version exists.
+- **Settings → Desktop app → Automatic updates** turns it off; then nothing is requested.
+- **Version 0.2.0 and older have no updater.** Whoever has one must download the first
+  version with the updater by hand, once.
+
+### Setting up the key (once)
+
+Until this is done the app looks for no updates, and a release carries no manifest.
+
+1. `gh auth status`: signed in, with rights to the repository's secrets.
+2. `./scripts/desktop-update-key.sh new --backup <file>`, on your own machine. It stores the
+   private key in the repository secret `PLOTWEB_UPDATE_SIGNING_KEY` and writes the public
+   one to `plotweb-web/update-key.pub`. Move the backup off the computer, somewhere safe.
+3. Commit `plotweb-web/update-key.pub` and merge it **before** tagging: the key has to be in
+   the build.
+4. Raise `version` in `plotweb-web/Cargo.toml` (and `Cargo.lock`), merge, and push the tag
+   `desktop-v<version>`.
+
+What a tag build does: key and secret both there, it signs, and checks the signature against
+`update-key.pub`; neither, it publishes without a manifest, with a warning; only one, or two
+that do not belong together, it fails before publishing. After adding a missing secret,
+re-run the failed job. Pull request and manual builds never use the secret.
+
+### Changing the key
+
+Installed apps know only the keys they were built with, so the new one has to reach them in
+a release signed with the old one:
+
+1. `./scripts/desktop-update-key.sh next --backup <file>`, commit `update-key.pub` (now with
+   both keys) and publish a release. It is still signed with the old key.
+2. When everyone has that version, `./scripts/desktop-update-key.sh use <file>`. Later
+   releases are signed with the new key. Anyone who skipped the release in step 1 needs one
+   download by hand.
+3. Remove the old key's line from `update-key.pub` in a later release.
+
+**If the key is lost** (the secret deleted, no backup): nothing breaks, but no installed app
+will accept another update. Delete the line in `update-key.pub`, run `new`, release, and
+everyone downloads that version by hand once.
+
+**If the key leaks:** whoever has it also has to get a file into this repository's releases
+to reach anyone, since the app only downloads from there. Rotate at once, but remove the old
+line in the release of step 1, and treat access to the repository as the thing to check.
+Apps on older versions trust the leaked key until they have updated.
+
+### Testing the updater
+
+`cargo test update::` in `plotweb-web/` covers the manifest, every step, and a power cut at
+each write. `scripts/test-desktop-update.py` runs real builds end to end on Linux, with a
+throwaway key, a local server and scratch directories. It uses the `update-test` feature,
+which lets the environment name the server and key and does not compile without debug
+assertions.
 
 ## Keep the two lockfiles' wasm-bindgen in step
 
@@ -314,19 +396,25 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = 3607ecd…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = 3e1caf0…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `3607ecd` is the current tip of that branch: f9e7389 (a merge whose tree is
-  exactly upstream `main`, 01d6512) plus our fork's PR 1, not upstream yet, which
-  adds `EditorHandle::finish_composition`. Our PRs
-  #836/#837/#838 landed upstream as #847/#846/#859, and #3042
-  (`rinch::font::register_font`, which the desktop build uses to register the
-  Typography panel's downloaded fonts) as d627e68. Repin every site above
-  as the `plotweb` branch advances; all sites must name the same rev.
+  `3e1caf0` is the current tip of that branch: upstream `main` at ba98c4f98 plus four
+  of our pull requests still open upstream: joeleaver/rinch#3878
+  (`EditorHandle::finish_composition`; a composed word is written where it was begun
+  when the author leaves it), #3880 (a click inside an `<svg>`), #3881 (marks waiting
+  at a caret; `EditorHandle::on_stored_marks_change`) and #3885 (native replies over 10 MB). Repin every site above as the
+  `plotweb` branch advances; all sites must name the same rev.
+- **yrs moves with rinch.** rinch builds its editor CRDT on yrs 0.28.2 from
+  `joeleaver/yrs-fork`, pinned by rev in rinch's own root `Cargo.toml`. We read body
+  documents with yrs directly, so the root `Cargo.toml` (`[workspace.dependencies]`)
+  and `plotweb-web/Cargo.toml` name **the same git URL and rev**. When a rinch repin
+  moves its yrs, move both of ours in the same commit; a different rev still
+  compiles, with two copies of yrs in one binary. `cargo tree -i yrs` must
+  show one version, in the root and in `plotweb-web`.
 - **Collab coordinated upgrades:** rinch-editor-collab changes what it writes
   without moving its format tag, and an older peer is poisoned by what a newer one
   writes (`SessionPoisoned`). The 172f1d7 → 5ff256a bump crosses several: since
@@ -336,8 +424,15 @@ source.
   5ff256a → f9e7389 bump leaves rinch-editor-collab and rinch-storage untouched;
   its one model change is rinch #2210: align-left on an unaligned block now
   stores an explicit `text_align: left` instead of leaving it unset. f9e7389 →
-  3607ecd leaves both crates untouched. Server and
-  SPA ship together, but a browser tab still running a pre-deploy bundle, or a
+  3607ecd leaves both crates untouched. 3607ecd → e37dc91 moves yrs from 0.27 to
+  the 0.28.2 fork and leaves the format tag alone. Checked with 30 sample documents
+  (each version read the other's bytes, and edits made by both converged on all 30)
+  and 12 stored bodies, which read the same: old and new peers can share a document.
+  Whole-number attributes are encoded differently, and both versions read both
+  encodings. Two Markdown conversions changed, both for the better: the text on the
+  line under a lone `<br>` is kept on import, and overlapping marks nest properly on
+  export. e37dc91 → 3e1caf0 leaves both crates untouched. The advice below still holds
+  for every bump. Server and SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.
 

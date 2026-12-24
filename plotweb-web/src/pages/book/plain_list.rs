@@ -181,6 +181,8 @@ pub(super) struct PlainRow {
     pub note: bool,
     /// In the manuscript's part, but left out of the manuscript (or inside what is).
     pub excluded: bool,
+    /// The manuscript it is in, when the project has several.
+    pub manuscript: Option<String>,
 }
 
 fn title_or_untitled(title: &str) -> String {
@@ -191,7 +193,7 @@ fn title_or_untitled(title: &str) -> String {
 /// (nested, excluded and chapter-local ones too), then the notes.
 pub(super) fn project_rows(project: &Project) -> Vec<PlainRow> {
     use plotweb_common::tree::{NodeId, Tree};
-    fn walk(tree: &Tree, id: &NodeId, depth: usize, note: bool, out: &mut Vec<PlainRow>) {
+    fn walk(tree: &Tree, id: &NodeId, depth: usize, note: bool, ms: Option<&str>, out: &mut Vec<PlainRow>) {
         let Some(record) = tree.record(id.as_str()) else { return };
         out.push(PlainRow {
             id: id.0.clone(),
@@ -200,20 +202,22 @@ pub(super) fn project_rows(project: &Project) -> Vec<PlainRow> {
             opens: binder_model::opens_of(tree, id.as_str()).unwrap_or(Opens::Note),
             note,
             excluded: !note && !tree.included(id.as_str()),
+            manuscript: ms.map(str::to_string),
         });
         for child in tree.children(id.as_str()) {
-            walk(tree, child, depth + 1, note, out);
+            walk(tree, child, depth + 1, note, ms, out);
         }
     }
     let tree = project.tree();
     let mut out = Vec::new();
+    let several = tree.manuscripts().len() > 1;
     for root in tree.manuscripts() {
         for child in tree.children(root.as_str()) {
-            walk(&tree, child, 0, false, &mut out);
+            walk(&tree, child, 0, false, several.then_some(root.as_str()), &mut out);
         }
     }
     for id in tree.top_notes() {
-        walk(&tree, id, 0, true, &mut out);
+        walk(&tree, id, 0, true, None, &mut out);
     }
     out
 }
@@ -232,6 +236,7 @@ pub(super) fn listed_rows(chapters: &[Chapter], sections: &[Chapter], notes: &[N
             opens: Opens::Chapter,
             note: false,
             excluded: !sections.is_empty() && !sections.iter().any(|s| s.id == c.id),
+            manuscript: None,
         })
         .collect();
 
@@ -256,6 +261,7 @@ pub(super) fn listed_rows(chapters: &[Chapter], sections: &[Chapter], notes: &[N
             opens: Opens::Note,
             note: true,
             excluded: false,
+            manuscript: None,
         });
         for child in tree.children.get(id).into_iter().flatten() {
             walk(child, depth + 1, by_id, tree, placed, out);
@@ -323,7 +329,10 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                         _ => String::new(),
                     }}
                 }
-                div { class: "bsec", span { class: "bsec-label", "Manuscript" } }
+                div { class: "bsec",
+                    span { class: "bsec-label", "Manuscript" }
+                    {super::tools::readers_button(__scope, state, store, None)}
+                }
                 for row in rows_in(state, store, false) {
                     div { key: {format!("{row:?}")}, style: "display: contents;", {row_node(__scope, state, store, row.clone())} }
                 }
@@ -352,7 +361,13 @@ fn nothing_listed(state: BookState, store: AppStore, what: &str) -> String {
 }
 
 fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: PlainRow) -> NodeHandle {
-    let PlainRow { id, title, depth, opens, excluded, .. } = row;
+    let PlainRow { id, title, depth, opens, excluded, note, manuscript } = row;
+    let previews = !note && !excluded;
+    let at = Signal::new((manuscript, id.clone()));
+    let preview = move || {
+        let (manuscript, id) = at.get();
+        super::tools::open_preview(state, store, manuscript, Some(id));
+    };
     let (data_id, open_id) = (id.clone(), id.clone());
     let is_open = std::rc::Rc::new(move || match state.focused().view.get() {
         BookPane::Editor(open) | BookPane::NoteEditor(open) => open == open_id,
@@ -371,9 +386,12 @@ fn row_node(__scope: &mut RenderScope, state: BookState, store: AppStore, row: P
                 let id = id.clone();
                 move || super::binder::open_row(state, store, &id, opens, super::stage::How::pressed())
             },
-            {title.clone()}
+            span { class: "plain-title", {title.clone()} }
             if excluded {
                 span { class: "plain-mark", "excluded" }
+            }
+            if previews {
+                {super::tools::preview_button(__scope, &title, preview)}
             }
         }
     }

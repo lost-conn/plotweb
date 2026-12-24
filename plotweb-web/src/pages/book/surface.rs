@@ -14,6 +14,7 @@
 //! the exits stop naming a pane at all, as 9d1311c made them stop naming an editor.
 //! An exit that leaves the page calls `flush::flush_all` instead.
 
+use rinch::prelude::*;
 use rinch_core::Signal;
 
 use crate::panes_model::{Opened, PaneId, Placement, View};
@@ -365,8 +366,7 @@ pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: 
 /// next node is loaded, so it takes no typing.
 pub(super) fn let_go(pane: PaneState) {
     let handle = pane.handle.get();
-    handle.stop_collaboration();
-    crate::local_store::release_surface(pane.id);
+    crate::local_store::detach(pane.id, &handle);
     handle.set_read_only(true);
     crate::local_store::text_did_not_come(pane.id);
     // Nor is it left to be read under the next one's title.
@@ -521,29 +521,71 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// Or unless this device could not open its copy of the body ("not-read"): what is shown is
 /// the server's, which may be older, and that is worth knowing before a word is typed into
 /// it. Once one is, `status` says what became of it ("not-opened", `super::stall`).
+///
+/// "Saved" is not said of an edit this device could not store and the server does not have
+/// ("not-stored", `crate::unstored::publish_not_stored`).
+///
+/// Or unless there is no text to show ("unreadable", `crate::unreadable`).
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
     let status = status.get();
     if crate::local_store::slow_to_open(pane) {
         "opening"
+    } else if crate::local_store::no_text(pane) {
+        "unreadable"
     } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
         "not-read"
+    } else if status == "saved" && not_stored(pane) {
+        "not-stored"
     } else {
         status
     }
 }
 
+/// Whether what `pane` holds is in no store at all: this device refused it, and the server
+/// has not confirmed it.
+fn not_stored(pane: PaneId) -> bool {
+    let Some(store) = crate::local_book::view_store() else { return false };
+    store.not_stored.with(|docs| {
+        !docs.is_empty()
+            && crate::local_store::doc_on(pane)
+                .is_some_and(|doc| docs.iter().any(|d| d.doc_id == doc && !d.on_server))
+    })
+}
+
+/// The save line's "not-stored" ([`shown_status`]). The banner says the rest.
+pub(super) const NOT_STORED: &str = "Not saved yet \u{2014} trying again";
+
 /// The save line's "not-read" ([`shown_status`]).
 pub(super) const NOT_READ: &str =
     "This device could not open its copy, so this may be an older one. Open it again.";
+
+/// Said where `pane`'s text would be, when the server cannot read it and this device has no
+/// copy. The editor beside it is hidden ([`text_style`]): an empty page would pass for it.
+pub(super) fn render_no_text(__scope: &mut RenderScope, pane: PaneState) -> NodeHandle {
+    rsx! {
+        div {
+            class: "text-unreadable",
+            role: "status",
+            style: {move || if crate::local_store::no_text(pane.id) { "" } else { "display:none;" }},
+            div { class: "text-unreadable-title", {crate::unreadable::TITLE} }
+            div { {crate::unreadable::EXPLAINED} }
+        }
+    }
+}
+
+/// `style` for `pane`'s editor, hidden while it has no text to show ([`render_no_text`]).
+pub(super) fn text_style(pane: PaneId, style: &'static str) -> &'static str {
+    if crate::local_store::no_text(pane) { "display:none;" } else { style }
+}
 
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";
 
 /// The author typed: the chrome fades while they write, unless this device turned that
-/// off (`store.chrome_fade_enabled`). Not for the end of a word the page ended itself: the
+/// off (`store.chrome_fade`). Not for the end of a word the page ended itself: the
 /// author has pressed something, and a phone's stops must not go from under the press.
 fn start_writing(state: BookState, store: AppStore) {
-    if store.chrome_fade_enabled.get() && !super::composing::let_go() {
+    if store.chrome_fade.get().fades() && !super::composing::let_go() {
         state.editor_writing.set(true);
     }
 }
@@ -705,6 +747,7 @@ pub(super) fn install(state: BookState, store: AppStore, pane: PaneState) {
 }
 
 fn hooks(state: BookState, store: AppStore, pane: PaneState) {
+    super::recount::install(state, store, pane);
     // Ctrl+B is Bold in the text and the binder elsewhere. The desktop's app-wide key
     // listener is asked before the editor's own keys and cannot see what has the keyboard;
     // this is asked before it, and only while this editor has it.
@@ -718,6 +761,10 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
         KEY_IN_PROSE.with(|k| k.set(!taken));
         taken
     });
+    #[cfg(target_arch = "wasm32")]
+    if rinch_core::untracked(|| store.editor_columns.get()) {
+        pane.handle.get().on_key(move |key| state.live() && super::columns::key(pane.id, key));
+    }
     // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so
@@ -727,8 +774,9 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
             return;
         }
         match pane.view.get() {
-            BookPane::Editor(_) => {
+            BookPane::Editor(id) => {
                 if !state.read_only.get() {
+                    crate::word_goals::typed(&state.bid_signal.get(), &id, &pane.handle.get(), store);
                     schedule_scene_save(state, store, pane);
                     start_writing(state, store);
                 }

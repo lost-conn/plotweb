@@ -144,6 +144,8 @@ async fn main() {
     // each book names (books oldest first; a body two books name stays with the first,
     // logged). Idempotent; never fails the boot. See `owners`.
     plotweb_server::owners::backfill(&state).await;
+    // Who may read the reports users send (PLOTWEB_INBOX_ACCOUNTS).
+    plotweb_server::reports::log_boot(&state).await;
 
     // Read-only: what migrating every book would do, without writing anything.
     if plotweb_server::projects::audit_requested() {

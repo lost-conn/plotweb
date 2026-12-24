@@ -12,7 +12,7 @@ automerge = "0.5"
 # already a workspace dep (features serde + markdown); rinch-editor-collab is the
 # body-CRDT seam, pulled at the SAME pin as everything else in the tree.
 rinch-editor-core = { workspace = true }
-rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "3607ecd", default-features = false }
+rinch-editor-collab = { git = "https://github.com/lost-conn/rinch", rev = "3e1caf0", default-features = false }
 plotweb-common = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -24,6 +24,6 @@ sha2 = "0.10"
 rusty-leveldb = "4.0.1"
 # The apply tests inspect state vectors directly, to prove an applied edit leaves a
 # history peers can still merge. Same yrs line rinch-editor-collab pulls.
-yrs = "0.27"
+yrs.workspace = true
 # Phase P1 property tests: replica convergence, legacy round trip, adapter equivalence.
 proptest = { version = "1", default-features = false, features = ["std"] }

@@ -151,6 +151,9 @@ pub enum SyncError {
     /// The merge did something a correct client never does (phase P, P3: a pushed
     /// `project:` write — see `plotweb_crdt::project::check_push`). Nothing was written.
     Refused(String),
+    /// The stored copy of a body cannot be read, and what was asked would have needed it or
+    /// replaced it (`crate::stored_body`). Nothing was written.
+    Damaged(String),
 }
 
 impl std::fmt::Display for SyncError {
@@ -163,6 +166,7 @@ impl std::fmt::Display for SyncError {
                 write!(f, "document shares no history with the canonical one")
             }
             SyncError::Refused(why) => write!(f, "write refused: {why}"),
+            SyncError::Damaged(why) => write!(f, "the stored copy could not be read: {why}"),
         }
     }
 }
@@ -214,6 +218,11 @@ pub struct DocManifest {
     /// what replaces git's file mtimes once git is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// A body's yrs state vector (v1, hex), as stored: what a damaged copy is known to have
+    /// held, so the device that replaces it can be told whether anything is missing
+    /// (`crate::stored_body`). Absent on structure documents and on what older servers wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_vector: Option<String>,
 }
 
 impl DocManifest {
@@ -257,7 +266,7 @@ pub fn read_manifest(store: &FsStore, doc_id: &str) -> Result<Option<DocManifest
 
 /// Load a doc's canonical snapshot bytes: the live generation's, or the flat blob a
 /// backfill wrote, or `None` when the server has never held this doc.
-fn load_snapshot(
+pub(crate) fn load_snapshot(
     store: &FsStore,
     doc_id: &str,
     manifest: Option<&DocManifest>,
@@ -284,11 +293,30 @@ fn save_snapshot(
     heads: Vec<String>,
     synced_at: Option<String>,
 ) -> Result<(), SyncError> {
+    save_snapshot_dated(store, doc_id, doc_type, prev, snapshot, heads, synced_at, true)
+}
+
+/// [`save_snapshot`]; `edited`: whether a change of content moves `updated_at` (all but
+/// bookkeeping: [`SyncRoundResult::only_bookkeeping`]).
+#[allow(clippy::too_many_arguments)]
+fn save_snapshot_dated(
+    store: &FsStore,
+    doc_id: &str,
+    doc_type: &str,
+    prev: Option<&DocManifest>,
+    snapshot: &[u8],
+    heads: Vec<String>,
+    synced_at: Option<String>,
+    edited: bool,
+) -> Result<(), SyncError> {
     let generation = next_gen(prev.and_then(|m| m.generation.as_deref()));
     let snap_key = format!("{doc_id}/{generation}/snapshot");
     block_on(store.put(&snap_key, snapshot)).map_err(|e| SyncError::Store(e.to_string()))?;
 
-    let (created_at, updated_at) = DocManifest::times_after_save(prev, &heads);
+    let (created_at, updated_at) = match prev {
+        Some(m) if !edited => (m.created_at.clone(), m.updated_at.clone()),
+        _ => DocManifest::times_after_save(prev, &heads),
+    };
     let manifest = DocManifest {
         doc_id: doc_id.to_string(),
         doc_type: prev
@@ -305,6 +333,7 @@ fn save_snapshot(
         epoch: prev.map(|m| m.epoch).unwrap_or(0),
         created_at,
         updated_at,
+        state_vector: is_body_doc(doc_id).then(|| crate::stored_body::state_of(snapshot)).flatten(),
     };
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
@@ -392,12 +421,27 @@ pub fn canonical_heads(
 }
 
 /// The canonical document's full snapshot bytes, or `None` when the server has never
-/// held this document. Read-only.
+/// held this document. Read-only. The bytes as they are: whoever reads a body asks
+/// [`canonical_body`], which knows a damaged copy from none.
 pub fn canonical_snapshot(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<u8>>, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
     let manifest = read_manifest(&store, doc_id)?;
     load_snapshot(&store, doc_id, manifest.as_ref())
+}
+
+/// A body's stored bytes with the heads recorded for them; `None` when nothing was ever
+/// stored, [`SyncError::Damaged`] when something was and it cannot be read
+/// (`crate::stored_body`). With or without the document's lock.
+pub fn canonical_body(crdt_dir: &Path, doc_id: &str) -> Result<Option<(Vec<u8>, Vec<String>)>, SyncError> {
+    use crate::stored_body::{read, Stored};
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    match read(&store, doc_id)? {
+        Stored::Absent => Ok(None),
+        Stored::Whole { bytes, manifest } => Ok(Some((bytes, manifest.map(|m| m.heads).unwrap_or_default()))),
+        Stored::Damaged(d) => Err(SyncError::Damaged(format!("{doc_id}: {}", d.why))),
+    }
 }
 
 /// A document's heads as its manifest records them (Automerge change hashes for a
@@ -560,7 +604,7 @@ pub fn backfill_doc_times(
 /// bookkeeping, and a list of chapters only opens the bodies that changed. A racing
 /// save at worst leaves one orphaned cache file under a generation it has already
 /// replaced, which the next save sweeps. `None` when the store has no such document or
-/// it cannot be read.
+/// it cannot be read: a damaged body has the count last taken of it, or none, never 0.
 pub fn body_word_count(crdt_dir: &Path, doc_id: &str) -> Result<Option<u64>, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
@@ -579,8 +623,10 @@ pub fn body_word_count(crdt_dir: &Path, doc_id: &str) -> Result<Option<u64>, Syn
     {
         return Ok(Some(count));
     }
-    let Some(bytes) = load_snapshot(&store, doc_id, manifest.as_ref())? else {
-        return Ok(None);
+    let bytes = match canonical_body(crdt_dir, doc_id) {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) | Err(SyncError::Damaged(_)) => return Ok(None),
+        Err(e) => return Err(e),
     };
     let Ok(content) = plotweb_crdt::materialize_body(&bytes) else {
         return Ok(None);
@@ -676,6 +722,7 @@ pub fn replace_canonical_from_git(
         // The same chapter, so the same birth; a rebuild is a content change.
         created_at: prev.as_ref().and_then(|m| m.created_at.clone()),
         updated_at: Some(now_stamp()),
+        state_vector: is_body_doc(doc_id).then(|| crate::stored_body::state_of(bytes)).flatten(),
     };
     let encoded =
         serde_json::to_vec(&manifest).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
@@ -724,6 +771,14 @@ pub fn adopt_doc(
     if manifest.as_ref().is_some_and(|m| m.synced_at.is_some()) {
         return Ok(Adoption::AlreadyOwned);
     }
+    // Over a body that cannot be read, only a copy with its text in it, and only once what
+    // is there has been set aside.
+    if is_body_doc(doc_id)
+        && let crate::stored_body::Stored::Damaged(damage) = crate::stored_body::read(&store, doc_id)?
+    {
+        crate::stored_body::accept(doc_id, &damage, full_doc)?;
+        crate::stored_body::set_aside(&store, doc_id)?;
+    }
 
     // Validate before writing: a doc we can't load is not a doc we should canonicalize.
     // Bodies are yrs (rinch #190), structure docs are Automerge — validate as whichever
@@ -764,6 +819,11 @@ pub fn adopt_doc(
 pub struct SyncRoundResult {
     pub reply: Vec<u8>,
     pub changed: bool,
+    /// Whether it did only bookkeeping (a word goal, or the words written toward one:
+    /// [`plotweb_crdt::project::goal`]; what a manuscript's new beta links start from:
+    /// [`plotweb_crdt::project::link_defaults`]). Stored and synced as any change,
+    /// but no edit of the project: its `updated_at` stays, and no version is recorded.
+    pub only_bookkeeping: bool,
 }
 
 pub fn sync_round(
@@ -851,11 +911,15 @@ fn sync_round_inner(
         .unwrap_or_default();
 
     let changed = doc.get_heads() != before;
+    let only_bookkeeping = changed
+        && doc_type == PROJECT_DOC_TYPE
+        && manifest.is_some()
+        && plotweb_crdt::project::goal::moved_only_bookkeeping(&mut doc, &before);
     if changed {
         // The client moved the canonical doc: republish it.
         let heads = doc.get_heads().iter().map(|h| h.to_string()).collect();
         let snapshot = doc.save();
-        save_snapshot(
+        save_snapshot_dated(
             &store,
             doc_id,
             doc_type,
@@ -863,6 +927,7 @@ fn sync_round_inner(
             &snapshot,
             heads,
             Some(now_stamp()),
+            !only_bookkeeping,
         )?;
     } else if let Some(m) = manifest.as_ref().filter(|m| m.synced_at.is_none()) {
         // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned,
@@ -879,7 +944,7 @@ fn sync_round_inner(
             .map_err(|e| SyncError::Store(e.to_string()))?;
     }
 
-    Ok(SyncRoundResult { reply, changed })
+    Ok(SyncRoundResult { reply, changed, only_bookkeeping })
 }
 
 /// The document's origins: every change with no dependencies.
@@ -930,7 +995,7 @@ fn merge_adds_an_origin(
 /// Single-poll drive of a `!Send` [`FsStore`] future — the native backend does its
 /// blocking work on first poll and resolves immediately (same pattern as
 /// [`crate::backfill`] and the client's `local_store`). `Pending` is unreachable here.
-fn block_on<F: Future>(fut: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     fn noop(_: *const ()) {}
     fn clone_raw(_: *const ()) -> RawWaker {
         RawWaker::new(std::ptr::null(), &VTABLE)
@@ -966,33 +1031,29 @@ pub fn is_body_doc(doc_id: &str) -> bool {
     doc_id.starts_with("chapter:") || doc_id.starts_with("note:") || doc_id.starts_with("node:")
 }
 
+/// The canonical yrs document for `doc_id`, as an exchange or an update meets it.
+enum BodyDoc {
+    /// Stored and readable; or nothing stored yet (`existed` false, the document empty).
+    Usable { doc: yrs::Doc, existed: bool },
+    /// Stored, and it cannot be read.
+    Damaged(crate::stored_body::Damage),
+}
+
 /// Load the canonical yrs document for `doc_id`.
 ///
-/// A body blob written before the yrs move is an Automerge document and cannot be
-/// decoded here. Rather than fail, it is treated as absent: the client then adopts
-/// (its own document is git-current, per §D8) and the stale blob is overwritten. That
-/// is also what makes the phase-C body backfill's output disposable.
-fn load_body_doc(store: &FsStore, doc_id: &str) -> Result<(yrs::Doc, bool), SyncError> {
-    use yrs::updates::decoder::Decode;
-    use yrs::{ReadTxn, Transact};
-
-    let manifest = read_manifest(store, doc_id)?;
-    let doc = yrs::Doc::new();
-    let Some(bytes) = load_snapshot(store, doc_id, manifest.as_ref())? else {
-        return Ok((doc, false));
-    };
-    let Ok(update) = yrs::Update::decode_v1(&bytes) else {
-        println!("[sync] {doc_id}: canonical blob predates the yrs move; treating as absent");
-        return Ok((doc, false));
-    };
-    {
-        let mut txn = doc.transact_mut();
-        if txn.apply_update(update).is_err() {
-            return Ok((yrs::Doc::new(), false));
-        }
-        let _ = txn.state_vector();
-    }
-    Ok((doc, true))
+/// A copy that does not decode (an Automerge blob from before the yrs move is one) is
+/// damage, never absence: it is replaced only by a copy with its text in it, and set aside
+/// first (`crate::stored_body`).
+fn load_body_doc(store: &FsStore, doc_id: &str) -> Result<BodyDoc, SyncError> {
+    use crate::stored_body::{decode, read, Damage, Stored};
+    Ok(match read(store, doc_id)? {
+        Stored::Absent => BodyDoc::Usable { doc: yrs::Doc::new(), existed: false },
+        Stored::Whole { bytes, manifest } => match decode(&bytes) {
+            Ok(doc) => BodyDoc::Usable { doc, existed: true },
+            Err(e) => BodyDoc::Damaged(Damage::undecodable(e, manifest)),
+        },
+        Stored::Damaged(damage) => BodyDoc::Damaged(damage),
+    })
 }
 
 /// The whole document as one update — how a body is stored and handed out.
@@ -1043,7 +1104,12 @@ pub fn body_exchange(
 
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
-    let (doc, _) = load_body_doc(&store, doc_id)?;
+    // A damaged copy answers as one holding nothing, so the device sends all of its own;
+    // whether that may take its place is `body_apply_told`'s to say.
+    let doc = match load_body_doc(&store, doc_id)? {
+        BodyDoc::Usable { doc, .. } => doc,
+        BodyDoc::Damaged(_) => yrs::Doc::new(),
+    };
 
     let client_sv = StateVector::decode_v1(client_state_vector)
         .map_err(|e| SyncError::BadMessage(format!("not a state vector: {e}")))?;
@@ -1065,22 +1131,44 @@ pub fn body_exchange(
     })
 }
 
-/// Apply a client's update to the canonical body document and republish it.
-///
-/// Returns whether the document actually moved. yrs is idempotent about updates it
-/// already has, so a repeat delivery is a no-op rather than a duplication.
+/// What a client's update did to a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyApplied {
+    /// Whether the document moved. yrs is idempotent about updates it already has, so a
+    /// repeat delivery is a no-op rather than a duplication.
+    pub changed: bool,
+    /// It took the place of a copy that could not be read (`crate::stored_body`).
+    pub restored: Option<crate::stored_body::Restored>,
+}
+
+/// [`body_apply_told`], for a caller that only asks whether the document moved.
 pub fn body_apply(
     crdt_dir: &Path,
     doc_id: &str,
     doc_type: &str,
     update: &[u8],
 ) -> Result<bool, SyncError> {
+    Ok(body_apply_told(crdt_dir, doc_id, doc_type, update)?.changed)
+}
+
+/// Apply a client's update to the canonical body document and republish it. Over a copy that
+/// cannot be read it is refused ([`SyncError::Damaged`]) unless it stands by itself, and
+/// what was there is set aside first. The caller holds the document's lock.
+pub fn body_apply_told(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    update: &[u8],
+) -> Result<BodyApplied, SyncError> {
     use yrs::updates::decoder::Decode;
     use yrs::Transact;
 
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
-    let (doc, existed) = load_body_doc(&store, doc_id)?;
+    let (doc, existed, damage) = match load_body_doc(&store, doc_id)? {
+        BodyDoc::Usable { doc, existed } => (doc, existed, None),
+        BodyDoc::Damaged(damage) => (yrs::Doc::new(), false, Some(damage)),
+    };
 
     let update = yrs::Update::decode_v1(update)
         .map_err(|e| SyncError::BadMessage(format!("not a yrs update: {e}")))?;
@@ -1092,10 +1180,18 @@ pub fn body_apply(
     }
     let after = body_bytes(&doc);
     if existed && after == before {
-        return Ok(false);
+        return Ok(BodyApplied { changed: false, restored: None });
     }
 
-    let manifest = read_manifest(&store, doc_id)?;
+    let (manifest, restored) = match damage {
+        None => (read_manifest(&store, doc_id)?, None),
+        Some(damage) => {
+            let restored = crate::stored_body::accept(doc_id, &damage, &after)?;
+            crate::stored_body::set_aside(&store, doc_id)?;
+            println!("[damaged] {doc_id}: replaced by a device's copy ({})", restored.word());
+            (damage.manifest, Some(restored))
+        }
+    };
     save_snapshot(
         &store,
         doc_id,
@@ -1106,7 +1202,7 @@ pub fn body_apply(
         vec![body_fingerprint(&after)],
         Some(now_stamp()),
     )?;
-    Ok(true)
+    Ok(BodyApplied { changed: true, restored })
 }
 
 /// Apply REST-shaped `content` to a body document as an **edit**, preserving both its
@@ -1136,9 +1232,11 @@ pub fn apply_body_content(
 ) -> Result<bool, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    // A copy that cannot be read is an error, never "nothing stored yet".
+    let existing = canonical_body(crdt_dir, doc_id)?;
     let manifest = read_manifest(&store, doc_id)?;
 
-    let Some(existing) = load_snapshot(&store, doc_id, manifest.as_ref())? else {
+    let Some((existing, _)) = existing else {
         // Nothing stored yet: a fresh projection *is* the whole history, so there is
         // nothing to orphan.
         let bytes = plotweb_crdt::project_body(content, kind).map_err(SyncError::Automerge)?;

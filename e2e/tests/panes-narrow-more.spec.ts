@@ -374,7 +374,7 @@ test.describe("on a phone", () => {
     await sheet.locator(".sc-sheet-head .sc-picker-x").click();
     await expect(sheet).toBeHidden();
     await binderUp(page);
-    await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+    await page.locator("#tool-timeline").click();
     const entry = page.locator("#notes-timeline-spine .spine-scene", { hasText: "Dawn" });
     await entry.tap();
     await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
@@ -419,7 +419,7 @@ test("with one pane open, a card and a tick dropped on its edge open beside it",
   // A tick of the timeline.
   await preset(page, "Single");
   await paneCount(page, 1);
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
   await paneCount(page, 1);
   await toTheRight(page, await middle('#timeline-pane .tl-hit-scene[data-title="Harbour"]'));

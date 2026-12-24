@@ -818,6 +818,20 @@ fn structure_notice_banner(store: AppStore) -> NodeHandle {
     }
 }
 
+/// This device cannot store the author's work just now (`AppStore::not_stored`). One line,
+/// whatever could not be stored, gone when all of it is.
+#[component]
+fn not_stored_banner(store: AppStore) -> NodeHandle {
+    rsx! {
+        div {
+            class: "not-stored",
+            role: "status",
+            style: "background: #5C3A3A; color: #FFF3F0; padding: 10px 16px; font-size: 14px;",
+            {move || crate::unstored::not_stored_message(&store.not_stored.get()).to_string()}
+        }
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
@@ -849,6 +863,9 @@ pub fn app_shell() -> NodeHandle {
                     store.sync_holds.get().iter().any(|h| h.book_id == b.id)
                 }) {
                     {upgrade_banner(__scope, store)}
+                }
+                if !store.not_stored.get().is_empty() {
+                    {not_stored_banner(__scope, store)}
                 }
                 if store.structure_notice.get().is_some() {
                     {structure_notice_banner(__scope, store)}
@@ -895,6 +912,16 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
                         {crate::pages::settings::settings_page(__scope)}
                     },
+                    Route::Reports => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::reports::reports_page(__scope)}
+                    },
+                    Route::ReportsInbox => div {
+                        class: "shell-route",
+                        style: "flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;",
+                        {crate::pages::reports::inbox_page(__scope)}
+                    },
                     Route::Project(_id) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
@@ -905,10 +932,10 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::reader::reader_page(__scope, _token)}
                     },
-                    Route::ReaderPreview(_book_id, _manuscript) => div {
+                    Route::ReaderPreview(_book_id, _manuscript, _section) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
-                        {crate::pages::reader::reader_preview_page(__scope, _book_id, _manuscript)}
+                        {crate::pages::reader::reader_preview_page(__scope, _book_id, _manuscript, _section)}
                     },
                 }
             }

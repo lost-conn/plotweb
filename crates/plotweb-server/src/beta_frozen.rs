@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::manuscript::{PageRead, PageRules, Part, Scope, Which};
+use crate::routes::export::Printed;
 
 /// The format version written into every frozen copy.
 const FROZEN_VERSION: u32 = 1;
@@ -66,6 +67,11 @@ pub struct ReaderBook {
     /// every copy frozen before there were pages, which stays as its reader knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<ReaderStructure>,
+    /// With no `structure`: the level a download prints a section's heading at, where
+    /// that is not 1 (0: none, the manuscript root's own text). Not in copies frozen
+    /// before there were downloads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headings: BTreeMap<String, usize>,
 }
 
 /// See [`ReaderBook::structure`].
@@ -146,19 +152,7 @@ impl ReaderBook {
     /// else, so nothing about the others can reach them.
     fn compose(&self, max_chapter_index: Option<i64>) -> Vec<(tree::Page, Vec<&Chapter>)> {
         let shown = self.accessible(max_chapter_index);
-        let flows: Vec<FlowSection> = shown
-            .iter()
-            .map(|c| {
-                let place = self.structure.as_ref().and_then(|s| s.sections.get(&c.id));
-                FlowSection {
-                    id: c.id.as_str().into(),
-                    ancestors: place
-                        .map(|p| p.ancestors.iter().map(|a| a.as_str().into()).collect())
-                        .unwrap_or_default(),
-                    heading: place.map_or(1, |p| p.heading),
-                }
-            })
-            .collect();
+        let flows: Vec<FlowSection> = shown.iter().map(|c| self.flow(c)).collect();
         tree::compose(&flows, self.page_level())
             .into_iter()
             .map(|page| {
@@ -166,6 +160,38 @@ impl ReaderBook {
                 (page, chapters)
             })
             .collect()
+    }
+
+    /// A section as the page composition takes it.
+    fn flow(&self, chapter: &Chapter) -> FlowSection {
+        let place = self.structure.as_ref().and_then(|s| s.sections.get(&chapter.id));
+        FlowSection {
+            id: chapter.id.as_str().into(),
+            ancestors: place
+                .map(|p| p.ancestors.iter().map(|a| a.as_str().into()).collect())
+                .unwrap_or_default(),
+            heading: place.map_or(1, |p| p.heading),
+        }
+    }
+
+    /// What a download by a reader limited to `max_chapter_index` holds: the sections
+    /// that reader may open, as an export prints them, and the rules of their pages.
+    pub fn printed(&self, max_chapter_index: Option<i64>) -> (Vec<Printed>, PageRules) {
+        let sections = self
+            .accessible(max_chapter_index)
+            .into_iter()
+            .map(|c| {
+                let flow = self.flow(c);
+                Printed {
+                    title: c.title.clone(),
+                    content: Some(c.content.clone()),
+                    level: self.headings.get(&c.id).copied().unwrap_or(flow.heading),
+                    flow,
+                }
+            })
+            .collect();
+        let show_titles = self.structure.as_ref().is_some_and(|s| s.show_titles);
+        (sections, PageRules { page_level: self.page_level(), show_titles })
     }
 
     fn page_level(&self) -> usize {
@@ -428,8 +454,15 @@ pub async fn live_book(state: &AppState, book_id: &str, which: Which<'_>) -> Res
         .filter(|p| p.limit != p.chapter.sort_order)
         .map(|p| (p.chapter.id.clone(), p.limit))
         .collect();
+    let headings = match structure {
+        Some(_) => BTreeMap::new(),
+        None => parts.iter().filter(|p| p.heading != 1).map(|p| (p.chapter.id.clone(), p.heading)).collect(),
+    };
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
     let mut book = live_book_with(state, book_id, chapters, limits, structure).await;
+    if let Some(book) = book.as_mut() {
+        book.headings = headings;
+    }
     if let (Some(book), Some((title, fonts))) = (book.as_mut(), own) {
         book.title = title;
         book.font_settings = serde_json::from_str(&fonts).ok();
@@ -472,6 +505,7 @@ async fn live_book_with(
         chapters,
         limits,
         structure,
+        headings: BTreeMap::new(),
     })
 }
 
@@ -506,6 +540,7 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         chapters,
         limits: BTreeMap::new(),
         structure: None,
+        headings: BTreeMap::new(),
     })
 }
 
@@ -523,15 +558,20 @@ pub async fn read_frozen(state: &AppState, link_id: &str) -> Option<ReaderBook> 
         .ok()
 }
 
-/// Freeze `book` as `link_id`'s pinned copy and return the value for `pinned_commit`:
-/// the copy's SHA-256 (40 hex characters) — or, when `keep_commit` is given (a copy
-/// converted from a git pin), that commit, so the badge the author knows stays put.
-pub async fn write_frozen(
-    state: &AppState,
-    link_id: &str,
-    mut book: ReaderBook,
-    keep_commit: Option<&str>,
-) -> Result<String, String> {
+/// Held over every change to an existing link's row or frozen copy, so two of them
+/// never interleave (a pin crossing an unpin would leave a pinned link with no copy).
+pub(crate) static LINK_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A copy rendered and not yet stored, with the value it gives `pinned_commit`.
+pub(crate) struct Frozen {
+    bytes: Vec<u8>,
+    pub marker: String,
+}
+
+/// Render `book` as a frozen copy. Its marker is the copy's SHA-256 (40 hex characters),
+/// or, when `keep_commit` is given (a copy converted from a git pin), that commit, so
+/// the badge the author knows stays put.
+fn freeze(mut book: ReaderBook, keep_commit: Option<&str>) -> Result<Frozen, String> {
     book.version = FROZEN_VERSION;
     book.frozen_at = crate::sync::now_stamp();
     let bytes = serde_json::to_vec(&book).map_err(|e| format!("encode: {e}"))?;
@@ -539,12 +579,43 @@ pub async fn write_frozen(
         Some(commit) => commit.to_string(),
         None => hex::encode(Sha256::digest(&bytes))[..40].to_string(),
     };
+    Ok(Frozen { bytes, marker })
+}
+
+/// Store a rendered copy as `link_id`'s. The write is atomic: when it fails, any copy
+/// already there is still there, whole.
+pub(crate) async fn store_frozen(state: &AppState, link_id: &str, frozen: Frozen) -> Result<(), String> {
     let crdt_dir = state.crdt_dir.clone();
     let key = frozen_key(link_id);
-    tokio::task::spawn_blocking(move || crate::sync::store_put(&crdt_dir, &key, &bytes))
+    tokio::task::spawn_blocking(move || crate::sync::store_put(&crdt_dir, &key, &frozen.bytes))
         .await
         .map_err(|e| format!("worker: {e}"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// Whether `link_id` has a frozen copy stored, readable or not. `Err` when the store
+/// cannot say.
+pub(crate) async fn has_frozen(state: &AppState, link_id: &str) -> Result<bool, String> {
+    let crdt_dir = state.crdt_dir.clone();
+    let key = frozen_key(link_id);
+    tokio::task::spawn_blocking(move || crate::sync::store_get(&crdt_dir, &key))
+        .await
+        .map_err(|e| format!("worker: {e}"))?
+        .map(|found| found.is_some())
+        .map_err(|e| e.to_string())
+}
+
+/// Freeze `book` as `link_id`'s pinned copy and return the value for `pinned_commit`
+/// (see [`freeze`]).
+pub async fn write_frozen(
+    state: &AppState,
+    link_id: &str,
+    book: ReaderBook,
+    keep_commit: Option<&str>,
+) -> Result<String, String> {
+    let frozen = freeze(book, keep_commit)?;
+    let marker = frozen.marker.clone();
+    store_frozen(state, link_id, frozen).await?;
     Ok(marker)
 }
 
@@ -561,26 +632,42 @@ pub async fn delete_frozen(state: &AppState, link_id: &str) {
     }
 }
 
-/// Pin a link to its manuscript as it is now. Returns the `pinned_commit` value.
-pub async fn pin_now(state: &AppState, book_id: &str, link_id: &str, which: Which<'_>) -> Result<String, String> {
-    let book = live_book(state, book_id, which)
-        .await?
-        .ok_or_else(|| "the book could not be read".to_string())?;
-    write_frozen(state, link_id, book, None).await
+/// The copy a pin of `spec` would store, without storing it: `"HEAD"` is manuscript
+/// `which` of the book as it is now, anything else a git commit (the pre-F4 API, still
+/// accepted while git exists).
+pub(crate) async fn prepare_pin(
+    state: &AppState,
+    book_id: &str,
+    which: Which<'_>,
+    spec: &str,
+) -> Result<Frozen, String> {
+    if spec.eq_ignore_ascii_case("HEAD") {
+        let book = live_book(state, book_id, which)
+            .await?
+            .ok_or_else(|| "the book could not be read".to_string())?;
+        freeze(book, None)
+    } else {
+        let book = book_at_commit(state, book_id, spec)
+            .await
+            .ok_or_else(|| format!("commit {spec} could not be read"))?;
+        freeze(book, Some(spec))
+    }
 }
 
-/// Pin a link to an explicit git commit (the pre-F4 API, still accepted while git
-/// exists). Returns the `pinned_commit` value: the commit itself.
-pub async fn pin_commit(
+/// Pin a new link (`spec` as in [`prepare_pin`]): store its copy and return the
+/// `pinned_commit` value. An existing link's pin has an order to keep
+/// (`routes::beta::update_link`).
+pub async fn pin(
     state: &AppState,
     book_id: &str,
     link_id: &str,
-    commit: &str,
+    which: Which<'_>,
+    spec: &str,
 ) -> Result<String, String> {
-    let book = book_at_commit(state, book_id, commit)
-        .await
-        .ok_or_else(|| format!("commit {commit} could not be read"))?;
-    write_frozen(state, link_id, book, Some(commit)).await
+    let frozen = prepare_pin(state, book_id, which, spec).await?;
+    let marker = frozen.marker.clone();
+    store_frozen(state, link_id, frozen).await?;
+    Ok(marker)
 }
 
 /// What the reader behind a link is shown: the frozen copy for a pinned link (git at
@@ -689,11 +776,26 @@ pub async fn convert_git_pins(state: &AppState) -> ConvertSummary {
         summary.pinned += 1;
         let link_id = row.string("uuid").unwrap_or_default();
         let book_id = row.string("book_id").unwrap_or_default();
+        // The author can be at this link while the server converts.
+        let _writes = LINK_WRITES.lock().await;
+        let now = state
+            .rhype
+            .find_one(format!("BetaLink.filter(.uuid == {}).limit(1)", crate::rhype::quote(&link_id)))
+            .await;
+        if let Ok(now) = now
+            && now.and_then(|r| r.string("pinned_commit")).as_deref() != Some(commit.as_str())
+        {
+            continue;
+        }
         if read_frozen(state, &link_id).await.is_some() {
             summary.already += 1;
             continue;
         }
-        match pin_commit(state, &book_id, &link_id, &commit).await {
+        let converted = match book_at_commit(state, &book_id, &commit).await {
+            Some(book) => write_frozen(state, &link_id, book, Some(&commit)).await,
+            None => Err(format!("commit {commit} could not be read")),
+        };
+        match converted {
             Ok(_) => {
                 summary.converted += 1;
                 println!("[beta] link {link_id}: froze pinned commit {commit}");

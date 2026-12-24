@@ -115,13 +115,31 @@ export async function moveTo(page: Page, title: string, dest: string | RegExp) {
   await expect(dialog).toBeHidden();
 }
 
-/** Set the manuscript's level stack from the manuscript view. */
+/** The manuscript page's Settings on show: its tab, where the pane is too narrow for them to
+ * stand beside the cards. */
+export async function showSettings(page: Page) {
+  await expect(page.locator("#manuscript-view")).toBeVisible();
+  const settings = page.locator('#manuscript-view [data-half="settings"]');
+  if (!(await settings.isVisible())) await page.locator("#manuscript-view").getByRole("tab", { name: "Settings" }).click();
+  await expect(settings).toBeVisible();
+}
+
+/** The manuscript page's cards on show, as [`showSettings`]. */
+export async function showContent(page: Page) {
+  await expect(page.locator("#manuscript-view")).toBeVisible();
+  const content = page.locator('#manuscript-view [data-half="content"]');
+  if (!(await content.isVisible())) await page.locator("#manuscript-view").getByRole("tab", { name: "Content" }).click();
+  await expect(content).toBeVisible();
+}
+
+/** Set the manuscript's level stack from the manuscript view, and leave its cards on show. */
 export async function setLevels(page: Page, manuscriptTitle: string, levels: string) {
   await row(page, manuscriptTitle).locator(".brow").click();
-  await expect(page.locator("#manuscript-view")).toBeVisible();
+  await showSettings(page);
   await page.locator("#level-stack-input").fill(levels);
   await page.locator("#manuscript-view").getByRole("button", { name: "Set levels" }).click();
   await expect(page.locator("#level-stack")).toHaveText(levels.split(/\s*[›>,]\s*/).join(" › "));
+  await showContent(page);
 }
 
 /** The included sections the server serves (reading order). */

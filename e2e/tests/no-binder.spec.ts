@@ -55,7 +55,8 @@ function watchWrites(page: Page, bookId: string): string[] {
 /** Nothing on the page offers to change the book. */
 async function expectNoEditing(page: Page) {
   await expect(page.locator("#binder")).toHaveCount(0);
-  await expect(page.locator(".bsec-add, .bmore")).toHaveCount(0);
+  await expect(page.locator(".bsec-add, .badd, .bmore")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Typography|New manuscript/i })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Add chapter|New chapter|Add note|New note/i })).toHaveCount(0);
 }
 
@@ -128,6 +129,18 @@ test.describe("on the ordinary server", () => {
     await page.waitForTimeout(3000);
     expect(writes.filter((w) => !/\/sync\//.test(w))).toEqual([]);
     expect(await serverText(page, bookId, "chapters", "Opening")).not.toContain("read-only page");
+
+    // What reads still works from here: its beta readers, and the preview of a chapter.
+    await returnChrome(page);
+    await page.locator("#plain-list .breaders").click();
+    await expect(page.getByRole("heading", { name: "Beta Readers" })).toBeVisible();
+    // Its settings, what new links start from among them, are not here to change.
+    await expect(page.locator("#ms-beta-readers:visible, #link-defaults:visible")).toHaveCount(0);
+    await expect(plainRow(page, "The harbour").locator(".bprev")).toHaveCount(0);
+    await plainRow(page, "Opening").hover();
+    await plainRow(page, "Opening").locator(".bprev").click();
+    await expect(page).toHaveURL(new RegExp(`/preview/${bookId}\\?section=`));
+    await expect(page.locator("#reader-content")).toContainText("The first words.", { timeout: 15_000 });
 
     // The server switches it: the same page, reloaded, is the binder.
     await page.unrouteAll({ behavior: "ignoreErrors" });

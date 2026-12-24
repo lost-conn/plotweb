@@ -119,12 +119,6 @@ and needs no rule: every book requires schema 4.
 
 ## Known failures
 
-They predate the binder. A run that fails only on these is clean; anything else is new.
-
-- **Default** (`npm test`): `cutover-degraded-save.spec.ts` ("a save the server cannot store
-  is shown to the author"), `cutover-inline-atoms.spec.ts` ("a blockquote says it is not
-  saving"), `text-alignment.spec.ts` ("centering a paragraph holds in the editor…"). The
-  first two failed on every project-backed book before; the third failed in every mode.
-- **Flips**, **git**: none.
+None, in any of the three. A failure is new, or a flake worth reading the trace of.
 
 `typography.spec.ts` ("body font choice via the picker") skips itself without a network.

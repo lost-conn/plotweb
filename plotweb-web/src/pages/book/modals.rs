@@ -12,11 +12,7 @@
 //!   binder asks nothing: it goes to the trash, with an Undo.)
 //! - **Tier 3 — [`Sheet`](crate::components::sheet::Sheet).** A right-hand
 //!   slide-over (bottom sheet under 768px) for long or multi-step work:
-//!   Import, Export, Book settings, Create/Edit beta link.
-//!
-//! Create/Edit beta link were ~95% identical, including duplicated one-off
-//! inline styles; `beta_link_sheet_fields` is now the one body both render,
-//! parametrized on which signal set backs it rather than duplicated per mode.
+//!   Import, Export, Book settings, Create/Edit beta link (`beta_links.rs`).
 
 use rinch::prelude::*;
 use wasm_bindgen::JsCast;
@@ -30,81 +26,6 @@ use crate::store::AppStore;
 
 use super::state::BookState;
 use super::BookPane;
-
-/// The max-chapters + pin-version + username fields shared by Create and Edit
-/// beta link — previously duplicated verbatim (including the same hand-rolled
-/// checkbox markup) between the two modals. Takes the signals directly rather
-/// than a value+setter pair per field: every field here is read live inside
-/// reactive closures anyway (`value_fn`/`checked_fn`), so a `Signal` is what
-/// both call sites already have on hand.
-#[allow(clippy::too_many_arguments)]
-fn beta_link_sheet_fields(
-    __scope: &mut RenderScope,
-    reader_name: Signal<String>,
-    max_chapter_text: Signal<String>,
-    pin_version: Signal<bool>,
-    username: Signal<String>,
-    error: Signal<Option<String>>,
-    max_chapter_input_id: &'static str,
-    onsubmit: impl Fn() + 'static + Copy,
-) -> NodeHandle {
-    rsx! {
-        Fragment {
-            TextInput {
-                label: "Reader Name",
-                placeholder: "e.g. Alice, Book Club, etc.",
-                value_fn: move || reader_name.get(),
-                oninput: move |v: String| reader_name.set(v),
-                onsubmit: onsubmit,
-            }
-            Space { h: "md" }
-            Text { size: "sm", color: "dimmed",
-                "Optionally restrict how many chapters the reader can access:"
-            }
-            Space { h: "xs" }
-            div {
-                style: "display: flex; align-items: center; gap: 8px;",
-                Text { size: "sm", "Max chapters:" }
-                input {
-                    id: max_chapter_input_id,
-                    r#type: "number",
-                    min: "1",
-                    placeholder: "All",
-                    value: {move || max_chapter_text.get()},
-                    oninput: move |v: String| max_chapter_text.set(v),
-                    style: "width: 80px; padding: 4px 8px; border: 1px solid var(--rinch-color-border); border-radius: 4px; background: var(--rinch-color-surface); color: var(--rinch-color-text); font-size: 13px;",
-                }
-            }
-            Space { h: "md" }
-            div {
-                style: "display: flex; align-items: center; gap: 8px; cursor: pointer;",
-                onclick: move || pin_version.update(|v| *v = !*v),
-                div {
-                    style: "width: 20px; height: 20px; border: 1px solid var(--rinch-color-border); border-radius: 3px; display: flex; align-items: center; justify-content: center; font-size: 14px;",
-                    {move || if pin_version.get() { "\u{2713}" } else { "" }}
-                }
-                Text { size: "sm", "Pin to current version" }
-            }
-            Text { size: "xs", color: "dimmed",
-                "If pinned, the reader sees a snapshot of the book as it is now. Otherwise, they always see the latest version."
-            }
-            Space { h: "md" }
-            TextInput {
-                label: "PlotWeb Username (optional)",
-                placeholder: "Attach to a registered user",
-                value_fn: move || username.get(),
-                oninput: move |v: String| username.set(v),
-            }
-            Text { size: "xs", color: "dimmed",
-                "If set, this user will see the book on their dashboard."
-            }
-            if let Some(ref err) = error.get() {
-                Space { h: "xs" }
-                Text { size: "xs", color: "red", {err.clone()} }
-            }
-        }
-    }
-}
 
 /// Open the import sheet, empty, importing into the open manuscript (as a new one when
 /// there is none, P9d).
@@ -128,7 +49,11 @@ pub(super) fn open_export(state: BookState, store: AppStore) {
     state.export_selected.set(all);
     state.export_format.set("md");
     state.export_error.set(None);
+    state.export_saved.set(None);
     state.export_loading.set(false);
+    state.export_sending.set(false);
+    // A wait left over from the sheet's last opening exports nothing.
+    state.export_run.set(state.export_run.get() + 1);
     state.show_export_modal.set(true);
 }
 
@@ -167,24 +92,20 @@ fn render_import_into(__scope: &mut RenderScope, state: BookState, store: AppSto
     }
 }
 
-/// Render the book page's overlays: one `Dialog` (restore) and four `Sheet`s (import,
-/// export, book settings, beta link — the last covering both create and edit).
+/// Render the book page's overlays: one `Dialog` (restore) and three `Sheet`s (import,
+/// export, book settings).
 ///
 /// Takes the handful of closures the overlays invoke on submit — everything
 /// else comes off `state`/`store`.
-pub(super) fn render<SBS, ABL, UBL>(
+pub(super) fn render<SBS>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
     book_id: String,
     save_book_settings: SBS,
-    add_beta_link: ABL,
-    update_beta_link: UBL,
 ) -> NodeHandle
 where
     SBS: Fn() + 'static + Copy,
-    ABL: Fn() + 'static + Copy,
-    UBL: Fn() + 'static + Copy,
 {
     let BookState {
         show_restore_confirm,
@@ -193,19 +114,6 @@ where
         edit_book_title,
         edit_book_desc,
         edit_book_cover,
-        show_beta_link_modal,
-        new_beta_reader_name,
-        new_beta_max_chapter_text,
-        new_beta_max_chapter,
-        new_beta_pin_version,
-        new_beta_username,
-        beta_link_error,
-        editing_beta_link,
-        edit_beta_reader_name,
-        edit_beta_max_chapter_text,
-        edit_beta_max_chapter,
-        edit_beta_pinned,
-        edit_beta_username,
         show_import_modal,
         import_preview,
         import_full_chapters,
@@ -218,25 +126,10 @@ where
         export_format,
         export_selected,
         export_loading,
+        export_saved,
+        export_sending,
         ..
     } = state;
-
-    let submit_new_beta_link = move || {
-        // Parse the max chapter input from its bound signal.
-        match new_beta_max_chapter_text.get().parse::<i64>() {
-            Ok(n) => new_beta_max_chapter.set(Some(n - 1)), // 0-indexed
-            Err(_) => new_beta_max_chapter.set(None),
-        }
-        add_beta_link();
-    };
-
-    let submit_edit_beta_link = move || {
-        match edit_beta_max_chapter_text.get().parse::<i64>() {
-            Ok(n) => edit_beta_max_chapter.set(Some(n - 1)), // 0-indexed
-            Err(_) => edit_beta_max_chapter.set(None),
-        }
-        update_beta_link();
-    };
 
     rsx! {
         Fragment {
@@ -273,6 +166,9 @@ where
                         let of_pane = state.at(in_pane);
                         // Onto the manuscript whose versions these are (P9c).
                         let ms = of_pane.history.ms.get();
+                        // What the version puts in or takes out counts toward the
+                        // manuscript's word goal, if it has one.
+                        let counted = crate::word_goals::Restoring::of(&bid, ms.as_deref(), store);
                         api::post_keeping_error_body::<_, serde_json::Value>(
                             &format!("/api/books/{}/history/{}/restore{}", bid, oid, super::open_ms::query(ms.as_deref(), '?')),
                             &serde_json::json!({}),
@@ -292,6 +188,9 @@ where
                                     return;
                                 }
                                 show_restore_confirm.set(None);
+                                if let Some(counted) = counted {
+                                    counted.done(store);
+                                }
                                 // A version that took back a node from another manuscript
                                 // says so (P9b's `taken_back`).
                                 if let Ok(reply) = &result
@@ -322,7 +221,7 @@ where
                                     if project {
                                         crate::local_book::refresh_word_counts(&bid_ch, store);
                                     }
-                                    api::get::<Vec<Chapter>>(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
+                                    crate::unreadable::get_chapters(&format!("/api/books/{}/{}", bid_ch, list), move |ch_result| {
                                         if !state.live() {
                                             return;
                                         }
@@ -458,72 +357,6 @@ where
                 }
             }
 
-            // ── Tier 3 — Sheet: Create beta link ────────────────────────
-            Sheet {
-                opened_fn: move || show_beta_link_modal.get(),
-                onclose: move || show_beta_link_modal.set(false),
-                title: "Create Beta Reader Link",
-
-                {beta_link_sheet_fields(
-                    __scope,
-                    new_beta_reader_name,
-                    new_beta_max_chapter_text,
-                    new_beta_pin_version,
-                    new_beta_username,
-                    beta_link_error,
-                    "beta-max-chapter-input",
-                    submit_new_beta_link,
-                )}
-                Space { h: "lg" }
-                Group {
-                    justify: "flex-end",
-                    Button {
-                        variant: "subtle",
-                        onclick: move || show_beta_link_modal.set(false),
-                        "Cancel"
-                    }
-                    Button {
-                        onclick: submit_new_beta_link,
-                        "Create"
-                    }
-                }
-            }
-
-            // ── Tier 3 — Sheet: Edit beta link ───────────────────────────
-            // Same body as Create (`beta_link_sheet_fields`), bound to the
-            // `edit_beta_*` signal set instead of `new_beta_*` — this and the
-            // sheet above were ~95% identical, including duplicated one-off
-            // inline styles, before that helper existed.
-            Sheet {
-                opened_fn: move || editing_beta_link.get().is_some(),
-                onclose: move || editing_beta_link.set(None),
-                title: "Edit Beta Reader Link",
-
-                {beta_link_sheet_fields(
-                    __scope,
-                    edit_beta_reader_name,
-                    edit_beta_max_chapter_text,
-                    edit_beta_pinned,
-                    edit_beta_username,
-                    beta_link_error,
-                    "beta-edit-max-chapter-input",
-                    submit_edit_beta_link,
-                )}
-                Space { h: "lg" }
-                Group {
-                    justify: "flex-end",
-                    Button {
-                        variant: "subtle",
-                        onclick: move || editing_beta_link.set(None),
-                        "Cancel"
-                    }
-                    Button {
-                        onclick: submit_edit_beta_link,
-                        "Save"
-                    }
-                }
-            }
-
             // ── Tier 3 — Sheet: Import manuscript ───────────────────────
             Sheet {
                 opened_fn: move || show_import_modal.get(),
@@ -638,7 +471,7 @@ where
                                     style: "display: flex; align-items: center; gap: 8px; margin-bottom: 4px;",
                                     Badge { variant: "light", size: "sm", {format!("{}", i + 1)} }
                                     Text { weight: "600", size: "sm", {ch.title.clone()} }
-                                    Text { size: "xs", color: "dimmed", {format!("{} words", ch.word_count)} }
+                                    Text { size: "xs", color: "dimmed", {format!("{} {}", ch.word_count, crate::binder_model::word_noun(ch.word_count as u64))} }
                                 }
                                 Text { size: "xs", color: "dimmed",
                                     {ch.content_preview.clone()}
@@ -691,6 +524,13 @@ where
                                             crate::local_book::rest_chapters(&bid, |ch| {
                                                 ch.extend(new_chapters.clone())
                                             });
+                                            // Into a manuscript with a word goal they count.
+                                            if state.live()
+                                                && made.is_none()
+                                                && let crate::binder_model::ImportInto::Manuscript(root) = state.import_into.get()
+                                            {
+                                                crate::word_goals::imported(&bid, &root, &new_chapters, store);
+                                            }
                                             // A project-backed book learns them through
                                             // its project: fetch that now.
                                             crate::local_book::pull_soon(&bid);
@@ -821,7 +661,18 @@ where
 
                 if let Some(err) = export_error.get() {
                     Space { h: "sm" }
-                    Text { size: "sm", color: "red", {err} }
+                    div { role: "alert",
+                        Text { size: "sm", color: "red", {err} }
+                    }
+                }
+                if export_sending.get() {
+                    Space { h: "sm" }
+                    div { id: "export-progress",
+                        Text { size: "sm", color: "dimmed", {super::send_first::SENDING} }
+                    }
+                }
+                div { class: "export-saved", role: "status",
+                    {move || export_saved.get().map(|path| format!("Saved to {path}")).unwrap_or_default()}
                 }
 
                 Space { h: "lg" }
@@ -833,61 +684,14 @@ where
                             show_export_modal.set(false);
                             export_error.set(None);
                         },
-                        "Cancel"
+                        {move || if export_saved.get().is_some() { "Close" } else { "Cancel" }}
                     }
                     Button {
-                        onclick: move || {
-                            let sel = export_selected.get();
-                            if sel.is_empty() {
-                                export_error.set(Some("Select at least one chapter.".to_string()));
-                                return;
-                            }
-                            let bid = bid_signal.get();
-                            let fmt = export_format.get();
-                            let root = super::open_ms::current(state, store);
-                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get(), root.as_deref());
-                            let total = offered.len();
-                            // Named only when the project has several (P9c, §5.3).
-                            let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '&');
-                            // Whole book → omit the chapters param entirely.
-                            let url = if sel.len() >= total && offered.iter().all(|c| sel.contains(&c.id)) {
-                                format!("/api/books/{}/export?format={}{ms}", bid, fmt)
-                            } else {
-                                let ids: Vec<String> = offered
-                                    .iter()
-                                    .filter(|c| sel.contains(&c.id))
-                                    .map(|c| c.id.clone())
-                                    .collect();
-                                if ids.is_empty() {
-                                    export_error.set(Some("Select at least one chapter.".to_string()));
-                                    return;
-                                }
-                                format!(
-                                    "/api/books/{}/export?format={}&chapters={}{ms}",
-                                    bid,
-                                    fmt,
-                                    ids.join(",")
-                                )
-                            };
-                            export_loading.set(true);
-                            export_error.set(None);
-                            let fallback = format!("manuscript.{}", fmt);
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match api::download_file(&url, &fallback).await {
-                                    Ok(()) => {
-                                        show_export_modal.set(false);
-                                    }
-                                    Err(e) => {
-                                        export_error.set(Some(e.message));
-                                    }
-                                }
-                                export_loading.set(false);
-                            });
-                        },
+                        onclick: move || super::export::start(state, store),
                         {move || if export_loading.get() {
                             "Exporting...".to_string()
                         } else {
-                            format!("Export {} chapters", export_selected.get().len())
+                            crate::binder_model::export_button_label(export_selected.get().len())
                         }}
                     }
                 }

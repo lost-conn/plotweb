@@ -5,9 +5,9 @@
 //! `rinch_http` invokes the callback on the UI thread, so the closure can update
 //! rinch Signals directly. JSON (de)serialization and error extraction stay here.
 //!
-//! File upload/download (`upload_file`/`upload_image`/`download_file`) are still
-//! web-only (they use `web_sys` File/Blob/anchor); native file I/O is a later
-//! phase. They are `#[cfg(target_arch = "wasm32")]`.
+//! [`save_file`] saves a file on both (the author's export and a beta reader's copy).
+//! File upload (`upload_file`/`upload_image`) is still web-only (it uses `web_sys`
+//! File/Blob); native file dialogs are a later phase.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -86,6 +86,19 @@ const DEFAULT_SERVER: &str = match option_env!("PLOTWEB_DEFAULT_SERVER") {
 /// Resolve an API path to the full URL for the current platform.
 fn full_url(path: &str) -> String {
     format!("{}{}", base_url(), path)
+}
+
+/// The address people reach this app's server at, for a link to be opened elsewhere: the
+/// page's own origin on web, the configured server on desktop.
+pub fn server_origin() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::platform::window().and_then(|w| w.location().origin().ok()).unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        base_url()
+    }
 }
 
 /// A request to **our** server: names this client (`x-plotweb-client`, phase P) so the
@@ -222,13 +235,233 @@ pub struct BinError {
     pub message: String,
 }
 
+// ── Requests that must end ───────────────────────────────────────────────────
+//
+// The sync engine runs one exchange of a document at a time and waits for its answer, so a
+// request that never gets one (a connection that died without a word, a server that hangs)
+// would stop that document for the rest of the session with nothing having failed. The
+// document requests below ([`get_bytes`], [`get_canonical`], [`post_bytes`]) therefore give
+// up, and answer as when offline (status 0).
+//
+// - **Web**: the browser has no useful limit of its own. The fetch is aborted, so its
+//   connection is let go and no late answer can arrive.
+// - **Desktop**: rinch's client gives up by itself, 60 s after the request began whatever
+//   its size.
+
+/// How long the server may stay silent: well past what a busy one takes, and past the
+/// other requests of a page full of images going first on a phone's connection.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const SILENCE_MS: u32 = 60_000;
+
+/// How long each request is waited for, by its url.
+#[derive(Default)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct Patience {
+    /// Times each url was given up on since it last answered in ordinary time.
+    given_up: std::collections::HashMap<String, u32>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+impl Patience {
+    /// How long to wait for `url` to begin its answer, `sending` bytes going up first. The
+    /// browser does not tell how far they are, so they are given the time a very poor
+    /// connection needs (4 KB a second); and one given up on is waited for twice as long the
+    /// next time, up to eight times, so a slow connection is not cut off again and again.
+    fn wait_ms(&self, url: &str, silence_ms: u32, sending: usize) -> u32 {
+        let sending_ms = u32::try_from(sending / 4).unwrap_or(u32::MAX).min(600_000);
+        silence_ms.saturating_add(sending_ms) << self.given_up.get(url).copied().unwrap_or(0).min(3)
+    }
+
+    fn gave_up(&mut self, url: &str) {
+        *self.given_up.entry(url.to_string()).or_insert(0) += 1;
+    }
+
+    /// `url` answered after `took_ms`. One that needed more than the ordinary time goes on
+    /// getting it.
+    fn answered(&mut self, url: &str, silence_ms: u32, took_ms: f64) {
+        if took_ms < f64::from(silence_ms) {
+            self.given_up.remove(url);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_patiently(req: Request, on_done: impl FnOnce(Result<Response, HttpError>) + 'static) {
+    fetch(req, on_done);
+}
+
+#[cfg(target_arch = "wasm32")]
+use patient::fetch_patiently;
+
+/// `rinch_http::fetch` for the browser, given up on when nothing comes ([`Patience`]).
+/// rinch's own takes no abort signal.
+#[cfg(target_arch = "wasm32")]
+mod patient {
+    use super::{HttpError, Patience, Request, Response, SILENCE_MS};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    thread_local! {
+        static PATIENCE: RefCell<Patience> = RefCell::default();
+    }
+
+    /// [`SILENCE_MS`], or what a test asks for (`localStorage["plotweb_sync_wait_ms"]`).
+    fn silence_ms() -> u32 {
+        crate::platform::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("plotweb_sync_wait_ms").ok().flatten())
+            .and_then(|ms| ms.trim().parse().ok())
+            .unwrap_or(SILENCE_MS)
+    }
+
+    /// Aborts a request unless it is told in time to wait on.
+    struct Watch {
+        controller: web_sys::AbortController,
+        timer: Cell<Option<rinch_core::TimeoutHandle>>,
+        gave_up: Rc<Cell<bool>>,
+    }
+
+    impl Watch {
+        fn wait(&self, ms: u32) {
+            self.stop();
+            let (controller, gave_up) = (self.controller.clone(), self.gave_up.clone());
+            self.timer.set(Some(rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(ms, move || {
+                    gave_up.set(true);
+                    controller.abort();
+                })
+            })));
+        }
+
+        fn stop(&self) {
+            if let Some(timer) = self.timer.take() {
+                rinch_core::clear_timeout(timer);
+            }
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    pub(super) fn fetch_patiently(req: Request, on_done: impl FnOnce(Result<Response, HttpError>) + 'static) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = run(&req).await;
+            // One reactive transaction, as rinch's own fetch answers.
+            rinch_core::batch(|| on_done(result));
+        });
+    }
+
+    async fn run(req: &Request) -> Result<Response, HttpError> {
+        let controller = web_sys::AbortController::new().map_err(network)?;
+        let watch = Watch { controller, timer: Cell::new(None), gave_up: Rc::default() };
+        let silence = silence_ms();
+        let began = js_sys::Date::now();
+        let sending = req.body.as_ref().map_or(0, Vec::len);
+        watch.wait(PATIENCE.with(|p| p.borrow().wait_ms(&req.url, silence, sending)));
+        let result = exchange(req, &watch, silence).await;
+        watch.stop();
+        PATIENCE.with(|p| {
+            let mut patience = p.borrow_mut();
+            if result.is_ok() {
+                patience.answered(&req.url, silence, js_sys::Date::now() - began);
+            } else if watch.gave_up.get() {
+                patience.gave_up(&req.url);
+            }
+        });
+        match result {
+            Err(_) if watch.gave_up.get() => Err(HttpError::Network("the server did not answer in time".into())),
+            result => result,
+        }
+    }
+
+    async fn exchange(req: &Request, watch: &Watch, silence: u32) -> Result<Response, HttpError> {
+        let invalid = |e: JsValue| HttpError::InvalidRequest(format!("{e:?}"));
+        let init = web_sys::RequestInit::new();
+        init.set_method(req.method.as_str());
+        init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+        init.set_signal(Some(&watch.controller.signal()));
+        if let Some(body) = &req.body {
+            init.set_body(&js_sys::Uint8Array::from(&body[..]).into());
+        }
+        let request = web_sys::Request::new_with_str_and_init(&req.url, &init).map_err(invalid)?;
+        for (name, value) in &req.headers {
+            request.headers().set(name, value).map_err(invalid)?;
+        }
+        let window = crate::platform::window().ok_or_else(|| HttpError::Network("no window".into()))?;
+        let resp: web_sys::Response =
+            JsFuture::from(window.fetch_with_request(&request)).await.map_err(network)?.unchecked_into();
+
+        let mut headers = Vec::new();
+        for pair in js_sys::try_iter(&resp.headers()).ok().flatten().into_iter().flatten().flatten() {
+            let pair: js_sys::Array = pair.unchecked_into();
+            if let (Some(name), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
+                headers.push((name, value));
+            }
+        }
+        // Read as it comes: a long document on a slow connection is no silence.
+        let mut body = Vec::new();
+        if let Some(stream) = resp.body() {
+            let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+            loop {
+                watch.wait(PATIENCE.with(|p| p.borrow().wait_ms(&req.url, silence, 0)));
+                let chunk = JsFuture::from(reader.read()).await.map_err(read)?;
+                if js_sys::Reflect::get(&chunk, &"done".into()).map_err(read)?.is_truthy() {
+                    break;
+                }
+                let value = js_sys::Reflect::get(&chunk, &"value".into()).map_err(read)?;
+                body.extend(js_sys::Uint8Array::new(&value).to_vec());
+            }
+        }
+        Ok(Response { status: resp.status(), headers, body })
+    }
+
+    fn network(e: JsValue) -> HttpError {
+        HttpError::Network(format!("{e:?}"))
+    }
+
+    fn read(e: JsValue) -> HttpError {
+        HttpError::Body(format!("{e:?}"))
+    }
+}
+
+#[cfg(test)]
+mod patience_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_body_and_a_slow_connection_are_given_more_time() {
+        let mut p = Patience::default();
+        assert_eq!(p.wait_ms("/a", SILENCE_MS, 40), 60_010);
+        // A long chapter's whole document at 4 KB a second.
+        assert!(p.wait_ms("/a", SILENCE_MS, 1_000_000) >= 60_000 + 240_000);
+        for expected in [120_000, 240_000, 480_000, 480_000] {
+            p.gave_up("/a");
+            assert_eq!(p.wait_ms("/a", SILENCE_MS, 0), expected);
+        }
+        assert_eq!(p.wait_ms("/b", SILENCE_MS, 0), 60_000, "another request's own");
+        p.answered("/a", SILENCE_MS, 200_000.0);
+        assert_eq!(p.wait_ms("/a", SILENCE_MS, 0), 480_000, "it answers, but needs the time");
+        p.answered("/a", SILENCE_MS, 300.0);
+        assert_eq!(p.wait_ms("/a", SILENCE_MS, 0), 60_000);
+        for _ in 0..4 {
+            p.gave_up("/a");
+        }
+        assert!(p.wait_ms("/a", SILENCE_MS, usize::MAX) >= 660_000, "and never overflows");
+    }
+}
+
 /// `GET url`, yielding the raw response bytes. `Ok(None)` for `204 No Content`.
 ///
 /// Used to fetch a canonical Automerge document whole — see the sync engine's
 /// provenance handshake.
 pub fn get_bytes(url: &str, on_done: impl FnOnce(Result<Option<Vec<u8>>, BinError>) + 'static) {
     let req = ours(Request::get(&full_url(url)));
-    fetch(req, move |res| {
+    fetch_patiently(req, move |res| {
         on_done(match res {
             Err(e) => Err(BinError {
                 status: 0,
@@ -259,7 +492,7 @@ pub struct CanonicalDoc {
 /// `GET url`, yielding the canonical document together with its identity headers.
 pub fn get_canonical(url: &str, on_done: impl FnOnce(Result<CanonicalDoc, BinError>) + 'static) {
     let req = ours(Request::get(&full_url(url)));
-    fetch(req, move |res| {
+    fetch_patiently(req, move |res| {
         on_done(match res {
             Err(e) => Err(BinError {
                 status: 0,
@@ -304,7 +537,7 @@ pub fn post_bytes(
     let req = ours(Request::post(&full_url(url)))
         .header("Content-Type", "application/octet-stream")
         .body(body);
-    fetch(req, move |res| {
+    fetch_patiently(req, move |res| {
         on_done(match res {
             // A transport error means we could not reach the server at all.
             Err(e) => Err(BinError {
@@ -325,6 +558,104 @@ pub fn delete_req<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCal
     let req = ours(Request::delete(&full_url(url))).header("Content-Type", "application/json");
     let url = url.to_string();
     fetch(req, move |res| on_done(parse::<T>(&url, res)));
+}
+
+/// Save a file our server makes (`GET url`) where the reader keeps downloads: the browser's
+/// own download on web, the Downloads folder on desktop. `on_done` gets the path when
+/// nothing but the caller will show it (desktop).
+pub fn save_file(url: &str, fallback_name: &str, on_done: impl ApiCallback<Option<String>>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (url, fallback) = (url.to_string(), fallback_name.to_string());
+        wasm_bindgen_futures::spawn_local(async move {
+            on_done(web_files::download_file(&url, &fallback).await.map(|()| None));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fallback = fallback_name.to_string();
+        fetch(ours(Request::get(&full_url(url))), move |res| {
+            let failed = |message: String| ApiError { status: 0, message };
+            on_done(match res {
+                Err(e) => Err(failed(e.to_string())),
+                Ok(resp) if resp.status >= 400 => Err(ApiError {
+                    status: resp.status,
+                    message: serde_json::from_str::<plotweb_common::ApiError>(&resp.text())
+                        .map(|e| e.error)
+                        .unwrap_or_else(|_| format!("HTTP {}", resp.status)),
+                }),
+                Ok(resp) => {
+                    let name = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+                        .and_then(|(_, v)| content_disposition_filename(v))
+                        .unwrap_or(fallback);
+                    crate::platform::native_downloads_dir()
+                        .ok_or_else(|| failed("There is no Downloads folder to save to.".into()))
+                        .and_then(|dir| {
+                            write_new(&dir, &name, &resp.body)
+                                .map_err(|e| failed(format!("Could not save to {}: {e}", dir.display())))
+                        })
+                        .map(|path| Some(path.display().to_string()))
+                }
+            });
+        });
+    }
+}
+
+/// Write `bytes` as `name` in `dir`, or as "name (1)", "name (2)", … so nothing already
+/// there is replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_new(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    // The name comes from the server: never a path.
+    let name = std::path::Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or("download");
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    let mut n = 0;
+    loop {
+        let path = dir.join(if n == 0 { name.to_string() } else { format!("{stem} ({n}){ext}") });
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                return match file.write_all(bytes) {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The file name in a `Content-Disposition` header.
+fn content_disposition_filename(cd: &str) -> Option<String> {
+    let start = cd.find("filename=")? + "filename=".len();
+    let name = cd[start..].split(';').next()?.trim().trim_matches('"');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_file_never_replaces_one_nor_leaves_its_folder() {
+        let dir = std::env::temp_dir().join(format!("plotweb-save-{}", uuid::Uuid::new_v4()));
+        let named = |p: std::path::PathBuf| p.strip_prefix(&dir).unwrap().display().to_string();
+        assert_eq!(named(write_new(&dir, "salt.epub", b"one").unwrap()), "salt.epub");
+        assert_eq!(named(write_new(&dir, "salt.epub", b"two").unwrap()), "salt (1).epub");
+        assert_eq!(std::fs::read(dir.join("salt.epub")).unwrap(), b"one");
+        assert_eq!(named(write_new(&dir, "../../salt.epub", b"three").unwrap()), "salt (2).epub");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cd = "attachment; filename=\"tidewater.epub\"";
+        assert_eq!(content_disposition_filename(cd).as_deref(), Some("tidewater.epub"));
+        assert_eq!(content_disposition_filename("attachment"), None);
+    }
 }
 
 // ── Web-only file transfer ───────────────────────────────────────────────────
@@ -384,7 +715,7 @@ mod web_files {
     /// Trigger a browser download of a binary GET endpoint (session credentials),
     /// saving via a temporary object URL + synthetic `<a download>` click. The
     /// filename comes from `Content-Disposition`, falling back to `fallback_name`.
-    pub async fn download_file(url: &str, fallback_name: &str) -> Result<(), ApiError> {
+    pub(super) async fn download_file(url: &str, fallback_name: &str) -> Result<(), ApiError> {
         let init = RequestInit::new();
         init.set_method("GET");
         init.set_credentials(RequestCredentials::SameOrigin);
@@ -416,10 +747,10 @@ mod web_files {
                 .and_then(|t| t.as_string())
                 .unwrap_or_default();
             if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
-                return Err(ApiError { status: 0, message: err.error });
+                return Err(ApiError { status, message: err.error });
             }
             return Err(ApiError {
-                status: 0,
+                status,
                 message: format!("HTTP {}", status),
             });
         }
@@ -429,7 +760,7 @@ mod web_files {
             .get("Content-Disposition")
             .ok()
             .flatten()
-            .and_then(|cd| content_disposition_filename(&cd))
+            .and_then(|cd| super::content_disposition_filename(&cd))
             .unwrap_or_else(|| fallback_name.to_string());
 
         let blob_promise = resp.blob().map_err(|e| ApiError {
@@ -469,22 +800,6 @@ mod web_files {
         web_sys::Url::revoke_object_url(&object_url).ok();
 
         Ok(())
-    }
-
-    fn content_disposition_filename(cd: &str) -> Option<String> {
-        let start = cd.find("filename=")? + "filename=".len();
-        let rest = cd[start..].trim();
-        let name = rest
-            .split(';')
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .trim_matches('"');
-        if name.is_empty() {
-            None
-        } else {
-            Some(name.to_string())
-        }
     }
 
     /// Upload an image for a book via multipart form data.
@@ -544,22 +859,15 @@ mod web_files {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web_files::{download_file, upload_file, upload_image};
+pub use web_files::{upload_file, upload_image};
 
-// Native stubs: file upload/download need OS file dialogs / filesystem I/O
-// (Phase 3, "fonts + images on native"). For now they fail cleanly so the call
-// sites compile for desktop.
+// Native stubs: file upload needs OS file dialogs (Phase 3, "fonts + images on
+// native"). For now they fail cleanly so the call sites compile for desktop.
+// (Downloads are [`save_file`].)
 #[cfg(not(target_arch = "wasm32"))]
 mod native_files {
     use super::ApiError;
     use serde::de::DeserializeOwned;
-
-    pub async fn download_file(_url: &str, _fallback_name: &str) -> Result<(), ApiError> {
-        Err(ApiError {
-            status: 0,
-            message: "file download is not supported on native yet".into(),
-        })
-    }
 
     pub async fn upload_image(
         _book_id: &str,
@@ -583,4 +891,4 @@ mod native_files {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_files::{download_file, upload_file, upload_image};
+pub use native_files::{upload_file, upload_image};

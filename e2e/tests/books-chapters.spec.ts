@@ -39,16 +39,14 @@ test("leaving the editor immediately after typing does not lose the edit", async
   const prose = "An edit made right before navigating away.";
   await typeInEditor(page, prose);
 
-  // Immediately leave the editor pane (no debounce wait) via a footer tool,
-  // which must flush the pending save. Typography demoted from a sidebar
-  // section header to an icon in the `.ws-tools` footer strip; `open_typography_pane`
-  // still calls `flush_editor_if_active()` before switching panes (book/mod.rs).
+  // Immediately leave the editor pane (no debounce wait) via Typography
+  // (its button is in the project's title row), which must flush the pending save.
   //
-  // `.ws-tools` lives inside `.book-sidebar`, which the chrome-collapse
+  // It lives inside `.book-sidebar`, which the chrome-collapse
   // (Stage: chrome fade-away) hides at zero width while `is-writing` — bring
   // it back first, exactly as an author moving the mouse to the sidebar would.
   await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   // Come back to the chapter.
   await openChapter(page, "Chapter One");
   await expect(page.locator("#editor-main")).toContainText(prose);

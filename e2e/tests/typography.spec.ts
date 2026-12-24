@@ -4,10 +4,8 @@ import { createBook, registerNewUser } from "./helpers";
 /**
  * Typography / font-settings persistence coverage.
  *
- * "Typography" is an icon button in the sidebar's footer tools strip
- * (`.ws-tools .tool[data-tip="Typography"]`, `pages/book/mod.rs`) — demoted
- * from an equal-weight sidebar section header since these panes open far less
- * often than the manuscript. Clicking it flips `active_pane` to
+ * "Typography" is an icon button in the sidebar's project title row
+ * (`#tool-typography`, `pages/book/mod.rs`). Clicking it flips `active_pane` to
  * `BookPane::Typography` and, ~100ms later, imperatively
  * builds the pane's controls via `setup_font_pickers` (book.rs ~3170):
  *   - the spacing grid (`#spacing-selector-grid`) gets native `<select>`s
@@ -27,13 +25,9 @@ import { createBook, registerNewUser } from "./helpers";
  * exists (proving `setup_font_pickers`' deferred build ran and its change
  * listeners are attached — the selects and their handlers are wired in the same
  * synchronous closure).
- *
- * Typography is no longer a sidebar section header: it was demoted to an icon
- * button in the footer tools strip (`.ws-tools .tool[data-tip="Typography"]`,
- * `pages/book/mod.rs`) alongside Beta readers / History / Preview.
  */
 async function openTypographyPane(page: Page) {
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await expect(page.locator("#pw-paragraph-spacing")).toBeVisible();
 }
 

@@ -122,8 +122,15 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
             }
             // A note made on this device (its project not pushed yet), or the server out
             // of reach: open it from what this device has (phase P, P3).
+            match &result {
+                Ok(_) => crate::unreadable::read(&note_id),
+                Err(e) if crate::unreadable::says_so(e) => crate::unreadable::mark(&note_id),
+                Err(_) => {}
+            }
+            // As for a chapter (`chapters::fetch_chapter`).
+            let unreadable = rinch_core::untracked(|| crate::unreadable::is(&note_id));
             let result = match result {
-                Err(_) if crate::local_book::is_project(&bid_open) => store
+                Err(_) if unreadable || crate::local_book::is_project(&bid_open) => store
                     .notes
                     .get()
                     .into_iter()
@@ -140,7 +147,10 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
                     crate::local_store::text_did_not_come(pane.id);
                 }
             }
-            if let Ok(note) = result {
+            if let Ok(mut note) = result {
+                if unreadable {
+                    note.content.clear();
+                }
                 if show {
                     // The view moves now: what the pane showed is written out first.
                     match surface::set_view(state, store, pane, BookPane::NoteEditor(note_id.clone())) {
@@ -188,7 +198,7 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
                     handle.clone(),
                     bid.clone(),
                     note_id.clone(),
-                    note.content.clone(),
+                    (!unreadable).then(|| note.content.clone()),
                 );
                 if pane.heading_edited() {
                     surface::schedule_note_save(state, store, pane);

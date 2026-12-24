@@ -3,26 +3,31 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
-    BetaFeedback, BetaReaderLink, Book, Chapter, CreateBetaLinkRequest,
-    NoteTree, NotesResponse,
-    UpdateBetaLinkRequest, UpdateBookRequest,
+    BetaFeedback, BetaReaderLink, Book,
+    NoteTree,
+    UpdateBookRequest,
 };
 
 use crate::api;
 use crate::fonts;
 use crate::pages::editor_utils;
-use crate::router;
-use crate::store::{AppStore, Route};
+use crate::store::AppStore;
 
+mod beta_links;
 mod binder;
 mod calendar_form;
 mod chrome_zone;
+mod columns;
+#[cfg(any(target_arch = "wasm32", test))]
+mod columns_motion;
 mod composing;
 mod css;
 mod feedback;
 mod flush;
 mod follow;
 mod duplicate;
+mod export;
+mod send_first;
 mod manuscripts;
 mod modals;
 mod ms_filter;
@@ -37,6 +42,7 @@ mod panes;
 pub(crate) mod perf_panes;
 mod plain_list;
 mod quote_highlight;
+mod recount;
 mod scene_card;
 mod scene_nav;
 pub(crate) mod sigils;
@@ -50,6 +56,7 @@ mod views;
 mod ribbon;
 mod timeline_layout;
 mod timeline_rows;
+mod tools;
 
 use state::BookState;
 
@@ -110,7 +117,7 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                 None
             }
         };
-        api::get::<Vec<Chapter>>(&format!("/api/books/{}/chapters", bid), move |ch_result| {
+        crate::unreadable::get_chapters(&format!("/api/books/{}/chapters", bid), move |ch_result| {
             if !state.live() {
                 return;
             }
@@ -157,7 +164,7 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
             // or `book:` where it has none) and project it over the REST signals. On
             // divergence the document wins.
             let bid_book = bid.clone();
-            api::get::<NotesResponse>(&format!("/api/books/{}/notes", bid), move |notes_result| {
+            crate::unreadable::get_notes(&format!("/api/books/{}/notes", bid), move |notes_result| {
                 if !state.live() {
                     return;
                 }
@@ -239,26 +246,15 @@ pub fn book_page(book_id: String) -> NodeHandle {
     panes::timeline::restore(state);
     // The manuscript filter's result, once per write or filter change (P8d).
     ms_filter::install(state, store);
+    // How much feedback waits on each manuscript.
+    tools::install(state, store);
     // Only the fields `book_page`'s own closures (not a pane/modal file) touch directly
     // are destructured here; the rest ride along on `state`, passed whole to the
     // `panes::*::render` / `modals::render` calls at the bottom of this function.
     let BookState {
         editor_writing,
         bid_signal,
-        beta_links,
         beta_feedback,
-        show_beta_link_modal,
-        new_beta_reader_name,
-        new_beta_max_chapter,
-        editing_beta_link,
-        edit_beta_reader_name,
-        edit_beta_max_chapter,
-        new_beta_pin_version,
-        edit_beta_pinned,
-        new_beta_username,
-        edit_beta_username,
-        beta_link_error,
-        history,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -346,6 +342,26 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
             // Last: the stored layout waits for it (`stage::install`).
             state.opened_as.set(now);
+        });
+    });
+
+    // A text the server could not read can be read again: a pane that had nothing to show
+    // for it opens it.
+    __scope.create_effect(move || {
+        let waiting: Vec<_> = state
+            .all_panes()
+            .into_iter()
+            .filter(|p| match p.view.get() {
+                BookPane::Editor(id) | BookPane::NoteEditor(id) => !crate::unreadable::is(&id),
+                _ => false,
+            })
+            .collect();
+        rinch_core::untracked(|| {
+            for p in waiting {
+                if crate::local_store::no_text(p.id) {
+                    surface::reopen(state, store, p);
+                }
+            }
         });
     });
 
@@ -514,7 +530,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // where it was reaching when it leaves the window.
     let pointer_was: Signal<Option<(f64, f64, f64)>> = Signal::new(None);
     let near_chrome = move |x: f64, y: f64, w: f64| {
-        chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
+        if store.chrome_fade.get().fades_toolbar() {
+            chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
+        } else {
+            // Only the sidebar is away: a reach for the toolbar or a pane's strip is not one.
+            chrome_zone::in_sidebar_zone(x, y, w, state.beside())
+        }
     };
     // A pointer moved to `(x, y)` while the author writes. `finger`: a tap's own move, which
     // comes after the caret is placed.
@@ -801,213 +822,11 @@ pub fn book_page(book_id: String) -> NodeHandle {
         );
     };
 
-    // Leaving the book page entirely has to flush for the same reason switching
-    // panes does — these three were the only exits that didn't. An edit made in
-    // the last ~3s was silently discarded, and the still-armed debounce timer
-    // went on to read signals belonging to the disposed page scope. Every pane's
-    // (`flush::flush_all`, §7.4), and the layout record with them.
-    let leave_page = move || {
-        flush::flush_all(state, store);
-        panes_store::save_now(state);
-    };
-    let go_dashboard = move || {
-        leave_page();
-        router::navigate(Route::Dashboard);
-    };
-
-    let logout = move || {
-        leave_page();
-        crate::logout::sign_out(store);
-    };
-
-    let toggle_dark = move || {
-        store.dark_mode.update(|d| *d = !*d);
-    };
-
     let toggle_sidebar = move || {
         store.sidebar_open.update(|o| *o = !*o);
     };
 
-    // ── Beta reader actions ────────────────────────────────────────
-    let add_beta_link = move || {
-        let name = new_beta_reader_name.get();
-        if name.trim().is_empty() { return; }
-        beta_link_error.set(None);
-        let bid = bid_signal.get();
-        let max_ch = new_beta_max_chapter.get();
-        let pinned = if new_beta_pin_version.get() { Some("HEAD".to_string()) } else { None };
-        let username_val = new_beta_username.get();
-        let username = if username_val.trim().is_empty() { None } else { Some(username_val) };
-        // For the open manuscript (P9c, §2.5), named only when the project has several.
-        let manuscript_id = open_ms::param(state, store);
-        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username, manuscript_id };
-        api::post::<_, BetaReaderLink>(
-            &format!("/api/books/{}/beta-links", bid), &req,
-            move |result| {
-                bail_if_stale!();
-                match result {
-                    Ok(link) => {
-                        show_beta_link_modal.set(false);
-                        beta_links.update(|l| l.insert(0, link));
-                    }
-                    Err(e) => {
-                        beta_link_error.set(Some(format!("{}", e)));
-                    }
-                }
-            },
-        );
-    };
-
-    let update_beta_link = move || {
-        let link = match editing_beta_link.get() {
-            Some(l) => l,
-            None => return,
-        };
-        let name = edit_beta_reader_name.get();
-        if name.trim().is_empty() { return; }
-        let max_ch = edit_beta_max_chapter.get();
-        let is_pinned = edit_beta_pinned.get();
-        let was_pinned = link.pinned_commit.is_some();
-        let pinned_commit = if is_pinned && !was_pinned {
-            Some(Some("HEAD".to_string()))
-        } else if !is_pinned && was_pinned {
-            Some(None)
-        } else {
-            None
-        };
-        let new_username = edit_beta_username.get();
-        let old_username = link.username.clone().unwrap_or_default();
-        let username = if new_username.trim() != old_username.trim() {
-            if new_username.trim().is_empty() {
-                Some(None) // Detach
-            } else {
-                Some(Some(new_username)) // Attach new user
-            }
-        } else {
-            None // No change
-        };
-        let bid = bid_signal.get();
-        let lid = link.id.clone();
-        beta_link_error.set(None);
-        let req = UpdateBetaLinkRequest {
-            reader_name: Some(name.clone()),
-            max_chapter_index: Some(max_ch),
-            active: None,
-            pinned_commit,
-            username,
-        };
-        let bid_refresh = bid.clone();
-        api::put::<_, serde_json::Value>(
-            &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
-            move |result| {
-                bail_if_stale!();
-                match result {
-                    Ok(_) => {
-                        editing_beta_link.set(None);
-                        // Refresh links to get resolved data
-                        api::get::<Vec<BetaReaderLink>>(
-                            &format!("/api/books/{}/beta-links", bid_refresh),
-                            move |links_result| {
-                                bail_if_stale!();
-                                if let Ok(links) = links_result {
-                                    beta_links.set(links);
-                                }
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        beta_link_error.set(Some(format!("{}", e)));
-                    }
-                }
-            },
-        );
-    };
-
-    // ── Sidebar click handlers ──────────────────────────────────
-    // ── The tools: each shows its view in the focused pane (`surface::set_view`, which
-    // writes the pane out first, and focuses a pane that shows it already, §8.1) ──
-    // With split panes on, each opens by the rules of §3.2 (`stage::open_tool`).
-    let open_typography_pane = move || {
-        if split {
-            stage::open_tool(state, store, BookPane::Typography, stage::How::pressed());
-            return;
-        }
-        // The open manuscript's typography (P9c), shown unless a pane shows it already.
-        let root = open_ms::current(state, store);
-        let previous = state.typography_of.get();
-        state.typography_of.set(root.clone());
-        match surface::show(state, store, BookPane::Typography) {
-            crate::panes_model::Opened::Placed(_) => panes::typography::show_open_manuscripts(state, store),
-            _ => {
-                if previous != root {
-                    state.typography_of.set(previous);
-                }
-            }
-        }
-        store.sidebar_open.set(false);
-    };
-
-    let open_beta_pane = move || {
-        if split {
-            stage::open_tool(state, store, BookPane::BetaReaders, stage::How::pressed());
-            return;
-        }
-        surface::show(state, store, BookPane::BetaReaders);
-        store.sidebar_open.set(false);
-    };
-
-    let open_history_pane = move || {
-        if split {
-            stage::open_tool(state, store, BookPane::History, stage::How::pressed());
-            return;
-        }
-        // The open manuscript's versions (P9c), named only when there are several.
-        let root = open_ms::current(state, store);
-        let previous = state.history_of.get();
-        state.history_of.set(root.clone());
-        store.sidebar_open.set(false);
-        match surface::show(state, store, BookPane::History) {
-            crate::panes_model::Opened::Placed(_) => history.reload(&bid_signal.get(), open_ms::param(state, store)),
-            _ => {
-                if previous != root {
-                    state.history_of.set(previous);
-                }
-            }
-        }
-    };
-
-    let open_timeline_pane = move || {
-        if split {
-            stage::open_tool(state, store, BookPane::Timeline, stage::How::pressed());
-            return;
-        }
-        if let crate::panes_model::Opened::Placed(_) = surface::show(state, store, BookPane::Timeline) {
-            pane.timeline_back.set(None);
-        }
-        store.sidebar_open.set(false);
-    };
-
-    let preview = move || {
-        leave_page();
-        // The open manuscript's pages (P9c), named only when there are several.
-        router::navigate(Route::ReaderPreview(bid_signal.get(), open_ms::param(state, store)));
-    };
-
-    let tools_rail = move |__scope: &mut RenderScope| {
-        render_rail(__scope, state, store, move |tool| match tool {
-            RailTool::Binder => toggle_sidebar(),
-            RailTool::Layout => state.presets_open.update(|open| *open = !*open),
-            RailTool::Timeline => open_timeline_pane(),
-            RailTool::Typography => open_typography_pane(),
-            RailTool::NewManuscript => manuscripts::open_new(state, store),
-            RailTool::BetaReaders => open_beta_pane(),
-            RailTool::History => open_history_pane(),
-            RailTool::Preview => preview(),
-            RailTool::Theme => toggle_dark(),
-            RailTool::AllProjects => go_dashboard(),
-            RailTool::SignOut => logout(),
-        })
-    };
+    let tools_rail = move |__scope: &mut RenderScope| render_rail(__scope, state, store);
 
     let topbar = rsx! {
         // Mobile hamburger bar
@@ -1032,14 +851,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div { class: "book-main-pane",
                 {topbar}
                 // Drawn one at a time (P10f, §6.2): the tabs above the pane in front.
-                if stage::switcher_shown(state, stage::Switcher::Tabs) {
+                if stage::switcher_shown(state, store, stage::Switcher::Tabs) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Tabs)}
                 }
                 {stage::render(__scope, state, store, book_id.clone())}
                 {binder::render_move_to(__scope, state, store)}
                 // On a phone (§6.3): the stops along the bottom, away while the author
                 // writes.
-                if stage::switcher_shown(state, stage::Switcher::Stops) {
+                if stage::switcher_shown(state, store, stage::Switcher::Stops) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Stops)}
                 }
             }
@@ -1104,6 +923,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if split {
                 style { {css::STAGE_CSS} }
             }
+            if store.editor_columns.get() {
+                style { {columns::COLUMNS_CSS} }
+            }
 
             div {
                 class: {move || {
@@ -1111,11 +933,17 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     if editor_writing.get() {
                         c.push_str(" is-writing");
                     }
+                    if !store.chrome_fade.get().fades_toolbar() {
+                        c.push_str(" keeps-bars");
+                    }
                     if state.read_only.get() {
                         c.push_str(" is-read-only");
                     }
                     if state.beside() {
                         c.push_str(" has-panes");
+                    }
+                    if store.editor_columns.get() {
+                        c.push_str(" keeps-size");
                     }
                     if stage::sheet(state) {
                         c.push_str(" has-rail");
@@ -1211,9 +1039,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                         ),
                                         None => store.chapters.get().iter().map(|c| c.word_count).sum(),
                                     };
-                                    format!("{} words", panes::chapters::format_word_count_full(words))
+                                    crate::binder_model::words_phrase(words)
                                 }}
                             }
+                        }
+                        // The open manuscript's fonts. It writes, so not without a binder.
+                        if !state.read_only.get() {
+                            {tools::header_button(__scope, "tool-typography", "Typography", TablerIcon::Typography, move || tools::typography(state, store))}
                         }
                     }
 
@@ -1228,10 +1060,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
                         }
                     }
 
-                    // Tools footer strip — Timeline / Typography / Beta readers /
-                    // History / Preview, demoted from equal-weight section headers to a row
-                    // of icon buttons: these open roughly once a week, unlike the
-                    // manuscript above. Sits above the theme/dashboard/logout row.
+                    // What acts on no one thing listed above it: the page's layout, its
+                    // versions, the app. (Every other tool sits beside what it acts on.)
                     div { class: "ws-tools",
                         // The layout presets (P10e, §5.4), with split panes on. Not on a
                         // phone, where a pane opens only beside (§6.3).
@@ -1244,84 +1074,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                 data-tip: "Layout",
                                 aria-label: "Layout",
                                 aria-expanded: {move || if state.presets_open.get() { "true" } else { "false" }},
-                                onclick: move || state.presets_open.update(|open| *open = !*open),
-                                onkeydown: move |e: &KeyEventData| (e.key == "Enter" || e.is_space()) && { state.presets_open.update(|open| *open = !*open); true },
+                                onclick: move || tools::toggle_presets(state),
+                                onkeydown: move |e: &KeyEventData| tools::activates(e) && { tools::toggle_presets(state); true },
                                 {render_tabler_icon(__scope, TablerIcon::LayoutGrid, TablerIconStyle::Outline)}
                             }
                         }
-                        // Both write to the project, so a book without a binder has neither.
-                        if !state.read_only.get() {
-                            div {
-                                class: "tool",
-                                data-tip: "Timeline",
-                                onclick: open_timeline_pane,
-                                {render_tabler_icon(__scope, TablerIcon::Timeline, TablerIconStyle::Outline)}
-                            }
-                            div {
-                                class: "tool",
-                                data-tip: "Typography",
-                                onclick: open_typography_pane,
-                                {render_tabler_icon(__scope, TablerIcon::Typography, TablerIconStyle::Outline)}
-                            }
-                        }
-                        // A project's manuscripts are its own to make (P9d, §3.1).
-                        if !state.read_only.get() {
-                            div {
-                                class: "tool",
-                                id: "tool-new-manuscript",
-                                data-tip: "New manuscript",
-                                onclick: move || manuscripts::open_new(state, store),
-                                {render_tabler_icon(__scope, TablerIcon::Books, TablerIconStyle::Outline)}
-                            }
-                        }
-                        div {
-                            class: "tool",
-                            data-tip: "Beta readers",
-                            onclick: open_beta_pane,
-                            {render_tabler_icon(__scope, TablerIcon::Users, TablerIconStyle::Outline)}
-                            if !beta_links.get().is_empty() {
-                                span { class: "badge", {move || format!("{}", beta_links.get().len())} }
-                            }
-                        }
-                        div {
-                            class: "tool",
-                            data-tip: "History",
-                            onclick: open_history_pane,
-                            {render_tabler_icon(__scope, TablerIcon::History, TablerIconStyle::Outline)}
-                        }
-                        div {
-                            class: "tool",
-                            data-tip: "Preview as reader",
-                            onclick: preview,
-                            {render_tabler_icon(__scope, TablerIcon::Eye, TablerIconStyle::Outline)}
-                        }
+                        {tools::tool(__scope, "History", TablerIcon::History, move || tools::history(state, store))}
                         span { class: "sp" }
-                        div {
-                            class: "tool",
-                            data-tip: "Theme",
-                            onclick: toggle_dark,
-                            // Reactive icon: an rsx `if` block re-renders the child
-                            // node when dark_mode toggles. A bare `{expr}` block is
-                            // captured once; a `{|| ...}` child closure is treated as
-                            // reactive text by rinch, not a node.
-                            if store.dark_mode.get() {
-                                {render_tabler_icon(__scope, TablerIcon::Sun, TablerIconStyle::Outline)}
-                            } else {
-                                {render_tabler_icon(__scope, TablerIcon::Moon, TablerIconStyle::Outline)}
-                            }
+                        // An `if` block: a node picked by a signal is captured once
+                        // anywhere else (a `{|| ...}` child is reactive text).
+                        if store.dark_mode.get() {
+                            {tools::tool(__scope, "Theme", TablerIcon::Sun, move || tools::toggle_theme(store))}
+                        } else {
+                            {tools::tool(__scope, "Theme", TablerIcon::Moon, move || tools::toggle_theme(store))}
                         }
-                        div {
-                            class: "tool",
-                            data-tip: "All projects",
-                            onclick: go_dashboard,
-                            {render_tabler_icon(__scope, TablerIcon::Home, TablerIconStyle::Outline)}
-                        }
-                        div {
-                            class: "tool",
-                            data-tip: "Sign out",
-                            onclick: logout,
-                            {render_tabler_icon(__scope, TablerIcon::Logout, TablerIconStyle::Outline)}
-                        }
+                        {tools::tool(__scope, "All projects", TablerIcon::Home, move || tools::all_projects(state, store))}
                     }
                 }
 
@@ -1346,9 +1113,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 store,
                 book_id.clone(),
                 save_book_settings,
-                add_beta_link,
-                update_beta_link,
             )}
+
+            {beta_links::render_sheets(__scope, state, store)}
 
             // New manuscript and Delete manuscript (P9d).
             {manuscripts::render(__scope, state, store)}
@@ -1387,55 +1154,22 @@ fn over_the_text(state: BookState, workspace: Signal<Option<NodeHandle>>, x: f64
         })
 }
 
-/// What the tools rail holds (P10c, §4.1): the binder's own button, then the tools strip's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RailTool {
-    Binder,
-    Layout,
-    Timeline,
-    Typography,
-    NewManuscript,
-    BetaReaders,
-    History,
-    Preview,
-    Theme,
-    AllProjects,
-    SignOut,
-}
-
-/// The tools rail: the sidebar's place while the binder is a sheet over the panes, with the
-/// same tools, by the same names.
-fn render_rail(
-    __scope: &mut RenderScope,
-    state: BookState,
-    store: AppStore,
-    act: impl Fn(RailTool) + Copy + 'static,
-) -> NodeHandle {
-    let mut button = |tool: RailTool, tip: &'static str, icon: TablerIcon| {
-        rsx! {
-            div {
-                class: "tool", role: "button", tabindex: "0",
-                data-tip: tip, aria-label: tip,
-                onclick: move || act(tool),
-                onkeydown: move |e: &KeyEventData| (e.key == "Enter" || e.is_space()) && { act(tool); true },
-                {render_tabler_icon(__scope, icon, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    let binder = button(RailTool::Binder, "Binder", TablerIcon::LayoutSidebar);
-    let layout = button(RailTool::Layout, "Layout", TablerIcon::LayoutGrid);
-    let timeline = button(RailTool::Timeline, "Timeline", TablerIcon::Timeline);
-    let typography = button(RailTool::Typography, "Typography", TablerIcon::Typography);
-    let manuscript = button(RailTool::NewManuscript, "New manuscript", TablerIcon::Books);
-    let readers = button(RailTool::BetaReaders, "Beta readers", TablerIcon::Users);
-    let history = button(RailTool::History, "History", TablerIcon::History);
-    let preview = button(RailTool::Preview, "Preview as reader", TablerIcon::Eye);
-    let theme = button(RailTool::Theme, "Theme", TablerIcon::Contrast);
-    let projects = button(RailTool::AllProjects, "All projects", TablerIcon::Home);
-    let sign_out = button(RailTool::SignOut, "Sign out", TablerIcon::Logout);
-    // Both write to the project, so a book without a binder has neither.
+/// The tools rail (P10c, §4.1): the sidebar's place while the binder is a sheet over the
+/// panes, so it has every tool, those of the sheet's own rows and headers too.
+fn render_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
+    let binder = tools::tool(__scope, "Binder", TablerIcon::LayoutSidebar, move || store.sidebar_open.update(|o| *o = !*o));
+    let layout = tools::tool(__scope, "Layout", TablerIcon::LayoutGrid, move || tools::toggle_presets(state));
+    let timeline = tools::tool(__scope, "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store));
+    let typography = tools::tool(__scope, "Typography", TablerIcon::Typography, move || tools::typography(state, store));
+    let manuscript = tools::tool(__scope, "New manuscript", TablerIcon::Books, move || manuscripts::open_new(state, store));
+    let readers = tools::tool(__scope, "Beta readers", TablerIcon::Users, move || tools::beta_readers(state, store, None));
+    let history = tools::tool(__scope, "History", TablerIcon::History, move || tools::history(state, store));
+    let preview = tools::tool(__scope, "Preview as reader", TablerIcon::Eye, move || tools::preview(state, store));
+    let theme = tools::tool(__scope, "Theme", TablerIcon::Contrast, move || tools::toggle_theme(store));
+    let projects = tools::tool(__scope, "All projects", TablerIcon::Home, move || tools::all_projects(state, store));
+    let sign_out = tools::tool(__scope, "Sign out", TablerIcon::Logout, move || tools::sign_out(state, store));
+    // They write to the project, so a book without a binder has none of them.
     let writes = move || if state.read_only.get() { "display:none;" } else { "" };
-    let _ = store;
     rsx! {
         div { class: "tools-rail", id: "tools-rail",
             {binder}
@@ -1455,7 +1189,6 @@ fn render_rail(
         }
     }
 }
-
 
 /// Whether a key was pressed in an editor's text.
 fn in_prose(event: &web_sys::KeyboardEvent) -> bool {

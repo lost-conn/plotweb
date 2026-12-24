@@ -3,6 +3,7 @@
 use rinch::prelude::*;
 use plotweb_common::FontSettings;
 
+use crate::chrome_settings::ChromeFade;
 use crate::fonts;
 use crate::store::AppStore;
 
@@ -352,23 +353,26 @@ pub(in crate::pages::book) fn render(
                         }
                     }
                     // Per *device*, not per account — see `crate::chrome_settings`.
-                    // Switching this off while the chrome is mid-collapse reveals it
-                    // immediately (`editor_writing.set(false)`) rather than leaving it
-                    // collapsed with no way back short of Escape or a reveal-zone move.
-                    div { class: "typo-switch-row", id: "pw-chrome-fade",
-                        Switch {
-                            label: "Fade chrome while writing",
-                            description: "Hide the sidebar and toolbar while you type. Remembered on this device.",
-                            checked_fn: move || store.chrome_fade_enabled.get(),
-                            onchange: move || {
-                                let next = !store.chrome_fade_enabled.get();
-                                store.chrome_fade_enabled.set(next);
+                    // Changing it while the chrome is mid-collapse reveals everything
+                    // (`editor_writing.set(false)`) rather than leaving something
+                    // collapsed that the new choice has no way back to.
+                    div { class: "typo-switch-row",
+                        span { class: "font-selector-label", "While writing, hide" }
+                        select {
+                            id: "pw-chrome-fade",
+                            class: "pw-typo-select",
+                            value: {move || store.chrome_fade.get().value().to_string()},
+                            onchange: move |v: String| {
+                                let next = ChromeFade::from_value(v.as_bytes());
+                                store.chrome_fade.set(next);
                                 crate::chrome_settings::persist(next);
-                                if !next {
-                                    state.editor_writing.set(false);
-                                }
+                                state.editor_writing.set(false);
                             },
+                            option { value: "1", "Sidebar and toolbar" }
+                            option { value: "sidebar", "Sidebar only" }
+                            option { value: "0", "Nothing" }
                         }
+                        Text { size: "xs", color: "dimmed", "Remembered on this device." }
                     }
                     Space { h: "lg" }
                     Text { size: "sm", color: "dimmed", "Preview:" }

@@ -74,6 +74,34 @@ pub fn list(crdt_dir: &Path) -> Result<Vec<Entry>, String> {
     Ok(found)
 }
 
+/// How the directory of a copy set aside because it could not be read begins
+/// (`crate::stored_body`): `_quarantine/{doc_id}/damaged-{when}/`, every key of the document
+/// under it as it was.
+pub const DAMAGED: &str = "damaged-";
+
+/// One body that could not be read, set aside before a device's copy replaced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedCopy {
+    pub doc_id: String,
+    /// When (UTC), as its directory says.
+    pub when: String,
+    /// The store keys it is kept under.
+    pub keys: Vec<String>,
+}
+
+/// Every damaged copy the store holds, by document and time.
+pub fn damaged(crdt_dir: &Path) -> Result<Vec<DamagedCopy>, String> {
+    let keys = crate::sync::store_list(crdt_dir, "_quarantine/").map_err(|e| e.to_string())?;
+    let mut found = std::collections::BTreeMap::<(String, String), Vec<String>>::new();
+    for key in keys {
+        let mut parts = key.split('/').skip(1);
+        if let (Some(doc), Some(when)) = (parts.next(), parts.next().and_then(|p| p.strip_prefix(DAMAGED))) {
+            found.entry((doc.to_string(), when.to_string())).or_default().push(key.clone());
+        }
+    }
+    Ok(found.into_iter().map(|((doc_id, when), keys)| DamagedCopy { doc_id, when, keys }).collect())
+}
+
 /// The raw bytes of one quarantined copy.
 pub fn read(crdt_dir: &Path, doc_id: &str, epoch: u64) -> Result<Option<Vec<u8>>, String> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
@@ -106,10 +134,25 @@ pub async fn run(sub: Option<&str>, rest: &[String]) {
     let crdt_dir =
         PathBuf::from(std::env::var("PLOTWEB_CRDT_DIR").unwrap_or_else(|_| "data/crdt".into()));
 
+    if matches!(sub, Some("list") | None) {
+        match damaged(&crdt_dir) {
+            Ok(copies) if copies.is_empty() => {}
+            Ok(copies) => {
+                println!("Bodies that could not be read, kept when a device's copy replaced them ({}):", copies.len());
+                println!("  Byte for byte, in the store under these keys.");
+                println!();
+                for c in copies {
+                    println!("  {:<48} {}  {}", c.doc_id, c.when, c.keys.join("  "));
+                }
+                println!();
+            }
+            Err(e) => eprintln!("quarantine: {e}"),
+        }
+    }
     match sub {
         Some("list") | None => match list(&crdt_dir) {
             Ok(entries) if entries.is_empty() => {
-                println!("No quarantined copies. A rebuild sets one aside; none has run here.");
+                println!("No copies set aside by a rebuild; none has run here.");
             }
             Ok(entries) => {
                 println!("Copies set aside by a rebuild ({}):", entries.len());

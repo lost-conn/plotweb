@@ -314,7 +314,7 @@ fn synopsis_field(__scope: &mut RenderScope, state: BookState, store: AppStore) 
 /// the same scroll place.
 fn open_note(state: BookState, store: AppStore, scene: &str, note: &str) {
     flush_synopsis(state, store);
-    let top = editor_scroller(state).map_or(0.0, |s| s.scroll_top());
+    let top = editor_scroller(state).map_or(0.0, |s| super::columns::place_of(&s));
     state.card.sheet.set(false);
     state.card.picker.set(None);
     state.card.back.set(Some((scene.to_string(), top)));
@@ -369,7 +369,7 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
                 return;
             }
             if let Some(s) = editor_scroller(state) {
-                s.set_scroll_top(top);
+                super::columns::go_to_place(&s, top);
             }
             let loaded = pane.loaded.get().as_deref() == Some(scene.as_str());
             if loaded {
@@ -379,7 +379,7 @@ fn scroll_once_loaded(state: BookState, pane: super::state::PaneState, scene: St
                         if state.live()
                             && let Some(s) = editor_scroller(state)
                         {
-                            s.set_scroll_top(top);
+                            super::columns::go_to_place(&s, top);
                         }
                     })
                 });
@@ -413,7 +413,7 @@ fn open_when(state: BookState, store: AppStore) {
     flush_synopsis(state, store);
     state.card.sheet.set(false);
     state.card.picker.set(None);
-    let top = editor_scroller(state).map_or(0.0, |s| s.scroll_top());
+    let top = editor_scroller(state).map_or(0.0, |s| super::columns::place_of(&s));
     super::scene_nav::open_timeline_at(state, store, &scene, top);
 }
 
@@ -947,11 +947,17 @@ fn chip_rows(state: BookState, store: AppStore, card: &CardView) -> Vec<ChipRow>
         .with(|b| b.as_ref().and_then(|v| v.row(&card.id).map(|r| r.counted.clone())))
         .map(|docs| crate::binder_model::words_of(&docs, &store.word_counts.get()))
         .unwrap_or_else(|| state.here().word_count.get() as u64);
+    // Not known, which is not none.
+    let words = if words == 0 && crate::unreadable::is(&card.id) {
+        "\u{2014}".to_string()
+    } else {
+        crate::binder_model::group(words)
+    };
     rows.push(ChipRow {
         key: format!("words:{words}"),
         name: "words",
         label: "Words",
-        value: crate::binder_model::group(words),
+        value: words,
         class: "sc-chip words".into(),
         add: false,
         pill: None,

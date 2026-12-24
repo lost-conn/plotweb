@@ -204,7 +204,7 @@ pub fn touch_first() -> bool {
 }
 
 /// The calendar date `(year, month, day)` at `epoch_secs` (UTC seconds) where this
-/// device is: the browser's time zone, or natively the system's (Unix: `localtime_r`).
+/// device is: the browser's time zone, or natively the system's.
 /// `None` where it cannot be told (the caller shows the UTC date).
 pub fn local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
     #[cfg(target_arch = "wasm32")]
@@ -227,11 +227,42 @@ pub fn local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
         }
         Some((tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32))
     }
-    #[cfg(not(any(unix, target_arch = "wasm32")))]
+    #[cfg(windows)]
+    {
+        windows_local_date(epoch_secs)
+    }
+    #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
     {
         let _ = epoch_secs;
         None
     }
+}
+
+/// [`local_date`] by the system's current time zone and its rules for that date.
+#[cfg(windows)]
+fn windows_local_date(epoch_secs: i64) -> Option<(i32, u32, u32)> {
+    /// `SYSTEMTIME`: year, month, day of the week, day, hour, minute, second, ms.
+    type SystemTime = [u16; 8];
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file: *const [u32; 2], system: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const std::ffi::c_void,
+            utc: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+    }
+    // A `FILETIME`: 100 ns since 1601-01-01, as its low and high halves.
+    let ticks = u64::try_from(epoch_secs.checked_add(11_644_473_600)?).ok()?.checked_mul(10_000_000)?;
+    let file = [ticks as u32, (ticks >> 32) as u32];
+    let (mut utc, mut local) = ([0u16; 8], [0u16; 8]);
+    // SAFETY: both functions only read and write the values passed, which outlive the
+    // calls and have the layouts they expect; a null zone means the current one.
+    let ok = unsafe {
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    ok.then(|| (i32::from(local[0]), u32::from(local[1]), u32::from(local[3])))
 }
 
 /// The browser's `navigator.userAgent`; `None` natively or if unreadable.
@@ -286,6 +317,26 @@ pub fn native_data_dir() -> Option<std::path::PathBuf> {
     var("HOME").map(|home| PathBuf::from(home).join(".local/share/plotweb"))
 }
 
+/// The user's Downloads folder on desktop: the one named in the XDG user directories
+/// (`user-dirs.dirs`, which a translated desktop points at its own name for it), else
+/// `Downloads` in the home folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_downloads_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let home = PathBuf::from(var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?);
+    let config = var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|dirs| {
+        let value = dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+        let value = value.trim_matches('"');
+        match value.strip_prefix("$HOME/") {
+            Some(rest) => Some(home.join(rest)),
+            None => Some(PathBuf::from(value)).filter(|p| p.is_absolute()),
+        }
+    });
+    Some(named.unwrap_or_else(|| home.join("Downloads")))
+}
+
 /// Where the desktop app writes its log file: `$XDG_STATE_HOME/plotweb`, then
 /// (Windows) `%LOCALAPPDATA%\PlotWeb\logs`, then `$HOME/.local/state/plotweb`.
 /// The Linux paths are the ones `scripts/plotweb-desktop.sh` used to tee into.
@@ -306,31 +357,35 @@ pub fn native_log_dir() -> Option<std::path::PathBuf> {
 
 // ── Clipboard ────────────────────────────────────────────────────────────────
 
-/// Put `text` on the system clipboard. Returns whether a copy was *attempted*
-/// (the browser's `navigator.clipboard.writeText` is asynchronous and may still
-/// be refused, e.g. on an insecure origin), so a caller can fall back to asking
-/// the user to copy by hand when this is `false`.
+/// Put `text` on the system clipboard. `done` is told, on the UI thread, whether it got
+/// there: only once the write has been answered, so it may run after this returns. When it
+/// is told `false` the caller shows the text to be copied by hand.
 #[cfg(target_arch = "wasm32")]
-pub fn copy_text(text: &str) -> bool {
+pub fn copy_text(text: &str, done: impl FnOnce(bool) + 'static) {
     use wasm_bindgen::JsCast;
-    let Some(window) = window() else {
-        return false;
+    let clipboard = window()
+        .and_then(|window| js_sys::Reflect::get(&window.navigator(), &"clipboard".into()).ok())
+        // Absent on an insecure origin.
+        .filter(|clipboard| !clipboard.is_undefined() && !clipboard.is_null());
+    let Some(clipboard) = clipboard else {
+        return done(false);
     };
-    match js_sys::Reflect::get(&window.navigator(), &"clipboard".into()) {
-        Ok(clipboard) if !clipboard.is_undefined() && !clipboard.is_null() => {
-            let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
-            let _ = clipboard.write_text(text);
-            true
-        }
-        _ => false,
-    }
+    // Written now, inside the press that asked; only the answer is waited for.
+    let write = clipboard.unchecked_into::<web_sys::Clipboard>().write_text(text);
+    wasm_bindgen_futures::spawn_local(async move {
+        done(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
 }
 
-/// Native: no clipboard wired up yet (rinch's `clipboard` feature is off for the
-/// desktop build), so report that nothing was copied.
+/// Native: rinch's clipboard, which writes on its own thread so a stalled one never holds
+/// up the window.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn copy_text(_text: &str) -> bool {
-    false
+pub fn copy_text(text: &str, done: impl FnOnce(bool) + 'static) {
+    let id = rinch_core::park_main_callback::<bool>(done);
+    rinch::clipboard::copy_text_then(text, move |written| {
+        let ok = written.is_ok();
+        rinch_core::run_on_main_thread(move || rinch_core::resume_main_callback(id, ok));
+    });
 }
 
 #[cfg(all(test, unix, not(target_arch = "wasm32")))]

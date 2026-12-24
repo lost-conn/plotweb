@@ -13,6 +13,7 @@ pub mod scene_card_model;
 pub mod scenes_model;
 pub mod panes_model;
 pub mod chrome_settings;
+pub mod editor_columns_settings;
 pub mod panes_settings;
 pub mod client_id;
 pub mod find;
@@ -30,15 +31,20 @@ pub(crate) mod open_page;
 pub(crate) mod account;
 pub(crate) mod logout;
 pub mod store;
+mod unreadable;
+mod unstored;
 pub mod sync;
 pub mod router;
 pub mod pages;
 pub mod components;
 pub mod fonts;
+pub mod word_goals;
 pub mod ws;
 pub mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_log;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod update;
 pub mod rinch_backend;
 
 use std::rc::Rc;
@@ -59,6 +65,8 @@ use store::{AppStore, Route};
 fn app() -> NodeHandle {
     let store = AppStore::new();
     rinch_core::create_store(store);
+    #[cfg(not(target_arch = "wasm32"))]
+    update::mounted();
 
     // Did this device keep work the server replaced? Asked once at startup, before
     // anything else: a rescue is only useful if the author is told it exists, and until
@@ -88,6 +96,7 @@ fn app() -> NodeHandle {
     // above.
     chrome_settings::hydrate(store);
     panes_settings::hydrate(store);
+    editor_columns_settings::hydrate(store);
 
     // Which books are cut over, as far as this device was last told. Read before the
     // session check, because it decides whether writing on this device can reach the
@@ -117,7 +126,7 @@ fn app() -> NodeHandle {
     // session check with a neutral route.
     #[cfg(target_arch = "wasm32")]
     let initial_route = web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
+        .and_then(|w| router::address(&w))
         .map(|p| Route::from_path(&p))
         .unwrap_or(Route::Dashboard);
     #[cfg(not(target_arch = "wasm32"))]
@@ -168,6 +177,8 @@ fn app() -> NodeHandle {
 
     // Another tab of the browser signing out, or in as someone else, is this tab's too.
     crate::account::install(store);
+    // Typing the device's store has not taken yet is kept when the page is hidden or goes.
+    crate::unstored::install();
     // A sign-out the server did not hear is sent again, on a timer and whenever the tab
     // wakes, not only when the browser says it is back online.
     logout::install(store);
@@ -177,8 +188,8 @@ fn app() -> NodeHandle {
     {
         let popstate_closure = Closure::wrap(Box::new(move |_event: web_sys::Event| {
             if let Some(window) = web_sys::window() {
-                if let Ok(pathname) = window.location().pathname() {
-                    let asked = Route::from_path(&pathname);
+                if let Some(address) = router::address(&window) {
+                    let asked = Route::from_path(&address);
                     // Back to an account's page with nobody signed in: the sign-in page,
                     // and the address says so.
                     let route = router::guard(store, asked.clone());
@@ -265,6 +276,10 @@ const APP_ID: &str = "dev.lostconnection.plotweb";
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     desktop_log::init();
+    // A downloaded update is put in here, before anything of the app exists.
+    if update::at_start() == update::Start::HandedOver {
+        return;
+    }
 
     // `icon` covers X11/Windows, which take the bytes directly; `app_id` covers
     // Wayland, which resolves the icon through the desktop entry (see `APP_ID`).
@@ -288,6 +303,7 @@ fn main() {
         .fonts(fonts::APP_FONTS)
         .theme(theme_props())
         .run();
+    update::closed();
 }
 
 #[cfg(target_arch = "wasm32")]

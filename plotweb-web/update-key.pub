@@ -1,0 +1,4 @@
+# Public keys the desktop app accepts updates from: one Ed25519 key a line, 64 hex digits.
+# No key here = the app never checks for updates and releases carry no update manifest.
+# Written by scripts/desktop-update-key.sh; see "Desktop updates" in DEPLOY.md.
+be4a534e9040274a4d46939f458dfa168813cecf8606c645088c8f266149fca5

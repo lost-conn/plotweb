@@ -134,14 +134,14 @@ test("the Typography switch turns the squiggles off on this device", async ({ pa
   // collapsed to zero width right now (`is-writing`, no idle timer to bring it
   // back on its own), so ask for the chrome back first.
   await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await page.locator("#pw-spellcheck .rinch-switch").click();
 
   await openChapter(page, "Chapter One");
   await expect(squiggles(page)).toHaveCount(0);
 
   // Back on, and it returns.
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await page.locator("#pw-spellcheck .rinch-switch").click();
   await openChapter(page, "Chapter One");
   await expect(squiggle(page, "recieved")).toBeVisible({ timeout: FIRST_SQUIGGLE_TIMEOUT });

@@ -875,6 +875,34 @@ pub(crate) fn change_statuses(
     .is_some()
 }
 
+/// Set manuscript `root`'s word count goal, or with nothing in it remove it (one native
+/// change, synced as `project:`). Counting starts, or stops, with it.
+pub(crate) fn set_word_goal(book_id: &str, root: &str, goal: &plotweb_common::word_goal::WordGoal) -> bool {
+    // First, while there is a goal: without one nothing counted is written.
+    crate::word_goals::fold();
+    let set = edit(book_id, |p| plotweb_crdt::project::goal::set(p, root, goal)).is_some();
+    if let Some(store) = local_book::view_store() {
+        crate::word_goals::refresh(Some(book_id), store);
+    }
+    set
+}
+
+/// Change what manuscript `root`'s new beta links start from, as this device's copy holds
+/// it now (one native change, synced as `project:`).
+pub(crate) fn change_link_defaults(
+    book_id: &str,
+    root: &str,
+    change: impl FnOnce(&mut plotweb_common::link_defaults::LinkDefaults),
+) -> bool {
+    use plotweb_crdt::project::link_defaults;
+    edit(book_id, |p| {
+        let mut want = link_defaults::defaults(p, root);
+        change(&mut want);
+        link_defaults::set(p, root, &want)
+    })
+    .is_some()
+}
+
 /// A new entity note titled `title` at the end of the notes (as `$` makes one), named
 /// in scene `id`'s card `field` in the same change. Its id, if made.
 pub(crate) fn set_card_to_new_note(

@@ -55,23 +55,6 @@ pub(in crate::pages::book) fn record_chapter_word_count(
     }
 }
 
-/// "3,140" — full comma-grouped count, where there's room
-/// for the exact number (the project's total). The binder rows' abbreviated "3.1k" is a different
-/// helper ([`abbreviate_word_count`]) because the two surfaces have different
-/// space budgets, not because the underlying count differs.
-pub(in crate::pages::book) fn format_word_count_full(count: u64) -> String {
-    let s = count.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    out
-}
-
 /// "3.1k" — abbreviated count for a binder row, which has one line and no
 /// room for "3,140". Mirrors `pages/dashboard.rs`'s private `format_word_count`
 /// (same rounding rule) rather than sharing it, since that one isn't public.
@@ -210,8 +193,16 @@ fn fetch_chapter(
         // here, its project not yet pushed: 404), or the server be out of reach: open
         // it from what this device has — the chapter row, and the body's local copy,
         // which `attach_chapter` adopts (phase P, P3: structure edits are offline-first).
+        match &result {
+            Ok(_) => crate::unreadable::read(&new_cid),
+            Err(e) if crate::unreadable::says_so(e) => crate::unreadable::mark(&new_cid),
+            Err(_) => {}
+        }
+        // The server has its text and cannot read it: what follows shows this device's copy,
+        // or says so, and never takes a blank for it (`crate::unreadable`).
+        let unreadable = rinch_core::untracked(|| crate::unreadable::is(&new_cid));
         let result = match result {
-            Err(_) if crate::local_book::is_project(&bid) => store
+            Err(_) if unreadable || crate::local_book::is_project(&bid) => store
                 .chapters
                 .get()
                 .into_iter()
@@ -228,7 +219,10 @@ fn fetch_chapter(
                 crate::local_store::text_did_not_come(pane.id);
             }
         }
-        if let Ok(chapter) = result {
+        if let Ok(mut chapter) = result {
+            if unreadable {
+                chapter.content.clear();
+            }
             // Bail if the user switched away while this fetch was in flight, so a
             // slow stale response can't clobber the now-current chapter's editor. The
             // pane must still show it, and this must still be the pane's latest open
@@ -274,7 +268,7 @@ fn fetch_chapter(
                 handle.clone(),
                 bid.clone(),
                 new_cid.clone(),
-                chapter.content.clone(),
+                (!unreadable).then(|| chapter.content.clone()),
             );
 
             // The comment's quote the scene was opened at, if it was (once it is attached).

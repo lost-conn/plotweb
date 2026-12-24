@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod client;
 pub mod markdown;
+pub mod reports;
 pub use markdown::markdown_to_html;
 
 /// Custom deserializer for `Option<Option<T>>` fields in update requests.
@@ -278,6 +279,38 @@ pub struct Chapter {
     pub updated_at: String,
 }
 
+/// A chapter as the author's lists give it (`/chapters`, `/sections`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Listed {
+    #[serde(flatten)]
+    pub chapter: Chapter,
+    /// The server holds its text and cannot read it: `content` is empty and is not the
+    /// chapter's. Only in the answer to `?unreadable=mark`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+impl Listed {
+    /// `chapters`, those among `unreadable` marked.
+    pub fn mark(chapters: Vec<Chapter>, unreadable: &std::collections::BTreeSet<String>) -> Vec<Listed> {
+        chapters
+            .into_iter()
+            .map(|chapter| Listed { unreadable: unreadable.contains(&chapter.id), chapter })
+            .collect()
+    }
+}
+
+/// What `GET …/chapters/{id}` says (500) of a chapter whose text it holds and cannot read.
+/// The client knows the case by it: never reworded.
+pub const CHAPTER_UNREADABLE: &str = "this chapter could not be read";
+
+/// [`CHAPTER_UNREADABLE`], for `GET …/notes/{id}`.
+pub const NOTE_UNREADABLE: &str = "this note could not be read";
+
+/// What the sync routes say (500) of a body whose stored copy cannot be read, when the
+/// request cannot replace it.
+pub const BODY_UNREADABLE: &str = "unreadable_body";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChapterRequest {
     pub title: String,
@@ -356,6 +389,9 @@ pub struct BetaReaderLink {
     /// which is every link made before P9.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_id: Option<String>,
+    /// Its reader may download the book ([`BetaReaderView::downloads`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_downloads: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,18 +406,42 @@ pub struct CreateBetaLinkRequest {
     /// manuscript of the book: 404.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_id: Option<String>,
+    /// Absent is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_downloads: bool,
 }
 
+/// A patch of a link: a field left out is left as it is, and `null` clears the ones that
+/// can be cleared. An unchanged field must not be written as `null`, hence the
+/// `skip_serializing_if`s. Clients from before that did write every field: the server
+/// reads theirs by its shape (`routes::beta::update_link`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateBetaLinkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reader_name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub max_chapter_index: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub pinned_commit: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub username: Option<Option<String>>,
+    /// Absent (every client from before the setting) leaves it as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_downloads: Option<bool>,
 }
 
 /// A comment anchored to a passage of a chapter.
@@ -482,6 +542,9 @@ pub struct BetaReaderView {
     /// always stays the section list older readers open one by one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Vec<ReaderPage>>,
+    /// This link's reader may download the book (`GET /api/beta/{token}/download`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloads: bool,
 }
 
 /// One page of a manuscript as a reader turns through it: an entry of the contents.
@@ -651,6 +714,8 @@ pub mod note_time;
 /// Phase P1 tree core (projects: manuscripts as trees + project-wide notes). A library
 /// only: nothing calls it yet.
 pub mod tree;
+pub mod link_defaults;
+pub mod word_goal;
 
 pub use calendar::{Calendar, CalendarUnit, ShownBelow};
 
@@ -729,6 +794,10 @@ pub struct NoteTree {
 pub struct NotesResponse {
     pub notes: Vec<Note>,
     pub tree: NoteTree,
+    /// The notes above whose text the server holds and cannot read; their `content` is empty
+    /// and is not the note's. Only in the answer to `?unreadable=mark`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -106,12 +106,12 @@ async function nameNewRow(page: Page, title: string) {
 }
 
 /**
- * Add a chapter with the binder's "+" beside Manuscript: the new row is named in place.
+ * Add a chapter with the "+" on the manuscript's own row: the new row is named in place.
  */
 export async function addChapter(page: Page, title: string) {
   await binderReady(page);
   await openSheet(page);
-  await page.locator("#binder .bsec-add[title='New chapter']").click();
+  await page.locator("#binder .badd[title='New chapter']").click();
   await nameNewRow(page, title);
   await expect(chapterRow(page, title)).toBeVisible();
 }
@@ -218,25 +218,23 @@ export async function openNote(page: Page, title: string) {
   await expect(page.locator(".note-editor-topbar-left")).toContainText(title);
 }
 
-/** Open the notes' timeline from the tools under the binder. */
+/** Open the notes' timeline from its button beside Notes. */
 export async function openTimeline(page: Page) {
   await binderReady(page);
   await openSheet(page);
-  await page.locator('.ws-tools .tool[data-tip="Timeline"]').click();
+  await page.locator("#tool-timeline").click();
   await expect(page.locator("#timeline-pane")).toBeVisible();
 }
 
 /**
  * Open the Beta Readers pane from the book sidebar.
  *
- * No longer a sidebar section header: Typography / Beta Readers / History
- * demoted to the footer tools strip (`.ws-tools .tool`, one icon each,
- * `data-tip="Beta readers"`) when the sidebar IA was reworked. Clicking it
- * flips `active_pane` to `BookPane::BetaReaders`, revealing the pane's
- * "Beta Readers" heading.
+ * Its button is on the manuscript's own row (the first one's, or that of `manuscript`).
  */
-export async function openBetaReadersPane(page: Page) {
-  await page.locator('.ws-tools .tool[data-tip="Beta readers"]').click();
+export async function openBetaReadersPane(page: Page, manuscript?: string) {
+  const roots = page.locator("#binder .brow-wrap.ms");
+  const row = manuscript ? roots.filter({ has: page.locator(".btitle", { hasText: exactly(manuscript) }) }) : roots;
+  await row.locator(".breaders").first().click();
   await expect(page.getByRole("heading", { name: "Beta Readers" })).toBeVisible();
 }
 
@@ -255,8 +253,9 @@ export async function createBetaLink(
   page: Page,
   bookId: string,
   readerName: string,
+  manuscript?: string,
 ): Promise<string> {
-  await openBetaReadersPane(page);
+  await openBetaReadersPane(page, manuscript);
   await page.getByRole("button", { name: "Create Link" }).click();
   // Both the Create and Edit beta-link Sheets stay mounted while closed
   // (rinch #761 — a Drawer never unmounts, only slides off/hides), so

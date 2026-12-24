@@ -559,6 +559,7 @@ pub(super) const NOTES_CSS: &str = r#"
 /* Mirrors `.save-indicator.unsupported` in editor_utils.rs. */
 .note-save-indicator.unsupported,
 .note-save-indicator.not-opened,
+.note-save-indicator.not-stored,
 .note-save-indicator.not-read,
 .note-save-indicator.heading-refused {
     color: var(--rinch-color-red-6, #e03131);
@@ -1405,6 +1406,8 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     text-overflow: ellipsis;
 }
 
+.ws-book .bsec-add { align-self: flex-start; padding: 4px; margin: -2px 0 0; font-size: 16px; color: var(--rinch-color-placeholder); }
+
 .ws-book-words {
     font-size: var(--pw-text-2xs);
     color: var(--rinch-color-placeholder);
@@ -1458,7 +1461,9 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     z-index: var(--pw-z-popover);
 }
 
-.tool .badge {
+.tool:focus-visible { outline: none; box-shadow: var(--pw-focus-ring); }
+
+.bact .badge {
     position: absolute;
     top: 1px;
     right: 1px;
@@ -1523,7 +1528,7 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     }
 }
 
-/* ── The manuscript view, typography, calendar: one centred column ── */
+/* ── Typography, calendar and the like: one centred column ── */
 
 .chapters-pane {
     max-width: var(--pw-pane-max);
@@ -1634,22 +1639,59 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 
 .beta-link-card {
     background: var(--rinch-color-surface);
+    border-radius: var(--rinch-radius-sm);
+    box-shadow: var(--rinch-shadow-xs);
+    padding: 12px 14px;
     transition: opacity 0.2s;
 }
 
-.beta-link-card.inactive {
-    opacity: 0.5;
+.beta-link-card.inactive .beta-link-who,
+.beta-link-card.inactive .beta-link-meta {
+    opacity: 0.55;
 }
 
 .beta-link-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    margin-bottom: 4px;
+    gap: 8px;
 }
+.beta-link-who { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.beta-link-who > svg { flex: none; margin-top: 4px; }
+.beta-link-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; min-height: 24px; }
+.beta-link-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.beta-link-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+.beta-link-acts .danger { color: var(--rinch-color-red-6); }
+.beta-link-acts button.beta-link-copy.copied { width: auto; min-width: max-content; padding: 0 6px; font-size: 12px; }
+/* Read out, not seen: the button shows it. */
+.beta-link-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.beta-link-url { font-size: 12px; overflow-wrap: anywhere; user-select: all; margin-bottom: 6px; }
+.export-saved { font-size: 13px; overflow-wrap: anywhere; padding-top: 6px; }
+.export-saved:empty { display: none; }
+.beta-link-acts button:focus-visible, .beta-form-check:focus-visible { box-shadow: var(--pw-focus-ring); outline: none; }
 
 .beta-link-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
     padding-top: 4px;
+}
+.beta-link-access { font-size: 12px; color: var(--rinch-color-placeholder); }
+.beta-links-error { font-size: 13px; color: var(--rinch-color-red-6); margin-bottom: 8px; }
+.beta-links-none { padding: 40px 0; text-align: center; color: var(--rinch-color-placeholder); }
+
+.beta-form-row { display: flex; align-items: center; gap: 8px; }
+.beta-form-limit {
+    width: 80px; padding: 4px 8px; box-sizing: border-box; font-size: 13px;
+    border: 1px solid var(--rinch-color-border); border-radius: 4px;
+    background: var(--rinch-color-surface); color: var(--rinch-color-text);
+}
+.beta-form-check { padding: 0; border: none; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.beta-form-box {
+    width: 20px; height: 20px; box-sizing: border-box; flex: none;
+    display: flex; align-items: center; justify-content: center; font-size: 14px;
+    border: 1px solid var(--rinch-color-border); border-radius: 3px;
 }
 
 /* ── Editor Feedback Sidebar ──────────────────────── */
@@ -2143,13 +2185,16 @@ pub(super) const BINDER_CSS: &str = r#"
     color: var(--rinch-color-placeholder); user-select: none; border-radius: 6px;
 }
 .bsec.trash { cursor: pointer; margin-top: 8px; }
-/* A later manuscript's own header, among the rows (P9c). */
-.bsec.bsec-ms { margin-top: 8px; }
+/* A later manuscript's rows stand apart from the one before. */
+#binder-manuscript-rows > div:not(:first-child) > .brow-wrap.ms { margin-top: 10px; }
 .bsec.di { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); color: var(--rinch-color-text); }
 .bsec-label { flex: 1; }
 .bsec-count { font-variant-numeric: tabular-nums; }
-.bsec-add { display: inline-flex; cursor: pointer; opacity: .7; }
+.bsec-add { position: relative; display: inline-flex; padding: 3px; margin: -3px; font-size: 14px; cursor: pointer; opacity: .7; }
 .bsec-add:hover { opacity: 1; }
+.bsec-add:focus-visible, .bact:focus-visible {
+    opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px; border-radius: 5px;
+}
 .brows { display: flex; flex-direction: column; }
 .brow-wrap {
     position: relative; display: flex; align-items: center; min-height: 30px;
@@ -2191,12 +2236,27 @@ pub(super) const BINDER_CSS: &str = r#"
 .brestore { width: auto; padding: 0 6px; font-size: 11px; opacity: .8; }
 .bmore svg { width: 15px; height: 15px; }
 .brow-wrap:hover .bmore, .brow-wrap.sel .bmore { opacity: 1; }
+/* A row's own tools: a manuscript's (its readers, a new chapter), always there. */
+.bact {
+    position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    width: 24px; height: 24px; border-radius: 5px; font-size: 15px; cursor: pointer; opacity: .7; color: var(--rinch-color-placeholder);
+}
+.bact:hover { opacity: 1; }
+.brow-wrap .breaders { margin-left: 4px; }
+/* A chapter's or scene's preview stands exactly where its word count does, which gives way
+   to it under the pointer or the keyboard: nothing moves. */
+.bw.under-preview { min-width: 24px; text-align: right; }
+.brow-wrap .bprev { position: absolute; right: 26px; top: 3px; opacity: 0; }
+.brow-wrap:hover .bprev, .brow-wrap .bprev:focus-visible { opacity: 1; }
+.brow-wrap:hover .bw.under-preview, .bprev:focus-visible ~ .brow .bw.under-preview { visibility: hidden; }
 /* A stop on the keyboard's way (P10e): shown while it has it. */
 .bmore:focus-visible, .bmi:focus-visible {
     opacity: 1; outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px;
 }
 .bmi:focus-visible { outline-offset: -2px; background: var(--pw-hover, rgba(127,127,127,.1)); }
-@media (hover: none) { .bmore { opacity: .8; } }
+/* With nothing to hover with, the preview is in the row's menu. */
+@media (hover: none) { .bmore { opacity: .8; } .brow-wrap .bprev { display: none; } }
+@media (hover: none) { .brow-wrap:hover .bw.under-preview { visibility: visible; } }
 .bmenu-backdrop { position: fixed; inset: 0; z-index: var(--pw-z-popover); }
 .bmenu {
     position: absolute; right: 4px; top: 28px; z-index: calc(var(--pw-z-popover) + 1); min-width: 180px;
@@ -2213,11 +2273,9 @@ pub(super) const BINDER_CSS: &str = r#"
 .binder .crow-edit-input { flex: 1; min-width: 0; height: 26px; font-size: 13px; }
 .binder .notes-filter { padding: 0 6px 4px; }
 /* The manuscript filter (P8d): its toggle in the header, a dot while a filter is on. */
-.bsec-filter { position: relative; }
-.bsec-filter svg { width: 14px; height: 14px; }
 .bsec-filter.open, .bsec-filter.on { opacity: 1; color: var(--rinch-color-teal-6); }
 .bsec-filter-dot {
-    position: absolute; top: -1px; right: -3px; width: 6px; height: 6px; border-radius: 50%;
+    position: absolute; top: 2px; right: 0; width: 6px; height: 6px; border-radius: 50%;
     background: var(--rinch-color-teal-6); border: 1px solid var(--rinch-color-body);
 }
 .bsec-sub { padding: 0 8px 4px; font-size: 11px; color: var(--rinch-color-placeholder); font-variant-numeric: tabular-nums; }
@@ -2258,18 +2316,60 @@ pub(super) const BINDER_CSS: &str = r#"
 .binder-children-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); }
 .binder-child { font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; cursor: pointer; }
 
-.manuscript-view .mv-stats { display: flex; gap: 14px; color: var(--rinch-color-placeholder); font-size: 13px; margin: 4px 0 18px; }
+/* The manuscript page (`panes/manuscript.rs`): a header over Content and Settings
+   (`ms_halves`), side by side (`.is-wide`) or as tabs. The header stays put and each half
+   scrolls by itself. */
+.mv-page {
+    flex: 1; min-height: 0; width: 100%; max-width: 2000px; margin: 0 auto; box-sizing: border-box;
+    display: flex; flex-direction: column;
+}
+.mv-top { flex: none; padding: 24px 48px 0; }
+.mv-header { flex-wrap: wrap; row-gap: 4px; }
+.mv-header > :first-child { flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+.mv-page.is-wide .mv-top { padding-top: 32px; }
+.mv-page .mv-stats { margin-bottom: 8px; }
+.mv-tabs {
+    display: flex; gap: 4px; height: 38px; border-bottom: 1px solid var(--rinch-color-border);
+    user-select: none; -webkit-user-select: none;
+}
+.mv-tab {
+    display: flex; align-items: center; padding: 0 14px; font-size: 14px; cursor: pointer; outline: none;
+    color: var(--rinch-color-dimmed); box-sizing: border-box;
+}
+.mv-tab:hover { color: var(--rinch-color-text); }
+.mv-tab.on { color: var(--rinch-color-text); font-weight: 600; box-shadow: inset 0 -2px 0 var(--rinch-color-teal-6); }
+.mv-tab:focus-visible { box-shadow: var(--pw-focus-ring); border-radius: 4px; }
+.mv-halves { flex: 1; min-height: 0; display: flex; }
+.mv-half { flex: 1 1 0; min-width: 0; overflow-y: auto; box-sizing: border-box; padding: 14px 48px 32px; }
+.mv-page.is-wide .mv-content { padding: 6px 36px 32px 48px; }
+.mv-page.is-wide .mv-settings { flex: 0 0 376px; padding: 12px 48px 32px 28px; border-left: 1px solid var(--pw-hairline); }
+.pane.is-narrow .mv-top { padding: 16px 20px 0; }
+.pane.is-narrow .mv-half { padding: 14px 20px 24px; }
+@media (max-width: 768px) {
+    .mv-top { padding: 14px 16px 0; }
+    .mv-half { padding: 14px 16px 24px; }
+}
+/* In little room the three sit on the title's line. */
+.pane.is-narrow .mv-header .chapters-pane-actions { margin-right: -8px; gap: 0; }
+.pane.is-narrow .mv-header .chapters-pane-actions button { padding: 0 8px; }
+.mv-settings > .mv-group { max-width: 640px; }
+.mv-group { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--pw-hairline); }
+.mv-group:last-child { padding-bottom: 0; margin-bottom: 0; border-bottom: none; }
+.mv-group > .mv-section:last-child { margin-bottom: 0; }
+.mv-group-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+.mv-group-of { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--rinch-color-placeholder); }
+.manuscript-view .mv-stats { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--rinch-color-placeholder); font-size: 13px; margin: 4px 0 18px; }
 .manuscript-view .mv-section { margin-bottom: 22px; }
 .manuscript-view .mv-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--rinch-color-placeholder); margin-bottom: 6px; }
 .manuscript-view .mv-help { font-size: 12px; color: var(--rinch-color-placeholder); margin-bottom: 8px; }
 .manuscript-view .mv-stack { font-family: var(--pw-font-display); font-size: 18px; margin-bottom: 8px; }
 .manuscript-view .mv-stack-edit { display: flex; gap: 8px; align-items: center; }
-.manuscript-view .mv-input { flex: 1; max-width: 320px; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; }
+.manuscript-view .mv-input { flex: 1; min-width: 0; max-width: 320px; height: 30px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--rinch-color-border); background: transparent; color: inherit; }
 .manuscript-view .mv-hint { margin-top: 8px; font-size: 12px; color: var(--rinch-color-orange-7); }
 .manuscript-view .mv-radio { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
 .manuscript-view .mv-switch { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
 .manuscript-view .mv-switch > span { cursor: pointer; }
-.manuscript-view .mv-opt { padding: 5px 12px; border-radius: 14px; border: 1px solid var(--rinch-color-border); cursor: pointer; font-size: 13px; }
+.manuscript-view .mv-opt { white-space: nowrap; padding: 5px 12px; border-radius: 14px; border: 1px solid var(--rinch-color-border); cursor: pointer; font-size: 13px; }
 .manuscript-view .mv-opt.on { border-color: var(--rinch-color-teal-6); background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
 .manuscript-view .mv-row { display: flex; gap: 10px; align-items: baseline; padding: 7px 4px; border-bottom: 1px solid var(--pw-hairline); cursor: pointer; }
 .manuscript-view .mv-row.ex { opacity: .55; font-style: italic; }
@@ -2293,9 +2393,13 @@ pub(super) const BINDER_CSS: &str = r#"
     border: 1px solid var(--rinch-color-border); color: var(--rinch-color-text);
 }
 .plain-row {
-    padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    display: flex; align-items: center; min-height: 30px; padding: 2px 4px 2px 8px;
+    border-radius: 6px; cursor: pointer; font-size: 13px;
 }
+.plain-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plain-row .bprev { margin-left: auto; opacity: 0; }
+.plain-row:hover .bprev, .plain-row .bprev:focus-visible { opacity: 1; }
+@media (hover: none) { .plain-row .bprev { opacity: .8; } }
 .plain-row:hover { background: var(--pw-hover, rgba(127,127,127,.08)); }
 .plain-row.sel { background: var(--pw-selected, rgba(32,201,151,.14)); }
 .plain-mark { margin-left: 8px; font-size: 11px; color: var(--rinch-color-placeholder); }
@@ -2304,6 +2408,12 @@ pub(super) const BINDER_CSS: &str = r#"
     border: 1px solid var(--rinch-color-border);
 }
 .plain-notice-title { font-weight: 600; margin-bottom: 4px; }
+/* Where a text would be that neither the server nor this device can read. */
+.text-unreadable {
+    max-width: 560px; margin: 24px auto; padding: 12px 14px; border-radius: 8px;
+    font-size: 14px; line-height: 1.5; border: 1px solid var(--rinch-color-border);
+}
+.text-unreadable-title { font-weight: 600; margin-bottom: 4px; }
 .plain-actions { margin-top: 14px; }
 .editor-title-read, .note-title-read { flex: 1; min-width: 0; font-weight: 600; font-size: 16px; padding: 2px 4px; }
 .note-facet-when-read { font-size: 13px; color: var(--rinch-color-placeholder); }
@@ -2406,7 +2516,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .manuscript-view .mv-head.d1 { font-family: var(--pw-font-display); font-weight: 400; font-size: 19px; padding-bottom: 4px; border-bottom: 1px solid var(--pw-hairline); }
 .manuscript-view .mv-head.ex { opacity: .55; font-style: italic; }
 .manuscript-view .mv-head-words, .manuscript-view .mv-head-line { color: var(--rinch-color-placeholder); font-weight: 400; font-size: 12px; font-family: var(--pw-font-ui, inherit); }
-.manuscript-view .mv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin: 6px 0 10px; }
+.manuscript-view .mv-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin: 6px 0 10px; }
 .manuscript-view .mv-card-slot { display: flex; }
 .manuscript-view .mv-card {
     flex: 1; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; cursor: pointer; font-size: 13px;
@@ -2424,18 +2534,45 @@ pub(super) const BINDER_CSS: &str = r#"
     background: none; border: 0; padding: 0; font: inherit; color: var(--rinch-color-teal-7, #087f5b);
     text-decoration: underline; cursor: pointer;
 }
+/* A manuscript's word goal (`panes/word_goal.rs`). */
+.editor-goal, .mv-goal { display: flex; flex-wrap: wrap; column-gap: 14px; min-width: 0; }
+.editor-goal { flex: 1 1 0; font-size: 12px; color: var(--rinch-color-dimmed); }
+.goal-part, .editor-word-count { white-space: nowrap; }
+.manuscript-view .mv-goal-set { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 13px; }
+#word-goal .mv-link, #ms-typography .mv-link, #ms-beta-readers .mv-link { font-size: 13px; }
+.manuscript-view .mv-goal-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.manuscript-view .mv-goal-form .mv-help { margin-bottom: 0; }
+.manuscript-view .mv-goal-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.manuscript-view .mv-goal-field { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.manuscript-view .mv-goal-field .mv-input { flex: 0 0 auto; width: 96px; }
+.manuscript-view #word-goal-count .mv-opt, .manuscript-view #link-default-pinned .mv-opt { background: transparent; color: inherit; font: inherit; }
+.manuscript-view #word-goal-count .mv-opt.on, .manuscript-view #link-default-pinned .mv-opt.on { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
+/* A manuscript's beta links, in its Settings: on the page's own ground, so drawn as boxes. */
+#ms-beta-readers .beta-link-card { padding: 8px 8px 8px 10px; background: transparent; box-shadow: none; border: 1px solid var(--rinch-color-border); }
+#ms-beta-readers .beta-link-name { font-size: 14px; }
+#ms-beta-readers .beta-link-acts { gap: 0; }
+@media (max-width: 768px) {
+    .beta-link-acts button { width: 34px; height: 34px; min-width: 34px; min-height: 34px; }
+}
+#ms-beta-readers .beta-links-none { padding: 0; text-align: left; font-size: 13px; }
+.manuscript-view .mv-links-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 18px; }
+.manuscript-view .mv-links-start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 8px; }
+#link-defaults .mv-help { margin-bottom: 0; }
+#link-defaults .mv-hint { margin: 0 0 8px; }
+.manuscript-view .mv-goal-acts { display: flex; gap: 8px; }
 /* The status list editor (P8d). */
-.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.manuscript-view .mv-status-row { display: flex; align-items: center; gap: 8px; }
+.manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.manuscript-view .mv-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
 .manuscript-view .mv-status-row .bdot { width: 9px; height: 9px; margin-left: 0; }
-.manuscript-view .mv-status-label { max-width: 220px; }
-.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; width: 150px; flex-shrink: 0; overflow: hidden; }
+.manuscript-view .mv-status-label { min-width: 0; }
+.manuscript-view .mv-status-meta { display: inline-flex; align-items: baseline; gap: 8px; flex: 0 0 100%; padding-left: 26px; box-sizing: border-box; overflow: hidden; }
 .manuscript-view .mv-status-key { font-size: 11px; color: var(--rinch-color-placeholder); }
 .manuscript-view .mv-status-uses { margin: 0; white-space: nowrap; }
 .manuscript-view .mv-stray .mv-link { font-size: 12px; }
 .manuscript-view .mv-icon-btn {
     width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--rinch-color-border);
     background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
 }
 .manuscript-view .mv-icon-btn:disabled { opacity: .35; cursor: default; }
 .manuscript-view .mv-icon-btn.danger { color: var(--rinch-color-red-6); }
@@ -2484,7 +2621,10 @@ pub(super) const BINDER_CSS: &str = r#"
     .plain-row { padding-top: 10px; padding-bottom: 10px; font-size: 15px; }
     .brow { height: 40px; font-size: 15px; }
     .brow-wrap { min-height: 40px; }
-    .bmore { width: 36px; height: 36px; }
+    .bmore, .bact { width: 36px; height: 36px; }
+    .brow-wrap .bprev { right: 38px; top: 2px; }
+    .bw.under-preview { min-width: 36px; }
+    .bsec-add { padding: 6px; margin: -6px 0; }
     .bmi { padding: 10px 12px; font-size: 15px; }
 }
 "#;
@@ -2826,11 +2966,12 @@ pub(super) const STAGE_CSS: &str = r#"
 /* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
    no other pane's prose moves ── */
 .pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
-.has-panes.is-writing .pane-strip,
-.has-panes.is-writing .tools-rail,
-.has-panes.is-writing .pane.on .toolbar,
-.has-panes.is-writing .pane.on .editor-topbar { opacity: 0; pointer-events: none; }
-.has-panes.is-writing .book-sidebar { opacity: 0; pointer-events: none; }
+.has-panes.is-writing:not(.keeps-bars) .pane-strip,
+.has-panes.is-writing:not(.keeps-bars) .pane.on .toolbar,
+.has-panes.is-writing:not(.keeps-bars) .pane.on .editor-topbar,
+.has-panes.is-writing .tools-rail { opacity: 0; pointer-events: none; }
+/* Not the binder asked for as a sheet: with the toolbar kept it can be opened while writing. */
+.has-panes.is-writing .book-sidebar:not(.is-sheet) { opacity: 0; pointer-events: none; }
 @media (min-width: 769px) {
     .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
 }
@@ -2905,6 +3046,6 @@ pub(super) const STAGE_CSS: &str = r#"
 }
 .pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
 .pane-tab-x svg { width: 14px; height: 14px; }
-.has-panes.is-writing .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
+.has-panes.is-writing:not(.keeps-bars) .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
 .pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

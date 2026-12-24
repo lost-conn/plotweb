@@ -10,12 +10,13 @@ use rinch::prelude::*;
 /// `interactive` adds the hover lift + shadow-3 used by clickable cards (the
 /// jacket borrows the same transition, tuned per the `#dash` mockup).
 /// `dashed` swaps the border style for the "add new" affordance.
+///
+/// `class:` and `style:` at a call site are not props: `rsx!` adds them to the
+/// root element itself, beside what is written here.
 #[component]
 pub fn Card(
     interactive: bool,
     dashed: bool,
-    class: String,
-    style: String,
     onclick: Callback,
     children: &[NodeHandle],
 ) -> NodeHandle {
@@ -26,15 +27,11 @@ pub fn Card(
     if dashed {
         classes.push("pw-card--dashed");
     }
-    if !class.is_empty() {
-        classes.push(&class);
-    }
     let class_str = classes.join(" ");
 
     let card = rsx! {
         div {
             class: class_str,
-            style: style,
             onclick: move || onclick.invoke(),
         }
     };

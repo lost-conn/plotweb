@@ -31,7 +31,7 @@ const BOOK = [
 ];
 
 async function addNote(page: Page, title: string) {
-  await page.locator("#binder > .bsec").nth(1).locator(".bsec-add").click();
+  await page.locator("#binder > .bsec").nth(1).locator("[title='New note']").click();
   await typeTitle(page, title);
 }
 
@@ -344,7 +344,7 @@ test("an included note takes a role and opens as prose; Undo takes a given role 
   // Delete the open note inside its save window: its text is saved before it goes,
   // nothing is refused, and Undo brings it back with the text.
   await noteEditor.click();
-  await page.keyboard.type("Pending words.", { delay: 10 });
+  await page.keyboard.type("Pending words.");
   await expect(noteEditor).toContainText("Pending words.");
   await menu(page, "Idea", "Delete");
   await expect(toast(page)).toContainText("Idea moved to the trash.");

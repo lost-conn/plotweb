@@ -4,11 +4,11 @@
 # ============================================================
 
 # ------ Stage 1: Build the WASM frontend with Trunk ---------
-FROM rust:1.88-bookworm AS frontend
+FROM rust:1.96-bookworm AS frontend
 
-# rinch origin/main. Body documents are yrs from #190 onward, structure documents stay
+# lost-conn/rinch, branch `plotweb` (DEPLOY.md, "Follow-up: repin the git deps"). Body documents are yrs from #190 onward, structure documents stay
 # Automerge — see docs/sync-engine-design.md §8b for the split and what it costs.
-ARG RINCH_COMMIT=3607ecd
+ARG RINCH_COMMIT=3e1caf0
 ARG RINCH_REPO=https://github.com/lost-conn/rinch.git
 
 RUN apt-get update && apt-get install -y --no-install-recommends git \
@@ -32,7 +32,7 @@ RUN sed -i 's|path = "../../rinch/|path = "/build/rinch/|g' Cargo.toml
 RUN trunk build --release
 
 # ------ Stage 2: Build the Rust backend --------------------
-FROM rust:1.88-bookworm AS backend
+FROM rust:1.96-bookworm AS backend
 
 # rhypedb is now a GIT dep in the workspace Cargo.toml (pinned by rev), so cargo
 # fetches it from github.com during this build — no clone/sed dance needed. git

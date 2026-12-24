@@ -88,10 +88,10 @@ test("centering a paragraph holds in the editor, across a reload, and in the rea
   const para = editorParagraph(page);
   await expect(para).toContainText("centre line");
 
-  // Fresh prose starts left-aligned, and the Left button says so. "left" is
-  // stored as the *absence* of the attribute, so this also pins the default
-  // that `text_align_of` has to invent.
-  expect(await computedAlign(para)).toBe("left");
+  // Fresh prose starts left-aligned, and the Left button says so. Nothing is stored
+  // for it (choosing Left stores "left"), so this also pins the default that
+  // `text_align_of` has to invent; the browser then reports its own initial "start".
+  expect(await computedAlign(para)).toBe("start");
   expect(await isActive(page, "left")).toBe(true);
   expect(await isActive(page, "center")).toBe(false);
 

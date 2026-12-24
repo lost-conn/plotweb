@@ -63,6 +63,9 @@ pub(crate) fn set_user(store: AppStore, user: Option<plotweb_common::User>) {
         store.signed_elsewhere.set(false);
         // Note saves kept in `localStorage` past their age, whoever made them.
         crate::local_project::sweep_kept_saves();
+        crate::word_goals::sweep();
+        // What this account typed as an earlier page went away.
+        crate::unstored::restore_all();
         // A sign-in replaced the browser's session: a sign-out still owed for the last
         // one must not be sent now (it would end this one).
         crate::logout::settled_by_sign_in(store);
@@ -237,6 +240,11 @@ pub(crate) fn other_tab_for_test(user_id: Option<&str>) {
     write_shared(&format!("{seq}:{account}"));
 }
 
+/// The app's store, once it runs ([`install`]).
+pub(crate) fn app_store() -> Option<AppStore> {
+    STORE.with(Cell::get)
+}
+
 /// Whether going from `last` to `now` must drop what is held for `last`.
 fn must_forget(last: Option<&str>, now: Option<&str>) -> bool {
     match (last, now) {
@@ -249,6 +257,12 @@ fn must_forget(last: Option<&str>, now: Option<&str>) -> bool {
 /// The tab is now signed in as `user_id` (`None`: signed out). Drops every account-scoped
 /// thing kept in memory if that is another account than before. Returns whether it did.
 pub(crate) fn signed_in_as(user_id: Option<&str>, store: AppStore) -> bool {
+    if must_forget(current().as_deref(), user_id) {
+        // What this device has not stored yet is dropped with the rest below: kept, as over a
+        // reload, for the account's next sign-in. Under its own name still, and not at all if
+        // another tab switched account first.
+        crate::unstored::keep_now();
+    }
     let last = LAST.with(|l| l.replace(user_id.map(str::to_string)));
     if last.as_deref() != user_id {
         // The banner lists only the copies the account signed in now kept.
@@ -273,6 +287,7 @@ fn forget(store: AppStore) {
     // Nor may its custom spellcheck words be the next account's.
     crate::local_dictionary::forget_account(store);
     crate::sync::forget_account();
+    crate::unstored::forget_account();
     crate::local_store::release_surfaces();
     crate::local_book::forget_account(store);
     crate::local_user::forget_account();
@@ -283,6 +298,9 @@ fn forget(store: AppStore) {
         store.rescue_open.set(None);
         store.rescue_text.set(None);
         store.structure_unsent.set(Vec::new());
+        store.bodies_kept.set(Vec::new());
+        store.not_stored.set(Vec::new());
+        store.report_draft.set(Default::default());
     });
 }
 
