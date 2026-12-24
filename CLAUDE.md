@@ -147,8 +147,8 @@ edit comes back; a label both renamed reads as the winner's) and the next write 
 (`cards::ListConflict`).
 
 **The manuscript page** (`panes/manuscript.rs`, `panes/ms_halves.rs`) is a header over two halves,
-**Content** (the outline of cards) and **Settings** (groups: Structure, What readers see, Typography,
-Word goals, Statuses), side by side from 1100px of the **pane's** width (`ms_halves::side_by_side`
+**Content** (the outline of cards) and **Settings** (groups: Structure, What readers see, Beta
+readers, Typography, Word goals, Statuses), side by side from 1100px of the **pane's** width (`ms_halves::side_by_side`
 over `stage::drawn_width`, never the window's nor a container query, which rinch's desktop lacks), two
 tabs below it. Each half is mounted once and only its styles change with the width: never put one
 under an `if` on the width (it would drop what is half typed and build every card again). The header
@@ -169,7 +169,7 @@ app (a tab, a window), never a device, and writes only its own entry, whole; pro
 entry has two values the higher `rev` wins, so carrying (`goal::carry`, the 409 rescue) never doubles or loses any; a day
 is the author's local date, a week starts on Monday; entries older than 14 days are dropped by the next write.
 `check_push` refuses a freshly written value of the wrong shape (`PushRefusal::WordGoal`). A push that moved only these
-keys is no edit (`goal::moved_only_goals`: `updated_at` stays, no checkpoint is due); no reading surface, MCP tool or
+keys (or the beta links' defaults below) is no edit (`goal::moved_only_bookkeeping`: `updated_at` stays, no checkpoint is due); no reading surface, MCP tool or
 checkpoint reads them. *Duplicate as draft* copies the goal, never the progress. **In the client**
 (`plotweb-web/src/word_goals.rs`), with no goal nothing runs, shows or is written. Typing is counted by an editor plugin
 from **local** transactions only (a load restarts it, remote ones are skipped; undo and redo move net alone; a paste or
@@ -179,6 +179,21 @@ minutes (desktop 2) and on every leave or hide (`word_goals::fold`, through `loc
 no redraw), never per keystroke: each write is a snapshot, a sync round and history kept for good (a year at 24 writes a
 day on each of two devices: about 20 KB, 50 ms more to load natively). Meanwhile the web keeps them in `localStorage`
 (`plotweb_word_goal/{book}/{writer}`). Shown beside the word count (`panes/word_goal.rs`), set in the manuscript view's Settings.
+
+**Beta links in the client** (`plotweb-web/src/pages/book/beta_links.rs`) are listed in two places, which may be on
+screen together: the Beta readers pane (every link of the project, and the feedback, which is only there) and the
+**Beta readers** group of a manuscript's Settings (that manuscript's own). Both draw the one `render_list` over the
+page's `beta_links` (a card is keyed by its link and reads it live, so nothing done to a link takes the keyboard) and
+open the page's one pair of sheets; a control added to a link goes in `LinkForm` and `render_fields`. The sheet
+remembers the manuscript it was opened for (`new_link_root`). A limit counts the manuscript's **top level**, so it is
+named by its stack ("up to part 3"); one that does not read is refused, never taken for "all". What a new link
+**starts from** is the manuscript's own and synced: `link_limit` (integer, 1 to 10,000: the first so many top-level
+parts, a number like a link's own limit, never a chapter's id, so moving or deleting chapters does not change it;
+absent = all) and `link_pinned` (bool; absent = live) on `manuscripts.{root}`, beside the word goal's and by the same
+rules (`plotweb_common::link_defaults`, `plotweb_crdt::project::link_defaults`, the only writer; **frozen format**,
+schema stays 1, `PushRefusal::LinkDefaults`, no edit of the project, carried by the 409 rescue each on its own, copied
+by *Duplicate as draft*). Only the create sheet reads them (`BinderView.link_defaults`): the request names the
+figures, the server never looks, and a link already made never changes.
 
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 

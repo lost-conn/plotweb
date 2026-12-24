@@ -17,6 +17,7 @@ use plotweb_common::{
 use rinch_core::Signal;
 use rinch_core::reactive::Owner;
 
+use super::beta_links::LinkForm;
 use crate::rinch_backend::EditorHandle;
 
 pub(super) use super::surface::PaneState;
@@ -315,8 +316,9 @@ pub(super) struct BookState {
     pub beta_links: Signal<Vec<BetaReaderLink>>,
     pub beta_feedback: Signal<Vec<BetaFeedback>>,
     pub show_beta_link_modal: Signal<bool>,
-    pub new_beta_reader_name: Signal<String>,
-    pub new_beta_max_chapter: Signal<Option<i64>>,
+    /// The sheet a new link is made in, and the manuscript it was opened for.
+    pub new_link: LinkForm,
+    pub new_link_root: Signal<Option<String>>,
     pub show_feedback_sidebar: Signal<bool>,
 
     /// Per-feedback author reply drafts, keyed by feedback id. The reply
@@ -327,22 +329,14 @@ pub(super) struct BookState {
     /// Pending feedback scroll target: (selected_text, context_block)
     pub pending_feedback_scroll: Signal<Option<(String, String)>>,
 
-    // Edit beta link signals
+    /// The link being edited, and its sheet.
     pub editing_beta_link: Signal<Option<BetaReaderLink>>,
-    pub edit_beta_reader_name: Signal<String>,
-    pub edit_beta_max_chapter: Signal<Option<i64>>,
-    /// Raw text of the "Max chapters" number inputs. Bound to the inputs with
-    /// `value:` + `oninput:` and parsed on submit, so the value comes from state
-    /// rather than a DOM read (which no-oped on native).
-    pub new_beta_max_chapter_text: Signal<String>,
-    pub edit_beta_max_chapter_text: Signal<String>,
-    pub new_beta_pin_version: Signal<bool>,
-    pub edit_beta_pinned: Signal<bool>,
-    pub new_beta_username: Signal<String>,
-    pub edit_beta_username: Signal<String>,
+    pub edit_link: LinkForm,
+    /// Why the link in the open sheet was not made or saved.
     pub beta_link_error: Signal<Option<String>>,
-    /// Why a pause, resume or delete in the Beta readers pane did not happen.
-    pub beta_list_error: Signal<Option<String>>,
+    /// Why the pause, resume or delete of a link (its id) did not happen: said wherever
+    /// that link is listed.
+    pub beta_list_error: Signal<Option<(String, String)>>,
 
     // ── Import/export state ──────────────────────────────────────
     pub show_import_modal: Signal<bool>,
@@ -705,8 +699,8 @@ impl BookState {
             beta_links: Signal::new(Vec::new()),
             beta_feedback: Signal::new(Vec::new()),
             show_beta_link_modal: Signal::new(false),
-            new_beta_reader_name: Signal::new(String::new()),
-            new_beta_max_chapter: Signal::new(None),
+            new_link: LinkForm::new(),
+            new_link_root: Signal::new(None),
             show_feedback_sidebar: tools.show_feedback_sidebar,
 
             reply_drafts: Signal::new(HashMap::new()),
@@ -714,14 +708,7 @@ impl BookState {
             pending_feedback_scroll: Signal::new(None),
 
             editing_beta_link: Signal::new(None),
-            edit_beta_reader_name: Signal::new(String::new()),
-            edit_beta_max_chapter: Signal::new(None),
-            new_beta_max_chapter_text: Signal::new(String::new()),
-            edit_beta_max_chapter_text: Signal::new(String::new()),
-            new_beta_pin_version: Signal::new(false),
-            edit_beta_pinned: Signal::new(false),
-            new_beta_username: Signal::new(String::new()),
-            edit_beta_username: Signal::new(String::new()),
+            edit_link: LinkForm::new(),
             beta_link_error: Signal::new(None),
             beta_list_error: Signal::new(None),
 

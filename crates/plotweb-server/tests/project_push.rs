@@ -599,3 +599,39 @@ async fn a_word_goal_of_the_wrong_shape_is_refused() {
         .await;
     }
 }
+
+// ── What new beta links start from ───────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_links_defaults_sync_change_no_link_and_are_no_edit_of_the_book() {
+    use plotweb_common::link_defaults::LinkDefaults;
+    use plotweb_crdt::project::link_defaults;
+    use plotweb_server::checkpoint::{self, Trigger};
+
+    let (mut app, book, _, _) = project_book().await;
+    let url = format!("/api/books/{book}/beta-links");
+    let r = app.post(&url, &json!({ "reader_name": "Ada", "max_chapter_index": null })).await;
+    let link = r.json["token"].as_str().expect("a token").to_string();
+    checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    let before = surfaces(&mut app, &book, &link).await;
+    let links = app.get(&url).await.json;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let want = LinkDefaults { limit: Some(1), pinned: true };
+    let mut a = fetch(&mut app, &book).await;
+    a.change(|p| link_defaults::set(p, &book, &want)).unwrap();
+    assert_eq!(push(&mut app, &book, &mut a).await.0, StatusCode::OK);
+    assert_eq!(link_defaults::defaults(&fetch(&mut app, &book).await, &book), want);
+
+    assert_eq!(app.get(&url).await.json, links, "links already made are as they were");
+    assert_eq!(surfaces(&mut app, &book, &link).await, before);
+    let r = checkpoint::record(app.state(), &book, Trigger::Quiet).await.expect("record");
+    assert_eq!(r, None, "no new version");
+
+    assert_refused(&mut app, &book, "link_limit", |p| {
+        let (_, all) = p.doc().get(ROOT, "manuscripts").unwrap().unwrap();
+        let (_, obj) = p.doc().get(&all, book.as_str()).unwrap().unwrap();
+        p.doc_mut().put(&obj, "link_limit", 0u64).unwrap();
+    })
+    .await;
+}

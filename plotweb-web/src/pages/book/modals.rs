@@ -12,11 +12,7 @@
 //!   binder asks nothing: it goes to the trash, with an Undo.)
 //! - **Tier 3 — [`Sheet`](crate::components::sheet::Sheet).** A right-hand
 //!   slide-over (bottom sheet under 768px) for long or multi-step work:
-//!   Import, Export, Book settings, Create/Edit beta link.
-//!
-//! Create/Edit beta link were ~95% identical, including duplicated one-off
-//! inline styles; `beta_link_sheet_fields` is now the one body both render,
-//! parametrized on which signal set backs it rather than duplicated per mode.
+//!   Import, Export, Book settings, Create/Edit beta link (`beta_links.rs`).
 
 use rinch::prelude::*;
 use wasm_bindgen::JsCast;
@@ -30,81 +26,6 @@ use crate::store::AppStore;
 
 use super::state::BookState;
 use super::BookPane;
-
-/// The max-chapters + pin-version + username fields shared by Create and Edit
-/// beta link — previously duplicated verbatim (including the same hand-rolled
-/// checkbox markup) between the two modals. Takes the signals directly rather
-/// than a value+setter pair per field: every field here is read live inside
-/// reactive closures anyway (`value_fn`/`checked_fn`), so a `Signal` is what
-/// both call sites already have on hand.
-#[allow(clippy::too_many_arguments)]
-fn beta_link_sheet_fields(
-    __scope: &mut RenderScope,
-    reader_name: Signal<String>,
-    max_chapter_text: Signal<String>,
-    pin_version: Signal<bool>,
-    username: Signal<String>,
-    error: Signal<Option<String>>,
-    max_chapter_input_id: &'static str,
-    onsubmit: impl Fn() + 'static + Copy,
-) -> NodeHandle {
-    rsx! {
-        Fragment {
-            TextInput {
-                label: "Reader Name",
-                placeholder: "e.g. Alice, Book Club, etc.",
-                value_fn: move || reader_name.get(),
-                oninput: move |v: String| reader_name.set(v),
-                onsubmit: onsubmit,
-            }
-            Space { h: "md" }
-            Text { size: "sm", color: "dimmed",
-                "Optionally restrict how many chapters the reader can access:"
-            }
-            Space { h: "xs" }
-            div {
-                style: "display: flex; align-items: center; gap: 8px;",
-                Text { size: "sm", "Max chapters:" }
-                input {
-                    id: max_chapter_input_id,
-                    r#type: "number",
-                    min: "1",
-                    placeholder: "All",
-                    value: {move || max_chapter_text.get()},
-                    oninput: move |v: String| max_chapter_text.set(v),
-                    style: "width: 80px; padding: 4px 8px; border: 1px solid var(--rinch-color-border); border-radius: 4px; background: var(--rinch-color-surface); color: var(--rinch-color-text); font-size: 13px;",
-                }
-            }
-            Space { h: "md" }
-            div {
-                style: "display: flex; align-items: center; gap: 8px; cursor: pointer;",
-                onclick: move || pin_version.update(|v| *v = !*v),
-                div {
-                    style: "width: 20px; height: 20px; border: 1px solid var(--rinch-color-border); border-radius: 3px; display: flex; align-items: center; justify-content: center; font-size: 14px;",
-                    {move || if pin_version.get() { "\u{2713}" } else { "" }}
-                }
-                Text { size: "sm", "Pin to current version" }
-            }
-            Text { size: "xs", color: "dimmed",
-                "If pinned, the reader sees a snapshot of the book as it is now. Otherwise, they always see the latest version."
-            }
-            Space { h: "md" }
-            TextInput {
-                label: "PlotWeb Username (optional)",
-                placeholder: "Attach to a registered user",
-                value_fn: move || username.get(),
-                oninput: move |v: String| username.set(v),
-            }
-            Text { size: "xs", color: "dimmed",
-                "If set, this user will see the book on their dashboard."
-            }
-            if let Some(ref err) = error.get() {
-                Space { h: "xs" }
-                Text { size: "xs", color: "red", {err.clone()} }
-            }
-        }
-    }
-}
 
 /// Open the import sheet, empty, importing into the open manuscript (as a new one when
 /// there is none, P9d).
@@ -167,24 +88,20 @@ fn render_import_into(__scope: &mut RenderScope, state: BookState, store: AppSto
     }
 }
 
-/// Render the book page's overlays: one `Dialog` (restore) and four `Sheet`s (import,
-/// export, book settings, beta link — the last covering both create and edit).
+/// Render the book page's overlays: one `Dialog` (restore) and three `Sheet`s (import,
+/// export, book settings).
 ///
 /// Takes the handful of closures the overlays invoke on submit — everything
 /// else comes off `state`/`store`.
-pub(super) fn render<SBS, ABL, UBL>(
+pub(super) fn render<SBS>(
     __scope: &mut RenderScope,
     state: BookState,
     store: AppStore,
     book_id: String,
     save_book_settings: SBS,
-    add_beta_link: ABL,
-    update_beta_link: UBL,
 ) -> NodeHandle
 where
     SBS: Fn() + 'static + Copy,
-    ABL: Fn() + 'static + Copy,
-    UBL: Fn() + 'static + Copy,
 {
     let BookState {
         show_restore_confirm,
@@ -193,19 +110,6 @@ where
         edit_book_title,
         edit_book_desc,
         edit_book_cover,
-        show_beta_link_modal,
-        new_beta_reader_name,
-        new_beta_max_chapter_text,
-        new_beta_max_chapter,
-        new_beta_pin_version,
-        new_beta_username,
-        beta_link_error,
-        editing_beta_link,
-        edit_beta_reader_name,
-        edit_beta_max_chapter_text,
-        edit_beta_max_chapter,
-        edit_beta_pinned,
-        edit_beta_username,
         show_import_modal,
         import_preview,
         import_full_chapters,
@@ -220,23 +124,6 @@ where
         export_loading,
         ..
     } = state;
-
-    let submit_new_beta_link = move || {
-        // Parse the max chapter input from its bound signal.
-        match new_beta_max_chapter_text.get().parse::<i64>() {
-            Ok(n) => new_beta_max_chapter.set(Some(n - 1)), // 0-indexed
-            Err(_) => new_beta_max_chapter.set(None),
-        }
-        add_beta_link();
-    };
-
-    let submit_edit_beta_link = move || {
-        match edit_beta_max_chapter_text.get().parse::<i64>() {
-            Ok(n) => edit_beta_max_chapter.set(Some(n - 1)), // 0-indexed
-            Err(_) => edit_beta_max_chapter.set(None),
-        }
-        update_beta_link();
-    };
 
     rsx! {
         Fragment {
@@ -459,72 +346,6 @@ where
                     }
                     Button {
                         onclick: save_book_settings,
-                        "Save"
-                    }
-                }
-            }
-
-            // ── Tier 3 — Sheet: Create beta link ────────────────────────
-            Sheet {
-                opened_fn: move || show_beta_link_modal.get(),
-                onclose: move || show_beta_link_modal.set(false),
-                title: "Create Beta Reader Link",
-
-                {beta_link_sheet_fields(
-                    __scope,
-                    new_beta_reader_name,
-                    new_beta_max_chapter_text,
-                    new_beta_pin_version,
-                    new_beta_username,
-                    beta_link_error,
-                    "beta-max-chapter-input",
-                    submit_new_beta_link,
-                )}
-                Space { h: "lg" }
-                Group {
-                    justify: "flex-end",
-                    Button {
-                        variant: "subtle",
-                        onclick: move || show_beta_link_modal.set(false),
-                        "Cancel"
-                    }
-                    Button {
-                        onclick: submit_new_beta_link,
-                        "Create"
-                    }
-                }
-            }
-
-            // ── Tier 3 — Sheet: Edit beta link ───────────────────────────
-            // Same body as Create (`beta_link_sheet_fields`), bound to the
-            // `edit_beta_*` signal set instead of `new_beta_*` — this and the
-            // sheet above were ~95% identical, including duplicated one-off
-            // inline styles, before that helper existed.
-            Sheet {
-                opened_fn: move || editing_beta_link.get().is_some(),
-                onclose: move || editing_beta_link.set(None),
-                title: "Edit Beta Reader Link",
-
-                {beta_link_sheet_fields(
-                    __scope,
-                    edit_beta_reader_name,
-                    edit_beta_max_chapter_text,
-                    edit_beta_pinned,
-                    edit_beta_username,
-                    beta_link_error,
-                    "beta-edit-max-chapter-input",
-                    submit_edit_beta_link,
-                )}
-                Space { h: "lg" }
-                Group {
-                    justify: "flex-end",
-                    Button {
-                        variant: "subtle",
-                        onclick: move || editing_beta_link.set(None),
-                        "Cancel"
-                    }
-                    Button {
-                        onclick: submit_edit_beta_link,
                         "Save"
                     }
                 }

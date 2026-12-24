@@ -87,6 +87,11 @@
 //!   manuscript's map is in its bounds, and a `words:` key names a real date and a writer
 //!   ([`PushRefusal::WordGoal`]). A value already stored is never held against a push.
 //!
+//! - **What new beta links start from holds values of its shape**
+//!   (`super::link_defaults`): a freshly written `link_limit` is an integer from 1 to
+//!   10,000 and a `link_pinned` a boolean ([`PushRefusal::LinkDefaults`]), stored ones
+//!   let be as above.
+//!
 //! # What is deliberately not checked
 //!
 //! **A move under a node that is in the trash (not a root).** A device that was offline
@@ -154,6 +159,8 @@ pub enum PushRefusal {
     SourceWritten(String),
     /// A freshly written word goal or progress value of the wrong shape.
     WordGoal { manuscript: String, key: String },
+    /// A freshly written default for new beta links of the wrong shape.
+    LinkDefaults { manuscript: String, key: String },
 }
 
 impl fmt::Display for PushRefusal {
@@ -204,6 +211,9 @@ impl fmt::Display for PushRefusal {
             }
             PushRefusal::WordGoal { manuscript, key } => {
                 write!(f, "manuscript {manuscript}: its word goal's {key} is of the wrong shape")
+            }
+            PushRefusal::LinkDefaults { manuscript, key } => {
+                write!(f, "manuscript {manuscript}: its new links' {key} is of the wrong shape")
             }
         }
     }
@@ -292,6 +302,11 @@ pub fn check_push(
         super::goal::bad_writes(before, after)
             .into_iter()
             .map(|(manuscript, key)| PushRefusal::WordGoal { manuscript, key }),
+    );
+    refusals.extend(
+        super::link_defaults::bad_writes(before, after)
+            .into_iter()
+            .map(|(manuscript, key)| PushRefusal::LinkDefaults { manuscript, key }),
     );
 
     let old = nodes_of(before);

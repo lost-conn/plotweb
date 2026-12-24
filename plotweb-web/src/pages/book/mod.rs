@@ -3,9 +3,9 @@ use rinch::prelude::*;
 use rinch_core::use_store;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
-    BetaFeedback, BetaReaderLink, Book, Chapter, CreateBetaLinkRequest,
+    BetaFeedback, BetaReaderLink, Book, Chapter,
     NoteTree, NotesResponse,
-    UpdateBetaLinkRequest, UpdateBookRequest,
+    UpdateBookRequest,
 };
 
 use crate::api;
@@ -13,6 +13,7 @@ use crate::fonts;
 use crate::pages::editor_utils;
 use crate::store::AppStore;
 
+mod beta_links;
 mod binder;
 mod calendar_form;
 mod chrome_zone;
@@ -250,19 +251,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     let BookState {
         editor_writing,
         bid_signal,
-        beta_links,
         beta_feedback,
-        show_beta_link_modal,
-        new_beta_reader_name,
-        new_beta_max_chapter,
-        editing_beta_link,
-        edit_beta_reader_name,
-        edit_beta_max_chapter,
-        new_beta_pin_version,
-        edit_beta_pinned,
-        new_beta_username,
-        edit_beta_username,
-        beta_link_error,
         show_book_settings_modal,
         edit_book_title,
         edit_book_desc,
@@ -814,101 +803,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
         store.sidebar_open.update(|o| *o = !*o);
     };
 
-    // ── Beta reader actions ────────────────────────────────────────
-    let add_beta_link = move || {
-        let name = new_beta_reader_name.get();
-        if name.trim().is_empty() { return; }
-        beta_link_error.set(None);
-        let bid = bid_signal.get();
-        let max_ch = new_beta_max_chapter.get();
-        let pinned = if new_beta_pin_version.get() { Some("HEAD".to_string()) } else { None };
-        let username_val = new_beta_username.get();
-        let username = if username_val.trim().is_empty() { None } else { Some(username_val) };
-        // For the open manuscript (P9c, §2.5), named only when the project has several.
-        let manuscript_id = open_ms::param(state, store);
-        let req = CreateBetaLinkRequest { reader_name: name, max_chapter_index: max_ch, pinned_commit: pinned, username, manuscript_id };
-        api::post::<_, BetaReaderLink>(
-            &format!("/api/books/{}/beta-links", bid), &req,
-            move |result| {
-                bail_if_stale!();
-                match result {
-                    Ok(link) => {
-                        show_beta_link_modal.set(false);
-                        beta_links.update(|l| l.insert(0, link));
-                    }
-                    Err(e) => {
-                        beta_link_error.set(Some(format!("{}", e)));
-                    }
-                }
-            },
-        );
-    };
-
-    let update_beta_link = move || {
-        let link = match editing_beta_link.get() {
-            Some(l) => l,
-            None => return,
-        };
-        let name = edit_beta_reader_name.get();
-        if name.trim().is_empty() { return; }
-        let max_ch = edit_beta_max_chapter.get();
-        let is_pinned = edit_beta_pinned.get();
-        let was_pinned = link.pinned_commit.is_some();
-        let pinned_commit = if is_pinned && !was_pinned {
-            Some(Some("HEAD".to_string()))
-        } else if !is_pinned && was_pinned {
-            Some(None)
-        } else {
-            None
-        };
-        let new_username = edit_beta_username.get();
-        let old_username = link.username.clone().unwrap_or_default();
-        let username = if new_username.trim() != old_username.trim() {
-            if new_username.trim().is_empty() {
-                Some(None) // Detach
-            } else {
-                Some(Some(new_username)) // Attach new user
-            }
-        } else {
-            None // No change
-        };
-        let bid = bid_signal.get();
-        let lid = link.id.clone();
-        beta_link_error.set(None);
-        let req = UpdateBetaLinkRequest {
-            reader_name: Some(name.clone()),
-            max_chapter_index: Some(max_ch),
-            active: None,
-            pinned_commit,
-            username,
-        };
-        let bid_refresh = bid.clone();
-        api::put::<_, serde_json::Value>(
-            &format!("/api/books/{}/beta-links/{}", bid, lid), &req,
-            move |result| {
-                bail_if_stale!();
-                match result {
-                    Ok(_) => {
-                        editing_beta_link.set(None);
-                        // Refresh links to get resolved data
-                        api::get::<Vec<BetaReaderLink>>(
-                            &format!("/api/books/{}/beta-links", bid_refresh),
-                            move |links_result| {
-                                bail_if_stale!();
-                                if let Ok(links) = links_result {
-                                    beta_links.set(links);
-                                }
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        beta_link_error.set(Some(format!("{}", e)));
-                    }
-                }
-            },
-        );
-    };
-
     let tools_rail = move |__scope: &mut RenderScope| render_rail(__scope, state, store);
 
     let topbar = rsx! {
@@ -1196,9 +1090,9 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 store,
                 book_id.clone(),
                 save_book_settings,
-                add_beta_link,
-                update_beta_link,
             )}
+
+            {beta_links::render_sheets(__scope, state, store)}
 
             // New manuscript and Delete manuscript (P9d).
             {manuscripts::render(__scope, state, store)}

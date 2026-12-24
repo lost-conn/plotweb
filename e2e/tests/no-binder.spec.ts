@@ -134,6 +134,8 @@ test.describe("on the ordinary server", () => {
     await returnChrome(page);
     await page.locator("#plain-list .breaders").click();
     await expect(page.getByRole("heading", { name: "Beta Readers" })).toBeVisible();
+    // Its settings, what new links start from among them, are not here to change.
+    await expect(page.locator("#ms-beta-readers:visible, #link-defaults:visible")).toHaveCount(0);
     await expect(plainRow(page, "The harbour").locator(".bprev")).toHaveCount(0);
     await plainRow(page, "Opening").hover();
     await plainRow(page, "Opening").locator(".bprev").click();

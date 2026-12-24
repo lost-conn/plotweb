@@ -75,6 +75,7 @@ test("wide: the cards beside the settings, which stay in reach however far the c
   await expect(settings(page).locator(".mv-group-title")).toHaveText([
     "Structure",
     "What readers see",
+    "Beta readers",
     "Typography",
     "Word goals",
     /^Statuses\s*for the whole project$/,

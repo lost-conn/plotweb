@@ -3,7 +3,7 @@
 //! role, the goal's progress; Preview, Import, Export) over two halves
 //! ([`super::ms_halves`]): **Content**, the outline and its cards, and **Settings**, in
 //! groups: the **level stack** and the numbering rule (both the author's, decision 1:
-//! nothing rewrites them), how readers see it in pages (§10), typography, the word goal,
+//! nothing rewrites them), how readers see it in pages (§10), its beta links, typography, the word goal,
 //! and the project's statuses. It is what `BookPane::Chapters` shows (without a binder,
 //! `plain_list`'s page is).
 
@@ -277,7 +277,7 @@ pub(in crate::pages::book) fn render(__scope: &mut RenderScope, state: BookState
                         }
                     }
 
-                    // Beta readers: its group goes here, after what they see.
+                    {super::super::beta_links::render_group(__scope, state, store)}
 
                     div { class: "mv-group", id: "ms-typography",
                         h4 { class: "mv-group-title", "Typography" }

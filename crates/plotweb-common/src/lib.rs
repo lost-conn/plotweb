@@ -670,6 +670,7 @@ pub mod note_time;
 /// Phase P1 tree core (projects: manuscripts as trees + project-wide notes). A library
 /// only: nothing calls it yet.
 pub mod tree;
+pub mod link_defaults;
 pub mod word_goal;
 
 pub use calendar::{Calendar, CalendarUnit, ShownBelow};

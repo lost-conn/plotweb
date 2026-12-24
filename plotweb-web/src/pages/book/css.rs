@@ -1638,22 +1638,53 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 
 .beta-link-card {
     background: var(--rinch-color-surface);
+    border-radius: var(--rinch-radius-sm);
+    box-shadow: var(--rinch-shadow-xs);
+    padding: 12px 14px;
     transition: opacity 0.2s;
 }
 
-.beta-link-card.inactive {
-    opacity: 0.5;
+.beta-link-card.inactive .beta-link-who,
+.beta-link-card.inactive .beta-link-meta {
+    opacity: 0.55;
 }
 
 .beta-link-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    margin-bottom: 4px;
+    gap: 8px;
 }
+.beta-link-who { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.beta-link-who > svg { flex: none; margin-top: 4px; }
+.beta-link-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; min-height: 24px; }
+.beta-link-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.beta-link-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+.beta-link-acts .danger { color: var(--rinch-color-red-6); }
+.beta-link-acts button:focus-visible, .beta-form-check:focus-visible { box-shadow: var(--pw-focus-ring); outline: none; }
 
 .beta-link-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
     padding-top: 4px;
+}
+.beta-link-access { font-size: 12px; color: var(--rinch-color-placeholder); }
+.beta-links-error { font-size: 13px; color: var(--rinch-color-red-6); margin-bottom: 8px; }
+.beta-links-none { padding: 40px 0; text-align: center; color: var(--rinch-color-placeholder); }
+
+.beta-form-row { display: flex; align-items: center; gap: 8px; }
+.beta-form-limit {
+    width: 80px; padding: 4px 8px; box-sizing: border-box; font-size: 13px;
+    border: 1px solid var(--rinch-color-border); border-radius: 4px;
+    background: var(--rinch-color-surface); color: var(--rinch-color-text);
+}
+.beta-form-check { padding: 0; border: none; border-radius: 4px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.beta-form-box {
+    width: 20px; height: 20px; box-sizing: border-box; flex: none;
+    display: flex; align-items: center; justify-content: center; font-size: 14px;
+    border: 1px solid var(--rinch-color-border); border-radius: 3px;
 }
 
 /* ── Editor Feedback Sidebar ──────────────────────── */
@@ -2495,14 +2526,26 @@ pub(super) const BINDER_CSS: &str = r#"
 .editor-goal { flex: 1 1 0; font-size: 12px; color: var(--rinch-color-dimmed); }
 .goal-part, .editor-word-count { white-space: nowrap; }
 .manuscript-view .mv-goal-set { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 13px; }
-#word-goal .mv-link, #ms-typography .mv-link { font-size: 13px; }
+#word-goal .mv-link, #ms-typography .mv-link, #ms-beta-readers .mv-link { font-size: 13px; }
 .manuscript-view .mv-goal-form { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 .manuscript-view .mv-goal-form .mv-help { margin-bottom: 0; }
 .manuscript-view .mv-goal-fields { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 .manuscript-view .mv-goal-field { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .manuscript-view .mv-goal-field .mv-input { flex: 0 0 auto; width: 96px; }
-.manuscript-view #word-goal-count .mv-opt { background: transparent; color: inherit; font: inherit; }
-.manuscript-view #word-goal-count .mv-opt.on { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
+.manuscript-view #word-goal-count .mv-opt, .manuscript-view #link-default-pinned .mv-opt { background: transparent; color: inherit; font: inherit; }
+.manuscript-view #word-goal-count .mv-opt.on, .manuscript-view #link-default-pinned .mv-opt.on { background: var(--rinch-color-teal-light, rgba(32,201,151,.15)); }
+/* A manuscript's beta links, in its Settings: on the page's own ground, so drawn as boxes. */
+#ms-beta-readers .beta-link-card { padding: 8px 8px 8px 10px; background: transparent; box-shadow: none; border: 1px solid var(--rinch-color-border); }
+#ms-beta-readers .beta-link-name { font-size: 14px; }
+#ms-beta-readers .beta-link-acts { gap: 0; }
+@media (max-width: 768px) {
+    .beta-link-acts button { width: 34px; height: 34px; min-width: 34px; min-height: 34px; }
+}
+#ms-beta-readers .beta-links-none { padding: 0; text-align: left; font-size: 13px; }
+.manuscript-view .mv-links-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 10px 0 18px; }
+.manuscript-view .mv-links-start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 8px; }
+#link-defaults .mv-help { margin-bottom: 0; }
+#link-defaults .mv-hint { margin: 0 0 8px; }
 .manuscript-view .mv-goal-acts { display: flex; gap: 8px; }
 /* The status list editor (P8d). */
 .manuscript-view .mv-statuses { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }

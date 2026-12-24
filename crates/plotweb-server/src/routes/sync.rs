@@ -646,8 +646,8 @@ async fn run_round(
         Ok(Ok(round)) => {
             // A structure change from a device leaves git owed a write, exactly as a
             // body change does. `user:` has no git representation and marks nothing, and
-            // word count bookkeeping is in no version of the book.
-            if round.changed && !round.only_goals && let Some(book_id) = book_id {
+            // bookkeeping (word goals, new links' defaults) is in no version of the book.
+            if round.changed && !round.only_bookkeeping && let Some(book_id) = book_id {
                 note_canonical_change(state, book_id, doc_id);
             }
             (

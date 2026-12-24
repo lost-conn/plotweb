@@ -150,6 +150,8 @@ pub struct BinderView {
     /// `meta.primary` as stored, live or not: the manuscript a beta link with none of its
     /// own reads (P9a).
     pub stored_primary: Option<String>,
+    /// What each manuscript's new beta links start from, by root (the ones that say).
+    pub link_defaults: BTreeMap<String, plotweb_common::link_defaults::LinkDefaults>,
     /// Every node inside a manuscript (the root too) → that manuscript's root (P9c).
     pub manuscript_of: BTreeMap<String, String>,
     pub trash_count: usize,
@@ -275,6 +277,10 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
+        let links = plotweb_crdt::project::link_defaults::defaults(project, root.as_str());
+        if links != Default::default() {
+            view.link_defaults.insert(root.0.clone(), links);
+        }
         let numerals = binder::numerals(&tree, root.as_str(), &meta);
         crate::scenes_model::labels_of(&tree, root.as_str(), &meta, &numerals, &mut labels);
         let deepest_hidden = meta.levels.len() > 1;
@@ -817,7 +823,7 @@ pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
 }
 
 /// "chapter" → "chapters", "Part" → "parts", "story" → "stories", "Box" → "boxes".
-fn plural(role: &str) -> String {
+pub fn plural(role: &str) -> String {
     let word = role.to_lowercase();
     let vowel_y = |w: &str| w.len() >= 2 && matches!(w.as_bytes()[w.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
     if word.ends_with('y') && !vowel_y(&word) {
@@ -1164,6 +1170,31 @@ pub fn new_manuscript_meta(from: Option<&ManuscriptMeta>, levels: Vec<String>) -
         meta.page_level = None;
     }
     meta
+}
+
+/// The manuscript `link` reads: its own, or (none named, every link from before P9) the
+/// **stored** primary, or the book's id when none is recorded (as the server's
+/// `beta_frozen::link_root`), never the first live one.
+pub fn link_root(view: &BinderView, link: &plotweb_common::BetaReaderLink) -> String {
+    link.manuscript_id
+        .clone()
+        .filter(|m| !m.is_empty())
+        .or_else(|| view.stored_primary.clone())
+        .unwrap_or_else(|| view.book_id.clone())
+}
+
+/// What a beta link's limit counts: the manuscript's top-level parts, by the name its level
+/// stack gives them ("chapter" where there is none to ask).
+pub fn link_unit(meta: Option<&ManuscriptMeta>) -> String {
+    meta.and_then(|m| m.levels.first()).map_or_else(|| "chapter".to_string(), |l| l.to_lowercase())
+}
+
+/// How far a link reads: "Access: up to chapter 3", "Access: all chapters".
+pub fn link_access(max_chapter_index: Option<i64>, unit: &str) -> String {
+    match max_chapter_index {
+        Some(max) => format!("Access: up to {unit} {}", max + 1),
+        None => format!("Access: all {}", plural(unit)),
+    }
 }
 
 /// A manuscript's beta links, as the delete confirm counts them (Q9): how many are live
@@ -1982,6 +2013,31 @@ mod tests {
         assert_eq!(links_of_manuscript(&links, "b", "b"), (2, 0));
         assert_eq!(links_of_manuscript(&links, "ms3", "b"), (1, 0));
         assert_eq!(links_of_manuscript(&links, "ms3", "ms3"), (3, 0));
+    }
+
+    #[test]
+    fn a_links_limit_is_told_in_its_own_manuscripts_top_level() {
+        let mut v = BinderView { book_id: "b".into(), ..Default::default() };
+        assert_eq!(link_root(&v, &link(None, true, None)), "b", "none recorded: the book's own root");
+        v.stored_primary = Some("ms1".into());
+        assert_eq!(link_root(&v, &link(Some(""), true, None)), "ms1");
+        assert_eq!(link_root(&v, &link(Some("ms2"), true, None)), "ms2");
+        let parts = ManuscriptMeta { levels: vec!["Part".into(), "Chapter".into()], ..Default::default() };
+        assert_eq!(link_access(Some(2), &link_unit(Some(&parts))), "Access: up to part 3");
+        assert_eq!(link_access(None, &link_unit(Some(&parts))), "Access: all parts");
+        assert_eq!(link_access(None, &link_unit(None)), "Access: all chapters");
+    }
+
+    #[test]
+    fn the_view_says_what_each_manuscripts_new_links_start_from() {
+        use plotweb_common::link_defaults::LinkDefaults;
+        let (mut p, m) = two_manuscripts();
+        assert!(build("b", &p).link_defaults.is_empty());
+        let want = LinkDefaults { limit: Some(3), pinned: false };
+        p.change(|p| plotweb_crdt::project::link_defaults::set(p, "ms2", &want)).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.link_defaults.get("ms2"), Some(&want));
+        assert_eq!(v.link_defaults.get(&m), None);
     }
 
     #[test]

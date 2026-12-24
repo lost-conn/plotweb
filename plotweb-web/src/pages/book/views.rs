@@ -1,15 +1,13 @@
 //! What the book page gives each pane's views to act with: the saves, the Back arrows, the
-//! feedback and beta reader actions. They were closures of `book_page`; a pane is drawn in
+//! feedback actions. They were closures of `book_page`; a pane is drawn in
 //! two places since P10c (the page's one pane, and the stage), so they are here once.
 //!
 //! Each function takes the page's state and the pane it is for, and speaks for that pane
 //! ([`BookState::at`]).
 
 use rinch::prelude::*;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
 
-use plotweb_common::{BetaFeedback, CreateBetaReplyRequest, UpdateBetaLinkRequest};
+use plotweb_common::{BetaFeedback, CreateBetaReplyRequest};
 
 use crate::api;
 use crate::store::AppStore;
@@ -100,9 +98,6 @@ pub(super) fn beta_readers(__scope: &mut RenderScope, state: BookState, store: A
         state,
         store,
         pane,
-        move |token: String| move || copy_beta_link(&token),
-        move |id: String, active: bool| move || toggle_beta_link_active(state, &id, active),
-        move |id: String| move || delete_beta_link(state, &id),
         move |id: String| move || author_reply(state, &id),
         move |id: String| move || resolve_feedback(state, &id),
         move |id: String| move || delete_feedback(state, &id),
@@ -133,52 +128,6 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     state.pending_feedback_scroll.set(Some(quote));
     pane.tools.show_feedback_sidebar.set(true);
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
-}
-
-fn delete_beta_link(state: BookState, link_id: &str) {
-    let lid = link_id.to_string();
-    state.beta_list_error.set(None);
-    api::delete_req::<serde_json::Value>(
-        &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
-        move |result| {
-            if !state.live() {
-                return;
-            }
-            match result {
-                Ok(_) => state.beta_links.update(|l| l.retain(|x| x.id != lid)),
-                Err(e) => state.beta_list_error.set(Some(format!("{}", e))),
-            }
-        },
-    );
-}
-
-fn toggle_beta_link_active(state: BookState, link_id: &str, currently_active: bool) {
-    let lid = link_id.to_string();
-    let req = UpdateBetaLinkRequest {
-        reader_name: None,
-        max_chapter_index: None,
-        active: Some(!currently_active),
-        pinned_commit: None,
-        username: None,
-    };
-    state.beta_list_error.set(None);
-    api::put::<_, serde_json::Value>(
-        &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
-        &req,
-        move |result| {
-            if !state.live() {
-                return;
-            }
-            match result {
-                Ok(_) => state.beta_links.update(|l| {
-                    if let Some(link) = l.iter_mut().find(|x| x.id == lid) {
-                        link.active = !currently_active;
-                    }
-                }),
-                Err(e) => state.beta_list_error.set(Some(format!("{}", e))),
-            }
-        },
-    );
 }
 
 fn resolve_feedback(state: BookState, feedback_id: &str) {
@@ -236,18 +185,4 @@ fn author_reply(state: BookState, feedback_id: &str) {
             });
         },
     );
-}
-
-fn copy_beta_link(token: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = token;
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(window) = crate::platform::window() else { return };
-        let origin = window.location().origin().unwrap_or_default();
-        if let Ok(clipboard) = js_sys::Reflect::get(&window.navigator(), &"clipboard".into()) {
-            let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
-            let _ = clipboard.write_text(&format!("{origin}/read/{token}"));
-        }
-    }
 }

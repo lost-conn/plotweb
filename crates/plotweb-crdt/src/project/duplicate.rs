@@ -227,6 +227,8 @@ pub fn duplicate(
     p.create_manuscript_record(root, &meta, pos)?;
     // The draft takes the word goal, and counts toward it from nothing.
     super::goal::set(p, plan.root.as_str(), &super::goal::goal(p, plan.source.as_str()))?;
+    // And what its new beta links start from (the links themselves stay with the source).
+    super::link_defaults::set(p, plan.root.as_str(), &super::link_defaults::defaults(p, plan.source.as_str()))?;
 
     for id in &plan.nodes {
         let record = tree.record(id.as_str()).ok_or_else(|| NativeError::Refused(SOURCE_MOVED.to_string()))?;

@@ -20,7 +20,7 @@
 //! entries, whole), [`carry`] (the 409 rescue) and [`super::duplicate`] (a draft takes the
 //! goal, never the progress). None relinks: nothing here changes the tree. No reading
 //! surface, checkpoint or [`super::check_legacy`] reads any of it, and
-//! [`moved_only_goals`] lets the server keep such a push out of "edited" dates and
+//! [`moved_only_bookkeeping`] lets the server keep such a push out of "edited" dates and
 //! version history. **Frozen format**: these keys, their shapes and bounds (what
 //! `check_push` holds a push to), and "the higher `rev` wins".
 
@@ -39,7 +39,7 @@ const COUNT: &str = "goal_count";
 const WORDS: &str = "words:";
 
 /// [`set`]: the manuscript is not in the project.
-const NO_MANUSCRIPT: &str = "that manuscript is not in this project";
+pub(super) const NO_MANUSCRIPT: &str = "that manuscript is not in this project";
 
 fn words_key(day: Day, writer: &str) -> String {
     format!("{WORDS}{day}:{writer}")
@@ -55,7 +55,7 @@ fn is_goal_key(key: &str) -> bool {
     matches!(key, DAY | WEEK | COUNT) || key.starts_with(WORDS)
 }
 
-fn manuscript_obj(doc: &AutoCommit, root: &str) -> Option<ObjId> {
+pub(super) fn manuscript_obj(doc: &AutoCommit, root: &str) -> Option<ObjId> {
     get_obj(doc, &get_obj(doc, &ROOT, "manuscripts")?, root)
 }
 
@@ -120,7 +120,7 @@ pub fn set(p: &mut Project, root: &str, want: &WordGoal) -> Result<(), NativeErr
     Ok(())
 }
 
-fn holds(doc: &AutoCommit, obj: &ObjId, key: &str) -> bool {
+pub(super) fn holds(doc: &AutoCommit, obj: &ObjId, key: &str) -> bool {
     doc.get(obj, key).ok().flatten().is_some()
 }
 
@@ -183,9 +183,11 @@ pub fn carry(base: &Project, ours: &Project, fresh: &mut Project) -> Result<(), 
     })
 }
 
-/// Whether everything that changed in `doc` since `before` is this module's keys (and
-/// something did): bookkeeping, not an edit of the project.
-pub fn moved_only_goals(doc: &mut AutoCommit, before: &[ChangeHash]) -> bool {
+/// Whether everything that changed in `doc` since `before` is this module's keys or new
+/// beta links' defaults ([`super::link_defaults`]), and something did: bookkeeping, not an
+/// edit of the project.
+pub fn moved_only_bookkeeping(doc: &mut AutoCommit, before: &[ChangeHash]) -> bool {
+    let is_bookkeeping = |key: &str| is_goal_key(key) || super::link_defaults::is_key(key);
     let now = doc.get_heads();
     let patches = doc.diff(before, &now);
     !patches.is_empty()
@@ -196,8 +198,8 @@ pub fn moved_only_goals(doc: &mut AutoCommit, before: &[ChangeHash]) -> bool {
             );
             on_a_manuscript
                 && match &patch.action {
-                    PatchAction::PutMap { key, .. } | PatchAction::DeleteMap { key } => is_goal_key(key),
-                    PatchAction::Conflict { prop: Prop::Map(key) } => is_goal_key(key),
+                    PatchAction::PutMap { key, .. } | PatchAction::DeleteMap { key } => is_bookkeeping(key),
+                    PatchAction::Conflict { prop: Prop::Map(key) } => is_bookkeeping(key),
                     _ => false,
                 }
         })

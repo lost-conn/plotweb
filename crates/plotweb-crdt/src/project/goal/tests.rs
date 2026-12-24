@@ -212,7 +212,7 @@ fn bookkeeping_is_told_from_an_edit() {
     let moved = |p: &mut Project, f: &dyn Fn(&mut Project)| {
         let before = p.doc_mut().get_heads();
         f(p);
-        moved_only_goals(p.doc_mut(), &before)
+        moved_only_bookkeeping(p.doc_mut(), &before)
     };
     let write_words = |p: &mut Project| write(p, MONDAY, "a", 1, 3, 3);
     let rename = |p: &mut Project| native::apply(p, |p| native::rename_chapter(p, "c1", "Uno")).unwrap();

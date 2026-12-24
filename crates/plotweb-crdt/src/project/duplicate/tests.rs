@@ -243,3 +243,17 @@ fn a_draft_takes_the_word_goal_and_none_of_the_progress() {
     assert!(goal::entries(&p, "d").is_empty());
     assert_eq!(goal::entries(&p, "b"), mine);
 }
+
+#[test]
+fn a_draft_takes_what_new_links_start_from() {
+    use crate::project::link_defaults;
+    use plotweb_common::link_defaults::LinkDefaults;
+    let mut p = salt();
+    let want = LinkDefaults { limit: Some(2), pinned: true };
+    p.change(|p| link_defaults::set(p, "b", &want)).unwrap();
+    let cp = plan(&p.tree(), "b", "d", fresh_ids()).unwrap();
+    apply(&mut p, |p| duplicate(p, &cp, "Draft", "2026-12-21T09:30:00Z", &BTreeMap::new())).unwrap();
+    assert_eq!(link_defaults::defaults(&p, "d"), want);
+    p.change(|p| link_defaults::set(p, "d", &LinkDefaults::default())).unwrap();
+    assert_eq!(link_defaults::defaults(&p, "b"), want, "each its own");
+}

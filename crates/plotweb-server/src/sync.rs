@@ -288,7 +288,7 @@ fn save_snapshot(
 }
 
 /// [`save_snapshot`]; `edited`: whether a change of content moves `updated_at` (all but
-/// word count bookkeeping: [`SyncRoundResult::only_goals`]).
+/// bookkeeping: [`SyncRoundResult::only_bookkeeping`]).
 #[allow(clippy::too_many_arguments)]
 fn save_snapshot_dated(
     store: &FsStore,
@@ -783,10 +783,11 @@ pub fn adopt_doc(
 pub struct SyncRoundResult {
     pub reply: Vec<u8>,
     pub changed: bool,
-    /// Whether it did only word count bookkeeping (a word goal, or the words written
-    /// toward one: [`plotweb_crdt::project::goal`]). Stored and synced as any change,
+    /// Whether it did only bookkeeping (a word goal, or the words written toward one:
+    /// [`plotweb_crdt::project::goal`]; what a manuscript's new beta links start from:
+    /// [`plotweb_crdt::project::link_defaults`]). Stored and synced as any change,
     /// but no edit of the project: its `updated_at` stays, and no version is recorded.
-    pub only_goals: bool,
+    pub only_bookkeeping: bool,
 }
 
 pub fn sync_round(
@@ -874,10 +875,10 @@ fn sync_round_inner(
         .unwrap_or_default();
 
     let changed = doc.get_heads() != before;
-    let only_goals = changed
+    let only_bookkeeping = changed
         && doc_type == PROJECT_DOC_TYPE
         && manifest.is_some()
-        && plotweb_crdt::project::goal::moved_only_goals(&mut doc, &before);
+        && plotweb_crdt::project::goal::moved_only_bookkeeping(&mut doc, &before);
     if changed {
         // The client moved the canonical doc: republish it.
         let heads = doc.get_heads().iter().map(|h| h.to_string()).collect();
@@ -890,7 +891,7 @@ fn sync_round_inner(
             &snapshot,
             heads,
             Some(now_stamp()),
-            !only_goals,
+            !only_bookkeeping,
         )?;
     } else if let Some(m) = manifest.as_ref().filter(|m| m.synced_at.is_none()) {
         // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned,
@@ -907,7 +908,7 @@ fn sync_round_inner(
             .map_err(|e| SyncError::Store(e.to_string()))?;
     }
 
-    Ok(SyncRoundResult { reply, changed, only_goals })
+    Ok(SyncRoundResult { reply, changed, only_bookkeeping })
 }
 
 /// The document's origins: every change with no dependencies.
