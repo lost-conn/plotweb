@@ -1,7 +1,6 @@
 import { test, expect, BrowserContext, Page } from "@playwright/test";
 import {
   createBook,
-  forkOnce,
   importChapters,
   openChapter,
   openNote,
@@ -68,6 +67,25 @@ async function serverHas(page: Page, book: string, chapter: string, words: strin
     )
     .toBe(1);
 }
+
+/** Whether this device has kept a copy of `doc` as a rescued copy. */
+const setAside = (page: Page, doc: string) =>
+  page.evaluate(
+    (prefix) =>
+      new Promise<boolean>((resolve) => {
+        const open = indexedDB.open("plotweb");
+        open.onsuccess = () => {
+          const db = open.result;
+          const store = db.objectStoreNames[0];
+          const keys = db.transaction(store).objectStore(store).getAllKeys();
+          keys.onsuccess = () => {
+            db.close();
+            resolve(keys.result.some((k) => String(k).startsWith(prefix)));
+          };
+        };
+      }),
+    `_rescue/${doc}/`,
+  );
 
 /** Nothing is left waiting: no entry, nothing marked unsent. */
 async function settled(page: Page) {
@@ -262,13 +280,21 @@ test("typing whose copy the server then replaces is kept, once", async ({ page }
   await openStored(page, chapter);
   await hold(page);
   await typeHeld(page, CHAPTER, " Typed before the fork.");
-  // The page goes first: the exchange refused must be the next page's, not its last one.
   await page.goto("about:blank");
-  const refused = await forkOnce(page, id, chapter, twin);
-  // The chapter stays closed: opened at the wrong moment, its own exchange (not refused)
-  // would merge what the closed one's delivery was refused for.
+  // The server's copy shares nothing with this device's, whoever asks, until this device has
+  // set its own aside. Two do: the project opens on the chapter shown last, whose exchange
+  // runs beside the delivery of what the page left. Refused once only, the other of the two
+  // was let through, and the text was merged and sent with nothing to keep.
+  const twinBytes = await (await page.request.get(`/api/books/${id}/sync/chapter:${twin}`)).body();
+  await page.route(new RegExp(`/sync/chapter:${chapter}(/update)?$`), async (route) => {
+    if (await setAside(page, `chapter:${chapter}`)) return route.continue();
+    if (route.request().method() !== "GET") {
+      return route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "forked" }) });
+    }
+    const real = await route.fetch();
+    return route.fulfill({ status: 200, headers: real.headers(), body: twinBytes });
+  });
   await page.goto(`/project/${id}`);
-  await expect.poll(refused, { timeout: 30_000 }).toBe(1);
   // This device's copy had synced, so there is nothing to carry it by: kept aside whole.
   await expect(page.getByText("never reached the server")).toBeVisible();
   await page.getByRole("button", { name: /View chapter/ }).click();
