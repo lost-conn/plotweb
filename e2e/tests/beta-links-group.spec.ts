@@ -79,7 +79,8 @@ test("a new link starts from the manuscript's defaults, and the links made befor
   // The form starts there, from here and from the page.
   await group(page).getByRole("button", { name: "Create Link" }).click();
   await expect(page.locator("#beta-max-chapter-input")).toHaveValue("2");
-  await expect(sheet(page).getByRole("checkbox")).toHaveAttribute("aria-checked", "true");
+  await expect(sheet(page).getByRole("checkbox", { name: "Pin to current version" })).toHaveAttribute("aria-checked", "true");
+  await expect(sheet(page).getByRole("checkbox", { name: "Allow downloads" })).toHaveAttribute("aria-checked", "false");
   const asked = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/beta-links"));
   await make(page, "Wren");
   // With one manuscript the request names none.
@@ -100,7 +101,7 @@ test("a new link starts from the manuscript's defaults, and the links made befor
   await sheet(page).getByRole("button", { name: "Create", exact: true }).click();
   await expect(sheet(page).getByRole("alert")).toContainText("Give a number");
   await page.locator("#beta-max-chapter-input").fill("");
-  await sheet(page).getByRole("checkbox").click();
+  await sheet(page).getByRole("checkbox", { name: "Pin to current version" }).click();
   await make(page, "Bo");
   expect(await link(page, bookId, "Bo")).toMatchObject({ max_chapter_index: null, pinned_commit: null });
 
@@ -232,7 +233,7 @@ test("two manuscripts: each its own links and defaults", async ({ page }) => {
 
   await group(page).getByRole("button", { name: "Create Link" }).click();
   await expect(page.locator("#beta-max-chapter-input")).toHaveValue("");
-  await expect(sheet(page).getByRole("checkbox")).toHaveAttribute("aria-checked", "true");
+  await expect(sheet(page).getByRole("checkbox", { name: "Pin to current version" })).toHaveAttribute("aria-checked", "true");
   await make(page, "Wren");
   await expect(group(page).locator(".beta-link-name")).toHaveText(["Wren"]);
   expect((await link(page, bookId, "Wren"))!.manuscript_id).toBe(tide);

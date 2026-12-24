@@ -1992,6 +1992,7 @@ mod tests {
             user_id: None,
             username: None,
             manuscript_id: ms.map(str::to_string),
+            allow_downloads: false,
         }
     }
 

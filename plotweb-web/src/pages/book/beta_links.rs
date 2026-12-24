@@ -36,6 +36,8 @@ pub(in crate::pages::book) struct LinkForm {
     /// How many of the manuscript's top-level parts, as typed; empty = all.
     pub limit: Signal<String>,
     pub pinned: Signal<bool>,
+    /// "Allow downloads". Off for every new link, whatever its manuscript's start from.
+    pub downloads: Signal<bool>,
     pub username: Signal<String>,
 }
 
@@ -45,6 +47,7 @@ impl LinkForm {
             name: Signal::new(String::new()),
             limit: Signal::new(String::new()),
             pinned: Signal::new(false),
+            downloads: Signal::new(false),
             username: Signal::new(String::new()),
         }
     }
@@ -54,6 +57,7 @@ impl LinkForm {
         self.name.set(String::new());
         self.limit.set(defaults.limit.map(|n| n.to_string()).unwrap_or_default());
         self.pinned.set(defaults.pinned);
+        self.downloads.set(false);
         self.username.set(String::new());
     }
 
@@ -62,6 +66,7 @@ impl LinkForm {
         self.name.set(link.reader_name.clone());
         self.limit.set(limit_field(link.max_chapter_index));
         self.pinned.set(link.pinned_commit.is_some());
+        self.downloads.set(link.allow_downloads);
         self.username.set(link.username.clone().unwrap_or_default());
     }
 }
@@ -117,6 +122,7 @@ fn create(state: BookState, store: AppStore) {
         pinned_commit: form.pinned.get().then(|| "HEAD".to_string()),
         username,
         manuscript_id: state.new_link_root.get().filter(|_| several),
+        allow_downloads: form.downloads.get(),
     };
     api::post::<_, BetaReaderLink>(&format!("/api/books/{}/beta-links", state.bid_signal.get()), &req, move |result| {
         if !state.live() {
@@ -163,6 +169,7 @@ fn save_edit(state: BookState) {
         active: None,
         pinned_commit,
         username,
+        allow_downloads: Some(form.downloads.get()).filter(|on| *on != link.allow_downloads),
     };
     let list = format!("/api/books/{}/beta-links", state.bid_signal.get());
     api::put::<_, serde_json::Value>(&format!("{list}/{}", link.id), &req, move |result| {
@@ -236,10 +243,11 @@ fn render_fields(
     limit_id: &'static str,
     onsubmit: impl Fn() + Copy + 'static,
 ) -> NodeHandle {
-    let LinkForm { name, limit, pinned, username } = form;
+    let LinkForm { name, limit, pinned, downloads, username } = form;
     let error = state.beta_link_error;
     let units = move || binder_model::plural(&unit());
     let toggle_pin = move || pinned.update(|v| *v = !*v);
+    let toggle_downloads = move || downloads.update(|v| *v = !*v);
     rsx! {
         Fragment {
             TextInput {
@@ -278,6 +286,19 @@ fn render_fields(
             }
             Text { size: "xs", color: "dimmed",
                 "If pinned, the reader sees a snapshot of the book as it is now. Otherwise, they always see the latest version."
+            }
+            Space { h: "md" }
+            button {
+                class: "beta-form-row beta-form-check",
+                r#type: "button",
+                role: "checkbox",
+                aria-checked: {move || if downloads.get() { "true" } else { "false" }},
+                onclick: toggle_downloads,
+                span { class: "beta-form-box", aria-hidden: "true", {move || if downloads.get() { "\u{2713}" } else { "" }} }
+                Text { size: "sm", "Allow downloads" }
+            }
+            Text { size: "xs", color: "dimmed",
+                "The reader can save what this link shows them as an EPUB. A saved copy stays with them if you change or delete the link."
             }
             Space { h: "md" }
             TextInput {
@@ -466,6 +487,9 @@ fn render_card(
                 } else {
                     Badge { variant: "outline", size: "xs", "Live" }
                 }
+                if link.get().is_some_and(|l| l.allow_downloads) {
+                    Badge { variant: "light", size: "xs", "Downloads on" }
+                }
             }
         }
     }
@@ -494,6 +518,7 @@ fn toggle_active(state: BookState, id: String, currently: bool) {
         active: Some(!currently),
         pinned_commit: None,
         username: None,
+        allow_downloads: None,
     };
     state.beta_list_error.set(None);
     let url = format!("/api/books/{}/beta-links/{id}", state.bid_signal.get());

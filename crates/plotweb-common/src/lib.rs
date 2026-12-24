@@ -357,6 +357,9 @@ pub struct BetaReaderLink {
     /// which is every link made before P9.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_id: Option<String>,
+    /// Its reader may download the book ([`BetaReaderView::downloads`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_downloads: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +374,9 @@ pub struct CreateBetaLinkRequest {
     /// manuscript of the book: 404.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manuscript_id: Option<String>,
+    /// Absent is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_downloads: bool,
 }
 
 /// A patch of a link: a field left out is left as it is, and `null` clears the ones that
@@ -401,6 +407,9 @@ pub struct UpdateBetaLinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub username: Option<Option<String>>,
+    /// Absent (every client from before the setting) leaves it as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_downloads: Option<bool>,
 }
 
 /// A comment anchored to a passage of a chapter.
@@ -501,6 +510,9 @@ pub struct BetaReaderView {
     /// always stays the section list older readers open one by one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Vec<ReaderPage>>,
+    /// This link's reader may download the book (`GET /api/beta/{token}/download`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloads: bool,
 }
 
 /// One page of a manuscript as a reader turns through it: an entry of the contents.

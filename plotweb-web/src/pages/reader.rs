@@ -406,6 +406,37 @@ const READER_CSS: &str = r#"
     border-bottom: 1px solid var(--pw-hairline);
 }
 
+/* Where the author allows it: a copy of what this link shows, to keep. */
+.reader-download {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--pw-space-2xs) var(--pw-space-xs);
+    padding: var(--pw-space-xs) var(--pw-space-md);
+    font-size: var(--pw-text-xs);
+    color: var(--rinch-color-dimmed);
+    border-bottom: 1px solid var(--pw-hairline);
+}
+
+.reader-download-btn {
+    padding: var(--pw-space-2xs) var(--pw-space-xs);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: var(--pw-radius-sm);
+    background: transparent;
+    color: var(--rinch-color-text);
+    font: inherit;
+    cursor: pointer;
+}
+
+@media (max-width: 768px) {
+    .reader-download-btn { min-height: 44px; min-width: 44px; }
+}
+
+.reader-download-btn:hover { background: var(--rinch-color-surface); }
+.reader-download-btn:focus-visible { outline: 2px solid var(--rinch-color-teal-4); outline-offset: 2px; }
+.reader-download-btn:disabled { color: var(--rinch-color-dimmed); cursor: default; }
+.reader-download-said { flex-basis: 100%; overflow-wrap: anywhere; }
+
 .reader-contents-header {
     display: flex;
     align-items: center;
@@ -1506,6 +1537,7 @@ fn load_preview_from_lists(
                         last_page: 0,
                         bookmarks: Vec::new(),
                         pages: None,
+                        downloads: false,
                     });
                 }
                 (Err(e), _) | (_, Err(e)) => error_msg.set(Some(e.message)),
@@ -2439,6 +2471,29 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         }
     };
 
+    // One file at a time, as the server makes them.
+    let downloading: Signal<bool> = Signal::new(false);
+    let download_said: Signal<Option<String>> = Signal::new(None);
+    let download = move || {
+        if downloading.get() {
+            return;
+        }
+        downloading.set(true);
+        download_said.set(None);
+        let url = format!("/api/beta/{}/download?format=epub", token_signal.get());
+        api::save_file(&url, "manuscript.epub", move |saved| {
+            // The page may have been left meanwhile.
+            if !downloading.is_alive() {
+                return;
+            }
+            downloading.set(false);
+            download_said.set(match saved {
+                Ok(path) => path.map(|p| format!("Saved to {p}")),
+                Err(e) => Some(beta_error_text(&e)),
+            });
+        });
+    };
+
     let toggle_contents = move || {
         contents_open.update(|v| *v = !*v);
     };
@@ -2640,6 +2695,22 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         div { class: "reader-contents-meta",
                             "Reading as "
                             strong { {move || view_data.get().map(|d| d.reader_name.clone()).unwrap_or_default()} }
+                        }
+                        if view_data.get().is_some_and(|d| d.downloads) {
+                            div { class: "reader-download", id: "reader-download",
+                                "Download"
+                                button {
+                                    class: "reader-download-btn",
+                                    r#type: "button",
+                                    aria-label: "Download as EPUB",
+                                    disabled: {move || downloading.get()},
+                                    onclick: download,
+                                    {move || if downloading.get() { "Preparing\u{2026}" } else { "EPUB" }}
+                                }
+                                div { class: "reader-download-said", role: "status",
+                                    {move || download_said.get().unwrap_or_default()}
+                                }
+                            }
                         }
                         div { class: "reader-contents-header",
                             "Contents"

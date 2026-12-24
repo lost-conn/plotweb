@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::manuscript::{PageRead, PageRules, Part, Scope, Which};
+use crate::routes::export::Printed;
 
 /// The format version written into every frozen copy.
 const FROZEN_VERSION: u32 = 1;
@@ -66,6 +67,11 @@ pub struct ReaderBook {
     /// every copy frozen before there were pages, which stays as its reader knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<ReaderStructure>,
+    /// With no `structure`: the level a download prints a section's heading at, where
+    /// that is not 1 (0: none, the manuscript root's own text). Not in copies frozen
+    /// before there were downloads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headings: BTreeMap<String, usize>,
 }
 
 /// See [`ReaderBook::structure`].
@@ -146,19 +152,7 @@ impl ReaderBook {
     /// else, so nothing about the others can reach them.
     fn compose(&self, max_chapter_index: Option<i64>) -> Vec<(tree::Page, Vec<&Chapter>)> {
         let shown = self.accessible(max_chapter_index);
-        let flows: Vec<FlowSection> = shown
-            .iter()
-            .map(|c| {
-                let place = self.structure.as_ref().and_then(|s| s.sections.get(&c.id));
-                FlowSection {
-                    id: c.id.as_str().into(),
-                    ancestors: place
-                        .map(|p| p.ancestors.iter().map(|a| a.as_str().into()).collect())
-                        .unwrap_or_default(),
-                    heading: place.map_or(1, |p| p.heading),
-                }
-            })
-            .collect();
+        let flows: Vec<FlowSection> = shown.iter().map(|c| self.flow(c)).collect();
         tree::compose(&flows, self.page_level())
             .into_iter()
             .map(|page| {
@@ -166,6 +160,38 @@ impl ReaderBook {
                 (page, chapters)
             })
             .collect()
+    }
+
+    /// A section as the page composition takes it.
+    fn flow(&self, chapter: &Chapter) -> FlowSection {
+        let place = self.structure.as_ref().and_then(|s| s.sections.get(&chapter.id));
+        FlowSection {
+            id: chapter.id.as_str().into(),
+            ancestors: place
+                .map(|p| p.ancestors.iter().map(|a| a.as_str().into()).collect())
+                .unwrap_or_default(),
+            heading: place.map_or(1, |p| p.heading),
+        }
+    }
+
+    /// What a download by a reader limited to `max_chapter_index` holds: the sections
+    /// that reader may open, as an export prints them, and the rules of their pages.
+    pub fn printed(&self, max_chapter_index: Option<i64>) -> (Vec<Printed>, PageRules) {
+        let sections = self
+            .accessible(max_chapter_index)
+            .into_iter()
+            .map(|c| {
+                let flow = self.flow(c);
+                Printed {
+                    title: c.title.clone(),
+                    content: Some(c.content.clone()),
+                    level: self.headings.get(&c.id).copied().unwrap_or(flow.heading),
+                    flow,
+                }
+            })
+            .collect();
+        let show_titles = self.structure.as_ref().is_some_and(|s| s.show_titles);
+        (sections, PageRules { page_level: self.page_level(), show_titles })
     }
 
     fn page_level(&self) -> usize {
@@ -428,8 +454,15 @@ pub async fn live_book(state: &AppState, book_id: &str, which: Which<'_>) -> Res
         .filter(|p| p.limit != p.chapter.sort_order)
         .map(|p| (p.chapter.id.clone(), p.limit))
         .collect();
+    let headings = match structure {
+        Some(_) => BTreeMap::new(),
+        None => parts.iter().filter(|p| p.heading != 1).map(|p| (p.chapter.id.clone(), p.heading)).collect(),
+    };
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
     let mut book = live_book_with(state, book_id, chapters, limits, structure).await;
+    if let Some(book) = book.as_mut() {
+        book.headings = headings;
+    }
     if let (Some(book), Some((title, fonts))) = (book.as_mut(), own) {
         book.title = title;
         book.font_settings = serde_json::from_str(&fonts).ok();
@@ -472,6 +505,7 @@ async fn live_book_with(
         chapters,
         limits,
         structure,
+        headings: BTreeMap::new(),
     })
 }
 
@@ -506,6 +540,7 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         chapters,
         limits: BTreeMap::new(),
         structure: None,
+        headings: BTreeMap::new(),
     })
 }
 

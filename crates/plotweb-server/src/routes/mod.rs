@@ -1015,6 +1015,9 @@ pub async fn delete_link_cascade(state: &AppState, link_id: &str) -> crate::rhyp
         .exec(format!("BetaLink.filter(.uuid == {}).delete()", quote(link_id)))
         .await?;
     crate::beta_frozen::delete_frozen(state, link_id).await;
+    if let Err(e) = crate::beta_downloads::forget(&state.db, link_id).await {
+        eprintln!("[beta] link {link_id}: could not drop its download setting: {e}");
+    }
     Ok(())
 }
 
@@ -1047,6 +1050,9 @@ pub async fn delete_book_beta_metadata(state: &AppState, book_id: &str) {
             quote(book_id)
         ))
         .await;
+    if let Err(e) = crate::beta_downloads::forget_book(&state.db, book_id).await {
+        eprintln!("[beta] book {book_id}: could not drop its links' download settings: {e}");
+    }
 
     // The author's AI agent's review comments hang off the book, not a link.
     let book_feedback = state

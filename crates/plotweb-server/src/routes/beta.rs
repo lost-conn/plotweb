@@ -94,6 +94,7 @@ pub async fn list_links(
         .unwrap_or_default();
     rows.sort_by(|a, b| b.string("created_at").cmp(&a.string("created_at")));
 
+    let downloads = crate::beta_downloads::allowed_in(&state.db, &book_id).await;
     let mut links: Vec<BetaReaderLink> = Vec::new();
     for row in rows {
         // LEFT JOIN users → username (only if a user is attached).
@@ -108,8 +109,10 @@ pub async fn list_links(
                 .and_then(|u| u.string("username")),
             None => None,
         };
+        let id = row.string("uuid").unwrap_or_default();
         links.push(BetaReaderLink {
-            id: row.string("uuid").unwrap_or_default(),
+            allow_downloads: downloads.contains(&id),
+            id,
             book_id: row.string("book_id").unwrap_or_default(),
             token: row.string("token").unwrap_or_default(),
             reader_name: row.string("reader_name").unwrap_or_default(),
@@ -206,8 +209,14 @@ pub async fn create_link(
         .str("created_at", &now)
         .render();
 
-    if let Err(e) = state.rhype.create(format!("BetaLink.create({fields})")).await {
+    // Before the link: a row no link names is never read.
+    let made = match crate::beta_downloads::set(&state.db, &book_id, &id, req.allow_downloads).await {
+        Ok(()) => state.rhype.create(format!("BetaLink.create({fields})")).await.map(|_| ()).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = made {
         eprintln!("Failed to create beta link: {e}");
+        let _ = crate::beta_downloads::forget(&state.db, &id).await;
         if pinned_commit.is_some() {
             crate::beta_frozen::delete_frozen(&state, &id).await;
         }
@@ -229,6 +238,7 @@ pub async fn create_link(
         user_id: resolved_user_id,
         username: resolved_username,
         manuscript_id: manuscript_id.map(str::to_string),
+        allow_downloads: req.allow_downloads,
     };
 
     (StatusCode::CREATED, Json(serde_json::to_value(link).unwrap()))
@@ -296,18 +306,40 @@ pub async fn update_link(
 /// - **re-pin**: the row, then the copy, which is replaced atomically (and the row put
 ///   back if it cannot be), so the old copy stands until the new one is whole;
 /// - **unpin**: the row, then the copy is dropped.
+///
+/// The download setting, in a store of its own, is written last: nothing above it can
+/// then be refused.
 async fn apply_update(
     state: AppState,
     book_id: String,
     link_id: String,
     req: UpdateBetaLinkRequest,
 ) -> LinkReply {
-    let failed = || refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save the link");
     let _writes = crate::beta_frozen::LINK_WRITES.lock().await;
+    let downloads = req.allow_downloads;
+    let reply = apply_row_update(&state, &book_id, &link_id, req).await;
+    if let Some(allow) = downloads
+        && reply.0.is_success()
+        && let Err(e) = crate::beta_downloads::set(&state.db, &book_id, &link_id, allow).await
+    {
+        eprintln!("[beta] link {link_id}: could not save whether it allows downloads: {e}");
+        return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save whether downloads are allowed");
+    }
+    reply
+}
+
+/// [`apply_update`]'s row and frozen copy. Under [`crate::beta_frozen::LINK_WRITES`].
+async fn apply_row_update(
+    state: &AppState,
+    book_id: &str,
+    link_id: &str,
+    req: UpdateBetaLinkRequest,
+) -> LinkReply {
+    let failed = || refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save the link");
     let filter = format!(
         "BetaLink.filter(.uuid == {} && .book_id == {})",
-        quote(&link_id),
-        quote(&book_id)
+        quote(link_id),
+        quote(book_id)
     );
     let row = match state.rhype.find_one(format!("{filter}.limit(1)")).await {
         Ok(Some(row)) => row,
@@ -349,7 +381,7 @@ async fn apply_update(
         any = true;
     }
     if let Some(ref username_opt) = req.username {
-        let resolved_user_id = match resolve_username(&state, username_opt.as_deref()).await {
+        let resolved_user_id = match resolve_username(state, username_opt.as_deref()).await {
             Ok(uid) => uid,
             Err(()) => return refused(StatusCode::BAD_REQUEST, "user not found"),
         };
@@ -377,7 +409,7 @@ async fn apply_update(
             // A pin freezes the link's own manuscript (P9a; a link with none: the stored
             // primary, never a fallback).
             let manuscript_id =
-                match crate::beta_frozen::link_root(&state, &book_id, &manuscript_of(&row), true).await {
+                match crate::beta_frozen::link_root(state, book_id, &manuscript_of(&row), true).await {
                     crate::beta_frozen::LinkRoot::Reads(root) => root,
                     // Not expected for a pin (never paused), but never a panic.
                     crate::beta_frozen::LinkRoot::Paused => {
@@ -387,11 +419,11 @@ async fn apply_update(
                         );
                     }
                 };
-            if let Some(refusal) = git_pin_refused(&state, &book_id, pc, &manuscript_id).await {
+            if let Some(refusal) = git_pin_refused(state, book_id, pc, &manuscript_id).await {
                 return refusal;
             }
             let which = crate::beta_frozen::link_manuscript(&manuscript_id);
-            let frozen = match crate::beta_frozen::prepare_pin(&state, &book_id, which, pc).await {
+            let frozen = match crate::beta_frozen::prepare_pin(state, book_id, which, pc).await {
                 Ok(frozen) => frozen,
                 Err(e) => {
                     eprintln!("[beta] link {link_id}: could not pin: {e}");
@@ -399,7 +431,7 @@ async fn apply_update(
                 }
             };
             if row.str("pinned_commit").is_some_and(|p| !p.is_empty()) {
-                replaces = match crate::beta_frozen::has_frozen(&state, &link_id).await {
+                replaces = match crate::beta_frozen::has_frozen(state, link_id).await {
                     Ok(there) => there,
                     Err(e) => {
                         eprintln!("[beta] link {link_id}: could not look for its copy: {e}");
@@ -420,14 +452,14 @@ async fn apply_update(
 
     // A first pin's copy goes in before the row says the link is pinned.
     if !replaces && let Some(frozen) = pin.take() {
-        if let Err(e) = crate::beta_frozen::store_frozen(&state, &link_id, frozen).await {
+        if let Err(e) = crate::beta_frozen::store_frozen(state, link_id, frozen).await {
             eprintln!("[beta] link {link_id}: could not pin: {e}");
             return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version");
         }
         if let Err(e) = state.rhype.exec(format!("{filter}.update({})", fields.render())).await {
             eprintln!("[beta] link {link_id}: could not be saved: {e}");
             // A pin from before F4 with no copy goes back to being read from git.
-            crate::beta_frozen::delete_frozen(&state, &link_id).await;
+            crate::beta_frozen::delete_frozen(state, link_id).await;
             return failed();
         }
         return (StatusCode::OK, Json(json!({ "ok": true })));
@@ -438,7 +470,7 @@ async fn apply_update(
         return failed();
     }
     if let Some(frozen) = pin
-        && let Err(e) = crate::beta_frozen::store_frozen(&state, &link_id, frozen).await
+        && let Err(e) = crate::beta_frozen::store_frozen(state, link_id, frozen).await
     {
         eprintln!("[beta] link {link_id}: could not pin again: {e}");
         if let Err(e) = state.rhype.exec(format!("{filter}.update({})", undo.render())).await {
@@ -447,7 +479,7 @@ async fn apply_update(
         return refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version");
     }
     if unpin {
-        crate::beta_frozen::delete_frozen(&state, &link_id).await;
+        crate::beta_frozen::delete_frozen(state, link_id).await;
     }
 
     (StatusCode::OK, Json(json!({ "ok": true })))
@@ -548,7 +580,7 @@ async fn git_pin_refused(
 }
 
 /// A link row's manuscript (empty: the primary).
-fn manuscript_of(link: &crate::rhype::RhypeObject) -> String {
+pub(crate) fn manuscript_of(link: &crate::rhype::RhypeObject) -> String {
     link.string("manuscript_id").unwrap_or_default()
 }
 
@@ -610,6 +642,7 @@ pub async fn reader_view(
         last_page,
         bookmarks,
         pages,
+        downloads: crate::beta_downloads::allowed(&state.db, &link_id).await,
     };
 
     (StatusCode::OK, Json(serde_json::to_value(view).unwrap()))
@@ -674,6 +707,7 @@ pub async fn preview_view(
         last_page: 0,
         bookmarks: Vec::new(),
         pages,
+        downloads: false,
     };
     (StatusCode::OK, Json(json!(view)))
 }

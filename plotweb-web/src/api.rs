@@ -5,9 +5,10 @@
 //! `rinch_http` invokes the callback on the UI thread, so the closure can update
 //! rinch Signals directly. JSON (de)serialization and error extraction stay here.
 //!
-//! File upload/download (`upload_file`/`upload_image`/`download_file`) are still
-//! web-only (they use `web_sys` File/Blob/anchor); native file I/O is a later
-//! phase. They are `#[cfg(target_arch = "wasm32")]`.
+//! [`save_file`] saves a file on both. File upload and the author's export
+//! (`upload_file`/`upload_image`/`download_file`) are still web-only (they use `web_sys`
+//! File/Blob/anchor); native file I/O is a later phase. They are
+//! `#[cfg(target_arch = "wasm32")]`.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -327,6 +328,104 @@ pub fn delete_req<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCal
     fetch(req, move |res| on_done(parse::<T>(&url, res)));
 }
 
+/// Save a file our server makes (`GET url`) where the reader keeps downloads: the browser's
+/// own download on web, the Downloads folder on desktop. `on_done` gets the path when
+/// nothing but the caller will show it (desktop).
+pub fn save_file(url: &str, fallback_name: &str, on_done: impl ApiCallback<Option<String>>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (url, fallback) = (url.to_string(), fallback_name.to_string());
+        wasm_bindgen_futures::spawn_local(async move {
+            on_done(download_file(&url, &fallback).await.map(|()| None));
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let fallback = fallback_name.to_string();
+        fetch(ours(Request::get(&full_url(url))), move |res| {
+            let failed = |message: String| ApiError { status: 0, message };
+            on_done(match res {
+                Err(e) => Err(failed(e.to_string())),
+                Ok(resp) if resp.status >= 400 => Err(ApiError {
+                    status: resp.status,
+                    message: serde_json::from_str::<plotweb_common::ApiError>(&resp.text())
+                        .map(|e| e.error)
+                        .unwrap_or_else(|_| format!("HTTP {}", resp.status)),
+                }),
+                Ok(resp) => {
+                    let name = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+                        .and_then(|(_, v)| content_disposition_filename(v))
+                        .unwrap_or(fallback);
+                    crate::platform::native_downloads_dir()
+                        .ok_or_else(|| failed("There is no Downloads folder to save to.".into()))
+                        .and_then(|dir| {
+                            write_new(&dir, &name, &resp.body)
+                                .map_err(|e| failed(format!("Could not save to {}: {e}", dir.display())))
+                        })
+                        .map(|path| Some(path.display().to_string()))
+                }
+            });
+        });
+    }
+}
+
+/// Write `bytes` as `name` in `dir`, or as "name (1)", "name (2)", … so nothing already
+/// there is replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_new(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    // The name comes from the server: never a path.
+    let name = std::path::Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or("download");
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    let mut n = 0;
+    loop {
+        let path = dir.join(if n == 0 { name.to_string() } else { format!("{stem} ({n}){ext}") });
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                return match file.write_all(bytes) {
+                    Ok(()) => Ok(path),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The file name in a `Content-Disposition` header.
+fn content_disposition_filename(cd: &str) -> Option<String> {
+    let start = cd.find("filename=")? + "filename=".len();
+    let name = cd[start..].split(';').next()?.trim().trim_matches('"');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_file_never_replaces_one_nor_leaves_its_folder() {
+        let dir = std::env::temp_dir().join(format!("plotweb-save-{}", uuid::Uuid::new_v4()));
+        let named = |p: std::path::PathBuf| p.strip_prefix(&dir).unwrap().display().to_string();
+        assert_eq!(named(write_new(&dir, "salt.epub", b"one").unwrap()), "salt.epub");
+        assert_eq!(named(write_new(&dir, "salt.epub", b"two").unwrap()), "salt (1).epub");
+        assert_eq!(std::fs::read(dir.join("salt.epub")).unwrap(), b"one");
+        assert_eq!(named(write_new(&dir, "../../salt.epub", b"three").unwrap()), "salt (2).epub");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let cd = "attachment; filename=\"tidewater.epub\"";
+        assert_eq!(content_disposition_filename(cd).as_deref(), Some("tidewater.epub"));
+        assert_eq!(content_disposition_filename("attachment"), None);
+    }
+}
+
 // ── Web-only file transfer ───────────────────────────────────────────────────
 // These use web_sys File/Blob/anchor. Native file dialogs / filesystem I/O are a
 // later phase; the call sites are web-only UI flows for now.
@@ -416,10 +515,10 @@ mod web_files {
                 .and_then(|t| t.as_string())
                 .unwrap_or_default();
             if let Ok(err) = serde_json::from_str::<plotweb_common::ApiError>(&text) {
-                return Err(ApiError { status: 0, message: err.error });
+                return Err(ApiError { status, message: err.error });
             }
             return Err(ApiError {
-                status: 0,
+                status,
                 message: format!("HTTP {}", status),
             });
         }
@@ -429,7 +528,7 @@ mod web_files {
             .get("Content-Disposition")
             .ok()
             .flatten()
-            .and_then(|cd| content_disposition_filename(&cd))
+            .and_then(|cd| super::content_disposition_filename(&cd))
             .unwrap_or_else(|| fallback_name.to_string());
 
         let blob_promise = resp.blob().map_err(|e| ApiError {
@@ -469,22 +568,6 @@ mod web_files {
         web_sys::Url::revoke_object_url(&object_url).ok();
 
         Ok(())
-    }
-
-    fn content_disposition_filename(cd: &str) -> Option<String> {
-        let start = cd.find("filename=")? + "filename=".len();
-        let rest = cd[start..].trim();
-        let name = rest
-            .split(';')
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .trim_matches('"');
-        if name.is_empty() {
-            None
-        } else {
-            Some(name.to_string())
-        }
     }
 
     /// Upload an image for a book via multipart form data.

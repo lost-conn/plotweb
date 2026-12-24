@@ -317,6 +317,26 @@ pub fn native_data_dir() -> Option<std::path::PathBuf> {
     var("HOME").map(|home| PathBuf::from(home).join(".local/share/plotweb"))
 }
 
+/// The user's Downloads folder on desktop: the one named in the XDG user directories
+/// (`user-dirs.dirs`, which a translated desktop points at its own name for it), else
+/// `Downloads` in the home folder.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_downloads_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let home = PathBuf::from(var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?);
+    let config = var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|dirs| {
+        let value = dirs.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+        let value = value.trim_matches('"');
+        match value.strip_prefix("$HOME/") {
+            Some(rest) => Some(home.join(rest)),
+            None => Some(PathBuf::from(value)).filter(|p| p.is_absolute()),
+        }
+    });
+    Some(named.unwrap_or_else(|| home.join("Downloads")))
+}
+
 /// Where the desktop app writes its log file: `$XDG_STATE_HOME/plotweb`, then
 /// (Windows) `%LOCALAPPDATA%\PlotWeb\logs`, then `$HOME/.local/state/plotweb`.
 /// The Linux paths are the ones `scripts/plotweb-desktop.sh` used to tee into.

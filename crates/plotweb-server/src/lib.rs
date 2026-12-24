@@ -8,6 +8,7 @@ pub mod audit;
 pub mod auth;
 pub mod backfill;
 pub mod backup;
+pub mod beta_downloads;
 pub mod beta_frozen;
 pub mod binder;
 pub mod checkpoint;
@@ -101,6 +102,8 @@ pub struct AppState {
     /// The accounts that may read every report users send (`PLOTWEB_INBOX_ACCOUNTS`, nobody
     /// by default) — see [`reports`].
     pub inbox: reports::InboxAccounts,
+    /// How often each beta link may make a file to download.
+    pub downloads: beta_downloads::Limits,
 }
 
 impl AppState {
@@ -437,6 +440,7 @@ pub async fn build_state_with(
         projects: projects::Projects::from_env(),
         binder: binder::Binder::from_env(),
         inbox: reports::InboxAccounts::from_env(),
+        downloads: beta_downloads::Limits::default(),
     }
 }
 
@@ -684,6 +688,7 @@ pub fn api_router(state: AppState) -> Router {
             "/api/beta/{token}/pages/{id}",
             get(routes::beta::reader_page),
         )
+        .route("/api/beta/{token}/download", get(routes::export::reader_download))
         .route(
             "/api/beta/{token}/feedback",
             get(routes::beta::reader_list_feedback),
