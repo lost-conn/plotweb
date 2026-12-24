@@ -136,7 +136,7 @@ pub fn editor_content_json(handle: &EditorHandle) -> Option<String> {
 /// it against the starter-kit schema and project it with `node_to_html` — the
 /// same HTML the editor renders. Legacy content (chapter Markdown / note HTML)
 /// falls back to `markdown_to_html`. Callers still pass the result through
-/// [`sanitize_html`] before injecting it into the DOM.
+/// [`html_to_show`] before injecting it into the DOM.
 pub fn content_to_display_html(content: &str) -> String {
     let trimmed = content.trim_start();
     if trimmed.starts_with('{') {
@@ -1236,7 +1236,7 @@ fn insert_image_via_picker(handle: EditorHandle, book_id: &str, on_edit: impl Fn
     input.click();
 }
 
-pub use super::sanitize::sanitize_html;
+pub use super::sanitize::{html_to_show, sanitize_html};
 
 #[cfg(test)]
 mod keeping_caret_tests {

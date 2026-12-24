@@ -198,6 +198,11 @@ pub fn section_spans(el: &NodeHandle, ranges: &[(f64, f64)]) -> Vec<Span> {
         .collect()
 }
 
+/// How tall the open page's text is laid out, whatever part of it is shown.
+pub fn text_height(el: &NodeHandle) -> f64 {
+    el.children().iter().filter_map(|c| c.get_layout_bounds()).map(|(_, _, _, h)| h as f64).sum()
+}
+
 /// The pages the slice `[top, bottom)` of the column is on.
 pub fn span_of(top: f64, bottom: f64, ranges: &[(f64, f64)]) -> Span {
     // A page starts where its first block does, so the last one starting at or above a

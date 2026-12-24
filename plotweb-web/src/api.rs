@@ -155,11 +155,26 @@ fn ours(req: Request) -> Request {
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch(req: Request, on_done: impl FnOnce(Result<Response, HttpError>) + 'static) {
     rinch_http::fetch(req, move |res| {
-        if let Some(set) = res.as_ref().ok().and_then(|r| r.header("set-cookie")) {
-            crate::kept_session::heard(set);
+        if let Ok(res) = &res {
+            if let Some(set) = res.header("set-cookie") {
+                crate::kept_session::heard(set);
+            }
+            crate::pictures::server_answered();
         }
         on_done(res)
     });
+}
+
+/// Desktop: a picture of our server's at `path` (`/api/…`), waited for on this thread, one
+/// of rinch's that load pictures (`crate::pictures`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_picture(path: &str) -> Result<Response, HttpError> {
+    let res = rinch_http::fetch_blocking(ours(Request::get(full_url(path))))?;
+    if let Some(set) = res.header("set-cookie").map(str::to_string) {
+        // What is kept is written on the main thread only.
+        rinch_core::run_on_main_thread(move || crate::kept_session::heard(&set));
+    }
+    Ok(res)
 }
 
 /// The session is over, or the author left it: desktop, the app holds it no more. (A

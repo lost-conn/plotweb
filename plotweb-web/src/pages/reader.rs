@@ -835,6 +835,8 @@ struct NativePager {
     current_chapter: Signal<Option<ReaderPageContent>>,
     spans: Signal<Vec<Span>>,
     pager_generation: Signal<u32>,
+    /// The last cut made: its generation, and how tall the text was (`text_height`).
+    cut: Signal<(u32, f64)>,
 }
 
 /// Desktop pagination: once rinch has laid out `#reader-content`, cut its single
@@ -898,6 +900,7 @@ fn native_repaginate(
             retry();
             return;
         }
+        pager.cut.set((generation, reader_pager::text_height(&el)));
         let ranges = reader_pager::page_ranges(&reader_pager::flow_blocks(&el), page_h);
         let total = ranges.len() as i32;
         let spans = reader_pager::section_spans(&el, &ranges);
@@ -1595,6 +1598,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     let page_ranges: Signal<Vec<(f64, f64)>> = Signal::new(Vec::new());
     #[cfg(not(target_arch = "wasm32"))]
     let pager_generation: Signal<u32> = Signal::new(0);
+    #[cfg(not(target_arch = "wasm32"))]
+    let cut: Signal<(u32, f64)> = Signal::new((0, 0.0));
     // Desktop only: a spread's right-hand page (`NativePager::second_el`).
     let second_el: Signal<Option<NodeHandle>> = Signal::new(None);
     // Handle to the `#reader-content` element, published by `reader_content_node`
@@ -1704,6 +1709,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     current_chapter,
                     spans,
                     pager_generation,
+                    cut,
                 },
                 generation,
                 target,
@@ -1833,7 +1839,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             // Each section is sanitised by itself, so nothing in one can reach out of
             // its wrapper; what is added around them is ours.
             let html = reader_place::page_html(&open, |content| {
-                editor_utils::sanitize_html(&editor_utils::content_to_display_html(content))
+                editor_utils::html_to_show(&editor_utils::content_to_display_html(content))
             });
             current_chapter.set(Some(open));
             // `current_chapter.set` above queues the render of the branch that
@@ -2368,6 +2374,26 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             }
         });
     }
+    // Native: and when a picture arrives, which makes the text taller than it was when it
+    // was cut: its last pages could not be reached.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = rinch_core::Effect::new(move || {
+            let (generation, height) = cut.get();
+            let Some(el) = content_el.get() else { return };
+            // Heard after every layout of theirs.
+            for section in el.children() {
+                section.bounds_signal().get();
+            }
+            // One that is being cut is measured anew anyway, and says when it is done.
+            if generation != rinch_core::untracked(|| pager_generation.get()) {
+                return;
+            }
+            if (crate::pages::reader_pager::text_height(&el) - height).abs() > 0.5 {
+                rinch_core::untracked(reflow);
+            }
+        });
+    }
     // Web: a resize, and what arrives after the page was measured and changes its
     // layout: a web font, an image. Without this the count of screens is the old one's,
     // and the last screens of a page that grew cannot be reached.
@@ -2689,7 +2715,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         img {
                             class: "reader-contents-cover",
                             style: {move || if view_data.get().and_then(|d| d.cover_image.clone()).is_some() { String::new() } else { "display:none;".to_string() }},
-                            src: {move || view_data.get().and_then(|d| d.cover_image.clone()).unwrap_or_default()},
+                            src: {move || crate::pictures::shown(&view_data.get().and_then(|d| d.cover_image.clone()).unwrap_or_default())},
                             alt: "Book cover",
                         }
                         div { class: "reader-contents-title",

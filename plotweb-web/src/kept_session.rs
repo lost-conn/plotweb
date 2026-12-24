@@ -17,8 +17,8 @@
 //! the jar has none ([`Cookies`]).
 
 use std::io::{self, Write};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use plotweb_common::User;
 use serde::{Deserialize, Serialize};
@@ -64,31 +64,34 @@ impl Cookies {
     }
 }
 
-thread_local! {
-    static COOKIES: RefCell<Cookies> = RefCell::default();
+/// Changed on the main thread alone; a picture's own thread reads it too ([`cookie_to_send`]).
+static COOKIES: Mutex<Cookies> = Mutex::new(Cookies { jar: None, kept: None });
+
+fn cookies() -> MutexGuard<'static, Cookies> {
+    COOKIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The app starts: go on with the session kept from the last launch, if one is.
 pub(crate) fn resume() {
     let kept = read().and_then(|kept| kept.cookie);
-    COOKIES.with(|c| *c.borrow_mut() = Cookies { jar: None, kept });
+    *cookies() = Cookies { jar: None, kept };
 }
 
 /// The `Cookie` a request to our server has to carry itself: none once the jar has its own.
 pub(crate) fn cookie_to_send() -> Option<String> {
-    COOKIES.with(|c| {
-        let cookies = c.borrow();
-        cookies.kept.clone().filter(|_| cookies.jar.is_none())
-    })
+    let cookies = cookies();
+    cookies.kept.clone().filter(|_| cookies.jar.is_none())
 }
 
 /// An answer of our server's came with `header` as its `Set-Cookie`.
 pub(crate) fn heard(header: &str) {
-    let Some(before) = COOKIES.with(|c| c.borrow_mut().heard(header)) else { return };
+    let replaced = cookies().heard(header);
+    let Some(before) = replaced else { return };
+    let held = cookies().jar.is_some();
     // The session goes on under another name: so does the kept one.
     if let (Some(before), Some(kept)) = (before, read())
         && kept.cookie == Some(before)
-        && COOKIES.with(|c| c.borrow().jar.is_some())
+        && held
     {
         keep(&kept.user);
     }
@@ -96,14 +99,14 @@ pub(crate) fn heard(header: &str) {
 
 /// The session is over, or nobody is to hold it: nothing is sent under it from here on.
 pub(crate) fn let_go() {
-    COOKIES.with(|c| *c.borrow_mut() = Cookies::default());
+    *cookies() = Cookies::default();
     rinch_http::clear_cookies();
 }
 
 /// The server refused the session this launch had: it is forgotten, but not one another
 /// copy of the app has kept since.
 pub(crate) fn refused() {
-    let current = COOKIES.with(|c| c.borrow().current().cloned());
+    let current = cookies().current().cloned();
     if read().is_none_or(|kept| kept.cookie.is_none() || kept.cookie == current) {
         forget();
     }
@@ -134,7 +137,7 @@ pub(crate) fn read() -> Option<Kept> {
 /// `user` signed in, to be remembered.
 pub(crate) fn keep(user: &User) {
     let server = crate::api::server_origin();
-    let cookie = COOKIES.with(|c| c.borrow().current().cloned()).filter(|_| may_carry(&server));
+    let cookie = cookies().current().cloned().filter(|_| may_carry(&server));
     let kept = Kept { server, user: user.clone(), cookie };
     let done = path().ok_or_else(|| io::Error::other("no data folder")).and_then(|p| write_at(&p, &kept));
     if let Err(e) = done {

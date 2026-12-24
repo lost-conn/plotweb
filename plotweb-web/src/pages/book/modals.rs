@@ -293,7 +293,7 @@ where
                     div {
                         style: "display: flex; align-items: flex-start; gap: 12px;",
                         img {
-                            src: {move || edit_book_cover.get().unwrap_or_default()},
+                            src: {move || crate::pictures::shown(&edit_book_cover.get().unwrap_or_default())},
                             style: "max-width: 120px; max-height: 160px; border-radius: var(--rinch-radius-sm); object-fit: cover; border: 1px solid var(--rinch-color-border);",
                         }
                         Button {

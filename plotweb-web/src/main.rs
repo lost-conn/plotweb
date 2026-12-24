@@ -49,6 +49,7 @@ mod desktop_log;
 mod kept_session;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod update;
+pub(crate) mod pictures;
 pub mod rinch_backend;
 
 use std::rc::Rc;
@@ -287,6 +288,7 @@ fn main() {
         app_id: Some(APP_ID.to_string()),
         ..Default::default()
     };
+    pictures::install();
     rinch::App::new(app)
         .window_props(props)
         .fonts(fonts::APP_FONTS)

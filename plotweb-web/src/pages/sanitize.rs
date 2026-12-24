@@ -180,7 +180,16 @@ fn sanitize_node(el: &web_sys::Element) {
 /// `set_inner_html`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sanitize_html(raw: &str) -> String {
-    native::sanitize(raw)
+    native::sanitize(raw, |src| src.to_string())
+}
+
+/// [`sanitize_html`], its pictures under the address this platform fetches them from
+/// (`crate::pictures`): for `set_inner_html` alone, never for a document.
+pub fn html_to_show(raw: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    return sanitize_html(raw);
+    #[cfg(not(target_arch = "wasm32"))]
+    native::sanitize(raw, crate::pictures::shown)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -358,16 +367,17 @@ mod native {
         }
     }
 
-    pub fn sanitize(raw: &str) -> String {
+    /// `picture` says the address an `<img>` gets for the one it has.
+    pub fn sanitize(raw: &str, picture: impl Fn(&str) -> String) -> String {
         let tree = Tree { nodes: RefCell::new(Vec::new()) };
         tree.add(nameless(), Vec::new(), None);
         let context = QualName::new(None, ns!(html), local_name!("div"));
         let tree = parse_fragment(tree, ParseOpts::default(), context, Vec::new(), true).one(raw);
-        write(&tree.nodes.into_inner())
+        write(&tree.nodes.into_inner(), picture)
     }
 
     /// What the policy keeps of the parsed fragment, as HTML.
-    fn write(nodes: &[Node]) -> String {
+    fn write(nodes: &[Node], picture: impl Fn(&str) -> String) -> String {
         enum Step<'a> {
             Node(usize, usize),
             Close(&'a str),
@@ -407,7 +417,10 @@ mod native {
                     if attr.name.ns != ns!() {
                         continue;
                     }
-                    if let Some(value) = kept_attr(name, &attr.value) {
+                    if let Some(mut value) = kept_attr(name, &attr.value) {
+                        if tag == "img" && name == "src" {
+                            value = picture(&value);
+                        }
                         out.push(' ');
                         out.push_str(name);
                         out.push_str("=\"");
@@ -444,7 +457,7 @@ mod native {
 /// build is the browser's parser under the same two rules.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::sanitize_html;
+    use super::{html_to_show, sanitize_html};
 
     const CASES: &[(&str, &str)] = &[
         // Ordinary content comes through as it is.
@@ -520,6 +533,13 @@ mod tests {
         ("<P>Upper</P><BR/>", "<p>Upper</p><br>"),
         ("<p>cut <em", "<p>cut </p>"),
     ];
+
+    #[test]
+    fn only_what_is_shown_has_its_pictures_addressed_anew() {
+        let stored = "<p><img src=\"/api/books/b/images/a.png\" alt=\"A\"><a href=\"/api/x\">x</a></p>";
+        assert_eq!(sanitize_html(stored), stored);
+        assert_eq!(html_to_show(stored), stored.replace("src=\"/api", "src=\"plotweb-server:/api"));
+    }
 
     #[test]
     fn the_table() {

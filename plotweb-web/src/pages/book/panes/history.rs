@@ -483,7 +483,7 @@ fn render_history_chapter_preview(
                                     return;
                                 }
                                 if let Ok(full_ch) = result {
-                                    let html = crate::pages::editor_utils::sanitize_html(&crate::pages::editor_utils::content_to_display_html(&full_ch.content));
+                                    let html = crate::pages::editor_utils::html_to_show(&crate::pages::editor_utils::content_to_display_html(&full_ch.content));
                                     // Setting `preview_content` queues the render of
                                     // the `if is_selected()` branch below, which
                                     // publishes the pane's handle. A callback is a
