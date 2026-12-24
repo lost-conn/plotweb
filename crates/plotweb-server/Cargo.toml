@@ -32,7 +32,7 @@ automerge = "0.5"
 yrs.workspace = true
 # Cross-platform durable blob store — the CRDT backfill's write target (FsStore).
 # Pinned to the SAME rinch rev as rinch-editor-collab (via plotweb-crdt).
-rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", default-features = false }
+rinch-storage = { git = "https://github.com/lost-conn/rinch", rev = "3e1caf0", default-features = false }
 rhypedb-engine.workspace = true
 rhypedb-query.workspace = true
 rhypedb-schema.workspace = true
