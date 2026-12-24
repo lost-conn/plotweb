@@ -41,9 +41,13 @@ export async function novel(
     .toEqual(["Part One", "One", "Dawn", "Dusk", "Two"]);
   const sections = async () =>
     (await (await page.request.get(`/api/books/${bookId}/sections`)).json()) as { id: string; title: string; content: string }[];
-  await expect
-    .poll(async () => (await sections()).find((s) => s.title === "Dusk")?.content ?? "", { timeout: 30_000 })
-    .toContain(scenes.Dusk.slice(-12));
+  // Each scene whole, the one left for the next too: sent within seconds of leaving it, not by
+  // the sweep a minute later.
+  for (const [title, text] of Object.entries(scenes)) {
+    await expect
+      .poll(async () => (await sections()).find((s) => s.title === title)?.content ?? "", { timeout: 15_000 })
+      .toContain(text.slice(-12));
+  }
   return { bookId, ids: Object.fromEntries((await sections()).map((s) => [s.title, s.id])) };
 }
 

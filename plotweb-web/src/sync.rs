@@ -2507,7 +2507,7 @@ fn deliver_body(doc_id: &str, book_id: &str) {
     }
     if crate::local_store::is_storing(doc_id) {
         // Closed a moment ago, its last edits still on their way into the store.
-        retry_closed_bodies(book_id);
+        body_waits(doc_id, book_id);
         return;
     }
     if !DELIVERING.with(|d| d.borrow_mut().insert(doc_id.to_string())) {
@@ -2531,6 +2531,9 @@ fn delivery_strikes(doc_id: &str) -> u32 {
 fn delivery_succeeded(doc_id: &str, book_id: &str) {
     note_answer(doc_id, None);
     crate::local_store::forget_seed(doc_id);
+    BODY_WAITS.with(|w| {
+        w.borrow_mut().remove(doc_id);
+    });
     BODY_RETRIES.with(|r| {
         r.borrow_mut().remove(book_id);
     });
@@ -2543,11 +2546,72 @@ fn delivery_succeeded(doc_id: &str, book_id: &str) {
 }
 
 /// `doc_id` could not be delivered whole just now, and nobody is at fault: another tab is
-/// writing it, or the store did not answer. It stays unsent; its courier tries again.
+/// writing it, or the store did not answer. It stays unsent and is tried again.
 #[cfg_attr(test, allow(dead_code))]
 fn delivery_waits(doc_id: &str, book_id: &str) {
     delivery_done(doc_id);
-    retry_closed_bodies(book_id);
+    body_waits(doc_id, book_id);
+}
+
+/// Closed body `doc_id` is to be sent a little later: an open book's by a timer of its own
+/// (the courier is a closed book's only, and the open one's sweep is up to a minute away:
+/// the end of a long scene, left while it was still being stored, reached nobody until
+/// then), a closed book's by its courier. The waits double from the push debounce and stop
+/// growing short of the sweep.
+fn body_waits(doc_id: &str, book_id: &str) {
+    if crate::local_book::open_book_id().as_deref() != Some(book_id) {
+        retry_closed_bodies(book_id);
+        return;
+    }
+    let tries = BODY_WAITS.with(|w| {
+        let mut waits = w.borrow_mut();
+        let (tries, armed) = waits.entry(doc_id.to_string()).or_insert((0, false));
+        if std::mem::replace(armed, true) {
+            return None;
+        }
+        *tries += 1;
+        Some(*tries)
+    });
+    let Some(tries) = tries else { return };
+    let delay = body_wait_ms(tries);
+    log::debug!("sync {doc_id}: not all stored yet; sending it in {delay} ms");
+    // A test runs it itself: its timers would fire on another thread.
+    #[cfg(not(test))]
+    {
+        let (doc_id, book_id) = (doc_id.to_string(), book_id.to_string());
+        detached(|| {
+            rinch_core::set_timeout(delay, move || body_wait_over(&doc_id, &book_id));
+        });
+    }
+}
+
+/// How long the `tries`th wait of [`body_waits`] is.
+fn body_wait_ms(tries: u32) -> u32 {
+    NUDGE_DEBOUNCE_MS << tries.saturating_sub(1).min(5)
+}
+
+/// A wait of [`body_waits`] ran out.
+fn body_wait_over(doc_id: &str, book_id: &str) {
+    let still_waits = has_unsent(doc_id) && !crate::local_store::body_is_open(doc_id);
+    BODY_WAITS.with(|w| {
+        let mut waits = w.borrow_mut();
+        match waits.get_mut(doc_id) {
+            Some((_, armed)) if still_waits => *armed = false,
+            _ => {
+                waits.remove(doc_id);
+            }
+        }
+    });
+    if !still_waits {
+        return;
+    }
+    if crate::local_book::open_book_id().as_deref() == Some(book_id) {
+        deliver_body(doc_id, book_id);
+    } else {
+        // The book was closed meanwhile: its courier's, by its rules.
+        BODY_WAITS.with(|w| w.borrow_mut().remove(doc_id));
+        deliver_closed_book(book_id);
+    }
 }
 
 /// A delivery of `doc_id` failed, with `err` if the server answered (`None`: this
@@ -2958,6 +3022,9 @@ thread_local! {
     static COURIERS: RefCell<HashMap<String, Courier>> = RefCell::new(HashMap::new());
     /// The account the couriers last ran for ([`couriers_signed_in`]).
     static COURIER_USER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Closed bodies of an open book waiting to be sent ([`body_waits`]): the waits so far
+    /// since one last landed, and whether one is running.
+    static BODY_WAITS: RefCell<HashMap<String, (u32, bool)>> = RefCell::new(HashMap::new());
     /// Per closed book: passing failures of its bodies' deliveries since one last landed.
     static BODY_RETRIES: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
 }
@@ -5611,6 +5678,56 @@ mod courier_tests {
         assert!(device.all_ran() && !crate::local_store::is_storing(&label));
         run_courier("sl");
         assert_eq!(sent(), vec!["DELIVER project:sl"]);
+    }
+
+    /// A scene left while its last edits are still being stored, in a book that stays open:
+    /// tried again shortly, not left to the sweep a minute away. (No courier: that is a closed
+    /// book's, and asking for one here did nothing at all.)
+    #[test]
+    fn an_open_books_body_left_while_it_is_stored_is_sent_once_it_is() {
+        let device = Device::new();
+        HYDRATED.with(|h| h.set(true));
+        CUTOVER.with(|c| c.borrow_mut().insert("ob".into()));
+        PROJECT_BOOKS.with(|p| p.borrow_mut().insert("ob".into()));
+        let book = DocStore::with_backend(device.store.clone(), "project:ob");
+        crate::local_book::open_project_for_test("ob", sample(), book);
+        let left = "node:tail";
+        PENDING.with(|p| p.borrow_mut().insert(left.into(), Pending { book_id: "ob".into(), seq: 1 }));
+        let waits = || BODY_WAITS.with(|w| w.borrow().get(left).copied());
+
+        device.other_tab(&format!("put {left}/"), 0, move |_| {
+            assert!(crate::local_store::is_storing(left));
+            deliver_body(left, "ob");
+            deliver_body(left, "ob");
+        });
+        now(DocStore::with_backend(
+            Rc::new(Interrupted { inner: device.store.clone(), hooks: device.hooks.clone() }),
+            left,
+        )
+        .publish_snapshot(b"one"));
+        assert!(device.all_ran() && sent().is_empty(), "{:?}", sent());
+        assert_eq!(waits(), Some((1, true)), "one wait, however often it was asked for");
+        assert!(COURIERS.with(|c| !c.borrow().contains_key("ob")));
+
+        body_wait_over(left, "ob");
+        assert_eq!(sent(), vec!["DELIVER node:tail".to_string()]);
+        // More was stored while it was on its way: once more, a little later.
+        delivery_waits(left, "ob");
+        assert_eq!(waits(), Some((2, true)));
+        body_wait_over(left, "ob");
+        assert_eq!(sent().len(), 2);
+        delivery_done(left);
+        delivery_succeeded(left, "ob");
+        assert_eq!(waits(), None);
+
+        // Sent another way meanwhile: nothing more, and nothing kept.
+        delivery_waits(left, "ob");
+        PENDING.with(|p| p.borrow_mut().remove(left));
+        body_wait_over(left, "ob");
+        assert_eq!((sent().len(), waits()), (2, None));
+
+        assert_eq!([1, 2, 3, 6, 60].map(body_wait_ms), [1_500, 3_000, 6_000, 48_000, 48_000]);
+        assert!(body_wait_ms(u32::MAX) < SWEEP_INTERVAL_MS);
     }
 
     /// Finding 7: a generation replaced in the middle of the read.
