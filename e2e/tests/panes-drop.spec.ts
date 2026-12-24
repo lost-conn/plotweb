@@ -283,6 +283,14 @@ test("by keyboard alone: split, open right or below, presets, close and follow",
   await shows(page, 0, "Harbour");
   await focused(page, 0);
 
+  // The letters do what the arrows do, for a system that keeps the arrows (GNOME).
+  await editorOf(page, 0).locator("[data-pm-editor]").click();
+  await focused(page, 0);
+  await page.keyboard.press("Control+Alt+KeyK");
+  await focused(page, 1);
+  await page.keyboard.press("Control+Alt+KeyH");
+  await focused(page, 0);
+
   // Ctrl+Alt+F on the follow pane: it stops following; again: it follows the POV.
   await crumbOf(page, 2).click();
   await page.keyboard.press("Control+Alt+KeyF");
@@ -290,6 +298,28 @@ test("by keyboard alone: split, open right or below, presets, close and follow",
   await page.keyboard.press("Control+Alt+KeyF");
   await expect(pane(page, 2).locator(".pane-badge.is-follow")).toBeVisible();
   await oneEditorPerDocument(page);
+});
+
+test("the letter chords split and close where the arrows are the system's", async ({ page }) => {
+  test.setTimeout(180_000);
+  await panesProject(page, "Letters");
+  await clickRow(page, "Harbour");
+  await alone(page, "Harbour");
+  await editorOf(page, 0).locator("[data-pm-editor]").click();
+  await page.keyboard.press("Control+Alt+Shift+KeyK");
+  await paneCount(page, 2);
+  await focused(page, 1);
+  await page.keyboard.press("Control+Alt+Shift+KeyJ");
+  await paneCount(page, 3);
+  await focused(page, 2);
+  await page.keyboard.press("Control+Alt+KeyU");
+  await focused(page, 1);
+  await page.keyboard.press("Control+Alt+KeyJ");
+  await focused(page, 2);
+  await page.keyboard.press("Control+Alt+KeyH");
+  await focused(page, 0);
+  await page.keyboard.press("Control+Alt+KeyK");
+  await focused(page, 1);
 });
 
 test("a row drawn again mid-drag (renamed on another device) still ends the drag", async ({ page }) => {
@@ -328,13 +358,15 @@ test("AltGr text (Windows sends it as Ctrl+Alt) is typed, not taken as a pane ke
   // Chrome reports them.
   await page.evaluate(() => {
     const target = document.activeElement ?? document.body;
-    for (const [key, code] of [["|", "KeyW"], ["[", "KeyF"]]) {
+    // …and an accented letter some layout types with AltGr on a pane key's place.
+    for (const [key, code] of [["|", "KeyW"], ["[", "KeyF"], ["å", "KeyW"], ["é", "KeyF"], ["ł", "KeyH"]]) {
       target.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey: true, altKey: true, bubbles: true, cancelable: true }));
       target.dispatchEvent(new KeyboardEvent("keyup", { key, code, ctrlKey: true, altKey: true, bubbles: true }));
     }
   });
   await page.waitForTimeout(300);
   await paneCount(page, 2);
+  await focused(page, 1);
   await expect(pane(page, 1).locator(".pane-badge.is-follow")).toHaveCount(0);
 });
 

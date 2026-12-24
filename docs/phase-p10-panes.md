@@ -544,7 +544,9 @@ Every drop has a non-drag path (the binder's "Move to…" rule, P7):
 
 - Row ⋯ menu: **Open in new pane ▸ Right / Below**, and **Open beside**.
 - **Ctrl+Alt+←↑→↓** moves focus between panes (mockup); **Ctrl+Alt+Shift+→ / ↓** splits
-  the focused pane right / down; **Ctrl+Alt+W** closes the focused pane; **Ctrl+Alt+F**
+  the focused pane right / down (**Ctrl+Alt+H / J / K / U** move left / down / right / up
+  and **Ctrl+Alt+Shift+K / J** split right / down too: GNOME keeps the arrow chords);
+  **Ctrl+Alt+W** closes the focused pane; **Ctrl+Alt+F**
   toggles follow (POV) on it; **Ctrl+B** toggles the binder sheet. Native through
   `rinch_core::on_app_key` (`mod.rs:697`), web through the page's `keydown` listener, as
   Ctrl+S and Ctrl+F are now.
@@ -2302,7 +2304,8 @@ menu equivalents; `mod.rs` the Layout tool in the tools strip and the rail.
    cannot follow it: a message says so). Which letter a Ctrl+Alt press is (`chord_letter`,
    review round 1): the letter it types on a Latin layout (AZERTY's and Dvorak's W are
    where their W is), the key's place (`code`) for another script (a Russian Ctrl+Alt+W
-   types `ц`), and **no chord at all** for a sign, a digit or a dead key. `code` alone, as
+   types `ц`), and **no chord at all** for a sign, a digit, a dead key or a Latin letter
+   beyond a to z (`å`, Polish `ł`: AltGr typing; rinch's key event has no `AltGraph`). `code` alone, as
    first built, was not enough: Windows sends AltGr as Ctrl+Alt, and rinch offers app keys
    before the editor's AltGr check, so on a Czech, Slovak, Hungarian or Croatian layout
    AltGr+W (`|`) closed the focused pane and AltGr+F (`[`) toggled following and was
@@ -2311,10 +2314,13 @@ menu equivalents; `mod.rs` the Layout tool in the tools strip and the rail.
    is the system's repeat, rinch #797, so the page goes by fresh presses: a split, close
    or follow key acts again only once it is let go, or once another key is pressed, since
    a repeat only ever repeats the last key pressed; the repeats are taken, so they type
-   nothing). The focus moves repeat, as arrows do. GNOME's default Ctrl+Alt+Shift+← / →
-   (move the window to another workspace) takes the split-right key before the page sees
-   it: the spec's choice (§5.3), left as it is; Ctrl+Alt+Shift+↓ and the strip's buttons
-   still split there. Ctrl+B is P10c's.
+   nothing). The focus moves repeat, as arrows do. GNOME's default Ctrl+Alt+arrows
+   (switch workspace) and Ctrl+Alt+Shift+arrows (move the window to one) take the arrow
+   chords before the page sees them, so a second set does the same: **Ctrl+Alt+H, J, K, U**
+   for left, down, right, up (an inverted T) and **Ctrl+Alt+Shift+K, J** for split right,
+   down. Neither GNOME, Windows, macOS, the browsers nor rinch's editor keymap uses them by
+   default (L was left out: it locks the screen on several desktops). On Windows, where the
+   arrows work, a layout whose AltGr types on these keys keeps typing. Ctrl+B is P10c's.
 8. **The preset control** is not in a pane bar (the page has none: each pane has its own
    strip) but a **Layout** tool (grid icon) in the tools strip under the binder, and in the
    rail where the binder is a sheet; it opens a row of the four presets drawn as small grids,

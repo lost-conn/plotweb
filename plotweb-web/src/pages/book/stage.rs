@@ -1348,6 +1348,10 @@ fn render_drops(__scope: &mut RenderScope, state: BookState, store: AppStore, si
 /// focused editor): Ctrl+Alt+arrows move the focus, Ctrl+Alt+Shift+→ and ↓ split the
 /// focused pane right and down, Ctrl+Alt+W closes it, Ctrl+Alt+F turns its following of the
 /// scene's POV on or off. Whether the key was the panes'.
+///
+/// GNOME keeps the arrow chords for its workspaces, so letters do the same: Ctrl+Alt+H, J,
+/// K, U move left, down, right and up (an inverted T), and Ctrl+Alt+Shift+K and J split
+/// right and down.
 pub(super) fn pane_key(state: BookState, store: AppStore, e: &KeyEventData) -> bool {
     if e.is_up() {
         HELD.with(|h| {
@@ -1383,9 +1387,15 @@ pub(super) fn pane_key(state: BookState, store: AppStore, e: &KeyEventData) -> b
         (Some(Dir::Right), true) => PaneKey::Split(false),
         (Some(Dir::Down), true) => PaneKey::Split(true),
         (Some(dir), false) => PaneKey::Focus(dir),
-        (None, false) => match chord_letter(e) {
-            Some('w') => PaneKey::Close,
-            Some('f') => PaneKey::Follow,
+        (None, shift) => match (chord_letter(e), shift) {
+            (Some('h'), false) => PaneKey::Focus(Dir::Left),
+            (Some('j'), false) => PaneKey::Focus(Dir::Down),
+            (Some('k'), false) => PaneKey::Focus(Dir::Right),
+            (Some('u'), false) => PaneKey::Focus(Dir::Up),
+            (Some('k'), true) => PaneKey::Split(false),
+            (Some('j'), true) => PaneKey::Split(true),
+            (Some('w'), false) => PaneKey::Close,
+            (Some('f'), false) => PaneKey::Follow,
             _ => return false,
         },
         _ => return false,
@@ -1420,21 +1430,32 @@ enum PaneKey {
     Follow,
 }
 
-/// The letter a Ctrl+Alt press is the chord of, if it is one. A Latin layout goes by the
-/// letter the key types (so AZERTY's and Dvorak's W are where their W is); another script
-/// by the key's place (a Russian Ctrl+Alt+W types `ц`). A sign, a digit or a dead key is
-/// AltGr typing, which Windows sends as Ctrl+Alt (AltGr+W is `|` on a Czech layout): not
-/// a chord at all, and left to be typed.
+/// The letter a Ctrl+Alt press is the chord of, if it is one. Windows sends AltGr as
+/// Ctrl+Alt and rinch's key event does not say which was held (it has no `AltGraph`), so
+/// the key typed decides. A plain Latin letter is the chord, by the letter (AZERTY's and
+/// Dvorak's W are where their W is). Another script goes by the key's place (a Russian
+/// Ctrl+Alt+W types `ц`). Everything else is AltGr typing and left to be typed: a sign
+/// (AltGr+W is `|` on a Czech layout), a digit, a dead key, or a Latin letter beyond a–z
+/// (`å`, or Polish AltGr+L's `ł`).
 fn chord_letter(e: &KeyEventData) -> Option<char> {
     let by_place = || e.code.strip_prefix("Key").filter(|l| l.len() == 1).and_then(|l| l.chars().next()).map(|c| c.to_ascii_lowercase());
     let mut chars = e.key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
+        (Some(c), None) if latin_beyond_ascii(c) => None,
         (Some(c), None) if c.is_alphabetic() || c.is_control() => by_place(),
         (Some(_), None) => None,
         _ if e.key == "Dead" => None,
         _ => by_place(),
     }
+}
+
+/// An accented or otherwise extended Latin letter (Latin-1, the Latin Extended blocks and
+/// the phonetic ones), `µ`, `ª` and `º` among them.
+fn latin_beyond_ascii(c: char) -> bool {
+    matches!(c,
+        '\u{aa}' | '\u{b5}' | '\u{ba}' | '\u{c0}'..='\u{2af}' | '\u{1d00}'..='\u{1eff}'
+        | '\u{2c60}'..='\u{2c7f}' | '\u{a720}'..='\u{a7ff}')
 }
 
 /// Ctrl+Alt+Shift+→ (↓): Split right (down) on the focused pane, as its strip's button.
@@ -2791,6 +2812,52 @@ mod tests {
         let (state, store) = page(&["harbour", "cliff"]);
         assert!(pane_key(state, store, &chord("ц", "KeyW")));
         assert_eq!(state.layout.with(|l| l.pane_count()), 1);
+    }
+
+    #[test]
+    fn an_accented_latin_letter_is_typing_wherever_its_key_is() {
+        // AltGr+W types `å` on some layouts, AltGr+L `ł` on a Polish one: typed, though
+        // the key's place says W, F or a pane move.
+        let (state, store) = page(&["harbour", "cliff"]);
+        for (key, code) in [("å", "KeyW"), ("Å", "KeyW"), ("é", "KeyF"), ("đ", "KeyF"), ("ł", "KeyK"), ("Í", "KeyJ"), ("ú", "KeyU"), ("µ", "KeyW")] {
+            assert!(!pane_key(state, store, &chord(key, code)), "{key} on {code}");
+        }
+        assert_eq!(state.layout.with(|l| l.pane_count()), 2, "no pane closed or made");
+        // Scripts that are not Latin still go by the key's place.
+        for (key, code) in [("а", "KeyF"), ("ς", "KeyW"), ("ص", "KeyW")] {
+            let (state, store) = page(&["harbour", "cliff"]);
+            assert!(pane_key(state, store, &chord(key, code)), "{key} on {code}");
+        }
+    }
+
+    #[test]
+    fn letters_move_and_split_where_the_system_keeps_the_arrows() {
+        let (state, store) = page(&["harbour", "cliff"]);
+        // A window with room for three columns and a pane below.
+        state.workspace_px.set(1600.0);
+        state.stage_h.set(900.0);
+        let ids: Vec<_> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
+        surface::focus(state, ids[1]);
+        assert!(pane_key(state, store, &chord("h", "KeyH")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        assert!(pane_key(state, store, &chord("k", "KeyK")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[1]);
+        // A Russian layout's H key types `р`.
+        assert!(pane_key(state, store, &chord("р", "KeyH")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        let shifted = |key: &str, code: &str| KeyEventData::new(key, code).with_modifiers(true, true, true, false);
+        assert!(pane_key(state, store, &shifted("J", "KeyJ")));
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.columns.len())), (3, 2), "below");
+        assert!(pane_key(state, store, &chord("u", "KeyU")));
+        assert_eq!(state.layout.with(|l| l.focus), ids[0]);
+        assert!(pane_key(state, store, &chord("j", "KeyJ")));
+        assert_ne!(state.layout.with(|l| l.focus), ids[0]);
+        pane_key(state, store, &released("j", "KeyJ"));
+        assert!(pane_key(state, store, &shifted("K", "KeyK")));
+        assert_eq!(state.layout.with(|l| (l.pane_count(), l.columns.len())), (4, 3), "right");
+        // Only those: Shift with the others is nobody's.
+        assert!(!pane_key(state, store, &shifted("H", "KeyH")));
+        assert!(!pane_key(state, store, &shifted("U", "KeyU")));
     }
 
     #[test]

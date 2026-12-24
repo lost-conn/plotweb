@@ -725,7 +725,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
     }
 
     // The panes' keys (§5.3): Ctrl+Alt+Left, Right, Up and Down the next pane over,
-    // Ctrl+Alt+Shift+Right and Down a split, Ctrl+Alt+W a close, Ctrl+Alt+F follow. On both
+    // Ctrl+Alt+Shift+Right and Down a split (Ctrl+Alt+H, J, K, U and Ctrl+Alt+Shift+J, K do
+    // the same where the system keeps the arrows), Ctrl+Alt+W a close, Ctrl+Alt+F follow. On both
     // targets through rinch's own listener, which is asked before the focused editor: its
     // Alt+Left and Ctrl+Left take the key, and the page's `window` listener above never
     // hears it.
