@@ -68,7 +68,7 @@ fn render_aside(__scope: &mut RenderScope, oid: Signal<String>, history_aside: S
                                     onclick: {
                                         let text = aside_text(&passage.content);
                                         move || {
-                                            crate::platform::copy_text(&text);
+                                            crate::platform::copy_text(&text, |_| {});
                                         }
                                     },
                                     "Copy text"

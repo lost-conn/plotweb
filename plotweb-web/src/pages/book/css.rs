@@ -1661,6 +1661,12 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
 .beta-link-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .beta-link-acts { display: flex; align-items: center; gap: 4px; flex: none; }
 .beta-link-acts .danger { color: var(--rinch-color-red-6); }
+.beta-link-acts button.beta-link-copy.copied { width: auto; min-width: max-content; padding: 0 6px; font-size: 12px; }
+/* Read out, not seen: the button shows it. */
+.beta-link-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.beta-link-url { font-size: 12px; overflow-wrap: anywhere; user-select: all; margin-bottom: 6px; }
+.export-saved { font-size: 13px; overflow-wrap: anywhere; padding-top: 6px; }
+.export-saved:empty { display: none; }
 .beta-link-acts button:focus-visible, .beta-form-check:focus-visible { box-shadow: var(--pw-focus-ring); outline: none; }
 
 .beta-link-meta {

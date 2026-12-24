@@ -49,6 +49,7 @@ pub(super) fn open_export(state: BookState, store: AppStore) {
     state.export_selected.set(all);
     state.export_format.set("md");
     state.export_error.set(None);
+    state.export_saved.set(None);
     state.export_loading.set(false);
     state.show_export_modal.set(true);
 }
@@ -122,6 +123,7 @@ where
         export_format,
         export_selected,
         export_loading,
+        export_saved,
         ..
     } = state;
 
@@ -655,7 +657,12 @@ where
 
                 if let Some(err) = export_error.get() {
                     Space { h: "sm" }
-                    Text { size: "sm", color: "red", {err} }
+                    div { role: "alert",
+                        Text { size: "sm", color: "red", {err} }
+                    }
+                }
+                div { class: "export-saved", role: "status",
+                    {move || export_saved.get().map(|path| format!("Saved to {path}")).unwrap_or_default()}
                 }
 
                 Space { h: "lg" }
@@ -667,10 +674,14 @@ where
                             show_export_modal.set(false);
                             export_error.set(None);
                         },
-                        "Cancel"
+                        {move || if export_saved.get().is_some() { "Close" } else { "Cancel" }}
                     }
                     Button {
                         onclick: move || {
+                            // One file at a time.
+                            if export_loading.get() {
+                                return;
+                            }
                             let sel = export_selected.get();
                             if sel.is_empty() {
                                 export_error.set(Some("Select at least one chapter.".to_string()));
@@ -705,17 +716,19 @@ where
                             };
                             export_loading.set(true);
                             export_error.set(None);
+                            export_saved.set(None);
                             let fallback = format!("manuscript.{}", fmt);
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match api::download_file(&url, &fallback).await {
-                                    Ok(()) => {
-                                        show_export_modal.set(false);
-                                    }
-                                    Err(e) => {
-                                        export_error.set(Some(e.message));
-                                    }
+                            api::save_file(&url, &fallback, move |saved| {
+                                if !state.live() {
+                                    return;
                                 }
                                 export_loading.set(false);
+                                match saved {
+                                    // The browser shows its own download.
+                                    Ok(None) => show_export_modal.set(false),
+                                    Ok(Some(path)) => export_saved.set(Some(path)),
+                                    Err(e) => export_error.set(Some(e.message)),
+                                }
                             });
                         },
                         {move || if export_loading.get() {

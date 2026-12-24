@@ -129,7 +129,9 @@ rinch-web = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", featu
 uuid = { version = "1", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rinch = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["desktop", "collaboration"] }
+# `clipboard` (arboard: pure Rust, no system library) puts copy and paste in the app and
+# lets `platform::copy_text` write the system clipboard.
+rinch = { git = "https://github.com/lost-conn/rinch", rev = "ff66b30", features = ["desktop", "collaboration", "clipboard"] }
 # Desktop log file (`src/desktop_log.rs`). Already in the tree via rinch's desktop
 # shell; named directly so the app can install its own stderr + file subscriber.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

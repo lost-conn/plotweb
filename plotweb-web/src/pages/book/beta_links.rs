@@ -12,9 +12,6 @@
 use rinch::prelude::*;
 use rinch_core::untracked;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
-
 use plotweb_common::link_defaults::{LinkDefaults, parse_limit};
 use plotweb_common::{BetaReaderLink, CreateBetaLinkRequest, UpdateBetaLinkRequest};
 
@@ -39,6 +36,10 @@ pub(in crate::pages::book) struct LinkForm {
     /// "Allow downloads". Off for every new link, whatever its manuscript's start from.
     pub downloads: Signal<bool>,
     pub username: Signal<String>,
+    /// The sheet was sent with no name.
+    pub unnamed: Signal<bool>,
+    /// The drawn name field, to give it the keyboard.
+    pub name_box: Signal<Option<NodeHandle>>,
 }
 
 impl LinkForm {
@@ -49,6 +50,8 @@ impl LinkForm {
             pinned: Signal::new(false),
             downloads: Signal::new(false),
             username: Signal::new(String::new()),
+            unnamed: Signal::new(false),
+            name_box: Signal::new(None),
         }
     }
 
@@ -59,6 +62,7 @@ impl LinkForm {
         self.pinned.set(defaults.pinned);
         self.downloads.set(false);
         self.username.set(String::new());
+        self.unnamed.set(false);
     }
 
     /// As `link` is.
@@ -68,6 +72,25 @@ impl LinkForm {
         self.pinned.set(link.pinned_commit.is_some());
         self.downloads.set(link.allow_downloads);
         self.username.set(link.username.clone().unwrap_or_default());
+        self.unnamed.set(false);
+    }
+
+    /// Whether `name` will not do: then say so by the field and put the keyboard there.
+    fn refuse_unnamed(self, state: BookState, name: &str) -> bool {
+        let unnamed = name.trim().is_empty();
+        self.unnamed.set(unnamed);
+        if unnamed {
+            // After the press is over, which would otherwise keep the keyboard.
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(0, move || {
+                    let field = self.name_box.get().and_then(|b| b.query_selector("input"));
+                    if let Some(field) = field.filter(|_| state.live()) {
+                        field.focus();
+                    }
+                })
+            });
+        }
+        unnamed
     }
 }
 
@@ -105,7 +128,7 @@ fn open_edit(state: BookState, link: BetaReaderLink) {
 fn create(state: BookState, store: AppStore) {
     let form = state.new_link;
     let reader_name = form.name.get();
-    if reader_name.trim().is_empty() {
+    if form.refuse_unnamed(state, &reader_name) {
         return;
     }
     let max_chapter_index = match limit_typed(&form.limit.get(), None) {
@@ -142,7 +165,7 @@ fn save_edit(state: BookState) {
     let Some(link) = state.editing_beta_link.get() else { return };
     let form = state.edit_link;
     let name = form.name.get();
-    if name.trim().is_empty() {
+    if form.refuse_unnamed(state, &name) {
         return;
     }
     let max_chapter_index = match limit_typed(&form.limit.get(), link.max_chapter_index) {
@@ -243,20 +266,32 @@ fn render_fields(
     limit_id: &'static str,
     onsubmit: impl Fn() + Copy + 'static,
 ) -> NodeHandle {
-    let LinkForm { name, limit, pinned, downloads, username } = form;
+    let LinkForm { name, limit, pinned, downloads, username, unnamed, name_box } = form;
     let error = state.beta_link_error;
     let units = move || binder_model::plural(&unit());
     let toggle_pin = move || pinned.update(|v| *v = !*v);
     let toggle_downloads = move || downloads.update(|v| *v = !*v);
-    rsx! {
-        Fragment {
+    let name_field: NodeHandle = rsx! {
+        div {
             TextInput {
                 label: "Reader Name",
                 placeholder: "e.g. Alice, Book Club, etc.",
                 value_fn: move || name.get(),
-                oninput: move |v: String| name.set(v),
+                oninput: move |v: String| {
+                    unnamed.set(false);
+                    name.set(v);
+                },
                 onsubmit: onsubmit,
             }
+            if unnamed.get() {
+                div { class: "beta-links-error beta-form-unnamed", role: "alert", "Give the reader a name." }
+            }
+        }
+    };
+    name_box.set(Some(name_field.clone()));
+    rsx! {
+        Fragment {
+            {name_field}
             Space { h: "md" }
             Text { size: "sm", color: "dimmed",
                 {move || format!("Optionally restrict how many {} the reader can access:", units())}
@@ -412,6 +447,10 @@ fn render_card(
         Some(format!("Pinned: {}", version.chars().take(7).collect::<String>()))
     };
     let pause_tip = move || if active() { "Pause link" } else { "Resume link" };
+    // Whether the last copy was of this link, and whether it worked.
+    let copy_said = move || state.beta_copy.get().filter(|(of, _)| id.with(|id| of == id)).map(|(_, ok)| ok);
+    let copied = move || copy_said() == Some(true);
+    let by_hand = move || link.get().and_then(|l| reader_link(&api::server_origin(), &l.token)).unwrap_or_default();
     rsx! {
         div { class: {move || if active() { "beta-link-card" } else { "beta-link-card inactive" }},
             div { class: "beta-link-header",
@@ -438,16 +477,20 @@ fn render_card(
                         {render_tabler_icon(__scope, TablerIcon::Pencil, TablerIconStyle::Outline)}
                     }
                     button {
-                        class: ICON_BUTTON,
+                        class: {move || if copied() { format!("{ICON_BUTTON} beta-link-copy copied") } else { format!("{ICON_BUTTON} beta-link-copy") }},
                         r#type: "button",
                         title: "Copy link",
                         aria-label: {move || format!("Copy the link for {}", name())},
                         onclick: move || {
                             if let Some(link) = link.get() {
-                                copy(&link.token);
+                                copy(state, link.id, &link.token);
                             }
                         },
-                        {render_tabler_icon(__scope, TablerIcon::Copy, TablerIconStyle::Outline)}
+                        if copied() {
+                            span { "Copied" }
+                        } else {
+                            {render_tabler_icon(__scope, TablerIcon::Copy, TablerIconStyle::Outline)}
+                        }
                     }
                     button {
                         class: ICON_BUTTON,
@@ -469,6 +512,19 @@ fn render_card(
                         onclick: move || delete(state, id.get()),
                         {render_tabler_icon(__scope, TablerIcon::Trash, TablerIconStyle::Outline)}
                     }
+                }
+            }
+            // Always here, so that what comes to be in it is read out.
+            div { class: "beta-link-said", role: "status",
+                {move || match copy_said() {
+                    Some(true) => format!("Copied the link for {}", name()),
+                    _ => String::new(),
+                }}
+            }
+            if copy_said() == Some(false) {
+                div { class: "beta-link-by-hand", role: "alert",
+                    div { class: "beta-links-error", "Couldn't copy the link here: select it and copy it by hand." }
+                    div { class: "beta-link-url", {move || by_hand()} }
                 }
             }
             div { class: "beta-link-meta",
@@ -537,18 +593,40 @@ fn toggle_active(state: BookState, id: String, currently: bool) {
     });
 }
 
-fn copy(token: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = token;
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(window) = crate::platform::window() else { return };
-        let origin = window.location().origin().unwrap_or_default();
-        if let Ok(clipboard) = js_sys::Reflect::get(&window.navigator(), &"clipboard".into()) {
-            let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
-            let _ = clipboard.write_text(&format!("{origin}/read/{token}"));
+/// How long a card's button says "Copied".
+const COPIED_MS: u32 = 2000;
+
+/// A link's address for its reader on the server at `origin`; `None` for an origin nobody
+/// else could open.
+fn reader_link(origin: &str, token: &str) -> Option<String> {
+    let origin = origin.trim().trim_end_matches('/');
+    let host = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"))?;
+    (!host.is_empty()).then(|| format!("{origin}/read/{token}"))
+}
+
+fn copy(state: BookState, id: String, token: &str) {
+    let press = untracked(|| state.beta_copies.get()) + 1;
+    state.beta_copies.set(press);
+    state.beta_copy.set(None);
+    let Some(url) = reader_link(&api::server_origin(), token) else {
+        return state.beta_copy.set(Some((id, false)));
+    };
+    crate::platform::copy_text(&url, move |ok| {
+        if !state.live() || untracked(|| state.beta_copies.get()) != press {
+            return;
         }
-    }
+        state.beta_copy.set(Some((id, ok)));
+        // What could not be copied stays, to be copied by hand.
+        if ok {
+            rinch_core::reactive::unowned(|| {
+                rinch_core::set_timeout(COPIED_MS, move || {
+                    if state.live() && untracked(|| state.beta_copies.get()) == press {
+                        state.beta_copy.set(None);
+                    }
+                })
+            });
+        }
+    });
 }
 
 // ── The manuscript's Settings ────────────────────────────────────────────────
@@ -670,6 +748,17 @@ pub(super) fn render_group(__scope: &mut RenderScope, state: BookState, store: A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reader_link_is_on_a_server_someone_else_can_reach() {
+        let link = Some("https://pw.example/read/abc".to_string());
+        assert_eq!(reader_link("https://pw.example", "abc"), link);
+        assert_eq!(reader_link("https://pw.example/", "abc"), link);
+        assert_eq!(reader_link("http://127.0.0.1:3000", "t").as_deref(), Some("http://127.0.0.1:3000/read/t"));
+        for not in ["", "null", "file://", "file:///home/x", "https://", "pw.example"] {
+            assert_eq!(reader_link(not, "abc"), None, "{not}");
+        }
+    }
 
     #[test]
     fn a_limit_is_shown_from_one_and_stored_from_nought() {

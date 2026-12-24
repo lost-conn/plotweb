@@ -718,7 +718,7 @@ pub fn settings_page() -> NodeHandle {
 
     let copy = move || {
         if let Some(raw) = revealed.get() {
-            copy_state.set(Some(crate::platform::copy_text(&raw)));
+            crate::platform::copy_text(&raw, move |ok| copy_state.set(Some(ok)));
         }
     };
 

@@ -337,6 +337,11 @@ pub(super) struct BookState {
     /// Why the pause, resume or delete of a link (its id) did not happen: said wherever
     /// that link is listed.
     pub beta_list_error: Signal<Option<(String, String)>>,
+    /// The link last copied (its id) and whether it got to the clipboard: said wherever
+    /// that link is listed. `beta_copies` counts the presses, so only the last one's
+    /// "Copied" is taken down.
+    pub beta_copy: Signal<Option<(String, bool)>>,
+    pub beta_copies: Signal<u32>,
 
     // ── Import/export state ──────────────────────────────────────
     pub show_import_modal: Signal<bool>,
@@ -356,6 +361,8 @@ pub(super) struct BookState {
     pub export_selected: Signal<HashSet<String>>,
     pub export_loading: Signal<bool>,
     pub export_error: Signal<Option<String>>,
+    /// Where the desktop app saved the last export. On web the browser says so itself.
+    pub export_saved: Signal<Option<String>>,
 
     // ── Notes state ───────────────────────────────────────────────
     /// The sigil token the caret is sitting at the end of, and where the caret is, so
@@ -711,6 +718,8 @@ impl BookState {
             edit_link: LinkForm::new(),
             beta_link_error: Signal::new(None),
             beta_list_error: Signal::new(None),
+            beta_copy: Signal::new(None),
+            beta_copies: Signal::new(0),
 
             show_import_modal: Signal::new(false),
             import_preview: Signal::new(Vec::new()),
@@ -726,6 +735,7 @@ impl BookState {
             export_selected: Signal::new(HashSet::new()),
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
+            export_saved: Signal::new(None),
 
             sigil_active: tools.sigil_active,
             sigil_caret: tools.sigil_caret,

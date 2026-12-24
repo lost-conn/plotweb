@@ -5,10 +5,9 @@
 //! `rinch_http` invokes the callback on the UI thread, so the closure can update
 //! rinch Signals directly. JSON (de)serialization and error extraction stay here.
 //!
-//! [`save_file`] saves a file on both. File upload and the author's export
-//! (`upload_file`/`upload_image`/`download_file`) are still web-only (they use `web_sys`
-//! File/Blob/anchor); native file I/O is a later phase. They are
-//! `#[cfg(target_arch = "wasm32")]`.
+//! [`save_file`] saves a file on both (the author's export and a beta reader's copy).
+//! File upload (`upload_file`/`upload_image`) is still web-only (it uses `web_sys`
+//! File/Blob); native file dialogs are a later phase.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -87,6 +86,19 @@ const DEFAULT_SERVER: &str = match option_env!("PLOTWEB_DEFAULT_SERVER") {
 /// Resolve an API path to the full URL for the current platform.
 fn full_url(path: &str) -> String {
     format!("{}{}", base_url(), path)
+}
+
+/// The address people reach this app's server at, for a link to be opened elsewhere: the
+/// page's own origin on web, the configured server on desktop.
+pub fn server_origin() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::platform::window().and_then(|w| w.location().origin().ok()).unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        base_url()
+    }
 }
 
 /// A request to **our** server: names this client (`x-plotweb-client`, phase P) so the
@@ -336,7 +348,7 @@ pub fn save_file(url: &str, fallback_name: &str, on_done: impl ApiCallback<Optio
     {
         let (url, fallback) = (url.to_string(), fallback_name.to_string());
         wasm_bindgen_futures::spawn_local(async move {
-            on_done(download_file(&url, &fallback).await.map(|()| None));
+            on_done(web_files::download_file(&url, &fallback).await.map(|()| None));
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -483,7 +495,7 @@ mod web_files {
     /// Trigger a browser download of a binary GET endpoint (session credentials),
     /// saving via a temporary object URL + synthetic `<a download>` click. The
     /// filename comes from `Content-Disposition`, falling back to `fallback_name`.
-    pub async fn download_file(url: &str, fallback_name: &str) -> Result<(), ApiError> {
+    pub(super) async fn download_file(url: &str, fallback_name: &str) -> Result<(), ApiError> {
         let init = RequestInit::new();
         init.set_method("GET");
         init.set_credentials(RequestCredentials::SameOrigin);
@@ -627,22 +639,15 @@ mod web_files {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web_files::{download_file, upload_file, upload_image};
+pub use web_files::{upload_file, upload_image};
 
-// Native stubs: file upload/download need OS file dialogs / filesystem I/O
-// (Phase 3, "fonts + images on native"). For now they fail cleanly so the call
-// sites compile for desktop.
+// Native stubs: file upload needs OS file dialogs (Phase 3, "fonts + images on
+// native"). For now they fail cleanly so the call sites compile for desktop.
+// (Downloads are [`save_file`].)
 #[cfg(not(target_arch = "wasm32"))]
 mod native_files {
     use super::ApiError;
     use serde::de::DeserializeOwned;
-
-    pub async fn download_file(_url: &str, _fallback_name: &str) -> Result<(), ApiError> {
-        Err(ApiError {
-            status: 0,
-            message: "file download is not supported on native yet".into(),
-        })
-    }
 
     pub async fn upload_image(
         _book_id: &str,
@@ -666,4 +671,4 @@ mod native_files {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_files::{download_file, upload_file, upload_image};
+pub use native_files::{upload_file, upload_image};

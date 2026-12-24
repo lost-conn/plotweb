@@ -357,31 +357,35 @@ pub fn native_log_dir() -> Option<std::path::PathBuf> {
 
 // ── Clipboard ────────────────────────────────────────────────────────────────
 
-/// Put `text` on the system clipboard. Returns whether a copy was *attempted*
-/// (the browser's `navigator.clipboard.writeText` is asynchronous and may still
-/// be refused, e.g. on an insecure origin), so a caller can fall back to asking
-/// the user to copy by hand when this is `false`.
+/// Put `text` on the system clipboard. `done` is told, on the UI thread, whether it got
+/// there: only once the write has been answered, so it may run after this returns. When it
+/// is told `false` the caller shows the text to be copied by hand.
 #[cfg(target_arch = "wasm32")]
-pub fn copy_text(text: &str) -> bool {
+pub fn copy_text(text: &str, done: impl FnOnce(bool) + 'static) {
     use wasm_bindgen::JsCast;
-    let Some(window) = window() else {
-        return false;
+    let clipboard = window()
+        .and_then(|window| js_sys::Reflect::get(&window.navigator(), &"clipboard".into()).ok())
+        // Absent on an insecure origin.
+        .filter(|clipboard| !clipboard.is_undefined() && !clipboard.is_null());
+    let Some(clipboard) = clipboard else {
+        return done(false);
     };
-    match js_sys::Reflect::get(&window.navigator(), &"clipboard".into()) {
-        Ok(clipboard) if !clipboard.is_undefined() && !clipboard.is_null() => {
-            let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
-            let _ = clipboard.write_text(text);
-            true
-        }
-        _ => false,
-    }
+    // Written now, inside the press that asked; only the answer is waited for.
+    let write = clipboard.unchecked_into::<web_sys::Clipboard>().write_text(text);
+    wasm_bindgen_futures::spawn_local(async move {
+        done(wasm_bindgen_futures::JsFuture::from(write).await.is_ok());
+    });
 }
 
-/// Native: no clipboard wired up yet (rinch's `clipboard` feature is off for the
-/// desktop build), so report that nothing was copied.
+/// Native: rinch's clipboard, which writes on its own thread so a stalled one never holds
+/// up the window.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn copy_text(_text: &str) -> bool {
-    false
+pub fn copy_text(text: &str, done: impl FnOnce(bool) + 'static) {
+    let id = rinch_core::park_main_callback::<bool>(done);
+    rinch::clipboard::copy_text_then(text, move |written| {
+        let ok = written.is_ok();
+        rinch_core::run_on_main_thread(move || rinch_core::resume_main_callback(id, ok));
+    });
 }
 
 #[cfg(all(test, unix, not(target_arch = "wasm32")))]
