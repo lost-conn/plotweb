@@ -516,23 +516,24 @@ fn heard(rx: &mut tokio::sync::broadcast::Receiver<String>) -> Vec<Value> {
     out
 }
 
+/// What a reader's open socket on link `token` hears.
+async fn socket(app: &TestApp, token: &str) -> tokio::sync::broadcast::Receiver<String> {
+    let channel = plotweb_server::reader_socket_channel(app.state(), token).await.expect("the link opens");
+    app.state().broadcaster.subscribe(&channel)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reader_socket_hears_only_its_own_manuscript() {
-    use plotweb_server::ws::reader_channel;
     let (mut app, book, c) = salt_road().await;
     let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
     let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
     let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
     make_old(&app, &old).await;
 
-    // Each socket hears its link's manuscript's channel; the old link the primary's.
     let state = app.state().clone();
-    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
-    assert_eq!(plotweb_server::reader_socket_channel(&state, &old).await, Some(reader_channel(&book, &book)));
     assert_eq!(plotweb_server::reader_socket_channel(&state, "nope").await, None);
 
-    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
-    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let (mut tide, mut salt) = (socket(&app, &mara).await, socket(&app, &old).await);
     let mut author = state.broadcaster.subscribe(&book);
 
     // Every reader-visible event on a Tidewater section: its readers and the author.
@@ -561,10 +562,46 @@ async fn a_reader_socket_hears_only_its_own_manuscript() {
     assert_eq!(heard(&mut tide), Vec::<Value>::new());
 
     // A socket whose manuscript is trashed is refused (and closed at its next keepalive).
+    let before = plotweb_server::reader_socket_channel(&state, &mara).await;
+    assert!(before.is_some());
     trash(&app, &book, "ms2");
     assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, None);
     restore(&app, &book, "ms2");
-    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, Some(reader_channel(&book, "ms2")));
+    assert_eq!(plotweb_server::reader_socket_channel(&state, &mara).await, before);
+}
+
+/// Two readers of one manuscript: neither hears of the other's threads, in any event;
+/// the author hears both, and a link open twice (a phone and a laptop) hears its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_socket_never_hears_another_readers_threads() {
+    let (mut app, book, c) = salt_road().await;
+    let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara" })).await;
+    let (_, jon) = link(&mut app, &book, json!({ "reader_name": "Jon" })).await;
+    let (mara, jon) = (mara["token"].as_str().unwrap().to_string(), jon["token"].as_str().unwrap().to_string());
+    let state = app.state().clone();
+    let (mut maras, mut maras_phone) = (socket(&app, &mara).await, socket(&app, &mara).await);
+    let mut jons = socket(&app, &jon).await;
+    let mut author = state.broadcaster.subscribe(&book);
+    let kinds = |v: Vec<Value>| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let post = json!({ "chapter_id": c[0], "selected_text": "x", "context_block": "x", "comment": "Private." });
+
+    let r = app.post(&format!("/api/beta/{mara}/feedback"), &post).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let fb = r.json["id"].as_str().unwrap().to_string();
+    thread_events(&mut app, &book, &fb, Some(&mara)).await;
+    let r = app.delete(&format!("/api/books/{book}/feedback/{fb}")).await;
+    assert!(r.status.is_success(), "{}", r.json);
+
+    let all = ["NewFeedback", "NewReply", "NewReply", "FeedbackResolved", "FeedbackDeleted"];
+    assert_eq!(heard(&mut jons), Vec::<Value>::new(), "never another reader's");
+    assert_eq!(kinds(heard(&mut maras)), all);
+    assert_eq!(kinds(heard(&mut maras_phone)), all);
+    assert_eq!(kinds(heard(&mut author)), all);
+
+    let r = app.post(&format!("/api/beta/{jon}/feedback"), &post).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(kinds(heard(&mut jons)), ["NewFeedback"]);
+    assert_eq!(heard(&mut maras), Vec::<Value>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -589,15 +626,13 @@ async fn an_import_into_a_manuscript_trashed_under_it_is_refused_in_the_lock_and
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_threads_events_follow_its_link_not_where_its_scene_went() {
-    use plotweb_server::ws::reader_channel;
     let (mut app, book, c) = salt_road().await;
     let (_, mara) = link(&mut app, &book, json!({ "reader_name": "Mara", "manuscript_id": "ms2" })).await;
     let (_, old) = link(&mut app, &book, json!({ "reader_name": "Old" })).await;
     let (mara, old) = (mara["token"].as_str().unwrap().to_string(), old["token"].as_str().unwrap().to_string());
     make_old(&app, &old).await;
     let state = app.state().clone();
-    let mut tide = state.broadcaster.subscribe(&reader_channel(&book, "ms2"));
-    let mut salt = state.broadcaster.subscribe(&reader_channel(&book, &book));
+    let (mut tide, mut salt) = (socket(&app, &mara).await, socket(&app, &old).await);
     let kinds = |v: Vec<Value>| v.iter().map(|m| m["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     let post = |chapter: &str| json!({ "chapter_id": chapter, "selected_text": "x", "context_block": "x", "comment": "Hm." });
 

@@ -3,6 +3,7 @@
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> order <id>…
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> append <text>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> manuscript <ms id> <ms title> <scene id> <scene title> <pov note id>
+//!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> outline <8 hex digits> <pov note id>
 //!
 //! Until P7d the web client edited a book that was still on its `book:` document, and a
 //! device can hold such an edit it never sent (it was offline, or its build was held by
@@ -19,6 +20,10 @@
 //! whose card names a note as its POV. Nothing in the UI makes a second manuscript yet
 //! (P9 will), so `e2e/tests/appears-in.spec.ts` makes one here, with the same project
 //! operations the client and server run, and hands it to the client as unsent work.
+//!
+//! `outline` puts a long outline at the end of the book's manuscript: three parts of three
+//! chapters of four scenes, every scene with a synopsis, most with a POV and a status
+//! (`e2e/tests/manuscript-page.spec.ts`; by clicking it takes minutes).
 
 use std::path::Path;
 
@@ -98,6 +103,47 @@ fn main() {
             binder::create(&mut p, scene, scene_title, ms, 0, binder::NewNode::Section).expect("add the scene");
             card::set(&mut p, scene, card::CardPatch { pov: Some(Some(pov.clone())), ..Default::default() })
                 .expect("set its POV");
+            p.save()
+        }
+        "outline" => {
+            use plotweb_crdt::project::{Project, binder, card};
+            let [salt, pov] = rest else { panic!("usage: outline <8 hex digits> <pov note id>") };
+            let mut p = Project::load(&pieces.concat()).expect("read the project: document");
+            let root = p.tree().manuscripts().first().expect("the book's manuscript").0.to_string();
+            binder::set_levels(&mut p, &root, &["Part", "Chapter", "Scene"].map(String::from)).expect("set the levels");
+            let mut n = 0u32;
+            let mut make = |p: &mut Project, title: &str, parent: &str| {
+                n += 1;
+                let id = format!("{salt}-0000-4000-8000-{n:012x}");
+                binder::create(p, &id, title, parent, usize::MAX, binder::NewNode::Section).expect("add a section");
+                id
+            };
+            const PARTS: [&str; 3] = ["The Flats", "The Long Causeway", "Landfall"];
+            const CHAPTERS: [&str; 3] = ["Marker Stones", "What the Ferryman Kept", "Low Tide"];
+            const SCENES: [(&str, &str); 4] = [
+                ("Dawn boat", "Ines counts the stones twice and comes up one short."),
+                ("The keeper's ledger", "A name has been scraped out of the ledger, and the ink under it is still wet enough to smudge."),
+                ("Salt", "They argue about the crossing."),
+                ("Nobody on the slip", "The ferry comes in with its lamps lit and no one aboard; Tomas ties it up anyway."),
+            ];
+            let mut scenes = 0;
+            for part in PARTS {
+                let part = make(&mut p, part, &root);
+                for chapter in CHAPTERS {
+                    let chapter = make(&mut p, chapter, &part);
+                    for (title, synopsis) in SCENES {
+                        scenes += 1;
+                        let scene = make(&mut p, &format!("{title} {scenes}"), &chapter);
+                        let patch = card::CardPatch {
+                            synopsis: Some(Some(synopsis.to_string())),
+                            pov: (scenes % 4 != 0).then(|| Some(pov.clone())),
+                            status: ["idea", "draft", "revised"].get(scenes % 5).map(|s| Some(s.to_string())),
+                            ..Default::default()
+                        };
+                        card::set(&mut p, &scene, patch).expect("write its card");
+                    }
+                }
+            }
             p.save()
         }
         other => panic!("unknown edit `{other}`"),

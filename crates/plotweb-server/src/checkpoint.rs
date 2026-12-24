@@ -1133,7 +1133,7 @@ async fn capture_chapter(
             // Another book's body (`owners`): this book has no canonical text for it.
             crate::owners::Ownership::Foreign => Ok(None),
             crate::owners::Ownership::Unreadable(e) => Err(format!("{doc}: its owner cannot be read: {e}")),
-            crate::owners::Ownership::Mine => match crate::sync::snapshot_with_heads(&crdt_dir, &doc) {
+            crate::owners::Ownership::Mine => match crate::sync::canonical_body(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
                 .map(|content| Some((content, heads)))
                 .map_err(|e| format!("{doc}: unreadable: {e}")),

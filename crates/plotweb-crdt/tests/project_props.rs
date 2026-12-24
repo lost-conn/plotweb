@@ -40,6 +40,10 @@
 //!   (P1's `took` rule), nothing is lost or shown twice, and restoring the manuscript
 //!   on any replica takes each back where the other device put it.
 //!
+//! - **Word goals:** the binder run also sets, changes and removes a word goal and records
+//!   words toward it: every push accepted, every replica reading the same entries, the
+//!   legacy view untouched.
+//!
 //! Case counts are modest so `cargo test` stays quick; `PROPTEST_CASES=N` overrides
 //! every one of them.
 
@@ -1768,6 +1772,8 @@ enum BinderOp {
     /// The level that starts a reader's page: a place in the stack, or the default.
     PageLevel(Option<u8>),
     ShowTitles(bool),
+    /// Set the word goal (or remove it), then record words toward it.
+    Words(u64, i16, u8),
     /// A move, then its Undo (`move_back`: back in place, the roles it gave taken off).
     UndoMove(Index, Index, Index),
     /// A delete, then its Undo (restore in place).
@@ -1837,6 +1843,7 @@ fn binder_op() -> impl Strategy<Value = BinderOp> {
         1 => any::<bool>().prop_map(BinderOp::Numbering),
         1 => proptest::option::of(0u8..3).prop_map(BinderOp::PageLevel),
         1 => any::<bool>().prop_map(BinderOp::ShowTitles),
+        1 => (0u64..3, any::<i16>(), any::<u8>()).prop_map(|(g, n, a)| BinderOp::Words(g, n, a)),
         2 => (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(n, p, i)| BinderOp::UndoMove(n, p, i)),
         1 => any::<Index>().prop_map(BinderOp::UndoDelete),
         1 => any::<Index>().prop_map(BinderOp::UndoRestore),
@@ -2030,6 +2037,23 @@ fn run_binder_op(p: &mut Project, op: &BinderOp, fresh: &str) -> Result<(), Test
         BinderOp::ShowTitles(show) => {
             let Some(root) = root else { return Ok(()) };
             judge(op, &native::apply(p, |p| binder::set_show_titles(p, &root, *show)), &Expect::Land)
+        }
+        BinderOp::Words(goal, net, added) => {
+            use plotweb_common::word_goal::{Counting, Day, DayWords, WordGoal};
+            use plotweb_crdt::project::goal;
+            let Some(root) = root else { return Ok(()) };
+            let want = WordGoal { daily: (*goal > 0).then_some(*goal), weekly: None, counting: Counting::Net };
+            let mine = [((Day(20_808), fresh.to_string()), DayWords { rev: 1, net: (*net).into(), added: (*added).into() })].into();
+            let view = legacy_view(p);
+            let r = p.change(|p| {
+                goal::set(p, &root, &want)?;
+                goal::record(p, &root, &mine, Day(20_808))
+            });
+            judge(op, &r, &Expect::Land)?;
+            prop_assert_eq!(goal::goal(p, &root), want);
+            prop_assert_eq!(goal::entries(p, &root).contains_key(&(Day(20_808), fresh.to_string())), want.is_set());
+            prop_assert_eq!(legacy_view(p), view);
+            Ok(())
         }
         BinderOp::UndoMove(n, at, i) => {
             let Some(id) = pick(n, &live) else { return Ok(()) };
@@ -2267,6 +2291,11 @@ proptest! {
             prop_assert_eq!(&d.tree(), &tree);
             prop_assert_eq!(d.meta(), server.meta());
             prop_assert_eq!(d.manuscripts(), server.manuscripts());
+            for root in server.manuscripts().keys() {
+                use plotweb_crdt::project::goal;
+                prop_assert_eq!(goal::goal(d, root.as_str()), goal::goal(&server, root.as_str()));
+                prop_assert_eq!(goal::entries(d, root.as_str()), goal::entries(&server, root.as_str()));
+            }
         }
         check_tree(&server, &tree)?;
     }

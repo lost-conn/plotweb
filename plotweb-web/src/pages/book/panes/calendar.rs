@@ -87,10 +87,17 @@ pub(in crate::pages::book) const SAVED_NATIVE: &str = "saved:native";
 /// "Saved" once it does. Reads the store's signals, so it follows sync.
 pub(in crate::pages::book) fn status_text(store: AppStore, book_id: &str, raw: Option<String>) -> String {
     match raw.as_deref() {
+        Some(SAVED_NATIVE) if not_stored(store, book_id) => super::super::surface::NOT_STORED.to_string(),
         Some(SAVED_NATIVE) if crate::sync::saved_here_only(&store, book_id) => "Saved on this device".to_string(),
         Some(SAVED_NATIVE) => "Saved".to_string(),
         _ => raw.unwrap_or_default(),
     }
+}
+
+/// Whether `book_id`'s project holds what neither this device's store nor the server has.
+fn not_stored(store: AppStore, book_id: &str) -> bool {
+    let label = format!("project:{book_id}");
+    store.not_stored.with(|docs| docs.iter().any(|d| d.doc_id == label && !d.on_server))
 }
 
 /// What a native settings write came to, for [`status_text`].

@@ -6,27 +6,26 @@
 //! (`POST /api/books/{id}/manuscripts/{root}/duplicate`): only the server is sure to hold
 //! every body, and it copies what it holds, so this device's unsent work in that
 //! manuscript (its project and the bodies the manuscript names) is sent first and waited
-//! for ("Sending this device's last changes first…"): what this tab holds unsent and what
-//! the device's store marks unsent (another tab's work too), re-sent every
-//! [`RESEND_MS`] so a backoff does not outlast the wait. Offline it is refused at once,
-//! as it is when some of that work will not be sent this session (given up, or a sign-in
-//! wanted; the chapters named), and a wait that does not end is given up after
-//! `binder_model::DUP_WAIT_LIMIT_MS`, naming what is still unsent. The new manuscript's
+//! for ("Sending this device's last changes first…", `send_first`; refused offline, when
+//! held, when it will not be sent, or after too long). The new manuscript's
 //! id is minted when the sheet opens and sent with the request, so asking again after
 //! an answer was lost gets the copy already made (the server answers 200), never a
 //! second one. The new manuscript reaches the device with its project
 //! (`local_book::pull_soon`) and opens by the pending-open rule
 //! (`manuscripts::open_when_live`).
 
+use std::rc::Rc;
+
 use rinch::prelude::*;
 // The server's answers that leave the sheet's id spent: an id already used for something
 // else, or the copy made under it now in the trash.
 use plotweb_crdt::project::duplicate::{COPY_IN_THE_TRASH, ID_IN_USE};
 
-use crate::binder_model::{self, DupWait};
+use crate::binder_model::{self, SendFor};
 use crate::components::sheet::Sheet;
 use crate::store::AppStore;
 
+use super::send_first::{Refusal, SENDING, SendFirst};
 use super::state::BookState;
 
 /// What the sheet is doing.
@@ -46,13 +45,7 @@ pub(super) const NO_ANSWER: &str = "The server did not answer, so the copy may h
      Making the copy again is safe; it will not make a second one.";
 /// What the sheet says after a new id was minted for those.
 pub(super) const PRESS_AGAIN: &str = "The copy was not made. Press Make the copy again to make it.";
-const UNCHECKED: &str = "This device's unsent changes could not be checked, so the copy was not made. Try again.";
-const SENDING: &str = "Sending this device's last changes first\u{2026}";
 const COPYING: &str = "Copying\u{2026}";
-/// How often the wait looks again.
-const TICK_MS: u32 = 250;
-/// How often the wait sends what is still unsent again (cutting a backoff short).
-const RESEND_MS: u32 = 2_000;
 
 #[derive(serde::Deserialize)]
 struct Made {
@@ -114,7 +107,7 @@ fn start(state: BookState, store: AppStore) {
     super::flush::flush_all(state, store);
     state.dup_error.set(None);
     state.dup_phase.set(DupPhase::Sending);
-    wait(state, store, root, 0);
+    send(state, store, root);
 }
 
 /// Whether the sheet still asks for this copy of `root` (closed, another opened, or the
@@ -123,60 +116,36 @@ fn still_asked(state: BookState, root: &str) -> bool {
     state.live() && state.dup_ms.get().as_deref() == Some(root) && state.dup_phase.get() == DupPhase::Sending
 }
 
-fn wait(state: BookState, store: AppStore, root: String, waited_ms: u32) {
-    if !still_asked(state, &root) {
-        return;
-    }
+/// Send this device's unsent work in manuscript `root` (its project and the bodies the
+/// manuscript names), then ask.
+fn send(state: BookState, store: AppStore, root: String) {
     let book = state.bid_signal.get();
-    let docs = crate::local_book::with_open_project(&book, |p| binder_model::manuscript_docs(&p.tree(), &root))
-        .unwrap_or_default();
-    let project = format!("project:{book}");
-    let wanted = move |label: &str| label == project || docs.contains(label);
-    crate::local_store::spawn(async move {
-        // The device's store first: another tab's unsent work, and markers this tab has
-        // not loaded yet, are taken into this tab's unsent set (and so sent below).
-        let stored = crate::sync::stored_unsent_among(&book, &wanted).await;
-        if !still_asked(state, &root) {
-            return;
+    let wanted = {
+        let (book, root) = (book.clone(), root.clone());
+        move || {
+            let mut docs =
+                crate::local_book::with_open_project(&book, |p| binder_model::manuscript_docs(&p.tree(), &root))
+                    .unwrap_or_default();
+            docs.insert(format!("project:{book}"));
+            docs
         }
-        if let Err(e) = stored {
-            log::warn!("duplicate: could not read this device's unsent set: {e}");
-            refuse(state, UNCHECKED);
-            return;
-        }
-        let unsent = crate::sync::unsent_among(&book, &wanted);
-        let stuck: Vec<(String, crate::sync::Stuck)> =
-            unsent.iter().filter_map(|l| crate::sync::stuck(l).map(|why| (l.clone(), why))).collect();
-        let names = |labels: &[String]| {
-            crate::local_book::with_open_project(&book, |p| binder_model::unsent_names(&p.tree(), &root, labels))
-                .unwrap_or_default()
-        };
-        let step = binder_model::dup_wait(
-            crate::platform::is_offline(),
-            crate::sync::book_is_held(&book),
-            unsent.len(),
-            stuck.len(),
-            waited_ms,
-        );
-        match step {
-            DupWait::Offline => refuse(state, OFFLINE),
-            DupWait::Held => refuse(state, crate::api::HELD_MESSAGE),
-            DupWait::Stuck => {
-                let sign_in = stuck.iter().any(|(_, why)| *why == crate::sync::Stuck::SignIn);
-                let labels: Vec<String> = stuck.into_iter().map(|(label, _)| label).collect();
-                refuse(state, &binder_model::dup_stuck_message(&names(&labels), sign_in));
-            }
-            DupWait::TooLong => refuse(state, &binder_model::dup_too_long_message(&names(&unsent))),
-            DupWait::Ready => ask(state, store, root, book),
-            DupWait::Waiting(_) => {
-                if waited_ms % RESEND_MS == 0 {
-                    crate::sync::send_now(&book, &unsent);
-                }
-                rinch_core::reactive::unowned(|| {
-                    rinch_core::set_timeout(TICK_MS, move || wait(state, store, root, waited_ms + TICK_MS))
-                });
-            }
-        }
+    };
+    let still = {
+        let root = root.clone();
+        move || still_asked(state, &root)
+    };
+    SendFirst {
+        what: SendFor::Copy,
+        book: book.clone(),
+        root: root.clone(),
+        wanted: Rc::new(wanted),
+        still: Rc::new(still),
+        waiting: Rc::new(|| {}),
+    }
+    .run(move |sent| match sent {
+        Ok(()) => ask(state, store, root, book),
+        Err(Refusal::Offline) => refuse(state, OFFLINE),
+        Err(Refusal::Other(why)) => refuse(state, &why),
     });
 }
 

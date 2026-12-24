@@ -50,6 +50,17 @@ pub async fn init_db_with(db_url: &str) -> SqlitePool {
         eprintln!("Warning: migration 007 (client_devices) failed: {e}");
     }
 
+    let migration_008 = include_str!("../../../migrations/008_reports.sql");
+    if let Err(e) = sqlx::raw_sql(migration_008).execute(&pool).await {
+        eprintln!("Warning: migration 008 (reports) failed: {e}");
+    }
+
+    // Without it no beta link allows downloads (`beta_downloads::allowed`).
+    let migration_009 = include_str!("../../../migrations/009_beta_downloads.sql");
+    if let Err(e) = sqlx::raw_sql(migration_009).execute(&pool).await {
+        eprintln!("Warning: migration 009 (beta_link_downloads) failed: {e}");
+    }
+
     pool
 }
 

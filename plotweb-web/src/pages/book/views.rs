@@ -1,15 +1,13 @@
 //! What the book page gives each pane's views to act with: the saves, the Back arrows, the
-//! feedback and beta reader actions. They were closures of `book_page`; a pane is drawn in
+//! feedback actions. They were closures of `book_page`; a pane is drawn in
 //! two places since P10c (the page's one pane, and the stage), so they are here once.
 //!
 //! Each function takes the page's state and the pane it is for, and speaks for that pane
 //! ([`BookState::at`]).
 
 use rinch::prelude::*;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
 
-use plotweb_common::{BetaFeedback, CreateBetaReplyRequest, UpdateBetaLinkRequest};
+use plotweb_common::{BetaFeedback, CreateBetaReplyRequest};
 
 use crate::api;
 use crate::store::AppStore;
@@ -19,10 +17,16 @@ use super::state::{BookState, PaneState};
 use super::{flush, panes, scene_card, scene_nav, surface};
 
 /// Whether "Saved" must say "on this device": the book does not sync here, or is held for
-/// an upgrade (the server answered 426), so the edit is in this device's store and goes no
-/// further. "Saved" meaning two different things depending on a flag the author cannot see
+/// an upgrade (the server answered 426), or the server does not take what `pane` shows (its
+/// last exchange failed: offline, or the server cannot store it), so the edit is in this
+/// device's store and goes no further for now. "Saved" meaning two different things
+/// depending on a flag the author cannot see
 /// is how a lost session looks like a finished one.
-pub(super) fn saved_here_only(store: AppStore) -> bool {
+pub(super) fn saved_here_only(store: AppStore, pane: PaneState) -> bool {
+    let kept = store.bodies_kept.get();
+    if !kept.is_empty() && crate::local_store::doc_on(pane.id).is_some_and(|doc| kept.contains(&doc)) {
+        return true;
+    }
     store.current_book.get().is_some_and(|b| {
         (b.cutover && !crate::sync::enabled_for_book(&b.id)) || store.sync_holds.get().iter().any(|h| h.book_id == b.id)
     })
@@ -54,7 +58,7 @@ pub(super) fn scene(__scope: &mut RenderScope, state: BookState, store: AppStore
         pane,
         open_note,
         book_id,
-        move || saved_here_only(store),
+        move || saved_here_only(store, pane),
         back,
         move |new_title: String| surface::title_typed(state, store, pane, new_title),
         move || surface::schedule_scene_save(state, store, pane),
@@ -86,7 +90,7 @@ pub(super) fn note(__scope: &mut RenderScope, state: BookState, store: AppStore,
         store,
         pane,
         book_id,
-        move || saved_here_only(store),
+        move || saved_here_only(store, pane),
         back,
         move || surface::schedule_note_save(state, store, pane),
     )
@@ -100,9 +104,6 @@ pub(super) fn beta_readers(__scope: &mut RenderScope, state: BookState, store: A
         state,
         store,
         pane,
-        move |token: String| move || copy_beta_link(&token),
-        move |id: String, active: bool| move || toggle_beta_link_active(state, &id, active),
-        move |id: String| move || delete_beta_link(state, &id),
         move |id: String| move || author_reply(state, &id),
         move |id: String| move || resolve_feedback(state, &id),
         move |id: String| move || delete_feedback(state, &id),
@@ -133,42 +134,6 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     state.pending_feedback_scroll.set(Some(quote));
     pane.tools.show_feedback_sidebar.set(true);
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
-}
-
-fn delete_beta_link(state: BookState, link_id: &str) {
-    let lid = link_id.to_string();
-    api::delete_req::<serde_json::Value>(
-        &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
-        move |result| {
-            if state.live() && result.is_ok() {
-                state.beta_links.update(|l| l.retain(|x| x.id != lid));
-            }
-        },
-    );
-}
-
-fn toggle_beta_link_active(state: BookState, link_id: &str, currently_active: bool) {
-    let lid = link_id.to_string();
-    let req = UpdateBetaLinkRequest {
-        reader_name: None,
-        max_chapter_index: None,
-        active: Some(!currently_active),
-        pinned_commit: None,
-        username: None,
-    };
-    api::put::<_, serde_json::Value>(
-        &format!("/api/books/{}/beta-links/{}", state.bid_signal.get(), lid),
-        &req,
-        move |result| {
-            if state.live() && result.is_ok() {
-                state.beta_links.update(|l| {
-                    if let Some(link) = l.iter_mut().find(|x| x.id == lid) {
-                        link.active = !currently_active;
-                    }
-                });
-            }
-        },
-    );
 }
 
 fn resolve_feedback(state: BookState, feedback_id: &str) {
@@ -226,18 +191,4 @@ fn author_reply(state: BookState, feedback_id: &str) {
             });
         },
     );
-}
-
-fn copy_beta_link(token: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = token;
-    #[cfg(target_arch = "wasm32")]
-    {
-        let Some(window) = crate::platform::window() else { return };
-        let origin = window.location().origin().unwrap_or_default();
-        if let Ok(clipboard) = js_sys::Reflect::get(&window.navigator(), &"clipboard".into()) {
-            let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
-            let _ = clipboard.write_text(&format!("{origin}/read/{token}"));
-        }
-    }
 }

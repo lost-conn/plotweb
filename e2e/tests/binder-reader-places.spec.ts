@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createBetaLink } from "./helpers";
-import { menu, moveTo, typeTitle } from "./binder-helpers";
+import { chrome, menu, moveTo, row, typeTitle } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
 
 /**
@@ -201,7 +201,7 @@ test("a part whose scenes stand in it opens on its title and counts as a chapter
     Dusk: passage("The dusk boat never came.", 12),
   });
   const PART = "Part Two, in Which the Tide Goes Out Along the Salt Road and Is Not Seen to Return Before the Winter";
-  await page.locator("#binder > .bsec").first().locator("[title='New chapter']").click();
+  await page.locator("#binder .badd").click();
   await typeTitle(page, PART);
   await moveTo(page, "Dusk", PART);
   const pages = async () =>
@@ -264,7 +264,9 @@ test("a closed reader leaves nothing behind that selecting text can trip over", 
   await page.locator(".shelf .bk", { hasText: BOOK }).first().click();
   await page.locator("#binder .brow", { hasText: "Dusk" }).click({ timeout: 30_000 });
   await page.locator("#editor-main [data-pm-editor]").getByText("The dusk boat").dblclick();
-  await page.locator("[data-tip='Preview as reader']").click();
+  await chrome(page);
+  await row(page, "Dusk").hover();
+  await row(page, "Dusk").locator(".bprev").click();
   await openPage(page, "One");
   await expect(page.locator("#reader-content")).toContainText("The dawn boat");
   await select(page, "dawn boat");

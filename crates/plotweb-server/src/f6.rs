@@ -330,12 +330,11 @@ pub async fn prepare(
         println!("[f6] git and the canonical store agree on every document both hold");
     }
 
-    let sqlite = sqlite_files(db_url);
     let job = BackupJob {
         data_dir: data_dir.to_path_buf(),
         rhype_dir: rhype_dir.to_path_buf(),
         crdt_dir: crdt_dir.to_path_buf(),
-        sqlite,
+        db_url: db_url.to_string(),
         backup_root: opts.backup_root.clone(),
         reserve: opts.reserve_bytes,
         books: coverage.books,
@@ -797,7 +796,7 @@ struct BackupJob {
     data_dir: PathBuf,
     rhype_dir: PathBuf,
     crdt_dir: PathBuf,
-    sqlite: Vec<PathBuf>,
+    db_url: String,
     backup_root: PathBuf,
     reserve: u64,
     books: usize,
@@ -840,7 +839,7 @@ impl BackupJob {
 
         let repos = repositories(&self.data_dir);
         let git_bytes: u64 = repos.iter().map(|(_, p)| tree_size(&p.join(".git")).1).sum();
-        let estimate = git_bytes + crate::backup::stores_size(&self.crdt_dir, &self.rhype_dir, &self.sqlite);
+        let estimate = git_bytes + crate::backup::stores_size(&self.crdt_dir, &self.rhype_dir, &self.db_url);
         crate::backup::check_space(&self.backup_root, estimate, self.reserve)?;
 
         let staging = Staging::begin(&self.backup_root, "pre-f6-", "[f6]")?;
@@ -924,7 +923,7 @@ impl BackupJob {
         }
 
         // Copies of the stores, checked file-for-file afterwards.
-        let copies = crate::backup::copy_stores(&self.crdt_dir, &self.rhype_dir, &self.sqlite, partial)?;
+        let copies = crate::backup::copy_stores(&self.crdt_dir, &self.rhype_dir, &self.db_url, partial)?;
         marker.crdt_files = copies.crdt_files;
         marker.crdt_bytes = copies.crdt_bytes;
         marker.rhypedb_files = copies.rhypedb_files;

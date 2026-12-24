@@ -572,9 +572,9 @@ dependencies = [
 
 [[package]]
 name = "dashmap"
-version = "6.1.0"
+version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5041cc499144891f3790297212f32a74fb938e5136a14943f338ef9e0ae276cf"
+checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
 dependencies = [
  "cfg-if",
  "crossbeam-utils",
@@ -1854,9 +1854,9 @@ dependencies = [
 
 [[package]]
 name = "once_cell"
-version = "1.21.3"
+version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42f5e15c9953c5e4ccceeb2e7382a716482c34515315f7b03532b8b4e8393d2d"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openssl"
@@ -2587,7 +2587,7 @@ dependencies = [
 [[package]]
 name = "rinch-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3607ecd#3607ecd6a6818e0484ae38cb96d2d4d6a0bb12ca"
+source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -2597,7 +2597,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-collab"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3607ecd#3607ecd6a6818e0484ae38cb96d2d4d6a0bb12ca"
+source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
 dependencies = [
  "rinch-editor-core",
  "thiserror 1.0.69",
@@ -2607,7 +2607,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3607ecd#3607ecd6a6818e0484ae38cb96d2d4d6a0bb12ca"
+source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
 dependencies = [
  "pulldown-cmark 0.12.2",
  "regex",
@@ -2620,7 +2620,7 @@ dependencies = [
 [[package]]
 name = "rinch-storage"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3607ecd#3607ecd6a6818e0484ae38cb96d2d4d6a0bb12ca"
+source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
 dependencies = [
  "dirs",
  "js-sys",
@@ -2632,7 +2632,7 @@ dependencies = [
 [[package]]
 name = "rinch-words"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=3607ecd#3607ecd6a6818e0484ae38cb96d2d4d6a0bb12ca"
+source = "git+https://github.com/lost-conn/rinch?rev=3e1caf0#3e1caf05501254f4300af28fd7ab4840b322dc65"
 dependencies = [
  "regex",
  "unicode-segmentation",
@@ -3046,9 +3046,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -4456,9 +4456,8 @@ dependencies = [
 
 [[package]]
 name = "yrs"
-version = "0.27.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d3a728b1abffeca5b9e5319c5b81e04b73790cbdc1e342da8d91b440b3026cb"
+version = "0.28.2"
+source = "git+https://github.com/joeleaver/yrs-fork?rev=6c272c93a8d9349d2037158dcd32b74784b3ffb7#6c272c93a8d9349d2037158dcd32b74784b3ffb7"
 dependencies = [
  "arc-swap",
  "async-lock",

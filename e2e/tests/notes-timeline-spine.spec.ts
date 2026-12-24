@@ -2,26 +2,21 @@ import { test, expect, Page, CDPSession } from "@playwright/test";
 import { openTimeline, registerNewUser } from "./helpers";
 
 /**
- * The notes timeline's phone rendering — a vertical spine (notes revamp, card 7).
+ * The timeline on a phone: a list down the page (`design/07-timeline-mockup.html`).
  *
  * What is guarded here:
  *
- * 1. **The breakpoint is CSS, not Rust.** `.tl` and `.tl-spine` are both always
- *    mounted (`panes/notes.rs`); the existing `@media (max-width: 768px)` rule in
- *    `pages/book/css.rs` decides which one is visible. At 1280 the spine is present
- *    in the DOM but hidden.
- * 2. **Nesting is indentation**, following `event_parent` exactly as the ribbon does.
- * 3. **The span rule's effect is a text badge** where the ribbon would draw a marker —
- *    "cut at parent" under Clamp.
- * 4. **Simultaneity is an explicit "at the same time" group**, not a geometric
- *    accident: two events that overlap without one nesting in the other.
- * 5. **A relative note sits inline** next to the event it is placed against, and a
- *    `$ref`-only undated note falls into a trailing "not yet dated" group.
- * 6. **The shared filter and selection apply** exactly as they do to the tree and the
- *    desktop timeline.
- * 7. **Tapping a card opens its note** through `open_note_row` (an exit that saves),
- *    including through a real touch scroll — the shape that has broken on touch here
- *    before (rinch fires `onclick` on pointerdown).
+ * 1. **The breakpoint is CSS, not Rust.** `.tl` and `.tl-spine` are both always mounted
+ *    (`panes/notes.rs`) and the `@media (max-width: 768px)` rule in `pages/book/css.rs`
+ *    decides which shows.
+ * 2. **It reads by date**, under a heading per year, saying when years pass, an event
+ *    inside another a step in.
+ * 3. **How the span rule drew an event is said in words.**
+ * 4. **A relative note sits beside** the event it is placed against; what has no date waits
+ *    at the end.
+ * 5. **The shared filter applies**, from the same menu.
+ * 6. **Tapping opens the note** (an exit that saves), including after a real touch scroll:
+ *    rinch fires `onclick` on pointerdown, which has broken tappable lists before.
  */
 
 const YEAR = 31_536_000;
@@ -97,11 +92,8 @@ async function setSpanRule(page: Page, bookId: string, rule: "fit" | "clamp" | "
 
 /**
  * The siege (1206–1207, clamped) holding a breach that runs to 1210 (past it, so
- * Clamp cuts it and marks it); the parley and Maera's move, both at 1220 — well clear
- * of the siege's own span, so pairing them tests overlap alone, not an accidental
- * three-way merge with the siege — and neither nested in the other, so they pair;
- * "Aftermath", relative to the siege, with no span of its own; and "Letter", undated,
- * naming Vess only through a `$ref` — the not-yet-dated group.
+ * Clamp cuts it and says so); the parley and Maera's move, both at 1220; "Aftermath", relative to the siege, with no span of its own; and "Letter", undated,
+ * naming Vess only through a `$ref`.
  */
 async function seedSpine(page: Page, title: string) {
   const bookId = await seedBook(page, title);
@@ -141,7 +133,7 @@ function looseChip(page: Page, title: string) {
   return page.locator(`.spine-loose-chip[data-title="${title}"]`);
 }
 
-test("at 1280 the spine is mounted but hidden, and the ribbon drawing is what's on screen", async ({
+test("at 1280 the list is mounted but hidden, and the drawing is what's on screen", async ({
   page,
 }) => {
   await registerNewUser(page);
@@ -151,13 +143,13 @@ test("at 1280 the spine is mounted but hidden, and the ribbon drawing is what's 
   await expect(page.locator("#notes-timeline")).toBeVisible();
   await expect(page.locator("#notes-timeline-spine")).toBeAttached();
   await expect(page.locator("#notes-timeline-spine")).toBeHidden();
-  // The desktop drawing draws its usual bars — unaffected by the spine's existence:
+  // The drawing has its usual bars:
   // the siege, the breach, the parley and Maera's move all have their own spans.
   await expect(page.locator("#notes-timeline .tl-event")).toHaveCount(4);
 });
 
 test.describe("phone", () => {
-  test("nesting, a clamp badge, a simultaneous pair, an inline relative note, and a not-yet-dated group", async ({
+  test("it reads by date, year by year, and says what the drawing would show", async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
@@ -172,100 +164,63 @@ test.describe("phone", () => {
     await page.goto(`/book/${bookId}`);
     await openTimeline(page);
 
-    // The ribbon drawing is hidden; the spine is what's on screen.
+    // The drawing is hidden; the list is what's on screen.
     await expect(page.locator("#notes-timeline")).toBeHidden();
     await expect(page.locator("#notes-timeline-spine")).toBeVisible();
 
-    // The page body never scrolls sideways, and the spine needs no horizontal
-    // scroller of its own (unlike `.tl-scroll`, which the ribbon drawing needs even
-    // at 390px).
+    // Nothing scrolls sideways.
     const widths = await page.evaluate(() => ({
       scroll: document.documentElement.scrollWidth,
       client: document.documentElement.clientWidth,
     }));
     expect(widths.scroll).toBeLessThanOrEqual(widths.client);
-    // `.tl-scroll` (the ribbon drawing's own horizontal scroller) is still in the DOM
-    // — `.tl` is only CSS-hidden, not unmounted — but it takes no space or scroll of
-    // its own while hidden.
-    await expect(page.locator(".tl-scroll")).toBeHidden();
 
-    // Nesting: the breach is indented under the siege.
-    const siegeX = await spineCard(page, "Siege").evaluate((el) => el.getBoundingClientRect().x);
-    const breachX = await spineCard(page, "Breach").evaluate((el) => el.getBoundingClientRect().x);
-    expect(breachX).toBeGreaterThan(siegeX);
+    // Top to bottom, as it reads.
+    const read = await page
+      .locator("#notes-timeline-spine .spine")
+      .locator(".spine-year, .spine-gap, .spine-card")
+      .evaluateAll((els) => els.map((e) => e.getAttribute("data-title") ?? (e.textContent ?? "")));
+    expect(read.slice(0, 6)).toEqual(["1206", "Siege", "Aftermath", "1207", "Breach", "13 years pass"]);
+    expect(read[6]).toBe("1220");
+    expect(read.slice(7).sort()).toEqual(["Maera takes the Needle", "Parley"]);
+    await expect(spineCard(page, "Siege").locator(".spine-card-when")).toHaveText("until 1207");
+    await expect(spineCard(page, "Aftermath").locator(".spine-card-when")).toHaveText("after Siege");
 
-    // Clamp cuts the breach at the siege's edge and marks it — a text badge, since
-    // there is no bar here to draw a zigzag on.
-    await expect(spineCard(page, "Breach").locator(".spine-card-badge")).toHaveText("cut at parent");
+    // Nesting: the breach's text is a step in from the siege's.
+    const x = (t: string) =>
+      spineCard(page, t).locator(".spine-card-title").evaluate((el) => el.getBoundingClientRect().x);
+    expect(await x("Breach")).toBeGreaterThan(await x("Siege"));
+    // Clamp cuts the breach at the siege's edge, and says so.
+    await expect(spineCard(page, "Breach").locator(".spine-card-badge")).toContainText("cut off at the edge");
     await expect(spineCard(page, "Siege").locator(".spine-card-badge")).toHaveCount(0);
 
-    // The parley and Maera's move overlap and neither nests in the other: paired.
-    const pair = page.locator(".spine-simul", { has: page.locator(".spine-simul-lbl", { hasText: "at the same time" }) });
-    await expect(pair).toHaveCount(1);
-    await expect(pair.locator(".spine-card")).toHaveCount(2);
-    await expect(pair.locator('.spine-card[data-title="Parley"]')).toHaveCount(1);
-    await expect(pair.locator('.spine-card[data-title="Maera takes the Needle"]')).toHaveCount(1);
-
-    // Aftermath sits inline, right after the siege's whole subtree, showing the
-    // relation as its date and no `$ref` line (it names no one).
-    await expect(spineCard(page, "Aftermath").locator(".spine-card-when")).toContainText("after Siege");
-
-    // Order top to bottom: siege, breach (nested under it), the pair, aftermath.
-    const order = await page
-      .locator(".spine > *")
-      .evaluateAll((els) => els.map((e) => e.querySelector("[data-title]")?.getAttribute("data-title") ?? e.className));
-    const siegeIdx = order.indexOf("Siege");
-    const breachIdx = order.indexOf("Breach");
-    const aftermathIdx = order.indexOf("Aftermath");
-    expect(siegeIdx).toBeLessThan(breachIdx);
-    expect(breachIdx).toBeLessThan(aftermathIdx);
-
-    // Letter has no date and no relation — it names Vess only through `$ref` — so it
-    // is in the trailing "not yet dated" group, not on the spine itself.
-    await expect(page.locator(".spine-card", { hasText: "Letter" })).toHaveCount(0);
-    await expect(page.locator("#spine-loose .spine-loose-heading")).toHaveText("not yet dated");
-    await expect(looseChip(page, "Letter")).toBeVisible();
-    await expect(looseChip(page, "Letter").locator(".spine-loose-refs")).toContainText("$Vess");
+    // Letter has no date and no relation: it waits at the end.
+    await expect(spineCard(page, "Letter")).toHaveCount(0);
+    await expect(page.locator("#spine-loose .spine-loose-heading")).toHaveText("Not placed yet");
+    await expect(looseChip(page, "Letter")).toContainText("no date");
 
     await ctx.close();
   });
 
-  test("the shared filter and selection apply, exactly as they do to the tree", async ({ browser }) => {
-    // Selection has no phone-native trigger yet — the only affordance that sets it
-    // (`.tl-chip`, "follow") lives in `.tl`, which is what the phone hides. So this
-    // starts at desktop width to set the selection and the filter, then narrows: the
-    // point of the test is that the spine reads the *same* `notes_selected` and
-    // `notes_filter` signals the desktop timeline does — a re-render, not
-    // a second state to keep in sync — not that the phone offers its own picker.
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  test("the shared filter applies, from the same menu", async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
     const page = await ctx.newPage();
     panics = watchPanics(page);
     await registerNewUser(page);
     const { bookId } = await seedSpine(page, "Phone Filter Novel");
     await page.goto(`/book/${bookId}`);
     await openTimeline(page);
-    await expect(page.locator("#notes-timeline")).toBeVisible();
-
-    await page.locator(".tl-chip", { hasText: "Corin" }).click();
-    await expect(page.locator(".tl-chip.is-on")).toHaveText("Corin");
-
-    await page.setViewportSize({ width: 390, height: 780 });
-    await expect(page.locator("#notes-timeline-spine")).toBeVisible();
-
-    // Corin is in the siege but not the breach or the parley: only the siege lights.
-    await expect(spineCard(page, "Siege")).toHaveClass(/is-on/);
-    await expect(spineCard(page, "Breach")).not.toHaveClass(/is-on/);
-    await expect(spineCard(page, "Parley")).not.toHaveClass(/is-on/);
-
-    // The #siege tag narrows to the siege alone. The breach does not carry the tag
-    // itself, and (unlike an ancestor of a match, which is kept and muted) a
-    // non-matching *descendant* is simply dropped, so it disappears rather than
-    // showing muted.
-    await page.locator("#timeline-pane .fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).click();
+    await expect(page.locator(".spine-card")).toHaveCount(5);
+    // The #siege tag narrows to the siege alone (and what is placed against it carries no
+    // tag of its own, so it goes too).
+    await page.locator("#tl-filter-button").tap();
+    const menu = page.locator("#tl-filter-menu");
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    await menu.locator(".fchip", { has: page.locator(".lbl", { hasText: /^#siege$/ }) }).tap();
     await expect(page.locator(".spine-card")).toHaveCount(1);
-    await expect(spineCard(page, "Siege")).toBeVisible();
     await expect(spineCard(page, "Siege")).not.toHaveClass(/is-muted/);
-
+    await page.locator("#tl-filter-clear").tap();
+    await expect(page.locator(".spine-card")).toHaveCount(5);
     await ctx.close();
   });
 
@@ -305,7 +260,7 @@ test.describe("phone", () => {
 
     const pane = page.locator("#timeline-pane");
     const overflows = await pane.evaluate((el) => el.scrollHeight > el.clientHeight + 4);
-    expect(overflows, "the spine must actually overflow for this to mean anything").toBe(true);
+    expect(overflows, "the list must actually overflow for this to mean anything").toBe(true);
 
     // ── Drag: scrolls the pane, opens nothing. ──
     const box = await spineCard(page, "Event 03").boundingBox();

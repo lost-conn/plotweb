@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -14,6 +14,7 @@ pub async fn list(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(book_id): Path<String>,
+    Query(q): Query<super::UnreadableQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
         return (
@@ -22,8 +23,9 @@ pub async fn list(
         );
     }
 
-    match list_chapters_inner(&state, &book_id).await {
-        Ok(chapters) => (StatusCode::OK, Json(serde_json::to_value(chapters).unwrap())),
+    let mut unreadable = super::OnUnreadable::param(q.unreadable.as_deref());
+    match list_chapters_inner(&state, &book_id, &mut unreadable).await {
+        Ok(chapters) => (StatusCode::OK, Json(json!(Listed::mark(chapters, &unreadable.marked)))),
         // Not an empty list. A failed read and a book with no chapters are different
         // answers, and collapsing them lets the client seed an authoritative local
         // document from a failure — after which the book really is empty until
@@ -39,10 +41,11 @@ pub async fn list(
 }
 
 /// A book's chapters in order, as `GET /api/books/{id}/chapters` serves them (and the
-/// MCP tools read them).
+/// MCP tools read them). A body that cannot be read is left to `unreadable`: `Err`, or a mark.
 pub(crate) async fn list_chapters_inner(
     state: &AppState,
     book_id: &str,
+    unreadable: &mut super::OnUnreadable,
 ) -> Result<Vec<Chapter>, String> {
     // Cut over: everything comes from the canonical store (phase F, F3) — order and
     // titles from the structure document, bodies, counts and timestamps from each
@@ -60,7 +63,8 @@ pub(crate) async fn list_chapters_inner(
         // not served from a project).
         let names = super::body_names(state, book_id).await?;
         // An unreadable body fails the whole read rather than listing a blank chapter
-        // (phase F, F6): export, beta and MCP read through here too.
+        // (phase F, F6), unless the caller can show which it is: export, beta and MCP read
+        // through here too.
         return structure
             .chapters
             .iter()
@@ -68,7 +72,7 @@ pub(crate) async fn list_chapters_inner(
             .map(|(i, (id, title))| {
                 let git = git.iter().find(|c| &c.id == id).cloned();
                 let doc = chapter_doc(names.as_ref(), id);
-                super::canonical_chapter_from(state, book_id, i, id, title, git, &doc)
+                super::canonical_chapter_from(state, book_id, i, id, title, git, &doc, unreadable)
             })
             .collect();
     }
@@ -121,7 +125,8 @@ async fn project_node(state: &AppState, book_id: &str, id: &str) -> Result<Optio
         return Ok(None);
     };
     let Some(doc) = record.body.clone() else { return Ok(None) };
-    super::canonical_chapter_from(state, book_id, 0, id, &record.title, None, &doc).map(Some)
+    super::canonical_chapter_from(state, book_id, 0, id, &record.title, None, &doc, &mut super::OnUnreadable::refuse())
+        .map(Some)
 }
 
 pub async fn get(
@@ -144,7 +149,7 @@ pub async fn get(
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "this chapter could not be read", "detail": e })),
+            Json(json!({ "error": CHAPTER_UNREADABLE, "detail": e })),
         ),
     }
 }
@@ -179,7 +184,8 @@ pub(crate) async fn get_chapter_inner(
         };
         let names = super::body_names(state, book_id).await?;
         let doc = chapter_doc(names.as_ref(), id);
-        return super::canonical_chapter_from(state, book_id, position, id, title, git, &doc).map(Some);
+        let refuse = &mut super::OnUnreadable::refuse();
+        return super::canonical_chapter_from(state, book_id, position, id, title, git, &doc, refuse).map(Some);
     }
     let Some(git) = state.live_git() else { return Ok(None) };
     let Ok(ch) = git.get_chapter(book_id, chapter_id).await else { return Ok(None) };

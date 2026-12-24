@@ -69,6 +69,17 @@ pub fn in_reveal_zone(x: f64, y: f64, viewport_w: f64) -> bool {
     left || top || right
 }
 
+/// Does a pointer at `(x, y)` reach for the sidebar, where only the sidebar faded?
+///
+/// The left strip, but not its part in the top band: the toolbar and header stayed, and
+/// with the sidebar at zero width they start at the window's edge, so a trip to Bold must
+/// not bring the sidebar back and move the text. `beside`: with several panes the sidebar
+/// keeps its place, so nothing is under the top of the strip but the tools rail. The very
+/// edge always counts, and on a phone every move does.
+pub fn in_sidebar_zone(x: f64, y: f64, viewport_w: f64, beside: bool) -> bool {
+    viewport_w <= MOBILE_MAX_PX || x < RIM_PX || (x <= EDGE_ZONE_PX && (beside || y > TOP_ZONE_PX))
+}
+
 /// Within this of the window's left, top or right edge a pointer can go no further: what
 /// stands for leaving the window where it cannot be left (full screen).
 const RIM_PX: f64 = 2.0;
@@ -126,6 +137,17 @@ mod tests {
         assert!(is_reaching(700.0, 0.0, VW, true, true), "pushed to the window's edge");
         assert!(is_reaching(VW - 1.0, 500.0, VW, true, true));
         assert!(!is_reaching(700.0, 500.0, VW, false, false), "nowhere near");
+    }
+
+    #[test]
+    fn with_the_toolbar_kept_only_a_reach_for_the_sidebar_counts() {
+        assert!(in_sidebar_zone(20.0, 400.0, VW, false), "the left strip");
+        assert!(!in_sidebar_zone(20.0, 80.0, VW, false), "the first buttons of the toolbar");
+        assert!(in_sidebar_zone(0.0, 80.0, VW, false), "the very edge");
+        assert!(in_sidebar_zone(20.0, 20.0, VW, true), "the tools rail, beside panes");
+        assert!(!in_sidebar_zone(700.0, 0.0, VW, false), "the top");
+        assert!(!in_sidebar_zone(VW - 1.0, 500.0, VW, true), "the right");
+        assert!(in_sidebar_zone(187.0, 80.0, 375.0, false), "a phone's tap");
     }
 
     #[test]

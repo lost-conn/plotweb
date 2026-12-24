@@ -8,7 +8,7 @@
 //! project; the view re-renders from `store.binder`, which `local_book` rebuilds after
 //! each one.
 //!
-//! Interactive controls (twist, ⋯, menu) are siblings of the draggable row, never
+//! Interactive controls (twist, ⋯, menu, a row's tools) are siblings of the draggable row, never
 //! inside it: rinch dispatches a click inside a draggable on the drag source (see
 //! `panes/notes.rs`).
 
@@ -25,6 +25,7 @@ use crate::store::AppStore;
 use super::stage::{self, How};
 use super::state::{BookState, PaneState};
 use super::surface::Move;
+use super::tools::{self, activates};
 use super::BookPane;
 
 /// The toast under the binder: what a move or delete did, with its Undo.
@@ -46,6 +47,11 @@ pub(super) enum Undo {
     /// Put `id` back in the trash (it was restored, by Restore or a drag), and take off
     /// the roles the restore gave (still held as given), in one change.
     Delete { id: String, roles: crate::local_project::GivenRoles },
+    /// Give a note, or a scene, the date it had before the timeline gave it another.
+    NoteWhen { id: String, was: Option<plotweb_common::TimeSpan> },
+    SceneWhen { id: String, was: Option<plotweb_common::TimeSpan> },
+    /// Put an event back in the one it was in (or in none).
+    EventParent { id: String, was: Option<String> },
 }
 
 const TOAST_MS: u32 = 8000;
@@ -68,12 +74,21 @@ pub(super) fn toast(state: BookState, text: String, undo: Option<Undo>) {
     });
 }
 
-fn run_undo(state: BookState, undo: Undo) {
+fn run_undo(state: BookState, store: AppStore, undo: Undo) {
     let b = bid(state);
     state.binder_toast.set(None);
     match undo {
         Undo::MoveBack { id, parent, index, roles } => {
             crate::local_project::binder_move_back(&b, &id, &parent, index, &roles);
+        }
+        Undo::NoteWhen { id, was } => {
+            super::panes::note_editor::write_note_time(store, &b, &id, Some(was), None);
+        }
+        Undo::SceneWhen { id, was } => {
+            super::panes::timeline::set_scene_when(state, &id, was);
+        }
+        Undo::EventParent { id, was } => {
+            super::panes::note_editor::write_event_parent(store, &b, &id, was);
         }
         Undo::Restore { id } => {
             crate::local_project::binder_restore(&b, &id);
@@ -413,6 +428,12 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
     let draggable = "true";
     let title_text = if row.title.is_empty() { "Untitled".to_string() } else { row.title.clone() };
     let more_label = format!("More: {title_text}");
+    let previews = row.previews();
+    let named = Signal::new(title_text.clone());
+    let is_root = row.add.is_some();
+    let (add_tip, add_title) = row.add.clone().map(|a| (a.tip, a.title)).unwrap_or_default();
+    let (add_tip, add_title) = (Signal::new(add_tip), Signal::new(add_title));
+    let add_chapter = move || create_and_rename(state, store, &rid.get(), NewNode::Section, &add_title.get());
     rsx! {
         div {
             class: {move || row_class(state, store, &row_sig.get())},
@@ -427,6 +448,10 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     }
                 },
                 {twist}
+            }
+            // Before the row, so that the keyboard on it takes the word count away (`css.rs`).
+            if previews {
+                {tools::preview_button(__scope, &named.get(), move || tools::preview_at(state, store, &rid.get()))}
             }
 
             if state.binder_renaming.get().as_deref() == Some(rid.get().as_str()) {
@@ -498,9 +523,13 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                         span { class: {dot.clone().unwrap_or_default()}, title: {row_tip.clone()}, role: "img", aria-label: {dot_aria.clone()} }
                     }
                     if show_words {
-                        span { class: "bw",
+                        span { class: if previews { "bw under-preview" } else { "bw" },
                             {move || {
                                 let n = binder_model::words_of(&counted, &store.word_counts.get());
+                                // Not known, which is not none.
+                                if n == 0 && crate::unreadable::is(&rid.get()) {
+                                    return "\u{2014}".to_string();
+                                }
                                 super::panes::chapters::abbreviate_word_count(n)
                             }}
                         }
@@ -525,6 +554,16 @@ fn render_row(__scope: &mut RenderScope, state: BookState, store: AppStore, row:
                     "Restore"
                 }
             } else {
+                if is_root {
+                    {tools::readers_button(__scope, state, store, Some((rid.get(), named.get())))}
+                    span {
+                        class: "bact badd", role: "button", tabindex: "0",
+                        title: {add_tip.get()}, aria-label: {add_tip.get()},
+                        onclick: add_chapter,
+                        onkeydown: move |e: &KeyEventData| activates(e) && { add_chapter(); true },
+                        {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
+                    }
+                }
                 span {
                     class: "bmore",
                     title: "More",
@@ -552,11 +591,6 @@ fn toggle_menu(state: BookState, id: &str) {
     });
 }
 
-/// A menu item's key: Enter or Space is its click.
-fn activates(e: &KeyEventData) -> bool {
-    e.key == "Enter" || e.is_space()
-}
-
 /// The ⋯ menu (§1.2, §1.6, §1.7).
 fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row: BinderRow) -> NodeHandle {
     let rid = Signal::new(row.id.clone());
@@ -568,7 +602,12 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
     let numbered = row.numbered;
     let recovered = row.recovered.is_some();
     let opens = row.opens;
+    let previews = row.previews();
     let close = move || state.binder_menu.set(None);
+    let preview = move || {
+        close();
+        tools::preview_at(state, store, &rid.get());
+    };
     let exclude_label = if excluded { "Include" } else { "Exclude" };
     let number_label = if numbered { "Don't number" } else { "Number" };
     let none_class = if role.is_none() { "bmi sub on" } else { "bmi sub" };
@@ -628,6 +667,15 @@ fn render_menu(__scope: &mut RenderScope, state: BookState, store: AppStore, row
                     onclick: move || open_in(How::Beside),
                     onkeydown: move |e: &KeyEventData| activates(e) && { open_in(How::Beside); true },
                     "Open beside"
+                }
+            }
+            // The row's own button, where there is no pointer to hover with.
+            if previews {
+                div {
+                    class: "bmi", role: "menuitem", tabindex: "0",
+                    onclick: preview,
+                    onkeydown: move |e: &KeyEventData| activates(e) && { preview(); true },
+                    "Preview as reader"
                 }
             }
             div {
@@ -849,54 +897,10 @@ fn row_key(row: &BinderRow) -> String {
     format!("{row:?}")
 }
 
-/// What the binder's manuscript section lists: rows, and (P9c, with several manuscripts)
-/// the header of every manuscript after the first, before its rows.
-use binder_model::MsLine as MsItem;
-
-fn ms_item_key(item: &MsItem) -> String {
-    match item {
-        MsItem::Row(row, muted) => format!("{}|{}", row_key(row), muted),
-        MsItem::Header(h) => format!("header|{h:?}"),
-    }
-}
-
 /// The binder is built and lists no manuscript (every one deleted, P9d); a binder not
 /// built yet is not that.
 fn no_manuscript(store: AppStore) -> bool {
     store.binder.with(|b| b.as_ref().is_some_and(|v| v.manuscripts.is_empty()))
-}
-
-/// The first manuscript's header (the one above the section).
-fn first_header(store: AppStore) -> Option<binder_model::MsHeader> {
-    store.binder.with(|b| b.as_ref().and_then(|v| v.headers().into_iter().next()))
-}
-
-/// [`filtered_manuscript`], each manuscript's rows under its own header: the first's under
-/// the section's (above), each later one's after its own, which is shown whether or not
-/// the filter leaves it any rows (so a row never sits under another manuscript's **+**).
-fn filtered_manuscript_with_headers(state: BookState, store: AppStore) -> Vec<MsItem> {
-    let headers = store.binder.with(|b| b.as_ref().map(|v| v.headers()).unwrap_or_default());
-    binder_model::under_headers(&headers, filtered_manuscript(state, store))
-}
-
-fn render_ms_item(__scope: &mut RenderScope, state: BookState, store: AppStore, item: MsItem) -> NodeHandle {
-    match item {
-        MsItem::Row(row, _) => render_row(__scope, state, store, row),
-        MsItem::Header(h) => {
-            let (root, title) = (h.root.clone(), h.new_title.clone());
-            rsx! {
-                div { class: "bsec bsec-ms", data-root: {h.root.clone()},
-                    span { class: "bsec-label", "Manuscript" }
-                    span {
-                        class: "bsec-add",
-                        title: {h.add_title.clone()},
-                        onclick: move || create_and_rename(state, store, &root, NewNode::Section, &title),
-                        {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ── The sidebar ──────────────────────────────────────────────────────────────
@@ -922,27 +926,10 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             div { class: "bsec",
                 span { class: "bsec-label", "Manuscript" }
                 {super::ms_filter::render_toggle(__scope, state, store)}
-                // The first manuscript's +: with one manuscript the header there always
-                // was ("New chapter"); with several, each later one has its own (P9c).
-                // With no manuscript at all (every one deleted, P9d), it makes one.
-                span {
-                    class: "bsec-add",
-                    // (A binder not built yet is not "none": its + stays "New chapter" and
-                    // does nothing, as before P9d.)
-                    title: {move || match first_header(store) {
-                        Some(h) => h.add_title,
-                        None if no_manuscript(store) => "New manuscript".to_string(),
-                        None => "New chapter".to_string(),
-                    }},
-                    onclick: move || {
-                        match first_header(store) {
-                            Some(h) => create_and_rename(state, store, &h.root, NewNode::Section, &h.new_title),
-                            None if no_manuscript(store) => super::manuscripts::open_new(state, store),
-                            None => {}
-                        }
-                    },
-                    {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                }
+                // Several manuscripts share this header; a chapter is added on each one's row.
+                {tools::header_button(__scope, "tool-new-manuscript", "New manuscript", TablerIcon::Plus, move || {
+                    super::manuscripts::open_new(state, store)
+                })}
             }
             // While a filter is on the header says how much of the manuscript shows (§5).
             if super::ms_filter::active(state, store) {
@@ -952,12 +939,12 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             }
             {super::ms_filter::render_bar(__scope, state, store)}
             div { class: "brows", id: "binder-manuscript-rows",
-                for item in filtered_manuscript_with_headers(state, store).into_iter().map(|i| (ms_item_key(&i), matches!(i, MsItem::Row(_, true)), i)) {
+                for item in filtered_manuscript(state, store) {
                     div {
-                        key: item.0.clone(),
+                        key: format!("{item:?}"),
                         class: if item.1 { "is-muted" } else { "" },
                         style: "display: contents;",
-                        {render_ms_item(__scope, state, store, item.2.clone())}
+                        {render_row(__scope, state, store, item.0.clone())}
                     }
                 }
                 if no_manuscript(store) {
@@ -979,12 +966,10 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 ondrop: move || drop_now(state, store),
                 span { class: "bsec-label", "Notes" }
                 span { class: "bsec-count", {move || store.binder.get().map(|v| v.notes_count.to_string()).unwrap_or_default()} }
-                span {
-                    class: "bsec-add",
-                    title: "New note",
-                    onclick: move || create_and_rename(state, store, NOTES_ROOT, NewNode::Note, "Untitled note"),
-                    {render_tabler_icon(__scope, TablerIcon::Plus, TablerIconStyle::Outline)}
-                }
+                {tools::header_button(__scope, "tool-timeline", "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store))}
+                {tools::header_button(__scope, "tool-new-note", "New note", TablerIcon::Plus, move || {
+                    create_and_rename(state, store, NOTES_ROOT, NewNode::Note, "Untitled note")
+                })}
             }
             {super::panes::notes::render_filter_bar(__scope, state, store)}
             div { class: "brows",
@@ -1030,11 +1015,17 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
 }
 
 /// The toast (under the binder, over the page on a phone).
-pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeHandle {
+pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: AppStore) -> NodeHandle {
     rsx! {
         div {
             // Above a phone's switcher, never over it (P10f).
-            class: {move || if super::stage::switcher_shown(state, super::stage::Switcher::Stops) { "binder-toast above-stops" } else { "binder-toast" }},
+            class: {move || match (state.split, super::stage::switcher_shown(state, store, super::stage::Switcher::Stops)) {
+                (false, false) => "binder-toast",
+                (false, true) => "binder-toast above-stops",
+                // The page's own, over the panes: with split panes on it is not in the binder.
+                (true, false) => "binder-toast of-page",
+                (true, true) => "binder-toast of-page above-stops",
+            }},
             role: "status",
             style: {move || if state.binder_toast.get().is_some() { "" } else { "display:none;" }},
             span { class: "binder-toast-text", {move || state.binder_toast.get().map(|t| t.text).unwrap_or_default()} }
@@ -1043,7 +1034,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState) -> NodeH
                 style: {move || if state.binder_toast.get().is_some_and(|t| t.undo.is_some()) { "" } else { "display:none;" }},
                 onclick: move || {
                     if let Some(undo) = state.binder_toast.get().and_then(|t| t.undo) {
-                        run_undo(state, undo);
+                        run_undo(state, store, undo);
                     }
                 },
                 "Undo"

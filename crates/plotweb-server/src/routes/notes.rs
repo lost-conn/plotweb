@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -188,6 +188,7 @@ pub async fn list(
     State(state): State<AppState>,
     AuthSession(user_id): AuthSession,
     Path(book_id): Path<String>,
+    Query(q): Query<super::UnreadableQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &book_id, &user_id).await {
         return (
@@ -196,7 +197,8 @@ pub async fn list(
         );
     }
 
-    match list_notes_checked(&state, &book_id).await {
+    let unreadable = super::OnUnreadable::param(q.unreadable.as_deref());
+    match list_notes_impl(&state, &book_id, unreadable).await {
         Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())),
         Err(e) => {
             eprintln!("[notes] book:{book_id}: {e}");
@@ -212,14 +214,15 @@ pub async fn list(
 /// whose body cannot be read is listed with an empty body rather than failing the list.
 /// Anything that serves bodies uses [`list_notes_checked`].
 pub(crate) async fn list_notes_inner(state: &AppState, book_id: &str) -> NotesResponse {
-    list_notes_impl(state, book_id, false).await.unwrap_or_else(|_| unreachable_notes())
+    let mark = super::OnUnreadable::param(Some("mark"));
+    list_notes_impl(state, book_id, mark).await.unwrap_or_else(|_| unreachable_notes())
 }
 
 /// A book's notes and tree, as `GET /api/books/{id}/notes` serves them. `Err` when a
 /// note's canonical body is unreadable and there is nothing to serve instead — never a
 /// blank body (phase F, F6).
 pub(crate) async fn list_notes_checked(state: &AppState, book_id: &str) -> Result<NotesResponse, String> {
-    list_notes_impl(state, book_id, true).await
+    list_notes_impl(state, book_id, super::OnUnreadable::refuse()).await
 }
 
 fn unreachable_notes() -> NotesResponse {
@@ -230,11 +233,16 @@ fn unreachable_notes() -> NotesResponse {
             children: std::collections::HashMap::new(),
             collapsed: Vec::new(),
         },
+        unreadable: Vec::new(),
     }
 }
 
 /// A git read failure answers an empty list, as the route always has.
-async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Result<NotesResponse, String> {
+async fn list_notes_impl(
+    state: &AppState,
+    book_id: &str,
+    mut unreadable: super::OnUnreadable,
+) -> Result<NotesResponse, String> {
     let book_id = book_id.to_string();
     // A project-backed book: the notes tree, each body read by the name its node gives
     // (phase P, P7a). Everything else as for any cut-over book.
@@ -250,11 +258,9 @@ async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Resul
             let g = git.iter().find(|n| &n.id == id).cloned();
             match project_note(state, &book_id, &tree, id, g) {
                 Ok(n) => notes.push(n),
-                Err(e) if strict => return Err(e),
-                Err(_) => {
-                    let mut n = canonical_note_shell(&book_id, id, &structure);
-                    n.content = String::new();
-                    notes.push(n);
+                Err(e) => {
+                    unreadable.met(id, e)?;
+                    notes.push(canonical_note_shell(&book_id, id, &structure));
                 }
             }
         }
@@ -263,7 +269,7 @@ async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Resul
             children: structure.children.clone().into_iter().collect(),
             collapsed: structure.collapsed.iter().cloned().collect(),
         };
-        return Ok(NotesResponse { notes, tree });
+        return Ok(NotesResponse { notes, tree, unreadable: unreadable.marked.into_iter().collect() });
     }
     // Cut over: notes, tree, bodies and timestamps all from the canonical store
     // (phase F, F3), git consulted only for a value the store lacks.
@@ -277,11 +283,9 @@ async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Resul
             let g = git.iter().find(|n| &n.id == id).cloned();
             match canonical_note(state, &book_id, id, &structure, g) {
                 Ok(n) => notes.push(n),
-                Err(e) if strict => return Err(e),
-                Err(_) => {
-                    let mut n = canonical_note_shell(&book_id, id, &structure);
-                    n.content = String::new();
-                    notes.push(n);
+                Err(e) => {
+                    unreadable.met(id, e)?;
+                    notes.push(canonical_note_shell(&book_id, id, &structure));
                 }
             }
         }
@@ -290,7 +294,7 @@ async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Resul
             children: structure.children.clone().into_iter().collect(),
             collapsed: structure.collapsed.iter().cloned().collect(),
         };
-        return Ok(NotesResponse { notes, tree });
+        return Ok(NotesResponse { notes, tree, unreadable: unreadable.marked.into_iter().collect() });
     }
     // Frozen git (F6) is no copy of the book: without a canonical structure there is
     // nothing current to list.
@@ -308,7 +312,7 @@ async fn list_notes_impl(state: &AppState, book_id: &str, strict: bool) -> Resul
                 children: tree.children,
                 collapsed: tree.collapsed,
             };
-            Ok(NotesResponse { notes, tree })
+            Ok(NotesResponse { notes, tree, unreadable: Vec::new() })
         }
         Err(_) => Ok(unreachable_notes()),
     }
@@ -353,7 +357,7 @@ pub async fn get(
         ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "this note could not be read", "detail": e })),
+            Json(json!({ "error": NOTE_UNREADABLE, "detail": e })),
         ),
     }
 }

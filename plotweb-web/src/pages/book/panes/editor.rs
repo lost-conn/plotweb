@@ -229,11 +229,30 @@ where
         spell_menu.set(None);
     };
 
+    // The experimental two columns: which ones the footer says are shown.
+    let pages: Signal<Option<(i32, i32)>> = Signal::new(None);
+    #[cfg(target_arch = "wasm32")]
+    if rinch_core::untracked(|| store.editor_columns.get()) {
+        // Once the editor is in the page.
+        rinch_core::set_timeout(0, move || super::super::columns::attach(pane, pages));
+        __scope.on_cleanup(move || super::super::columns::detach(pane.id));
+    }
+    let turn = move |by: i32| {
+        let _ = by;
+        #[cfg(target_arch = "wasm32")]
+        super::super::columns::turn(pane.id, by);
+    };
+
     let layout = rsx! {
         div {
             // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
-            // because one is written in.
-            class: {move || if editor_writing.get() && !state.beside() { "editor-layout is-writing" } else { "editor-layout" }},
+            // because one is written in. Nor with the two-column switch on (COLUMNS_CSS), and with
+            // only the sidebar fading nothing here does.
+            class: {move || if editor_writing.get()
+                && !state.beside()
+                && !store.editor_columns.get()
+                && store.chrome_fade.get().fades_toolbar()
+            { "editor-layout is-writing" } else { "editor-layout" }},
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 
@@ -350,12 +369,14 @@ where
             div {
                 style: "display: flex; flex: 1; overflow: hidden; position: relative;",
                 div { class: "editor-scroll",
+                    {super::super::surface::render_no_text(__scope, pane)}
                     // Wrapper keeps the `#editor-main` id the feedback
                     // scroll-to-text feature queries; the model-first
                     // editor renders its text nodes inside it.
                     div {
                         class: "editor-content",
                         id: "editor-main",
+                        style: {move || super::super::surface::text_style(pane.id, "")},
                         data-surface: {pane.id.to_string()},
                         data-mode: "scene",
                         data-doc: {move || super::note_editor::doc_attr(state, pane)},
@@ -428,24 +449,52 @@ where
             div { class: "editor-footer",
                 div {
                     class: "editor-word-count",
-                    {move || format!("{} words", editor_word_count.get())}
+                    {move || if crate::local_store::no_text(pane.id) {
+                        String::new()
+                    } else {
+                        let n = editor_word_count.get();
+                        format!("{n} {}", crate::binder_model::word_noun(n))
+                    }}
+                }
+                {super::word_goal::footer(__scope, store, pane)}
+                if pages.get().is_some() {
+                    div { class: "columns-pager",
+                        button {
+                            title: "Earlier columns",
+                            aria-label: "Earlier columns",
+                            disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
+                            onclick: move || turn(-1),
+                            "\u{2039}"
+                        }
+                        span {
+                            {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
+                        }
+                        button {
+                            title: "Later columns",
+                            aria-label: "Later columns",
+                            disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
+                            onclick: move || turn(1),
+                            "\u{203a}"
+                        }
+                    }
                 }
                 div {
                     class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
                     {move || match super::super::surface::shown_status(pane.id, save_status) {
                         "opening" => super::super::surface::OPENING.to_string(),
+                        "not-stored" => super::super::surface::NOT_STORED.to_string(),
                         "saving" => "Saving...".to_string(),
                         // "Saved" has to mean the same thing everywhere. For a
                         // cut-over book sync is how an edit reaches the server,
-                        // so with sync off this save reached this device and
-                        // nothing else — say so.
+                        // so with sync off, or while the server does not take it,
+                        // this save reached this device and nothing else — say so.
                         "saved" if saved_here_only() => {
                             "Saved on this device".to_string()
                         }
                         "saved" => "Saved".to_string(),
                         "error" => "Save failed — retry".to_string(),
                         // Sync is stalled: rinch cannot project this document onto
-                        // the CRDT (a blockquote, a table), and in a cut-over book
+                        // the CRDT (a task list), and in a cut-over book
                         // sync is the only thing that carries the body. Saying
                         // "Saved" here is the lie — the text is in this tab and
                         // nowhere else until the content comes out. See
@@ -453,6 +502,7 @@ where
                         "unsupported" => "Unsaved — unsupported content".to_string(),
                         "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                         "not-read" => super::super::surface::NOT_READ.to_string(),
+                        "unreadable" => crate::unreadable::STATUS.to_string(),
                         _ => "Unsaved".to_string(),
                     }}
                 }

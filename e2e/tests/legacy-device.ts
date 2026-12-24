@@ -132,3 +132,13 @@ export async function secondManuscript(
 ) {
   await edit(page, bookId, `project:${bookId}`, ["manuscript", ms.id, ms.title, scene.id, scene.title, povNoteId]);
 }
+
+/**
+ * A long outline at the end of the book's manuscript: three parts of three chapters of four
+ * scenes ("Dawn boat 1" … "Nobody on the slip 36"), with synopses, POVs and statuses. As
+ * [`secondManuscript`], left unsent for the client to push.
+ */
+export async function longOutline(page: Page, bookId: string, povNoteId: string) {
+  const salt = Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0");
+  await edit(page, bookId, `project:${bookId}`, ["outline", salt, povNoteId]);
+}

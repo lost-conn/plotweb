@@ -20,6 +20,20 @@ const DASHBOARD_CSS: &str = r#"
     flex-shrink: 0;
 }
 
+.dash-report {
+    position: relative;
+}
+
+.dash-report-dot {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    width: 7px;
+    height: 7px;
+    border-radius: var(--pw-radius-full);
+    background: var(--rinch-color-teal-6);
+}
+
 .dash-topbar-right {
     display: flex;
     align-items: center;
@@ -224,7 +238,7 @@ fn format_word_count(count: u64) -> String {
 fn format_book_stats(word_count: Option<u64>, chapter_count: Option<i64>) -> String {
     let words = word_count.map(format_word_count).unwrap_or_else(|| "0".to_string());
     let chapters = chapter_count.unwrap_or(0);
-    format!("{words} words · {chapters} chapter{}", if chapters == 1 { "" } else { "s" })
+    format!("{words} {} · {chapters} chapter{}", crate::binder_model::word_noun(word_count.unwrap_or(0)), if chapters == 1 { "" } else { "s" })
 }
 
 /// "2 manuscripts · 8 notes" — a project card's footer (phase P, P6). The notes half
@@ -268,7 +282,7 @@ fn card_details(__scope: &mut RenderScope, book: &Book) -> NodeHandle {
 /// bar's width as a percentage of the longest manuscript's (at least a sliver for a
 /// non-empty one, so a short story beside a novel still shows).
 fn manuscript_row(m: &ManuscriptSummary, longest: u64) -> (String, String, u32) {
-    let words = format!("{} words", format_word_count(m.word_count));
+    let words = format!("{} {}", format_word_count(m.word_count), crate::binder_model::word_noun(m.word_count));
     let pct = if longest == 0 || m.word_count == 0 {
         0
     } else {
@@ -446,6 +460,10 @@ pub fn dashboard_page() -> NodeHandle {
         });
     });
 
+    // Whether something waits on the Send feedback page: a reply, or (for an inbox
+    // account) new reports.
+    let reports = crate::pages::reports::summary();
+
     let logout = move || crate::logout::sign_out(store);
 
     let toggle_dark = move || {
@@ -560,6 +578,18 @@ pub fn dashboard_page() -> NodeHandle {
                     ActionIcon {
                         variant: "subtle",
                         size: "sm",
+                        class: "dash-report",
+                        title: {move || crate::pages::reports::entry_label(&reports.get())},
+                        aria_label: {move || crate::pages::reports::entry_label(&reports.get())},
+                        onclick: move || router::navigate(Route::Reports),
+                        {render_tabler_icon(__scope, TablerIcon::MessageReport, TablerIconStyle::Outline)}
+                        if crate::pages::reports::is_marked(&reports.get()) {
+                            span { class: "dash-report-dot" }
+                        }
+                    }
+                    ActionIcon {
+                        variant: "subtle",
+                        size: "sm",
                         class: "dash-settings",
                         onclick: move || router::navigate(Route::Settings),
                         {render_tabler_icon(__scope, TablerIcon::Settings, TablerIconStyle::Outline)}
@@ -568,6 +598,8 @@ pub fn dashboard_page() -> NodeHandle {
                         variant: "subtle",
                         size: "sm",
                         class: "dash-logout",
+                        title: "Sign out",
+                        aria_label: "Sign out",
                         onclick: logout,
                         {render_tabler_icon(__scope, TablerIcon::Logout, TablerIconStyle::Outline)}
                     }
@@ -716,7 +748,7 @@ pub fn dashboard_page() -> NodeHandle {
                     {|| {
                         delete_target.get()
                             .and_then(|(_, _, wc)| wc)
-                            .map(|w| format!("{} words.", format_word_count(w)))
+                            .map(|w| format!("{} {}.", format_word_count(w), crate::binder_model::word_noun(w)))
                             .unwrap_or_default()
                     }}
                 }

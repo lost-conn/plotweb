@@ -4,6 +4,7 @@ pub mod forgot_password;
 pub mod reset_password;
 pub mod dashboard;
 pub mod settings;
+pub mod reports;
 pub mod book;
 pub mod editor_utils;
 pub mod quote_match;

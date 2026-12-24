@@ -153,3 +153,85 @@ async fn full_feedback_roundtrip() {
         .await;
     assert_eq!(res.status, StatusCode::OK);
 }
+
+// ── Updating a link is a patch ──────────────────────────────────────────────
+
+/// An author with a link that has everything a save could lose: a username, a chapter
+/// limit and a pinned copy. Returns (book, link id).
+async fn setup_full_link(app: &mut TestApp) -> (String, String) {
+    app.register("author", "password123").await;
+    let book = app.create_book("Shared Novel").await;
+    app.create_chapter(&book, "Chapter One").await;
+    let link = app
+        .post(
+            &format!("/api/books/{book}/beta-links"),
+            &json!({ "reader_name": "Reader", "username": "author",
+                     "max_chapter_index": 0, "pinned_commit": "HEAD" }),
+        )
+        .await;
+    assert_eq!(link.status, StatusCode::CREATED, "{}", link.json);
+    let id = link.json["id"].as_str().unwrap().to_string();
+    (book, id)
+}
+
+async fn update(app: &mut TestApp, book: &str, id: &str, body: serde_json::Value) -> serde_json::Value {
+    let r = app.put(&format!("/api/books/{book}/beta-links/{id}"), &body).await;
+    assert_eq!(r.status, StatusCode::OK, "{body}: {}", r.json);
+    let links = app.get(&format!("/api/books/{book}/beta-links")).await;
+    links.json[0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updating_other_fields_keeps_what_the_request_does_not_mention() {
+    let mut app = TestApp::new().await;
+    let (book, id) = setup_full_link(&mut app).await;
+
+    for body in [json!({ "reader_name": "Renamed" }), json!({ "active": false }), json!({ "active": true })] {
+        let link = update(&mut app, &book, &id, body.clone()).await;
+        assert_eq!(link["username"], "author", "{body}");
+        assert_eq!(link["max_chapter_index"], 0, "{body}");
+        assert!(link["pinned_commit"].is_string(), "{body}: {link}");
+    }
+}
+
+/// Clients installed before this fix send every field, `null` for what did not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_clients_nulls_keep_the_username_and_the_pin() {
+    let mut app = TestApp::new().await;
+    let (book, id) = setup_full_link(&mut app).await;
+
+    // Its pause and resume.
+    for active in [false, true] {
+        let body = json!({ "reader_name": null, "max_chapter_index": null, "active": active,
+                           "pinned_commit": null, "username": null });
+        let link = update(&mut app, &book, &id, body).await;
+        assert_eq!(link["active"], active);
+        assert_eq!(link["username"], "author");
+        assert_eq!(link["max_chapter_index"], 0);
+        assert!(link["pinned_commit"].is_string(), "{link}");
+    }
+
+    // Its dialog save, which always says the limit (null: all chapters).
+    let body = json!({ "reader_name": "Renamed", "max_chapter_index": null, "active": null,
+                       "pinned_commit": null, "username": null });
+    let link = update(&mut app, &book, &id, body).await;
+    assert_eq!(link["reader_name"], "Renamed");
+    assert!(link["max_chapter_index"].is_null(), "{link}");
+    assert_eq!(link["username"], "author");
+    assert!(link["pinned_commit"].is_string(), "{link}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_clear_still_clears() {
+    let mut app = TestApp::new().await;
+    let (book, id) = setup_full_link(&mut app).await;
+
+    // What the dialog sends now: only what it means.
+    let body = json!({ "reader_name": "Reader", "max_chapter_index": null,
+                       "pinned_commit": null, "username": null });
+    let link = update(&mut app, &book, &id, body).await;
+    assert!(link["username"].is_null(), "{link}");
+    assert!(link["user_id"].is_null(), "{link}");
+    assert!(link["max_chapter_index"].is_null(), "{link}");
+    assert!(link["pinned_commit"].is_null(), "{link}");
+}

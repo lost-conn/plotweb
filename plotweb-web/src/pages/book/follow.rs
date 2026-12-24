@@ -217,11 +217,11 @@ fn badge(state: BookState, store: AppStore, pane: PaneState) -> Option<Badge> {
                 };
                 Some(Badge { text: format!("{what} is open in the {place}"), to: Some(other), add: None })
             }
-            // Its tick is behind "excluded & cut", which is the author's to turn on.
+            // Its tick is with the excluded and cut scenes, which is the author's to turn on.
             _ if follow == Follow::When
                 && source(state).is_some_and(|(_, id)| !super::scene_nav::tick_shown(state, store, &id)) =>
             {
-                plain(format!("{scene} is hidden: \u{201c}excluded & cut\u{201d} is off"))
+                plain(format!("{scene} is hidden: excluded and cut scenes are not shown"))
             }
             _ => plain(format!("Following {field} of {scene}")),
         },

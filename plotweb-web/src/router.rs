@@ -6,6 +6,13 @@
 use crate::store::{AppStore, Route};
 use rinch_core::use_store;
 
+/// The page's path and query, as [`Route::from_path`] reads them.
+#[cfg(target_arch = "wasm32")]
+pub fn address(window: &web_sys::Window) -> Option<String> {
+    let location = window.location();
+    Some(location.pathname().ok()? + &location.search().unwrap_or_default())
+}
+
 /// Push the route's path onto the browser History (web URL sync). No-op on native.
 #[cfg(target_arch = "wasm32")]
 pub fn push_state(route: &Route) {

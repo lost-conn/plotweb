@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use plotweb_common::tree::{self, FlowSection, Opening, TextEdges};
 use plotweb_export::{ExportChapter, ExportFormat, ExportInput, export};
 use serde::Deserialize;
@@ -11,6 +11,9 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::auth::AuthSession;
+use crate::beta_frozen;
+use crate::manuscript::{PageRules, Part};
+use crate::routes::beta::{manuscript_of, open_link};
 use crate::routes::verify_book_ownership;
 
 #[derive(Deserialize)]
@@ -106,7 +109,7 @@ pub async fn export_book(
             eprintln!("export: failed to read the manuscript: {}", e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "failed to load chapters" })),
+                Json(json!({ "error": "a chapter of this book could not be read" })),
             )
                 .into_response();
         }
@@ -126,7 +129,7 @@ pub async fn export_book(
         })
         .filter(|set: &HashSet<String>| !set.is_empty());
 
-    let parts: Vec<crate::manuscript::Part> = all
+    let parts: Vec<Part> = all
         .into_iter()
         .filter(|part| {
             selected.as_ref().is_none_or(|set| {
@@ -134,19 +137,88 @@ pub async fn export_book(
             })
         })
         .collect();
-    let chapters = compose_export(parts, rules);
-
-    if chapters.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "no chapters to export" })),
-        )
-            .into_response();
-    }
-
+    let printed = parts.into_iter().map(Printed::from).collect();
     // Any manuscript but the primary goes out under its own title (§2.3), and so does
     // its file.
     let title = own.map_or(title, |(own, _)| own);
+    download(title, description, printed, rules, format, ()).await
+}
+
+#[derive(Deserialize)]
+pub struct DownloadParams {
+    /// `epub`, or `pdf`, which the exporters cannot write yet (501).
+    format: String,
+}
+
+/// GET /api/beta/{token}/download?format=epub
+///
+/// A beta reader's own copy, where the author allows it on the link: exactly the
+/// sections the link lets them read (its manuscript, its chapter limit, its frozen copy
+/// when pinned), made as the author's export makes them.
+pub async fn reader_download(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(params): Query<DownloadParams>,
+) -> Response {
+    let link = match open_link(&state, &token).await {
+        Ok(link) => link,
+        Err(answer) => return answer.into_response(),
+    };
+    let link_id = link.string("uuid").unwrap_or_default();
+    if !crate::beta_downloads::allowed(&state.db, &link_id).await {
+        return refused(StatusCode::FORBIDDEN, "the author has not allowed downloads on this link");
+    }
+    let format = match ExportFormat::parse(params.format.trim()) {
+        Some(f @ (ExportFormat::Epub | ExportFormat::Pdf)) => f,
+        _ => return refused(StatusCode::BAD_REQUEST, "unsupported download format"),
+    };
+    let Some(held) = state.downloads.start(&link_id) else {
+        return refused(StatusCode::TOO_MANY_REQUESTS, "too many downloads at once; try again in a minute");
+    };
+
+    let book_id = link.string("book_id").unwrap_or_default();
+    let manuscript_id = manuscript_of(&link);
+    let read = beta_frozen::reader_book(
+        &state,
+        &book_id,
+        &link_id,
+        link.string("pinned_commit").as_deref(),
+        beta_frozen::link_manuscript(&manuscript_id),
+    )
+    .await;
+    let book = match read {
+        Ok(Some(book)) => book,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "book not found"),
+        Err(e) => {
+            eprintln!("[beta] book:{book_id}: {e}");
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "a chapter of this book could not be read");
+        }
+    };
+    let (sections, rules) = book.printed(link.i64("max_chapter_index"));
+    let mut reply = download(book.title, book.description, sections, rules, format, held).await;
+    // The author can turn this off, or change the text, at any moment.
+    reply.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    reply
+}
+
+fn refused(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+/// `sections` made into a file and answered as a download named after `title`. `held` is
+/// dropped once the file is made, also when whoever asked has hung up.
+async fn download(
+    title: String,
+    description: String,
+    sections: Vec<Printed>,
+    rules: PageRules,
+    format: ExportFormat,
+    held: impl Send + 'static,
+) -> Response {
+    let chapters = compose_export(sections, rules);
+    if chapters.is_empty() {
+        return refused(StatusCode::BAD_REQUEST, "no chapters to export");
+    }
     let filename = format!("{}.{}", slugify(&title), format.extension());
     let input = ExportInput {
         title,
@@ -155,22 +227,23 @@ pub async fn export_book(
     };
 
     // Rendering is CPU-bound; keep it off the async reactor.
-    let bytes = match tokio::task::spawn_blocking(move || export(&input, format)).await {
+    let made = tokio::task::spawn_blocking(move || {
+        let made = export(&input, format);
+        drop(held);
+        made
+    });
+    let bytes = match made.await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
             let code = match e {
                 plotweb_export::ExportError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
                 plotweb_export::ExportError::Render(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            return (code, Json(json!({ "error": e.to_string() }))).into_response();
+            return refused(code, &e.to_string());
         }
         Err(e) => {
             eprintln!("export: render task failed: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "export failed" })),
-            )
-                .into_response();
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "export failed");
         }
     };
 
@@ -188,28 +261,47 @@ pub async fn export_book(
         .into_response()
 }
 
+/// A section to print: the author's from the manuscript walk, a reader's from the book
+/// their link shows ([`beta_frozen::ReaderBook::printed`]).
+pub struct Printed {
+    pub flow: FlowSection,
+    /// The level its heading is printed at (0: none).
+    pub level: usize,
+    pub title: String,
+    /// `None` for a section with no text of its own.
+    pub content: Option<String>,
+}
+
+impl From<Part> for Printed {
+    fn from(part: Part) -> Printed {
+        Printed {
+            flow: part.flow(),
+            level: part.heading,
+            title: part.chapter.title,
+            content: part.has_body.then_some(part.chapter.content),
+        }
+    }
+}
+
 /// The sections as the exporters print them, each told how it opens.
-fn compose_export(
-    parts: Vec<crate::manuscript::Part>,
-    rules: crate::manuscript::PageRules,
-) -> Vec<ExportChapter> {
-    let flows: Vec<FlowSection> = parts.iter().map(|p| p.flow()).collect();
-    let mut openings: Vec<(Opening, usize, bool)> = Vec::with_capacity(parts.len());
+fn compose_export(sections: Vec<Printed>, rules: PageRules) -> Vec<ExportChapter> {
+    let flows: Vec<FlowSection> = sections.iter().map(|s| s.flow.clone()).collect();
+    let mut openings: Vec<(Opening, usize, bool)> = Vec::with_capacity(sections.len());
     for page in tree::compose(&flows, rules.page_level) {
-        let on_page = &parts[page.sections.clone()];
+        let on_page = &sections[page.sections.clone()];
         let between = tree::openings(
-            on_page.iter().map(|p| (p.chapter.title.as_str(), TextEdges::of(&p.chapter.content))),
+            on_page.iter().map(|s| (s.title.as_str(), TextEdges::of(s.content.as_deref().unwrap_or_default()))),
             rules.show_titles,
         );
         openings.extend(between.into_iter().enumerate().map(|(i, o)| (o, page.depth, i == 0)));
     }
-    parts
+    sections
         .into_iter()
         .zip(openings)
-        .map(|(part, (opening, depth, starts_page))| ExportChapter {
-            title: part.chapter.title,
-            content: part.has_body.then_some(part.chapter.content),
-            level: part.heading.min(u8::MAX as usize) as u8,
+        .map(|(section, (opening, depth, starts_page))| ExportChapter {
+            title: section.title,
+            content: section.content,
+            level: section.level.min(u8::MAX as usize) as u8,
             opening: match (starts_page, opening) {
                 (true, _) => plotweb_export::Opening::Page { depth },
                 (false, Opening::Title) => plotweb_export::Opening::Title,

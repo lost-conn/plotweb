@@ -1,4 +1,4 @@
-//! Account settings (`/settings`). Three sections: **Desktop app** (download links
+//! Account settings (`/settings`). Its main sections: **Desktop app** (download links
 //! for the native builds on the web; on the desktop app, which version this is and
 //! where newer ones are), **Devices** — every device that has synced with the
 //! account and the PlotWeb version it last used (phase P, P0) — and **Agent access**:
@@ -22,7 +22,7 @@ use crate::components::dialog::{DIALOG_CSS, Dialog};
 use crate::router;
 use crate::store::{AppStore, Route};
 
-const SETTINGS_CSS: &str = r#"
+pub(crate) const SETTINGS_CSS: &str = r#"
 .settings-page {
     height: 100%;
     display: flex;
@@ -323,7 +323,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// `"2026-09-23 14:05:00"` → `"23 Sep 2026"`; anything unparseable is shown as-is.
-fn format_date(ts: &str) -> String {
+pub(crate) fn format_date(ts: &str) -> String {
     let date = ts.split(' ').next().unwrap_or(ts);
     let mut parts = date.split('-');
     let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
@@ -395,7 +395,7 @@ fn token_rows(tokens: &[ApiTokenInfo], books: &[Book]) -> Vec<TokenRow> {
 // ── Desktop app downloads ───────────────────────────────────────────────────
 
 /// Where the desktop builds are published (`.github/workflows/desktop-release.yml`).
-const RELEASES_URL: &str = "https://github.com/lost-conn/plotweb/releases";
+pub(crate) const RELEASES_URL: &str = "https://github.com/lost-conn/plotweb/releases";
 
 /// A platform there is a desktop build for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,21 +492,53 @@ fn desktop_app_section(__scope: &mut RenderScope) -> NodeHandle {
     }
 }
 
-/// The desktop app's counterpart of the download section: which version this is and
-/// where newer ones are published. The desktop shell cannot open links, so the address
-/// is shown to be selected and copied.
+/// The desktop app's counterpart of the download section: which version this is, whether
+/// a newer one is on its way (`crate::update`), and where they are published. The desktop
+/// shell cannot open links, so the address is shown to be selected and copied.
 fn this_app_section(__scope: &mut RenderScope) -> NodeHandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::update;
+    /// The browser has no updater, and never draws this section.
+    #[cfg(target_arch = "wasm32")]
+    mod update {
+        pub fn available() -> bool { false }
+        pub fn enabled() -> bool { false }
+        pub fn set_enabled(_: bool) {}
+        pub fn message() -> Option<String> { None }
+    }
+    let automatic = Signal::new(update::enabled());
+    let how = if update::available() {
+        "New versions are published on GitHub:"
+    } else {
+        "New versions are published on GitHub: download the one for this computer and use it in place of this one. Your projects stay on this computer and sync again once you sign in."
+    };
     rsx! {
-        div { class: "settings-section",
+        div { class: "settings-section", id: "this-app",
             h2 { class: "settings-h", "Desktop app" }
             p { class: "settings-lede",
                 {format!(
-                    "This is PlotWeb {} (document schema {}). New versions are published on GitHub: download the one for this computer and use it in place of this one. Your projects stay on this computer and sync again once you sign in.",
+                    "This is PlotWeb {} (document schema {}). {how}",
                     crate::client_id::VERSION,
                     crate::client_id::schema(),
                 )}
             }
             div { class: "device-url", {format!("{RELEASES_URL}/latest")} }
+            if update::available() {
+                div { class: "settings-lede", id: "update-status",
+                    {|| { automatic.get(); update::message().unwrap_or_default() }}
+                }
+                Space { h: "sm" }
+                Switch {
+                    label: "Automatic updates",
+                    description: "Download new versions in the background and use them the next time PlotWeb starts.",
+                    checked_fn: move || automatic.get(),
+                    onchange: move || {
+                        let next = !automatic.get();
+                        update::set_enabled(next);
+                        automatic.set(next);
+                    },
+                }
+            }
         }
     }
 }
@@ -523,7 +555,7 @@ struct DeviceRow {
     needs_update: bool,
 }
 
-fn platform_name(platform: &str) -> &'static str {
+pub(crate) fn platform_name(platform: &str) -> &'static str {
     match platform {
         "web" => "Web browser",
         "linux" => "Linux app",
@@ -686,7 +718,7 @@ pub fn settings_page() -> NodeHandle {
 
     let copy = move || {
         if let Some(raw) = revealed.get() {
-            copy_state.set(Some(crate::platform::copy_text(&raw)));
+            crate::platform::copy_text(&raw, move |ok| copy_state.set(Some(ok)));
         }
     };
 
@@ -753,6 +785,20 @@ pub fn settings_page() -> NodeHandle {
                                 store.split_panes.set(next);
                                 crate::panes_settings::persist(next);
                             },
+                        }
+                        // The browser's columns; the desktop has none to lay text out in.
+                        if crate::platform::is_web() {
+                            Space { h: "sm" }
+                            Switch {
+                                label: "Two columns in the editor (experimental)",
+                                description: "Lay a scene out like an open book when its pane is wide enough: two columns side by side, turned instead of scrolled.",
+                                checked_fn: move || store.editor_columns.get(),
+                                onchange: move || {
+                                    let next = !store.editor_columns.get();
+                                    store.editor_columns.set(next);
+                                    crate::editor_columns_settings::persist(next);
+                                },
+                            }
                         }
                     }
 
@@ -953,6 +999,31 @@ pub fn settings_page() -> NodeHandle {
                             }
                         }
                     }
+                    }
+
+                    div { class: "settings-section", id: "settings-reports",
+                        h2 { class: "settings-h", "Send feedback" }
+                        p { class: "settings-lede",
+                            "Tell the people who run PlotWeb about a problem or an idea, and read their replies."
+                        }
+                        Space { h: "sm" }
+                        {crate::pages::reports::entry_buttons(__scope, true)}
+                    }
+
+                    div { class: "settings-section", id: "settings-sign-out",
+                        h2 { class: "settings-h", "Sign out" }
+                        p { class: "settings-lede",
+                            {move || match store.current_user.get() {
+                                Some(user) => format!("You are signed in as {}.", user.username),
+                                None => String::new(),
+                            }}
+                        }
+                        Space { h: "sm" }
+                        Button {
+                            variant: "default",
+                            onclick: move || crate::logout::sign_out(store),
+                            "Sign out"
+                        }
                     }
                 }
             }

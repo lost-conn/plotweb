@@ -52,13 +52,7 @@ async function typeInNote(page: Page, text: string) {
   const surface = page.locator(NOTE_EDITOR);
   await surface.waitFor({ state: "visible", timeout: 15_000 });
   await surface.click();
-  // A small per-key delay, because zero-delay typing loses keystrokes outright: the
-  // editor would still be short several characters after waiting ten seconds, which is
-  // a drop rather than a lag. That is rinch's input path, not the flush under test —
-  // the same family as the documented `editor-mobile-typing` races. Typing at a human
-  // pace sidesteps it and costs nothing here: the 800ms debounce restarts on every
-  // keystroke, so a slower run leaves the pending-write window exactly as open.
-  await page.keyboard.type(text, { delay: 10 });
+  await page.keyboard.type(text);
   await expect(surface).toContainText(text);
 }
 
@@ -220,7 +214,7 @@ test("a tools-strip pane saves the note it is leaving", async ({ page }) => {
   const text = "Note text that must survive a detour through Typography.";
   const { bookId, writes } = await typeIntoFreshNote(page, "Typography Exit", text);
 
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
 
   await expectExitSaved(page, bookId, writes, "The siege", text);
 });
@@ -243,7 +237,7 @@ test("a note merely opened and left is never written", async ({ page }) => {
 
   await openNote(page, "Vess");
   await page.waitForTimeout(1500);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
+  await page.locator("#tool-typography").click();
   await page.waitForTimeout(1500);
 
   expect(writes, `no note should be written when nothing was edited: ${writes}`).toEqual([]);

@@ -5,7 +5,7 @@ import { asReader, contents, openContents } from "./reader-helpers";
 
 /**
  * Phase P, P9d: making and deleting manuscripts (`docs/phase-p9-manuscripts.md` §3.1,
- * §3.2, Q1, Q9). New manuscript from the tools strip (its stack set in the dialog, every
+ * §3.2, Q1, Q9). New manuscript from the + beside Manuscript (its stack set in the dialog, every
  * other setting copied), written in on two devices; deleted while a beta link reads it
  * (the reader is told, plainly), restored (the link reads again); a file imported as a
  * new manuscript and into an existing one; the dialog is a bottom sheet on a phone.
@@ -28,14 +28,14 @@ async function sections(page: Page, bookId: string, ms: string): Promise<Array<{
 
 const view = (page: Page) => page.locator("#manuscript-view");
 const header = (page: Page) => view(page).locator(".chapters-pane-header").first();
-const tool = (page: Page, tip: string) => page.locator(`.ws-tools .tool[data-tip="${tip}"]`);
+const newManuscriptButton = (page: Page) => page.locator("#tool-new-manuscript");
 const visibleSheet = (page: Page) => page.locator(".pw-sheet-body:visible");
 
-/** Make a manuscript through the tools strip's New manuscript. */
+/** Make a manuscript with the + beside Manuscript. */
 async function newManuscript(page: Page, title: string, stack?: string) {
   await chrome(page);
   await openSheet(page);
-  await tool(page, "New manuscript").click();
+  await newManuscriptButton(page).click();
   const sheet = visibleSheet(page);
   await expect(sheet.locator("#new-manuscript")).toBeVisible();
   await sheet.locator("input[placeholder='A title']").fill(title);
@@ -79,7 +79,7 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
 
   // New manuscript: its stack set in the dialog (it starts with The Salt Road's).
   await chrome(page);
-  await tool(page, "New manuscript").click();
+  await newManuscriptButton(page).click();
   await expect(visibleSheet(page).locator("input[placeholder='Chapter › Scene']")).toHaveValue("Chapter");
   await expect(visibleSheet(page)).toContainText("copied from The Salt Road");
   await visibleSheet(page).getByRole("button", { name: "Make manuscript" }).click();
@@ -89,16 +89,17 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await visibleSheet(page).getByRole("button", { name: "Make manuscript" }).click();
   await expect(visibleSheet(page)).toHaveCount(0);
 
-  // It is the open one, its view in front, and the binder has a header for each.
+  // It is the open one, its view in front, and the binder has a row for each under one header.
   await expect(header(page)).toContainText("Tidewater");
   await expect(page.locator("#level-stack")).toHaveText("Chapter › Scene");
-  await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(2);
+  await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
   await expect(row(page, "Tidewater")).toHaveClass(/\bsel\b/);
+  await expect(page.locator("#binder .badd")).toHaveCount(2);
   await expect.poll(async () => (await manuscripts(page, bookId)).map((m) => m.title), { timeout: 30_000 }).toEqual(["The Salt Road", "Tidewater"]);
   const tide = (await manuscripts(page, bookId)).find((m) => m.title === "Tidewater")!.id;
 
   // A chapter in it, written on this device...
-  await page.locator("#binder-manuscript-rows .bsec-ms .bsec-add").click();
+  await row(page, "Tidewater").locator(".badd").click();
   await typeTitle(page, "Low water");
   await row(page, "Low water").locator(".brow").click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Low water");
@@ -121,9 +122,9 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   // A beta link reading Tidewater.
   await chrome(page);
   await row(page, "Tidewater").locator(".brow").click();
-  await tool(page, "Beta readers").click();
+  await row(page, "Tidewater").locator(".breaders").click();
   await expect(page.locator("#beta-links-for")).toHaveText("A new link reads Tidewater.");
-  const token = await createBetaLink(page, bookId, "Wren");
+  const token = await createBetaLink(page, bookId, "Wren", "Tidewater");
   const { context, reader } = await asReader(browser, token);
   await openContents(reader);
   expect((await contents(reader)).join(" | ")).toContain("Low water");
@@ -139,7 +140,7 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await page.getByRole("button", { name: "Delete manuscript", exact: true }).click();
   await expect(confirm).toBeHidden();
   await expect(page.locator(".binder-toast")).toContainText("Tidewater moved to the trash.");
-  await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
+  await expect(page.locator("#binder .badd")).toHaveCount(1);
   // The pane showing Beta readers keeps it (split panes, on by default since P10f), and
   // the manuscript's view is The Salt Road's.
   await expect(page.locator(".pane .chapters-pane-header", { hasText: "Beta Readers" })).toHaveCount(1);
@@ -165,7 +166,7 @@ test("make Tidewater, write in it on two devices, delete it under a beta reader,
   await expect(page.locator("#history-trashed")).toContainText("Tidewater is in the trash.");
   await chrome(page);
   await row(page, "Tidewater").locator(".brestore", { hasText: "Restore" }).click();
-  await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(2);
+  await expect(page.locator("#binder .badd")).toHaveCount(2);
   await expect.poll(async () => (await manuscripts(page, bookId)).length, { timeout: 30_000 }).toBe(2);
   await expect(page.locator("#history-trashed")).toHaveCount(0);
 
@@ -248,11 +249,11 @@ for (const width of [390, 360]) {
   test.describe(`phone ${width}`, () => {
     test.use({ viewport: { width, height: 800 }, hasTouch: true, isMobile: true });
 
-    test(`New manuscript is a bottom sheet, and each manuscript has its header (${width})`, async ({ page }) => {
+    test(`New manuscript is a bottom sheet, and each manuscript's row its + (${width})`, async ({ page }) => {
       test.setTimeout(180_000);
       const { bookId } = await saltRoad(page);
       await openSheet(page);
-      await tool(page, "New manuscript").click();
+      await newManuscriptButton(page).click();
       // The binder's sheet gives way to the dialog's, which sits on the bottom edge.
       await expect(page.locator(".book-sidebar")).not.toHaveClass(/\bopen\b/);
       const drawer = page.locator(".pw-sheet .rinch-drawer:visible");
@@ -269,10 +270,12 @@ for (const width of [390, 360]) {
       await expect(header(page)).toContainText("Tidewater");
       await expect.poll(async () => (await manuscripts(page, bookId)).length, { timeout: 30_000 }).toBe(2);
 
-      // Both headers, each with its + inside the screen.
+      // Both manuscripts' rows, each with its + inside the screen.
       await openSheet(page);
-      await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(2);
-      for (const add of await page.locator("#binder .bsec-add[title^='New chapter in']").all()) {
+      await expect(page.locator("#binder .bsec-label", { hasText: "Manuscript" })).toHaveCount(1);
+      const adds = page.locator("#binder .badd[title^='New chapter in']");
+      await expect(adds).toHaveCount(2);
+      for (const add of await adds.all()) {
         const b = await add.boundingBox();
         expect(b).not.toBeNull();
         expect(b!.x + b!.width).toBeLessThanOrEqual(width);

@@ -509,8 +509,8 @@ pub const EDITOR_CSS: &str = r#"
     flex-shrink: 0;
 }
 
-/* Wrapper around each alignment ActionIcon — it exists to carry `data-align`
-   and `title`, which the component itself has no prop for. Purely a pass-through
+/* Wrapper around each alignment button — it exists to carry `data-align`, what
+   tells the four apart from outside. Purely a pass-through
    box: it must not add its own metrics to the toolbar's flex row. */
 .toolbar-align {
     display: inline-flex;
@@ -772,6 +772,7 @@ pub const EDITOR_CSS: &str = r#"
    the block) before anything they type leaves this tab. */
 .save-indicator.unsupported,
 .save-indicator.not-opened,
+.save-indicator.not-stored,
 .save-indicator.not-read {
     color: var(--rinch-color-red-6, #e03131);
     font-weight: 600;
@@ -879,14 +880,28 @@ pub fn separator() -> NodeHandle {
     rsx! { div { class: "toolbar-separator" } }
 }
 
+/// A toolbar button's tooltip: its name, and its key if the editor's keymap binds one.
+///
+/// The tooltip is the `title` attribute, on the button itself: the browser draws it on web and
+/// rinch on the desktop, neither clipped by the toolbar or its pane, neither on touch, and both
+/// take it down on a press or a key. A `data-tip` box like the workspace tools' would be cut off
+/// by the toolbar's own scroll.
+///
+/// `key` is empty for a button with no chord. rinch's default keymap has one only for bold,
+/// italic, underline, undo and redo: name no other without binding it.
+fn tooltip(name: &str, key: &str) -> String {
+    if key.is_empty() { name.to_string() } else { format!("{name} ({key})") }
+}
+
 /// Toolbar button without active state tracking.
 #[component]
-pub fn toolbar_button(icon: TablerIcon, tooltip: &str, on_click: impl Fn() + 'static) -> NodeHandle {
-    let _ = tooltip;
+pub fn toolbar_button(icon: TablerIcon, name: &str, key: &str, on_click: impl Fn() + 'static) -> NodeHandle {
     rsx! {
         ActionIcon {
             variant: "subtle",
             size: "sm",
+            title: tooltip(name, key),
+            aria_label: name.to_string(),
             onclick: on_click,
             {render_tabler_icon(__scope, icon, TablerIconStyle::Outline)}
         }
@@ -895,37 +910,68 @@ pub fn toolbar_button(icon: TablerIcon, tooltip: &str, on_click: impl Fn() + 'st
 
 /// Toolbar button with active state — plain function (not #[component]) to avoid
 /// the Fn closure ownership issue with two non-Copy captured values.
+///
+/// Drawn as an `ActionIcon` is, but one element for good: with a reactive `variant` the
+/// component is drawn again as a fresh button whenever it lights up, and a button used from
+/// the keyboard took the keyboard with it as it went.
 fn fmt_button(
     __scope: &mut RenderScope,
     icon: TablerIcon,
+    name: &'static str,
+    key: &'static str,
     on_click: impl Fn() + 'static + Clone,
     active: Signal<bool>,
 ) -> NodeHandle {
+    let class = |variant: &str| {
+        ActionIcon { variant: variant.to_string(), size: "sm".to_string(), ..Default::default() }.class_string()
+    };
+    let (lit, plain) = (class("light"), class("subtle"));
     rsx! {
-        ActionIcon {
-            variant: {move || if active.get() { "light".to_string() } else { "subtle".to_string() }},
-            size: "sm",
+        button {
+            r#type: "button",
+            title: tooltip(name, key),
+            aria-label: name,
+            class: {move || if active.get() { lit.clone() } else { plain.clone() }},
             onclick: on_click.clone(),
             {render_tabler_icon(__scope, icon, TablerIconStyle::Outline)}
         }
     }
 }
 
+/// The keyboard to the text a toolbar button has just acted on, so the next key typed goes
+/// there: a press leaves the keyboard where it was (`data-nofocus` on the toolbar), which may
+/// be another pane's text, or nowhere. Not from an author who came to `bar` by Tab: the
+/// button they pressed keeps the focus, for the next one.
+fn type_on(handle: &EditorHandle, bar: Signal<Option<NodeHandle>>) {
+    let Some(bar) = bar.get() else { return };
+    let mut at = bar.active_element();
+    while let Some(node) = at {
+        if node.node_id() == bar.node_id() {
+            return;
+        }
+        at = node.parent_node();
+    }
+    if !handle.is_read_only() {
+        handle.focus();
+    }
+}
+
 /// The editor toolbar, driving `handle` (a `rinch-editor-view` [`EditorHandle`])
 /// through `handle.command(...)` — the same model-first API desktop uses. `on_edit`
 /// is called after any content-mutating action so the caller can schedule an
-/// autosave.
+/// autosave: not for a mark pressed with nothing selected, which only waits for the next
+/// character typed.
+///
+/// A press takes the click and never the keyboard: `data-nofocus` on the toolbar covers every
+/// button in it, and [`type_on`] the text that did not have the keyboard.
 ///
 /// A plain function (not `#[component]`) so it can take the non-`Copy` `EditorHandle`
 /// and the `on_edit` closure directly.
 ///
 /// **This is a permanent toolbar rather than a selection popover, but not because
 /// anchoring to the caret is impossible — it isn't.** See [`caret_anchor`], which the
-/// note editor's sigil menu uses. What is still missing is the *trigger*: there is no
-/// `on_selection_change` on `EditorHandle` (`on_change` fires only for document
-/// mutations, by design — see its doc comment), so a popover that should appear when
-/// the author *selects* text has nothing to wake it. The sigil menu does not need one,
-/// since typing a sigil is a document mutation.
+/// note editor's sigil menu uses, and `EditorHandle::on_selection_change`, which would
+/// say when to show one.
 ///
 /// `#editor-main` also isn't `contenteditable`, so `document.getSelection()` /
 /// `getRangeAt(0).getBoundingClientRect()` (what the reference mockup's popover uses)
@@ -962,28 +1008,31 @@ pub fn editor_toolbar(
     let s_align_right: Signal<bool> = Signal::new(false);
     let s_align_justify: Signal<bool> = Signal::new(false);
 
+    // The toolbar's own node, once drawn (`type_on`).
+    let bar: Signal<Option<NodeHandle>> = Signal::new(None);
+
     // Recompute active states from the editor model. Shared (Rc) so every button
     // closure and the document listeners can call it.
     let refresh: Rc<dyn Fn()> = {
         let h = handle.clone();
         Rc::new(move || {
-            s_bold.set(h.is_mark_active("bold"));
-            s_italic.set(h.is_mark_active("italic"));
-            s_underline.set(h.is_mark_active("underline"));
-            s_strike.set(h.is_mark_active("strike"));
-            s_code.set(h.is_mark_active("code"));
+            s_bold.set_if_changed(h.is_mark_active("bold"));
+            s_italic.set_if_changed(h.is_mark_active("italic"));
+            s_underline.set_if_changed(h.is_mark_active("underline"));
+            s_strike.set_if_changed(h.is_mark_active("strike"));
+            s_code.set_if_changed(h.is_mark_active("code"));
             let level = current_heading_level(&h);
-            s_h1.set(level == Some(1));
-            s_h2.set(level == Some(2));
-            s_h3.set(level == Some(3));
-            s_bquote.set(h.in_node_type("blockquote"));
-            s_ul.set(h.in_node_type("bullet_list"));
-            s_ol.set(h.in_node_type("ordered_list"));
+            s_h1.set_if_changed(level == Some(1));
+            s_h2.set_if_changed(level == Some(2));
+            s_h3.set_if_changed(level == Some(3));
+            s_bquote.set_if_changed(h.in_node_type("blockquote"));
+            s_ul.set_if_changed(h.in_node_type("bullet_list"));
+            s_ol.set_if_changed(h.in_node_type("ordered_list"));
             let align = current_text_align(&h);
-            s_align_left.set(align == "left");
-            s_align_center.set(align == "center");
-            s_align_right.set(align == "right");
-            s_align_justify.set(align == "justify");
+            s_align_left.set_if_changed(align == "left");
+            s_align_center.set_if_changed(align == "center");
+            s_align_right.set_if_changed(align == "right");
+            s_align_justify.set_if_changed(align == "justify");
         })
     };
 
@@ -1010,18 +1059,32 @@ pub fn editor_toolbar(
         });
     }
 
+    // The same, on both platforms, for whatever moves the caret or, with nothing selected,
+    // presses a mark for the next character (the desktop has none of the events above).
+    handle.on_selection_change({
+        let r = refresh.clone();
+        move |_| r()
+    });
+    handle.on_stored_marks_change({
+        let r = refresh.clone();
+        move |_| r()
+    });
+
     // Build a mark/block button closure: run `cmd`, refresh actives, notify on_edit.
     macro_rules! cmd_click {
         ($cmd:expr) => {{
             let h = handle.clone();
             let r = refresh.clone();
             move || {
+                let before = h.doc();
                 h.command($cmd);
                 r();
-                // Refused while the editor waits for its text: nothing to save.
-                if !h.is_read_only() {
+                // Not refused (the editor waits for its text), nor a mark for the next
+                // character: only then is there something to save.
+                if !h.doc().same_ref(&before) {
                     on_edit();
                 }
+                type_on(&h, bar);
             }
         }};
     }
@@ -1036,72 +1099,68 @@ pub fn editor_toolbar(
             let h = handle.clone();
             let r = refresh.clone();
             move || {
+                let before = h.doc();
                 if current_heading_level(&h) == Some($level) {
                     h.command("setParagraph");
                 } else {
                     h.command($cmd);
                 }
                 r();
-                if !h.is_read_only() {
+                if !h.doc().same_ref(&before) {
                     on_edit();
                 }
+                type_on(&h, bar);
             }
         }};
     }
 
-    rsx! {
-        div { class: "toolbar",
+    let toolbar = rsx! {
+        div { class: "toolbar", data-nofocus: "true",
             // Inline formatting marks
-            {fmt_button(__scope, TablerIcon::Bold, cmd_click!("toggleBold"), s_bold)}
-            {fmt_button(__scope, TablerIcon::Italic, cmd_click!("toggleItalic"), s_italic)}
-            {fmt_button(__scope, TablerIcon::Underline, cmd_click!("toggleUnderline"), s_underline)}
-            {fmt_button(__scope, TablerIcon::Strikethrough, cmd_click!("toggleStrike"), s_strike)}
-            {fmt_button(__scope, TablerIcon::Code, cmd_click!("toggleCode"), s_code)}
+            {fmt_button(__scope, TablerIcon::Bold, "Bold", "Ctrl+B", cmd_click!("toggleBold"), s_bold)}
+            {fmt_button(__scope, TablerIcon::Italic, "Italic", "Ctrl+I", cmd_click!("toggleItalic"), s_italic)}
+            {fmt_button(__scope, TablerIcon::Underline, "Underline", "Ctrl+U", cmd_click!("toggleUnderline"), s_underline)}
+            {fmt_button(__scope, TablerIcon::Strikethrough, "Strikethrough", "", cmd_click!("toggleStrike"), s_strike)}
+            {fmt_button(__scope, TablerIcon::Code, "Code", "", cmd_click!("toggleCode"), s_code)}
 
             {separator(__scope)}
 
             // Headings
-            {fmt_button(__scope, TablerIcon::H1, heading_click!(1, "setHeading1"), s_h1)}
-            {fmt_button(__scope, TablerIcon::H2, heading_click!(2, "setHeading2"), s_h2)}
-            {fmt_button(__scope, TablerIcon::H3, heading_click!(3, "setHeading3"), s_h3)}
+            {fmt_button(__scope, TablerIcon::H1, "Heading 1", "", heading_click!(1, "setHeading1"), s_h1)}
+            {fmt_button(__scope, TablerIcon::H2, "Heading 2", "", heading_click!(2, "setHeading2"), s_h2)}
+            {fmt_button(__scope, TablerIcon::H3, "Heading 3", "", heading_click!(3, "setHeading3"), s_h3)}
 
             {separator(__scope)}
 
             // Block elements
-            {fmt_button(__scope, TablerIcon::Blockquote, cmd_click!("wrapInBlockquote"), s_bquote)}
-            {fmt_button(__scope, TablerIcon::List, cmd_click!("toggleBulletList"), s_ul)}
-            {fmt_button(__scope, TablerIcon::ListNumbers, cmd_click!("toggleOrderedList"), s_ol)}
-            {toolbar_button(__scope, TablerIcon::SeparatorHorizontal, "Scene break", cmd_click!("insertHorizontalRule"))}
+            {fmt_button(__scope, TablerIcon::Blockquote, "Quote", "", cmd_click!("wrapInBlockquote"), s_bquote)}
+            {fmt_button(__scope, TablerIcon::List, "Bulleted list", "", cmd_click!("toggleBulletList"), s_ul)}
+            {fmt_button(__scope, TablerIcon::ListNumbers, "Numbered list", "", cmd_click!("toggleOrderedList"), s_ol)}
+            {toolbar_button(__scope, TablerIcon::SeparatorHorizontal, "Scene break", "", cmd_click!("insertHorizontalRule"))}
 
             {separator(__scope)}
 
             // Indent / Outdent (no active state)
-            {toolbar_button(__scope, TablerIcon::IndentIncrease, "Indent", cmd_click!("indent"))}
-            {toolbar_button(__scope, TablerIcon::IndentDecrease, "Outdent", cmd_click!("outdent"))}
+            {toolbar_button(__scope, TablerIcon::IndentIncrease, "Indent", "", cmd_click!("indent"))}
+            {toolbar_button(__scope, TablerIcon::IndentDecrease, "Outdent", "", cmd_click!("outdent"))}
 
             {separator(__scope)}
 
             // Text alignment — a four-way choice over the textblock(s) under the
             // selection, not four independent toggles.
             //
-            // Each button is wrapped rather than carrying its own attributes because
-            // `ActionIcon` has no class/attribute prop, and setting one on the node
-            // `fmt_button` returns would not survive: a component with a reactive
-            // prop (the `variant` closure that draws the active state) re-renders
-            // into a *fresh* element on every change, dropping anything set on the
-            // old one. The wrapper is also where the native `title` tooltip lives,
-            // for the same reason — the keystrokes come from rinch's default keymap.
-            span { class: "toolbar-align", data-align: "left", title: "Align left (Ctrl+Shift+L)",
-                {fmt_button(__scope, TablerIcon::AlignLeft, cmd_click!("setTextAlignLeft"), s_align_left)}
+            // The wrapper carries what tells the four apart (`data-align`).
+            span { class: "toolbar-align", data-align: "left",
+                {fmt_button(__scope, TablerIcon::AlignLeft, "Align left", "", cmd_click!("setTextAlignLeft"), s_align_left)}
             }
-            span { class: "toolbar-align", data-align: "center", title: "Align center (Ctrl+Shift+E)",
-                {fmt_button(__scope, TablerIcon::AlignCenter, cmd_click!("setTextAlignCenter"), s_align_center)}
+            span { class: "toolbar-align", data-align: "center",
+                {fmt_button(__scope, TablerIcon::AlignCenter, "Align center", "", cmd_click!("setTextAlignCenter"), s_align_center)}
             }
-            span { class: "toolbar-align", data-align: "right", title: "Align right (Ctrl+Shift+R)",
-                {fmt_button(__scope, TablerIcon::AlignRight, cmd_click!("setTextAlignRight"), s_align_right)}
+            span { class: "toolbar-align", data-align: "right",
+                {fmt_button(__scope, TablerIcon::AlignRight, "Align right", "", cmd_click!("setTextAlignRight"), s_align_right)}
             }
-            span { class: "toolbar-align", data-align: "justify", title: "Justify (Ctrl+Shift+J)",
-                {fmt_button(__scope, TablerIcon::AlignJustified, cmd_click!("setTextAlignJustify"), s_align_justify)}
+            span { class: "toolbar-align", data-align: "justify",
+                {fmt_button(__scope, TablerIcon::AlignJustified, "Justify", "", cmd_click!("setTextAlignJustify"), s_align_justify)}
             }
 
             {separator(__scope)}
@@ -1110,13 +1169,13 @@ pub fn editor_toolbar(
             // adding the "link" mark with an href attr via handle.update(...).
 
             // Undo / Redo
-            {toolbar_button(__scope, TablerIcon::ArrowBackUp, "Undo (Ctrl+Z)", cmd_click!("undo"))}
-            {toolbar_button(__scope, TablerIcon::ArrowForwardUp, "Redo (Ctrl+Shift+Z)", cmd_click!("redo"))}
+            {toolbar_button(__scope, TablerIcon::ArrowBackUp, "Undo", "Ctrl+Z", cmd_click!("undo"))}
+            {toolbar_button(__scope, TablerIcon::ArrowForwardUp, "Redo", "Ctrl+Shift+Z", cmd_click!("redo"))}
 
             {separator(__scope)}
 
             // Image insert (keeps the server-upload flow; inserts via handle.insert_image)
-            {toolbar_button(__scope, TablerIcon::Photo, "Insert Image", {
+            {toolbar_button(__scope, TablerIcon::Photo, "Insert image", "", {
                 let h = handle.clone();
                 let book_id = book_id.clone();
                 move || {
@@ -1124,7 +1183,9 @@ pub fn editor_toolbar(
                 }
             })}
         }
-    }
+    };
+    bar.set(Some(toolbar.clone()));
+    toolbar
 }
 
 /// Opens a file picker, uploads the selected image (producing a server URL), and

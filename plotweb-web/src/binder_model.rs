@@ -88,9 +88,27 @@ pub struct BinderRow {
     pub status: Option<crate::scene_card_model::StatusView>,
     /// Its scene card's POV, by title (the row's tooltip).
     pub pov: Option<String>,
+    /// A manuscript root's **+**: a new chapter in it.
+    pub add: Option<AddChapter>,
+}
+
+/// The **+** on a manuscript's own row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddChapter {
+    /// Its tooltip: "New chapter" (one manuscript, whatever its stack's top level is
+    /// called), "New chapter in Tidewater" (one of several).
+    pub tip: String,
+    /// The title the section made starts with, by its level ("New part").
+    pub title: String,
 }
 
 impl BinderRow {
+    /// Whether the row offers the preview at its place: a reader turns through included
+    /// sections only.
+    pub fn previews(&self) -> bool {
+        self.included && self.opens != Opens::Manuscript && matches!(self.area, Area::Manuscript(_))
+    }
+
     /// The row's tooltip: its role (and why, beyond the stack), then the card's status
     /// and POV (Q6 (a)).
     pub fn tip(&self) -> String {
@@ -132,6 +150,8 @@ pub struct BinderView {
     /// `meta.primary` as stored, live or not: the manuscript a beta link with none of its
     /// own reads (P9a).
     pub stored_primary: Option<String>,
+    /// What each manuscript's new beta links start from, by root (the ones that say).
+    pub link_defaults: BTreeMap<String, plotweb_common::link_defaults::LinkDefaults>,
     /// Every node inside a manuscript (the root too) → that manuscript's root (P9c).
     pub manuscript_of: BTreeMap<String, String>,
     pub trash_count: usize,
@@ -216,30 +236,6 @@ impl BinderView {
             .map(|t| if t.trim().is_empty() { "Untitled".to_string() } else { t })
     }
 
-    /// The binder's manuscript headers (P9c, §3.1): one per manuscript once there are
-    /// two, each with its own **+**; with one, exactly the header there always was
-    /// ("New chapter", adding to it).
-    pub fn headers(&self) -> Vec<MsHeader> {
-        self.manuscripts
-            .iter()
-            .map(|(root, meta)| {
-                let level = meta.levels.first().cloned().unwrap_or_else(|| "Chapter".to_string());
-                let what = format!("New {}", level.to_lowercase());
-                MsHeader {
-                    root: root.clone(),
-                    // The tooltip has always said "New chapter", whatever the stack's top
-                    // level is called (the section made is named by it).
-                    add_title: if self.several() {
-                        format!("New chapter in {}", self.manuscript_title(root).unwrap_or_default())
-                    } else {
-                        "New chapter".to_string()
-                    },
-                    new_title: what,
-                }
-            })
-            .collect()
-    }
-
     /// The level stack of the manuscript `id` belongs to (the first manuscript's for a
     /// note).
     pub fn levels_for(&self, id: &str) -> Vec<String> {
@@ -253,50 +249,6 @@ impl BinderView {
             .map(|(_, meta)| meta.levels.clone())
             .unwrap_or_default()
     }
-}
-
-/// One manuscript's header in the binder ([`BinderView::headers`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MsHeader {
-    pub root: String,
-    /// The **+**'s tooltip: "New chapter" (one manuscript, whatever its stack, as before),
-    /// "New chapter in Tidewater".
-    pub add_title: String,
-    /// The title a section made with it starts with ("New chapter").
-    pub new_title: String,
-}
-
-/// A line of the binder's manuscript section (P9c): a later manuscript's header, or a row
-/// (and whether the filter mutes it).
-#[derive(Clone, Debug, PartialEq)]
-pub enum MsLine {
-    Row(BinderRow, bool),
-    Header(MsHeader),
-}
-
-/// The manuscript section's rows, each under its own manuscript's header: the first's
-/// under the section's own (not repeated here), each later one's after its header, which
-/// is there whether or not the filter leaves it any rows, so a row never sits under
-/// another manuscript's **+**.
-pub fn under_headers(headers: &[MsHeader], rows: Vec<(BinderRow, bool)>) -> Vec<MsLine> {
-    let root_of = |row: &BinderRow| match &row.area {
-        Area::Manuscript(root) => Some(root.clone()),
-        _ => None,
-    };
-    let mut rest = rows;
-    let mut out = Vec::new();
-    for (i, h) in headers.iter().enumerate() {
-        if i > 0 {
-            out.push(MsLine::Header(h.clone()));
-        }
-        let (mine, others): (Vec<_>, Vec<_>) =
-            rest.into_iter().partition(|(row, _)| root_of(row).as_deref() == Some(h.root.as_str()));
-        out.extend(mine.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
-        rest = others;
-    }
-    // A row in no manuscript a header names (none; never dropped).
-    out.extend(rest.into_iter().map(|(row, muted)| MsLine::Row(row, muted)));
-    out
 }
 
 /// Plain words for a recovery reason (§1.2), naming the deleted parent when known.
@@ -325,6 +277,10 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
+        let links = plotweb_crdt::project::link_defaults::defaults(project, root.as_str());
+        if links != Default::default() {
+            view.link_defaults.insert(root.0.clone(), links);
+        }
         let numerals = binder::numerals(&tree, root.as_str(), &meta);
         crate::scenes_model::labels_of(&tree, root.as_str(), &meta, &numerals, &mut labels);
         let deepest_hidden = meta.levels.len() > 1;
@@ -467,6 +423,14 @@ fn row_of(ctx: &Ctx, id: &NodeId, depth: usize) -> Option<BinderRow> {
             .and_then(|c| c.status.as_deref())
             .map(|k| crate::scene_card_model::status_view(ctx.statuses, k)),
         pov: card.and_then(|c| c.pov.as_ref()).map(|p| crate::scene_card_model::target_name(tree, p.as_str())),
+        add: (in_manuscript && is_root).then(|| {
+            let level = ctx.levels.first().map_or("chapter".to_string(), |l| l.to_lowercase());
+            let title = if record.title.trim().is_empty() { "Untitled" } else { &record.title };
+            AddChapter {
+                tip: if tree.manuscripts().len() > 1 { format!("New chapter in {title}") } else { "New chapter".to_string() },
+                title: format!("New {level}"),
+            }
+        }),
     })
 }
 
@@ -859,7 +823,7 @@ pub fn filter_rows(view: &BinderView, filter: &SceneFilter) -> SceneRows {
 }
 
 /// "chapter" → "chapters", "Part" → "parts", "story" → "stories", "Box" → "boxes".
-fn plural(role: &str) -> String {
+pub fn plural(role: &str) -> String {
     let word = role.to_lowercase();
     let vowel_y = |w: &str| w.len() >= 2 && matches!(w.as_bytes()[w.len() - 2], b'a' | b'e' | b'i' | b'o' | b'u');
     if word.ends_with('y') && !vowel_y(&word) {
@@ -1075,11 +1039,14 @@ pub fn move_message(
     }
 }
 
-fn words_phrase(words: u64) -> String {
-    match words {
-        1 => "1 word".to_string(),
-        n => format!("{} words", group(n)),
-    }
+/// "1 word", "1,980 words".
+pub fn words_phrase(words: u64) -> String {
+    format!("{} {}", group(words), word_noun(words))
+}
+
+/// "word" for one, else "words", after a count written another way.
+pub fn word_noun(n: u64) -> &'static str {
+    if n == 1 { "word" } else { "words" }
 }
 
 /// `1980` → `1,980`.
@@ -1208,6 +1175,31 @@ pub fn new_manuscript_meta(from: Option<&ManuscriptMeta>, levels: Vec<String>) -
     meta
 }
 
+/// The manuscript `link` reads: its own, or (none named, every link from before P9) the
+/// **stored** primary, or the book's id when none is recorded (as the server's
+/// `beta_frozen::link_root`), never the first live one.
+pub fn link_root(view: &BinderView, link: &plotweb_common::BetaReaderLink) -> String {
+    link.manuscript_id
+        .clone()
+        .filter(|m| !m.is_empty())
+        .or_else(|| view.stored_primary.clone())
+        .unwrap_or_else(|| view.book_id.clone())
+}
+
+/// What a beta link's limit counts: the manuscript's top-level parts, by the name its level
+/// stack gives them ("chapter" where there is none to ask).
+pub fn link_unit(meta: Option<&ManuscriptMeta>) -> String {
+    meta.and_then(|m| m.levels.first()).map_or_else(|| "chapter".to_string(), |l| l.to_lowercase())
+}
+
+/// How far a link reads: "Access: up to chapter 3", "Access: all chapters".
+pub fn link_access(max_chapter_index: Option<i64>, unit: &str) -> String {
+    match max_chapter_index {
+        Some(max) => format!("Access: up to {unit} {}", max + 1),
+        None => format!("Access: all {}", plural(unit)),
+    }
+}
+
 /// A manuscript's beta links, as the delete confirm counts them (Q9): how many are live
 /// (active and not pinned: they pause while it is in the trash) and how many are pinned
 /// to a version (active, and they keep serving their copy). A link with no manuscript
@@ -1225,6 +1217,39 @@ pub fn links_of_manuscript(
     let mine: Vec<_> = links.iter().filter(|l| l.active && reads(l)).collect();
     let pinned = mine.iter().filter(|l| l.pinned_commit.as_deref().is_some_and(|p| !p.is_empty())).count();
     (mine.len() - pinned, pinned)
+}
+
+/// How much feedback waits for the author on each manuscript (its root): every comment not
+/// resolved, the AI agent's too, as the editor's "unresolved" counts them. A comment is
+/// counted where its section is now; one whose section is in no manuscript any more, on
+/// the manuscript its link reads (none named, or no link: the stored primary, as
+/// [`links_of_manuscript`]), so it is not lost sight of.
+pub fn feedback_waiting(
+    view: &BinderView,
+    feedback: &[plotweb_common::BetaFeedback],
+    links: &[plotweb_common::BetaReaderLink],
+) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for f in feedback.iter().filter(|f| !f.resolved) {
+        let root = view.manuscript_of.get(&f.chapter_id).cloned().unwrap_or_else(|| {
+            let link = links.iter().find(|l| l.id == f.link_id);
+            link.and_then(|l| l.manuscript_id.clone())
+                .filter(|m| !m.is_empty())
+                .or_else(|| view.stored_primary.clone())
+                .unwrap_or_else(|| view.book_id.clone())
+        });
+        *out.entry(root).or_default() += 1;
+    }
+    out
+}
+
+/// `name` with how many comments wait ("Beta readers: 2 comments waiting").
+pub fn waiting_text(name: &str, waiting: usize) -> String {
+    match waiting {
+        0 => name.to_string(),
+        1 => format!("{name}: 1 comment waiting"),
+        n => format!("{name}: {n} comments waiting"),
+    }
 }
 
 /// What the confirm for deleting a manuscript says (§3.2, Q9): its words and parts (the
@@ -1421,26 +1446,66 @@ pub fn name_list(names: &[String]) -> String {
     }
 }
 
-/// What the sheet says when the duplicate is refused because `names` will not be sent
-/// this session (`sign_in`: the server wants a sign-in; else delivery was given up).
-pub fn dup_stuck_message(names: &[String], sign_in: bool) -> String {
+/// What waits for this device's unsent work and then asks the server for what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendFor {
+    Copy,
+    Export,
+}
+
+/// What the sheet says when `what` is refused because `names` will not be sent this
+/// session (`sign_in`: the server wants a sign-in; else delivery was given up).
+pub fn stuck_message(what: SendFor, names: &[String], sign_in: bool) -> String {
+    let (not_done, then) = match what {
+        SendFor::Copy => ("The copy was not made", "make the copy"),
+        SendFor::Export => ("Nothing was exported", "export"),
+    };
     let fix = if sign_in {
-        "Sign in again to send them, then make the copy."
+        format!("Sign in again to send them, then {then}.")
     } else {
-        "They are kept on this device; reload PlotWeb to try sending them again, then make the copy."
+        format!("They are kept on this device; reload PlotWeb to try sending them again, then {then}.")
     };
     format!(
-        "The copy was not made: this device's changes to {} could not be sent to the server. {fix}",
-        name_list(names)
+        "{not_done}: this device's changes to {} could not be sent to the server. {fix}",
+        what_is_unsent(names)
     )
 }
 
 /// What the sheet says when the wait ran out with `names` still unsent.
-pub fn dup_too_long_message(names: &[String]) -> String {
+pub fn too_long_message(what: SendFor, names: &[String]) -> String {
+    let not_done = match what {
+        SendFor::Copy => "the copy was not made",
+        SendFor::Export => "nothing was exported",
+    };
     format!(
-        "This device's last changes to {} have not reached the server yet, so the copy was not made. Try again in a moment.",
-        name_list(names)
+        "This device's last changes to {} have not reached the server yet, so {not_done}. Try again in a moment.",
+        what_is_unsent(names)
     )
+}
+
+/// [`name_list`], with something to say when nothing can be named (no tree to read).
+fn what_is_unsent(names: &[String]) -> String {
+    if names.is_empty() { "this project".to_string() } else { name_list(names) }
+}
+
+/// The bodies an export of manuscript `root` prints, so what this device must have sent
+/// first: those of the included nodes under each `chosen` section (`None`: under the
+/// manuscript itself, its own text too).
+pub fn export_docs(tree: &Tree, root: &str, chosen: Option<&[String]>) -> BTreeSet<String> {
+    let tops: Vec<&str> = match chosen {
+        Some(ids) => ids.iter().map(String::as_str).collect(),
+        None => vec![root],
+    };
+    tops.into_iter()
+        .flat_map(|top| tree.subtree(top))
+        .filter(|id| tree.included(id.as_str()))
+        .filter_map(|id| tree.record(id.as_str()).and_then(|r| r.body.clone()))
+        .collect()
+}
+
+/// The export sheet's button.
+pub fn export_button_label(chosen: usize) -> String {
+    format!("Export {chosen} chapter{}", if chosen == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -1521,9 +1586,29 @@ mod tests {
         );
         let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| s.to_string()).collect();
         assert_eq!(name_list(&five), "A, B, C and 2 more");
-        assert!(dup_stuck_message(&names[1..2], false).contains("\u{201c}One\u{201d} could not be sent"));
-        assert!(dup_stuck_message(&names[1..2], true).contains("Sign in again"));
-        assert!(dup_too_long_message(&names[2..]).contains("changes to \u{201c}Two\u{201d} have not reached"));
+        assert!(stuck_message(SendFor::Copy, &names[1..2], false).contains("\u{201c}One\u{201d} could not be sent"));
+        assert!(stuck_message(SendFor::Copy, &names[1..2], true).contains("Sign in again"));
+        assert!(too_long_message(SendFor::Copy, &names[2..]).contains("changes to \u{201c}Two\u{201d} have not reached"));
+    }
+
+    #[test]
+    fn an_export_waits_only_for_what_it_prints_and_says_so() {
+        let mut p = book();
+        let src = root(&p);
+        let chosen = ["c2".to_string()];
+        let docs = |p: &Project, chosen: Option<&[String]>| export_docs(&p.tree(), &src, chosen).into_iter().collect::<Vec<_>>();
+        assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c2", "chapter:c3"], "no note's");
+        assert_eq!(docs(&p, Some(&chosen)), ["chapter:c2"], "only the chosen section's");
+        plotweb_crdt::project::binder::set_excluded(&mut p, "c2", true).unwrap();
+        assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c3"], "an excluded one is not printed");
+
+        assert_eq!(export_button_label(0), "Export 0 chapters");
+        assert_eq!(export_button_label(1), "Export 1 chapter");
+        assert_eq!(export_button_label(2), "Export 2 chapters");
+        let one = ["\u{201c}One\u{201d}".to_string()];
+        assert!(stuck_message(SendFor::Export, &one, false).starts_with("Nothing was exported: "));
+        assert!(stuck_message(SendFor::Export, &one, true).ends_with("Sign in again to send them, then export."));
+        assert!(too_long_message(SendFor::Export, &[]).contains("changes to this project have not reached"));
     }
 
     #[test]
@@ -1703,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn each_manuscript_counts_its_own_words_and_has_its_own_header() {
+    fn each_manuscript_counts_its_own_words_and_adds_to_itself() {
         let (p, m) = two_manuscripts();
         let v = build("b", &p);
         assert!(v.several());
@@ -1725,24 +1810,78 @@ mod tests {
         assert_eq!(v.manuscript_of.get("ms2").map(String::as_str), Some("ms2"));
         assert!(!v.manuscript_of.contains_key("n1"), "a note is in none");
 
-        // One header per manuscript, each adding to its own, named by it.
-        let headers = v.headers();
-        assert_eq!(headers.iter().map(|h| h.root.as_str()).collect::<Vec<_>>(), [m.as_str(), "ms2"]);
-        assert_eq!(headers[0].add_title, "New chapter in Salt");
-        assert_eq!(headers[1].add_title, "New chapter in Tidewater");
-        assert_eq!(headers[1].new_title, "New chapter");
+        // Each root row's + adds to its own, named by it; no other row has one.
+        let add = |v: &BinderView, id: &str| v.row(id).unwrap().add.clone().map(|a| (a.tip, a.title));
+        let said = |tip: &str, title: &str| Some((tip.to_string(), title.to_string()));
+        assert_eq!(add(&v, &m), said("New chapter in Salt", "New chapter"));
+        assert_eq!(add(&v, "ms2"), said("New chapter in Tidewater", "New chapter"));
+        assert_eq!(v.rows.iter().filter(|r| r.add.is_some()).count(), 2);
 
-        // With one manuscript: the one header there always was.
-        let one = build("b", &book());
-        let headers = one.headers();
-        assert_eq!(headers.len(), 1);
-        assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New chapter"));
+        // With one manuscript it needs no name.
+        let one = book();
+        assert_eq!(add(&build("b", &one), &root(&one)), said("New chapter", "New chapter"));
         // A stack topped by parts makes a part, under the tooltip it always had.
         let mut p = book();
         let m = root(&p);
         apply(&mut p, |p| binder::set_levels(p, &m, &["Part".into(), "Chapter".into()])).unwrap();
-        let headers = build("b", &p).headers();
-        assert_eq!((headers[0].add_title.as_str(), headers[0].new_title.as_str()), ("New chapter", "New part"));
+        assert_eq!(add(&build("b", &p), &m), said("New chapter", "New part"));
+    }
+
+    #[test]
+    fn only_included_sections_offer_a_preview() {
+        let (mut p, m) = two_manuscripts();
+        apply(&mut p, |p| {
+            binder::set_excluded(p, "t1", true)?;
+            binder::delete(p, "c2")
+        })
+        .unwrap();
+        let v = build("b", &p);
+        let offers = |id: &str| v.rows.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no row {id}")).previews();
+        assert!(offers("c1") && offers("t2"));
+        // Excluded, inside what is, in the trash, a note, a manuscript itself.
+        for id in ["t1", "s1", "c2", "n1", &m, "ms2"] {
+            assert!(!offers(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn feedback_waits_on_the_manuscript_its_section_is_in() {
+        let (p, m) = two_manuscripts();
+        let v = build("b", &p);
+        let fb = |id: &str, section: &str, link: &str, resolved: bool| -> plotweb_common::BetaFeedback {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "link_id": link, "chapter_id": section, "selected_text": "", "context_block": "",
+                "comment": "", "reader_name": "Wren", "resolved": resolved, "created_at": "", "replies": [],
+                "source": if link.is_empty() { "agent" } else { "reader" },
+            }))
+            .unwrap()
+        };
+        let link = |id: &str, ms: Option<&str>| -> plotweb_common::BetaReaderLink {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "book_id": "b", "token": "t", "reader_name": "Wren", "max_chapter_index": null,
+                "active": true, "created_at": "", "manuscript_id": ms,
+            }))
+            .unwrap()
+        };
+        let links = [link("salt", None), link("tide", Some("ms2"))];
+        let feedback = [
+            fb("1", "c1", "salt", false),
+            fb("2", "c1", "salt", true),
+            // The agent's own waits too.
+            fb("3", "c2", "", false),
+            // A scene, wherever its link reads now.
+            fb("4", "s1", "salt", false),
+            // Cut since, or gone: with its link's manuscript, else the primary.
+            fb("5", "gone", "tide", false),
+            fb("6", "n1", "salt", false),
+            fb("7", "gone", "deleted-link", false),
+        ];
+        let waiting = feedback_waiting(&v, &feedback, &links);
+        assert_eq!(waiting, [(m, 4), ("ms2".to_string(), 2)].into());
+        assert!(feedback_waiting(&v, &feedback[1..2], &links).is_empty());
+        assert_eq!(waiting_text("Beta readers", 0), "Beta readers");
+        assert_eq!(waiting_text("Beta readers", 1), "Beta readers: 1 comment waiting");
+        assert_eq!(waiting_text("Beta readers", 2), "Beta readers: 2 comments waiting");
     }
 
     #[test]
@@ -1774,30 +1913,14 @@ mod tests {
     }
 
     #[test]
-    fn with_the_filter_on_every_row_stays_under_its_own_manuscripts_header() {
+    fn a_filter_keeps_every_manuscripts_own_row() {
         let (p, m) = two_manuscripts();
         let v = build("b", &p);
-        let headers = v.headers();
-        let lines = |keep: &dyn Fn(&BinderRow) -> bool| -> Vec<String> {
-            let rows = v.rows.iter().filter(|r| matches!(r.area, Area::Manuscript(_)) && keep(r)).map(|r| (r.clone(), false)).collect();
-            under_headers(&headers, rows)
-                .into_iter()
-                .map(|l| match l {
-                    MsLine::Header(h) => format!("+{}", h.root),
-                    MsLine::Row(r, _) => r.id,
-                })
-                .collect()
-        };
-        // Nothing of the first matches: Tidewater's rows still come after its own header.
-        assert_eq!(lines(&|r| r.id == "t1" || r.id == "s1"), ["+ms2", "t1", "s1"]);
-        // Nothing of Tidewater matches: its header stays (its + adds to it).
-        assert_eq!(lines(&|r| r.id == "c1"), ["c1", "+ms2"]);
-        // Unfiltered: the first's rows, then Tidewater's header and rows.
-        let all = lines(&|_| true);
-        assert_eq!(all[0], m);
-        let at = all.iter().position(|l| l == "+ms2").unwrap();
-        assert!(all[..at].iter().all(|id| v.manuscript_of.get(id) == Some(&m)), "{all:?}");
-        assert!(all[at + 1..].iter().all(|id| v.manuscript_of.get(id).map(String::as_str) == Some("ms2")), "{all:?}");
+        // Nothing matches: each root row stays, with its +.
+        let without = (0..3).fold(SceneFilter::default(), |f, _| f.cycled(&SceneTerm::NoStatus));
+        let shown = filter_rows(&v, &without);
+        assert!(shown.active && shown.matched_shown == 0);
+        assert!(shown.is_shown(&m) && shown.is_shown("ms2") && !shown.is_shown("c1"));
     }
 
     #[test]
@@ -1932,6 +2055,7 @@ mod tests {
             user_id: None,
             username: None,
             manuscript_id: ms.map(str::to_string),
+            allow_downloads: false,
         }
     }
 
@@ -1953,6 +2077,31 @@ mod tests {
         assert_eq!(links_of_manuscript(&links, "b", "b"), (2, 0));
         assert_eq!(links_of_manuscript(&links, "ms3", "b"), (1, 0));
         assert_eq!(links_of_manuscript(&links, "ms3", "ms3"), (3, 0));
+    }
+
+    #[test]
+    fn a_links_limit_is_told_in_its_own_manuscripts_top_level() {
+        let mut v = BinderView { book_id: "b".into(), ..Default::default() };
+        assert_eq!(link_root(&v, &link(None, true, None)), "b", "none recorded: the book's own root");
+        v.stored_primary = Some("ms1".into());
+        assert_eq!(link_root(&v, &link(Some(""), true, None)), "ms1");
+        assert_eq!(link_root(&v, &link(Some("ms2"), true, None)), "ms2");
+        let parts = ManuscriptMeta { levels: vec!["Part".into(), "Chapter".into()], ..Default::default() };
+        assert_eq!(link_access(Some(2), &link_unit(Some(&parts))), "Access: up to part 3");
+        assert_eq!(link_access(None, &link_unit(Some(&parts))), "Access: all parts");
+        assert_eq!(link_access(None, &link_unit(None)), "Access: all chapters");
+    }
+
+    #[test]
+    fn the_view_says_what_each_manuscripts_new_links_start_from() {
+        use plotweb_common::link_defaults::LinkDefaults;
+        let (mut p, m) = two_manuscripts();
+        assert!(build("b", &p).link_defaults.is_empty());
+        let want = LinkDefaults { limit: Some(3), pinned: false };
+        p.change(|p| plotweb_crdt::project::link_defaults::set(p, "ms2", &want)).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.link_defaults.get("ms2"), Some(&want));
+        assert_eq!(v.link_defaults.get(&m), None);
     }
 
     #[test]
@@ -1990,7 +2139,7 @@ mod tests {
         // The last one too: no manuscript, no header; the open one is none.
         apply(&mut p, |p| binder::delete(p, &m)).unwrap();
         let v = build("b", &p);
-        assert!(v.manuscripts.is_empty() && v.headers().is_empty());
+        assert!(v.manuscripts.is_empty());
         assert_eq!(v.open_manuscript(Some(&m)), None);
         assert_eq!(import_choices(&v), vec![(ImportInto::New, "As a new manuscript".to_string())]);
     }

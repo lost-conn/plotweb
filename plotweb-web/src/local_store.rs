@@ -54,6 +54,7 @@ use rinch_storage::FsStore;
 use rinch_core::Signal;
 
 use crate::rinch_backend::EditorHandle;
+use crate::unstored::{Onto, Typed};
 
 /// IndexedDB database / object-store names for the web backend.
 #[cfg(target_arch = "wasm32")]
@@ -287,6 +288,10 @@ impl DocStore {
         }
     }
 
+    pub(crate) fn backend(&self) -> &Rc<dyn Store> {
+        &self.backend
+    }
+
     fn manifest_key(&self) -> String {
         format!("{}/manifest", self.doc_id)
     }
@@ -314,7 +319,7 @@ impl DocStore {
         format!("{}/line", self.doc_id)
     }
 
-    async fn read_manifest(&self) -> StorageResult<Option<String>> {
+    pub(crate) async fn read_manifest(&self) -> StorageResult<Option<String>> {
         match self.backend.get(&self.manifest_key()).await? {
             Some(bytes) => Ok(String::from_utf8(bytes).ok()),
             None => Ok(None),
@@ -433,7 +438,10 @@ impl DocStore {
             let publish = decide(stored);
             let mut kept = 0;
             for keep in &publish.keep {
-                if preserve_local_bytes_in(&self.backend, &self.doc_id, keep).await? {
+                // Kept already by a try whose publish then failed: not once a try.
+                if rescue_holds(&self.backend, &self.doc_id, keep).await?
+                    || preserve_local_bytes_in(&self.backend, &self.doc_id, keep).await?
+                {
                     kept += 1;
                 }
             }
@@ -447,7 +455,7 @@ impl DocStore {
     }
 
     /// The document's line ([`Compacted`]), as stored.
-    async fn read_line(&self) -> StorageResult<Option<String>> {
+    pub(crate) async fn read_line(&self) -> StorageResult<Option<String>> {
         Ok(self
             .backend
             .get(&self.line_key())
@@ -555,6 +563,21 @@ impl DocStore {
         Ok(Appended::Stored)
     }
 
+    /// Append `deltas`, typed on a page that has gone ([`crate::unstored`]), to the live
+    /// generation, in order. The caller holds the lock and has checked that they continue
+    /// what is stored. Keyed as nobody's in this tab: if it holds the document open, its
+    /// editor has not seen them ([`Self::only_ours`]).
+    pub(crate) async fn append_kept(&self, deltas: &[Vec<u8>]) -> StorageResult<()> {
+        let _storing = Storing::begin(&self.doc_id);
+        let Some(generation) = self.read_manifest().await? else { return Ok(()) };
+        let whose = new_line();
+        for delta in deltas {
+            let key = format!("{}{:010}-{}", self.delta_prefix(&generation), next_delta_seq(), &whose[..12]);
+            self.backend.put(&key, delta).await?;
+        }
+        Ok(())
+    }
+
     /// Whether everything stored is this tab's own, by key alone: one generation, `ours`,
     /// whose deltas this tab appended. What the store holds is then what this tab holds
     /// (a cheap answer to "did another tab store anything?").
@@ -659,7 +682,7 @@ thread_local! {
     static TAB: String = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
 }
 
-fn tab_tag() -> String {
+pub(crate) fn tab_tag() -> String {
     TAB.with(Clone::clone)
 }
 
@@ -702,10 +725,15 @@ fn next_gen(prev: Option<&str>) -> String {
 /// without duplication.
 struct OutboundSink {
     store: DocStore,
+    book_id: String,
+    /// This session's number ([`Typed`]).
+    no: u64,
+    /// The document this session started from, until that is stored itself (on `line`).
+    base: RefCell<Option<Rc<[u8]>>>,
     generation: RefCell<Option<String>>,
     /// The line ([`Compacted`]) this session's document continues, once known.
     line: RefCell<Option<String>>,
-    pending: RefCell<Vec<Vec<u8>>>,
+    pending: RefCell<Vec<Typed>>,
     /// Something was typed while nothing counted it: the sync engine holds a body from its
     /// registration on, which comes after this sink's document is stored. Whoever
     /// registers the session (or finds its pane gone) counts it ([`register_body_session`]).
@@ -713,9 +741,12 @@ struct OutboundSink {
 }
 
 impl OutboundSink {
-    fn new(store: DocStore) -> Rc<Self> {
+    fn new(store: DocStore, book_id: &str) -> Rc<Self> {
         Rc::new(Self {
             store,
+            book_id: book_id.to_string(),
+            no: crate::unstored::next_sink(),
+            base: RefCell::new(None),
             generation: RefCell::new(None),
             line: RefCell::new(None),
             pending: RefCell::new(Vec::new()),
@@ -724,8 +755,14 @@ impl OutboundSink {
     }
 
     /// Record one local-edit delta: persist it under the live generation, or buffer
-    /// it until the generation is known.
+    /// it until the generation is known. Listed until then as typed and not stored
+    /// ([`crate::unstored`]), so a page that goes first can keep it.
     fn record(&self, delta: Vec<u8>) {
+        let onto = match (self.line.borrow().clone(), self.base.borrow().clone()) {
+            (Some(line), _) => Some(Onto::Line(line)),
+            (None, base) => base.map(Onto::Base),
+        };
+        let delta = Typed::begin(self.store.doc_id(), &self.book_id, self.no, onto, delta);
         match self.generation.borrow().clone() {
             Some(generation) => self.persist(generation, delta),
             None => {
@@ -763,16 +800,22 @@ impl OutboundSink {
                 return true;
             }
             let line = self.line.borrow().clone();
-            for (at, delta) in pending.iter().enumerate() {
-                match self.store.append_unlocked(line.as_deref(), &generation, next_delta_seq(), delta).await {
-                    Ok(Appended::Stored) => {}
+            self.base.borrow_mut().take();
+            pending.iter().for_each(|typed| typed.on_line(line.as_deref()));
+            let mut pending = std::collections::VecDeque::from(pending);
+            while let Some(typed) = pending.pop_front() {
+                match self.store.append_unlocked(line.as_deref(), &generation, next_delta_seq(), &typed.delta).await {
+                    Ok(Appended::Stored) => typed.stored(),
                     Ok(Appended::LineMoved) => {
                         // In front of what was typed since: deltas stay in order.
-                        self.pending.borrow_mut().splice(0..0, pending[at..].iter().cloned());
+                        self.pending.borrow_mut().splice(0..0, std::iter::once(typed).chain(pending));
                         *self.generation.borrow_mut() = Some(generation);
                         return false;
                     }
-                    Err(e) => log::warn!("local-first: append delta failed: {e}"),
+                    Err(e) => {
+                        log::warn!("local-first: {}: append delta failed: {e}", self.store.doc_id());
+                        refused(Rc::new(self.edit(generation.clone(), typed)));
+                    }
                 }
             }
         }
@@ -786,40 +829,206 @@ impl OutboundSink {
             *self.line.borrow_mut() = line;
         }
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
-        for delta in pending {
-            self.persist(generation.clone(), delta);
+        let line = self.line.borrow().clone();
+        self.base.borrow_mut().take();
+        for typed in pending {
+            typed.on_line(line.as_deref());
+            self.persist(generation.clone(), typed);
         }
     }
 
     /// Store one delta: in whichever generation is live by then (another tab may have
     /// compacted the document since this one did, [`DocStore::append_live`]). If another
     /// tab put a different document in its place, this tab adopts that one instead
-    /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside.
-    fn persist(&self, generation: String, delta: Vec<u8>) {
-        let seq = next_delta_seq();
-        let store = self.store.clone();
-        let line = self.line.borrow().clone();
+    /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside; or, once the
+    /// pane has let go of it, the copy it left is kept ([`crate::unstored::place_left`]).
+    fn persist(&self, generation: String, typed: Typed) {
+        let edit = Rc::new(self.edit(generation, typed));
         spawn(async move {
-            match store.append_live(line.as_deref(), &generation, seq, &delta).await {
-                Ok(Appended::Stored) => {}
-                Ok(Appended::LineMoved) => {
-                    if let Err(e) = adopt_moved_line(store.doc_id()).await {
-                        log::warn!("local-first: {}: could not take the stored document: {e}", store.doc_id());
-                    }
-                }
-                Err(e) => log::warn!("local-first: append delta failed: {e}"),
+            if !append_edit(&edit).await {
+                refused(edit);
             }
         });
     }
+
+    fn edit(&self, generation: String, typed: Typed) -> Edit {
+        let line = self.line.borrow().clone();
+        Edit { store: self.store.clone(), book_id: self.book_id.clone(), line, generation, typed }
+    }
+}
+
+// ── Edits the store refused ──────────────────────────────────────────────────
+
+/// One edit on its way into its document's stored log. If the store refuses it (it is full,
+/// say) it is tried again: with it missing, the log has a gap that what was typed after it
+/// waits on. It stays listed as not stored ([`Typed`]) too, so a page that goes keeps it.
+struct Edit {
+    store: DocStore,
+    book_id: String,
+    line: Option<String>,
+    generation: String,
+    typed: Typed,
+}
+
+thread_local! {
+    /// The edits the store has refused and not taken since, in the order they were refused.
+    static REFUSED: RefCell<Vec<Rc<Edit>>> = const { RefCell::new(Vec::new()) };
+    /// The timer of the next try, the tries so far, and whether one is running.
+    static REFUSED_AGAIN: Cell<Option<rinch_core::TimeoutHandle>> = const { Cell::new(None) };
+    static REFUSED_TRIES: Cell<u32> = const { Cell::new(0) };
+    static REFUSED_TRYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Append `edit` to its document's log. `false`: the store refused it.
+async fn append_edit(edit: &Rc<Edit>) -> bool {
+    let Edit { store, book_id, line, generation, typed } = edit.as_ref();
+    match store.append_live(line.as_deref(), generation, next_delta_seq(), &typed.delta).await {
+        Ok(Appended::Stored) => typed.stored(),
+        Ok(Appended::LineMoved) => {
+            let doc_id = store.doc_id();
+            if let Err(e) = adopt_moved_line(doc_id).await {
+                log::warn!("local-first: {doc_id}: could not take the stored document: {e}");
+            }
+            // Taken in with the editor's copy, unless the pane moved on first.
+            if typed.is_listed()
+                && let Err(e) = crate::unstored::place_left(store, book_id, typed).await
+            {
+                log::warn!("local-first: {doc_id}: could not keep what was typed as it closed: {e}");
+            }
+        }
+        Err(e) => {
+            log::warn!("local-first: {}: append delta failed: {e}", store.doc_id());
+            return false;
+        }
+    }
+    true
+}
+
+/// The store refused `edit`: keep it, and see to it that it is tried again.
+fn refused(edit: Rc<Edit>) {
+    // Its account is gone from this tab: nothing more is stored for it.
+    if !edit.typed.is_listed() {
+        return;
+    }
+    REFUSED.with(|r| r.borrow_mut().push(edit));
+    refused_again_later();
+    crate::unstored::publish_not_stored();
+}
+
+fn refused_again_later() {
+    if REFUSED_AGAIN.with(Cell::get).is_some() || REFUSED_TRYING.with(Cell::get) {
+        return;
+    }
+    let tries = REFUSED_TRIES.with(|t| t.replace(t.get().saturating_add(1)));
+    // A test tries again itself: its timers would fire on another thread.
+    #[cfg(test)]
+    let _ = tries;
+    #[cfg(not(test))]
+    REFUSED_AGAIN.with(|a| {
+        a.set(Some(rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(crate::open_page::delay_ms(tries), || {
+                REFUSED_AGAIN.with(|a| a.set(None));
+                retry_refused();
+            })
+        })))
+    });
+}
+
+/// Drop from [`REFUSED`] what is stored by now (appended, or with the rest of its document),
+/// or was let go of with its account.
+fn settle_refused() {
+    REFUSED.with(|r| r.borrow_mut().retain(|edit| edit.typed.is_listed()));
+}
+
+/// Append every refused edit again, in order, now.
+pub(crate) fn retry_refused() {
+    settle_refused();
+    let edits = REFUSED.with(|r| r.borrow().clone());
+    if edits.is_empty() || REFUSED_TRYING.with(|t| t.replace(true)) {
+        return;
+    }
+    if let Some(timer) = REFUSED_AGAIN.with(Cell::take) {
+        rinch_core::clear_timeout(timer);
+    }
+    spawn(async move {
+        for edit in edits.iter().filter(|edit| edit.typed.is_listed()) {
+            append_edit(edit).await;
+        }
+        REFUSED_TRYING.with(|t| t.set(false));
+        settle_refused();
+        if REFUSED.with(|r| r.borrow().is_empty()) {
+            REFUSED_TRIES.with(|t| t.set(0));
+        } else {
+            refused_again_later();
+        }
+        crate::unstored::publish_not_stored();
+        // Sent by now, most likely, without waiting for this. If not, a closed one goes now.
+        let docs: std::collections::BTreeMap<&str, &str> = edits
+            .iter()
+            .filter(|edit| !edit.typed.is_listed() && !body_is_bound(edit.store.doc_id()))
+            .map(|edit| (edit.store.doc_id(), edit.book_id.as_str()))
+            .collect();
+        for (doc_id, book_id) in docs {
+            crate::sync::closed_body_left(doc_id, book_id);
+        }
+    });
+}
+
+/// The bodies holding an edit the store refused.
+pub(crate) fn refused_docs() -> Vec<String> {
+    settle_refused();
+    REFUSED.with(|r| r.borrow().iter().map(|edit| edit.store.doc_id().to_string()).collect())
+}
+
+/// The account was let go of: nothing more is stored for it.
+pub(crate) fn forget_refused() {
+    REFUSED.with(|r| r.borrow_mut().clear());
+    REFUSED_TRIES.with(|t| t.set(0));
+    if let Some(timer) = REFUSED_AGAIN.with(Cell::take) {
+        rinch_core::clear_timeout(timer);
+    }
+}
+
+/// The edits to body `doc_id`, on `line`, that the store has refused so far.
+fn refused_on(doc_id: &str, line: Option<&str>) -> Vec<Rc<Edit>> {
+    settle_refused();
+    REFUSED.with(|r| {
+        let refused = r.borrow();
+        refused.iter().filter(|e| e.store.doc_id() == doc_id && e.line.as_deref() == line).cloned().collect()
+    })
+}
+
+/// `stored`, `store`'s document, with the edits to it that the store has refused so far: what
+/// this tab holds of the body once no editor does. For a reader that only sends it.
+pub(crate) async fn with_refused(store: &DocStore, mut stored: PersistedDoc) -> StorageResult<PersistedDoc> {
+    if refused_docs().iter().any(|doc_id| doc_id == store.doc_id()) {
+        let line = store.read_line().await?;
+        let refused = refused_on(store.doc_id(), line.as_deref());
+        stored.deltas.extend(refused.iter().map(|edit| edit.typed.delta.to_vec()));
+    }
+    Ok(stored)
+}
+
+/// `edits` are stored, with the whole of their document.
+fn refused_are_stored(edits: &[Rc<Edit>]) {
+    if edits.is_empty() {
+        return;
+    }
+    edits.iter().for_each(|edit| edit.typed.stored());
+    settle_refused();
+    crate::unstored::publish_not_stored();
 }
 
 /// Another tab put a different document in place of the body this tab holds open (the
 /// server's copy, after a §D8 conflict there): keep this tab's copy as a rescued copy and
 /// open the stored one in the editor, as that tab did. Nothing is merged across the two
-/// (they would concatenate). A no-op once this tab holds the stored line.
+/// (they would concatenate). A no-op once this tab holds the stored line, and when no pane
+/// holds the body any more: what was typed into it is then still listed as not stored
+/// ([`crate::unstored`]), which is how the caller knows.
 async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
-    let Some((handle, book_id, kind, claim, store, line)) = with_body_session(doc_id, |s| {
-        (s.handle.clone(), s.book_id.clone(), s.kind, s.claim, s.sink.store.clone(), s.sink.line.borrow().clone())
+    let Some((handle, book_id, kind, claim, store, line, was)) = with_body_session(doc_id, |s| {
+        let sink = &s.sink;
+        (s.handle.clone(), s.book_id.clone(), s.kind, s.claim, sink.store.clone(), sink.line.borrow().clone(), sink.no)
     }) else {
         return Ok(());
     };
@@ -855,11 +1064,16 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
             }
             None => {}
         }
+        if had_copy {
+            // All of it is in the copy just looked at: kept, or in the stored document.
+            crate::unstored::taken_in(was);
+        }
         // Again after keeping a copy, which awaits.
         if !claim.stands() {
             return Ok(None);
         }
-        let sink = OutboundSink::new(store.clone());
+        let sink = OutboundSink::new(store.clone(), &book_id);
+        *sink.line.borrow_mut() = stored_line.clone();
         let out = sink.clone();
         if handle
             .start_collaboration_guest(&stored.snapshot, move |delta| out.record(delta))
@@ -990,6 +1204,7 @@ fn claim_surface(surface: SurfaceId, doc_id: &str) -> bool {
         );
         return false;
     }
+    pane_leaves(surface);
     let no = NEXT_CLAIM.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -1016,6 +1231,25 @@ fn bound_elsewhere(surface: SurfaceId, doc_id: &str) -> Option<SurfaceId> {
         return None;
     }
     BOUND.with(|b| b.borrow().iter().find(|(s, d)| **s != surface && d.doc_id == doc_id).map(|(s, _)| *s))
+}
+
+/// `surface`'s editor is about to let go of its document: what was typed there and is not
+/// stored yet keeps the document it is part of ([`crate::unstored::pane_leaves`]). Nothing
+/// once the editor is detached, so a caller that detaches it first uses [`detach`].
+fn pane_leaves(surface: SurfaceId) {
+    let session = SESSIONS.with(|s| {
+        s.borrow().get(&surface).filter(|s| s.claim.stands()).map(|s| (s.doc_id.clone(), s.handle.clone()))
+    });
+    if let Some((doc_id, handle)) = session {
+        crate::unstored::pane_leaves(&doc_id, || handle.collab_snapshot());
+    }
+}
+
+/// End `surface`'s session and let go of its document ([`release_surface`]).
+pub(crate) fn detach(surface: SurfaceId, handle: &EditorHandle) {
+    pane_leaves(surface);
+    handle.stop_collaboration();
+    release_surface(surface);
 }
 
 /// Bind `surface` to no document and make its editor read-only: a node with no text of
@@ -1051,6 +1285,7 @@ pub(crate) fn release_surfaces() {
 /// abandons itself (it finds the surface holding nothing). The page flushes the pane
 /// first (§7.3 rule 4).
 pub(crate) fn release_surface(surface: SurfaceId) {
+    pane_leaves(surface);
     BOUND.with(|b| b.borrow_mut().remove(&surface));
     SESSIONS.with(|s| s.borrow_mut().remove(&surface));
     set_seed_stall(surface, None);
@@ -1080,6 +1315,11 @@ fn surface_holds(surface: SurfaceId, doc_id: &str) -> bool {
 pub(crate) fn surface_is_open(surface: SurfaceId) -> bool {
     BOUND.with(|b| b.borrow().get(&surface).is_some_and(|bound| bound.opening))
         || SESSIONS.with(|s| s.borrow().get(&surface).is_some_and(|session| session.claim.stands()))
+}
+
+/// The document `surface` is bound to, if any.
+pub(crate) fn doc_on(surface: SurfaceId) -> Option<String> {
+    BOUND.with(|b| b.borrow().get(&surface).map(|bound| bound.doc_id.clone())).filter(|d| !d.is_empty())
 }
 
 /// Whether some surface is bound to `doc_id` (its attach may still be running).
@@ -1255,21 +1495,28 @@ thread_local! {
     /// The surfaces whose stored document could not be opened, for the page to say so
     /// before anything is typed. App lifetime, as [`SLOW`].
     static NOT_OPENED: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
+    /// The surfaces with no text to show ([`NotAttached::Unreadable`]). App lifetime.
+    static UNREADABLE: Signal<Vec<SurfaceId>> = rinch_core::reactive::unowned(|| Signal::new(Vec::new()));
 }
 
 /// Record why `surface`'s body reaches no document, or (`None`) that nothing is known
 /// against it.
 fn set_seed_stall(surface: SurfaceId, why: Option<NotAttached>) {
     let failed = matches!(why, Some(NotAttached::NotOpened(_)));
+    let unreadable = matches!(why, Some(NotAttached::Unreadable));
     SEED_STALL.with(|s| match why {
         Some(why) => s.borrow_mut().insert(surface, why),
         None => s.borrow_mut().remove(&surface),
     });
-    let not_opened = NOT_OPENED.with(|s| *s);
-    if rinch_core::untracked(|| not_opened.with(|n| n.contains(&surface))) != failed {
-        not_opened.update(|n| {
+    list_surface(NOT_OPENED.with(|s| *s), surface, failed);
+    list_surface(UNREADABLE.with(|s| *s), surface, unreadable);
+}
+
+fn list_surface(list: Signal<Vec<SurfaceId>>, surface: SurfaceId, on: bool) {
+    if rinch_core::untracked(|| list.with(|n| n.contains(&surface))) != on {
+        list.update(|n| {
             n.retain(|s| *s != surface);
-            if failed {
+            if on {
                 n.push(surface);
             }
         });
@@ -1288,14 +1535,23 @@ pub(crate) fn could_not_open(surface: SurfaceId) -> bool {
     NOT_OPENED.with(|s| *s).with(|n| n.contains(&surface))
 }
 
+/// Whether there is no text to show for what `surface` shows
+/// ([`NotAttached::Unreadable`]). Reactive.
+pub(crate) fn no_text(surface: SurfaceId) -> bool {
+    UNREADABLE.with(|s| *s).with(|n| n.contains(&surface))
+}
+
 /// Why what is typed into a surface goes nowhere but its editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotAttached {
-    /// The text could not start a collaboration session (a table, a blockquote).
+    /// The text could not start a collaboration session (a task list).
     Unsupported(String),
     /// The document stored on this device could not be opened (its storage failed): the
     /// text is fine, and opening it again may do (P10c: it used to be called unsupported).
     NotOpened(String),
+    /// The server's copy cannot be read and this device has none (`crate::unreadable`): the
+    /// editor is empty, takes no typing, and is not what the page shows.
+    Unreadable,
 }
 
 /// Why this surface's body reaches no CRDT at all — the seed-time collaboration
@@ -1437,7 +1693,7 @@ pub fn attach_chapter(
     handle: EditorHandle,
     book_id: String,
     chapter_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     // The body the node names (phase P, P7b): never built from the id for a project
     // book, whose tree is the authority (a chapter cut to the notes keeps `chapter:X`, a
@@ -1447,6 +1703,9 @@ pub fn attach_chapter(
     use crate::local_project::BodyOpen;
     if !structure_is_open(&book_id) {
         hold_read_only(surface, &handle);
+        if seed_content.is_none() {
+            set_seed_stall(surface, Some(NotAttached::Unreadable));
+        }
         return;
     }
     let doc_id = match crate::local_project::body_to_open(&book_id, &chapter_id, BodyKind::Chapter) {
@@ -1466,7 +1725,8 @@ pub fn attach_chapter(
 }
 
 /// Attach `handle` on `surface` to chapter body `doc_id` of `book_id` (the document its
-/// node names, already resolved), seeding from `seed_content` if nothing is stored.
+/// node names, already resolved), seeding from `seed_content` if nothing is stored (never
+/// with `None`: the server has the text and cannot read it, `crate::unreadable`).
 ///
 /// Also how the P10a harness attaches its panes (`pages::book::perf_panes`): one surface
 /// each, through exactly this path.
@@ -1475,7 +1735,7 @@ pub(crate) fn attach_chapter_doc(
     handle: EditorHandle,
     book_id: String,
     doc_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Chapter);
 }
@@ -1487,7 +1747,7 @@ fn attach_body(
     handle: EditorHandle,
     book_id: String,
     doc_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
     kind: BodyKind,
 ) {
     let claimed = claim_surface(surface, &doc_id);
@@ -1503,7 +1763,7 @@ fn attach_body(
     handle.set_read_only(true);
     wait_for_text(surface, false);
     spawn(async move {
-        let attached = attach_claimed(claim, &handle, &book_id, &doc_id, &seed_content, kind).await;
+        let attached = attach_claimed(claim, &handle, &book_id, &doc_id, seed_content.as_deref(), kind).await;
         claim.attach_ended();
         // Also when it failed or attached nothing: the text on screen can be typed into, as
         // it always could, and the page says that it is not saved.
@@ -1622,7 +1882,7 @@ thread_local! {
     static PENDING_NAMES: RefCell<HashMap<String, PendingName>> = RefCell::new(HashMap::new());
 }
 
-fn name_is_pending(doc_id: &str) -> bool {
+pub(crate) fn name_is_pending(doc_id: &str) -> bool {
     PENDING_NAMES.with(|p| p.borrow().contains_key(doc_id))
 }
 
@@ -1964,7 +2224,7 @@ pub(crate) async fn has_seed(doc_id: &str) -> bool {
 
 /// Record the document body `doc_id` was seeded with from the server's text. Not for a
 /// body made on this device: no other copy exists, so there is nothing to carry onto.
-async fn record_seed_in(backend: &Rc<dyn Store>, doc_id: &str, snapshot: &[u8]) -> StorageResult<()> {
+pub(crate) async fn record_seed_in(backend: &Rc<dyn Store>, doc_id: &str, snapshot: &[u8]) -> StorageResult<()> {
     if BORN_HERE.with(|b| b.borrow().contains(doc_id)) {
         return Ok(());
     }
@@ -2385,6 +2645,25 @@ pub(crate) async fn preserve_local_bytes_in(
     .await
 }
 
+/// Whether a rescued copy of `doc_id` kept for this account is exactly `bytes`.
+async fn rescue_holds(backend: &Rc<dyn Store>, doc_id: &str, bytes: &[u8]) -> StorageResult<bool> {
+    let account = crate::account::current();
+    for (doc, slot) in rescued_copies_in(backend).await? {
+        if doc != doc_id {
+            continue;
+        }
+        let whose = backend.get(&rescue_account_key(&format!("{}{slot}", rescue_prefix(doc_id)))).await?;
+        if whose.as_deref() == account.as_deref().map(str::as_bytes)
+            && let Some(copy) = read_rescued_copy_in(backend, doc_id, &slot).await?
+            && copy.deltas.is_empty()
+            && copy.snapshot == bytes
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where a rescue records the account it was kept for (signed in when it was kept).
 fn rescue_account_key(base: &str) -> String {
     format!("{base}/account")
@@ -2681,9 +2960,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
     // between would be in neither the kept copy nor the new one. A new line: every other tab
     // holding this body adopts the server's copy at its next write rather than merging
     // its own (unrelated) one into it.
-    let sink = OutboundSink::new(store.clone());
+    let sink = OutboundSink::new(store.clone(), &book_id);
     let unsent = body_unsent(doc_id).await;
     let outcome = crate::doc_lock::locked(doc_id, async {
+        crate::unstored::restore_unlocked(&store).await;
         let seed = read_seed_in(&store.backend, doc_id).await?;
         let stored_line = store.read_line().await?;
         let stored = store.load().await?;
@@ -2747,6 +3027,10 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
                     (install, adopt, kept, carried)
                 }
             };
+        match adopt {
+            Some(_) => *sink.line.borrow_mut() = stored_line.clone(),
+            None => *sink.base.borrow_mut() = Some(install.as_slice().into()),
+        }
         let out = sink.clone();
         if handle
             .start_collaboration_guest(&install, move |delta| out.record(delta))
@@ -2776,7 +3060,11 @@ pub(crate) async fn install_server_body(doc_id: &str, closed_book: &str, bytes: 
         // stored, and will find the line moved: this tab is on the new one already, so
         // [`adopt_moved_line`] has nothing to take. (It took the stored document a second
         // time, with what had been typed since set aside.)
-        with_body_session(doc_id, |s| *s.sink.line.borrow_mut() = sink.line.borrow().clone());
+        with_body_session(doc_id, |s| {
+            *s.sink.line.borrow_mut() = sink.line.borrow().clone();
+            // Carried onto the copy installed, or kept beside it.
+            crate::unstored::taken_in(s.sink.no);
+        });
         drop_seed_in(&store.backend, doc_id).await;
         Ok(Outcome::Installed { kept, carried })
     })
@@ -2966,6 +3254,7 @@ async fn carry_closed_body_in(
         if bound_anywhere(doc_id) {
             return Ok(ClosedCarry::Open);
         }
+        crate::unstored::restore_unlocked(&store).await;
         let Some(seed) = read_seed_in(backend, doc_id).await? else {
             return Ok::<_, rinch_storage::StorageError>(ClosedCarry::Cannot);
         };
@@ -3416,12 +3705,33 @@ pub(crate) fn sweep_kept_note_saves(drop: impl Fn(&str, &str, &str) -> bool) -> 
 /// JSON the editor saves), or `None` when there is none to read whole (not stored here,
 /// or being replaced by another tab) or it does not load.
 pub(crate) async fn stored_body_content(doc_id: &str) -> StorageResult<Option<String>> {
-    match DocStore::open(doc_id).await?.load_whole().await? {
+    let store = DocStore::open(doc_id).await?;
+    crate::unstored::restore(&store).await;
+    match store.load_whole().await? {
         Stored::Whole(doc) => Ok(project_rescue(&doc)),
         _ => Ok(None),
     }
 }
 
+
+/// Whether this device's stored copy of closed body `doc_id` may be sent to take the place
+/// of a server copy that cannot be read, though nothing in it is unsent
+/// (`crate::unreadable`): it is one the server's own history was exchanged with (marked
+/// shared, and the document it may have been seeded with let go of, which an answered
+/// exchange does), it reads to the last byte, and there is text in it. A copy this device
+/// made for itself from the server's text is not sent unasked: opening it does that, as ever.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn may_put_back(doc_id: &str) -> StorageResult<bool> {
+    if !body_shares_server_history(doc_id).await? || has_seed(doc_id).await {
+        return Ok(false);
+    }
+    let store = DocStore::open(doc_id).await?;
+    crate::unstored::restore(&store).await;
+    Ok(match store.load_whole().await? {
+        Stored::Whole(doc) => read_body_strictly(&doc).is_some_and(|text| has_content(&text)),
+        _ => false,
+    })
+}
 
 const UNSENT_PREFIX: &str = "_unsent/";
 
@@ -3642,7 +3952,7 @@ async fn attach_claimed(
     handle: &EditorHandle,
     book_id: &str,
     doc_id: &str,
-    seed_content: &str,
+    seed_content: Option<&str>,
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     // Superseded before it began: the editor is another attach's already.
@@ -3671,7 +3981,7 @@ async fn attach_body_inner(
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     let claim = claim_on(surface, doc_id).expect("claimed first");
     handle.set_read_only(true); // As `attach_body` does.
-    attach_claimed(claim, handle, "book", doc_id, seed_content, kind).await
+    attach_claimed(claim, handle, "book", doc_id, Some(seed_content), kind).await
 }
 
 /// [`attach_claimed`]'s step under the document's lock.
@@ -3686,13 +3996,15 @@ async fn attach_body_locked(
     handle: &EditorHandle,
     book_id: &str,
     store: &DocStore,
-    seed_content: &str,
+    seed_content: Option<&str>,
     kind: BodyKind,
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     let doc_id = store.doc_id();
     // One-time recovery for documents written before the surface-binding fix: what is
     // stored once it is over is this body's document.
     body_docs_swept(&store.backend).await?;
+    // What was typed as an earlier page went away, and is not in the stored document yet.
+    crate::unstored::restore_unlocked(store).await;
 
     loop {
         // The line before the copy, as a replacement writes them ([`DocStore::replace_unlocked`]).
@@ -3717,9 +4029,18 @@ async fn attach_body_locked(
         }
 
         let Some(persisted) = loaded else {
+            // (An edit the store refused has nothing to go into: it stays listed.)
+            let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         };
-        let sink = OutboundSink::new(store.clone());
+        // With what an earlier pane typed into it and the store refused.
+        let mut persisted = persisted;
+        let refused = refused_on(doc_id, line.as_deref());
+        persisted.deltas.extend(refused.iter().map(|edit| edit.typed.delta.to_vec()));
+        let sink = OutboundSink::new(store.clone(), book_id);
+        // Stored already, on this line: what is typed before the compaction below is done
+        // continues it.
+        *sink.line.borrow_mut() = line.clone();
         let out = sink.clone();
         // The author may have clicked into the text shown while this waited.
         let opened = crate::pages::editor_utils::keeping_caret(handle, || {
@@ -3740,6 +4061,7 @@ async fn attach_body_locked(
         if !opened {
             // Base snapshot unreadable / out of the staged collab scope — the
             // editor is still untouched, so re-seed from REST and host afresh.
+            let Some(seed_content) = seed_content else { return Ok(no_text_to_show(claim, handle)) };
             return seed_and_host_kind(claim, handle, book_id, store, seed_content, kind).await;
         }
         // Typing has a document to go into from here on, buffered in the sink until that
@@ -3756,7 +4078,10 @@ async fn attach_body_locked(
             .compact_unlocked(line.as_deref(), |_| {}, || if claim.stands() { handle.collab_snapshot() } else { None })
             .await;
         let stored = match compacted {
-            Ok(Compacted::Published { generation, line }) => sink.settle(generation, Some(line)).await,
+            Ok(Compacted::Published { generation, line }) => {
+                refused_are_stored(&refused);
+                sink.settle(generation, Some(line)).await
+            }
             Ok(Compacted::LineMoved) => false,
             other => {
                 if let Err(e) = other {
@@ -3782,6 +4107,17 @@ async fn attach_body_locked(
     }
 }
 
+/// The server cannot read this body and this device holds no copy that opens: there is no
+/// text to show, and a document made here would be a blank passing for it. Nothing is stored,
+/// the editor takes no typing, and the page says why ([`NotAttached::Unreadable`]).
+fn no_text_to_show(claim: Claim, handle: &EditorHandle) -> Option<Rc<OutboundSink>> {
+    if claim.stands() {
+        hold_read_only(claim.surface, handle);
+        set_seed_stall(claim.surface, Some(NotAttached::Unreadable));
+    }
+    None
+}
+
 /// Keep what is buffered in `sink`, typed into `base`, as a rescued copy, unless the
 /// document stored in `base`'s place holds all of it.
 async fn keep_typed_aside(store: &DocStore, base: &PersistedDoc, sink: &OutboundSink) -> StorageResult<()> {
@@ -3792,13 +4128,16 @@ async fn keep_typed_aside(store: &DocStore, base: &PersistedDoc, sink: &Outbound
         if typed.is_empty() {
             return Ok(());
         }
-        copy.deltas.extend(typed);
+        copy.deltas.extend(typed.iter().map(|t| t.delta.to_vec()));
+        let done = || typed.iter().for_each(Typed::stored);
         if let Some(stored) = store.load().await?
             && body_adds_nothing(&copy, &stored, true)
         {
+            done();
             continue;
         }
         rescue_locked(store.doc_id(), keep_stored_copy(&store.backend, store.doc_id(), &copy)).await?;
+        done();
         announce_rescues().await;
     }
 }
@@ -3813,7 +4152,7 @@ pub fn attach_note(
     handle: EditorHandle,
     book_id: String,
     note_id: String,
-    seed_content: String,
+    seed_content: Option<String>,
 ) {
     // By the node's body name, as for a chapter (phase P, P7b). A bodiless note edits
     // `note:{id}` here and is given that name when text is first written into it
@@ -3822,6 +4161,9 @@ pub fn attach_note(
     if !structure_is_open(&book_id) {
         drop_unwritten_names();
         hold_read_only(surface, &handle);
+        if seed_content.is_none() {
+            set_seed_stall(surface, Some(NotAttached::Unreadable));
+        }
         return;
     }
     match crate::local_project::body_to_open(&book_id, &note_id, BodyKind::Note) {
@@ -3840,7 +4182,7 @@ pub fn attach_note(
     }
 }
 
-fn attach_note_body(surface: SurfaceId, handle: EditorHandle, book_id: String, doc_id: String, seed_content: String) {
+fn attach_note_body(surface: SurfaceId, handle: EditorHandle, book_id: String, doc_id: String, seed_content: Option<String>) {
     STRANDED.with(|s| s.borrow_mut().remove(&doc_id));
     crate::local_book::clear_notice(crate::local_project::NO_TEXT_NOTICE);
     attach_body(surface, handle, book_id, doc_id, seed_content, BodyKind::Note);
@@ -3878,14 +4220,14 @@ async fn seed_and_host_kind(
 ) -> StorageResult<Option<Rc<OutboundSink>>> {
     crate::pages::editor_utils::keeping_caret(handle, || kind.seed_editor(handle, seed_content));
 
-    let sink = OutboundSink::new(store.clone());
+    let sink = OutboundSink::new(store.clone(), book_id);
     let out = sink.clone();
     let snapshot = match handle.start_collaboration_host(move |delta| out.record(delta)) {
         Ok(snapshot) => snapshot,
         Err(e) => {
-            // Content outside the staged flat-text collab scope (a table, a
-            // blockquote). Leave the editor in normal REST-only mode — no local doc,
-            // no regression to editing/autosave where REST carries the body.
+            // Content outside the staged collab scope (a task list). Leave the editor in
+            // normal REST-only mode — no local doc, no regression to editing/autosave where
+            // REST carries the body.
             //
             // Where it does not (a cut-over book with sync on) this is the silent
             // half of the invisible-write bug: nothing downstream fails, so nothing
@@ -3900,6 +4242,7 @@ async fn seed_and_host_kind(
             return Ok(None);
         }
     };
+    *sink.base.borrow_mut() = Some(snapshot.as_slice().into());
     open_for_typing(claim, handle, book_id);
     // What it was seeded with, first: what the author types from here on is the difference,
     // carried onto the server's copy should that replace this one ([`install_server_body`]).
@@ -4703,7 +5046,7 @@ mod tests {
                     moves: RefCell::new(Some(Box::new(moves))),
                 });
                 use_test_backend(backend.clone());
-                let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc));
+                let sink = OutboundSink::new(DocStore::with_backend(backend.clone(), doc), "book");
                 // For "adopt", this tab's line is not the stored one: another tab moved it.
                 sink.publish(generation, Some(if step == "adopt" { "an older line".to_string() } else { line }));
                 assert!(claim_surface(surface, doc));
@@ -4786,7 +5129,7 @@ mod tests {
                     moves: RefCell::new(Some(Box::new(types))),
                 });
                 use_test_backend(backend.clone());
-                let sink = OutboundSink::new(DocStore::with_backend(backend, doc));
+                let sink = OutboundSink::new(DocStore::with_backend(backend, doc), "book");
                 sink.publish(generation, Some(if adopts { "an older line".to_string() } else { line }));
                 assert!(claim_surface(surface, doc));
                 register_body_session(BodySession {
@@ -4863,7 +5206,7 @@ mod tests {
         assert!(handle.insert_text("Not stored yet. "));
         let (generation, line) = block_on(DocStore::with_backend(disk.clone(), doc).replace_unlocked(mine)).unwrap();
         use_test_backend(backend.clone());
-        let sink = OutboundSink::new(DocStore::with_backend(backend, doc));
+        let sink = OutboundSink::new(DocStore::with_backend(backend, doc), "book");
         sink.publish(generation, Some(line));
         assert!(claim_surface(surface, doc));
         register_body_session(BodySession {
@@ -4949,6 +5292,120 @@ mod tests {
         // The last call comes after the lock is let go, before the new session is registered.
         // (Those inside the locked step cannot be interrupted so: the lock is what stops it.)
         assert_eq!(caret_stays.last(), Some(&true), "{caret_stays:?}");
+    }
+
+    /// The last key typed into a body reaches the store after another tab has put another
+    /// document there, and the pane goes at any of the steps between: closed, on to another
+    /// document, or back to this one. The key was counted as stored and was in neither
+    /// document. It is in the stored one (when that shares this one's history: merged, and
+    /// unsent) or in a rescued copy, once, before it stops being listed.
+    #[test]
+    fn a_key_stored_after_its_pane_closed_is_kept_when_another_tab_replaced_the_document() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Leaves {
+            Closed,
+            ToAnother,
+            Back,
+        }
+        let b = Bodies::new();
+        let doc = "chapter:closed-late";
+        let was_node = b.para("Written on device A. And more. Mine.");
+        for related in [false, true] {
+            for leaves in [Leaves::Closed, Leaves::ToAnother, Leaves::Back] {
+                let mut lost = Vec::new();
+                for at in 0.. {
+                    let what = format!("related {related}, {leaves:?} at call {at}");
+                    crate::account::take_account_for_test(Some("ada"));
+                    editable_for_test("book");
+                    let was = b.hosted(&was_node);
+                    let other_tabs = match related {
+                        false => b.canonical(),
+                        true => b.edited(&was, &was_node, &b.para("Other tab. Written on device A. And more. Mine.")),
+                    };
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+                    block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+                    let on_disk = DocStore::with_backend(disk.clone(), doc);
+                    let (generation, line) = block_on(on_disk.replace_unlocked(&was)).unwrap();
+                    let moves =
+                        Rc::new(MovesOn { inner: disk.clone(), doc, at: Cell::new(usize::MAX), moves: RefCell::new(None) });
+                    use_test_backend(moves.clone());
+                    let handle = crate::rinch_backend::create_editor();
+                    let typed = Rc::new(RefCell::new(Vec::new()));
+                    let out = typed.clone();
+                    handle.start_collaboration_guest(&was, move |delta| out.borrow_mut().push(delta)).expect("opens");
+                    let sink = OutboundSink::new(DocStore::with_backend(moves.clone(), doc), "book");
+                    sink.publish(generation, Some(line));
+                    assert!(claim_surface(375, doc));
+                    let session = |claim, sink: Rc<OutboundSink>| BodySession {
+                        doc_id: doc.into(),
+                        book_id: "book".into(),
+                        kind: BodyKind::Chapter,
+                        claim,
+                        handle: handle.clone(),
+                        sink,
+                    };
+                    register_body_session(session(claim_on(375, doc).unwrap(), sink.clone()));
+                    assert!(handle.insert_text("Last words. "));
+                    let last = typed.borrow_mut().pop().expect("a delta");
+
+                    // The other tab's, while the key waits for the lock.
+                    block_on(on_disk.replace_unlocked(&other_tabs)).unwrap();
+                    let left = Rc::new(Cell::new(false));
+                    *moves.moves.borrow_mut() = Some({
+                        let (handle, left, on_disk) = (handle.clone(), left.clone(), on_disk.clone());
+                        Box::new(move || {
+                            left.set(true);
+                            detach(375, &handle);
+                            match leaves {
+                                Leaves::Closed => {}
+                                Leaves::ToAnother => assert!(claim_surface(375, "note:the-next")),
+                                Leaves::Back => {
+                                    assert!(claim_surface(375, doc));
+                                    let claim = claim_on(375, doc).unwrap();
+                                    let again =
+                                        block_on(attach_claimed(claim, &handle, "book", doc, Some(""), BodyKind::Chapter));
+                                    register_body_session(BodySession {
+                                        doc_id: doc.into(),
+                                        book_id: "book".into(),
+                                        kind: BodyKind::Chapter,
+                                        claim,
+                                        handle,
+                                        sink: again.unwrap().unwrap(),
+                                    });
+                                    drop(on_disk);
+                                }
+                            }
+                        })
+                    });
+                    moves.at.set(at);
+                    sink.record(last);
+                    moves.at.set(usize::MAX);
+                    crate::unstored::keep_now();
+                    assert!(crate::unstored::page_gone_for_test().is_empty(), "{what}: still listed");
+
+                    let stored = project_rescue(&block_on(on_disk.load()).unwrap().unwrap()).unwrap();
+                    let mut places = vec![stored];
+                    for (kept, slot) in block_on(rescued_copies_in(&disk)).unwrap() {
+                        places.push(
+                            project_rescue(&block_on(read_rescued_copy_in(&disk, &kept, &slot)).unwrap().unwrap()).unwrap(),
+                        );
+                    }
+                    if places.iter().filter(|text| text.contains("Last words.")).count() != 1 {
+                        lost.push((at, places.clone()));
+                    }
+                    if related && left.get() && places[0].contains("Last words.") {
+                        assert!(places[0].contains("Other tab."), "{what}: {places:?}");
+                    }
+                    release_surface(375);
+                    crate::sync::forget_unsent_label(doc);
+                    if !left.get() {
+                        break;
+                    }
+                }
+                assert!(lost.is_empty(), "related {related}, {leaves:?}: {lost:?}");
+            }
+        }
     }
 
     /// Where a pane goes while an attach is at one of its store calls.
@@ -5100,7 +5557,7 @@ mod tests {
                     });
                     use_test_backend(backend.clone());
                     crate::sync::take_sent_for_test();
-                    attach_body(311, handle.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                    attach_body(311, handle.clone(), book.into(), doc.into(), Some("<p>Seeded.</p>".into()), BodyKind::Chapter);
                     let sent = crate::sync::take_sent_for_test();
                     let unsent = crate::sync::label_has_unsent(doc);
                     let case = format!("{doc} {goes:?} at call {at}");
@@ -5121,7 +5578,7 @@ mod tests {
                     if goes == Goes::Back && ran.get() {
                         // The attach that brought the author back, once it has the lock.
                         let again = crate::rinch_backend::create_editor();
-                        attach_body(311, again.clone(), book.into(), doc.into(), "<p>Seeded.</p>".into(), BodyKind::Chapter);
+                        attach_body(311, again.clone(), book.into(), doc.into(), Some("<p>Seeded.</p>".into()), BodyKind::Chapter);
                         let shown = shows(&again).expect("attached");
                         assert!(!typed.get() || shown.contains("During it."), "{case}: shown {shown}");
                     }
@@ -5231,7 +5688,7 @@ mod tests {
         let handle = crate::rinch_backend::create_editor();
         assert!(claim_surface(331, doc));
         let first = claim_on(331, doc).unwrap();
-        let first_sink = block_on(attach_claimed(first, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        let first_sink = block_on(attach_claimed(first, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().unwrap();
         let session = |claim, sink: &Rc<OutboundSink>| BodySession {
             doc_id: doc.into(),
             book_id: "book".into(),
@@ -5253,10 +5710,10 @@ mod tests {
         assert!(!body_is_open(doc), "its session was made under the first claim");
         assert!(surface_is_open(331), "being attached");
 
-        let sink = block_on(attach_claimed(second, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().unwrap();
+        let sink = block_on(attach_claimed(second, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().unwrap();
         register_body_session(session(second, &sink));
         // The first attach, run late: before it begins, and as it registers.
-        assert!(block_on(attach_claimed(first, &handle, "book", doc, "", BodyKind::Chapter)).unwrap().is_none());
+        assert!(block_on(attach_claimed(first, &handle, "book", doc, Some(""), BodyKind::Chapter)).unwrap().is_none());
         assert!(handle.is_collaborating(), "the editor stays attached");
         register_body_session(session(first, &first_sink));
         let current = with_body_session(doc, |s| Rc::ptr_eq(&s.sink, &sink));
@@ -5268,6 +5725,66 @@ mod tests {
         assert!(!surface_is_open(331), "held read-only: opening it again may do better");
         release_surface(331);
         crate::sync::forget_unsent_label(doc);
+    }
+
+    /// The server cannot read a body (`crate::unreadable`): with no copy here, nothing is
+    /// made in its place, and the editor takes no typing. With one, it opens as ever.
+    #[test]
+    fn a_text_nobody_can_show_is_not_opened_as_an_empty_one() {
+        let b = Bodies::new();
+        let doc = "chapter:unreadable";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+        use_test_backend(disk.clone());
+        let handle = crate::rinch_backend::create_editor();
+        assert!(claim_surface(341, doc));
+        let claim = claim_on(341, doc).unwrap();
+        assert!(block_on(attach_claimed(claim, &handle, "book", doc, None, BodyKind::Chapter)).unwrap().is_none());
+        assert!(no_text(341) && !surface_is_open(341) && !handle.is_collaborating());
+        assert!(handle.is_read_only());
+        assert_eq!(block_on(disk.list(doc)).unwrap(), Vec::<String>::new(), "nothing is stored for it");
+
+        // The text arrives by the sweep, and the pane opens it again.
+        let base = b.hosted(&b.para("Here again."));
+        block_on(DocStore::with_backend(disk, doc).replace_unlocked(&base)).unwrap();
+        assert!(claim_surface(341, doc));
+        assert!(!no_text(341));
+        let claim = claim_on(341, doc).unwrap();
+        assert!(block_on(attach_claimed(claim, &handle, "book", doc, None, BodyKind::Chapter)).unwrap().is_some());
+        assert_eq!(shows(&handle), Some(project_rescue(&whole(base)).unwrap()));
+        release_surface(341);
+        crate::sync::forget_unsent_label(doc);
+    }
+
+    /// What a device may send unasked in place of a body the server cannot read.
+    #[test]
+    fn only_a_copy_of_the_servers_own_text_is_put_back() {
+        let b = Bodies::new();
+        let may = |doc: &str, node: &rinch_editor_core::Node, shared: bool, seed: bool| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+            use_test_backend(disk.clone());
+            let bytes = b.hosted(node);
+            block_on(DocStore::with_backend(disk.clone(), doc).replace_unlocked(&bytes)).unwrap();
+            if shared {
+                block_on(mark_body_shares_server_history(doc)).unwrap();
+            }
+            if seed {
+                block_on(record_seed_in(&disk, doc, &bytes)).unwrap();
+            }
+            block_on(may_put_back(doc)).unwrap()
+        };
+        let text = b.para("Salt on the wind.");
+        assert!(may("chapter:theirs", &text, true, false));
+        assert!(!may("chapter:never-exchanged", &text, false, false));
+        assert!(!may("chapter:seeded", &text, true, true));
+        assert!(!may("chapter:blank", &b.doc(r#"{"type":"paragraph"}"#), true, false));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        use_test_backend(Rc::new(FsStore::open(dir.path()).unwrap()));
+        assert!(!block_on(may_put_back("chapter:none-here")).unwrap());
     }
 
     /// A store that cannot be read or written.
@@ -5285,6 +5802,75 @@ mod tests {
         }
         fn list(&self, _: &str) -> rinch_storage::StorageFuture<Vec<String>> {
             Box::pin(async { Err(rinch_storage::StorageError::Backend("gone".into())) })
+        }
+    }
+
+    /// A store that takes nothing while `full`, and counts the writes it was asked for.
+    struct Full {
+        inner: Rc<dyn Store>,
+        full: Rc<Cell<bool>>,
+        asked: Rc<Cell<u32>>,
+    }
+
+    impl Store for Full {
+        fn get(&self, key: &str) -> rinch_storage::StorageFuture<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put(&self, key: &str, value: &[u8]) -> rinch_storage::StorageFuture<()> {
+            self.asked.set(self.asked.get() + 1);
+            if self.full.get() {
+                return Box::pin(async { Err(rinch_storage::StorageError::Backend("full".into())) });
+            }
+            self.inner.put(key, value)
+        }
+        fn delete(&self, key: &str) -> rinch_storage::StorageFuture<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> rinch_storage::StorageFuture<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// Typing the store refused: sent with the stored copy meanwhile, stored once there is
+    /// room with nothing typed again, once, and dropped with its account.
+    #[test]
+    fn typing_the_store_refused_is_stored_once_there_is_room() {
+        let b = Bodies::new();
+        let doc = "chapter:full";
+        let base_node = b.para("Base.");
+        let base = b.hosted(&base_node);
+        let typed = b.edited(&base, &base_node, &b.para("Base. Typed."));
+        let delta = delta_between(&base, &typed);
+        for signs_out in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            let (full, asked) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+            let ds = DocStore::with_backend(
+                Rc::new(Full { inner: disk, full: full.clone(), asked: asked.clone() }),
+                doc,
+            );
+            let (generation, line) = block_on(ds.replace_unlocked(&base)).unwrap();
+            let sink = OutboundSink::new(ds.clone(), "book");
+            sink.publish(generation, Some(line));
+            full.set(true);
+            sink.record(delta.clone());
+            assert_eq!(refused_docs(), [doc]);
+            let stored = block_on(ds.load()).unwrap().unwrap();
+            assert!(stored.deltas.is_empty());
+            assert_eq!(block_on(with_refused(&ds, stored)).unwrap().deltas, [delta.clone()], "sent all the same");
+            retry_refused();
+            assert_eq!(refused_docs(), [doc], "still owed, once");
+            full.set(false);
+            if signs_out {
+                crate::unstored::forget_account();
+            }
+            retry_refused();
+            assert!(refused_docs().is_empty());
+            let deltas = block_on(ds.load()).unwrap().unwrap().deltas;
+            assert_eq!(deltas.len(), usize::from(!signs_out), "signs out: {signs_out}");
+            let before = asked.get();
+            retry_refused();
+            assert_eq!(asked.get(), before, "nothing is owed any more");
         }
     }
 
@@ -5373,7 +5959,7 @@ mod tests {
                     };
                     use_test_backend(backend);
                     BODY_RECOVERY.with(|r| r.set(Recovery::NotStarted));
-                    attach_body(361, handle.clone(), book.into(), doc.into(), rest.into(), BodyKind::Note);
+                    attach_body(361, handle.clone(), book.into(), doc.into(), Some(rest.into()), BodyKind::Note);
                     over.set(true);
 
                     assert_eq!(handle.is_read_only(), !can, "{case}");
@@ -5442,7 +6028,7 @@ mod tests {
                         at: Cell::new(at),
                         moves: RefCell::new(Some(Box::new(moves))),
                     }));
-                    attach_body(371, handle.clone(), "book".into(), doc.into(), "<p>Base.</p>".into(), BodyKind::Chapter);
+                    attach_body(371, handle.clone(), "book".into(), doc.into(), Some("<p>Base.</p>".into()), BodyKind::Chapter);
                     if ran.get() {
                         moves_seen += 1;
                         assert_eq!(handle.is_read_only(), read_only, "{next}, fails {fails}, at call {at}");
@@ -5530,7 +6116,7 @@ mod tests {
                 }
             };
             use_test_backend(Rc::new(Replaces { inner: disk.clone(), at: Cell::new(at), each: Box::new(each) }));
-            attach_body(381, handle.clone(), "book".into(), doc.into(), "<p>Base.</p>".into(), BodyKind::Chapter);
+            attach_body(381, handle.clone(), "book".into(), doc.into(), Some("<p>Base.</p>".into()), BodyKind::Chapter);
             assert!(!handle.is_read_only(), "at call {at}");
             let shown = text_in(&handle);
             release_surface(381);
@@ -5647,7 +6233,7 @@ mod tests {
         let (_dir, disk, _) = typed_and_unsent(&b, doc);
         let handle = crate::rinch_backend::create_editor();
         let attach =
-            || attach_body(341, handle.clone(), "book".into(), doc.into(), "<p>Served.</p>".into(), BodyKind::Chapter);
+            || attach_body(341, handle.clone(), "book".into(), doc.into(), Some("<p>Served.</p>".into()), BodyKind::Chapter);
         editable_for_test("book");
         use_test_backend(Rc::new(Fails));
         attach();
@@ -5680,7 +6266,7 @@ mod tests {
             let (_dir, disk, _) = typed_and_unsent(&b, doc);
             use_test_backend(disk);
             let handle = crate::rinch_backend::create_editor();
-            attach_body(351, handle.clone(), book.into(), doc.into(), String::new(), BodyKind::Chapter);
+            attach_body(351, handle.clone(), book.into(), doc.into(), Some(String::new()), BodyKind::Chapter);
             assert!(crate::sync::is_registered_for_test(doc), "{what}: open, its editor's exchange carries it");
             assert!(handle.insert_text("More. "));
             assert!(crate::sync::label_has_unsent(doc));
@@ -5804,6 +6390,69 @@ mod tests {
         let extra = b.edited(&shown, &shown_node, &b.para("Written on device A. And more. Stored. Only this tab."));
         assert_eq!(tab_copy_to_keep(Some(extra.clone()), &stored, false), Some(extra), "an extra sentence: kept");
         assert!(tab_copy_to_keep(Some(b"not a document".to_vec()), &stored, false).is_some());
+    }
+
+    /// The page went while a body opened here for the first time was still on its way into
+    /// the store: what was typed is kept with the document it was typed into, and the next
+    /// page puts both where they belong, whatever it finds there, and only once.
+    #[test]
+    fn typing_kept_with_its_own_document_is_taken_in_wherever_that_got_to() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Finds {
+            /// Nothing: the document never reached the store.
+            Nothing,
+            /// The document, stored after all.
+            Itself,
+            /// The server's copy, swept in since.
+            Servers,
+            /// The server's copy, rewritten where this device typed.
+            Conflict,
+        }
+        let b = Bodies::new();
+        for finds in [Finds::Nothing, Finds::Itself, Finds::Servers, Finds::Conflict] {
+            crate::account::take_account_for_test(Some("ada"));
+            let canonical = match finds {
+                Finds::Conflict => b.hosted(&b.para("Rewritten on device A.")),
+                _ => b.canonical(),
+            };
+            let (seed, seeded_node) = b.seeded_from(&b.canonical());
+            let typed_node = b.para("Written on device A. And more. Typed.");
+            let typed = b.edited(&seed, &seeded_node, &typed_node);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backend: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+            use_test_backend(backend.clone());
+            let doc = "chapter:first-open";
+            let store = DocStore::with_backend(backend.clone(), doc);
+
+            let sink = OutboundSink::new(store.clone(), "book");
+            *sink.base.borrow_mut() = Some(seed.as_slice().into());
+            sink.record(delta_between(&seed, &typed));
+            crate::unstored::keep_now();
+            let left = crate::unstored::page_gone_for_test();
+            assert_eq!(left.len(), 1, "{finds:?}");
+            match finds {
+                Finds::Nothing => {}
+                Finds::Itself => drop(block_on(store.replace_unlocked(&seed)).unwrap()),
+                Finds::Servers | Finds::Conflict => drop(block_on(store.replace_unlocked(&canonical)).unwrap()),
+            }
+            // Twice: the page may go again before the entry does.
+            for round in 0..2 {
+                crate::unstored::left_for_test(&left);
+                block_on(crate::unstored::restore(&store));
+                assert!(crate::unstored::page_gone_for_test().is_empty(), "{finds:?} {round}: forgotten");
+                let stored = crate::sync::body_whole(&block_on(store.load()).unwrap().expect("stored")).unwrap();
+                let shown: DocNode = serde_json::from_str(&project_rescue(&whole(stored)).unwrap()).unwrap();
+                let expected = if finds == Finds::Conflict { b.para("Rewritten on device A.") } else { typed_node.clone() };
+                assert_eq!(b.schema.node_from_doc(&shown).unwrap(), expected, "{finds:?} {round}");
+                let kept = block_on(rescued_copies_in(&backend)).unwrap().len();
+                assert_eq!(kept, usize::from(finds == Finds::Conflict), "{finds:?} {round}: kept aside once");
+            }
+            if finds == Finds::Nothing {
+                // What a 409 needs to carry the typing onto the server's copy.
+                assert_eq!(block_on(read_seed_in(&backend, doc)).unwrap(), Some(seed.clone()));
+            }
+            crate::sync::forget_unsent_label(doc);
+        }
     }
 
     /// A device typed into a chapter it had just seeded from the server's text, before its

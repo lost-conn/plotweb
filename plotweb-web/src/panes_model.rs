@@ -1181,10 +1181,11 @@ pub fn drop_zone_drawn(layout: &Layout, drawing: Drawing, pane: PaneId, fx: f32,
     }
 }
 
-/// The tab (or stop) a key on the tab strip moves to (§11, the WAI-ARIA tabs pattern): the
+/// The tab (or stop) a key on a tab strip moves to (§11, the WAI-ARIA tabs pattern; the
+/// panes' strip, and the manuscript page's Content and Settings): the
 /// one before or after `at` in reading order, round from either end, or the first or the
 /// last. `None` for any other key, or a tab that is not in `order`.
-pub fn tab_key(order: &[PaneId], at: PaneId, key: &str) -> Option<PaneId> {
+pub fn tab_key<T: Copy + PartialEq>(order: &[T], at: T, key: &str) -> Option<T> {
     let i = order.iter().position(|&id| id == at)?;
     let n = order.len();
     match key {

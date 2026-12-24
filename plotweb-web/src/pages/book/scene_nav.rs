@@ -40,11 +40,14 @@ fn timeline_node(selector: &str) -> Option<NodeHandle> {
     TIMELINE_ROOT.with(|r| r.borrow().as_ref().and_then(|root| root.query_selector(selector)))
 }
 
-/// The timeline's place: the page's scroll, and the drawing's sideways scroll.
-fn timeline_place() -> Option<(f64, f64)> {
-    let page = TIMELINE_ROOT.with(|r| r.borrow().clone())?;
-    let across = timeline_node(".tl-scroll").map_or(0.0, |s| s.scroll_left());
-    Some((page.scroll_top(), across))
+/// Where on screen the timeline's first element matching `selector` is.
+pub(super) fn timeline_rect(selector: &str) -> Option<rinch_core::reactive::ElementBounds> {
+    timeline_node(selector)?.bounding_rect()
+}
+
+/// The timeline's place: the page's scroll (the window it shows is its own state).
+fn timeline_place() -> Option<f64> {
+    Some(TIMELINE_ROOT.with(|r| r.borrow().clone())?.scroll_top())
 }
 
 /// Run `f` once laid out, and again once a page switch has surely landed, while the
@@ -152,13 +155,10 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
             store.sidebar_open.set(false);
             let place = pane.timeline_scroll.get();
             twice(state, move || {
-                if let Some((top, across)) = place {
-                    if let Some(page) = TIMELINE_ROOT.with(|r| r.borrow().clone()) {
-                        page.set_scroll_top(top);
-                    }
-                    if let Some(s) = timeline_node(".tl-scroll") {
-                        s.set_scroll_left(across);
-                    }
+                if let Some(top) = place
+                    && let Some(page) = TIMELINE_ROOT.with(|r| r.borrow().clone())
+                {
+                    page.set_scroll_top(top);
                 }
             });
             focus_once_drawn(state, move || focus_tick(&scene));
@@ -183,7 +183,7 @@ pub(super) fn back_from_scene(state: BookState, store: AppStore) -> bool {
     true
 }
 
-/// Whether scene `id` has a tick on the timeline (with "excluded & cut" on), and where
+/// Whether scene `id` has a tick on the timeline (with excluded and cut scenes shown), and where
 /// it is ([`super::timeline_layout::tick_place`]).
 pub(super) fn tick_place(state: BookState, store: AppStore, id: &str) -> Option<crate::scenes_model::Place> {
     let bid = state.bid_signal.get();
@@ -198,7 +198,7 @@ pub(super) fn tick_place(state: BookState, store: AppStore, id: &str) -> Option<
 
 /// A scene's *When* chip: the timeline, scrolled to that scene's tick, which has the
 /// keyboard. Its "Back to …" returns to the scene. An excluded or cut scene's tick shows
-/// only with "excluded & cut" on, so the chip turns it on.
+/// only with excluded and cut scenes shown, so the chip turns it on.
 pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, editor_top: f64) {
     let from = state.here();
     // Beside the scene, with panes (§3.2); a timeline on screen already is brought to the
@@ -219,14 +219,14 @@ pub(super) fn open_timeline_at(state: BookState, store: AppStore, scene: &str, e
 }
 
 /// Whether scene `scene` has a tick on the timeline as it is drawn now: an excluded or cut
-/// scene's is there only with "excluded & cut" on. Reactive.
+/// scene's is there only with excluded and cut scenes shown. Reactive.
 pub(super) fn tick_shown(state: BookState, store: AppStore, scene: &str) -> bool {
     tick_place(state, store, scene)
         .is_some_and(|p| p == crate::scenes_model::Place::Included || state.timeline_unread.get())
 }
 
 /// Bring the timeline to scene `scene`'s tick, as the author asked: an excluded or cut
-/// scene's shows only with "excluded & cut" on, so that is turned on. The keyboard stays
+/// scene's shows only with excluded and cut scenes shown, so that is turned on. The keyboard stays
 /// where it is.
 fn reveal(state: BookState, store: AppStore, scene: &str) {
     if tick_place(state, store, scene).is_some_and(|p| p != crate::scenes_model::Place::Included) {
@@ -235,8 +235,9 @@ fn reveal(state: BookState, store: AppStore, scene: &str) {
     scroll_to_tick(state, scene);
 }
 
-/// Scroll the timeline to scene `scene`'s tick, if it has one there.
+/// Bring the window and the page to scene `scene`'s tick, if it has one there.
 pub(super) fn scroll_to_tick(state: BookState, scene: &str) {
+    super::panes::timeline::show_scene(state, scene);
     let desk = format!(".tl-hit-scene[data-id=\"{scene}\"]");
     let phone = format!(".spine-scene[data-id=\"{scene}\"]");
     twice(state, move || {
@@ -262,9 +263,8 @@ fn focus_tick(id: &str) -> bool {
             on_drawing = selector.starts_with(".tl-hit");
         }
     }
-    // A scene behind a "+N" on the drawing (P8d): the "+N" that lists it (the spine,
-    // which has no cap, still has its entry: the one the screen hides takes no focus).
-    if !on_drawing && let Some(el) = timeline_node(&format!(".tl-hit-more[data-ids~=\"{id}\"]")) {
+    // One of several on the drawing with no room to tell apart: the number that holds it.
+    if !on_drawing && let Some(el) = timeline_node(&format!(".tl-count[data-ids~=\"{id}\"]")) {
         el.focus();
         found = true;
     }

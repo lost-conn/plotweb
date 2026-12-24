@@ -488,17 +488,19 @@ pub async fn sections(
     AuthSession(user_id): AuthSession,
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<super::beta::ManuscriptQuery>,
+    axum::extract::Query(on): axum::extract::Query<super::UnreadableQuery>,
 ) -> impl IntoResponse {
     if !verify_book_ownership(&state, &id, &user_id).await {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
-    let read = match q.manuscript.as_deref().map(str::trim) {
-        Some("all") => crate::manuscript::every_chapter(&state, &id).await.map(Some),
-        m => crate::manuscript::chapters(&state, &id, crate::manuscript::Which::param(m)).await,
+    let which = match q.manuscript.as_deref().map(str::trim) {
+        Some("all") => None,
+        m => Some(crate::manuscript::Which::param(m)),
     };
-    match read {
+    let mut unreadable = super::OnUnreadable::param(on.unreadable.as_deref());
+    match crate::manuscript::chapters(&state, &id, which, &mut unreadable).await {
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))),
-        Ok(Some(chapters)) => (StatusCode::OK, Json(json!(chapters))),
+        Ok(Some(chapters)) => (StatusCode::OK, Json(json!(Listed::mark(chapters, &unreadable.marked)))),
         Err(e) => {
             eprintln!("[books] book:{id}: sections: {e}");
             (

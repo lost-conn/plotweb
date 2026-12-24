@@ -48,6 +48,8 @@ pub(crate) fn leave(token: u64) {
     }
     PAGE.with(|p| p.borrow_mut().left = true);
     cancel_retry();
+    // Work this device could not store is tried once more as the author leaves it.
+    crate::unstored::try_again_now();
 }
 
 /// The tab changed hands ([`crate::account`]): no page is open, and nothing asked for on
@@ -77,7 +79,7 @@ pub(crate) fn may_pass(status: u16) -> bool {
 }
 
 /// How long to wait before attempt `tries` + 1: 2 s, doubling, a minute at most.
-fn delay_ms(tries: u32) -> u32 {
+pub(crate) fn delay_ms(tries: u32) -> u32 {
     2_000u32.saturating_mul(1 << tries.min(5)).min(60_000)
 }
 

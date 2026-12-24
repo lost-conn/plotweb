@@ -8,14 +8,17 @@ import {
   returnChrome,
   typeInEditor,
 } from "./helpers";
+import { clickRow, panesProject, ready, shows, typeIn } from "./panes-helpers";
 
 /**
  * Chrome fade-away while typing in the chapter editor.
  *
  * `.book-workspace.is-writing` / `.editor-layout.is-writing` are set for as
  * long as the author is actively typing (see `editor_writing` in
- * `pages/book/mod.rs`) *and* the per-device "Fade chrome while writing" switch
- * (Typography pane, `#pw-chrome-fade`) is on. On desktop (>= 769px, the
+ * `pages/book/mod.rs`) unless the per-device "While writing, hide" picker (Typography
+ * pane, `#pw-chrome-fade`) says "Nothing". With "Sidebar only" the sidebar (and beside
+ * panes the tools rail) goes and everything of the editor's stays, and only a reach for
+ * the sidebar brings it back. By default, on desktop (>= 769px, the
  * default Playwright viewport used here) the `.book-sidebar` (276px) and,
  * when open, the `.editor-feedback-sidebar` (300px) collapse all the way to
  * zero width over a 320ms transition (`--pw-dur-slow`) so `.editor-content`
@@ -189,20 +192,35 @@ test("moving the mouse into the top band brings the chrome back", async ({ page 
   await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
 });
 
-test("the chrome-fade switch, off, stops typing from collapsing anything", async ({ page }) => {
+/** Pick what goes while writing, in the Typography pane (`"1"` both, `"sidebar"`, `"0"`). */
+async function choose(page: Page, value: "1" | "sidebar" | "0") {
+  await returnChrome(page);
+  await page.locator("#tool-typography").click();
+  await page.locator("#pw-chrome-fade").selectOption(value);
+}
+
+const height = (at: ReturnType<typeof toolbar>) => at.evaluate((el) => el.getBoundingClientRect().height);
+const proseTop = async (page: Page) => (await page.locator("#editor-main [data-pm-editor] p").first().boundingBox())!.y;
+
+/** Only the sidebar is gone: the header and toolbar are as they were, and take a press. */
+async function onlyTheSidebarIsGone(page: Page) {
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
+  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe("0px");
+  for (const bar of [editorTopbar(page), toolbar(page)]) {
+    await expect(bar).toHaveCSS("opacity", "1");
+    await expect(bar).toHaveCSS("pointer-events", "auto");
+  }
+}
+
+test("nothing to hide: typing collapses nothing", async ({ page }) => {
   await openFreshChapter(page);
+  await expect(bookSidebar(page)).toBeVisible();
 
   await typeInEditor(page, "Turn the fade off.");
   await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await choose(page, "0");
 
-  // Reach the Typography pane the same way `spellcheck.spec.ts` does — via the
-  // footer tools strip, after bringing the (currently collapsed) chrome back.
-  await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
-  await page.locator("#pw-chrome-fade .rinch-switch").click();
-
-  // Switching off while nothing is collapsed just leaves it that way; typing
-  // more must never set `is-writing` again.
   await openChapter(page, "Chapter One");
   await typeInEditor(page, " Nothing should collapse now.");
   await page.waitForTimeout(500);
@@ -211,27 +229,137 @@ test("the chrome-fade switch, off, stops typing from collapsing anything", async
   await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
 });
 
-test("the chrome-fade switch stays off across a reload (per-device, not per-session)", async ({ page }) => {
+test("sidebar only: the toolbar stays, the prose does not move down or up, and using it brings nothing back", async ({
+  page,
+}) => {
   await openFreshChapter(page);
-
-  await typeInEditor(page, "Collapse first, then turn the fade off.");
-  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
-
-  await returnChrome(page);
-  await page.locator('.ws-tools .tool[data-tip="Typography"]').click();
-  await page.locator("#pw-chrome-fade .rinch-switch").click();
-
-  // Give the fire-and-forget local-storage write (`crate::chrome_settings::
-  // persist`) a moment to land before the reload that would otherwise race it.
-  await page.waitForTimeout(500);
-  await page.reload();
+  await choose(page, "sidebar");
   await openChapter(page, "Chapter One");
+  await typeInEditor(page, "A first line.");
+  await returnChrome(page);
+  const bars = [await height(editorTopbar(page)), await height(toolbar(page))];
+  const top = await proseTop(page);
 
-  // Still off after the reload — typing must not collapse anything.
-  await typeInEditor(page, "Still off after reload.");
+  await page.keyboard.type(" And more.");
+  await onlyTheSidebarIsGone(page);
+  // Past the transition.
   await page.waitForTimeout(500);
+  expect([await height(editorTopbar(page)), await height(toolbar(page))]).toEqual(bars);
+  expect(Math.abs((await proseTop(page)) - top)).toBeLessThan(1);
+
+  // The first button of the toolbar is at the window's left edge now: a trip to it, and a
+  // press, is not a reach for the sidebar. Nor is one anywhere else along the top or right.
+  const first = toolbar(page).locator(".rinch-action-icon").first();
+  const at = (await first.boundingBox())!;
+  expect(at.x).toBeLessThan(56);
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 4 });
+  await onlyTheSidebarIsGone(page);
+  await first.click();
+  await onlyTheSidebarIsGone(page);
+  const viewport = page.viewportSize()!;
+  await page.mouse.move(viewport.width / 2, 20);
+  await page.mouse.move(viewport.width - 10, 400);
+  await onlyTheSidebarIsGone(page);
+
+  // The left edge below the toolbar is.
+  await page.mouse.move(20, 400);
   await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
-  await expect.poll(async () => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
+  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
+
+  // And Escape.
+  await typeInEditor(page, " Again.");
+  await onlyTheSidebarIsGone(page);
+  await returnChrome(page);
+  await expect.poll(() => bookSidebar(page).evaluate((el) => getComputedStyle(el).width)).toBe(RESTING);
+});
+
+test("the choice stays across a reload (per-device, not per-session), each of the three", async ({ page }) => {
+  test.setTimeout(90_000);
+  await openFreshChapter(page);
+  for (const value of ["sidebar", "0", "1"] as const) {
+    await choose(page, value);
+    // Give the fire-and-forget local-storage write (`crate::chrome_settings::persist`) a
+    // moment to land before the reload that would otherwise race it.
+    await page.waitForTimeout(500);
+    await page.reload();
+    await openChapter(page, "Chapter One");
+    await typeInEditor(page, `Kept ${value}.`);
+    if (value === "sidebar") {
+      await onlyTheSidebarIsGone(page);
+    } else if (value === "0") {
+      await page.waitForTimeout(500);
+      await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+    } else {
+      await expect(editorLayout(page)).toHaveClass(/is-writing/);
+      await expect.poll(() => height(toolbar(page))).toBe(0);
+    }
+    await returnChrome(page);
+    await page.locator("#tool-typography").click();
+    await expect(page.locator("#pw-chrome-fade")).toHaveValue(value);
+    await openChapter(page, "Chapter One");
+  }
+});
+
+test("on a phone, sidebar only keeps the header and toolbar while writing", async ({ page }) => {
+  await openFreshChapter(page);
+  await choose(page, "sidebar");
+  await openChapter(page, "Chapter One");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await typeInEditor(page, "Thumbs.");
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await expect(editorLayout(page)).not.toHaveClass(/is-writing/);
+  await expect(editorTopbar(page)).toHaveCSS("opacity", "1");
+  await expect(toolbar(page)).toHaveCSS("opacity", "1");
+});
+
+test("beside another pane, sidebar only keeps each pane's strip, header and toolbar", async ({ page }) => {
+  test.setTimeout(120_000);
+  await panesProject(page, "Keep The Bars");
+  await clickRow(page, "Harbour");
+  await ready(page, 0);
+  await clickRow(page, "Cliff", "Shift");
+  await shows(page, 1, "Cliff");
+
+  const on = page.locator(".pane.on");
+  const panes = [page.locator(".pane-strip").first(), on.locator(".editor-topbar:visible"), on.locator(".toolbar:visible")];
+
+  // By default they fade with the sidebar.
+  await typeIn(page, 1, " Both.");
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  for (const bar of panes) await expect(bar).toHaveCSS("opacity", "0");
+  await expect(bookSidebar(page)).toHaveCSS("opacity", "0");
+
+  await choose(page, "sidebar");
+  await clickRow(page, "Cliff");
+  await shows(page, 1, "Cliff");
+  await typeIn(page, 1, " Sidebar only.");
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  await expect(bookSidebar(page)).toHaveCSS("opacity", "0");
+  for (const bar of panes) await expect(bar).toHaveCSS("opacity", "1");
+
+  // The toolbar is used without the sidebar coming back.
+  await on.locator(".toolbar:visible .rinch-action-icon").first().click();
+  await expect(bookWorkspace(page)).toHaveClass(/is-writing/);
+  // The sidebar keeps its place beside panes: the top of it is a reach too.
+  await page.mouse.move(20, 30);
+  await expect(bookWorkspace(page)).not.toHaveClass(/is-writing/);
+  await expect(bookSidebar(page)).toHaveCSS("opacity", "1");
+});
+
+test("sidebar only, mid-writing, at 1440px", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await registerNewUser(page);
+  const bookId = await createBook(page, "The Harbour Log");
+  await importChapters(page, bookId, [
+    { title: "Harbour", paragraphs: Array.from({ length: 8 }, () => "The tide came in over the flats while the lamps were still lit.") },
+  ]);
+  await openChapter(page, "Harbour");
+  await choose(page, "sidebar");
+  await openChapter(page, "Harbour");
+  await typeInEditor(page, " Writing now.");
+  await onlyTheSidebarIsGone(page);
+  await page.waitForTimeout(600);
+  if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/sidebar-only-1440.png` });
 });
 
 /** A chapter that fills the window, typed in, its chrome gone: the text is under the top band. */

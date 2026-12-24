@@ -17,6 +17,7 @@ use plotweb_common::{
 use rinch_core::Signal;
 use rinch_core::reactive::Owner;
 
+use super::beta_links::LinkForm;
 use crate::rinch_backend::EditorHandle;
 
 pub(super) use super::surface::PaneState;
@@ -63,6 +64,8 @@ pub(super) fn spellchecked_editor(pane: crate::panes_model::PaneId) -> EditorHan
     // Distinct `PluginKey`s, so neither displaces the other, and a decoration
     // from each over the same word lands as one span carrying both classes.
     crate::find::plugin::register(&handle, pane);
+    // The word tally, off until the project has a word goal (`crate::word_goals`).
+    crate::word_goals::register(&handle);
     // And the empty-editor prompt, for the same reason: its first non-empty text is what
     // installs it. Nothing shows until `book_page` gives it a text to show.
     handle.set_placeholder(CONTAINER_PLACEHOLDER);
@@ -110,6 +113,9 @@ pub(super) struct PaneTools {
     pub status_new_text: Signal<String>,
     pub status_error: Signal<Option<String>>,
     pub status_pending: Signal<Option<(String, String)>>,
+    /// The manuscript page's half in front where it is drawn as tabs; `None` until this
+    /// pane has shown the page ([`BookState::ms_half`] then says).
+    pub ms_half: Signal<Option<super::panes::ms_halves::Half>>,
 }
 
 impl PaneTools {
@@ -140,6 +146,7 @@ impl PaneTools {
             status_new_text: Signal::new(String::new()),
             status_error: Signal::new(None),
             status_pending: Signal::new(None),
+            ms_half: Signal::new(None),
         }
     }
 }
@@ -226,8 +233,8 @@ pub(super) struct BookState {
     /// width/height) while this is set. Set on `EditorHandle::on_change` (a real
     /// content edit — cross-platform, unlike guessing at DOM `keydown` on a
     /// surface that isn't `contenteditable`), but only when
-    /// `store.chrome_fade_enabled` is on (the per-device off switch — see
-    /// `crate::chrome_settings` — makes this a no-op); cleared on Escape or a
+    /// `store.chrome_fade` fades something (the per-device choice — see
+    /// `crate::chrome_settings`, which also says whether only the sidebar goes); cleared on Escape or a
     /// pointer move into a reveal zone (`chrome_zone::in_reveal_zone`) — no idle
     /// timeout, and a move over the prose itself does not count, so the chrome
     /// stays collapsed for as long as the author keeps looking at the page.
@@ -309,8 +316,9 @@ pub(super) struct BookState {
     pub beta_links: Signal<Vec<BetaReaderLink>>,
     pub beta_feedback: Signal<Vec<BetaFeedback>>,
     pub show_beta_link_modal: Signal<bool>,
-    pub new_beta_reader_name: Signal<String>,
-    pub new_beta_max_chapter: Signal<Option<i64>>,
+    /// The sheet a new link is made in, and the manuscript it was opened for.
+    pub new_link: LinkForm,
+    pub new_link_root: Signal<Option<String>>,
     pub show_feedback_sidebar: Signal<bool>,
 
     /// Per-feedback author reply drafts, keyed by feedback id. The reply
@@ -321,20 +329,19 @@ pub(super) struct BookState {
     /// Pending feedback scroll target: (selected_text, context_block)
     pub pending_feedback_scroll: Signal<Option<(String, String)>>,
 
-    // Edit beta link signals
+    /// The link being edited, and its sheet.
     pub editing_beta_link: Signal<Option<BetaReaderLink>>,
-    pub edit_beta_reader_name: Signal<String>,
-    pub edit_beta_max_chapter: Signal<Option<i64>>,
-    /// Raw text of the "Max chapters" number inputs. Bound to the inputs with
-    /// `value:` + `oninput:` and parsed on submit, so the value comes from state
-    /// rather than a DOM read (which no-oped on native).
-    pub new_beta_max_chapter_text: Signal<String>,
-    pub edit_beta_max_chapter_text: Signal<String>,
-    pub new_beta_pin_version: Signal<bool>,
-    pub edit_beta_pinned: Signal<bool>,
-    pub new_beta_username: Signal<String>,
-    pub edit_beta_username: Signal<String>,
+    pub edit_link: LinkForm,
+    /// Why the link in the open sheet was not made or saved.
     pub beta_link_error: Signal<Option<String>>,
+    /// Why the pause, resume or delete of a link (its id) did not happen: said wherever
+    /// that link is listed.
+    pub beta_list_error: Signal<Option<(String, String)>>,
+    /// The link last copied (its id) and whether it got to the clipboard: said wherever
+    /// that link is listed. `beta_copies` counts the presses, so only the last one's
+    /// "Copied" is taken down.
+    pub beta_copy: Signal<Option<(String, bool)>>,
+    pub beta_copies: Signal<u32>,
 
     // ── Import/export state ──────────────────────────────────────
     pub show_import_modal: Signal<bool>,
@@ -354,6 +361,12 @@ pub(super) struct BookState {
     pub export_selected: Signal<HashSet<String>>,
     pub export_loading: Signal<bool>,
     pub export_error: Signal<Option<String>>,
+    /// Where the desktop app saved the last export. On web the browser says so itself.
+    pub export_saved: Signal<Option<String>>,
+    /// Sending this device's unsent work before asking for the file.
+    pub export_sending: Signal<bool>,
+    /// Which press of the export button is waiting: a later opening ends an earlier one.
+    pub export_run: Signal<u32>,
 
     // ── Notes state ───────────────────────────────────────────────
     /// The sigil token the caret is sitting at the end of, and where the caret is, so
@@ -404,22 +417,19 @@ pub(super) struct BookState {
     /// How the entity lanes are stacked. Here rather than in the timeline so it survives
     /// leaving it and coming back, like the filter.
     pub timeline_order: Signal<super::timeline_layout::LaneOrder>,
-    /// The holding-rail note being dragged onto the line.
+    /// The undated scene or note being dragged onto the line.
     pub timeline_dragging: Signal<Option<String>>,
-    /// Where on the plot a drag is hovering, as a fraction of its width — what a drop
-    /// turns into a date. `None` off the plot.
+    /// Where on the plot that drag is, in pixels: what a drop turns into a date. `None`
+    /// off the plot.
     pub timeline_drop: Signal<Option<f32>>,
-    /// Which timeline zones are on (card 6). The pane keeps at least one on.
-    pub timeline_ribbon: Signal<bool>,
-    pub timeline_lanes: Signal<bool>,
-    /// The Manuscripts zone's "Show excluded and cut" (P8c, §3.3): off by default.
+    /// The window it shows, what is folded, followed or open in it.
+    pub timeline: super::panes::timeline::TimelineView,
+    /// Whether excluded and cut scenes show too (P8c, §3.3): off by default.
     pub timeline_unread: Signal<bool>,
-    /// The ribbon bar being dragged by its handle, to nest it or take it out.
+    /// The event being dragged, to nest it or take it out.
     pub ribbon_dragging: Signal<Option<String>>,
-    /// What that drag is over: `Some(Some(id))` a bar, `Some(None)` the empty ribbon.
+    /// What that drag is over: `Some(Some(id))` an event, `Some(None)` the empty row.
     pub ribbon_over: Signal<Option<Option<String>>>,
-    /// Why the last drop was refused, shown until the next drag starts.
-    pub ribbon_refusal: Signal<Option<String>>,
 
     // ── History state ─────────────────────────────────────────────
     /// The history list: recent versions and the archive, each paged on its own.
@@ -489,8 +499,9 @@ pub(super) struct BookState {
     /// saves it first, so a click on ↑ ↓ ✕ (rinch fires it on press, before the field's
     /// blur) never loses it.
     pub status_pending: Signal<Option<(String, String)>>,
-    /// The timeline's open "+N" list (P8d): the key of the target it belongs to.
-    pub timeline_more: Signal<Option<String>>,
+    /// The tab of the manuscript page chosen last (`panes::ms_halves`): what a pane that
+    /// has not shown the page yet opens it on, while the project is open.
+    pub ms_half: Signal<super::panes::ms_halves::Half>,
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
@@ -699,8 +710,8 @@ impl BookState {
             beta_links: Signal::new(Vec::new()),
             beta_feedback: Signal::new(Vec::new()),
             show_beta_link_modal: Signal::new(false),
-            new_beta_reader_name: Signal::new(String::new()),
-            new_beta_max_chapter: Signal::new(None),
+            new_link: LinkForm::new(),
+            new_link_root: Signal::new(None),
             show_feedback_sidebar: tools.show_feedback_sidebar,
 
             reply_drafts: Signal::new(HashMap::new()),
@@ -708,15 +719,11 @@ impl BookState {
             pending_feedback_scroll: Signal::new(None),
 
             editing_beta_link: Signal::new(None),
-            edit_beta_reader_name: Signal::new(String::new()),
-            edit_beta_max_chapter: Signal::new(None),
-            new_beta_max_chapter_text: Signal::new(String::new()),
-            edit_beta_max_chapter_text: Signal::new(String::new()),
-            new_beta_pin_version: Signal::new(false),
-            edit_beta_pinned: Signal::new(false),
-            new_beta_username: Signal::new(String::new()),
-            edit_beta_username: Signal::new(String::new()),
+            edit_link: LinkForm::new(),
             beta_link_error: Signal::new(None),
+            beta_list_error: Signal::new(None),
+            beta_copy: Signal::new(None),
+            beta_copies: Signal::new(0),
 
             show_import_modal: Signal::new(false),
             import_preview: Signal::new(Vec::new()),
@@ -732,6 +739,9 @@ impl BookState {
             export_selected: Signal::new(HashSet::new()),
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
+            export_saved: Signal::new(None),
+            export_sending: Signal::new(false),
+            export_run: Signal::new(0),
 
             sigil_active: tools.sigil_active,
             sigil_caret: tools.sigil_caret,
@@ -752,12 +762,10 @@ impl BookState {
             timeline_order: Signal::new(Default::default()),
             timeline_dragging: Signal::new(None),
             timeline_drop: Signal::new(None),
-            timeline_ribbon: Signal::new(true),
-            timeline_lanes: Signal::new(true),
+            timeline: super::panes::timeline::TimelineView::new(),
             timeline_unread: Signal::new(false),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),
-            ribbon_refusal: Signal::new(None),
             ghost_visible: Signal::new(false),
             ghost_pos: Signal::new((0.0, 0.0)),
             ghost_label: Signal::new(String::new()),
@@ -801,7 +809,7 @@ impl BookState {
             status_new_text: tools.status_new_text,
             status_error: tools.status_error,
             status_pending: tools.status_pending,
-            timeline_more: Signal::new(None),
+            ms_half: Signal::new(Default::default()),
 
             show_book_settings_modal: Signal::new(false),
             edit_book_title: Signal::new(String::new()),
