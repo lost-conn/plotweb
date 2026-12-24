@@ -1446,26 +1446,66 @@ pub fn name_list(names: &[String]) -> String {
     }
 }
 
-/// What the sheet says when the duplicate is refused because `names` will not be sent
-/// this session (`sign_in`: the server wants a sign-in; else delivery was given up).
-pub fn dup_stuck_message(names: &[String], sign_in: bool) -> String {
+/// What waits for this device's unsent work and then asks the server for what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendFor {
+    Copy,
+    Export,
+}
+
+/// What the sheet says when `what` is refused because `names` will not be sent this
+/// session (`sign_in`: the server wants a sign-in; else delivery was given up).
+pub fn stuck_message(what: SendFor, names: &[String], sign_in: bool) -> String {
+    let (not_done, then) = match what {
+        SendFor::Copy => ("The copy was not made", "make the copy"),
+        SendFor::Export => ("Nothing was exported", "export"),
+    };
     let fix = if sign_in {
-        "Sign in again to send them, then make the copy."
+        format!("Sign in again to send them, then {then}.")
     } else {
-        "They are kept on this device; reload PlotWeb to try sending them again, then make the copy."
+        format!("They are kept on this device; reload PlotWeb to try sending them again, then {then}.")
     };
     format!(
-        "The copy was not made: this device's changes to {} could not be sent to the server. {fix}",
-        name_list(names)
+        "{not_done}: this device's changes to {} could not be sent to the server. {fix}",
+        what_is_unsent(names)
     )
 }
 
 /// What the sheet says when the wait ran out with `names` still unsent.
-pub fn dup_too_long_message(names: &[String]) -> String {
+pub fn too_long_message(what: SendFor, names: &[String]) -> String {
+    let not_done = match what {
+        SendFor::Copy => "the copy was not made",
+        SendFor::Export => "nothing was exported",
+    };
     format!(
-        "This device's last changes to {} have not reached the server yet, so the copy was not made. Try again in a moment.",
-        name_list(names)
+        "This device's last changes to {} have not reached the server yet, so {not_done}. Try again in a moment.",
+        what_is_unsent(names)
     )
+}
+
+/// [`name_list`], with something to say when nothing can be named (no tree to read).
+fn what_is_unsent(names: &[String]) -> String {
+    if names.is_empty() { "this project".to_string() } else { name_list(names) }
+}
+
+/// The bodies an export of manuscript `root` prints, so what this device must have sent
+/// first: those of the included nodes under each `chosen` section (`None`: under the
+/// manuscript itself, its own text too).
+pub fn export_docs(tree: &Tree, root: &str, chosen: Option<&[String]>) -> BTreeSet<String> {
+    let tops: Vec<&str> = match chosen {
+        Some(ids) => ids.iter().map(String::as_str).collect(),
+        None => vec![root],
+    };
+    tops.into_iter()
+        .flat_map(|top| tree.subtree(top))
+        .filter(|id| tree.included(id.as_str()))
+        .filter_map(|id| tree.record(id.as_str()).and_then(|r| r.body.clone()))
+        .collect()
+}
+
+/// The export sheet's button.
+pub fn export_button_label(chosen: usize) -> String {
+    format!("Export {chosen} chapter{}", if chosen == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -1546,9 +1586,29 @@ mod tests {
         );
         let five: Vec<String> = ["A", "B", "C", "D", "E"].iter().map(|s| s.to_string()).collect();
         assert_eq!(name_list(&five), "A, B, C and 2 more");
-        assert!(dup_stuck_message(&names[1..2], false).contains("\u{201c}One\u{201d} could not be sent"));
-        assert!(dup_stuck_message(&names[1..2], true).contains("Sign in again"));
-        assert!(dup_too_long_message(&names[2..]).contains("changes to \u{201c}Two\u{201d} have not reached"));
+        assert!(stuck_message(SendFor::Copy, &names[1..2], false).contains("\u{201c}One\u{201d} could not be sent"));
+        assert!(stuck_message(SendFor::Copy, &names[1..2], true).contains("Sign in again"));
+        assert!(too_long_message(SendFor::Copy, &names[2..]).contains("changes to \u{201c}Two\u{201d} have not reached"));
+    }
+
+    #[test]
+    fn an_export_waits_only_for_what_it_prints_and_says_so() {
+        let mut p = book();
+        let src = root(&p);
+        let chosen = ["c2".to_string()];
+        let docs = |p: &Project, chosen: Option<&[String]>| export_docs(&p.tree(), &src, chosen).into_iter().collect::<Vec<_>>();
+        assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c2", "chapter:c3"], "no note's");
+        assert_eq!(docs(&p, Some(&chosen)), ["chapter:c2"], "only the chosen section's");
+        plotweb_crdt::project::binder::set_excluded(&mut p, "c2", true).unwrap();
+        assert_eq!(docs(&p, None), ["chapter:c1", "chapter:c3"], "an excluded one is not printed");
+
+        assert_eq!(export_button_label(0), "Export 0 chapters");
+        assert_eq!(export_button_label(1), "Export 1 chapter");
+        assert_eq!(export_button_label(2), "Export 2 chapters");
+        let one = ["\u{201c}One\u{201d}".to_string()];
+        assert!(stuck_message(SendFor::Export, &one, false).starts_with("Nothing was exported: "));
+        assert!(stuck_message(SendFor::Export, &one, true).ends_with("Sign in again to send them, then export."));
+        assert!(too_long_message(SendFor::Export, &[]).contains("changes to this project have not reached"));
     }
 
     #[test]

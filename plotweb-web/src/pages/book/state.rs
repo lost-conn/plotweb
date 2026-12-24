@@ -363,6 +363,10 @@ pub(super) struct BookState {
     pub export_error: Signal<Option<String>>,
     /// Where the desktop app saved the last export. On web the browser says so itself.
     pub export_saved: Signal<Option<String>>,
+    /// Sending this device's unsent work before asking for the file.
+    pub export_sending: Signal<bool>,
+    /// Which press of the export button is waiting: a later opening ends an earlier one.
+    pub export_run: Signal<u32>,
 
     // ── Notes state ───────────────────────────────────────────────
     /// The sigil token the caret is sitting at the end of, and where the caret is, so
@@ -736,6 +740,8 @@ impl BookState {
             export_loading: Signal::new(false),
             export_error: Signal::new(None),
             export_saved: Signal::new(None),
+            export_sending: Signal::new(false),
+            export_run: Signal::new(0),
 
             sigil_active: tools.sigil_active,
             sigil_caret: tools.sigil_caret,

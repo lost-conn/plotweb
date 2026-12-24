@@ -1,9 +1,21 @@
-import { test, expect, Page } from "@playwright/test";
-import { addChapter, createBook, openBetaReadersPane, registerNewUser } from "./helpers";
+import fs from "node:fs";
+import { test, expect, Download, Page } from "@playwright/test";
+import {
+  addChapter,
+  chapterRow,
+  createBook,
+  openBetaReadersPane,
+  registerNewUser,
+  returnChrome,
+  serverChapterId,
+  typeInEditor,
+  unsentLabels,
+} from "./helpers";
 
 /**
- * Getting things out of the app: the export dialog's download, a beta link's Copy button
- * (which says whether it copied), and a link made or saved with no name, which says so.
+ * Getting things out of the app: the export dialog's download (which first sends what this
+ * device has not sent, and refuses offline), a beta link's Copy button (which says whether
+ * it copied), and a link made or saved with no name, which says so.
  */
 
 async function readers(page: Page): Promise<string> {
@@ -98,7 +110,7 @@ test("the export dialog downloads the file and closes, and shows a refusal", asy
   await open();
   const [download] = await Promise.all([
     page.waitForEvent("download"),
-    sheet.getByRole("button", { name: "Export 1 chapters" }).click(),
+    sheet.getByRole("button", { name: "Export 1 chapter" }).click(),
   ]);
   expect(download.suggestedFilename()).toMatch(/\.md$/);
   await expect(sheet).toHaveCount(0);
@@ -107,7 +119,105 @@ test("the export dialog downloads the file and closes, and shows a refusal", asy
     route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "The export failed." }) }),
   );
   await open();
-  await sheet.getByRole("button", { name: "Export 1 chapters" }).click();
+  await sheet.getByRole("button", { name: "Export 1 chapter" }).click();
   await expect(sheet.getByRole("alert")).toHaveText("The export failed.");
-  await expect(sheet.getByRole("button", { name: "Export 1 chapters" })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "Export 1 chapter" })).toBeVisible();
+});
+
+/** A new project on screen with nothing left to send. */
+async function quietProject(page: Page): Promise<string> {
+  await registerNewUser(page);
+  const bookId = await createBook(page, "Tide Tables");
+  await expect(page.locator("#binder .brow-wrap.ms .brow")).toBeVisible();
+  await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+  return bookId;
+}
+
+/** Hold every push matching `url` until the returned function is called. */
+async function holdPushes(page: Page, url: RegExp): Promise<() => void> {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((ok) => (release = ok));
+  await page.route(url, async (route) => {
+    if (route.request().method() === "POST") await gate;
+    await route.continue().catch(() => {});
+  });
+  return release;
+}
+
+async function openExport(page: Page) {
+  await returnChrome(page);
+  await page.locator("#binder .brow-wrap.ms .brow").click();
+  await page.locator("#manuscript-view").getByRole("button", { name: "Export" }).click();
+}
+
+const written = async (download: Download) => fs.readFileSync(await download.path(), "utf8");
+
+test("a chapter just added and written is sent before the export, and is in the file", async ({ page }) => {
+  const bookId = await quietProject(page);
+  // Nothing of the new chapter reaches the server until released.
+  const release = await holdPushes(page, new RegExp(`/api/books/${bookId}/sync/`));
+  await addChapter(page, "Low water");
+  await chapterRow(page, "Low water").locator(".brow").click();
+  await typeInEditor(page, "The sand bar showed at noon.");
+  await openExport(page);
+  const sheet = page.locator(".pw-sheet-body:visible");
+
+  let downloads = 0;
+  page.on("download", () => downloads++);
+  const download = page.waitForEvent("download");
+  await sheet.getByRole("button", { name: "Export 1 chapter" }).click();
+  await expect(sheet.locator("#export-progress")).toHaveText("Sending this device's last changes first…");
+  await page.waitForTimeout(1_500);
+  expect(downloads, "not asked for while the chapter is unsent").toBe(0);
+
+  release();
+  const file = await written(await download);
+  expect(file).toContain("Low water");
+  expect(file).toContain("The sand bar showed at noon.");
+  await expect(sheet).toHaveCount(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("an export of one chapter does not wait for another's unsent text", async ({ page }) => {
+  const bookId = await quietProject(page);
+  await addChapter(page, "Low water");
+  await addChapter(page, "High water");
+  const high = await serverChapterId(page, bookId, "High water");
+  const sync = new RegExp(`/sync/chapter:${high}`);
+  const adopted = page.waitForResponse((r) => sync.test(r.url()) && r.ok(), { timeout: 30_000 });
+  await chapterRow(page, "High water").locator(".brow").click();
+  await adopted;
+  await expect.poll(() => unsentLabels(page), { timeout: 30_000 }).toEqual([]);
+  await page.waitForTimeout(1_000);
+  const release = await holdPushes(page, sync);
+  await typeInEditor(page, "Not yet sent.");
+  await expect.poll(() => unsentLabels(page), { timeout: 15_000 }).toContain(`chapter:${high}`);
+
+  await openExport(page);
+  const sheet = page.locator(".pw-sheet-body:visible");
+  await sheet.getByText("High water", { exact: true }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    sheet.getByRole("button", { name: "Export 1 chapter" }).click(),
+  ]);
+  const file = await written(download);
+  expect(file).toContain("Low water");
+  expect(file).not.toContain("High water");
+  release();
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("offline, an export is refused and says why", async ({ page, context }) => {
+  await quietProject(page);
+  await addChapter(page, "Low water");
+  await openExport(page);
+  const sheet = page.locator(".pw-sheet-body:visible");
+  let downloads = 0;
+  page.on("download", () => downloads++);
+  await context.setOffline(true);
+  await sheet.getByRole("button", { name: "Export 1 chapter" }).click();
+  await expect(sheet.getByRole("alert")).toHaveText("Exporting needs a connection. Try again when you are back online.");
+  await expect(sheet.getByRole("button", { name: "Export 1 chapter" })).toBeVisible();
+  expect(downloads).toBe(0);
+  await context.setOffline(false);
 });

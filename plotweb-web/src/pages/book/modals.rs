@@ -51,6 +51,9 @@ pub(super) fn open_export(state: BookState, store: AppStore) {
     state.export_error.set(None);
     state.export_saved.set(None);
     state.export_loading.set(false);
+    state.export_sending.set(false);
+    // A wait left over from the sheet's last opening exports nothing.
+    state.export_run.set(state.export_run.get() + 1);
     state.show_export_modal.set(true);
 }
 
@@ -124,6 +127,7 @@ where
         export_selected,
         export_loading,
         export_saved,
+        export_sending,
         ..
     } = state;
 
@@ -661,6 +665,12 @@ where
                         Text { size: "sm", color: "red", {err} }
                     }
                 }
+                if export_sending.get() {
+                    Space { h: "sm" }
+                    div { id: "export-progress",
+                        Text { size: "sm", color: "dimmed", {super::send_first::SENDING} }
+                    }
+                }
                 div { class: "export-saved", role: "status",
                     {move || export_saved.get().map(|path| format!("Saved to {path}")).unwrap_or_default()}
                 }
@@ -677,64 +687,11 @@ where
                         {move || if export_saved.get().is_some() { "Close" } else { "Cancel" }}
                     }
                     Button {
-                        onclick: move || {
-                            // One file at a time.
-                            if export_loading.get() {
-                                return;
-                            }
-                            let sel = export_selected.get();
-                            if sel.is_empty() {
-                                export_error.set(Some("Select at least one chapter.".to_string()));
-                                return;
-                            }
-                            let bid = bid_signal.get();
-                            let fmt = export_format.get();
-                            let root = super::open_ms::current(state, store);
-                            let offered = crate::local_book::export_choices(&bid, &store.chapters.get(), root.as_deref());
-                            let total = offered.len();
-                            // Named only when the project has several (P9c, §5.3).
-                            let ms = super::open_ms::query(super::open_ms::param(state, store).as_deref(), '&');
-                            // Whole book → omit the chapters param entirely.
-                            let url = if sel.len() >= total && offered.iter().all(|c| sel.contains(&c.id)) {
-                                format!("/api/books/{}/export?format={}{ms}", bid, fmt)
-                            } else {
-                                let ids: Vec<String> = offered
-                                    .iter()
-                                    .filter(|c| sel.contains(&c.id))
-                                    .map(|c| c.id.clone())
-                                    .collect();
-                                if ids.is_empty() {
-                                    export_error.set(Some("Select at least one chapter.".to_string()));
-                                    return;
-                                }
-                                format!(
-                                    "/api/books/{}/export?format={}&chapters={}{ms}",
-                                    bid,
-                                    fmt,
-                                    ids.join(",")
-                                )
-                            };
-                            export_loading.set(true);
-                            export_error.set(None);
-                            export_saved.set(None);
-                            let fallback = format!("manuscript.{}", fmt);
-                            api::save_file(&url, &fallback, move |saved| {
-                                if !state.live() {
-                                    return;
-                                }
-                                export_loading.set(false);
-                                match saved {
-                                    // The browser shows its own download.
-                                    Ok(None) => show_export_modal.set(false),
-                                    Ok(Some(path)) => export_saved.set(Some(path)),
-                                    Err(e) => export_error.set(Some(e.message)),
-                                }
-                            });
-                        },
+                        onclick: move || super::export::start(state, store),
                         {move || if export_loading.get() {
                             "Exporting...".to_string()
                         } else {
-                            format!("Export {} chapters", export_selected.get().len())
+                            crate::binder_model::export_button_label(export_selected.get().len())
                         }}
                     }
                 }
