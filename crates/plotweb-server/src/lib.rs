@@ -34,6 +34,7 @@ pub mod reconcile;
 pub mod reports;
 pub mod routes;
 pub mod schema_backup;
+pub mod session_renewal;
 pub mod shadow;
 pub mod stored_body;
 pub mod structure;
@@ -448,6 +449,7 @@ pub async fn build_state_with(
 /// The session layer (cookie-based, SQLite-backed store over the shared DB
 /// pool). Sessions persist to disk, so a signed-in user stays signed in across
 /// server restarts. `migrate()` creates the session table if it doesn't exist.
+/// The layer dates a session at its sign-in only; [`with_sessions`] renews it as it is used.
 pub async fn session_layer(pool: sqlx::SqlitePool) -> SessionManagerLayer<SqliteStore> {
     let store = SqliteStore::new(pool);
     store
@@ -456,9 +458,7 @@ pub async fn session_layer(pool: sqlx::SqlitePool) -> SessionManagerLayer<Sqlite
         .expect("failed to migrate session store");
     SessionManagerLayer::new(store)
         .with_same_site(SameSite::Lax)
-        .with_expiry(Expiry::OnInactivity(
-            tower_sessions::cookie::time::Duration::days(30),
-        ))
+        .with_expiry(Expiry::OnInactivity(session_renewal::REMEMBERED))
 }
 
 /// All `/api/*` routes plus `/health`, with state attached. No session layer and
@@ -742,14 +742,18 @@ pub fn api_router(state: AppState) -> Router {
 /// A complete, ready-to-serve router for tests: api routes + session layer, no
 /// static-file serving.
 pub async fn test_router(state: AppState) -> Router {
-    let layer = session_layer(state.db.clone()).await;
-    with_sessions(api_router(state), layer)
+    let db = state.db.clone();
+    let layer = session_layer(db.clone()).await;
+    with_sessions(api_router(state), layer, db)
 }
 
-/// `router` with sessions: the session layer, and around it the guard that keeps a stale
-/// request's answer from removing a newer session's cookie (`auth::keep_session_cookie`).
-pub fn with_sessions(router: Router, sessions: SessionManagerLayer<SqliteStore>) -> Router {
+/// `router` with sessions: the session layer, inside it the renewal of a session in use
+/// ([`session_renewal::renew`]), and around it the guard that keeps a stale request's answer
+/// from removing a newer session's cookie (`auth::keep_session_cookie`). `db` is the
+/// session store's pool.
+pub fn with_sessions(router: Router, sessions: SessionManagerLayer<SqliteStore>, db: sqlx::SqlitePool) -> Router {
     router
+        .layer(axum::middleware::from_fn_with_state(db, session_renewal::renew))
         .layer(sessions)
         .layer(axum::middleware::from_fn(auth::keep_session_cookie))
 }

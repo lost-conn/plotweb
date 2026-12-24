@@ -174,10 +174,12 @@ async fn main() {
     let index_path = format!("{}/index.html", dist_path);
     let serve_dir = ServeDir::new(&dist_path).not_found_service(ServeFile::new(&index_path));
 
-    let session = session_layer(state.db.clone()).await;
+    let db = state.db.clone();
+    let session = session_layer(db.clone()).await;
     let app = with_sessions(
         Router::new().merge(api_router(state)).fallback_service(serve_dir),
         session,
+        db,
     );
 
     // Say which books read from the canonical store. Without this the only way to

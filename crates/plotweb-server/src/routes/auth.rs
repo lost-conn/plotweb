@@ -4,7 +4,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use plotweb_common::*;
 use serde_json::json;
-use tower_sessions::{Expiry, Session};
+use tower_sessions::Session;
 use uuid::Uuid;
 
 use std::sync::LazyLock;
@@ -54,7 +54,7 @@ pub async fn register(
 
     match state.rhype.create(format!("User.create({fields})")).await {
         Ok(_) => {
-            auth::set_session_user(&session, &id).await;
+            auth::set_session_user(&session, &id, true).await;
             let user = User {
                 id,
                 username: req.username,
@@ -102,11 +102,8 @@ pub async fn login(
                     Json(json!({ "error": "invalid credentials" })),
                 );
             }
-            if !req.remember_me {
-                session.set_expiry(Some(Expiry::OnSessionEnd));
-            }
             let id = o.string("uuid").unwrap_or_default();
-            auth::set_session_user(&session, &id).await;
+            auth::set_session_user(&session, &id, req.remember_me).await;
             let user = User {
                 id,
                 username: o.string("username").unwrap_or_default(),

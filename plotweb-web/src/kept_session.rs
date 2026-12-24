@@ -297,6 +297,14 @@ mod tests {
         assert_eq!(before, Some(Some("id=old".into())));
         assert_eq!(cookies.current().unwrap(), "id=new");
         assert!(cookies.kept.is_none());
+        // Renewed under its own name, the day after or from a launch's kept one: `heard`
+        // then writes it to the file again.
+        let renewed = "id=new; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=2592000";
+        assert_eq!(cookies.heard(renewed), Some(Some("id=new".into())));
+        let mut launched = Cookies { jar: None, kept: Some("id=new".into()) };
+        assert_eq!(launched.heard(renewed), Some(Some("id=new".into())));
+        assert_eq!(launched.current().unwrap(), "id=new");
+        assert!(launched.kept.is_none(), "it is the jar's now");
         // Signed out.
         assert_eq!(cookies.heard("id=; HttpOnly; Path=/; Max-Age=0"), Some(Some("id=new".into())));
         assert!(cookies.current().is_none());
