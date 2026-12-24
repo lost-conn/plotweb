@@ -834,20 +834,28 @@ impl OutboundSink {
     /// Store one delta: in whichever generation is live by then (another tab may have
     /// compacted the document since this one did, [`DocStore::append_live`]). If another
     /// tab put a different document in its place, this tab adopts that one instead
-    /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside.
+    /// ([`adopt_moved_line`]), keeping its own copy, this delta included, aside; or, once the
+    /// pane has let go of it, the copy it left is kept ([`crate::unstored::place_left`]).
     fn persist(&self, generation: String, typed: Typed) {
         let seq = next_delta_seq();
         let store = self.store.clone();
         let line = self.line.borrow().clone();
+        let book_id = self.book_id.clone();
         spawn(async move {
             match store.append_live(line.as_deref(), &generation, seq, &typed.delta).await {
                 Ok(Appended::Stored) => typed.stored(),
-                Ok(Appended::LineMoved) => match adopt_moved_line(store.doc_id()).await {
-                    Ok(()) => typed.stored(),
-                    Err(e) => {
-                        log::warn!("local-first: {}: could not take the stored document: {e}", store.doc_id())
+                Ok(Appended::LineMoved) => {
+                    let doc_id = store.doc_id();
+                    if let Err(e) = adopt_moved_line(doc_id).await {
+                        log::warn!("local-first: {doc_id}: could not take the stored document: {e}");
                     }
-                },
+                    // Taken in with the editor's copy, unless the pane moved on first.
+                    if typed.is_listed()
+                        && let Err(e) = crate::unstored::place_left(&store, &book_id, &typed).await
+                    {
+                        log::warn!("local-first: {doc_id}: could not keep what was typed as it closed: {e}");
+                    }
+                }
                 Err(e) => log::warn!("local-first: append delta failed: {e}"),
             }
         });
@@ -857,10 +865,13 @@ impl OutboundSink {
 /// Another tab put a different document in place of the body this tab holds open (the
 /// server's copy, after a §D8 conflict there): keep this tab's copy as a rescued copy and
 /// open the stored one in the editor, as that tab did. Nothing is merged across the two
-/// (they would concatenate). A no-op once this tab holds the stored line.
+/// (they would concatenate). A no-op once this tab holds the stored line, and when no pane
+/// holds the body any more: what was typed into it is then still listed as not stored
+/// ([`crate::unstored`]), which is how the caller knows.
 async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
-    let Some((handle, book_id, kind, claim, store, line)) = with_body_session(doc_id, |s| {
-        (s.handle.clone(), s.book_id.clone(), s.kind, s.claim, s.sink.store.clone(), s.sink.line.borrow().clone())
+    let Some((handle, book_id, kind, claim, store, line, was)) = with_body_session(doc_id, |s| {
+        let sink = &s.sink;
+        (s.handle.clone(), s.book_id.clone(), s.kind, s.claim, sink.store.clone(), sink.line.borrow().clone(), sink.no)
     }) else {
         return Ok(());
     };
@@ -895,6 +906,10 @@ async fn adopt_moved_line(doc_id: &str) -> StorageResult<()> {
                 log::info!("local-first: {doc_id}: this tab's copy holds nothing the stored one lacks; not kept")
             }
             None => {}
+        }
+        if had_copy {
+            // All of it is in the copy just looked at: kept, or in the stored document.
+            crate::unstored::taken_in(was);
         }
         // Again after keeping a copy, which awaits.
         if !claim.stands() {
@@ -1032,6 +1047,7 @@ fn claim_surface(surface: SurfaceId, doc_id: &str) -> bool {
         );
         return false;
     }
+    pane_leaves(surface);
     let no = NEXT_CLAIM.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -1058,6 +1074,25 @@ fn bound_elsewhere(surface: SurfaceId, doc_id: &str) -> Option<SurfaceId> {
         return None;
     }
     BOUND.with(|b| b.borrow().iter().find(|(s, d)| **s != surface && d.doc_id == doc_id).map(|(s, _)| *s))
+}
+
+/// `surface`'s editor is about to let go of its document: what was typed there and is not
+/// stored yet keeps the document it is part of ([`crate::unstored::pane_leaves`]). Nothing
+/// once the editor is detached, so a caller that detaches it first uses [`detach`].
+fn pane_leaves(surface: SurfaceId) {
+    let session = SESSIONS.with(|s| {
+        s.borrow().get(&surface).filter(|s| s.claim.stands()).map(|s| (s.doc_id.clone(), s.handle.clone()))
+    });
+    if let Some((doc_id, handle)) = session {
+        crate::unstored::pane_leaves(&doc_id, || handle.collab_snapshot());
+    }
+}
+
+/// End `surface`'s session and let go of its document ([`release_surface`]).
+pub(crate) fn detach(surface: SurfaceId, handle: &EditorHandle) {
+    pane_leaves(surface);
+    handle.stop_collaboration();
+    release_surface(surface);
 }
 
 /// Bind `surface` to no document and make its editor read-only: a node with no text of
@@ -1093,6 +1128,7 @@ pub(crate) fn release_surfaces() {
 /// abandons itself (it finds the surface holding nothing). The page flushes the pane
 /// first (§7.3 rule 4).
 pub(crate) fn release_surface(surface: SurfaceId) {
+    pane_leaves(surface);
     BOUND.with(|b| b.borrow_mut().remove(&surface));
     SESSIONS.with(|s| s.borrow_mut().remove(&surface));
     set_seed_stall(surface, None);
@@ -5017,6 +5053,120 @@ mod tests {
         // The last call comes after the lock is let go, before the new session is registered.
         // (Those inside the locked step cannot be interrupted so: the lock is what stops it.)
         assert_eq!(caret_stays.last(), Some(&true), "{caret_stays:?}");
+    }
+
+    /// The last key typed into a body reaches the store after another tab has put another
+    /// document there, and the pane goes at any of the steps between: closed, on to another
+    /// document, or back to this one. The key was counted as stored and was in neither
+    /// document. It is in the stored one (when that shares this one's history: merged, and
+    /// unsent) or in a rescued copy, once, before it stops being listed.
+    #[test]
+    fn a_key_stored_after_its_pane_closed_is_kept_when_another_tab_replaced_the_document() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Leaves {
+            Closed,
+            ToAnother,
+            Back,
+        }
+        let b = Bodies::new();
+        let doc = "chapter:closed-late";
+        let was_node = b.para("Written on device A. And more. Mine.");
+        for related in [false, true] {
+            for leaves in [Leaves::Closed, Leaves::ToAnother, Leaves::Back] {
+                let mut lost = Vec::new();
+                for at in 0.. {
+                    let what = format!("related {related}, {leaves:?} at call {at}");
+                    crate::account::take_account_for_test(Some("ada"));
+                    editable_for_test("book");
+                    let was = b.hosted(&was_node);
+                    let other_tabs = match related {
+                        false => b.canonical(),
+                        true => b.edited(&was, &was_node, &b.para("Other tab. Written on device A. And more. Mine.")),
+                    };
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let disk: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+                    block_on(disk.put(BODY_STORE_VERSION_KEY, BODY_STORE_VERSION)).unwrap();
+                    let on_disk = DocStore::with_backend(disk.clone(), doc);
+                    let (generation, line) = block_on(on_disk.replace_unlocked(&was)).unwrap();
+                    let moves =
+                        Rc::new(MovesOn { inner: disk.clone(), doc, at: Cell::new(usize::MAX), moves: RefCell::new(None) });
+                    use_test_backend(moves.clone());
+                    let handle = crate::rinch_backend::create_editor();
+                    let typed = Rc::new(RefCell::new(Vec::new()));
+                    let out = typed.clone();
+                    handle.start_collaboration_guest(&was, move |delta| out.borrow_mut().push(delta)).expect("opens");
+                    let sink = OutboundSink::new(DocStore::with_backend(moves.clone(), doc), "book");
+                    sink.publish(generation, Some(line));
+                    assert!(claim_surface(375, doc));
+                    let session = |claim, sink: Rc<OutboundSink>| BodySession {
+                        doc_id: doc.into(),
+                        book_id: "book".into(),
+                        kind: BodyKind::Chapter,
+                        claim,
+                        handle: handle.clone(),
+                        sink,
+                    };
+                    register_body_session(session(claim_on(375, doc).unwrap(), sink.clone()));
+                    assert!(handle.insert_text("Last words. "));
+                    let last = typed.borrow_mut().pop().expect("a delta");
+
+                    // The other tab's, while the key waits for the lock.
+                    block_on(on_disk.replace_unlocked(&other_tabs)).unwrap();
+                    let left = Rc::new(Cell::new(false));
+                    *moves.moves.borrow_mut() = Some({
+                        let (handle, left, on_disk) = (handle.clone(), left.clone(), on_disk.clone());
+                        Box::new(move || {
+                            left.set(true);
+                            detach(375, &handle);
+                            match leaves {
+                                Leaves::Closed => {}
+                                Leaves::ToAnother => assert!(claim_surface(375, "note:the-next")),
+                                Leaves::Back => {
+                                    assert!(claim_surface(375, doc));
+                                    let claim = claim_on(375, doc).unwrap();
+                                    let again =
+                                        block_on(attach_claimed(claim, &handle, "book", doc, "", BodyKind::Chapter));
+                                    register_body_session(BodySession {
+                                        doc_id: doc.into(),
+                                        book_id: "book".into(),
+                                        kind: BodyKind::Chapter,
+                                        claim,
+                                        handle,
+                                        sink: again.unwrap().unwrap(),
+                                    });
+                                    drop(on_disk);
+                                }
+                            }
+                        })
+                    });
+                    moves.at.set(at);
+                    sink.record(last);
+                    moves.at.set(usize::MAX);
+                    crate::unstored::keep_now();
+                    assert!(crate::unstored::page_gone_for_test().is_empty(), "{what}: still listed");
+
+                    let stored = project_rescue(&block_on(on_disk.load()).unwrap().unwrap()).unwrap();
+                    let mut places = vec![stored];
+                    for (kept, slot) in block_on(rescued_copies_in(&disk)).unwrap() {
+                        places.push(
+                            project_rescue(&block_on(read_rescued_copy_in(&disk, &kept, &slot)).unwrap().unwrap()).unwrap(),
+                        );
+                    }
+                    if places.iter().filter(|text| text.contains("Last words.")).count() != 1 {
+                        lost.push((at, places.clone()));
+                    }
+                    if related && left.get() && places[0].contains("Last words.") {
+                        assert!(places[0].contains("Other tab."), "{what}: {places:?}");
+                    }
+                    release_surface(375);
+                    crate::sync::forget_unsent_label(doc);
+                    if !left.get() {
+                        break;
+                    }
+                }
+                assert!(lost.is_empty(), "related {related}, {leaves:?}: {lost:?}");
+            }
+        }
     }
 
     /// Where a pane goes while an attach is at one of its store calls.

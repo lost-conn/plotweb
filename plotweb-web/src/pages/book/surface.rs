@@ -365,8 +365,7 @@ pub(super) fn move_view(state: BookState, store: AppStore, pane: PaneState, to: 
 /// next node is loaded, so it takes no typing.
 pub(super) fn let_go(pane: PaneState) {
     let handle = pane.handle.get();
-    handle.stop_collaboration();
-    crate::local_store::release_surface(pane.id);
+    crate::local_store::detach(pane.id, &handle);
     handle.set_read_only(true);
     crate::local_store::text_did_not_come(pane.id);
     // Nor is it left to be read under the next one's title.

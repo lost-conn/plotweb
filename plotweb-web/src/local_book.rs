@@ -130,6 +130,12 @@ struct Persister {
     /// The generation this persister last published: while the store still names it,
     /// nothing else wrote the document since, and a publish need not read it.
     last: Rc<RefCell<Option<String>>>,
+    /// Heads of the document as this device last stored it (or took it from the server, or
+    /// as a replacement made it): what the open copy holds beyond them is not stored yet
+    /// ([`unstored_changes`]).
+    stored: Rc<RefCell<Vec<automerge::ChangeHash>>>,
+    /// Whose entry in [`crate::unstored`] that is.
+    sink: u64,
 }
 
 /// The next publish a [`Persister`] owes.
@@ -137,6 +143,8 @@ struct Outgoing {
     /// This tab's copy when it was queued: what is published if the book is no longer
     /// open by then (with what is stored merged in).
     bytes: Vec<u8>,
+    /// The heads of `bytes`, for a project.
+    heads: Vec<automerge::ChangeHash>,
     /// A replacement is waiting in it: publish it merging nothing of what it replaced. Kept by
     /// every later edit until it is published.
     replace: bool,
@@ -154,17 +162,29 @@ impl Persister {
             last_ok: Rc::new(Cell::new(true)),
             waiters: Rc::new(RefCell::new(Vec::new())),
             last: Rc::new(RefCell::new(None)),
+            stored: Rc::new(RefCell::new(Vec::new())),
+            sink: crate::unstored::next_sink(),
         }
     }
 
+    /// [`Persister::persist`] for a project as it stands.
+    fn persist_project(&self, project: &mut Project) {
+        let bytes = project.save();
+        self.persist_at(bytes, project.doc_mut().get_heads());
+    }
+
     fn persist(&self, bytes: Vec<u8>) {
+        self.persist_at(bytes, Vec::new());
+    }
+
+    fn persist_at(&self, bytes: Vec<u8>, heads: Vec<automerge::ChangeHash>) {
         {
             let mut pending = self.pending.borrow_mut();
             let (replace, keep) = match pending.take() {
                 Some(o) if o.replace => (true, o.keep),
                 _ => (false, Vec::new()),
             };
-            *pending = Some(Outgoing { bytes, replace, keep });
+            *pending = Some(Outgoing { bytes, heads, replace, keep });
         }
         self.drain();
     }
@@ -173,6 +193,14 @@ impl Persister {
     /// docs). `ours`: the copy it replaces, kept as a rescued copy first (`None`: it holds
     /// nothing worth keeping).
     fn replace(&self, bytes: Vec<u8>, ours: Option<Vec<u8>>) {
+        self.replace_at(bytes, Vec::new(), ours);
+    }
+
+    /// [`Persister::replace`], with the heads of `bytes`.
+    fn replace_at(&self, bytes: Vec<u8>, heads: Vec<automerge::ChangeHash>, ours: Option<Vec<u8>>) {
+        // The open copy need not descend from what is stored any more: only what is changed
+        // from here on is told apart.
+        *self.stored.borrow_mut() = heads.clone();
         let mut pending = self.pending.borrow_mut();
         // A replacement not yet published was itself replacing something: keep that too.
         let mut keep = match pending.take() {
@@ -180,7 +208,7 @@ impl Persister {
             _ => Vec::new(),
         };
         keep.extend(ours);
-        *pending = Some(Outgoing { bytes, replace: true, keep });
+        *pending = Some(Outgoing { bytes, heads, replace: true, keep });
         drop(pending);
         self.drain();
     }
@@ -212,6 +240,7 @@ impl Persister {
         let waiters = self.waiters.clone();
         let last = self.last.clone();
         let last_ok = self.last_ok.clone();
+        let (stored_heads, sink) = (self.stored.clone(), self.sink);
         spawn(async move {
             loop {
                 let next = pending.borrow_mut().take();
@@ -221,8 +250,10 @@ impl Persister {
                         let decided = Decided::default();
                         // A replacement is owed until it is published (and the copies it
                         // replaced kept): put back if this attempt fails.
+                        let heads = outgoing.heads.clone();
                         let retry = outgoing.replace.then(|| Outgoing {
                             bytes: outgoing.bytes.clone(),
+                            heads: outgoing.heads.clone(),
                             replace: true,
                             keep: outgoing.keep.clone(),
                         });
@@ -237,6 +268,14 @@ impl Persister {
                                 // Stored: the document as it stood when this was queued,
                                 // and more if another tab's work was taken in.
                                 last_ok.set(true);
+                                // Not over a replacement queued meanwhile, which starts anew.
+                                let next = pending.borrow().as_ref().map(|next| next.replace);
+                                if next != Some(true) {
+                                    *stored_heads.borrow_mut() = heads;
+                                }
+                                if next.is_none() {
+                                    crate::unstored::project_stored(sink);
+                                }
                                 // Only a generation that is this tab's copy may skip the read
                                 // next time; one holding more (merged into the queued bytes,
                                 // not the open copy) must be read and merged again.
@@ -267,6 +306,7 @@ impl Persister {
                                     *slot = Some(match slot.take() {
                                         Some(newer) => Outgoing {
                                             bytes: newer.bytes,
+                                            heads: newer.heads,
                                             replace: true,
                                             keep: owed.keep.into_iter().chain(newer.keep).collect(),
                                         },
@@ -374,7 +414,7 @@ fn decide_publish(
 ) -> crate::local_store::Publish {
     use crate::local_store::{Publish, Stored};
     use crate::stored_merge::{Merge, load_stored, merge_stored};
-    let Outgoing { bytes: queued, replace, keep: replaced } = outgoing;
+    let Outgoing { bytes: queued, replace, keep: replaced, .. } = outgoing;
     // A replacement keeps what it replaced, whatever is stored, and every change of it
     // counts as kept.
     for copy in &replaced {
@@ -800,12 +840,15 @@ pub(crate) fn open_book_doc_for_test(book_id: &str, doc: AutoCommit, store: DocS
 /// Open `project` as book `book_id`'s project, stored in `store` (as
 /// [`open_book_doc_for_test`]).
 #[cfg(test)]
-pub(crate) fn open_project_for_test(book_id: &str, project: Project, store: DocStore) {
+pub(crate) fn open_project_for_test(book_id: &str, mut project: Project, store: DocStore) {
+    let persister = Persister::new(store);
+    // As `open_project`: what it opens with is stored, or the server's.
+    *persister.stored.borrow_mut() = project.doc_mut().get_heads();
     BOOK.with(|b| {
         *b.borrow_mut() = Some(BookState {
             book_id: book_id.into(),
             doc: shadow_of(&project),
-            persister: Persister::new(store),
+            persister,
             rest: Vec::new(),
             rest_facets: HashMap::new(),
             mode: Mode::Project(project),
@@ -979,7 +1022,7 @@ pub(crate) fn edit_native<T>(
                     if let (Some(goals), Some(store)) = (goals, store) {
                         words = goals.moved(project, |doc| crate::word_goals::body_words(doc, store));
                     }
-                    state.persister.persist(project.save());
+                    state.persister.persist_project(project);
                     state.doc = shadow_of(project);
                 }
                 Native::Landed { value, changed }
@@ -1031,7 +1074,7 @@ pub(crate) fn edit_bookkeeping(
         }
         let changed = project.doc_mut().get_heads() != heads;
         if changed {
-            state.persister.persist(project.save());
+            state.persister.persist_project(project);
         }
         Some(changed)
     });
@@ -1039,6 +1082,64 @@ pub(crate) fn edit_bookkeeping(
         crate::sync::nudge(book_id, true);
     }
     changed.is_some()
+}
+
+/// The open project's changes that are not in this device's store yet.
+pub(crate) struct UnstoredChanges {
+    pub book_id: String,
+    /// The writer they wait for ([`Persister::sink`]).
+    pub sink: u64,
+    /// Each after what it depends on; the first ones depend on what is stored.
+    pub changes: Vec<Vec<u8>>,
+}
+
+/// What the open project holds that its store has not taken: a structure write is several
+/// round trips behind the edit, and a page that goes takes it along ([`crate::unstored`]).
+pub(crate) fn unstored_changes() -> Option<UnstoredChanges> {
+    BOOK.with(|b| {
+        let mut slot = b.try_borrow_mut().ok()?;
+        let state = slot.as_mut()?;
+        let Mode::Project(project) = &mut state.mode else { return None };
+        let stored = state.persister.stored.borrow();
+        let doc = project.doc_mut();
+        if stored.is_empty() || doc.get_heads() == *stored {
+            return None;
+        }
+        if stored.iter().any(|head| doc.get_change_by_hash(head).is_none()) {
+            log::warn!("local-first: project:{}: cannot tell what is not stored yet", state.book_id);
+            return None;
+        }
+        let changes: Vec<Vec<u8>> = doc.get_changes(&stored).into_iter().map(|c| c.raw_bytes().to_vec()).collect();
+        (!changes.is_empty()).then(|| UnstoredChanges {
+            book_id: state.book_id.clone(),
+            sink: state.persister.sink,
+            changes,
+        })
+    })
+}
+
+/// Changes kept over a reload continue `before`, a copy of `book_id`'s project that was
+/// replaced (`after`: that copy with them made). Carry them onto what is stored now, by the
+/// rules of a 409 ([`rescue`]), from `before` alone: whatever else that copy held was settled
+/// when it was replaced. The project to store, and what was left out (told, as a 409's is,
+/// when the project is on screen). The caller keeps `after` as a rescued copy.
+pub(crate) fn carry_kept(
+    book_id: &str,
+    before: &mut AutoCommit,
+    after: &mut AutoCommit,
+    stored: &mut AutoCommit,
+) -> Result<Vec<u8>, String> {
+    let load = |doc: &mut AutoCommit| Project::load(&doc.save()).map_err(|e| e.to_string());
+    let Rescue { mut project, dropped, .. } =
+        rescue_from(&load(before)?, &load(after)?, load(stored)?, &Default::default())?;
+    for d in &dropped {
+        log::info!("local-first: project:{book_id}: left out: {d}");
+    }
+    let shown = view_store().is_some_and(|s| s.current_book.get().is_some_and(|b| b.id == book_id));
+    if let Some(text) = rescue_notice(&dropped).filter(|_| shown) {
+        notice(text);
+    }
+    Ok(project.save())
 }
 
 /// The body document node `node_id` names in the open project, if it is open as one and
@@ -1132,7 +1233,7 @@ pub(crate) fn persist_project(book_id: &str) {
             return;
         }
         if let Mode::Project(project) = &mut state.mode {
-            queued = Some((state.persister.clone(), project.save()));
+            queued = Some((state.persister.clone(), project.save(), project.doc_mut().get_heads()));
             state.doc = shadow_of(project);
             // A merge that undid a move (two devices moved one node at once, P1's
             // later-loses rule) is told once, on a binder book (decision 1, P7c).
@@ -1143,8 +1244,8 @@ pub(crate) fn persist_project(book_id: &str) {
         }
     });
     // Outside the borrow, as in `persist_book`.
-    if let Some((persister, bytes)) = queued {
-        persister.persist(bytes);
+    if let Some((persister, bytes, heads)) = queued {
+        persister.persist_at(bytes, heads);
     }
     if let Some(line) = told {
         notice(line);
@@ -1236,13 +1337,14 @@ pub(crate) fn install_server_project(book_id: &str, bytes: &[u8], reason: &str) 
         }
         remember_set_aside(&doc_id, &mut before, project.doc_mut());
         let bytes = project.save();
+        let heads = project.doc_mut().get_heads();
         state.doc = shadow_of(project);
-        Some((state.persister.clone(), bytes, kept))
+        Some((state.persister.clone(), bytes, heads, kept))
     });
     // Outside the borrow, as in `install_server_book`.
     let installed = match queued {
-        Some((persister, bytes, kept)) => {
-            persister.replace(bytes, kept);
+        Some((persister, bytes, heads, kept)) => {
+            persister.replace_at(bytes, heads, kept);
             true
         }
         None => false,
@@ -1380,7 +1482,7 @@ pub(crate) const STRUCTURE_SET_ASIDE: &str =
 /// not read: the caller then sets the whole copy aside, as before.
 pub(crate) fn rescue(
     ours: &Project,
-    mut fresh: Project,
+    fresh: Project,
     refused: &std::collections::BTreeSet<String>,
 ) -> Result<Rescue, String> {
     let shared = shared_heads(ours.doc(), fresh.doc());
@@ -1391,17 +1493,27 @@ pub(crate) fn rescue(
     let mut base_doc = ours_doc.fork_at(&shared).map_err(|e| format!("fork at the shared state: {e}"))?;
     let base_project =
         Project::load(&base_doc.save()).map_err(|e| format!("the shared state does not read: {e}"))?;
+    rescue_from(&base_project, ours, fresh, refused)
+}
+
+/// [`rescue`] of what `ours` holds beyond `base_project`.
+fn rescue_from(
+    base_project: &Project,
+    ours: &Project,
+    mut fresh: Project,
+    refused: &std::collections::BTreeSet<String>,
+) -> Result<Rescue, String> {
     let flat = plotweb_crdt::project::check_legacy(ours)
         .map_err(|why| format!("the copy carried from: {why}"))
         .and_then(|()| {
-            plotweb_crdt::project::check_legacy(&base_project).map_err(|why| format!("the state both copies share: {why}"))
+            plotweb_crdt::project::check_legacy(base_project).map_err(|why| format!("the state both copies share: {why}"))
         })
         .and_then(|()| plotweb_crdt::project::check_legacy(&fresh).map_err(|why| format!("the server's copy: {why}")));
     let mut dropped = Vec::new();
     let refusal = match flat {
         Err(why) => Some(why),
         Ok(()) => {
-            let base = legacy_view(&base_project);
+            let base = legacy_view(base_project);
             let theirs = legacy_view(&fresh);
             let mut plan = plotweb_crdt::project::replay_plan(&base, &legacy_view(ours), &theirs);
             dropped = std::mem::take(&mut plan.conflicts);
@@ -1428,7 +1540,7 @@ pub(crate) fn rescue(
             log::info!("local-first: rescue: structure work set aside ({why})");
             // What the plan had left out goes with the rest: none of it was made.
             dropped.clear();
-            if structure_moved(&base_project, ours) {
+            if structure_moved(base_project, ours) {
                 dropped.push(STRUCTURE_SET_ASIDE.to_string());
             }
             StructureCarry::SetAside
@@ -1438,15 +1550,15 @@ pub(crate) fn rescue(
     // never a key this device did not change.
     // The status list first (P8d), which the legacy view does not carry either: a card
     // may name a status this device added.
-    dropped.extend(crate::scene_card_model::carry_statuses(&base_project, ours, &mut fresh));
-    dropped.extend(crate::scene_card_model::carry_cards(&base_project, ours, &mut fresh, refused));
+    dropped.extend(crate::scene_card_model::carry_statuses(base_project, ours, &mut fresh));
+    dropped.extend(crate::scene_card_model::carry_cards(base_project, ours, &mut fresh, refused));
     // Word goals and what was counted toward them: nothing to list, since an entry is one
     // copy of the app's own, and a goal changed on both sides is the server's.
-    if let Err(e) = plotweb_crdt::project::goal::carry(&base_project, ours, &mut fresh) {
+    if let Err(e) = plotweb_crdt::project::goal::carry(base_project, ours, &mut fresh) {
         log::warn!("local-first: rescue: the word goals were not carried: {e}");
     }
     // What new beta links start from, the same way: only where a form starts.
-    if let Err(e) = plotweb_crdt::project::link_defaults::carry(&base_project, ours, &mut fresh) {
+    if let Err(e) = plotweb_crdt::project::link_defaults::carry(base_project, ours, &mut fresh) {
         log::warn!("local-first: rescue: new links' defaults were not carried: {e}");
     }
     Ok(Rescue { project: fresh, dropped, structure })
@@ -1687,7 +1799,7 @@ pub(crate) fn apply_to_project(
         match apply_legacy_edit(project, before, after) {
             Ok(changed) => {
                 if changed {
-                    state.persister.persist(project.save());
+                    state.persister.persist_project(project);
                     state.doc = shadow_of(project);
                 }
                 Ok(changed)
@@ -2105,6 +2217,8 @@ fn enter_project(
                 return;
             }
         };
+        // What was changed as an earlier page went away, and is not in the stored copy yet.
+        crate::unstored::restore(&ds).await;
         let local = match stored_project(&ds).await {
             Ok(local) => local,
             Err(e) => {
@@ -2222,7 +2336,9 @@ fn open_project(
         merge_sections(&mut chapters, sections);
     }
     let persister = Persister::new(ds);
-    persister.persist(project.save());
+    // What this device stored, or the server's copy: either way not lost with the page.
+    *persister.stored.borrow_mut() = project.doc_mut().get_heads();
+    persister.persist_project(&mut project);
     let doc = shadow_of(&project);
     BOOK.with(|b| {
         *b.borrow_mut() = Some(BookState {
@@ -2240,6 +2356,8 @@ fn open_project(
     // The legacy replay starts after this book's first successful project sync
     // (`crate::replay::project_synced`).
     crate::sync::register_book(&book_id, store);
+    // Changes an earlier page left that wait for the copy just fetched to be stored.
+    crate::unstored::restore_project_later(&book_id);
     // Note saves made in an earlier session while this project had not loaded here.
     crate::local_project::apply_queued_note_saves(&book_id);
     // And words counted toward a goal that never got into it.
@@ -4718,6 +4836,135 @@ mod tests {
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), Some(heads));
         block_on(crate::local_store::forget_replayed_in(&store, "b")).unwrap();
         assert_eq!(block_on(crate::local_store::replayed_heads_in(&store, "b")).unwrap(), None);
+    }
+
+    // ── Changes not stored as the page goes (`crate::unstored`) ──────────────
+
+    /// The page goes with `edit` made on the open project `device` and not stored: the
+    /// entries it left.
+    fn page_goes_with(
+        ds: &DocStore,
+        device: Project,
+        edit: impl FnOnce(&mut Project) -> Result<(), plotweb_crdt::project::native::NativeError>,
+    ) -> Vec<(String, String)> {
+        crate::account::take_account_for_test(Some("ada"));
+        open_project_for_test("b", device, ds.clone());
+        crate::unstored::keep_now();
+        assert!(crate::unstored::page_gone_for_test().is_empty(), "nothing is waiting");
+        BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => plotweb_crdt::project::native::apply(p, edit).unwrap(),
+            _ => panic!("project"),
+        });
+        crate::unstored::keep_now();
+        BOOK.with(|b| *b.borrow_mut() = None);
+        let left = crate::unstored::page_gone_for_test();
+        left.iter().for_each(|(key, _)| crate::unstored::forget_for_test(key));
+        assert_eq!(left.len(), 1);
+        left
+    }
+
+    fn chapters_stored(ds: &DocStore) -> Vec<(String, String)> {
+        legacy_view(&block_on(stored_project(ds)).unwrap().expect("stored")).chapters
+    }
+
+    fn titled(chapters: &[(&str, &str)]) -> Vec<(String, String)> {
+        chapters.iter().map(|(id, title)| (id.to_string(), title.to_string())).collect()
+    }
+
+    fn new_store() -> (tempfile::TempDir, Rc<dyn Store>, DocStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Rc<dyn Store> = Rc::new(FsStore::open(dir.path()).unwrap());
+        let ds = DocStore::with_backend(store.clone(), "project:b");
+        (dir, store, ds)
+    }
+
+    #[test]
+    fn a_chapter_made_as_the_page_went_is_made_once_on_the_stored_copy() {
+        use plotweb_crdt::project::native;
+        let (_dir, store, ds) = new_store();
+        let (mut server, device) = server_and_device();
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        let left = page_goes_with(&ds, device, |p| native::add_chapter(p, "c-new", "New").map(|_| ()));
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "One"), ("c2", "Two")]));
+        // Another tab stored a change of its own meanwhile.
+        rename_chapter(&mut server, "c1", "One, renamed");
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        // Twice: the page may go again before the entry does.
+        for round in 0..2 {
+            crate::unstored::left_for_test(&left);
+            block_on(crate::unstored::restore(&ds));
+            assert!(crate::unstored::page_gone_for_test().is_empty(), "{round}: forgotten");
+            assert_eq!(chapters_stored(&ds), titled(&[("c1", "One, renamed"), ("c2", "Two"), ("c-new", "New")]), "{round}");
+        }
+        let project = block_on(stored_project(&ds)).unwrap().unwrap();
+        assert_eq!(project.tree().record("c-new").unwrap().body.as_deref(), Some("chapter:c-new"));
+        assert_eq!(rescued(&store, "project:b"), 0);
+    }
+
+    #[test]
+    fn a_page_only_hidden_forgets_its_entry_once_the_project_is_stored() {
+        use plotweb_crdt::project::native;
+        let (_dir, _store, ds) = new_store();
+        let (mut server, device) = server_and_device();
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        crate::account::take_account_for_test(Some("ada"));
+        open_project_for_test("b", device, ds.clone());
+        BOOK.with(|b| match &mut b.borrow_mut().as_mut().unwrap().mode {
+            Mode::Project(p) => native::apply(p, |p| native::rename_chapter(p, "c1", "Mine")).map(|_| ()).unwrap(),
+            _ => panic!("project"),
+        });
+        crate::unstored::keep_now();
+        assert_eq!(crate::unstored::entries_for_test().len(), 1);
+        persist_project("b");
+        assert!(crate::unstored::entries_for_test().is_empty());
+        crate::unstored::keep_now();
+        assert!(crate::unstored::entries_for_test().is_empty(), "nothing is waiting");
+        BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// The copy the changes were made on was replaced (a 409 met by another tab): only what
+    /// was changed as the page went is carried over, and the copy with it is kept, once.
+    #[test]
+    fn changes_kept_for_a_replaced_copy_are_carried_like_a_409s() {
+        use plotweb_crdt::project::native;
+        let (_dir, store, ds) = new_store();
+        let (mut server, mut device) = server_and_device();
+        // Refused by the server, and left out when its copy was taken.
+        native::apply(&mut device, |p| native::add_chapter(p, "c-refused", "Refused")).unwrap();
+        block_on(crate::local_store::preserve_local_bytes_in(&store, "project:b", &device.save())).unwrap();
+        rename_chapter(&mut server, "c1", "One, elsewhere");
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        let left = page_goes_with(&ds, device, |p| native::rename_chapter(p, "c2", "Two, mine").map(|_| ()));
+        for round in 0..2 {
+            crate::unstored::left_for_test(&left);
+            block_on(crate::unstored::restore(&ds));
+            assert!(crate::unstored::page_gone_for_test().is_empty(), "{round}: forgotten");
+            assert_eq!(chapters_stored(&ds), titled(&[("c1", "One, elsewhere"), ("c2", "Two, mine")]), "{round}");
+            assert_eq!(rescued(&store, "project:b"), 2, "{round}: the copy with the change is kept once");
+        }
+    }
+
+    /// Nothing here holds what the changes depend on: they are not made, and not dropped.
+    #[test]
+    fn changes_whose_copy_is_not_here_wait_for_it() {
+        use plotweb_crdt::project::native;
+        let (_dir, _store, ds) = new_store();
+        let (mut server, mut device) = server_and_device();
+        native::apply(&mut device, |p| native::rename_chapter(p, "c1", "Stored elsewhere")).unwrap();
+        let mut complete = Project::load(&device.save()).unwrap();
+        let left = page_goes_with(&ds, device, |p| native::rename_chapter(p, "c2", "Mine").map(|_| ()));
+        crate::unstored::left_for_test(&left);
+        // Nothing stored; then a copy without the change before it; then one with it.
+        block_on(crate::unstored::restore(&ds));
+        assert_eq!(crate::unstored::entries_for_test().len(), 1);
+        block_on(ds.publish_snapshot(&server.save())).unwrap();
+        block_on(crate::unstored::restore(&ds));
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "One"), ("c2", "Two")]));
+        assert_eq!(crate::unstored::entries_for_test().len(), 1);
+        block_on(ds.publish_snapshot(&complete.save())).unwrap();
+        block_on(crate::unstored::restore(&ds));
+        assert_eq!(chapters_stored(&ds), titled(&[("c1", "Stored elsewhere"), ("c2", "Mine")]));
+        assert!(crate::unstored::page_gone_for_test().is_empty());
     }
 
     // ── Two tabs, one store ──────────────────────────────────────────────────

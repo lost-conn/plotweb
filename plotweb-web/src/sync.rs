@@ -2112,9 +2112,15 @@ pub(crate) fn deliver_closed(doc_id: &str, book_id: &str) {
 
 /// What was typed into `doc_id` as an earlier page (or another tab's) went away is in its
 /// stored document now, and counted ([`crate::unstored`]): an open body takes it into its
-/// editor and sends it, a closed one is delivered.
+/// editor and sends it, a closed one is delivered. The same for a project's changes.
 pub(crate) fn kept_typing_stored(doc_id: &str, book_id: &str) {
-    if crate::local_store::body_is_open(doc_id) {
+    if doc_id.starts_with("project:") {
+        if crate::local_book::open_project_id().as_deref() == Some(book_id) {
+            merge_stored_into_open(doc_id);
+        } else {
+            deliver_closed_book(book_id);
+        }
+    } else if crate::local_store::body_is_open(doc_id) {
         merge_stored_into_open(doc_id);
     } else {
         closed_body_left(doc_id, book_id);

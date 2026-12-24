@@ -37,6 +37,13 @@
 //!   the oldest updates that fit are kept (never one without those before it) and the log
 //!   says the rest was not.
 //!
+//! **A project's changes** (a chapter made, moved, renamed or deleted, a scene card, the
+//! status list) are written as the whole project, several round trips behind the edit, and
+//! are kept the same way: what the open project holds beyond what is stored
+//! ([`crate::local_book::unstored_changes`]), as Automerge changes, in one entry under
+//! `project:{book}`. They are made on the stored copy only if it holds what they depend on
+//! ([`take_in_project`]).
+//!
 //! Natively an append completes inside the keystroke that made it, so nothing is ever
 //! listed when the window closes, and there is no `localStorage`.
 
@@ -51,6 +58,9 @@ use crate::local_store::{DocStore, PersistedDoc, Stored};
 
 #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
 const PREFIX: &str = "plotweb_typing/";
+
+/// How a project's document is named (`project:{book}`).
+const PROJECT: &str = "project:";
 
 /// The largest entry, in characters (an update byte is two): far more than is ever typed in
 /// the moment an entry covers. A whole novel pasted just before a reload does not fit.
@@ -73,6 +83,9 @@ struct Unstored {
     sink: u64,
     onto: Option<Onto>,
     delta: Rc<[u8]>,
+    /// The whole document with this edit in it, taken as its pane let go of it
+    /// ([`pane_leaves`]).
+    left: Option<Rc<[u8]>>,
 }
 
 /// The document an edit was typed into.
@@ -122,6 +135,7 @@ impl Typed {
             sink,
             onto,
             delta: delta.clone(),
+            left: None,
         };
         UNSTORED.with(|u| u.borrow_mut().insert(no, entry));
         Typed { no, delta }
@@ -136,6 +150,12 @@ impl Typed {
         });
     }
 
+    /// Whether it is still nowhere but in memory: neither stored nor taken in with its
+    /// document ([`taken_in`]).
+    pub(crate) fn is_listed(&self) -> bool {
+        UNSTORED.with(|u| u.borrow().contains_key(&self.no))
+    }
+
     /// The store has it (or a copy kept aside does).
     pub(crate) fn stored(&self) {
         let gone = UNSTORED.with(|u| u.borrow_mut().remove(&self.no));
@@ -145,10 +165,112 @@ impl Typed {
     }
 }
 
+/// The pane that holds body `doc_id` is letting go of it. An edit still on its way into the
+/// store may find another document there (another tab replaced it), and by then no editor
+/// holds the one it was typed into: take that now, by `whole`, for [`place_left`]. Nothing is
+/// taken when everything is stored.
+pub(crate) fn pane_leaves(doc_id: &str, whole: impl FnOnce() -> Option<Vec<u8>>) {
+    let waits = |entry: &Unstored| entry.doc_id == doc_id && entry.left.is_none();
+    if !UNSTORED.with(|u| u.borrow().values().any(waits)) {
+        return;
+    }
+    let Some(whole) = whole() else { return };
+    let whole: Rc<[u8]> = whole.into();
+    UNSTORED.with(|u| {
+        u.borrow_mut().values_mut().filter(|entry| waits(entry)).for_each(|entry| entry.left = Some(whole.clone()));
+    });
+}
+
+/// The stored document is another than the one `typed` was typed into, and no editor holds
+/// that one any more (or `typed` would have been taken in with it, `adopt_moved_line`): put
+/// the copy its pane left ([`pane_leaves`]) where it belongs, and only then is it stored.
+///
+/// Merged into the stored document when the two share history. Otherwise kept as a rescued
+/// copy, unless the stored one shows all of it, exactly as when the pane is still open: an
+/// edit can be carried by content only given the document from before it, and the seed that
+/// would say (`{doc}/seed`) went in the step that replaced the document.
+pub(crate) async fn place_left(store: &DocStore, book_id: &str, typed: &Typed) -> StorageResult<()> {
+    let doc_id = store.doc_id();
+    let left = || UNSTORED.with(|u| u.borrow().get(&typed.no).map(|entry| entry.left.clone()));
+    let Some(copy) = left() else { return Ok(()) };
+    let Some(copy) = copy else {
+        // Still listed: kept over a reload, where a rescued copy may take it.
+        log::warn!("local-first: {doc_id}: an edit continues a document that was replaced, and is not stored");
+        return Ok(());
+    };
+    enum Placed {
+        Merged,
+        Kept,
+        Held,
+    }
+    let placed = crate::doc_lock::locked(doc_id, async {
+        let ours = PersistedDoc { snapshot: copy.to_vec(), deltas: Vec::new() };
+        if let Stored::Whole(now) = store.load_whole().await? {
+            if crate::sync::body_covers(&now, &ours) == Some(true) {
+                return Ok(Placed::Held);
+            }
+            let shares = crate::sync::body_whole(&now).and_then(|now| crate::body_carry::related(&copy, &now));
+            if shares == Some(true) {
+                store.append_kept(&[copy.to_vec()]).await?;
+                // Stored first, then marked, before it stops being listed.
+                if crate::sync::enabled_for_book(book_id) {
+                    crate::local_store::remember_unsent_in(store.backend(), doc_id, book_id).await?;
+                    crate::sync::mark_unsent(doc_id, book_id);
+                }
+                return Ok(Placed::Merged);
+            }
+            if crate::local_store::body_adds_nothing(&ours, &now, true) {
+                return Ok(Placed::Held);
+            }
+        }
+        keep_once(store, ours).await?;
+        Ok::<_, rinch_storage::StorageError>(Placed::Kept)
+    })
+    .await?;
+    // Every edit that copy holds.
+    let sinks: BTreeSet<u64> = UNSTORED.with(|u| {
+        let mut all = u.borrow_mut();
+        let held = |entry: &Unstored| entry.left.as_ref().is_some_and(|left| Rc::ptr_eq(left, &copy));
+        let sinks = all.values().filter(|entry| held(entry)).map(|entry| entry.sink).collect();
+        all.retain(|_, entry| !held(entry));
+        sinks
+    });
+    sinks.into_iter().for_each(drop_entry_if_done);
+    match placed {
+        Placed::Merged => crate::sync::kept_typing_stored(doc_id, book_id),
+        Placed::Kept => {
+            log::warn!("local-first: {doc_id}: another tab replaced this document as it was closed; kept what was typed");
+            crate::local_store::announce_rescues().await;
+        }
+        Placed::Held => {}
+    }
+    Ok(())
+}
+
+/// Keep `whole` as a rescued copy, unless a copy kept already holds it.
+async fn keep_once(store: &DocStore, whole: PersistedDoc) -> StorageResult<()> {
+    let backend = store.backend();
+    for (doc_id, slot) in crate::local_store::rescued_copies_in(backend).await? {
+        if doc_id == store.doc_id()
+            && let Some(copy) = crate::local_store::read_rescued_copy_in(backend, &doc_id, &slot).await?
+            && crate::sync::body_covers(&copy, &whole) == Some(true)
+        {
+            return Ok(());
+        }
+    }
+    crate::local_store::preserve_local_bytes_in(backend, store.doc_id(), &whole.snapshot).await?;
+    Ok(())
+}
+
 /// Everything typed in session `sink` so far is in a document that took its place in the
 /// store (carried onto it, or kept beside it).
 pub(crate) fn taken_in(sink: u64) {
     UNSTORED.with(|u| u.borrow_mut().retain(|_, entry| entry.sink != sink));
+    drop_entry_if_done(sink);
+}
+
+/// Everything the project's writer `sink` was given is stored.
+pub(crate) fn project_stored(sink: u64) {
     drop_entry_if_done(sink);
 }
 
@@ -187,6 +309,19 @@ struct Entry {
     deltas: Vec<String>,
 }
 
+impl Entry {
+    /// Add an update, unless the entry is full. After one that was not added, none may be:
+    /// it could not be applied without those before it.
+    fn push(&mut self, update: &[u8]) -> bool {
+        let size = self.base.iter().chain(&self.deltas).map(String::len).sum::<usize>();
+        let fits = size + update.len() * 2 <= MAX_ENTRY;
+        if fits {
+            self.deltas.push(to_hex(update));
+        }
+        fits
+    }
+}
+
 struct Found {
     key: String,
     book_id: String,
@@ -213,7 +348,11 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 /// Synchronous. Called last of what a hidden page does (`flush::flush_on_hide`: a word
 /// being composed becomes an edit first).
 pub(crate) fn keep_now() {
-    if UNSTORED.with(|u| u.borrow().is_empty()) || !crate::account::writes_allowed() {
+    if !crate::account::writes_allowed() {
+        return;
+    }
+    let project = crate::local_book::unstored_changes();
+    if project.is_none() && UNSTORED.with(|u| u.borrow().is_empty()) {
         return;
     }
     let mut sessions: BTreeMap<u64, (String, String, Entry)> = BTreeMap::new();
@@ -236,18 +375,29 @@ pub(crate) fn keep_now() {
                 };
                 (typed.book_id.clone(), typed.doc_id.clone(), entry)
             });
-            // Never one without those before it: it could not be applied.
-            let size = entry.base.iter().chain(&entry.deltas).map(String::len).sum::<usize>();
-            if full.contains(&typed.sink) || size + typed.delta.len() * 2 > MAX_ENTRY {
+            if full.contains(&typed.sink) || !entry.push(&typed.delta) {
                 full.insert(typed.sink);
-                continue;
             }
-            entry.deltas.push(to_hex(&typed.delta));
         }
     });
+    if let (Some(project), Some(account)) = (project, crate::account::current()) {
+        let mut entry = Entry {
+            account,
+            at: crate::platform::now_epoch_secs(),
+            line: None,
+            base: None,
+            syncs: crate::sync::enabled_for_book(&project.book_id),
+            deltas: Vec::new(),
+        };
+        if !project.changes.iter().all(|change| entry.push(change)) {
+            full.insert(project.sink);
+        }
+        let doc_id = format!("{PROJECT}{}", project.book_id);
+        sessions.insert(project.sink, (project.book_id, doc_id, entry));
+    }
     for (sink, (book_id, doc_id, entry)) in sessions {
         if full.contains(&sink) {
-            log::warn!("local-first: {doc_id}: too much was typed at once to keep all of it over a reload");
+            log::warn!("local-first: {doc_id}: too much was written at once to keep all of it over a reload");
         }
         if entry.deltas.is_empty() {
             continue;
@@ -258,7 +408,7 @@ pub(crate) fn keep_now() {
         if others + text.len() <= MAX_ALL && area::set(&key, &text) {
             KEPT.with(|k| k.borrow_mut().insert(sink, key));
         } else {
-            log::warn!("local-first: {doc_id}: no room to keep what was just typed over a reload");
+            log::warn!("local-first: {doc_id}: no room to keep what was just written over a reload");
         }
     }
 }
@@ -281,7 +431,7 @@ fn ours() -> Vec<Found> {
 
 // ── Taking them in ───────────────────────────────────────────────────────────
 
-/// Take what an earlier page left for `store`'s body into its stored document. The caller
+/// Take what an earlier page left for `store`'s document into its stored document. The caller
 /// holds the document's lock, and calls this before it reads the document. Never fails the
 /// step it is part of: an entry that cannot be taken in now stays for the next time.
 pub(crate) async fn restore_unlocked(store: &DocStore) {
@@ -325,6 +475,9 @@ async fn take_in(store: &DocStore, found: &Found) -> StorageResult<Took> {
     let Some(deltas) = found.entry.deltas.iter().map(|d| from_hex(d)).collect::<Option<Vec<_>>>() else {
         return Ok(Took::Unplaced);
     };
+    if found.doc_id.starts_with(PROJECT) {
+        return take_in_project(store, found, deltas).await;
+    }
     if let Some(base) = &found.entry.base {
         return match from_hex(base) {
             Some(base) => take_in_based(store, found, base, deltas).await,
@@ -359,6 +512,88 @@ async fn take_in(store: &DocStore, found: &Found) -> StorageResult<Took> {
         return Ok(Took::Rescued);
     }
     Ok(Took::Unplaced)
+}
+
+/// [`take_in`] for a project's changes: made on the stored copy if it holds what they
+/// depend on (a change it has already is not made twice). If that copy was replaced since,
+/// they are carried over from the rescued copy that holds it, by the rules of a 409
+/// ([`crate::local_book::carry_kept`]), and that copy with them made is kept too. With
+/// nothing stored here they wait for the server's copy, which the next open fetches.
+async fn take_in_project(store: &DocStore, found: &Found, changes: Vec<Vec<u8>>) -> StorageResult<Took> {
+    use crate::stored_merge::load_stored;
+    let changes = changes.into_iter().map(|c| automerge::Change::from_bytes(c).ok()).collect::<Option<Vec<_>>>();
+    let (Some(changes), Stored::Whole(stored)) = (changes, store.load_whole().await?) else {
+        return Ok(Took::Unplaced);
+    };
+    let Some(mut stored) = load_stored(&stored) else { return Ok(Took::Unplaced) };
+    match make_changes(&mut stored, &changes) {
+        Made::Already => return mark_taken_in(store, found).await,
+        Made::Now => {
+            store.publish_snapshot(&stored.save()).await?;
+            return mark_taken_in(store, found).await;
+        }
+        Made::Cannot => {}
+    }
+    // The newest first.
+    for (doc_id, slot) in crate::local_store::rescued_copies_in(store.backend()).await?.into_iter().rev() {
+        if doc_id != found.doc_id {
+            continue;
+        }
+        let copy = crate::local_store::read_rescued_copy_in(store.backend(), &doc_id, &slot).await?;
+        let Some(mut before) = copy.as_ref().and_then(load_stored) else { continue };
+        let mut after = before.clone();
+        match make_changes(&mut after, &changes) {
+            Made::Cannot => continue,
+            // Kept, and what could be carried was, when that copy was replaced.
+            Made::Already => return Ok(Took::Rescued),
+            Made::Now => {}
+        }
+        match crate::local_book::carry_kept(&found.book_id, &mut before, &mut after, &mut stored) {
+            Ok(carried) => {
+                store.publish_snapshot(&carried).await?;
+                mark_taken_in(store, found).await?;
+            }
+            Err(why) => log::warn!("local-first: {doc_id}: changes kept over a reload not carried over: {why}"),
+        }
+        crate::local_store::preserve_local_bytes_in(store.backend(), &doc_id, &after.save()).await?;
+        return Ok(Took::Rescued);
+    }
+    Ok(Took::Unplaced)
+}
+
+/// What [`make_changes`] did.
+enum Made {
+    Now,
+    /// The document holds every one of them.
+    Already,
+    /// It lacks something one of them depends on. It is unchanged.
+    Cannot,
+}
+
+/// Make `changes` (each after what it depends on) on `doc`, all or none.
+fn make_changes(doc: &mut automerge::AutoCommit, changes: &[automerge::Change]) -> Made {
+    let new: Vec<_> = changes.iter().filter(|c| doc.get_change_by_hash(&c.hash()).is_none()).cloned().collect();
+    if new.is_empty() {
+        return Made::Already;
+    }
+    let mut given = BTreeSet::new();
+    for change in &new {
+        if change.deps().iter().any(|dep| !given.contains(dep) && doc.get_change_by_hash(dep).is_none()) {
+            return Made::Cannot;
+        }
+        given.insert(change.hash());
+    }
+    let mut made = doc.clone();
+    match made.apply_changes(new) {
+        Ok(()) => {
+            *doc = made;
+            Made::Now
+        }
+        Err(e) => {
+            log::warn!("local-first: changes kept over a reload would not apply: {e}");
+            Made::Cannot
+        }
+    }
 }
 
 /// The stored document holds it: mark the body unsent. Stored first, then marked, as every
@@ -403,16 +638,7 @@ async fn take_in_based(store: &DocStore, found: &Found, base: Vec<u8>, deltas: V
         return mark_taken_in(store, found).await;
     }
     // Unless a copy kept already holds it (the page went again before the entry did).
-    let whole = PersistedDoc { snapshot: whole, deltas: Vec::new() };
-    for (doc_id, slot) in crate::local_store::rescued_copies_in(store.backend()).await? {
-        if doc_id == found.doc_id
-            && let Some(copy) = crate::local_store::read_rescued_copy_in(store.backend(), &doc_id, &slot).await?
-            && crate::sync::body_covers(&copy, &whole) == Some(true)
-        {
-            return Ok(Took::Rescued);
-        }
-    }
-    crate::local_store::preserve_local_bytes_in(store.backend(), &found.doc_id, &whole.snapshot).await?;
+    keep_once(store, PersistedDoc { snapshot: whole, deltas: Vec::new() }).await?;
     Ok(Took::Rescued)
 }
 
@@ -424,10 +650,31 @@ pub(crate) async fn restore(store: &DocStore) {
     }
 }
 
+/// The project of `book_id` has just opened here: if an earlier page left changes that its
+/// stored copy did not take (there was none yet: the page went before the copy it had
+/// fetched was stored), take them in once the copy just opened is stored.
+pub(crate) fn restore_project_later(book_id: &str) {
+    let doc_id = format!("{PROJECT}{book_id}");
+    if !ours().iter().any(|found| found.doc_id == doc_id) {
+        return;
+    }
+    let book_id = book_id.to_string();
+    crate::local_book::on_stored(&book_id.clone(), move |stored| {
+        if stored {
+            restore_docs(BTreeMap::from([(doc_id, book_id)]));
+        }
+    });
+}
+
 /// Take in everything an earlier page (or another tab) left for the account signed in, and
 /// see that it is sent: a closed body is delivered, an open one takes it into its editor.
 pub(crate) fn restore_all() {
     let docs: BTreeMap<String, String> = ours().into_iter().map(|f| (f.doc_id, f.book_id)).collect();
+    restore_docs(docs);
+}
+
+/// [`restore_all`] for `docs` (document → book).
+fn restore_docs(docs: BTreeMap<String, String>) {
     if docs.is_empty() {
         return;
     }
@@ -547,6 +794,16 @@ pub(crate) fn page_gone_for_test() -> Vec<(String, String)> {
     UNSTORED.with(|u| u.borrow_mut().clear());
     KEPT.with(|k| k.borrow_mut().clear());
     area::all()
+}
+
+#[cfg(test)]
+pub(crate) fn entries_for_test() -> Vec<(String, String)> {
+    area::all()
+}
+
+#[cfg(test)]
+pub(crate) fn forget_for_test(key: &str) {
+    area::remove(key);
 }
 
 /// The entries are these again.
