@@ -264,6 +264,12 @@ pub struct SnapChapter {
     /// Version 2: left out of the manuscript's numbering.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unnumbered: bool,
+    /// Its text could not be read when this was recorded (`crate::stored_body`); only in a
+    /// checkpoint taken just before a restore. [`Self::content`] and [`Self::heads`] are
+    /// then empty: no hash of a blob, so nothing (an older build either) can take it for
+    /// an empty text, and it is never reused as a later checkpoint's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unreadable: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -287,6 +293,7 @@ impl SnapChapter {
         self.id == other.id
             && self.title == other.title
             && self.content == other.content
+            && self.unreadable == other.unreadable
             && self.parent == other.parent
             && self.excluded == other.excluded
             && self.body_doc() == other.body_doc()
@@ -833,7 +840,11 @@ async fn record_one(
         None => None,
     };
 
-    let snapshot = capture(state, book_id, current, prev.as_ref(), locks, aside).await?;
+    let on_damage = match trigger {
+        Trigger::BeforeRestore => OnDamage::Mark,
+        _ => OnDamage::Fail,
+    };
+    let snapshot = capture(state, book_id, current, prev.as_ref(), locks, aside, on_damage).await?;
     // Unchanged, unless it keeps text aside the previous checkpoint did not (a
     // BeforeRestore record must hold it even when the manuscript itself is the same),
     // or it went into or came out of the trash since (P9b: the marker must follow it,
@@ -1017,10 +1028,31 @@ fn shape(view: &plotweb_crdt::project::ManuscriptView) -> Vec<SnapChapter> {
     out
 }
 
+/// What a capture does with a body that is there and cannot be read
+/// (`crate::stored_body`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDamage {
+    /// It fails, to be tried again: an ordinary version has every text in it.
+    Fail,
+    /// It says so ([`SnapChapter::unreadable`]). Just before a restore only: there is no
+    /// later, and failing would keep nothing of the texts that do read.
+    Mark,
+}
+
+/// A body's text as a capture stored it.
+struct Kept {
+    /// Its blob's hash; empty when it could not be read.
+    content: String,
+    heads: Vec<String>,
+    words: u64,
+    unreadable: bool,
+}
+
 /// The manuscript `current` reads, as it is now. A body document that has not moved
-/// since `prev` reuses `prev`'s content hash without being opened. Any document that
-/// cannot be read fails the capture: a checkpoint never holds text that was not really
-/// there.
+/// since `prev` reuses `prev`'s content hash without being opened (true of a damaged one
+/// too: that is the text it held). Any other document that cannot be read fails the
+/// capture, or is marked where `on_damage` says so: a checkpoint never holds text that was
+/// not really there.
 async fn capture(
     state: &AppState,
     book_id: &str,
@@ -1028,13 +1060,14 @@ async fn capture(
     prev: Option<&Snapshot>,
     locks: Locks,
     aside: &[Aside],
+    on_damage: OnDamage,
 ) -> Result<Snapshot, String> {
     let entries = shape(current.view());
     let mut chapters = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(doc_id) = entry.body_doc() else {
             // No body: nothing to read, the empty text recorded.
-            let (content, _, words) = store_content(state, book_id, String::new(), Vec::new()).await?;
+            let Kept { content, words, .. } = store_content(state, book_id, String::new(), Vec::new()).await?;
             chapters.push(SnapChapter { content, words, ..entry });
             continue;
         };
@@ -1065,8 +1098,9 @@ async fn capture(
             });
             continue;
         }
-        let (content, heads, words) = capture_chapter(state, book_id, &entry.id, &doc_id, locks).await?;
-        chapters.push(SnapChapter { content, heads, words, ..entry });
+        let Kept { content, heads, words, unreadable } =
+            capture_chapter(state, book_id, &entry.id, &doc_id, locks, on_damage).await?;
+        chapters.push(SnapChapter { content, heads, words, unreadable, ..entry });
     }
 
     // Bodies outside the manuscript a restore is about to overwrite: read whole (no
@@ -1089,7 +1123,9 @@ async fn capture(
         if !keep {
             continue;
         }
-        let (content, heads, words) = capture_chapter(state, book_id, &a.id, &a.doc, locks).await?;
+        // Damaged, it is not kept, whatever `on_damage`: the restore is refused.
+        let Kept { content, heads, words, .. } =
+            capture_chapter(state, book_id, &a.id, &a.doc, locks, OnDamage::Fail).await?;
         kept.push(SnapChapter {
             id: a.id.clone(),
             title: a.title.clone(),
@@ -1112,32 +1148,40 @@ async fn capture(
     })
 }
 
-/// Read one body's content and store it: `(content hash, heads, words)`. The canonical
+/// Read one body's content and store it. The canonical
 /// body is the text; a chapter's own body (`chapter:{id}`) with no canonical copy yet
 /// is served from git, so git's text is what it holds, and a body in neither (created,
 /// never written) is empty. An unreadable canonical body, or a git read that fails for
 /// any other reason, fails the capture — it is retried on the next change or boot
-/// rather than recorded as stale or empty text a restore would then write back.
+/// rather than recorded as stale or empty text a restore would then write back. A damaged
+/// canonical body is `on_damage`'s; a store that cannot be read now always fails it.
 async fn capture_chapter(
     state: &AppState,
     book_id: &str,
     id: &str,
     doc_id: &str,
     locks: Locks,
-) -> Result<(String, Vec<String>, u64), String> {
+    on_damage: OnDamage,
+) -> Result<Kept, String> {
+    /// The canonical text (`None`: there is none), or that it is damaged.
+    enum Read {
+        Text(Option<(String, Vec<String>)>),
+        Damaged,
+    }
     let read = || {
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.to_string();
         let book = book_id.to_string();
         tokio::task::spawn_blocking(move || match crate::owners::ownership(&crdt_dir, &doc, &book) {
             // Another book's body (`owners`): this book has no canonical text for it.
-            crate::owners::Ownership::Foreign => Ok(None),
+            crate::owners::Ownership::Foreign => Ok(Read::Text(None)),
             crate::owners::Ownership::Unreadable(e) => Err(format!("{doc}: its owner cannot be read: {e}")),
             crate::owners::Ownership::Mine => match crate::sync::canonical_body(&crdt_dir, &doc) {
             Ok(Some((bytes, heads))) => plotweb_crdt::materialize_body(&bytes)
-                .map(|content| Some((content, heads)))
+                .map(|content| Read::Text(Some((content, heads))))
                 .map_err(|e| format!("{doc}: unreadable: {e}")),
-            Ok(None) => Ok(None),
+            Ok(None) => Ok(Read::Text(None)),
+            Err(crate::sync::SyncError::Damaged(_)) if on_damage == OnDamage::Mark => Ok(Read::Damaged),
             Err(e) => Err(format!("{doc}: {e}")),
             },
         })
@@ -1151,6 +1195,12 @@ async fn capture_chapter(
         }
     }
     .map_err(|e| format!("worker: {e}"))??;
+    let canonical = match canonical {
+        Read::Text(found) => found,
+        Read::Damaged => {
+            return Ok(Kept { content: String::new(), heads: Vec::new(), words: 0, unreadable: true });
+        }
+    };
     let own_chapter = doc_id == format!("chapter:{id}");
     let (content, heads) = match canonical {
         Some(found) => found,
@@ -1173,20 +1223,20 @@ async fn capture_chapter(
     store_content(state, book_id, content, heads).await
 }
 
-/// Store `content` as a blob: `(content hash, heads, words)`.
+/// Store `content` as a blob.
 async fn store_content(
     state: &AppState,
     book_id: &str,
     content: String,
     heads: Vec<String>,
-) -> Result<(String, Vec<String>, u64), String> {
+) -> Result<Kept, String> {
     let words = plotweb_git::chapter::count_words(&content);
     let crdt_dir = state.crdt_dir.clone();
     let book = book_id.to_string();
     let sha = tokio::task::spawn_blocking(move || put_blob(&crdt_dir, &book, content.as_bytes()))
         .await
         .map_err(|e| format!("worker: {e}"))??;
-    Ok((sha, heads, words))
+    Ok(Kept { content: sha, heads, words, unreadable: false })
 }
 
 // ── Describing and diffing ──────────────────────────────────────────────────
@@ -1212,12 +1262,16 @@ pub fn describe(prev: Option<&Snapshot>, next: &Snapshot) -> String {
     let mut moved = false;
     for ch in &next.chapters {
         match prev.chapter(&ch.id) {
+            None if ch.unreadable => phrases.push(format!("“{}” could not be read", ch.title)),
             None => phrases.push(format!("Added “{}”", ch.title)),
             Some(was) => {
+                if ch.unreadable && !was.unreadable {
+                    phrases.push(format!("“{}” could not be read", ch.title));
+                }
                 if was.title != ch.title {
                     phrases.push(format!("Renamed “{}” to “{}”", was.title, ch.title));
                 }
-                if was.content != ch.content {
+                if was.content != ch.content && !ch.unreadable {
                     edited.push(ch.title.clone());
                 }
                 if was.parent != ch.parent {
@@ -1304,6 +1358,17 @@ fn diff_blocking(
     let mut changed = Vec::new();
     for ch in &newer.chapters {
         match older.and_then(|o| o.chapter(&ch.id)) {
+            // Never drawn as a text deleted whole.
+            was if ch.unreadable => {
+                if !was.is_some_and(|w| w.unreadable) {
+                    changed.push(ChapterDiff {
+                        chapter_id: ch.id.clone(),
+                        chapter_title: ch.title.clone(),
+                        change_type: "could not be read".into(),
+                        hunks: Vec::new(),
+                    });
+                }
+            }
             None => changed.push(ChapterDiff {
                 chapter_id: ch.id.clone(),
                 chapter_title: ch.title.clone(),
@@ -1349,8 +1414,12 @@ fn diff_blocking(
 pub struct RestoreChapter {
     pub id: String,
     pub title: String,
-    /// Its body's text ("" for a node without a body).
+    /// Its body's text ("" for a node without a body, and for one the version could not
+    /// read).
     pub content: String,
+    /// The version does not know its text ([`SnapChapter::unreadable`]): whatever text it
+    /// has now is left as it is, and the restore says so ([`RestoreError::Partial`]).
+    pub unreadable: bool,
     /// Its parent, `None` directly under the manuscript root.
     pub parent: Option<String>,
     /// Its body document, `None` for a node without one.
@@ -1375,6 +1444,7 @@ impl RestoreChapter {
             id,
             title,
             content,
+            unreadable: false,
             parent: None,
             excluded: false,
             role: None,
@@ -1390,6 +1460,7 @@ impl RestoreChapter {
             id: entry.id.clone(),
             title: entry.title.clone(),
             content,
+            unreadable: entry.unreadable,
             parent: entry.parent.clone(),
             body: entry.body_doc(),
             excluded: entry.excluded,
@@ -1609,6 +1680,7 @@ async fn restore_decided(
             })
         })
         .collect();
+    let version_has: BTreeSet<String> = version_ids.iter().map(|id| id.to_string()).collect();
     let mut others: Vec<String> = Vec::new();
     for t in &taken_back {
         if !others.contains(&t.from_manuscript) {
@@ -1674,8 +1746,10 @@ async fn restore_decided(
     }
 
     // Keep the version being replaced, including edits the debounce has not yet
-    // recorded: once restored over, yrs keeps no copy of that text. If it cannot be
-    // captured (an unreadable document) the restore still goes ahead — but then no
+    // recorded: once restored over, yrs keeps no copy of that text. A text that is
+    // damaged is marked as one that could not be read, and the bytes are set aside before
+    // the version's text takes their place (`sync::restore_body_content`). If it cannot be
+    // captured at all the restore still goes ahead — but then no
     // current chapter is removed, since its text would be kept nowhere. Text from
     // outside the manuscript the restore writes over has no other copy: if it cannot
     // be kept, nothing is restored.
@@ -1695,6 +1769,10 @@ async fn restore_decided(
             false
         }
     };
+    // Nor is a chapter the version does not have removed when its text is damaged: the
+    // checkpoint could only say that it was there.
+    let left_out = shape(current.view()).iter().filter(|c| !version_has.contains(&c.id)).filter_map(SnapChapter::body_doc).collect();
+    let kept = kept && !any_damaged(state, left_out).await;
 
     // Each manuscript it takes nodes back from keeps its version too (nothing of it
     // is lost if this fails: the nodes taken back are in the checkpoint just kept, and
@@ -1780,6 +1858,14 @@ async fn restore_decided(
         Err(e) => return Err(RestoreError::Failed(format!("worker: {e}"))),
     }
     finish_restore(state, book_id, &chapters, label, live, after).await
+}
+
+/// Whether any of `docs` is stored and cannot be read (now, or at all).
+async fn any_damaged(state: &AppState, docs: Vec<String>) -> bool {
+    let crdt_dir = state.crdt_dir.clone();
+    tokio::task::spawn_blocking(move || docs.iter().any(|doc| crate::sync::canonical_body(&crdt_dir, doc).is_err()))
+        .await
+        .unwrap_or(true)
 }
 
 /// What [`finish_restore`] records after the restore, beside the restored manuscript.
@@ -1930,6 +2016,10 @@ async fn finish_restore(
         let Some(doc_id) = ch.body.clone() else {
             continue;
         };
+        if ch.unreadable {
+            failed.push(ch.title.clone());
+            continue;
+        }
         let crdt_dir = state.crdt_dir.clone();
         let doc = doc_id.clone();
         let content = ch.content.clone();
@@ -1943,7 +2033,7 @@ async fn finish_restore(
                     "{doc} is owned by another book; not restored"
                 )));
             }
-            crate::sync::apply_body_content(
+            crate::sync::restore_body_content(
                 &crdt_dir,
                 &doc,
                 "chapter",

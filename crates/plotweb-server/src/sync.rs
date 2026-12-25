@@ -696,12 +696,21 @@ pub fn replace_canonical_from_git(
     // what those devices were syncing against — on 2026-08-29 nothing kept it, and the
     // only surviving copy was in one browser's IndexedDB.
     let epoch = prev.as_ref().map(|m| m.epoch).unwrap_or(0) + 1;
-    if let Some(existing) = load_snapshot(&store, doc_id, prev.as_ref())? {
+    // If it cannot be kept, nothing is replaced.
+    let unreadable = if is_body_doc(doc_id) {
+        matches!(crate::stored_body::read(&store, doc_id)?, crate::stored_body::Stored::Damaged(_))
+    } else {
+        let raw = block_on(store.get(&format!("{doc_id}/manifest"))).map_err(|e| SyncError::Store(e.to_string()))?;
+        prev.is_none() && raw.is_some()
+    };
+    if unreadable {
+        // Which of its files was the live one may be unknown: all of them.
+        crate::stored_body::set_aside(&store, doc_id)?;
+    } else if let Some(existing) = load_snapshot(&store, doc_id, prev.as_ref())? {
         let key = format!("_quarantine/{doc_id}/e{epoch}/snapshot");
-        if let Err(e) = block_on(store.put(&key, &existing)) {
-            // Not fatal, but loud: proceeding means the pre-rebuild copy is gone.
-            eprintln!("[reconcile] {doc_id}: could not quarantine the pre-rebuild copy: {e}");
-        }
+        block_on(store.put(&key, &existing)).map_err(|e| {
+            SyncError::Store(format!("{doc_id}: not replaced, the copy it holds could not be kept aside: {e}"))
+        })?;
     }
 
     let generation = next_gen(prev.as_ref().and_then(|m| m.generation.as_deref()));
@@ -767,7 +776,7 @@ pub fn adopt_doc(
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
 
-    let manifest = read_manifest(&store, doc_id)?;
+    let mut manifest = read_manifest(&store, doc_id)?;
     if manifest.as_ref().is_some_and(|m| m.synced_at.is_some()) {
         return Ok(Adoption::AlreadyOwned);
     }
@@ -778,6 +787,7 @@ pub fn adopt_doc(
     {
         crate::stored_body::accept(doc_id, &damage, full_doc)?;
         crate::stored_body::set_aside(&store, doc_id)?;
+        manifest = Some(damage.succeeded());
     }
 
     // Validate before writing: a doc we can't load is not a doc we should canonicalize.
@@ -1082,7 +1092,7 @@ pub enum BodyExchange {
 ///
 /// Empty on either side is *not* disjoint: a client with no document yet, or a server
 /// that has never held one, has nothing to conflict with and takes the ordinary path.
-fn histories_are_unrelated(client_sv: &yrs::StateVector, server_sv: &yrs::StateVector) -> bool {
+pub(crate) fn histories_are_unrelated(client_sv: &yrs::StateVector, server_sv: &yrs::StateVector) -> bool {
     if client_sv.is_empty() || server_sv.is_empty() {
         return false;
     }
@@ -1170,6 +1180,15 @@ pub fn body_apply_told(
         BodyDoc::Damaged(damage) => (yrs::Doc::new(), false, Some(damage)),
     };
 
+    // Rebuilt since this device asked what the server lacks (a version restored over a copy
+    // that could not be read, say): what it sends is then the whole of another document.
+    if existed
+        && read_manifest(&store, doc_id)?.is_some_and(|m| m.epoch > 0)
+        && crate::stored_body::stands_apart(&doc, update)
+    {
+        return Err(SyncError::UnrelatedHistory);
+    }
+
     let update = yrs::Update::decode_v1(update)
         .map_err(|e| SyncError::BadMessage(format!("not a yrs update: {e}")))?;
     let before = body_bytes(&doc);
@@ -1189,7 +1208,7 @@ pub fn body_apply_told(
             let restored = crate::stored_body::accept(doc_id, &damage, &after)?;
             crate::stored_body::set_aside(&store, doc_id)?;
             println!("[damaged] {doc_id}: replaced by a device's copy ({})", restored.word());
-            (damage.manifest, Some(restored))
+            (Some(damage.succeeded()), Some(restored))
         }
     };
     save_snapshot(
@@ -1267,6 +1286,51 @@ pub fn apply_body_content(
         vec![body_fingerprint(&updated)],
         manifest.as_ref().and_then(|m| m.synced_at.clone()),
     )?;
+    Ok(true)
+}
+
+/// [`apply_body_content`] for a version the author restores from the history, and nothing
+/// else: it may also take the place of a copy that cannot be read (`crate::stored_body`),
+/// which is set aside first; if that fails nothing is written. The caller holds the
+/// document's lock.
+///
+/// Over such a copy the version is a **new document**, one epoch on and owned: a device that
+/// still holds the lost text shares no history with it, is refused by the ordinary exchange
+/// (§D8, 409) and carries its work over, and can never put its copy in this one's place by
+/// adoption. A version with nothing in this body does not replace it: the damaged bytes may
+/// still be all there is, and an empty chapter that reads would hide that.
+pub fn restore_body_content(
+    crdt_dir: &Path,
+    doc_id: &str,
+    doc_type: &str,
+    content: &str,
+    kind: plotweb_crdt::BodyKind,
+) -> Result<bool, SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    let crate::stored_body::Stored::Damaged(damage) = crate::stored_body::read(&store, doc_id)? else {
+        return apply_body_content(crdt_dir, doc_id, doc_type, content, kind);
+    };
+    let bytes = plotweb_crdt::project_body(content, kind).map_err(SyncError::Automerge)?;
+    if !crate::stored_body::holds_something(&bytes) {
+        return Err(SyncError::Damaged(format!(
+            "{doc_id}: {}; not replaced: the version has no text for it",
+            damage.why
+        )));
+    }
+    crate::stored_body::set_aside(&store, doc_id)?;
+    let mut prev = damage.succeeded();
+    prev.epoch += 1;
+    save_snapshot(
+        &store,
+        doc_id,
+        doc_type,
+        Some(&prev),
+        &bytes,
+        vec![body_fingerprint(&bytes)],
+        Some(now_stamp()),
+    )?;
+    println!("[damaged] {doc_id}: replaced by a version restored from the history");
     Ok(true)
 }
 

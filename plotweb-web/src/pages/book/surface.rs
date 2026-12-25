@@ -590,6 +590,12 @@ pub(super) fn text_style(pane: PaneId, style: &'static str) -> &'static str {
     if crate::local_store::no_text(pane) { "display:none;" } else { style }
 }
 
+/// The wrapper's of `pane`'s formatting toolbar: not a box of its own, and nothing at all
+/// while there is no text to format ([`render_no_text`]).
+pub(super) fn toolbar_style(pane: PaneId) -> &'static str {
+    if crate::local_store::no_text(pane) { "display: none;" } else { "display: contents;" }
+}
+
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";
 

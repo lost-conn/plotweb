@@ -24,6 +24,12 @@
 //! It is taken even when it shares no history with the lost copy: there is nothing left to
 //! merge it with, and refusing would leave the body unreadable for good. Another device that
 //! still holds the old line then meets the usual §D8 refusal, and carries its own work over.
+//!
+//! One thing on the server may take its place too, for when no device has a copy: a version
+//! the author restores from the history ([`crate::sync::restore_body_content`]). It is always
+//! a new document, so every device that still holds the lost text is refused the same way.
+//! No other write does: a REST save or an import meets an error. (The operator's own
+//! `reconcile --prefer git`, on a server not frozen, sets the files aside first too.)
 
 use std::cmp::Ordering;
 
@@ -55,7 +61,21 @@ pub(crate) struct Damage {
     missing: bool,
 }
 
+/// The lineage of a body whose own was lost with its manifest. Never sent
+/// (`routes::sync::identity_headers`): to a device that knows the old one, a new one would
+/// say this is another chapter, and it would keep its copy and stop.
+pub(crate) const LOST_LINEAGE: &str = "lost";
+
 impl Damage {
+    /// The manifest what takes its place continues from.
+    pub(crate) fn succeeded(self) -> DocManifest {
+        self.manifest.unwrap_or_else(|| DocManifest {
+            lineage: Some(LOST_LINEAGE.to_string()),
+            created_at: Some(crate::sync::now_stamp()),
+            ..DocManifest::default()
+        })
+    }
+
     /// The bytes the manifest names, which are no document.
     pub(crate) fn undecodable(why: String, manifest: Option<DocManifest>) -> Damage {
         Damage { why: format!("its copy is no document: {why}"), manifest, missing: false }
@@ -218,6 +238,20 @@ pub(crate) fn accept(doc_id: &str, damage: &Damage, offered: &[u8]) -> Result<Re
         return refused("what was sent is empty");
     }
     Ok(restored)
+}
+
+/// Whether the body `bytes` hold has anything in it ([`has_content`]).
+pub(crate) fn holds_something(bytes: &[u8]) -> bool {
+    guarded(|| plotweb_crdt::materialize_body(bytes)).is_ok_and(|content| has_content(&content))
+}
+
+/// Whether `update` is a document of its own beside `stored`: whole without it, and sharing
+/// no history with it. Merged, the two would say everything twice.
+pub(crate) fn stands_apart(stored: &yrs::Doc, update: &[u8]) -> bool {
+    let Ok(sent) = decode(update) else { return false };
+    let txn = sent.transact();
+    !txn.has_missing_updates()
+        && crate::sync::histories_are_unrelated(&txn.state_vector(), &stored.transact().state_vector())
 }
 
 /// Whether a body (its `DocNode` JSON) holds anything: text, or a node that is more than a

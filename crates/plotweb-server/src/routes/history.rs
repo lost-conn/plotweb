@@ -82,6 +82,9 @@ fn server_error(msg: &str) -> Reply {
 
 const UNAVAILABLE: &str = "this version is no longer available";
 
+/// A text a checkpoint could only record as damaged (`checkpoint::SnapChapter::unreadable`).
+const TEXT_NOT_READ: &str = "this text could not be read when this version was recorded";
+
 /// A checkpoint listed under one manuscript that records another (P9b).
 pub const OTHER_MANUSCRIPT: &str = "this version is of another manuscript";
 
@@ -357,7 +360,9 @@ pub async fn list_chapters(
                         updated_at: at.clone(),
                     })
                     .collect();
-                (StatusCode::OK, Json(serde_json::to_value(chapters).unwrap()))
+                // Its count is not nought: it could not be read when this was recorded.
+                let unreadable = snapshot.chapters.iter().filter(|c| c.unreadable).map(|c| c.id.clone()).collect();
+                (StatusCode::OK, Json(serde_json::to_value(Listed::mark(chapters, &unreadable)).unwrap()))
             }
             Err(reply) => reply,
         };
@@ -447,6 +452,9 @@ pub async fn get_chapter(
         else {
             return not_found("chapter not found at this version");
         };
+        if ch.unreadable {
+            return not_found(TEXT_NOT_READ);
+        }
         let Some(content) = checkpoint::chapter_content(&state, &book_id, ch).await else {
             return not_found(UNAVAILABLE);
         };
@@ -576,6 +584,11 @@ pub async fn restore(
         };
         let mut chapters = Vec::with_capacity(snapshot.chapters.len());
         for ch in &snapshot.chapters {
+            // Recorded as one that could not be read: the rest is restored without it.
+            if ch.unreadable {
+                chapters.push(checkpoint::RestoreChapter::of_snapshot(&snapshot, ch, String::new()));
+                continue;
+            }
             let Some(content) = checkpoint::chapter_content(&state, &book_id, ch).await else {
                 return not_found(UNAVAILABLE);
             };

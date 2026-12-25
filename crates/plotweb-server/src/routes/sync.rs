@@ -172,7 +172,7 @@ fn identity_headers(state: &AppState, doc_id: &str) -> Vec<(&'static str, String
     match sync::read_manifest(&store, doc_id) {
         Ok(Some(m)) => {
             let mut out = vec![("x-plotweb-epoch", m.epoch.to_string())];
-            if let Some(lineage) = m.lineage {
+            if let Some(lineage) = m.lineage.filter(|l| l != crate::stored_body::LOST_LINEAGE) {
                 out.push(("x-plotweb-lineage", lineage));
             }
             out
@@ -587,6 +587,8 @@ pub async fn apply_body_update(
         }
         Ok(Err(SyncError::BadMessage(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
         Ok(Err(e @ SyncError::Damaged(_))) => unreadable_body(&doc_id, &e),
+        // As the exchange says it: asked again, the device takes the canonical copy.
+        Ok(Err(e @ SyncError::UnrelatedHistory)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
         Ok(Err(e)) => {
             eprintln!("[sync] update {doc_id}: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

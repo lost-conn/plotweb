@@ -555,17 +555,32 @@ absent and never empty.
   **Whatever hands text on refuses** (export, beta, `/reader`, MCP reads, checkpoint capture,
   *Duplicate as draft*): never a book with a hole in it. `/word-counts` gives the last count kept,
   or leaves the body out.
-- **Only a device's copy takes its place, by sync** (`stored_body::accept`, for `/update` and
+- **By itself, only a device's copy takes its place, by sync** (`stored_body::accept`, for `/update` and
   `/adopt`): it must decode, miss nothing it depends on, and hold text, unless it covers the state
-  the manifest recorded. REST text writes and checkpoint restores onto it stay refused. There is
+  the manifest recorded. REST text writes and imports onto it stay refused (`reconcile --prefer git`, run by hand before the freeze, replaces only what it could set aside). There is
   nothing left to merge with, so another lineage is accepted, and devices of the old one meet the
   ordinary 409 and carry. The damaged keys are copied to `_quarantine/{doc}/damaged-<UTC>/` first,
   and nothing is replaced if that fails; they are never deleted. The reply says how the copy
   compares with what was lost: `{"restored":"whole"|"older"|"unknown"}`.
+- **The author's own restore from History may too** (`sync::restore_body_content`, called by
+  `checkpoint::finish_restore` and nothing else): same quarantine first, nothing replaced if it fails.
+  What it writes is a new document (epoch + 1, the old lineage, `synced_at` set), so a device still
+  holding the lost text gets the ordinary 409 and carries or keeps its work; `body_apply_told` refuses
+  (409) a whole unrelated document sent to a rebuilt body (`stored_body::stands_apart`), for a device
+  that had asked before the restore. When the manifest was lost with it the lineage is
+  `stored_body::LOST_LINEAGE`, never sent. A version with no text for that body does not replace it (the
+  restore says which chapter it could not do). The checkpoint taken just before (`BeforeRestore` only)
+  marks such a text `SnapChapter::unreadable`, with no hash and no heads: read as 404, listed and
+  diffed as "could not be read", never restored as a blank; every other capture still fails on it. A
+  store error (as opposed to damage) is never marked nor replaced. A chapter the version lacks is not
+  removed while its text is damaged, and a damaged text *outside* the manuscript that the version
+  brings back (notes, trash) still refuses the whole restore, since it cannot be kept aside.
+- **Not told apart, on purpose**: a body whose files are *all* gone reads as never sent, and a disk
+  read error is refused but never opens the way for a device's copy.
 - **In the client** (`plotweb-web/src/unreadable.rs`): the marked nodes of the open project. Such a
   node opens from this device's stored copy, edited and synced as ever; with none, nothing is
   seeded or stored (`NotAttached::Unreadable`) and `.text-unreadable` stands where the text would
-  be until the text is readable again. **Never seed an editor from a marked node's `content`.**
+  be, with no formatting toolbar, until the text is readable again. **Never seed an editor from a marked node's `content`.**
 - **A device with nothing unsent puts a closed body back only if** (`local_store::may_put_back`)
   its stored copy is marked as sharing the server's history, has no `{doc}/seed` left, reads to the
   last byte and holds text, and the book syncs and is not held. It is then marked unsent and

@@ -1095,7 +1095,10 @@ where
                     Text { size: "sm", weight: "500", "Content" }
                     Space { h: "xs" }
 
-                    {editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save)}
+                    div {
+                        style: {move || super::super::surface::toolbar_style(pane.id)},
+                        {editor_utils::editor_toolbar(__scope, note_handle.get(), book_id.clone(), schedule_note_save)}
+                    }
                     }
 
                     {super::super::surface::render_no_text(__scope, pane)}

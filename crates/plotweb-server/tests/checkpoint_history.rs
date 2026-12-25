@@ -727,9 +727,10 @@ async fn a_restore_that_fails_partway_is_not_recorded_as_the_restore() {
         .await;
     flush(&app).await;
     let before = checkpoints(&history(&mut app, &book).await);
-    // Chapter one's canonical copy breaks after an edit, so it cannot be written.
+    // Chapter one's canonical copy cannot be read off the disk after an edit, so it cannot
+    // be written. (A damaged one can: `damaged_body.rs`.)
     device_edit(&mut app, &book, &ch, "second draft").await;
-    corrupt_body(&app, &ch);
+    break_manifest(&app, &ch);
 
     let r = app.post(&format!("/api/books/{book}/history/{first}/restore"), &json!({})).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.json);

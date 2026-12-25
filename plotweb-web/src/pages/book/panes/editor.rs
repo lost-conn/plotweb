@@ -342,8 +342,12 @@ where
             // notification for is a selection changing, which is exactly the moment a
             // selection popover would need to appear. The toolbar fades with the rest
             // of the chrome instead, via the shared `is-writing` class.
-            // Hidden (CSS, `.is-read-only`) in a book that can only be read.
-            {editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave)}
+            // Hidden (CSS, `.is-read-only`) in a book that can only be read, and while
+            // there is no text to format (`surface::toolbar_style`).
+            div {
+                style: {move || super::super::surface::toolbar_style(pane.id)},
+                {editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave)}
+            }
 
             // Which notes say this chapter dramatises them — the `@` edges read from
             // the manuscript side. Mounted only when there are any, on the same
