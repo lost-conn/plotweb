@@ -120,6 +120,15 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
                     highlight = true;
                 } else if tag.starts_with("</mark>") {
                     highlight = false;
+                } else if tag.starts_with("<strong") {
+                    // Bold and italic where Markdown's own signs would not read as such.
+                    bold = true;
+                } else if tag.starts_with("</strong") {
+                    bold = false;
+                } else if tag.starts_with("<em") {
+                    italic = true;
+                } else if tag.starts_with("</em") {
+                    italic = false;
                 } else if tag.starts_with("<a ") || tag.starts_with("<a>") {
                     link_href = extract_href(h.as_ref());
                 } else if tag.starts_with("</a>") {
@@ -226,6 +235,33 @@ mod tests {
     use crate::ExportChapter;
     use crate::test_support::aligned_paragraph_json;
     use std::io::Read;
+
+    /// Where `**` and `*` would not read as bold and italic the text comes as `<strong>` and
+    /// `<em>`.
+    #[test]
+    fn bold_and_italic_against_a_letter_are_kept() {
+        let text = |t: &str, mark: &str| serde_json::json!({"type": "text", "text": t, "marks": [{"type": mark}]});
+        let json = serde_json::json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "un"},
+            text("(loud)", "bold"),
+            {"type": "text", "text": "ly"},
+            text("(slanted)", "italic"),
+            {"type": "text", "text": "s"},
+        ]}]})
+        .to_string();
+        let markdown = crate::content_to_markdown(&json);
+        assert!(markdown.contains("<strong>") && markdown.contains("<em>"), "{markdown}");
+        let xml = document_xml(&json);
+        let run = |text: &str| {
+            let end = xml.find(&format!(">{text}</w:t>")).unwrap_or_else(|| panic!("{text}: {xml}"));
+            &xml[xml[..end].rfind("<w:r>").unwrap()..end]
+        };
+        assert!(run("(loud)").contains("<w:b />") && !run("(loud)").contains("<w:i />"), "{xml}");
+        assert!(run("(slanted)").contains("<w:i />") && !run("(slanted)").contains("<w:b />"), "{xml}");
+        for plain in ["un", "ly", "s"] {
+            assert!(!run(plain).contains("<w:b />") && !run(plain).contains("<w:i />"), "{plain}: {xml}");
+        }
+    }
 
     /// Render a one-chapter DOCX from `content` and return `word/document.xml`.
     fn document_xml(content: &str) -> String {
