@@ -20,6 +20,7 @@ use crate::pages::editor_utils;
 use crate::store::AppStore;
 
 mod beta_links;
+mod link_stop;
 mod binder;
 mod calendar_form;
 mod chrome_zone;
@@ -409,6 +410,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
 
     // A manuscript just made opens once the binder shows it (P9d).
     manuscripts::install(__scope, state, store);
+    beta_links::install(__scope, state, store);
 
     // The fonts of every manuscript the page can show (P9c): the book's, and each other
     // manuscript's own, as one set, so neither a scene nor a pane unloads another's.
@@ -1046,6 +1048,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             style { {css::BINDER_CSS} }
             style { {crate::components::dialog::DIALOG_CSS} }
             style { {crate::components::sheet::SHEET_CSS} }
+            style { {link_stop::CSS} }
             style { {editor_utils::EDITOR_CSS} }
             style { {css::FIND_CSS} }
             // Editor font styles: the page's chrome follows the focused pane's

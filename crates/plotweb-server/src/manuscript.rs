@@ -28,18 +28,20 @@
 //! names one ([`Which`]). [`Which::Primary`] is what every caller that names none gets,
 //! so a one-manuscript project reads byte for byte as before. A named manuscript that is
 //! not a live manuscript of the book (unknown, trashed) is **not read** (`Ok(None)`:
-//! 404 on REST), never the primary in its place. A section read ([`part`], [`page`]) can
+//! 404 on REST), never the primary in its place. A section read ([`part_and_view`], [`page`]) can
 //! also ask for whichever manuscript holds the section ([`Scope::Holding`]).
 
 use std::collections::BTreeMap;
 
 use plotweb_common::Chapter;
+use plotweb_common::link_limit::{self, Limit, Place};
 use plotweb_common::tree::{FlowSection, ManuscriptMeta, NodeId, Section};
 use plotweb_crdt::BookStructure;
 use plotweb_crdt::project::ManuscriptView;
 use crate::routes::OnUnreadable;
 
 use crate::AppState;
+use crate::beta_limits::Outline;
 
 /// Which manuscript of a book a read is about (P9a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,17 +167,9 @@ impl Read {
         title_of(&self.view, &self.structure)
     }
 
-    /// The top-level list a reader's chapter limit counts places in: the legacy chapter
-    /// list for the primary (exactly as before), the manuscript root's children for any
-    /// other.
-    fn top_level(&self) -> Vec<String> {
-        if self.view.is_primary() {
-            return self.structure.chapters.iter().map(|(id, _)| id.clone()).collect();
-        }
-        match &self.view.manuscript {
-            Some(root) => self.view.tree.children(root.as_str()).iter().map(|c| c.0.clone()).collect(),
-            None => Vec::new(),
-        }
+    /// What a beta link's limit is asked of ([`link_limit`]).
+    fn places(&self) -> Vec<Place> {
+        self.view.manuscript.as_ref().map(|root| link_limit::places(&self.view.tree, root.as_str())).unwrap_or_default()
     }
 }
 
@@ -305,14 +299,6 @@ pub struct Part {
     pub depth: usize,
     /// Its ancestors below the manuscript root, nearest first.
     pub ancestors: Vec<String>,
-    /// What a beta reader's chapter limit (`max_chapter_index`) counts it as: the place,
-    /// in its manuscript's top-level list the author sets that limit from (excluded
-    /// chapters included; for the primary, the legacy chapter list, as before P9), of
-    /// the top-level node it sits in.
-    /// Equal to `chapter.sort_order` for a flat book. The manuscript root's own body
-    /// counts as 0 (it comes before the first chapter); a section whose top-level node
-    /// is not in that list is never within a limit (`i64::MAX`).
-    pub limit: i64,
 }
 
 impl Part {
@@ -348,6 +334,8 @@ impl PageRules {
 pub struct Walk {
     /// Its included sections with their text, in reading order.
     pub parts: Vec<Part>,
+    /// Every node of it, excluded ones too, as a beta link's limit reads them.
+    pub places: Vec<Place>,
     /// The rules their pages are composed by.
     pub rules: PageRules,
     /// The tree it was read from (`None` for a book with none).
@@ -377,7 +365,7 @@ async fn manuscript_marking(
             return Ok(None);
         }
         let parts = legacy_parts(state, book_id, unreadable).await?;
-        return Ok(Some(Walk { parts, rules: PageRules::LEGACY, view: None, own: None }));
+        return Ok(Some(legacy_walk(parts)));
     };
     let Some(read) = read.select(which) else {
         return Ok(None);
@@ -398,7 +386,7 @@ async fn every_manuscript_marking(
 ) -> Result<Vec<Walk>, String> {
     let Some(read) = read(state, book_id).await else {
         let parts = legacy_parts(state, book_id, unreadable).await?;
-        return Ok(vec![Walk { parts, rules: PageRules::LEGACY, view: None, own: None }]);
+        return Ok(vec![legacy_walk(parts)]);
     };
     let roots: Vec<NodeId> = read.view.tree.manuscripts().to_vec();
     let Read { structure, view, settings, stored_primary } = read;
@@ -432,13 +420,12 @@ async fn walk(state: &AppState, book_id: &str, read: Read, unreadable: &mut OnUn
         _ => Vec::new(),
     };
     let mut out = Vec::new();
-    let top = read.top_level();
     for (index, section) in read.view.sections().into_iter().enumerate() {
         let git = git.iter().find(|c| c.id == section.id.as_str()).cloned();
-        out.push(build_part(state, book_id, &read, &top, index, &section, git, unreadable)?);
+        out.push(build_part(state, book_id, &read, index, &section, git, unreadable)?);
     }
     let own = (!read.view.is_primary()).then(|| (read.title(), read.view.font_settings_json.clone()));
-    Ok(Walk { parts: out, rules, view: Some(read.view), own })
+    Ok(Walk { parts: out, places: read.places(), rules, view: Some(read.view), own })
 }
 
 /// A page of a live book, with the text of its sections.
@@ -453,7 +440,7 @@ pub enum PageRead {
     Page(PageParts),
     /// No such section (in the manuscript looked in).
     Unknown,
-    /// A section `readable` keeps from this reader.
+    /// A section beyond the limit.
     Closed,
     /// The manuscript asked for is not a live manuscript of the book.
     NoManuscript,
@@ -469,13 +456,13 @@ fn scoped(read: Read, scope: Scope<'_>, id: &str) -> Result<Read, bool> {
 }
 
 /// The page section `id` is on, among the sections of the manuscript `scope` names
-/// whose [`Part::limit`] is `readable`, reading no body but that page's.
+/// within `limit`, reading no body but that page's.
 pub async fn page(
     state: &AppState,
     book_id: &str,
     scope: Scope<'_>,
     id: &str,
-    readable: impl Fn(i64) -> bool,
+    limit: &Limit,
 ) -> Result<PageRead, String> {
     let Some(read) = read(state, book_id).await else {
         if let Scope::In(which) = scope
@@ -487,7 +474,7 @@ pub async fn page(
         let part = crate::routes::chapters::get_chapter_inner(state, book_id, id).await?.map(legacy_part);
         return Ok(match part {
             None => PageRead::Unknown,
-            Some(part) if !readable(part.limit) => PageRead::Closed,
+            Some(_) if !legacy_allows(state, book_id, id, limit).await? => PageRead::Closed,
             Some(part) => PageRead::Page(PageParts {
                 kind: plotweb_common::tree::PageKind::Text,
                 parts: vec![part],
@@ -504,13 +491,12 @@ pub async fn page(
     let Some(asked) = sections.iter().position(|s| s.id.as_str() == id) else {
         return Ok(PageRead::Unknown);
     };
-    let top = read.top_level();
+    let reach = limit.reach(&read.places());
     // (its place in the manuscript, the section, what the composition needs of it)
     let mut shown = Vec::new();
     for (index, section) in sections.iter().enumerate() {
-        let flow = read.view.flow_section(section);
-        if readable(limit_in(&top, &flow)) {
-            shown.push((index, section, flow));
+        if reach.allows(section.id.as_str()) {
+            shown.push((index, section, read.view.flow_section(section)));
         }
     }
     let Some(asked) = shown.iter().position(|(index, _, _)| *index == asked) else {
@@ -530,19 +516,55 @@ pub async fn page(
             }
             _ => None,
         };
-        parts.push(build_part(state, book_id, &read, &top, *index, section, git, &mut OnUnreadable::refuse())?);
+        parts.push(build_part(state, book_id, &read, *index, section, git, &mut OnUnreadable::refuse())?);
     }
     Ok(PageRead::Page(PageParts { kind: page.kind, parts, rules }))
 }
 
-/// One section with its text, if `id` is a section of the manuscript `scope` names
-/// (`None` too when that manuscript is not live).
-pub async fn part(state: &AppState, book_id: &str, scope: Scope<'_>, id: &str) -> Result<Option<Part>, String> {
-    Ok(part_and_view(state, book_id, scope, id).await?.and_then(|(part, _)| part))
+/// Section `id` of manuscript `which` with its text, and whether it is within `limit`;
+/// `None` when it is not a section of it, or that manuscript is not live.
+pub async fn chapter_within(
+    state: &AppState,
+    book_id: &str,
+    which: Which<'_>,
+    id: &str,
+    limit: &Limit,
+) -> Result<Option<(Chapter, bool)>, String> {
+    let Some((Some(part), view)) = part_and_view(state, book_id, Scope::In(which), id).await? else {
+        return Ok(None);
+    };
+    let allowed = match &view {
+        Some(view) => {
+            let root = view.manuscript.as_ref().map_or("", NodeId::as_str);
+            limit.reach(&link_limit::places(&view.tree, root)).allows(id)
+        }
+        None => legacy_allows(state, book_id, id, limit).await?,
+    };
+    Ok(Some((part.chapter, allowed)))
 }
 
-/// [`part`], with the tree it was read from (`None` for a book with none). `Ok(None)`
-/// when `scope` names a manuscript that is not live.
+/// Manuscript `which` as a beta link's limit is chosen and told on it, reading no text;
+/// `None` when it is not a live manuscript of the book.
+pub async fn outline(state: &AppState, book_id: &str, which: Which<'_>) -> Result<Option<Outline>, String> {
+    let Some(read) = read_checked(state, book_id).await? else {
+        if !legacy_is(book_id, which) {
+            return Ok(None);
+        }
+        let chapters = legacy_parts(state, book_id, &mut OnUnreadable::refuse()).await?;
+        return Ok(Some(Outline {
+            places: legacy_places(&chapters),
+            titles: chapters.into_iter().map(|p| (p.chapter.id, p.chapter.title)).collect(),
+        }));
+    };
+    let Some(read) = read.select(which) else { return Ok(None) };
+    let places = read.places();
+    let titles = places.iter().map(|p| (p.id.clone(), read.view.title(&p.id).to_string())).collect();
+    Ok(Some(Outline { places, titles }))
+}
+
+/// One section with its text, if `id` is a section of the manuscript `scope` names, with
+/// the tree it was read from (`None` for a book with none). `Ok(None)` when `scope` names
+/// a manuscript that is not live.
 pub async fn part_and_view(
     state: &AppState,
     book_id: &str,
@@ -573,7 +595,7 @@ pub async fn part_and_view(
         _ => None,
     };
     let refuse = &mut OnUnreadable::refuse();
-    let part = build_part(state, book_id, &read, &read.top_level(), index, &section, git, refuse)?;
+    let part = build_part(state, book_id, &read, index, &section, git, refuse)?;
     Ok(Some((Some(part), Some(read.view))))
 }
 
@@ -607,7 +629,6 @@ fn build_part(
     state: &AppState,
     book_id: &str,
     read: &Read,
-    top: &[String],
     index: usize,
     section: &Section,
     git: Option<plotweb_git::ChapterData>,
@@ -657,7 +678,6 @@ fn build_part(
         },
     };
     let flow = view.flow_section(section);
-    let limit = limit_in(top, &flow);
     let ancestors: Vec<String> = flow.ancestors.into_iter().map(|a| a.0).collect();
     Ok(Part {
         chapter,
@@ -666,24 +686,29 @@ fn build_part(
         body: view.body(id).map(str::to_string),
         depth: section.depth,
         ancestors,
-        limit,
     })
 }
 
-/// What a reader's chapter limit counts a section as ([`Part::limit`]), given the
-/// manuscript's top-level list ([`Read::top_level`]).
-fn limit_in(top_level: &[String], section: &FlowSection) -> i64 {
-    // Only the manuscript root's own body has no level.
-    if section.heading == 0 {
-        return 0;
+fn legacy_walk(parts: Vec<Part>) -> Walk {
+    Walk { places: legacy_places(&parts), parts, rules: PageRules::LEGACY, view: None, own: None }
+}
+
+fn legacy_places(parts: &[Part]) -> Vec<Place> {
+    let place = |p: &Part| Place { id: p.chapter.id.clone(), depth: 1, shown: true, top: p.chapter.sort_order };
+    parts.iter().map(place).collect()
+}
+
+/// Whether chapter `id` of a book with no tree is within `limit`.
+async fn legacy_allows(state: &AppState, book_id: &str, id: &str, limit: &Limit) -> Result<bool, String> {
+    if *limit == Limit::All {
+        return Ok(true);
     }
-    let top = section.ancestors.last().unwrap_or(&section.id);
-    top_level.iter().position(|c| c == top.as_str()).map_or(i64::MAX, |i| i as i64)
+    let parts = legacy_parts(state, book_id, &mut OnUnreadable::refuse()).await?;
+    Ok(limit.reach(&legacy_places(&parts)).allows(id))
 }
 
 fn legacy_part(chapter: Chapter) -> Part {
     Part {
-        limit: chapter.sort_order,
         body: Some(format!("chapter:{}", chapter.id)),
         chapter,
         heading: 1,

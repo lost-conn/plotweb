@@ -23,7 +23,8 @@
 //!                                        goal_day?, goal_week? (integer), goal_count?
 //!                                        (word), words:{date}:{writer}? (JSON array
 //!                                        str): word count goals, [`goal`];
-//!                                        link_limit? (integer), link_pinned? (bool):
+//!                                        link_limit? (integer),
+//!                                        link_limit_node? (JSON), link_pinned? (bool):
 //!                                        what a new beta link starts from,
 //!                                        [`link_defaults`];
 //!                                        spellcheck? (bool, `false` = off),

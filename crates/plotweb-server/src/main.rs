@@ -167,6 +167,7 @@ async fn main() {
     let beta_state = state.clone();
     let history_state = state.clone();
     let links_state = state.clone();
+    let limits_state = state.clone();
     let history_boot_state = state.clone();
 
     // Static files — serve the built frontend, with SPA fallback to index.html
@@ -233,6 +234,9 @@ async fn main() {
     // but lost the index (a reload within its save's delay) leaves no device without
     // the note's edges. Writes only an index that is out of step; see `note_index`.
     tokio::spawn(plotweb_server::note_index::run(links_state));
+
+    // What is stored of how far each beta link reads follows the manuscript.
+    tokio::spawn(plotweb_server::beta_limits::run(limits_state));
 
     // Boot is done: hand the listener over to the app.
     gate.open(app);

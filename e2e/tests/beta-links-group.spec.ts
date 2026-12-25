@@ -1,6 +1,6 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import { createNote, openBetaReadersPane, serverNotes } from "./helpers";
-import { binderBook, row } from "./binder-helpers";
+import { binderBook, row, stopAt } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
 import { clickRow, focused, paneCount, splitPanes } from "./panes-helpers";
 
@@ -17,6 +17,7 @@ type Link = {
   id: string;
   reader_name: string;
   max_chapter_index: number | null;
+  limit?: { node?: string; after?: string; gone?: string };
   pinned_commit: string | null;
   active: boolean;
   manuscript_id?: string;
@@ -29,7 +30,7 @@ const link = async (page: Page, bookId: string, name: string) => (await links(pa
 const group = (page: Page) => page.locator("#ms-beta-readers");
 const card = (at: Page | Locator, name: string) => at.locator(".beta-link-card").filter({ hasText: name });
 const sheet = (page: Page) => page.locator(".pw-sheet-body:visible");
-const limit = (page: Page) => page.locator("#link-default-limit");
+const limit = (page: Page) => page.locator("#link-default-stop");
 const start = (page: Page, name: "Live" | "Pinned") => page.locator("#link-default-pinned").getByRole("radio", { name });
 
 async function openGroup(page: Page, title = BOOK) {
@@ -55,21 +56,29 @@ test("a new link starts from the manuscript's defaults, and the links made befor
   await openGroup(page);
   await expect(card(group(page), "Ada")).toContainText("Access: all chapters");
   await expect(card(group(page), "Ada")).toContainText("Live");
-  await expect(limit(page)).toHaveValue("");
-  await expect(limit(page)).toHaveAttribute("placeholder", "All");
+  await expect(limit(page)).toContainText("Whole manuscript");
   await expect(start(page, "Live")).toHaveAttribute("aria-checked", "true");
 
-  // What is not a number of chapters is refused, never taken for all of them; Escape puts
-  // back what it was.
-  await limit(page).fill("0");
-  await limit(page).press("Enter");
-  await expect(page.locator("#link-default-error")).toHaveText("Give a number from 1 to 10,000, or leave it empty for all.");
-  await limit(page).press("Escape");
-  await expect(limit(page)).toHaveValue("");
-  await expect(page.locator("#link-default-error")).toHaveCount(0);
-
-  await limit(page).fill("2");
-  await limit(page).press("Tab");
+  // By keyboard: Escape leaves it as it was, Enter takes the place it is on.
+  const places = group(page).getByRole("option");
+  await limit(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(places).toHaveText(["Whole manuscript", "1Harbour", "2Inland", "3Upriver"]);
+  await expect(places.first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(places.last()).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(places).toHaveCount(0);
+  await expect(limit(page)).toBeFocused();
+  await expect(limit(page)).toContainText("Whole manuscript");
+  await page.keyboard.press("Enter");
+  await expect(places.first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(limit(page)).toBeFocused();
+  await expect(limit(page)).toContainText("Up to Inland");
+  await page.keyboard.press("Tab");
   // By keyboard: on into the choice beside it.
   await expect(start(page, "Live")).toBeFocused();
   await page.keyboard.press("Tab");
@@ -78,14 +87,14 @@ test("a new link starts from the manuscript's defaults, and the links made befor
 
   // The form starts there, from here and from the page.
   await group(page).getByRole("button", { name: "Create Link" }).click();
-  await expect(page.locator("#beta-max-chapter-input")).toHaveValue("2");
+  await expect(page.locator("#beta-stop")).toContainText("Up to Inland");
   await expect(sheet(page).getByRole("checkbox", { name: "Pin to current version" })).toHaveAttribute("aria-checked", "true");
   await expect(sheet(page).getByRole("checkbox", { name: "Allow downloads" })).toHaveAttribute("aria-checked", "false");
   const asked = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/beta-links"));
   await make(page, "Wren");
   // With one manuscript the request names none.
   expect((await asked).postDataJSON()).not.toHaveProperty("manuscript_id");
-  await expect(card(group(page), "Wren")).toContainText("Access: up to chapter 2");
+  await expect(card(group(page), "Wren")).toContainText("Access: up to Inland");
   await expect(card(group(page), "Wren")).toContainText("Pinned");
   const wren = (await link(page, bookId, "Wren"))!;
   expect(wren.max_chapter_index).toBe(1);
@@ -94,21 +103,21 @@ test("a new link starts from the manuscript's defaults, and the links made befor
 
   await openBetaReadersPane(page);
   await page.getByRole("button", { name: "Create Link" }).click();
-  await expect(page.locator("#beta-max-chapter-input")).toHaveValue("2");
+  await expect(page.locator("#beta-stop")).toContainText("Up to Inland");
   // Only a start: this one reads it all, live.
-  await page.locator("#beta-max-chapter-input").fill("none");
-  await sheet(page).locator("input[placeholder='e.g. Alice, Book Club, etc.']").fill("Bo");
-  await sheet(page).getByRole("button", { name: "Create", exact: true }).click();
-  await expect(sheet(page).getByRole("alert")).toContainText("Give a number");
-  await page.locator("#beta-max-chapter-input").fill("");
+  // Escape in the list closes it, not the sheet.
+  await page.locator("#beta-stop").click();
+  await page.keyboard.press("Escape");
+  await expect(sheet(page).getByRole("listbox")).toHaveCount(0);
+  await expect(page.locator("#beta-stop")).toBeVisible();
+  await stopAt(page, "beta-stop", "Whole manuscript");
   await sheet(page).getByRole("checkbox", { name: "Pin to current version" }).click();
   await make(page, "Bo");
   expect(await link(page, bookId, "Bo")).toMatchObject({ max_chapter_index: null, pinned_commit: null });
 
   // Changed, they change no link; and another device has them.
   await openGroup(page);
-  await limit(page).fill("1");
-  await limit(page).press("Enter");
+  await stopAt(page, "link-default-stop", "Harbour");
   await start(page, "Live").click();
   expect(await link(page, bookId, "Wren")).toEqual(wren);
   const other = await browser.newContext({ storageState: { cookies: await page.context().cookies(), origins: [] } });
@@ -116,7 +125,7 @@ test("a new link starts from the manuscript's defaults, and the links made befor
   await expect(async () => {
     await second.goto(`/project/${bookId}`);
     await openGroup(second);
-    await expect(limit(second)).toHaveValue("1", { timeout: 3_000 });
+    await expect(limit(second)).toContainText("Up to Harbour", { timeout: 3_000 });
     await expect(start(second, "Live")).toHaveAttribute("aria-checked", "true");
   }).toPass({ timeout: 45_000 });
   await other.close();
@@ -167,12 +176,12 @@ test("the group and the page side by side stay in step, and share one sheet", as
   // Edited here: one sheet, and both say it.
   await here.getByRole("button", { name: "Edit the link for Ada" }).click();
   await expect(sheet(page)).toHaveCount(1);
-  await expect(page.locator("#beta-edit-max-chapter-input")).toHaveValue("1");
-  await page.locator("#beta-edit-max-chapter-input").fill("3");
+  await expect(page.locator("#beta-edit-stop")).toContainText("Up to Harbour");
+  await stopAt(page, "beta-edit-stop", "Upriver");
   await sheet(page).getByRole("button", { name: "Save" }).click();
   await expect(sheet(page)).toHaveCount(0);
-  await expect(card(here, "Ada")).toContainText("up to chapter 3");
-  await expect(card(there, "Ada")).toContainText("up to chapter 3");
+  await expect(card(here, "Ada")).toContainText("up to Upriver");
+  await expect(card(there, "Ada")).toContainText("up to Upriver");
   expect((await link(page, bookId, "Ada"))!.max_chapter_index).toBe(2);
 
   // Made there, deleted here.
@@ -221,18 +230,18 @@ test("two manuscripts: each its own links and defaults", async ({ page }) => {
   await page.locator("#level-stack-input").fill("Part, Chapter");
   await page.locator("#level-stack-input").press("Enter");
   await expect(card(group(page), "Ada")).toContainText("Access: all parts");
-  await expect(page.locator("#link-defaults")).toContainText("Max parts");
-  await limit(page).fill("3");
-  // Left by opening the other manuscript: kept for the one it was typed on.
+  await stopAt(page, "link-default-stop", "Upriver");
   await openGroup(page, "Tidewater");
-  await expect(limit(page)).toHaveValue("");
-  await expect(page.locator("#link-defaults")).toContainText("Max chapters");
+  await expect(limit(page)).toContainText("Whole manuscript");
   await expect(group(page).locator(".beta-links-none")).toBeVisible();
   await start(page, "Pinned").click();
   await expect(start(page, "Pinned")).toHaveAttribute("aria-checked", "true");
 
   await group(page).getByRole("button", { name: "Create Link" }).click();
-  await expect(page.locator("#beta-max-chapter-input")).toHaveValue("");
+  await expect(page.locator("#beta-stop")).toContainText("Whole manuscript");
+  await page.locator("#beta-stop").click();
+  await expect(sheet(page).getByRole("option")).toHaveText(["Whole manuscript", "1Low water"]);
+  await page.locator("#beta-stop").click();
   await expect(sheet(page).getByRole("checkbox", { name: "Pin to current version" })).toHaveAttribute("aria-checked", "true");
   await make(page, "Wren");
   await expect(group(page).locator(".beta-link-name")).toHaveText(["Wren"]);
@@ -240,7 +249,7 @@ test("two manuscripts: each its own links and defaults", async ({ page }) => {
 
   await openGroup(page);
   await expect(group(page).locator(".beta-link-name")).toHaveText(["Ada"]);
-  await expect(limit(page)).toHaveValue("3");
+  await expect(limit(page)).toContainText("Up to Upriver");
   await expect(start(page, "Live")).toHaveAttribute("aria-checked", "true");
 
   // The page lists both, each with its manuscript.
@@ -267,10 +276,18 @@ test("a phone: the group fits, long names too, and works", async ({ page }) => {
     await button.scrollIntoViewIfNeeded();
     await expect(button).toBeInViewport({ ratio: 1 });
   }
-  await limit(page).fill("2");
-  await limit(page).press("Enter");
+  await stopAt(page, "link-default-stop", "Inland");
   await group(page).getByRole("button", { name: "Create Link" }).click();
-  await expect(page.locator("#beta-max-chapter-input")).toHaveValue("2");
+  await expect(page.locator("#beta-stop")).toContainText("Up to Inland");
+  // Each place is big enough for a finger, and within the sheet.
+  await page.locator("#beta-stop").click();
+  const place = sheet(page).getByRole("option", { name: "Harbour" });
+  const box = (await place.boundingBox())!;
+  expect(box.height).toBeGreaterThanOrEqual(40);
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  await place.click();
+  await expect(page.locator("#beta-stop")).toContainText("Up to Harbour");
   await make(page, "Wren");
-  await expect(group(page).locator(".beta-link-card")).toHaveCount(2);
+  await expect(card(group(page), "Wren")).toContainText("Access: up to Harbour");
 });

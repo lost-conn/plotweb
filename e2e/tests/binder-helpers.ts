@@ -142,6 +142,16 @@ export async function setLevels(page: Page, manuscriptTitle: string, levels: str
   await showContent(page);
 }
 
+/** Choose where a beta link's reader stops, in the field `id`: a title, or "Whole manuscript". */
+export async function stopAt(page: Page, id: string, title: string) {
+  const field = page.locator(`#${id}`);
+  await field.click();
+  const list = page.locator(".link-stop", { has: field });
+  await list.getByRole("option").filter({ has: page.locator(".link-stop-title", { hasText: exact(title) }) }).click();
+  await expect(list.getByRole("listbox")).toHaveCount(0);
+  await expect(field).toHaveText(new RegExp(title === "Whole manuscript" ? title : `^Up to ${title}`));
+}
+
 /** The included sections the server serves (reading order). */
 export async function serverSections(page: Page, bookId: string): Promise<string[]> {
   const res = await page.request.get(`/api/books/${bookId}/sections`);

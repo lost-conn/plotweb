@@ -604,7 +604,7 @@ async fn a_word_goal_of_the_wrong_shape_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_links_defaults_sync_change_no_link_and_are_no_edit_of_the_book() {
-    use plotweb_common::link_defaults::LinkDefaults;
+    use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
     use plotweb_crdt::project::link_defaults;
     use plotweb_server::checkpoint::{self, Trigger};
 
@@ -617,7 +617,7 @@ async fn new_links_defaults_sync_change_no_link_and_are_no_edit_of_the_book() {
     let links = app.get(&url).await.json;
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
-    let want = LinkDefaults { limit: Some(1), pinned: true };
+    let want = LinkDefaults { limit: StartLimit::First(1), pinned: true };
     let mut a = fetch(&mut app, &book).await;
     a.change(|p| link_defaults::set(p, &book, &want)).unwrap();
     assert_eq!(push(&mut app, &book, &mut a).await.0, StatusCode::OK);

@@ -4953,12 +4953,12 @@ mod tests {
     /// What a manuscript's new links start from outlives a 409 too.
     #[test]
     fn a_409_carries_what_new_links_start_from() {
-        use plotweb_common::link_defaults::LinkDefaults;
+        use plotweb_common::link_defaults::{LinkDefaults, StartLimit};
         use plotweb_crdt::project::{link_defaults, native};
         let mut server = sample_project();
         let root = server.manuscripts().into_keys().next().unwrap().0;
         let mut ours = Project::load(&server.save()).unwrap();
-        let want = LinkDefaults { limit: Some(3), pinned: true };
+        let want = LinkDefaults { limit: StartLimit::First(3), pinned: true };
         ours.change(|p| link_defaults::set(p, &root, &want)).unwrap();
         native::apply(&mut ours, |p| native::add_chapter(p, "c-new", "New")).unwrap();
         let got = rescue(&ours, server, &["c-new".to_string()].into()).unwrap_or_else(|e| panic!("{e}")).project;

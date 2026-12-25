@@ -2,6 +2,7 @@ import { inflateRawSync } from "zlib";
 import { readFileSync } from "fs";
 import { expect, Page, test } from "@playwright/test";
 import { createBook, openBetaReadersPane, registerNewUser } from "./helpers";
+import { stopAt } from "./binder-helpers";
 import { asReader, openContents } from "./reader-helpers";
 
 /** "Allow downloads" on a beta link: the author's switch, and what the reader saves. */
@@ -46,7 +47,7 @@ test("the author allows downloads, the reader saves the book, the author stops i
   const sheet = page.locator(".pw-sheet-body:visible");
   await page.getByRole("button", { name: "Create Link" }).click();
   await sheet.locator("input[placeholder='e.g. Alice, Book Club, etc.']").fill("Wren");
-  await sheet.locator("#beta-max-chapter-input").fill("1");
+  await stopAt(page, "beta-stop", "Harbour");
   await sheet.getByRole("button", { name: "Create" }).click();
   const card = page.locator(".beta-link-card");
   await expect(card).toContainText("Wren");

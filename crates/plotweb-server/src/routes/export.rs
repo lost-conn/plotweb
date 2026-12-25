@@ -195,7 +195,7 @@ pub async fn reader_download(
             return refused(StatusCode::INTERNAL_SERVER_ERROR, "a chapter of this book could not be read");
         }
     };
-    let (sections, rules) = book.printed(link.i64("max_chapter_index"));
+    let (sections, rules) = book.printed(&link.limit);
     let mut reply = download(book.title, book.description, sections, rules, &book.presets, format, held).await;
     // The author can turn this off, or change the text, at any moment.
     reply.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

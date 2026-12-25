@@ -89,7 +89,7 @@
 //!
 //! - **What new beta links start from holds values of its shape**
 //!   (`super::link_defaults`): a freshly written `link_limit` is an integer from 1 to
-//!   10,000 and a `link_pinned` a boolean ([`PushRefusal::LinkDefaults`]), stored ones
+//!   10,000, a `link_limit_node` a node id with such a count and a `link_pinned` a boolean ([`PushRefusal::LinkDefaults`]), stored ones
 //!   let be as above.
 //!
 //! - **The spellcheck switch is a boolean** (`super::spellcheck`): a freshly written

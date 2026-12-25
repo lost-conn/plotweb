@@ -2,6 +2,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use plotweb_common::link_limit::Limit;
 use plotweb_common::*;
 use serde_json::json;
 use uuid::Uuid;
@@ -9,7 +10,8 @@ use uuid::Uuid;
 use tower_sessions::Session;
 
 use crate::auth::AuthSession;
-use crate::rhype::{quote, Fields};
+use crate::beta_limits::{Change, Refused};
+use crate::rhype::{quote, Fields, RhypeObject};
 use crate::routes::verify_book_ownership;
 use crate::ws::WsMessage;
 use crate::AppState;
@@ -91,6 +93,9 @@ pub async fn list_links(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "book not found" })));
     }
 
+    if let Err(e) = crate::beta_limits::refresh(&state, &book_id).await {
+        eprintln!("[beta] book {book_id}: its links' limits could not be kept up: {e}");
+    }
     let mut rows = state
         .rhype
         .find(format!("BetaLink.filter(.book_id == {})", quote(&book_id)))
@@ -100,7 +105,10 @@ pub async fn list_links(
 
     let downloads = crate::beta_downloads::allowed_in(&state.db, &book_id).await;
     let mut links: Vec<BetaReaderLink> = Vec::new();
+    // What the live links read, by the manuscript named on them.
+    let mut outlines = std::collections::HashMap::new();
     for row in rows {
+        let limit = told_limit(&state, &row, &mut outlines).await;
         // LEFT JOIN users → username (only if a user is attached).
         let link_user_id = row.string("user_id");
         let username = match &link_user_id {
@@ -116,6 +124,7 @@ pub async fn list_links(
         let id = row.string("uuid").unwrap_or_default();
         links.push(BetaReaderLink {
             allow_downloads: downloads.contains(&id),
+            limit,
             id,
             book_id: row.string("book_id").unwrap_or_default(),
             token: row.string("token").unwrap_or_default(),
@@ -132,6 +141,58 @@ pub async fn list_links(
 
     (StatusCode::OK, Json(serde_json::to_value(links).unwrap()))
 }
+
+/// How far a link reads, in its manuscript's words ([`crate::beta_limits::told`]).
+async fn told_limit(
+    state: &AppState,
+    row: &RhypeObject,
+    outlines: &mut std::collections::HashMap<String, Option<crate::beta_limits::Outline>>,
+) -> Option<LinkLimit> {
+    row.i64("max_chapter_index")?;
+    let read = async || {
+        crate::beta_frozen::link_outline(state, row).await.unwrap_or_else(|e| {
+            eprintln!("[beta] link {}: {e}", row.str("uuid").unwrap_or_default());
+            None
+        })
+    };
+    if row.str("pinned_commit").is_some_and(|p| !p.is_empty()) {
+        return crate::beta_limits::told(state, row, read().await.as_ref()).await;
+    }
+    let manuscript = manuscript_of(row);
+    if !outlines.contains_key(&manuscript) {
+        outlines.insert(manuscript.clone(), read().await);
+    }
+    crate::beta_limits::told(state, row, outlines[&manuscript].as_ref()).await
+}
+
+/// `GET /api/books/{id}/beta-links/{link}/outline`: where the link's reader can be made to
+/// stop, in what the link reads (a pinned one's copy). Owner only.
+pub async fn link_outline(
+    State(state): State<AppState>,
+    AuthSession(user_id): AuthSession,
+    Path((book_id, link_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !verify_book_ownership(&state, &book_id, &user_id).await {
+        return refused(StatusCode::NOT_FOUND, "book not found");
+    }
+    let filter = format!("BetaLink.filter(.uuid == {} && .book_id == {}).limit(1)", quote(&link_id), quote(&book_id));
+    let outline = match state.rhype.find_one(filter).await {
+        Ok(Some(row)) => crate::beta_frozen::link_outline(&state, &row).await,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "link not found"),
+        Err(e) => Err(e.to_string()),
+    };
+    match outline {
+        Ok(Some(outline)) => (StatusCode::OK, Json(json!(outline.choices()))),
+        Ok(None) => refused(StatusCode::CONFLICT, "this link's manuscript is not available right now"),
+        Err(e) => {
+            eprintln!("[beta] link {link_id}: {e}");
+            refused(StatusCode::INTERNAL_SERVER_ERROR, "the chapters could not be read")
+        }
+    }
+}
+
+const NOT_THERE: &str = "The chapter to stop at is not on the server yet, or not in the manuscript any more. \
+     Try again in a moment, or choose another.";
 
 pub async fn create_link(
     State(state): State<AppState>,
@@ -186,18 +247,49 @@ pub async fn create_link(
 
     // Pinning freezes a copy of the book for this link (F4): "HEAD" means the book
     // as it is now; anything else is a git commit (the pre-F4 API).
-    let pinned_commit = match req.pinned_commit.as_deref() {
+    let not_pinned = |e: String| {
+        eprintln!("[beta] could not pin a new link for book {book_id}: {e}");
+        refused(StatusCode::INTERNAL_SERVER_ERROR, "could not pin this version")
+    };
+    let frozen = match req.pinned_commit.as_deref() {
         None => None,
-        Some(pc) => match crate::beta_frozen::pin(&state, &book_id, &id, which, pc).await {
-            Ok(marker) => Some(marker),
-            Err(e) => {
-                eprintln!("[beta] could not pin a new link for book {book_id}: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "could not pin this version" })),
-                );
-            }
+        Some(pc) => match crate::beta_frozen::prepare_pin(&state, &book_id, which, pc).await {
+            Ok(frozen) => Some(frozen),
+            Err(e) => return not_pinned(e),
         },
+    };
+    let limit = match req.limit_node.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        None => None,
+        Some(node) => {
+            let outline = match &frozen {
+                Some(frozen) => Ok(Some(frozen.outline.clone())),
+                None => crate::manuscript::outline(&state, &book_id, which).await,
+            };
+            let made = match outline {
+                Ok(Some(outline)) => Change::of_new(&book_id, &id, &outline, node),
+                Ok(None) => Err(Refused::NotThere),
+                Err(e) => Err(Refused::Failed(e)),
+            };
+            match made {
+                Ok(change) => Some(change),
+                Err(Refused::NotThere) => return refused(StatusCode::UNPROCESSABLE_ENTITY, NOT_THERE),
+                Err(Refused::Failed(e)) => {
+                    eprintln!("[beta] a new link for book {book_id}: {e}");
+                    return refused(StatusCode::INTERNAL_SERVER_ERROR, "failed to create link");
+                }
+            }
+        }
+    };
+    let max_chapter_index = limit.as_ref().map_or(req.max_chapter_index, |l| l.count);
+    let pinned_commit = match frozen {
+        None => None,
+        Some(frozen) => {
+            let marker = frozen.marker.clone();
+            if let Err(e) = crate::beta_frozen::store_frozen(&state, &id, frozen).await {
+                return not_pinned(e);
+            }
+            Some(marker)
+        }
     };
 
     let fields = Fields::new()
@@ -205,7 +297,7 @@ pub async fn create_link(
         .str("book_id", &book_id)
         .str("token", &token)
         .str("reader_name", req.reader_name.trim())
-        .opt_int("max_chapter_index", req.max_chapter_index)
+        .opt_int("max_chapter_index", max_chapter_index)
         .bool("active", true)
         .opt_str("pinned_commit", pinned_commit.as_deref())
         .opt_str("user_id", resolved_user_id.as_deref())
@@ -213,14 +305,20 @@ pub async fn create_link(
         .str("created_at", &now)
         .render();
 
-    // Before the link: a row no link names is never read.
-    let made = match crate::beta_downloads::set(&state.db, &book_id, &id, req.allow_downloads).await {
-        Ok(()) => state.rhype.create(format!("BetaLink.create({fields})")).await.map(|_| ()).map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
+    // Before the link: rows no link names are never read.
+    let made = async {
+        // Not between a link's row and its limit's: `refresh` drops one with no link.
+        let _writes = crate::beta_frozen::LINK_WRITES.lock().await;
+        crate::beta_downloads::set(&state.db, &book_id, &id, req.allow_downloads).await.map_err(|e| e.to_string())?;
+        if let Some(limit) = &limit {
+            limit.begin(&state).await?;
+        }
+        state.rhype.create(format!("BetaLink.create({fields})")).await.map(|_| ()).map_err(|e| e.to_string())
     };
-    if let Err(e) = made {
+    if let Err(e) = made.await {
         eprintln!("Failed to create beta link: {e}");
         let _ = crate::beta_downloads::forget(&state.db, &id).await;
+        let _ = crate::beta_limits::forget(&state.db, &id).await;
         if pinned_commit.is_some() {
             crate::beta_frozen::delete_frozen(&state, &id).await;
         }
@@ -230,12 +328,28 @@ pub async fn create_link(
         );
     }
 
+    // As `list_links` gives it.
+    let row = RhypeObject {
+        id: 0,
+        fields: [
+            ("uuid", json!(id)),
+            ("book_id", json!(book_id)),
+            ("max_chapter_index", json!(max_chapter_index)),
+            ("pinned_commit", json!(pinned_commit)),
+            ("manuscript_id", json!(manuscript_id)),
+        ]
+        .map(|(key, value)| (key.to_string(), value))
+        .into_iter()
+        .collect(),
+    };
+    let limit = told_limit(&state, &row, &mut Default::default()).await;
     let link = BetaReaderLink {
         id,
         book_id,
         token,
         reader_name: req.reader_name.trim().to_string(),
-        max_chapter_index: req.max_chapter_index,
+        max_chapter_index,
+        limit,
         active: true,
         created_at: now,
         pinned_commit,
@@ -314,6 +428,8 @@ pub async fn update_link(
 ///   back if it cannot be), so the old copy stands until the new one is whole;
 /// - **unpin**: the row, then the copy is dropped.
 ///
+/// How far it reads has an order of its own round these ([`Change`]).
+///
 /// The download setting, in a store of its own, is written last: nothing above it can
 /// then be refused.
 async fn apply_update(
@@ -369,17 +485,6 @@ async fn apply_row_update(
     if let Some(name) = &req.reader_name {
         fields = fields.str("reader_name", name.trim());
         undo = old_str(undo, "reader_name");
-        any = true;
-    }
-    if let Some(max_ch) = &req.max_chapter_index {
-        fields = match max_ch {
-            Some(v) => fields.int("max_chapter_index", *v),
-            None => fields.null("max_chapter_index"),
-        };
-        undo = match row.i64("max_chapter_index") {
-            Some(v) => undo.int("max_chapter_index", v),
-            None => undo.null("max_chapter_index"),
-        };
         any = true;
     }
     if let Some(active) = req.active {
@@ -453,9 +558,63 @@ async fn apply_row_update(
         }
     }
 
-    if !any {
-        return (StatusCode::OK, Json(json!({ "ok": true })));
+    // How far it reads, on the text it will read.
+    let node = req.limit_node.as_deref();
+    let limit = Change::of_request(state, &row, node, req.max_chapter_index, pin.is_some() || unpin, async || {
+        if let Some(frozen) = &pin {
+            return Ok(Some(frozen.outline.clone()));
+        }
+        if unpin {
+            return crate::beta_frozen::live_outline(state, book_id, &manuscript_of(&row)).await;
+        }
+        crate::beta_frozen::link_outline(state, &row).await
+    });
+    let limit = match limit.await {
+        Ok(limit) => limit,
+        Err(Refused::NotThere) => return refused(StatusCode::UNPROCESSABLE_ENTITY, NOT_THERE),
+        Err(Refused::Failed(e)) => {
+            eprintln!("[beta] link {link_id}: its limit could not be read: {e}");
+            return failed();
+        }
+    };
+    let Some(limit) = limit else {
+        return if any { write_row(state, &filter, link_id, fields, undo, pin, replaces, unpin).await } else { ok() };
+    };
+    if let Err(e) = limit.begin(state).await {
+        eprintln!("[beta] link {link_id}: its limit could not be saved: {e}");
+        return failed();
     }
+    fields = match limit.count {
+        Some(count) => fields.int("max_chapter_index", count),
+        None => fields.null("max_chapter_index"),
+    };
+    let reply = write_row(state, &filter, link_id, fields, undo, pin, replaces, unpin).await;
+    if reply.0.is_success() {
+        limit.settle(state).await;
+    } else {
+        limit.undo(state).await;
+    }
+    reply
+}
+
+fn ok() -> LinkReply {
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+/// [`apply_row_update`]'s writes: `fields` on the row, and its copy in the order
+/// [`apply_update`] says; `undo` puts the row back.
+#[allow(clippy::too_many_arguments)]
+async fn write_row(
+    state: &AppState,
+    filter: &str,
+    link_id: &str,
+    fields: Fields,
+    undo: Fields,
+    mut pin: Option<crate::beta_frozen::Frozen>,
+    replaces: bool,
+    unpin: bool,
+) -> LinkReply {
+    let failed = || refused(StatusCode::INTERNAL_SERVER_ERROR, "could not save the link");
 
     // A first pin's copy goes in before the row says the link is pinned.
     if !replaces && let Some(frozen) = pin.take() {
@@ -469,7 +628,7 @@ async fn apply_row_update(
             crate::beta_frozen::delete_frozen(state, link_id).await;
             return failed();
         }
-        return (StatusCode::OK, Json(json!({ "ok": true })));
+        return ok();
     }
 
     if let Err(e) = state.rhype.exec(format!("{filter}.update({})", fields.render())).await {
@@ -489,7 +648,7 @@ async fn apply_row_update(
         crate::beta_frozen::delete_frozen(state, link_id).await;
     }
 
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    ok()
 }
 
 pub async fn delete_link(
@@ -520,7 +679,7 @@ pub async fn delete_link(
 // ── Public Reader Endpoints (token-based, no auth) ──────────────────────────
 
 /// Fetch a beta link by token. Returns the row only if it exists.
-async fn link_by_token(state: &AppState, token: &str) -> Option<crate::rhype::RhypeObject> {
+async fn link_by_token(state: &AppState, token: &str) -> Option<RhypeObject> {
     state
         .rhype
         .find_one(format!("BetaLink.filter(.token == {}).limit(1)", quote(token)))
@@ -529,13 +688,27 @@ async fn link_by_token(state: &AppState, token: &str) -> Option<crate::rhype::Rh
         .flatten()
 }
 
+/// A link a reader may use now, and how far it reads.
+pub(crate) struct OpenLink {
+    row: RhypeObject,
+    pub limit: Limit,
+}
+
+impl std::ops::Deref for OpenLink {
+    type Target = RhypeObject;
+
+    fn deref(&self) -> &RhypeObject {
+        &self.row
+    }
+}
+
 /// A link a reader may use now: found, active, and (a live link on a manuscript other
 /// than the primary) its manuscript not in the trash. A paused link answers like a
 /// deactivated one, with its own words, until the manuscript is restored (P9a, Q9).
 pub(crate) async fn open_link(
     state: &AppState,
     token: &str,
-) -> Result<crate::rhype::RhypeObject, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<OpenLink, LinkReply> {
     let Some(mut link) = link_by_token(state, token).await else {
         return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "link not found" }))));
     };
@@ -549,7 +722,8 @@ pub(crate) async fn open_link(
         // the stored primary), for every route after this to read by name.
         crate::beta_frozen::LinkRoot::Reads(root) => {
             link.fields.insert("manuscript_id".to_string(), serde_json::Value::String(root));
-            Ok(link)
+            let limit = crate::beta_limits::of(state, &link).await;
+            Ok(OpenLink { row: link, limit })
         }
         crate::beta_frozen::LinkRoot::Paused => Err((
             StatusCode::FORBIDDEN,
@@ -576,7 +750,7 @@ async fn git_pin_refused(
 }
 
 /// A link row's manuscript (empty: the primary).
-pub(crate) fn manuscript_of(link: &crate::rhype::RhypeObject) -> String {
+pub(crate) fn manuscript_of(link: &RhypeObject) -> String {
     link.string("manuscript_id").unwrap_or_default()
 }
 
@@ -593,7 +767,6 @@ pub async fn reader_view(
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let reader_name = link.string("reader_name").unwrap_or_default();
-    let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
     let manuscript_id = manuscript_of(&link);
     let which = crate::beta_frozen::link_manuscript(&manuscript_id);
@@ -611,12 +784,12 @@ pub async fn reader_view(
             );
         }
     };
-    let (summaries, pages) = contents(&book, max_chapter_index);
-    let presets = book.presets(max_chapter_index);
+    let (summaries, pages) = contents(&book, &link.limit);
+    let presets = book.presets(&link.limit);
 
     // Improved reader mode: resume position + bookmarks. Only surface a saved
     // position/bookmark for a chapter this reader can still access (mirrors the
-    // max_chapter_index guard).
+    // guard on what it may open).
     let accessible = |cid: &str| summaries.iter().any(|s| s.id == cid);
     let last_chapter_id = link
         .string("last_chapter_id")
@@ -646,14 +819,14 @@ pub async fn reader_view(
     (StatusCode::OK, Json(serde_json::to_value(view).unwrap()))
 }
 
-/// What a reader limited to `max_chapter_index` finds in the contents: the sections one
+/// What a reader held to `limit` finds in the contents: the sections one
 /// by one, and the pages they compose into unless each is simply a page of its own.
 fn contents(
     book: &crate::beta_frozen::ReaderBook,
-    max_chapter_index: Option<i64>,
+    limit: &Limit,
 ) -> (Vec<BetaChapterSummary>, Option<Vec<ReaderPage>>) {
     let summaries = book
-        .accessible(max_chapter_index)
+        .accessible(limit)
         .into_iter()
         .map(|ch| BetaChapterSummary {
             id: ch.id.clone(),
@@ -661,7 +834,7 @@ fn contents(
             sort_order: ch.sort_order,
         })
         .collect();
-    let pages = book.structure.is_some().then(|| book.pages(max_chapter_index));
+    let pages = book.structure.is_some().then(|| book.pages(limit));
     (summaries, pages)
 }
 
@@ -693,7 +866,7 @@ pub async fn preview_view(
             );
         }
     };
-    let (chapters, pages) = contents(&book, None);
+    let (chapters, pages) = contents(&book, &Limit::All);
     let view = BetaReaderView {
         book_title: book.title,
         book_description: book.description,
@@ -727,7 +900,7 @@ pub async fn preview_page(
         crate::manuscript::Which::Primary => crate::manuscript::Scope::Holding,
         which => crate::manuscript::Scope::In(which),
     };
-    let read = crate::beta_frozen::live_page(&state, &book_id, scope, None, &section_id).await;
+    let read = crate::beta_frozen::live_page(&state, &book_id, scope, &Limit::All, &section_id).await;
     page_answer(read, |content| content)
 }
 
@@ -749,7 +922,7 @@ pub async fn reader_page(
         &link.string("uuid").unwrap_or_default(),
         link.string("pinned_commit").as_deref(),
         crate::beta_frozen::link_manuscript(&manuscript_id),
-        link.i64("max_chapter_index"),
+        &link.limit,
         &section_id,
     )
     .await;
@@ -809,7 +982,6 @@ pub async fn reader_chapter(
 
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
-    let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
 
     let ch_result = crate::beta_frozen::reader_chapter(
@@ -818,6 +990,7 @@ pub async fn reader_chapter(
         &link_id,
         pinned_commit.as_deref(),
         crate::beta_frozen::link_manuscript(&manuscript_of(&link)),
+        &link.limit,
         &chapter_id,
     )
     .await;
@@ -833,8 +1006,8 @@ pub async fn reader_chapter(
     };
 
     match ch_result {
-        Some((ch, limit)) => {
-            if !crate::beta_frozen::within(limit, max_chapter_index) {
+        Some((ch, allowed)) => {
+            if !allowed {
                 return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
             }
 
@@ -862,12 +1035,11 @@ pub async fn reader_chapter(
 /// allowed range. Mirrors the access check used by `reader_chapter`.
 async fn reader_can_access_chapter(
     state: &AppState,
-    link: &crate::rhype::RhypeObject,
+    link: &OpenLink,
     chapter_id: &str,
 ) -> bool {
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
-    let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
     let ch = crate::beta_frozen::reader_chapter(
         state,
@@ -875,26 +1047,27 @@ async fn reader_can_access_chapter(
         &link_id,
         pinned_commit.as_deref(),
         crate::beta_frozen::link_manuscript(&manuscript_of(link)),
+        &link.limit,
         chapter_id,
     )
     .await;
     match ch {
-        Ok(Some((_, limit))) => crate::beta_frozen::within(limit, max_chapter_index),
+        Ok(Some((_, allowed))) => allowed,
         _ => false,
     }
 }
 
 /// Chapter count and unread count for a beta link, for the dashboard's shared
-/// shelf: the pages this link can actually reach (respecting `max_chapter_index` and
+/// shelf: the pages this link can actually reach (respecting its limit and
 /// `pinned_commit`), a chapter with its scenes being one, and those after the page that
 /// holds `last_chapter_id` ([`plotweb_common::reader_chapter_counts`]). If that is
 /// absent or on no page any more (deleted, cut), everything is unread.
 async fn read_progress_for_link(
     state: &AppState,
-    link: &crate::rhype::RhypeObject,
+    link: &RhypeObject,
     book_id: &str,
 ) -> (Option<i64>, Option<i64>) {
-    let max_chapter_index = link.i64("max_chapter_index");
+    let limit = crate::beta_limits::of(state, link).await;
     let pinned_commit = link.string("pinned_commit");
     let link_id = link.string("uuid").unwrap_or_default();
 
@@ -911,7 +1084,7 @@ async fn read_progress_for_link(
         return (None, None);
     };
     let last = link.string("last_chapter_id").filter(|id| !id.is_empty());
-    let (total, unread) = reader_chapter_counts(&book.pages(max_chapter_index), last.as_deref());
+    let (total, unread) = reader_chapter_counts(&book.pages(&limit), last.as_deref());
     (Some(total as i64), Some(unread as i64))
 }
 
@@ -958,7 +1131,12 @@ pub async fn reader_list_bookmarks(
     };
 
     let link_id = link.string("uuid").unwrap_or_default();
-    let bookmarks = fetch_bookmarks_for_link(&state, &link_id).await;
+    let mut bookmarks = Vec::new();
+    for bookmark in fetch_bookmarks_for_link(&state, &link_id).await {
+        if link.limit == Limit::All || reader_can_access_chapter(&state, &link, &bookmark.chapter_id).await {
+            bookmarks.push(bookmark);
+        }
+    }
     (StatusCode::OK, Json(serde_json::to_value(bookmarks).unwrap()))
 }
 
@@ -1045,7 +1223,6 @@ pub async fn reader_create_feedback(
     let link_id = link.string("uuid").unwrap_or_default();
     let book_id = link.string("book_id").unwrap_or_default();
     let reader_name = link.string("reader_name").unwrap_or_default();
-    let max_chapter_index = link.i64("max_chapter_index");
     let pinned_commit = link.string("pinned_commit");
 
     if req.comment.trim().is_empty() {
@@ -1060,10 +1237,11 @@ pub async fn reader_create_feedback(
         &link_id,
         pinned_commit.as_deref(),
         crate::beta_frozen::link_manuscript(&manuscript_of(&link)),
+        &link.limit,
         &req.chapter_id,
     )
     .await;
-    let (chapter, limit) = match ch_result {
+    let (chapter, allowed) = match ch_result {
         Ok(Some(found)) => found,
         Err(e) => {
             eprintln!("[beta] {e}");
@@ -1071,7 +1249,7 @@ pub async fn reader_create_feedback(
         }
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "chapter not found" }))),
     };
-    if !crate::beta_frozen::within(limit, max_chapter_index) {
+    if !allowed {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "chapter not accessible" })));
     }
     let chapter_title = chapter.title.clone();
@@ -1615,7 +1793,7 @@ async fn fetch_feedback_for_link(
 /// Rows written before agent comments existed carry no `source`; they are readers'.
 async fn row_to_feedback(
     state: &AppState,
-    row: &crate::rhype::RhypeObject,
+    row: &RhypeObject,
     reader_name: &str,
     include_agent_replies: bool,
 ) -> BetaFeedback {
@@ -1640,7 +1818,7 @@ async fn row_to_feedback(
 }
 
 /// Whether a stored `BetaFeedback` row is an agent's review comment.
-pub(crate) fn row_is_agent(row: &crate::rhype::RhypeObject) -> bool {
+pub(crate) fn row_is_agent(row: &RhypeObject) -> bool {
     row.str("source") == Some(FEEDBACK_SOURCE_AGENT)
 }
 
@@ -1667,7 +1845,7 @@ pub(crate) fn broadcast_for(state: &AppState, book_id: &str, link_id: Option<&st
 
 /// The link a feedback row's thread was begun on. `None` for an agent's row or a row
 /// with no link.
-fn thread_link(row: &crate::rhype::RhypeObject) -> Option<String> {
+fn thread_link(row: &RhypeObject) -> Option<String> {
     if row_is_agent(row) {
         return None;
     }
@@ -1712,7 +1890,7 @@ pub(crate) async fn feedback_in_book(
     state: &AppState,
     book_id: &str,
     feedback_id: &str,
-) -> Option<crate::rhype::RhypeObject> {
+) -> Option<RhypeObject> {
     let fb = state
         .rhype
         .find_one(format!("BetaFeedback.filter(.uuid == {}).limit(1)", quote(feedback_id)))

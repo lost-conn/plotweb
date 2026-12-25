@@ -11,6 +11,7 @@ pub mod backup;
 pub mod beta_delete;
 pub mod beta_downloads;
 pub mod beta_frozen;
+pub mod beta_limits;
 pub mod binder;
 pub mod checkpoint;
 pub mod client;
@@ -111,6 +112,8 @@ pub struct AppState {
     pub inbox: reports::InboxAccounts,
     /// How often each beta link may make a file to download.
     pub downloads: beta_downloads::Limits,
+    /// The books whose beta links' limits are kept up as they change ([`beta_limits`]).
+    pub beta_limits: beta_limits::Watch,
 }
 
 impl AppState {
@@ -449,6 +452,7 @@ pub async fn build_state_with(
         binder: binder::Binder::from_env(),
         inbox: reports::InboxAccounts::from_env(),
         downloads: beta_downloads::Limits::default(),
+        beta_limits: beta_limits::Watch::default(),
     }
 }
 
@@ -668,6 +672,10 @@ pub fn api_router(state: AppState) -> Router {
         .route(
             "/api/books/{book_id}/beta-links/{id}",
             delete(routes::beta::delete_link),
+        )
+        .route(
+            "/api/books/{book_id}/beta-links/{id}/outline",
+            get(routes::beta::link_outline),
         )
         .route(
             "/api/books/{book_id}/feedback",

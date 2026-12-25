@@ -371,7 +371,7 @@ pub struct ReorderChaptersRequest {
 
 // ── Beta Reader ──
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BetaReaderLink {
     pub id: String,
     pub book_id: String,
@@ -393,12 +393,46 @@ pub struct BetaReaderLink {
     /// Its reader may download the book ([`BetaReaderView::downloads`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_downloads: bool,
+    /// How far it reads, in the words of its manuscript; absent for a link with no limit,
+    /// and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LinkLimit>,
+}
+
+/// A limited beta link's stop ([`link_limit`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LinkLimit {
+    /// The chapter or scene chosen; absent for a count
+    /// ([`BetaReaderLink::max_chapter_index`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The title of what it stops after now; absent when nothing is readable, or when that
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The chosen one's title, once it is gone from the manuscript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
+}
+
+/// A place a beta link may stop at: `GET /api/books/{id}/beta-links/{link}/outline`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinkPlace {
+    pub id: String,
+    pub title: String,
+    /// 1 for the manuscript's top level.
+    pub depth: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateBetaLinkRequest {
     pub reader_name: String,
+    /// The first so many of its top level (a place, from 0). Beside a `limit_node` it is
+    /// what a server from before there were nodes goes by, and says no more than it.
     pub max_chapter_index: Option<i64>,
+    /// The chapter or scene its reader may read up to, and it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_node: Option<String>,
     #[serde(default)]
     pub pinned_commit: Option<String>,
     #[serde(default)]
@@ -426,6 +460,9 @@ pub struct UpdateBetaLinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub max_chapter_index: Option<Option<i64>>,
+    /// As [`CreateBetaLinkRequest::limit_node`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
     #[serde(
@@ -720,6 +757,7 @@ pub mod note_time;
 /// only: nothing calls it yet.
 pub mod tree;
 pub mod link_defaults;
+pub mod link_limit;
 pub mod word_goal;
 
 pub use calendar::{Calendar, CalendarUnit, ShownBelow};
