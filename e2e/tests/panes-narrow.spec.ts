@@ -211,7 +211,9 @@ test("as tabs: a follow pane is retargeted while its tab is hidden; presets and 
   // A preset, as tabs: three places, three tabs.
   await preset(page, "Three columns");
   await expect(tabs(page)).toHaveCount(3);
-  expect((await storedLayout(page, (page.url().match(/project\/([^/?#]+)/) ?? [])[1]!))?.columns?.length ?? 3).toBe(3);
+  // (Stored a moment after it changes.)
+  const bookId = page.url().match(/project\/([^/?#]+)/)![1];
+  await expect.poll(async () => (await storedLayout(page, bookId))?.columns?.length).toBe(3);
 
   // A row dropped on the right of the pane in front: a tab after it.
   await preset(page, "Single");
