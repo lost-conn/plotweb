@@ -922,9 +922,21 @@ fn session_ended_banner() -> NodeHandle {
     }
 }
 
+/// The route on screen. Two are equal only where the page stays as it is
+/// ([`Route::is_page_of`]); setting any other builds its page, the same one again too.
+#[derive(Clone)]
+struct Shown(Route);
+
+impl PartialEq for Shown {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_page_of(&other.0)
+    }
+}
+
 #[component]
 pub fn app_shell() -> NodeHandle {
     let store = use_store::<AppStore>();
+    let shown = Memo::new(move || Shown(crate::router::guard(store, store.current_route.get())));
 
     rsx! {
         Fragment {
@@ -969,7 +981,7 @@ pub fn app_shell() -> NodeHandle {
 
                 // An account's own pages are shown only to whoever is signed in, however
                 // the route got here (Back, a link, a retry): `router::guard`.
-                match crate::router::guard(store, store.current_route.get()) {
+                match shown.get().0 {
                     Route::Login => div {
                         style: "flex: 1; min-height: 0; overflow-y: auto;",
                         {crate::pages::login::login_page(__scope)}
@@ -1023,7 +1035,7 @@ pub fn app_shell() -> NodeHandle {
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::book::book_page(__scope, _id)}
                     },
-                    Route::Reader(_token) => div {
+                    Route::Reader(_token) | Route::ReaderFeedback(_token) => div {
                         class: "shell-route",
                         style: "flex: 1; min-height: 0; overflow: hidden;",
                         {crate::pages::reader::reader_page(__scope, _token)}

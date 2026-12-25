@@ -140,22 +140,16 @@ test("beta reader submits feedback on a selected text range, and it persists", a
       })
       .toBe(true);
 
-    // The feedback rail is gone — existing feedback now surfaces as a
-    // `.rd-mark` underline right where the words are. Wrapping is applied
-    // right after a successful submit (`refresh_marks`), no reload needed.
+    // It is underlined where the words are, right after the submit, no reload needed.
     const mark = reader.locator("mark.rd-mark", { hasText: TARGET_PHRASE });
     await expect(mark).toBeVisible();
+    await expect(reader.locator(".feedback-tooltip.visible")).toHaveCount(0);
 
-    // Clicking it opens the popover with the quote and the comment just left.
+    // Pressing it shows the comment in the sidebar (reader-feedback.spec.ts has the rest).
     await mark.click();
-    await expect(reader.locator(".feedback-tooltip.visible")).toBeVisible();
-    await expect(reader.locator(".feedback-tooltip-quote")).toContainText(TARGET_PHRASE);
-    await expect(reader.locator(".feedback-tooltip-comment")).toContainText(comment);
-
-    // And it appears under "Your notes" at the foot of Contents.
-    await reader.locator(".feedback-tooltip-actions").getByRole("button", { name: "Close" }).click();
-    await reader.locator(".reader-topbar .rinch-action-icon").first().click();
-    await expect(reader.locator(".reader-note-item")).toContainText(TARGET_PHRASE);
+    const card = reader.locator(".reader-fb .reader-fb-card");
+    await expect(card.locator(".reader-fb-quote")).toContainText(TARGET_PHRASE);
+    await expect(card.locator(".reader-fb-comment")).toContainText(comment);
   } finally {
     await readerContext.close();
   }

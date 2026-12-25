@@ -151,6 +151,18 @@ pub fn flow_blocks(el: &NodeHandle) -> Vec<FlowBlock> {
 }
 
 fn collect(parent: &NodeHandle, origin_y: f64, depth: usize, out: &mut Vec<FlowBlock>) {
+    leaves(parent, origin_y, depth, &mut |block, tag, top, h| {
+        let atomic = is_atomic(tag) || block.query_selector("img").is_some();
+        out.push(FlowBlock {
+            top,
+            bottom: top + h,
+            line: (!atomic).then(|| line_pitch(h, BODY_FONT_PX * BODY_LINE_HEIGHT)),
+        });
+    });
+}
+
+/// Every leaf block under `parent` with its tag, top and height.
+fn leaves(parent: &NodeHandle, origin_y: f64, depth: usize, each: &mut dyn FnMut(&NodeHandle, &str, f64, f64)) {
     if depth > 32 {
         return;
     }
@@ -173,16 +185,59 @@ fn collect(parent: &NodeHandle, origin_y: f64, depth: usize, out: &mut Vec<FlowB
                     .is_some_and(|t| !is_inline(&t))
             });
         if has_block_child {
-            collect(&child, top, depth + 1, out);
-            continue;
+            leaves(&child, top, depth + 1, each);
+        } else {
+            each(&child, &tag, top, h);
         }
-        let atomic = is_atomic(&tag) || child.query_selector("img").is_some();
-        out.push(FlowBlock {
-            top,
-            bottom: top + h,
-            line: (!atomic).then(|| line_pitch(h, BODY_FONT_PX * BODY_LINE_HEIGHT)),
-        });
     }
+}
+
+/// The wrapper of the open page's `i`th section.
+fn section_el(el: &NodeHandle, i: usize) -> Option<NodeHandle> {
+    el.children().into_iter().filter(|c| c.get_attribute("data-section").is_some()).nth(i)
+}
+
+/// Where a comment's quote begins in the open page's `section`th section: which of its leaf
+/// blocks holds it, and how far down the column its first line is.
+pub fn quote_place(el: &NodeHandle, section: usize, quote: &str, context: &str) -> Option<(usize, f64)> {
+    let section = section_el(el, section)?;
+    let origin = section.get_layout_bounds()?.1 as f64;
+    let mut text = String::new();
+    let mut blocks = Vec::new();
+    leaves(&section, origin, 0, &mut |block, _, top, _| {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        blocks.push((text.len(), block.clone(), top));
+        text.push_str(&block.text_content().unwrap_or_default());
+    });
+    let (at, _) = crate::pages::quote_match::find_quote(&text, quote, context)?;
+    let i = blocks.iter().rposition(|(from, ..)| *from <= at)?;
+    let (from, block, top) = &blocks[i];
+    let line = block
+        .query_glyph_bounds(at - from)
+        .zip(block.query_glyph_bounds(0))
+        .map_or(0.0, |(here, first)| (here.y - first.y) as f64);
+    Some((i, top + line.max(0.0)))
+}
+
+/// The page the line at `y` is on.
+pub fn page_at(ranges: &[(f64, f64)], y: f64) -> i32 {
+    span_of(y, y, ranges).first
+}
+
+/// Light up a section's `block`th leaf block for a moment.
+pub fn point_out(el: &NodeHandle, section: usize, block: usize) {
+    let Some(section) = section_el(el, section) else { return };
+    let mut at = 0;
+    leaves(&section, 0.0, 0, &mut |el, _, _, _| {
+        if at == block {
+            el.set_styles(&[("background-color", "rgba(9, 146, 104, 0.35)")]);
+            let el = el.clone();
+            rinch_core::set_timeout(2000, move || el.remove_style("background-color"));
+        }
+        at += 1;
+    });
 }
 
 /// The pages each section of the open chapter is on (its `.rd-section` wrappers, direct
@@ -239,6 +294,12 @@ mod tests {
         assert_eq!(span_of(106.0, 250.0, &pages), Span { first: 1, last: 2, empty: false });
         assert_eq!(span_of(40.0, 196.0, &pages), Span { first: 0, last: 1, empty: false });
         assert_eq!(span_of(106.0, 106.0, &pages), Span { first: 1, last: 1, empty: true });
+    }
+
+    #[test]
+    fn a_line_is_on_the_page_that_shows_it() {
+        let pages = [(0.0, 90.0), (106.0, 196.0), (196.0, 250.0)];
+        assert_eq!([0.0, 89.0, 106.0, 195.0, 196.0, 240.0].map(|y| page_at(&pages, y)), [0, 0, 1, 1, 2, 2]);
     }
 
     #[test]

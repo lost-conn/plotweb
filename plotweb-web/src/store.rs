@@ -214,6 +214,9 @@ pub enum Route {
     /// opens it (bookmarks) and is rewritten to the new path once the session is checked.
     Project(String),
     Reader(String),
+    /// Everything a beta reader has left through their link (`/read/{token}/feedback`):
+    /// over the reader's text, which stays where it was ([`Route::is_page_of`]).
+    ReaderFeedback(String),
     /// Author "preview as reader" for a book (by book_id), using the improved
     /// paginated reader without feedback/progress persistence. The second field names the
     /// manuscript (phase P, P9c; `/preview/{book}/{manuscript}`), only for a project with
@@ -243,6 +246,13 @@ impl Route {
         )
     }
 
+    /// Whether going from `other` to here stays on the page that is open: the reader's text
+    /// and everything they left on it, of one link, are one page.
+    pub fn is_page_of(&self, other: &Route) -> bool {
+        use Route::{Reader, ReaderFeedback};
+        matches!((self, other), (Reader(a) | ReaderFeedback(a), Reader(b) | ReaderFeedback(b)) if a == b)
+    }
+
     pub fn to_path(&self) -> String {
         match self {
             Route::Dashboard => "/".into(),
@@ -255,6 +265,7 @@ impl Route {
             Route::ResetPassword(token) => format!("/reset-password/{}", token),
             Route::Project(id) => format!("/project/{}", id),
             Route::Reader(token) => format!("/read/{}", token),
+            Route::ReaderFeedback(token) => format!("/read/{}/feedback", token),
             Route::ReaderPreview(book_id, ms, section) => {
                 let ms = ms.as_ref().map(|ms| format!("/{ms}")).unwrap_or_default();
                 let at = section.as_ref().map(|id| format!("?section={id}")).unwrap_or_default();
@@ -304,6 +315,8 @@ impl Route {
                 let token = &path[6..];
                 if token.is_empty() {
                     Route::Dashboard
+                } else if let Some(token) = token.strip_suffix("/feedback").filter(|t| !t.is_empty()) {
+                    Route::ReaderFeedback(token.to_string())
                 } else {
                     Route::Reader(token.to_string())
                 }
@@ -353,6 +366,19 @@ mod route_paths {
             assert_eq!(Route::from_path(&route.to_path()), route);
             assert!(route.needs_account());
         }
+    }
+
+    #[test]
+    fn a_readers_feedback_has_an_address_and_is_one_page_with_their_text() {
+        let (text, all) = (Route::Reader("t1".into()), Route::ReaderFeedback("t1".into()));
+        assert_eq!(all.to_path(), "/read/t1/feedback");
+        assert_eq!(Route::from_path("/read/t1/feedback/"), all);
+        assert_eq!(Route::from_path("/read/t1"), text);
+        assert!(!all.needs_account());
+        assert!(all.is_page_of(&text) && text.is_page_of(&all));
+        assert!(!all.is_page_of(&Route::Reader("t2".into())));
+        // Any other page is made anew, as it always was.
+        assert!(!Route::Project("p".into()).is_page_of(&Route::Project("p".into())));
     }
 
     #[test]

@@ -136,7 +136,7 @@ fn app() -> NodeHandle {
 
     if matches!(
         initial_route,
-        Route::Reader(_) | Route::ForgotPassword | Route::ResetPassword(_)
+        Route::Reader(_) | Route::ReaderFeedback(_) | Route::ForgotPassword | Route::ResetPassword(_)
     ) {
         // Public, no-auth pages — set directly without the session check that
         // would otherwise redirect a logged-out visitor to Login.

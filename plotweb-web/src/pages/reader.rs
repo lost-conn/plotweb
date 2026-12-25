@@ -4,14 +4,15 @@ use rinch_core::use_store;
 use rinch_core::Signal;
 use rinch_tabler_icons::{TablerIcon, TablerIconStyle, render_tabler_icon};
 use plotweb_common::{
-    BetaBookmark, BetaChapterSummary, BetaFeedback, BetaReaderView, Book, Chapter,
-    CreateBetaFeedbackRequest, CreateBetaReplyRequest, CreateBookmarkRequest, ReaderPage,
+    BetaBookmark, BetaChapterSummary, BetaReaderView, Book, Chapter,
+    CreateBetaFeedbackRequest, CreateBookmarkRequest, ReaderPage,
     ReaderPageContent, UpdateReadingProgressRequest, text_preset, tree::PageKind,
 };
 
 use crate::api;
 use crate::fonts;
 use crate::pages::editor_utils;
+use crate::pages::reader_feedback::{self, Fetched, Notes};
 use crate::pages::reader_place::{self, Place, Span};
 use crate::router;
 use crate::store::{AppStore, Route};
@@ -21,7 +22,9 @@ const READER_CSS: &str = r#"
    Shares tokens with the studio (colour, radius, spacing, motion) but none of
    its layout habits: no permanent sidebar, no permanent feedback rail. A beta
    reader navigates twice at most — pick a chapter, leave a note — so neither
-   earns permanent furniture. Both surface on demand from the folio/header. */
+   earns permanent furniture. Both surface on demand: the contents from the header,
+   what they have left on the page from its button there or an underline in the text
+   (`reader_feedback`). */
 
 .reader-workspace {
     display: flex;
@@ -231,7 +234,7 @@ const READER_CSS: &str = r#"
 
 /* Existing feedback surfaces as a subtle underline in the prose, not a card in
    a rail: a linear-gradient underline (not a highlight block) so it reads as
-   ink, not UI. Click opens the note where the words are. */
+   ink, not UI. Click shows the comment in the sidebar. */
 .reader-content mark.rd-mark {
     background: linear-gradient(transparent 84%, var(--rinch-color-teal-8) 84%);
     color: inherit;
@@ -282,9 +285,8 @@ const READER_CSS: &str = r#"
 
 .reader-folio-row .reader-topbar-sp { flex: 1; }
 
-/* ── Feedback popover — replaces the fixed-position tooltip's old look.
-   Anchored near the clicked mark/selection; flip-above is applied via an
-   inline `top` computed in JS/Rust from the anchor + popover height. ────── */
+/* ── New feedback — a small box at the selection. Flip-above is applied via an
+   inline `top` computed in JS/Rust from the anchor + box height. ────── */
 .feedback-tooltip {
     position: fixed;
     width: 280px;
@@ -299,22 +301,6 @@ const READER_CSS: &str = r#"
 
 .feedback-tooltip.visible {
     display: block;
-}
-
-.feedback-tooltip-quote {
-    font-size: var(--pw-text-xs);
-    color: var(--rinch-color-dimmed);
-    font-style: italic;
-    border-left: 2px solid var(--rinch-color-teal-8);
-    padding-left: var(--pw-space-xs);
-    margin-bottom: var(--pw-space-xs);
-}
-
-.feedback-tooltip-comment {
-    font-size: var(--pw-text-sm);
-    color: var(--rinch-color-text);
-    margin-bottom: var(--pw-space-xs);
-    word-break: break-word;
 }
 
 .feedback-tooltip textarea {
@@ -342,33 +328,16 @@ const READER_CSS: &str = r#"
     margin-top: var(--pw-space-xs);
 }
 
-.feedback-tooltip-replies {
-    margin-top: var(--pw-space-xs);
-    padding-top: 6px;
-    border-top: 1px solid var(--pw-hairline);
-    max-height: 120px;
-    overflow-y: auto;
-}
-
-.feedback-reply {
-    padding: 4px 0;
+.feedback-tooltip-failed {
+    margin-top: var(--pw-space-2xs);
     font-size: var(--pw-text-xs);
-}
-
-.feedback-reply-author {
-    font-weight: 600;
-    color: var(--rinch-color-teal-4);
-}
-
-.feedback-reply-author.owner {
-    color: var(--rinch-color-teal-3);
+    color: var(--rinch-color-red-6);
 }
 
 /* ── Contents panel — on demand, opened from the header ────────────────────
    Slides in from the left over the reading column (not a full-app Sheet,
-   which is a right-hand drawer reserved for multi-step flows). Carries the
-   reader's own notes at the foot, which is what a reader wants to return to
-   and previously had nowhere to see. */
+   which is a right-hand drawer reserved for multi-step flows). At its top, the
+   way to everything the reader has left; at its foot, their bookmarks. */
 .reader-contents-backdrop { display: none; }
 
 .reader-contents {
@@ -492,7 +461,7 @@ const READER_CSS: &str = r#"
 
 .reader-chapter-item.part.active { color: var(--rinch-color-teal-4); font-weight: 400; }
 
-/* Bookmarks + the reader's own notes share the footer of the contents panel. */
+/* Bookmarks, in the footer of the contents panel. */
 .reader-contents-footer {
     border-top: 1px solid var(--pw-hairline);
     padding: var(--pw-space-xs) 0;
@@ -520,22 +489,6 @@ const READER_CSS: &str = r#"
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-.reader-note-item {
-    padding: var(--pw-space-2xs) var(--pw-space-md);
-    font-size: var(--pw-text-xs);
-    color: var(--rinch-color-dimmed);
-    font-style: italic;
-    cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.reader-note-item:hover {
-    background: var(--rinch-color-surface);
-    color: var(--rinch-color-text);
 }
 
 .reader-contents-back {
@@ -594,7 +547,7 @@ const READER_CSS: &str = r#"
         z-index: calc(var(--pw-z-sheet) - 1);
     }
 
-    /* Tooltip/popover as a bottom sheet on mobile — same precedent as the
+    /* The box as a bottom sheet on mobile — same precedent as the
        editor's other mobile overlays. */
     .feedback-tooltip.visible {
         left: 0 !important; right: 0 !important;
@@ -809,6 +762,52 @@ fn apply_page_transform(page: i32) {
             .style()
             .set_property("transform", &format!("translateX(-{}px)", (page as f64) * stride));
     }
+}
+
+/// The screen a comment's words begin on, where its mark is.
+#[cfg(target_arch = "wasm32")]
+fn screen_of_mark(id: &str) -> Option<i32> {
+    let el = reader_content_el()?;
+    let columns = columns_of(&el);
+    let first = feedback_marks::of(&el, id).first()?.get_client_rects().item(0)?;
+    let origin = el.get_bounding_client_rect().left() + columns.pad;
+    Some(((first.left() - origin + 1.0) / columns.stride).floor().max(0.0) as i32)
+}
+
+/// Light a comment's words up for a moment.
+#[cfg(target_arch = "wasm32")]
+fn point_out(id: &str) {
+    let Some(el) = reader_content_el() else { return };
+    for mark in feedback_marks::of(&el, id) {
+        let classes = mark.class_list();
+        let _ = classes.remove_1("shown");
+        // Laid out without it, or pressing again would not start it again.
+        let _ = mark.offset_width();
+        let _ = classes.add_1("shown");
+        later(2000, move || {
+            let _ = mark.class_list().remove_1("shown");
+        });
+    }
+}
+
+/// Scroll the sidebar to a comment.
+#[cfg(target_arch = "wasm32")]
+fn bring_card(id: &str) {
+    let Some(doc) = crate::platform::document() else { return };
+    let Ok(cards) = doc.query_selector_all(".reader-fb .reader-fb-card") else { return };
+    (0..cards.length())
+        .filter_map(|i| cards.item(i)?.dyn_into::<web_sys::Element>().ok())
+        .filter(|card| card.get_attribute("data-feedback-id").as_deref() == Some(id))
+        .for_each(|card| {
+            let how = web_sys::ScrollIntoViewOptions::new();
+            how.set_block(web_sys::ScrollLogicalPosition::Nearest);
+            card.scroll_into_view_with_scroll_into_view_options(&how);
+        });
+}
+
+/// Whether the sidebar is a sheet over the text in the window as it is.
+fn covers_text(content_el: Signal<Option<NodeHandle>>) -> bool {
+    content_el.get().and_then(|el| el.viewport_size()).is_some_and(|(width, _)| reader_feedback::is_sheet(width))
 }
 
 /// Run `f` in a browser callback of its own, `ms` from now. It may outlive the page.
@@ -1095,7 +1094,7 @@ fn selection_in_section(
 // ── Inline feedback marks ───────────────────────────────────────────────────
 //
 // Existing feedback surfaces as a `.rd-mark` underline in the prose rather
-// than a card in a rail (the rail is gone). After a page's HTML is
+// than a card in a permanent rail. After a page's HTML is
 // injected, `feedback_marks::apply` walks each section's text nodes once
 // per feedback item left on that section, finds `selected_text` (disambiguated by `context_block`
 // when it recurs), and wraps the match in a `<mark class="rd-mark">` wired to
@@ -1112,9 +1111,9 @@ mod feedback_marks {
     use wasm_bindgen::JsCast;
 
     /// Recursively collect text nodes under `node`, inserting a space at
-    /// block-element boundaries (so cross-paragraph quotes still match) and
-    /// skipping anything already inside a `mark.rd-mark` (so a second pass
-    /// never double-wraps).
+    /// block-element boundaries (so cross-paragraph quotes still match). Words in
+    /// another comment's mark are words like any other: two comments on the same ones
+    /// are both marked there, one mark in the other.
     fn collect_text_nodes(
         node: &web_sys::Node,
         text_nodes: &mut Vec<web_sys::Node>,
@@ -1130,9 +1129,6 @@ mod feedback_marks {
             return;
         }
         if let Ok(el) = node.clone().dyn_into::<web_sys::Element>() {
-            if el.tag_name().eq_ignore_ascii_case("mark") {
-                return;
-            }
             let tag = el.tag_name().to_lowercase();
             let is_block = matches!(
                 tag.as_str(),
@@ -1154,8 +1150,7 @@ mod feedback_marks {
     /// `collect_text_nodes` (offsets into `full_text`/`node_offsets`) in one or more
     /// `<mark class="rd-mark" data-feedback-id>` elements inside the live DOM. A quote spanning multiple text nodes (e.g.
     /// crossing inline `<em>`/`<strong>` boundaries) gets one mark per covered
-    /// node, all sharing the same id; the first is returned for the caller to
-    /// attach a click listener / read a bounding rect from.
+    /// node, all sharing the same id and each answering a press.
     fn wrap_range(
         doc: &web_sys::Document,
         text_nodes: &[web_sys::Node],
@@ -1163,10 +1158,13 @@ mod feedback_marks {
         start: usize,
         end: usize,
         feedback_id: &str,
-    ) -> Option<web_sys::Element> {
-        let (start_idx, start_off) = byte_offset_to_node(node_offsets, start)?;
-        let (end_idx, end_off) = byte_offset_to_node(node_offsets, end)?;
-        let mut first_mark = None;
+        on_click: impl Fn(String) + 'static + Copy,
+    ) {
+        let (Some((start_idx, start_off)), Some((end_idx, end_off))) =
+            (byte_offset_to_node(node_offsets, start), byte_offset_to_node(node_offsets, end))
+        else {
+            return;
+        };
         for idx in start_idx..=end_idx {
             if idx >= text_nodes.len() {
                 break;
@@ -1199,42 +1197,56 @@ mod feedback_marks {
                     if let Some(parent) = target.parent_node() {
                         parent.insert_before(&mark, Some(&target)).ok();
                         mark.append_child(&target).ok();
-                        if first_mark.is_none() {
-                            first_mark = Some(mark);
-                        }
+                        let id = feedback_id.to_string();
+                        let closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
+                            event.stop_propagation();
+                            on_click(id.clone());
+                        }) as Box<dyn FnMut(_)>);
+                        mark.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref()).ok();
+                        closure.forget();
                     }
                 }
             }
         }
-        first_mark
     }
 
-    /// Whether `root` already holds a mark for this comment.
-    fn is_marked(root: &web_sys::Element, feedback_id: &str) -> bool {
-        let Ok(marks) = root.query_selector_all("mark.rd-mark") else { return false };
+    /// This comment's marks in `root`, in reading order.
+    pub fn of(root: &web_sys::Element, feedback_id: &str) -> Vec<web_sys::HtmlElement> {
+        let Ok(marks) = root.query_selector_all("mark.rd-mark") else { return Vec::new() };
         (0..marks.length())
-            .filter_map(|i| marks.item(i)?.dyn_into::<web_sys::Element>().ok())
-            .any(|mark| mark.get_attribute("data-feedback-id").as_deref() == Some(feedback_id))
+            .filter_map(|i| marks.item(i)?.dyn_into::<web_sys::HtmlElement>().ok())
+            .filter(|mark| mark.get_attribute("data-feedback-id").as_deref() == Some(feedback_id))
+            .collect()
+    }
+
+    /// Take a deleted comment's marks away, and leave the words.
+    pub fn remove(root: &web_sys::Element, feedback_id: &str) {
+        for mark in of(root, feedback_id) {
+            if let Some(parent) = mark.parent_node() {
+                while let Some(child) = mark.first_child() {
+                    parent.insert_before(&child, Some(&mark)).ok();
+                }
+                parent.remove_child(&mark).ok();
+            }
+        }
     }
 
     /// Wrap each feedback item's quoted text inside `root` (the section it was left
     /// on) with a clickable `<mark class="rd-mark" data-feedback-id="...">`, invoking
-    /// `on_click(feedback_id, mark_element)` when one is clicked. Call after
+    /// `on_click(feedback_id)` when one is clicked. Call after
     /// every fresh `set_inner_html` of the chapter content (a chapter switch
     /// replaces the whole subtree, so previous marks don't need explicit
     /// teardown — they're discarded with the old HTML).
     pub fn apply(
         root: &web_sys::Element,
         feedback: &[plotweb_common::BetaFeedback],
-        on_click: impl Fn(String, web_sys::Element) + 'static + Copy,
+        on_click: impl Fn(String) + 'static + Copy,
     ) {
         let Some(doc) = crate::platform::window().and_then(|w| w.document()) else { return };
 
         for fb in feedback {
             // Marked by an earlier pass (this runs again when another comment arrives).
-            // Text inside a mark is not collected, so searching for its quote again
-            // would find the same words somewhere else and mark those too.
-            if fb.selected_text.trim().is_empty() || is_marked(root, &fb.id) {
+            if fb.selected_text.trim().is_empty() || !of(root, &fb.id).is_empty() {
                 continue;
             }
             // Re-walk per feedback item: each successful wrap mutates the DOM
@@ -1250,17 +1262,7 @@ mod feedback_marks {
                 continue;
             };
 
-            let fb_id = fb.id.clone();
-            if let Some(mark) = wrap_range(&doc, &text_nodes, &node_offsets, start, end, &fb_id) {
-                let mark_for_closure = mark.clone();
-                let id_for_closure = fb_id.clone();
-                let closure = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
-                    event.stop_propagation();
-                    on_click(id_for_closure.clone(), mark_for_closure.clone());
-                }) as Box<dyn FnMut(_)>);
-                mark.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref()).ok();
-                closure.forget();
-            }
+            wrap_range(&doc, &text_nodes, &node_offsets, start, end, &fb.id, on_click);
         }
     }
 }
@@ -1294,43 +1296,6 @@ where
                 onclick: del(del_id),
                 {render_tabler_icon(__scope, TablerIcon::Trash, TablerIconStyle::Outline)}
             }
-        }
-    }
-}
-
-/// One row in the Contents panel's "Your notes" section: a truncated quote
-/// (the tail of `selected_text`, since a reader recognizes a line by how it
-/// ends more often than how it starts) that opens the note's chapter and
-/// pops its feedback popover — this is "return to a note I left," the thing
-/// the mockup calls out as having nowhere to live before this pass.
-fn reader_note_item<F>(
-    __scope: &mut RenderScope,
-    fb: BetaFeedback,
-    contents_open: Signal<bool>,
-    popover_feedback_id: Signal<Option<String>>,
-    open_chapter: F,
-) -> NodeHandle
-where
-    F: Fn(String, i32) + 'static + Copy,
-{
-    let cid = fb.chapter_id.clone();
-    let fid = fb.id.clone();
-    let quote_tail: String = if fb.selected_text.chars().count() > 60 {
-        fb.selected_text.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect()
-    } else {
-        fb.selected_text.clone()
-    };
-    let quote = format!("\u{201c}\u{2026}{}\u{201d}", quote_tail);
-    rsx! {
-        div {
-            class: "reader-note-item",
-            key: fb.id.clone(),
-            onclick: move || {
-                contents_open.set(false);
-                open_chapter(cid.clone(), 0);
-                popover_feedback_id.set(Some(fid.clone()));
-            },
-            {quote}
         }
     }
 }
@@ -1374,91 +1339,6 @@ where
                 span { class: "reader-chapter-num", {number.clone()} }
             }
             {page.title.clone()}
-        }
-    }
-}
-
-/// The popover body for an *existing* feedback item, opened by clicking its
-/// `.rd-mark` in the prose (replaces the old permanent feedback-rail card —
-/// see `reader-mockup`'s `.rd-pop`). Shows the quote, the original comment,
-/// any replies, and a reply box; reuses the `feedback-tooltip*` classes so it
-/// shares chrome with the "leave new feedback" tooltip below.
-fn reader_feedback_popover<F, FO>(
-    __scope: &mut RenderScope,
-    fb: BetaFeedback,
-    reply_drafts: Signal<std::collections::HashMap<String, String>>,
-    reply_to_feedback: F,
-) -> NodeHandle
-where
-    F: Fn(String) -> FO + 'static + Copy,
-    FO: Fn() + 'static,
-{
-    let fb_id2 = fb.id.clone();
-    let fb_id3 = fb.id.clone();
-    let fb_id_value = std::rc::Rc::new(fb.id.clone());
-    let fb_id_input = fb.id.clone();
-    let fb_id_enter = fb.id.clone();
-    let fb_comment = fb.comment.clone();
-    let quote_text = format!("\u{201c}{}\u{201d}", fb.selected_text);
-    let reply_nodes: Vec<NodeHandle> = fb.replies.iter().map(|r| {
-        reply_item(__scope, r.author_type.clone(), r.author_name.clone(), r.content.clone())
-    }).collect();
-
-    let reply_submit_id = __scope.register_handler(reply_to_feedback(fb_id_enter));
-    let reply_box = rsx! {
-        div { class: "feedback-reply-input",
-            textarea {
-                id: {format!("reply-input-{}", fb_id2)},
-                placeholder: "Reply...",
-                rows: "1",
-                value: {
-                    let k = fb_id_value.clone();
-                    move || reply_drafts.get().get(k.as_str()).cloned().unwrap_or_default()
-                },
-                oninput: move |v: String| {
-                    let key = fb_id_input.clone();
-                    reply_drafts.update(|m| { m.insert(key, v); });
-                },
-            }
-            ActionIcon {
-                variant: "subtle",
-                size: "xs",
-                onclick: reply_to_feedback(fb_id3),
-                {render_tabler_icon(__scope, TablerIcon::Send, TablerIconStyle::Outline)}
-            }
-        }
-    };
-    reply_box.set_attribute("data-onsubmit", &reply_submit_id.0.to_string());
-
-    let has_comment = !fb_comment.is_empty();
-    let has_replies = !reply_nodes.is_empty();
-    rsx! {
-        Fragment {
-            div { class: "feedback-tooltip-quote", {quote_text} }
-            if has_comment {
-                div { class: "feedback-tooltip-comment", {fb_comment.clone()} }
-            }
-            if has_replies {
-                div { class: "feedback-tooltip-replies",
-                    {reply_nodes.clone()}
-                }
-            }
-            {reply_box}
-        }
-    }
-}
-
-fn reply_item(
-    __scope: &mut RenderScope,
-    author_type: String,
-    author_name: String,
-    content: String,
-) -> NodeHandle {
-    let class_str = if author_type == "owner" { "feedback-reply-author owner" } else { "feedback-reply-author" };
-    rsx! {
-        div { class: "feedback-reply",
-            span { class: class_str, {format!("{}: ", author_name)} }
-            {content}
         }
     }
 }
@@ -1578,9 +1458,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // gone to: what a re-flow (a resize, an image arriving) comes back to.
     let spans: Signal<Vec<Span>> = Signal::new(Vec::new());
     let place: Signal<Option<Place>> = Signal::new(None);
-    let feedback_list: Signal<Vec<BetaFeedback>> = Signal::new(Vec::new());
+    // What this reader has left, and the replies they are writing (none in a preview).
+    let notes = Notes::new(token_signal);
     let bookmarks: Signal<Vec<BetaBookmark>> = Signal::new(Vec::new());
-    // Contents panel: chapters + this reader's own notes, opened on demand from
+    // Contents panel: chapters and bookmarks, opened on demand from
     // the header (replaces the old always-mounted 260px sidebar). Shared between
     // desktop and mobile — there is only one on-demand panel now, not a
     // desktop sidebar plus a separate mobile drawer.
@@ -1610,32 +1491,45 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     // Debounce handle for progress saves (a window timeout id, or None).
     let progress_timer: Signal<Option<i32>> = Signal::new(None);
 
-    // ── Feedback popover / compose-tooltip state ──────────────────────────────
-    // The single floating `.feedback-tooltip` box does one of two jobs, never
-    // both: composing new feedback on a fresh selection (`tooltip_visible`,
-    // seeded from `tooltip_selected_text`/`tooltip_context`), or showing an
-    // existing item's quote + replies after clicking its `.rd-mark`
-    // (`popover_feedback_id`). Anchor position is shared (`popover_x/y`) since
-    // both are "point at a spot in the prose" — only the content differs.
-    // `compute_popover_position` already folds the flip-above decision into
-    // `y` (it returns the box's final top, above or below), so there is no
-    // separate "flipped" signal to read at render time.
+    // ── New feedback: the box at a fresh selection ───────────────────────────
+    // `compute_popover_position` already folds the flip-above decision into `y`
+    // (it returns the box's final top, above or below).
     let tooltip_visible: Signal<bool> = Signal::new(false);
     let tooltip_selected_text: Signal<String> = Signal::new(String::new());
     // The section the selection is in, which is what the comment is left on.
     let tooltip_section: Signal<Option<String>> = Signal::new(None);
     let tooltip_context: Signal<String> = Signal::new(String::new());
+    // Kept until it is sent or cancelled: a box that closes because the page turned opens
+    // with it again at the next selection.
     let tooltip_comment: Signal<String> = Signal::new(String::new());
-    let popover_feedback_id: Signal<Option<String>> = Signal::new(None);
+    let tooltip_sending: Signal<bool> = Signal::new(false);
+    let tooltip_failed: Signal<Option<String>> = Signal::new(None);
     // Anchor point (viewport px) the open box's top-left points at.
     let popover_x: Signal<f64> = Signal::new(0.0);
     let popover_y: Signal<f64> = Signal::new(0.0);
 
-    // Per-feedback reply drafts, keyed by feedback id. The reply textareas are
-    // controlled off this map (`value:` + `oninput:`) so submitting can read the
-    // text from state instead of the DOM — the DOM read no-oped on native.
-    let reply_drafts: Signal<std::collections::HashMap<String, String>> =
-        Signal::new(std::collections::HashMap::new());
+    // ── The reader's own feedback (`reader_feedback`) ────────────────────────
+    // An underline pressed in the text.
+    let pressed: Signal<Option<String>> = Signal::new(None);
+    // A comment whose words are to be shown once the page being opened is laid out.
+    let seek: Signal<Option<String>> = Signal::new(None);
+    // Something that could not be done, said under the text.
+    let said: Signal<Option<String>> = Signal::new(None);
+    // The page with everything they left covers the text while the address is its.
+    let everything_open = Memo::new(move || matches!(store.current_route.get(), Route::ReaderFeedback(_)));
+    // The open page's sections with their words, and the comments left on them.
+    let page_words = Memo::new(move || {
+        current_chapter.with(|open| {
+            open.iter()
+                .filter(|_| !is_preview)
+                .flat_map(|p| &p.sections)
+                .map(|s| (s.id.clone(), reader_feedback::words(&editor_utils::content_to_display_html(&s.content))))
+                .collect::<Vec<_>>()
+        })
+    });
+    let left_here = Memo::new(move || {
+        notes.all.with(|all| reader_feedback::on_page(all, &page_words.get()))
+    });
 
     // ── Auto last-page: persist reading position, debounced (beta only) ──────
     // Called when the reader goes somewhere (opens a page, turns one), never because the
@@ -1671,6 +1565,71 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         progress_timer.set(Some(handle));
     };
 
+    // Wrap the open page's feedback quotes in clickable marks, each inside the
+    // section it was left on, where its quote is.
+    // Web-only: natively there is no DOM to wrap marks into.
+    let mark_feedback = move || {
+        if is_preview {
+            return;
+        }
+        crate::web_only! {
+            // `try_get`: the feedback socket can outlive the page.
+            let (Some(Some(open)), Some(root)) = (current_chapter.try_get(), reader_content_el()) else { return };
+            let all = notes.all.get();
+            for (section, el) in open.sections.iter().zip(section_els(&root)) {
+                let here: Vec<_> =
+                    all.iter().filter(|f| f.chapter_id == section.id).cloned().collect();
+                feedback_marks::apply(&el, &here, move |id| pressed.set(Some(id)));
+            }
+        }
+    };
+
+    // Show a screen of the open page, because the reader asked for what is on it.
+    let show_screen = move |screen: i32| {
+        // The box would point at words that are no longer there.
+        tooltip_visible.set(false);
+        current_page.set(screen);
+        apply_page_transform(screen);
+        #[cfg(not(target_arch = "wasm32"))]
+        show_native_pages(content_el, second_el, &page_ranges.get(), screen, columns.get());
+        if let Some((section, screen)) = here(current_chapter, spans, current_page) {
+            place.set(Some(Place::Section { section: section.clone(), screen }));
+            save_progress((section, screen));
+        }
+    };
+
+    // Turn to the words of a comment left on the open page and point them out. `false` when
+    // they are not in it any more.
+    let show_words = move |id: &str| -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The page may have been put in a moment ago.
+            mark_feedback();
+            let Some(screen) = screen_of_mark(id) else { return false };
+            show_screen(reader_place::spread_of(screen, columns.get()));
+            point_out(id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (Some(el), Some(fb), Some(open)) = (content_el.get(), notes.get(id), current_chapter.get()) else {
+                return false;
+            };
+            let Some(section) = open.sections.iter().position(|s| s.id == fb.chapter_id) else { return false };
+            let Some((block, y)) = crate::pages::reader_pager::quote_place(&el, section, &fb.selected_text, &fb.context_block)
+            else {
+                return false;
+            };
+            let screen = crate::pages::reader_pager::page_at(&page_ranges.get(), y);
+            let first = reader_place::spread_of(screen, columns.get());
+            show_screen(first);
+            let shown_in = if screen > first { second_el.get() } else { Some(el) };
+            if let Some(el) = shown_in {
+                crate::pages::reader_pager::point_out(&el, section, block);
+            }
+        }
+        true
+    };
+
     // ── Pagination: (re)measure the column layout and place a page ───────────
     // Web: deferred to a rAF because inner_html fills / reflows asynchronously,
     // then measured out of the DOM's multi-column layout (`measure_and_style` /
@@ -1694,6 +1653,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             };
             if let Some(reached) = reached {
                 save_progress(reached);
+            }
+            if let Some(id) = seek.get() {
+                seek.set(None);
+                show_words(&id);
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1751,63 +1714,29 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         }
     };
 
-    // ── Open the popover for an existing feedback item, anchored to its mark ──
-    // Shared by the click handler `feedback_marks::apply` attaches to each
-    // `.rd-mark` (web-only — marks only exist once there's a DOM to click in).
-    // Native: this closure is never invoked — it exists only as the click
-    // handler `feedback_marks::apply` (web-only) attaches to each mark — but it
-    // must still exist and type-check on native, since `refresh_marks`/
-    // `open_chapter` name it inside their own `web_only!` blocks.
-    let open_feedback_popover = move |feedback_id: String, anchor: web_sys::Element| {
-        tooltip_visible.set(false);
-        popover_feedback_id.set(Some(feedback_id));
-        let _ = &anchor;
-        crate::web_only! {
-            if let Some(frame) = crate::platform::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.query_selector("#reader-viewport").ok().flatten())
+    // An underline was pressed: its comment, in the sidebar. Opening it can leave room for
+    // one column where there were two, so the page is laid out again where the words are.
+    let _ = rinch_core::Effect::new(move || {
+        let Some(id) = pressed.get() else { return };
+        rinch_core::untracked(|| {
+            pressed.set(None);
+            // Before the sidebar takes its room.
+            #[cfg(target_arch = "wasm32")]
+            if let Some(at) = screen_of_mark(&id)
+                .and_then(|screen| reader_place::place_at(screen, &current_chapter.get()?, &spans.get()))
             {
-                let frame_rect = frame.get_bounding_client_rect();
-                let (left, top, bottom) = anchor_box(
-                    Some(anchor.get_client_rects()),
-                    anchor.get_bounding_client_rect(),
-                    &frame_rect,
-                    columns.get(),
-                );
-                let (x, y, _flip) = compute_popover_position(
-                    left, top, bottom,
-                    frame_rect.top(), frame_rect.bottom(),
-                    180.0,
-                );
-                popover_x.set(x);
-                popover_y.set(y);
+                place.set(Some(at));
             }
-        }
-    };
-    // Touch the binding on every target: its only callers (`feedback_marks::
-    // apply`, below) are named inside `web_only!` blocks, which vanish
-    // entirely from the native AST — without this, native sees the closure
-    // itself as dead.
-    let _ = &open_feedback_popover;
-
-    // Wrap the open page's feedback quotes in clickable marks, each inside the
-    // section it was left on, where its quote is.
-    // Web-only: natively there is no DOM to wrap marks into.
-    let mark_feedback = move || {
-        if is_preview {
-            return;
-        }
-        crate::web_only! {
-            // `try_get`: the feedback socket can outlive the page.
-            let (Some(Some(open)), Some(root)) = (current_chapter.try_get(), reader_content_el()) else { return };
-            let all = feedback_list.get();
-            for (section, el) in open.sections.iter().zip(section_els(&root)) {
-                let left_here: Vec<BetaFeedback> =
-                    all.iter().filter(|f| f.chapter_id == section.id).cloned().collect();
-                feedback_marks::apply(&el, &left_here, open_feedback_popover);
+            tooltip_visible.set(false);
+            contents_open.set(false);
+            notes.side.update(|s| s.show(&id));
+            #[cfg(target_arch = "wasm32")]
+            {
+                reflow();
+                later(0, move || bring_card(&id));
             }
-        }
-    };
+        });
+    });
 
     // ── Open the page holding a section, at `target` ─────────────────────────
     let open_page = move |section: String, target: Place| {
@@ -1822,7 +1751,9 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         };
         active_chapter_id.set(Some(cid.clone()));
         tooltip_visible.set(false);
-        popover_feedback_id.set(None);
+        seek.set(None);
+        said.set(None);
+        notes.side.update(|s| s.turned());
         contents_open.set(false);
         current_page.set(0);
         total_pages.set(1);
@@ -1869,21 +1800,40 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             #[cfg(target_arch = "wasm32")]
             later(250, reflow);
         };
-        if view_data.get().is_some_and(|v| v.pages.is_some()) {
-            let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
-            api::get::<ReaderPageContent>(&url, move |result| match result {
-                Ok(open) => show(open),
-                // Taken down while being read (P9d): said, as at opening.
-                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
-                Err(_) => {}
-            });
-        } else {
-            api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
-                Ok(chapter) => show(reader_place::single(chapter)),
-                Err(e) if beta_error_text(&e) == PAUSED_TEXT => error_msg.set(Some(PAUSED_TEXT.to_string())),
-                Err(_) => {}
-            });
-        }
+        let asked = cid.clone();
+        let failed = move |e: api::ApiError| {
+            if active_chapter_id.try_get().flatten().as_deref() != Some(asked.as_str()) {
+                return;
+            }
+            // Taken down while being read (P9d): said, as at opening. Under the text while
+            // something is being written, which would go with the page.
+            let writing = notes.replies.with(|r| r.any()) || !tooltip_comment.get().trim().is_empty();
+            if beta_error_text(&e) == PAUSED_TEXT && !writing {
+                error_msg.set(Some(PAUSED_TEXT.to_string()));
+                return;
+            }
+            // Still on the page they were on, where they were.
+            seek.set(None);
+            active_chapter_id.set(current_chapter.with(|open| open.as_ref().map(|open| open.id.clone())));
+            said.set(Some(reader_feedback::not_done("That chapter could not be opened.", &e)));
+            reflow();
+        };
+        // `unowned`: the answer is for the page, whatever was pressed (a comment in a list
+        // that closes at once).
+        rinch_core::reactive::unowned(|| {
+            if view_data.get().is_some_and(|v| v.pages.is_some()) {
+                let url = if is_preview { format!("{base}/reader/pages/{cid}") } else { format!("{base}/pages/{cid}") };
+                api::get::<ReaderPageContent>(&url, move |result| match result {
+                    Ok(open) => show(open),
+                    Err(e) => failed(e),
+                });
+            } else {
+                api::get::<Chapter>(&format!("{base}/chapters/{cid}"), move |result| match result {
+                    Ok(chapter) => show(reader_place::single(chapter)),
+                    Err(e) => failed(e),
+                });
+            }
+        });
     };
     // ── Open a section at a screen counted from its start ────────────────────
     let open_chapter = move |section: String, screen: i32| {
@@ -1917,18 +1867,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         if clamped == current_page.get() {
             return;
         }
-        // The prose translates under a stale popover/tooltip otherwise —
-        // whatever it pointed at is no longer on-screen.
-        tooltip_visible.set(false);
-        popover_feedback_id.set(None);
-        current_page.set(clamped);
-        apply_page_transform(clamped);
-        #[cfg(not(target_arch = "wasm32"))]
-        show_native_pages(content_el, second_el, &page_ranges.get(), clamped, columns.get());
-        if let Some((section, screen)) = here(current_chapter, spans, current_page) {
-            place.set(Some(Place::Section { section: section.clone(), screen }));
-            save_progress((section, screen));
-        }
+        said.set(None);
+        show_screen(clamped);
     };
 
     let turn = move |direction: i32| go_to_page(current_page.get() + direction * columns.get());
@@ -2001,15 +1941,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 }
             });
 
-            // Fetch feedback
-            let tokf = tok.clone();
-            api::get::<Vec<BetaFeedback>>(&format!("/api/beta/{}/feedback", tokf), move |result| {
-                if let Ok(fb) = result {
-                    feedback_list.set(fb);
-                    // The page may be open by now.
-                    refresh_marks();
-                }
-            });
+            // Fetch feedback. The page may be open by the time it comes.
+            notes.fetch(refresh_marks);
 
             // Check session first, then auto-claim if logged in.
             // Auth check must come first — the claim endpoint's Session extractor
@@ -2037,7 +1970,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 let socket = crate::ws::connect_feedback_ws(&ws_url, crate::ws::SocketFor::Link, move |msg| {
                     match msg {
                         crate::ws::WsMessage::NewFeedback(fb) => {
-                            feedback_list.update(|list| {
+                            notes.all.update(|list| {
                                 if !list.iter().any(|f| f.id == fb.id) {
                                     list.insert(0, fb);
                                 }
@@ -2046,29 +1979,20 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             // to the chapter currently on screen.
                             refresh_marks();
                         }
-                        crate::ws::WsMessage::NewReply { feedback_id, reply } => {
-                            feedback_list.update(|list| {
-                                if let Some(fb) = list.iter_mut().find(|f| f.id == feedback_id) {
-                                    if !fb.replies.iter().any(|r| r.id == reply.id) {
-                                        fb.replies.push(reply);
-                                    }
-                                }
-                            });
-                        }
+                        crate::ws::WsMessage::NewReply { reply, .. } => notes.add_reply(reply),
                         crate::ws::WsMessage::FeedbackResolved { feedback_id, resolved } => {
-                            feedback_list.update(|list| {
+                            notes.all.update(|list| {
                                 if let Some(fb) = list.iter_mut().find(|f| f.id == feedback_id) {
                                     fb.resolved = resolved;
                                 }
                             });
                         }
                         crate::ws::WsMessage::FeedbackDeleted { feedback_id } => {
-                            feedback_list.update(|list| list.retain(|f| f.id != feedback_id));
-                            // Its mark and any open popover pointing at it will
-                            // be stale until the next chapter (re)load; at minimum
-                            // don't leave the popover open on a deleted item.
-                            if popover_feedback_id.try_get().flatten().as_deref() == Some(feedback_id.as_str()) {
-                                popover_feedback_id.set(None);
+                            notes.all.update(|list| list.retain(|f| f.id != feedback_id));
+                            // An underline with nothing behind it would open an empty place.
+                            #[cfg(target_arch = "wasm32")]
+                            if let Some(root) = reader_content_el() {
+                                feedback_marks::remove(&root, &feedback_id);
                             }
                         }
                         // Never sent to a reader.
@@ -2179,11 +2103,14 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
             context.truncate((0..=200).rev().find(|i| context.is_char_boundary(*i)).unwrap_or(0));
         }
 
+        // The last one is still on its way, and its words are the box's until it is there.
+        if tooltip_sending.get() {
+            return;
+        }
         tooltip_section.set(Some(section));
         tooltip_selected_text.set(text);
         tooltip_context.set(context);
-        tooltip_comment.set(String::new());
-        popover_feedback_id.set(None);
+        tooltip_failed.set(None);
 
         let (left, top, bottom) = match &anchor_rect {
             Some(r) => (r.left(), r.top(), r.bottom()),
@@ -2284,7 +2211,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 }
             }
             // The listener outlives the page, and a freed signal panics when read.
-            if !current_page.is_alive() {
+            if !current_page.is_alive() || everything_open.get() {
                 return;
             }
             match event.key().as_str() {
@@ -2433,8 +2360,8 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
 
     // Submit feedback
     let submit_feedback = move || {
-        let comment = tooltip_comment.get();
-        if comment.trim().is_empty() {
+        let comment = tooltip_comment.get().trim().to_string();
+        if comment.is_empty() || tooltip_sending.get() {
             return;
         }
         let chapter_id = match tooltip_section.get() {
@@ -2445,65 +2372,90 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
         let context_block = tooltip_context.get();
         let tok = token_signal.get();
 
-        tooltip_visible.set(false);
-        // Clear the draft now that it has been consumed — the textarea is bound
-        // to this signal, so this is what empties it visually.
-        tooltip_comment.set(String::new());
-
+        tooltip_sending.set(true);
+        tooltip_failed.set(None);
         let req = CreateBetaFeedbackRequest {
             chapter_id,
             selected_text,
             context_block,
             comment,
         };
-        let tok_refresh = tok.clone();
-        api::post::<_, serde_json::Value>(&format!("/api/beta/{}/feedback", tok), &req, move |result| {
-            if result.is_ok() {
-                // Refresh feedback list
-                api::get::<Vec<BetaFeedback>>(&format!("/api/beta/{}/feedback", tok_refresh), move |fb_result| {
-                    if let Ok(fb) = fb_result {
-                        feedback_list.set(fb);
-                        // Mark the quote just submitted, right where it was
-                        // selected — no need to wait for a chapter reload.
-                        refresh_marks();
-                    }
-                });
-            }
-        });
-    };
-
-    // Reply to feedback
-    let reply_to_feedback = move |feedback_id: String| {
-        move || {
-            let content = reply_drafts
-                .get()
-                .get(&feedback_id)
-                .cloned()
-                .unwrap_or_default();
-            if content.trim().is_empty() {
-                return;
-            }
-            let clear_key = feedback_id.clone();
-            reply_drafts.update(|m| { m.remove(&clear_key); });
-            let tok = token_signal.get();
-            let fid = feedback_id.clone();
-            let req = CreateBetaReplyRequest { content };
-            let tok_refresh = tok.clone();
-            api::post::<_, serde_json::Value>(
-                &format!("/api/beta/{}/feedback/{}/replies", tok, fid),
-                &req,
-                move |result| {
-                    if result.is_ok() {
-                        // Refresh
-                        api::get::<Vec<BetaFeedback>>(&format!("/api/beta/{}/feedback", tok_refresh), move |fb_result| {
-                            if let Ok(fb) = fb_result {
-                                feedback_list.set(fb);
+        rinch_core::reactive::unowned(|| {
+            api::post::<_, serde_json::Value>(&format!("/api/beta/{}/feedback", tok), &req, move |result| {
+                // The page may have been left meanwhile.
+                if !tooltip_sending.is_alive() {
+                    return;
+                }
+                tooltip_sending.set(false);
+                match result {
+                    Ok(made) => {
+                        tooltip_visible.set(false);
+                        tooltip_comment.set(String::new());
+                        let id = made["id"].as_str().unwrap_or_default().to_string();
+                        if notes.side.get().open {
+                            notes.side.update(|s| s.show(&id));
+                        }
+                        notes.fetch(move || {
+                            // Mark the quote just submitted, right where it was
+                            // selected — no need to wait for a chapter reload.
+                            refresh_marks();
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let id = id.clone();
+                                later(0, move || bring_card(&id));
                             }
                         });
                     }
-                },
-            );
-        }
+                    Err(e) => {
+                        // What was written is still in the box, which says why; closed by a
+                        // page turn meanwhile, it opens again.
+                        tooltip_failed.set(Some(reader_feedback::not_done("Your feedback was not sent.", &e)));
+                        tooltip_visible.set(true);
+                        if e.is_unsure() {
+                            notes.fetch(refresh_marks);
+                        }
+                    }
+                }
+            });
+        });
+    };
+
+    // ── From a comment to its words, from the sidebar or the page with everything ─
+    let show_quote = move |id: String| {
+        rinch_core::reactive::unowned(|| {
+            let Some(fb) = notes.get(&id) else { return };
+            if covers_text(content_el) {
+                notes.side.update(|s| s.close());
+            } else if notes.side.get().open {
+                notes.side.update(|s| s.show(&id));
+            }
+            let section = fb.chapter_id;
+            if current_chapter.with(|open| open.as_ref().is_some_and(|p| p.sections.iter().any(|s| s.id == section))) {
+                said.set(None);
+                if !show_words(&id) {
+                    repaginate(Place::start_of(&section), true);
+                }
+            } else {
+                open_chapter(section, 0);
+                seek.set(Some(id));
+            }
+        });
+    };
+    let show_quote_from_everything = move |id: String| {
+        router::navigate(Route::Reader(token_signal.get()));
+        show_quote(id);
+    };
+    let back_to_reading = move || router::navigate(Route::Reader(token_signal.get()));
+    let fetch_again = move || notes.fetch(refresh_marks);
+    // Opened or closed, the sidebar changes the room the text has.
+    let toggle_side = move || {
+        contents_open.set(false);
+        notes.side.update(|s| s.toggle());
+        reflow();
+    };
+    let close_side = move || {
+        notes.side.update(|s| s.close());
+        reflow();
     };
 
     // One file at a time, as the server makes them.
@@ -2536,6 +2488,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
     rsx! {
         Fragment {
             style { {READER_CSS} }
+            style { {reader_feedback::CSS} }
             style { {editor_utils::EDITOR_CSS} }
 
             // The text presets the book uses.
@@ -2566,12 +2519,12 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                          .reader-mobile-topbar > .rinch-text {{ font-family: '{h1}', cursive; }}
                          .feedback-tooltip {{ font-family: '{body}', serif; }}
                          .feedback-tooltip .rinch-button {{ font-family: '{body}', serif; }}
-                         .feedback-tooltip-quote {{ font-family: '{body}', serif; }}
                          .reader-content {{ font-family: '{body}', serif; --pw-text-font: '{body}', serif; }}
                          .reader-content p {{ margin: 0 0 {p_spacing}px 0; text-indent: {p_indent}px; }}
                          .reader-welcome h2 {{ font-family: '{h1}', cursive; }}
                          .reader-content h1, .reader-content h2,
                          .reader-content h3, .reader-content .rd-scene-title,
+                         .reader-all-column h1, .reader-all-column h2,
                          .reader-chapter-item.part {{ font-family: '{h1}', cursive; --pw-text-font: '{h1}', cursive; }}
                          .reader-content blockquote {{ font-family: '{quote}', serif; --pw-text-font: '{quote}', serif; }}"
                     )
@@ -2593,6 +2546,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                 }
             } else {
                 div { class: "reader-workspace",
+                    div { class: {move || if everything_open.get() { "reader-under covered" } else { "reader-under" }},
                     // Mobile topbar
                     div { class: "reader-mobile-topbar",
                         ActionIcon {
@@ -2607,6 +2561,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                         div {
                             style: "display: flex; align-items: center; gap: 4px;",
                             if !is_preview {
+                                {feedback_toggle(__scope, notes, left_here, current_chapter, toggle_side)}
                                 ActionIcon {
                                     variant: "subtle",
                                     size: "sm",
@@ -2618,8 +2573,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     }
 
                     // Desktop header — quiet metadata, not a toolbar. Contents
-                    // opens from here; the feedback rail is gone (marks in the
-                    // prose + the compose tooltip cover that job now).
+                    // and the sidebar with the page's feedback open from here.
                     div { class: "reader-topbar",
                         ActionIcon {
                             variant: "subtle",
@@ -2642,6 +2596,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 "Reading as "
                                 strong { {move || view_data.get().map(|d| d.reader_name.clone()).unwrap_or_default()} }
                             }
+                            {feedback_toggle(__scope, notes, left_here, current_chapter, toggle_side)}
                             ActionIcon {
                                 variant: "subtle",
                                 size: "sm",
@@ -2661,6 +2616,7 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             }
                         }
                     } else {
+                        div { class: "reader-main",
                         div { class: "reader-reading-col",
                             div { class: "reader-viewport", id: "reader-viewport",
                                 // Margin page-turn hit targets — nearly invisible
@@ -2682,6 +2638,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                     onclick: move || turn(1),
                                     "\u{203a}"
                                 }
+                            }
+
+                            if said.get().is_some() {
+                                div { class: "reader-said", role: "status", {move || said.get().unwrap_or_default()} }
                             }
 
                             // Folio: a 2px progress line, then chapter / page /
@@ -2714,6 +2674,10 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 }
                             }
                         }
+                        if notes.side.get().open {
+                            {reader_feedback::sidebar(__scope, notes, left_here, show_quote, close_side, fetch_again)}
+                        }
+                        }
                     }
 
                     // ── Contents panel — on demand, opened from the header ────
@@ -2723,6 +2687,21 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                     }
                     div {
                         class: {move || if contents_open.get() { "reader-contents open" } else { "reader-contents" }},
+                        if !is_preview {
+                            button {
+                                class: "reader-contents-feedback",
+                                r#type: "button",
+                                onclick: move || {
+                                    contents_open.set(false);
+                                    router::navigate(Route::ReaderFeedback(token_signal.get()));
+                                },
+                                {render_tabler_icon(__scope, TablerIcon::Message, TablerIconStyle::Outline)}
+                                "Your feedback"
+                                span { class: "reader-contents-feedback-n",
+                                    {move || if notes.fetched.get() == Fetched::Here { notes.all.with(|all| all.len().to_string()) } else { String::new() }}
+                                }
+                            }
+                        }
                         img {
                             class: "reader-contents-cover",
                             style: {move || if view_data.get().and_then(|d| d.cover_image.clone()).is_some() { String::new() } else { "display:none;".to_string() }},
@@ -2763,22 +2742,11 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                                 {reader_chapter_item(__scope, page.clone(), plotweb_common::reader_chapter_number(&pages.get(), &page.id), active_chapter_id, load_chapter)}
                             }
                         }
-                        if !is_preview && (!bookmarks.get().is_empty() || !feedback_list.get().is_empty()) {
+                        if !is_preview && !bookmarks.get().is_empty() {
                             div { class: "reader-contents-footer",
-                                if !bookmarks.get().is_empty() {
-                                    div { class: "reader-contents-header", "Bookmarks" }
-                                    for bm in bookmarks.get() {
-                                        {reader_bookmark_item(__scope, bm, open_chapter, delete_bookmark)}
-                                    }
-                                }
-                                if !feedback_list.get().is_empty() {
-                                    div { class: "reader-contents-header",
-                                        "Your notes"
-                                        span { {move || format!("{}", feedback_list.get().len())} }
-                                    }
-                                    for fb in feedback_list.get() {
-                                        {reader_note_item(__scope, fb, contents_open, popover_feedback_id, open_chapter)}
-                                    }
+                                div { class: "reader-contents-header", "Bookmarks" }
+                                for bm in bookmarks.get() {
+                                    {reader_bookmark_item(__scope, bm, open_chapter, delete_bookmark)}
                                 }
                             }
                         }
@@ -2793,86 +2761,96 @@ fn reader_body(__scope: &mut RenderScope, source: ReaderSource) -> NodeHandle {
                             }
                         }
                     }
+                    }
+                    if !is_preview && everything_open.get() {
+                        {reader_feedback::everything(
+                            __scope, notes, pages,
+                            move || view_data.with(|d| d.as_ref().map(|d| format!("{} \u{b7} Reading as {}", d.book_title, d.reader_name)).unwrap_or_default()),
+                            show_quote_from_everything, back_to_reading, fetch_again,
+                        )}
+                    }
                 }
             }
 
-            // Compose tooltip (new feedback on a fresh selection, beta only)
-            // and the popover for an existing item (click its `.rd-mark`) share
-            // the same floating box and CSS — only one is ever open at a time.
+            // New feedback on a fresh selection (beta only).
             if !is_preview {
-                {reader_feedback_floating_box(
+                {new_feedback_box(
                     __scope,
-                    tooltip_visible, tooltip_comment,
-                    popover_feedback_id, popover_x, popover_y,
-                    feedback_list, reply_drafts, reply_to_feedback,
+                    tooltip_visible, tooltip_comment, tooltip_sending, tooltip_failed,
+                    popover_x, popover_y,
                     submit_feedback,
                 )}
-            } // end if !is_preview (feedback tooltip / popover)
+            }
         }
     }
 }
 
-/// The one floating box that does either job — composing new feedback on a
-/// fresh selection, or showing an existing item's popover — never both at
-/// once. Factored out of `reader_body` mainly so the nested `if let Some(fid)
-/// = ... { if let Some(fb) = ... { ... } }` lookup (an existing feedback item,
-/// found by id in the list) lives in one place: rinch's `rsx!` re-derives an
-/// `if let`'s binding inside its own generated closure rather than reusing
-/// the token as written, so rustc's unused-variable lint fires on `fid`/`fb`
-/// here even though the macro's body closure genuinely uses them — scoping
-/// the `#[allow]` to this small function keeps it from hiding a real unused-
-/// variable bug anywhere else in the much larger `reader_body`.
-#[allow(unused_variables)]
-fn reader_feedback_floating_box<S>(
+/// The button that opens the sidebar, with how many comments are on the open page. Nothing
+/// to open before a page is.
+fn feedback_toggle(
     __scope: &mut RenderScope,
-    tooltip_visible: Signal<bool>,
-    tooltip_comment: Signal<String>,
-    popover_feedback_id: Signal<Option<String>>,
-    popover_x: Signal<f64>,
-    popover_y: Signal<f64>,
-    feedback_list: Signal<Vec<BetaFeedback>>,
-    reply_drafts: Signal<std::collections::HashMap<String, String>>,
-    reply_to_feedback: impl Fn(String) -> S + 'static + Copy,
-    submit_feedback: impl Fn() + 'static + Copy,
-) -> NodeHandle
-where
-    S: Fn() + 'static,
-{
+    notes: Notes,
+    here: Memo<Vec<(String, bool)>>,
+    current_chapter: Signal<Option<ReaderPageContent>>,
+    toggle: impl Fn() + Copy + 'static,
+) -> NodeHandle {
+    let count = move || here.get().len();
+    let open = move || notes.side.with(|s| s.open);
+    rsx! {
+        button {
+            class: {move || if open() { "reader-fb-toggle on" } else { "reader-fb-toggle" }},
+            r#type: "button",
+            style: {move || if current_chapter.with(|c| c.is_some()) { "" } else { "display: none;" }},
+            title: "Your feedback on this page",
+            aria-label: {move || format!("Your feedback on this page: {}", count())},
+            aria-expanded: {move || if open() { "true" } else { "false" }},
+            onclick: move || toggle(),
+            {render_tabler_icon(__scope, TablerIcon::Message, TablerIconStyle::Outline)}
+            span { {move || match count() { 0 => String::new(), n => n.to_string() }} }
+        }
+    }
+}
+
+/// The box at a fresh selection, for new feedback on it.
+fn new_feedback_box(
+    __scope: &mut RenderScope,
+    visible: Signal<bool>,
+    comment: Signal<String>,
+    sending: Signal<bool>,
+    failed: Signal<Option<String>>,
+    x: Signal<f64>,
+    y: Signal<f64>,
+    submit: impl Fn() + 'static + Copy,
+) -> NodeHandle {
     rsx! {
         div {
-            class: {move || if tooltip_visible.get() || popover_feedback_id.get().is_some() { "feedback-tooltip visible" } else { "feedback-tooltip" }},
-            style: {move || format!("left: {}px; top: {}px;", popover_x.get(), popover_y.get())},
-            if let Some(fid) = popover_feedback_id.get() {
-                if let Some(fb) = feedback_list.get().into_iter().find(|f| f.id == fid) {
-                    {reader_feedback_popover(__scope, fb, reply_drafts, reply_to_feedback)}
+            class: {move || if visible.get() { "feedback-tooltip visible" } else { "feedback-tooltip" }},
+            style: {move || format!("left: {}px; top: {}px;", x.get(), y.get())},
+            textarea {
+                placeholder: "Leave your feedback...",
+                id: "feedback-tooltip-textarea",
+                value: {move || comment.get()},
+                oninput: move |v: String| if !sending.get() { comment.set(v) },
+            }
+            if failed.get().is_some() {
+                div { class: "feedback-tooltip-failed", role: "alert", {move || failed.get().unwrap_or_default()} }
+            }
+            div { class: "feedback-tooltip-actions",
+                Button {
+                    variant: "subtle",
+                    size: "xs",
+                    onclick: move || {
+                        visible.set(false);
+                        if !sending.get() {
+                            comment.set(String::new());
+                        }
+                    },
+                    "Cancel"
                 }
-                div { class: "feedback-tooltip-actions",
-                    Button {
-                        variant: "subtle",
-                        size: "xs",
-                        onclick: move || popover_feedback_id.set(None),
-                        "Close"
-                    }
-                }
-            } else {
-                textarea {
-                    placeholder: "Leave your feedback...",
-                    id: "feedback-tooltip-textarea",
-                    value: {move || tooltip_comment.get()},
-                    oninput: move |v: String| tooltip_comment.set(v),
-                }
-                div { class: "feedback-tooltip-actions",
-                    Button {
-                        variant: "subtle",
-                        size: "xs",
-                        onclick: move || tooltip_visible.set(false),
-                        "Cancel"
-                    }
-                    Button {
-                        size: "xs",
-                        onclick: move || submit_feedback(),
-                        "Submit"
-                    }
+                Button {
+                    size: "xs",
+                    onclick: move || submit(),
+                    {move || if sending.get() { "Sending\u{2026}" } else { "Submit" }}
                 }
             }
         }
