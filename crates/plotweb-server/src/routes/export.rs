@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use plotweb_common::text_preset::{self, Looks};
 use plotweb_common::tree::{self, FlowSection, Opening, TextEdges};
 use plotweb_export::{ExportChapter, ExportFormat, ExportInput, export};
 use serde::Deserialize;
@@ -100,8 +101,8 @@ pub async fn export_book(
     // The manuscript tree, walked title -> body -> children over included nodes only
     // (phase P, P5); a flat book's sections are exactly its chapter list.
     let which = crate::manuscript::Which::param(params.manuscript.as_deref());
-    let (all, rules, own) = match crate::manuscript::manuscript(&state, &book_id, which).await {
-        Ok(Some(walk)) => (walk.parts, walk.rules, walk.own),
+    let (all, rules, own, presets) = match crate::manuscript::manuscript(&state, &book_id, which).await {
+        Ok(Some(walk)) => (walk.parts, walk.rules, walk.own, walk.view.map(|v| v.presets).unwrap_or_default()),
         Ok(None) => {
             return (StatusCode::NOT_FOUND, Json(json!({ "error": "manuscript not found" }))).into_response();
         }
@@ -141,7 +142,7 @@ pub async fn export_book(
     // Any manuscript but the primary goes out under its own title (§2.3), and so does
     // its file.
     let title = own.map_or(title, |(own, _)| own);
-    download(title, description, printed, rules, format, ()).await
+    download(title, description, printed, rules, &presets, format, ()).await
 }
 
 #[derive(Deserialize)]
@@ -195,7 +196,7 @@ pub async fn reader_download(
         }
     };
     let (sections, rules) = book.printed(link.i64("max_chapter_index"));
-    let mut reply = download(book.title, book.description, sections, rules, format, held).await;
+    let mut reply = download(book.title, book.description, sections, rules, &book.presets, format, held).await;
     // The author can turn this off, or change the text, at any moment.
     reply.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     reply
@@ -205,13 +206,14 @@ fn refused(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
 }
 
-/// `sections` made into a file and answered as a download named after `title`. `held` is
-/// dropped once the file is made, also when whoever asked has hung up.
+/// `sections` made into a file and answered as a download named after `title`, those of
+/// `presets` that they use in it. `held` is dropped once the file is made, also when whoever asked has hung up.
 async fn download(
     title: String,
     description: String,
     sections: Vec<Printed>,
     rules: PageRules,
+    presets: &Looks,
     format: ExportFormat,
     held: impl Send + 'static,
 ) -> Response {
@@ -223,6 +225,7 @@ async fn download(
     let input = ExportInput {
         title,
         description,
+        presets: text_preset::used(presets, chapters.iter().filter_map(|c| c.content.as_deref())),
         chapters,
     };
 

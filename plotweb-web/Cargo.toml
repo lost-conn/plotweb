@@ -11,6 +11,8 @@ plotweb-common = { path = "../crates/plotweb-common" }
 # settle-on-write) — the exact code the server and its property tests run, so the
 # client cannot drift from them. Same automerge / rinch pins as everything else here.
 plotweb-crdt = { path = "../crates/plotweb-crdt" }
+# The schema of a text: rinch's starter kit and the mark of a text preset.
+plotweb-text = { path = "../crates/plotweb-text" }
 
 # rinch as GIT deps (pinned) so the trunk buildpack's sealed build VM — which
 # can't see the sibling `../../rinch` path — fetches it from github in the fetch

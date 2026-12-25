@@ -46,6 +46,8 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+use plotweb_common::client::ClientInfo;
+
 use crate::auth::AuthSession;
 use crate::client::Client;
 use crate::sync::{self, SyncError};
@@ -82,7 +84,7 @@ pub async fn sync_book_doc(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    run_round(&state, Some(&book_id), &doc_id, doc_type, body).await
+    run_round(&state, Some((&book_id, &client)), &doc_id, doc_type, body).await
 }
 
 /// `POST /api/books/{book_id}/sync/{doc_id}/adopt` — take ownership of a document
@@ -125,6 +127,9 @@ pub async fn adopt_book_doc(
         Ok(None) => Held::Doc(state.doc_locks.for_doc(&doc_id).lock_owned().await),
         Err(refusal) => return refusal,
     };
+    if let Some(refusal) = crate::text_marks::refuse_body(&state, &doc_id, &client).await {
+        return refusal;
+    }
 
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.clone();
@@ -220,6 +225,9 @@ pub async fn get_canonical_doc(
         true => Some(state.doc_locks.for_doc(&doc_id).lock_owned().await),
         false => None,
     };
+    if let Some(refusal) = crate::text_marks::refuse_body(&state, &doc_id, &client).await {
+        return refusal;
+    }
     let result =
         tokio::task::spawn_blocking(move || {
             // A body that cannot be read is never handed out as if it were a document.
@@ -464,9 +472,14 @@ pub async fn get_canonical_user_doc(
 /// Two fixed steps replace Automerge's multi-round loop — the client applies the diff,
 /// then posts what the server lacks to `.../update`. Framing beats a second request
 /// for the state vector, and beats JSON+base64 for what is already binary.
-async fn run_body_exchange(state: &AppState, doc_id: &str, body: Bytes) -> Response {
+async fn run_body_exchange(state: &AppState, doc_id: &str, client: Option<&ClientInfo>, body: Bytes) -> Response {
     let lock = state.doc_locks.for_doc(doc_id);
     let _guard = lock.lock().await;
+    if let Some(client) = client
+        && let Some(refusal) = crate::text_marks::refuse_body(state, doc_id, client).await
+    {
+        return refusal;
+    }
 
     let crdt_dir = state.crdt_dir.clone();
     let doc_id = doc_id.to_string();
@@ -615,18 +628,19 @@ pub async fn apply_body_update(
 
 async fn run_round(
     state: &AppState,
-    book_id: Option<&str>,
+    book: Option<(&str, &ClientInfo)>,
     doc_id: &str,
     doc_type: &str,
     body: Bytes,
 ) -> Response {
+    let book_id = book.map(|(id, _)| id);
     if body.len() > MAX_SYNC_BODY {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     // Bodies are the editor's CRDT, which is yrs since rinch #190; structure docs are
     // ours and stay Automerge.
     if sync::is_body_doc(doc_id) {
-        return run_body_exchange(state, doc_id, body).await;
+        return run_body_exchange(state, doc_id, book.map(|(_, client)| client), body).await;
     }
 
     // Held across the whole read-modify-write: Automerge merges commute, but the

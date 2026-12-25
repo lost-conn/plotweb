@@ -15,7 +15,9 @@
 //!                      statuses? (JSON array of {key, label}: the scene status list, P8;
 //!                      absent = the starting list idea / draft / revised; written whole
 //!                      by `card::set_statuses`, read as the union of its conflicting
-//!                      values, P8d) }
+//!                      values, P8d),
+//!                      preset:{id}? (JSON str): the project's text presets, one key each,
+//!                      [`presets`] }
 //!   manuscripts: Map<root node id, Map { levels (JSON array str), numbering (word),
 //!                                        font_settings (JSON str),
 //!                                        goal_day?, goal_week? (integer), goal_count?
@@ -2722,6 +2724,7 @@ pub mod card;
 pub mod duplicate;
 pub mod goal;
 pub mod link_defaults;
+pub mod presets;
 
 #[cfg(test)]
 mod tests;

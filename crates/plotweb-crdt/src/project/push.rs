@@ -92,6 +92,11 @@
 //!   10,000 and a `link_pinned` a boolean ([`PushRefusal::LinkDefaults`]), stored ones
 //!   let be as above.
 //!
+//! - **A text preset is exactly one** (`super::presets`): a freshly written
+//!   `meta.preset:{id}` value is of the frozen format and in its bounds
+//!   ([`plotweb_common::text_preset::check`]), and a push that adds one leaves at most twice
+//!   what a device lets an author make ([`PushRefusal::Preset`]).
+//!
 //! # What is deliberately not checked
 //!
 //! **A move under a node that is in the trash (not a root).** A device that was offline
@@ -161,6 +166,8 @@ pub enum PushRefusal {
     WordGoal { manuscript: String, key: String },
     /// A freshly written default for new beta links of the wrong shape.
     LinkDefaults { manuscript: String, key: String },
+    /// A freshly written text preset that is not one, or one too many.
+    Preset { id: String, why: &'static str },
 }
 
 impl fmt::Display for PushRefusal {
@@ -215,6 +222,7 @@ impl fmt::Display for PushRefusal {
             PushRefusal::LinkDefaults { manuscript, key } => {
                 write!(f, "manuscript {manuscript}: its new links' {key} is of the wrong shape")
             }
+            PushRefusal::Preset { id, why } => write!(f, "text preset {id:?}: {why}"),
         }
     }
 }
@@ -307,6 +315,9 @@ pub fn check_push(
         super::link_defaults::bad_writes(before, after)
             .into_iter()
             .map(|(manuscript, key)| PushRefusal::LinkDefaults { manuscript, key }),
+    );
+    refusals.extend(
+        super::presets::bad_writes(before, after).into_iter().map(|(id, why)| PushRefusal::Preset { id, why }),
     );
 
     let old = nodes_of(before);

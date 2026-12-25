@@ -56,7 +56,7 @@ pub mod project;
 pub mod user;
 
 pub use body::{
-    apply_content, compare_body, materialize_body, project_body, roundtrip_body, BodyKind,
+    apply_content, body_holds_preset, compare_body, materialize_body, project_body, roundtrip_body, BodyKind,
     Shadow,
 };
 pub use book::{

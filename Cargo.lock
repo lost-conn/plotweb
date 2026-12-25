@@ -2036,6 +2036,7 @@ version = "0.1.0"
 dependencies = [
  "automerge",
  "plotweb-common",
+ "plotweb-text",
  "proptest",
  "rinch-editor-collab",
  "rinch-editor-core",
@@ -2054,6 +2055,7 @@ dependencies = [
  "epub-builder",
  "html-escape",
  "plotweb-common",
+ "plotweb-text",
  "pulldown-cmark 0.13.4",
  "quick-xml 0.37.5",
  "rinch-editor-core",
@@ -2082,6 +2084,7 @@ dependencies = [
 name = "plotweb-import"
 version = "0.1.0"
 dependencies = [
+ "plotweb-text",
  "quick-xml 0.37.5",
  "rinch-editor-core",
  "serde_json",
@@ -2132,6 +2135,15 @@ dependencies = [
  "uuid",
  "yrs",
  "zip 2.4.2",
+]
+
+[[package]]
+name = "plotweb-text"
+version = "0.1.0"
+dependencies = [
+ "plotweb-common",
+ "rinch-editor-core",
+ "serde_json",
 ]
 
 [[package]]

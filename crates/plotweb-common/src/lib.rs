@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub mod client;
 pub mod markdown;
 pub mod reports;
+pub mod text_preset;
 pub use markdown::markdown_to_html;
 
 /// Custom deserializer for `Option<Option<T>>` fields in update requests.
@@ -545,6 +546,10 @@ pub struct BetaReaderView {
     /// This link's reader may download the book (`GET /api/beta/{token}/download`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downloads: bool,
+    /// How the text of each preset looks that the text this reader may open uses
+    /// ([`text_preset`]). Never a preset's name, nor one that is not used.
+    #[serde(default, skip_serializing_if = "text_preset::Looks::is_empty")]
+    pub presets: text_preset::Looks,
 }
 
 /// One page of a manuscript as a reader turns through it: an entry of the contents.

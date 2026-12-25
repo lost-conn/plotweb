@@ -87,10 +87,9 @@ pub fn parse_manuscript(
 /// stored content stays legacy-tolerant and the editor still loads it via its
 /// legacy shim.
 pub fn markdown_to_docnode_json(md: &str) -> String {
-    use rinch_editor_core::Schema;
     use rinch_editor_core::serialize::doc_from_markdown;
 
-    let schema = Schema::starter_kit();
+    let schema = plotweb_text::schema();
     match doc_from_markdown(&schema, md).and_then(|node| node.to_doc()) {
         Ok(mut doc) => {
             apply_alignment_markers(&mut doc);

@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
-use crate::{ExportError, ExportInput, Opening, capped_level, content_to_markdown, decode_entities};
-use docx_rs::{AlignmentType, BreakType, Docx, LineSpacing, Paragraph, Run};
+use crate::{ExportError, ExportInput, Opening, capped_level, content_to_marked_markdown, decode_entities};
+use docx_rs::{AlignmentType, BreakType, Docx, LineSpacing, Paragraph, Run, RunFonts};
+use plotweb_common::text_preset::{Look, Looks, id_of_class};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Render the manuscript as a DOCX. Each section that shows its title starts with a
@@ -26,9 +27,9 @@ pub fn render(input: &ExportInput) -> Result<Vec<u8>, ExportError> {
         }
         // DocNode content is normalized to Markdown first so the existing
         // pulldown-cmark walker below is reused unchanged; legacy Markdown passes
-        // through `content_to_markdown` byte-for-byte.
+        // through `content_to_marked_markdown` byte-for-byte.
         if let Some(content) = &ch.content {
-            docx = render_chapter_body(docx, &content_to_markdown(content));
+            docx = render_chapter_body(docx, &content_to_marked_markdown(content), &input.presets);
         }
     }
 
@@ -48,8 +49,9 @@ fn scene_break() -> Paragraph {
         .add_run(Run::new().add_text("* * *"))
 }
 
-/// Walk a chapter's Markdown and append its block elements to the document.
-fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
+/// Walk a chapter's Markdown and append its block elements to the document, its passages in
+/// a text preset as `presets` has them.
+fn render_chapter_body(mut docx: Docx, markdown: &str, presets: &Looks) -> Docx {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_SMART_PUNCTUATION);
@@ -75,17 +77,21 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
     let mut para_has_content = false;
     // Captured href of an open <a> tag; following text gets the URL appended.
     let mut link_href: Option<String> = None;
+    // The open `<span>`s, each with the look of its preset, if it is of one.
+    let mut spans: Vec<Option<&Look>> = Vec::new();
 
     for ev in Parser::new_ext(&decoded, opts) {
         match ev {
             Event::Start(Tag::Paragraph) => {
                 cur = Paragraph::new();
+                spans.clear();
                 at_para_start = true;
                 skip_next_softbreak = false;
                 para_has_content = false;
             }
             Event::Start(Tag::Heading { level, .. }) => {
                 cur = Paragraph::new().style(heading_style(level));
+                spans.clear();
                 at_para_start = false;
                 para_has_content = true;
             }
@@ -129,6 +135,10 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
                     italic = true;
                 } else if tag.starts_with("</em") {
                     italic = false;
+                } else if tag.starts_with("<span") {
+                    spans.push(span_preset(h.as_ref()).and_then(|id| presets.get(id)));
+                } else if tag.starts_with("</span") {
+                    spans.pop();
                 } else if tag.starts_with("<a ") || tag.starts_with("<a>") {
                     link_href = extract_href(h.as_ref());
                 } else if tag.starts_with("</a>") {
@@ -167,6 +177,13 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
                 if highlight {
                     run = run.highlight("yellow");
                 }
+                let look = spans.iter().rev().find_map(|look| *look);
+                if let Some(family) = look.and_then(Look::family) {
+                    run = run.fonts(RunFonts::new().ascii(family).hi_ansi(family).east_asia(family).cs(family));
+                }
+                if let Some(step) = look.and_then(Look::step) {
+                    run = run.size((TEXT_SIZE * step.percent as usize + 50) / 100);
+                }
                 cur = cur.add_run(run);
                 para_has_content = true;
             }
@@ -188,6 +205,15 @@ fn render_chapter_body(mut docx: Docx, markdown: &str) -> Docx {
     }
 
     docx
+}
+
+/// The size of the document's text in half-points, headings included: it names none, and a
+/// word processor then takes 10 points. A preset's size is in proportion to it.
+const TEXT_SIZE: usize = 20;
+
+/// The preset of a `<span>` as the editor's mark writes it.
+fn span_preset(tag: &str) -> Option<&str> {
+    id_of_class(tag.split_once("class=\"")?.1.split_once('"')?.0)
 }
 
 /// Map a lone `{align:X}` marker line to a docx paragraph alignment.
@@ -236,6 +262,23 @@ mod tests {
     use crate::test_support::aligned_paragraph_json;
     use std::io::Read;
 
+    #[test]
+    fn a_passage_has_the_font_and_the_size_of_its_preset() {
+        let xml = document_xml(&crate::test_support::preset_paragraph_json());
+        let run = |text: &str| {
+            let end = xml.find(&format!(">{text}</w:t>")).unwrap_or_else(|| panic!("{text}: {xml}"));
+            &xml[xml[..end].rfind("<w:r>").unwrap()..end]
+        };
+        assert!(run("font").contains(r#"w:ascii="Lora""#) && !run("font").contains("w:sz "), "{xml}");
+        assert!(run("size").contains(r#"<w:sz w:val="48" />"#) && !run("size").contains("rFonts"), "{xml}");
+        let both = run("both");
+        assert!(both.contains(r#"w:ascii="M PLUS 1p""#) && both.contains(r#"<w:sz w:val="16" />"#) && both.contains("<w:b />"), "{both}");
+        for plain in ["before ", " after", "gone"] {
+            assert!(!run(plain).contains("rFonts") && !run(plain).contains("w:sz"), "{plain}: {xml}");
+        }
+        assert!(!xml.contains("span") && !xml.contains("pw-preset"), "{xml}");
+    }
+
     /// Where `**` and `*` would not read as bold and italic the text comes as `<strong>` and
     /// `<em>`.
     #[test]
@@ -266,6 +309,7 @@ mod tests {
     /// Render a one-chapter DOCX from `content` and return `word/document.xml`.
     fn document_xml(content: &str) -> String {
         let input = ExportInput {
+            presets: crate::test_support::looks(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![ExportChapter::chapter("One", content)],
@@ -283,6 +327,7 @@ mod tests {
     #[test]
     fn nested_sections_get_deeper_heading_styles_and_containers_no_body() {
         let input = ExportInput {
+            presets: Default::default(),
             title: "Book".into(),
             description: String::new(),
             chapters: vec![
@@ -307,6 +352,7 @@ mod tests {
             flowing.level = 2;
             flowing.opening = scene;
             let input = ExportInput {
+                presets: Default::default(),
                 title: "Book".into(),
                 description: String::new(),
                 chapters: vec![ExportChapter::chapter("One", "a"), flowing],

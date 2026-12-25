@@ -56,6 +56,7 @@ fn chapters_with_pictures_are_well_formed() {
         opening: Opening::Break,
     };
     let input = ExportInput {
+        presets: Default::default(),
         title: "Book & co".into(),
         description: String::new(),
         chapters: vec![

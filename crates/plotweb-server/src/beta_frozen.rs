@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 
+use plotweb_common::text_preset::{self, Looks};
 use plotweb_common::tree::{self, FlowSection, PageKind, TextEdges};
 use plotweb_common::{
     Chapter, FontSettings, ReaderPage, ReaderPageContent, ReaderPageSection,
@@ -72,6 +73,11 @@ pub struct ReaderBook {
     /// before there were downloads.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headings: BTreeMap<String, usize>,
+    /// How the text of each preset its chapters use looks, as the project had it then
+    /// ([`plotweb_common::text_preset`]). Not in copies frozen before there were presets,
+    /// whose texts name none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: Looks,
 }
 
 /// See [`ReaderBook::structure`].
@@ -192,6 +198,11 @@ impl ReaderBook {
             .collect();
         let show_titles = self.structure.as_ref().is_some_and(|s| s.show_titles);
         (sections, PageRules { page_level: self.page_level(), show_titles })
+    }
+
+    /// The presets of the text a reader limited to `max_chapter_index` may open.
+    pub fn presets(&self, max_chapter_index: Option<i64>) -> Looks {
+        text_preset::used(&self.presets, self.accessible(max_chapter_index).into_iter().map(|c| c.content.as_str()))
     }
 
     fn page_level(&self) -> usize {
@@ -458,10 +469,15 @@ pub async fn live_book(state: &AppState, book_id: &str, which: Which<'_>) -> Res
         Some(_) => BTreeMap::new(),
         None => parts.iter().filter(|p| p.heading != 1).map(|p| (p.chapter.id.clone(), p.heading)).collect(),
     };
+    let presets = match &walk.view {
+        Some(view) => text_preset::used(&view.presets, parts.iter().map(|p| p.chapter.content.as_str())),
+        None => Looks::new(),
+    };
     let chapters = parts.into_iter().map(|p| p.chapter).collect();
     let mut book = live_book_with(state, book_id, chapters, limits, structure).await;
     if let Some(book) = book.as_mut() {
         book.headings = headings;
+        book.presets = presets;
     }
     if let (Some(book), Some((title, fonts))) = (book.as_mut(), own) {
         book.title = title;
@@ -506,6 +522,7 @@ async fn live_book_with(
         limits,
         structure,
         headings: BTreeMap::new(),
+        presets: Looks::new(),
     })
 }
 
@@ -541,6 +558,7 @@ pub async fn book_at_commit(state: &AppState, book_id: &str, commit: &str) -> Op
         limits: BTreeMap::new(),
         structure: None,
         headings: BTreeMap::new(),
+        presets: Looks::new(),
     })
 }
 

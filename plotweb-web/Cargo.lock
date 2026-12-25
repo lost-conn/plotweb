@@ -2917,11 +2917,20 @@ version = "0.1.0"
 dependencies = [
  "automerge",
  "plotweb-common",
+ "plotweb-text",
  "rinch-editor-collab",
  "rinch-editor-core",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "plotweb-text"
+version = "0.1.0"
+dependencies = [
+ "plotweb-common",
+ "rinch-editor-core",
 ]
 
 [[package]]
@@ -2938,6 +2947,7 @@ dependencies = [
  "log",
  "plotweb-common",
  "plotweb-crdt",
+ "plotweb-text",
  "rinch",
  "rinch-core",
  "rinch-dom",

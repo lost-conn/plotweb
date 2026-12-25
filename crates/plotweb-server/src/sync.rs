@@ -460,31 +460,37 @@ pub fn doc_heads(crdt_dir: &Path, doc_id: &str) -> Result<Option<Vec<String>>, S
     Ok(read_manifest(&store, doc_id)?.map(|m| m.heads))
 }
 
-/// Every manifest write in this process, counted per `project:` document (phase P, P7c
-/// review): the binder guard's cache key (`binder::Binder`), so asking whether a book is
-/// a binder book never opens the store while its project has not moved. A count only
-/// grows; two stores in one process (tests) share it, which only costs a re-check.
-static PROJECT_WRITES: std::sync::LazyLock<StdMutex<HashMap<String, u64>>> =
+/// Every manifest write in this process, counted per document (phase P, P7c review): the
+/// binder guard's cache key (`binder::Binder`), so asking whether a book is a binder book
+/// never opens the store while its project has not moved, and what `text_marks` knows of a
+/// body's. A count only grows; two stores in one process (tests) share it, which only costs
+/// a re-check.
+static DOC_WRITES: std::sync::LazyLock<StdMutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-/// How many times this process has written `doc_id`'s manifest (0 if never). Only
-/// `project:` documents are counted.
-pub fn project_writes(doc_id: &str) -> u64 {
-    PROJECT_WRITES
+/// How many times this process has written (or deleted) `doc_id`'s manifest; 0 if never.
+pub fn doc_writes(doc_id: &str) -> u64 {
+    DOC_WRITES
         .lock()
         .map(|m| m.get(doc_id).copied().unwrap_or(0))
         .unwrap_or(0)
 }
 
-/// Publish a manifest (the commit point of a generation), counting it for a
-/// `project:` document ([`project_writes`]).
-fn put_manifest(store: &FsStore, doc_id: &str, encoded: &[u8]) -> Result<(), rinch_storage::StorageError> {
-    let done = block_on(store.put(&format!("{doc_id}/manifest"), encoded));
-    if doc_id.starts_with("project:")
-        && let Ok(mut m) = PROJECT_WRITES.lock()
-    {
+/// [`doc_writes`] of a `project:` document.
+pub fn project_writes(doc_id: &str) -> u64 {
+    doc_writes(doc_id)
+}
+
+fn count_write(doc_id: &str) {
+    if let Ok(mut m) = DOC_WRITES.lock() {
         *m.entry(doc_id.to_string()).or_insert(0) += 1;
     }
+}
+
+/// Publish a manifest (the commit point of a generation), counting it ([`doc_writes`]).
+fn put_manifest(store: &FsStore, doc_id: &str, encoded: &[u8]) -> Result<(), rinch_storage::StorageError> {
+    let done = block_on(store.put(&format!("{doc_id}/manifest"), encoded));
+    count_write(doc_id);
     done
 }
 
@@ -550,6 +556,7 @@ pub fn delete_doc(crdt_dir: &Path, doc_id: &str) -> Result<usize, SyncError> {
     for key in manifest.iter().chain(rest.iter()) {
         block_on(store.delete(key)).map_err(|e| SyncError::Store(e.to_string()))?;
         removed += 1;
+        count_write(doc_id);
     }
     Ok(removed)
 }
@@ -808,6 +815,7 @@ pub fn adopt_doc(
         doc.transact_mut()
             .apply_update(update)
             .map_err(|e| SyncError::BadMessage(format!("unusable yrs document: {e}")))?;
+        crate::text_marks::check(None, full_doc)?;
         vec![body_fingerprint(full_doc)]
     } else {
         let mut doc = AutoCommit::load(full_doc).map_err(|e| {
@@ -1215,6 +1223,7 @@ pub fn body_apply_told(
     if existed && after == before {
         return Ok(BodyApplied { changed: false, restored: None });
     }
+    crate::text_marks::check(existed.then_some(&before), &after)?;
 
     let (manifest, restored) = match damage {
         None => (read_manifest(&store, doc_id)?, None),

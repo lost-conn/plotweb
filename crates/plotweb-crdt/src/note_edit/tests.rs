@@ -31,7 +31,7 @@ fn read(bytes: &[u8]) -> Value {
 
 /// Every text-block's plain text.
 fn lines(bytes: &[u8]) -> Vec<String> {
-    let schema = Schema::starter_kit();
+    let schema = plotweb_text::schema();
     let node = CollabSession::from_bytes(bytes).unwrap().projected_doc(&schema).unwrap();
     text_blocks(&node).iter().map(TextBlock::text).collect()
 }
@@ -70,6 +70,24 @@ fn text_is_added_after_the_last_block_and_nothing_else_moves() {
     assert_eq!(read["content"][0], self::read(&before)["content"][0]);
     assert_eq!(read["content"][1], self::read(&before)["content"][1]);
     assert_eq!(lines(&after.bytes), ["Twice a day.", "salt", "The spring tide is higher.", "Ask Ada."]);
+}
+
+/// The words beside what an agent writes stay in their presets.
+#[test]
+fn a_marked_note_keeps_its_presets() {
+    let styled = json!({ "type": "paragraph", "content": [
+        { "type": "text", "text": "Low", "marks": [{ "type": "pw_preset", "attrs": { "id": "letter" } }] },
+        plain(" water at "),
+        { "type": "text", "text": "noon", "marks": [{ "type": "pw_preset", "attrs": { "id": "log" } }] },
+    ]});
+    let before = note(vec![styled.clone(), p("Ask Ada.")]);
+    let after = append_to(Some(&before), vec![p("Twice a day.")]).unwrap();
+    assert_eq!(read(&after.bytes)["content"][0], styled);
+    let after = swap(&after.bytes, "water at", "tide by").unwrap();
+    let block = &read(&after.bytes)["content"][0]["content"];
+    assert_eq!(block[0], styled["content"][0]);
+    assert_eq!(block[2], styled["content"][2]);
+    assert_eq!(lines(&after.bytes), ["Low tide by noon", "Ask Ada.", "Twice a day."]);
 }
 
 #[test]
@@ -244,7 +262,7 @@ fn whatever_the_passage_the_rest_stays() {
 #[test]
 fn a_task_list_is_refused_not_half_written() {
     let base = note(vec![p("Twice a day.")]);
-    let schema = Schema::starter_kit();
+    let schema = plotweb_text::schema();
     let tasks = rinch_editor_core::serialize::doc_from_markdown(&schema, "- [ ] ask Ada\n- [x] ask Bo").unwrap();
     let blocks = serde_json::to_string(&tasks.to_doc().unwrap()).unwrap();
     let got = edit_note_text(Some(&base), &NoteTextEdit::Append { blocks }, MAX);

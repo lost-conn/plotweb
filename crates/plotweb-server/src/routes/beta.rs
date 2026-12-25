@@ -612,6 +612,7 @@ pub async fn reader_view(
         }
     };
     let (summaries, pages) = contents(&book, max_chapter_index);
+    let presets = book.presets(max_chapter_index);
 
     // Improved reader mode: resume position + bookmarks. Only surface a saved
     // position/bookmark for a chapter this reader can still access (mirrors the
@@ -639,6 +640,7 @@ pub async fn reader_view(
         bookmarks,
         pages,
         downloads: crate::beta_downloads::allowed(&state.db, &link_id).await,
+        presets,
     };
 
     (StatusCode::OK, Json(serde_json::to_value(view).unwrap()))
@@ -704,6 +706,7 @@ pub async fn preview_view(
         bookmarks: Vec::new(),
         pages,
         downloads: false,
+        presets: book.presets,
     };
     (StatusCode::OK, Json(json!(view)))
 }

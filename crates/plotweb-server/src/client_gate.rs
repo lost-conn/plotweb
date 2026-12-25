@@ -23,6 +23,10 @@
 //! would export, preview, share and restore the wrong one. Whether a project has
 //! several is decided once per write of it ([`several_manuscripts`]).
 //!
+//! Whatever the book, it requires schema 7 while one of its texts has a passage in a
+//! text preset, which an older client cannot open; see [`crate::text_marks`], where a client
+//! already in the book when that begins is dealt with too.
+//!
 //! Any other book requires 0 unless `PLOTWEB_REQUIRE_SCHEMA` says otherwise, and
 //! production leaves it unset. The knob exists so tests, e2e and the desktop smoke can
 //! drive the client's upgrade state; it can only raise what a book requires, and it gates
@@ -47,7 +51,7 @@ use std::time::SystemTime;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use plotweb_common::client::{ClientInfo, UpgradeRequired};
+use plotweb_common::client::{ClientInfo, UpgradeRequired, PRESET_SCHEMA};
 
 use crate::AppState;
 
@@ -240,14 +244,28 @@ impl ClientGate {
     }
 }
 
-/// The client schema `book_id` requires: [`MANUSCRIPTS_SCHEMA`] (6) for a book whose
+/// The client schema `book_id` requires of `client`: what [`structure_schema`] says, or
+/// [`PRESET_SCHEMA`] (7) if a text of it holds the mark that came with it. Only an older
+/// client has that looked up: no other can be refused for it.
+pub async fn required_schema(state: &AppState, book_id: &str, client: &ClientInfo) -> u32 {
+    let required = structure_schema(state, book_id).await;
+    if client.schema >= PRESET_SCHEMA || required >= PRESET_SCHEMA {
+        return required;
+    }
+    match crate::text_marks::book_is_marked(state, book_id).await {
+        true => PRESET_SCHEMA,
+        false => required,
+    }
+}
+
+/// The client schema `book_id`'s structure requires: [`MANUSCRIPTS_SCHEMA`] (6) for a book whose
 /// binder is switched on and whose project has **two or more live manuscripts** (phase
 /// P, P9c: [`several_manuscripts`]), [`crate::binder::REQUIRED_SCHEMA`] (4) for any
 /// other book whose binder is switched on ([`AppState::is_binder_book`], phase P, P7a),
 /// [`crate::projects::REQUIRED_SCHEMA`] (2) for any other project-backed book
 /// ([`AppState::is_project_book`], phase P, P2), else 0 — and never less than
 /// `PLOTWEB_REQUIRE_SCHEMA`'s rules ask, which stay as a test and drill knob.
-pub async fn required_schema(state: &AppState, book_id: &str) -> u32 {
+async fn structure_schema(state: &AppState, book_id: &str) -> u32 {
     let rules = state.client_gate.required_for(book_id);
     if state.is_binder_book(book_id) {
         let binder = if several_manuscripts(state, book_id).await {
@@ -309,7 +327,7 @@ pub async fn several_manuscripts(state: &AppState, book_id: &str) -> bool {
 /// refused before membership checks or a `409` could tell it to unregister or replace
 /// its copy.
 pub async fn refuse(state: &AppState, book_id: &str, client: &ClientInfo) -> Option<Response> {
-    let required = required_schema(state, book_id).await;
+    let required = required_schema(state, book_id, client).await;
     (client.schema < required).then(|| {
         (
             StatusCode::UPGRADE_REQUIRED,
@@ -356,12 +374,12 @@ pub async fn rest_gate(
     if !state.is_project_book(&book_id) {
         return next.run(req).await;
     }
-    let required = required_schema(&state, &book_id).await;
     let client = req
         .extensions()
         .get::<ClientInfo>()
         .cloned()
         .unwrap_or_else(|| crate::client::client_info(req.headers(), req.uri().query()));
+    let required = required_schema(&state, &book_id, &client).await;
     if client.schema >= required {
         return next.run(req).await;
     }

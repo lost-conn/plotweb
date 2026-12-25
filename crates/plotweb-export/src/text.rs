@@ -79,7 +79,7 @@ pub fn readable_text(content: &str, legacy: Legacy) -> String {
 /// JSON — the shape the editor itself saves a body in. `None` if the editor's
 /// schema will not take it.
 pub fn markdown_to_docnode_json(markdown: &str) -> Option<String> {
-    let schema = rinch_editor_core::Schema::starter_kit();
+    let schema = plotweb_text::schema();
     let node = rinch_editor_core::serialize::doc_from_markdown(&schema, markdown).ok()?;
     let doc = node.to_doc().ok()?;
     serde_json::to_string(&doc).ok()

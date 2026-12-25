@@ -240,6 +240,11 @@ pub(crate) fn accept(doc_id: &str, damage: &Damage, offered: &[u8]) -> Result<Re
     Ok(restored)
 }
 
+/// Whether the body `bytes` hold reads as a text.
+pub(crate) fn reads(bytes: &[u8]) -> Result<(), String> {
+    guarded(|| plotweb_crdt::materialize_body(bytes)).map(drop)
+}
+
 /// Whether the body `bytes` hold has anything in it ([`has_content`]).
 pub(crate) fn holds_something(bytes: &[u8]) -> bool {
     guarded(|| plotweb_crdt::materialize_body(bytes)).is_ok_and(|content| has_content(&content))

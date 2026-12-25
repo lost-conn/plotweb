@@ -69,7 +69,7 @@ pub fn edit_note_text(
     max_chars: usize,
 ) -> Result<NoteTextEdited, NoteTextRefusal> {
     let failed = |what: &str, e: &dyn std::fmt::Display| NoteTextRefusal::Failed(format!("{what}: {e}"));
-    let schema = Rc::new(Schema::starter_kit());
+    let schema = Rc::new(plotweb_text::schema());
     let blank;
     let stored = match stored {
         Some(bytes) => bytes,

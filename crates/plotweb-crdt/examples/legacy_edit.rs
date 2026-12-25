@@ -3,6 +3,8 @@
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> order <id>…
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> append <text>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> newer <text>
+//!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> marked <text> <preset id>
+//!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> preset <id> <family> <size>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> manuscript <ms id> <ms title> <scene id> <scene title> <pov note id>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> outline <8 hex digits> <pov note id>
 //!
@@ -20,6 +22,10 @@
 //! `newer` is not an old build's edit but a later one's: it adds text to the end of a body's
 //! first paragraph and puts a mark on it that no build knows yet
 //! (`e2e/tests/keep-unopenable.spec.ts`).
+//!
+//! `marked` puts text at the end of a body's first paragraph in a text preset ("" for none),
+//! and `preset` makes or changes one of a `project:` document ("" for no font or no size):
+//! nothing in the UI can do either yet (`e2e/tests/text-presets.spec.ts`).
 //!
 //! `manuscript` (P8c) adds a second manuscript to a `project:` document, with one scene
 //! whose card names a note as its POV. Nothing in the UI makes a second manuscript yet
@@ -112,6 +118,27 @@ fn main() {
         "newer" => {
             let [text] = rest else { panic!("newer takes one text") };
             with_unknown_mark(&merged_body(&pieces), text)
+        }
+        "marked" => {
+            let [text, preset] = rest else { panic!("marked takes a text and a preset's id") };
+            let body = merged_body(&pieces);
+            let content = plotweb_crdt::materialize_body(&body).expect("read the body");
+            let mut doc: serde_json::Value = serde_json::from_str(&content).expect("DocNode JSON");
+            let mark = serde_json::json!({ "type": "pw_preset", "attrs": { "id": preset } });
+            let marks = if preset.is_empty() { Vec::new() } else { vec![mark] };
+            let first = doc["content"][0]["content"].as_array_mut().expect("a first paragraph with text");
+            first.push(serde_json::json!({ "type": "text", "text": text, "marks": marks }));
+            plotweb_crdt::apply_content(&body, &doc.to_string(), BodyKind::Chapter).expect("write the body")
+        }
+        "preset" => {
+            use plotweb_common::text_preset::{Look, Preset};
+            use plotweb_crdt::project::{Project, presets};
+            let [id, font, size] = rest else { panic!("preset takes an id, a family and a size") };
+            let some = |s: &String| (!s.is_empty()).then(|| s.clone());
+            let preset = Preset { id: id.clone(), name: format!("The {id}"), look: Look { font: some(font), size: some(size) }, order: 0 };
+            let mut p = Project::load(&pieces.concat()).expect("read the project: document");
+            presets::set(&mut p, &preset).expect("set the preset");
+            p.save()
         }
         "manuscript" => {
             use plotweb_common::tree::{ManuscriptMeta, NodeId, pos};

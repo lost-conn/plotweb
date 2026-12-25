@@ -122,6 +122,7 @@ async fn a_flat_book_exports_exactly_its_chapter_list() {
         let listed = chapter_list(&mut app, &book).await;
         let meta = app.get(&format!("/api/books/{book}")).await.json;
         let input = |only: &[&str]| ExportInput {
+            presets: Default::default(),
             title: meta["title"].as_str().unwrap().to_string(),
             description: meta["description"].as_str().unwrap_or_default().to_string(),
             chapters: listed

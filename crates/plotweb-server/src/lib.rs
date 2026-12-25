@@ -40,6 +40,7 @@ pub mod session_renewal;
 pub mod shadow;
 pub mod stored_body;
 pub mod structure;
+pub mod text_marks;
 pub mod sync;
 pub mod token_auth;
 pub mod ws;
@@ -89,6 +90,8 @@ pub struct AppState {
     /// Note bodies that moved, whose notes' link index the server derives again once
     /// they are quiet (see [`note_index`]).
     pub note_index: note_index::NoteIndexQueue,
+    /// Which bodies have a passage in a text preset (see [`text_marks`]).
+    pub text_marks: text_marks::TextMarks,
     /// Whether git is still a live mirror (F5) or a frozen archive (F6), decided once at
     /// boot — see [`f6`].
     pub storage: f6::Storage,
@@ -434,6 +437,7 @@ pub async fn build_state_with(
         },
         checkpoints: checkpoint::CheckpointQueue::new(),
         note_index: note_index::NoteIndexQueue::new(),
+        text_marks: text_marks::TextMarks::default(),
         storage: if frozen {
             f6::Storage::frozen(archive_root)
         } else {
@@ -728,6 +732,8 @@ pub fn api_router(state: AppState) -> Router {
             state.clone(),
             client_gate::rest_gate,
         ))
+        // What such a client reads has no mark it does not know.
+        .layer(axum::middleware::from_fn(text_marks::for_older_clients))
         // Every route above learns which client is asking and records its device (see
         // `client`). Before the MCP merge on purpose: the agent's bearer requests have
         // no session and no device to record.

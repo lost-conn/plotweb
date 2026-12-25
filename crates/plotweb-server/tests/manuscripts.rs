@@ -759,7 +759,7 @@ async fn a_binder_book_with_two_live_manuscripts_requires_schema_6() {
 
     // Devices lists a P8 build as needing an update.
     let devices = app.get("/api/devices").await.json;
-    assert_eq!(devices["current_schema"], 6);
+    assert_eq!(devices["current_schema"], plotweb_common::client::CLIENT_SCHEMA);
     let mine = devices["devices"].as_array().unwrap().iter().find(|d| d["this_device"] == true).unwrap();
     assert_eq!((mine["schema"].clone(), mine["needs_update"].clone()), (json!(5), json!(true)));
 }
