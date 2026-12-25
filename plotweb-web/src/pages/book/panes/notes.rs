@@ -110,8 +110,10 @@ fn fetch_note(state: BookState, store: AppStore, pane: PaneState, note_id: Strin
     let bid = state.bid_signal.get();
     let request = pane.begin_request();
     let bid_open = bid.clone();
-    api::get::<Note>(
+    let stored = crate::local_book::named_body(&bid, &note_id);
+    api::get_text::<Note>(
         &format!("/api/books/{}/notes/{}", bid, note_id),
+        stored,
         move |result| {
             if !state.live() {
                 return;

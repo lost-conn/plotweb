@@ -395,9 +395,15 @@ pub fn now_stamp() -> String {
 /// trip per document per poll — the difference between a constant trickle and a burst
 /// of requests for a book with many chapters. Read from the manifests; no document is
 /// loaded.
+///
+/// `unclaimed`: list bodies no device has synced yet too. Only where the canonical copy is
+/// the live text whoever wrote it (a project-backed book's: an import, a draft, a note of
+/// the agent's), never one a backfill left behind while git moved on. Whoever fetches one
+/// claims it ([`claim_as_is`]).
 pub fn canonical_heads(
     crdt_dir: &Path,
     doc_ids: &[String],
+    unclaimed: bool,
 ) -> Result<HashMap<String, Vec<String>>, SyncError> {
     let store = FsStore::open(PathBuf::from(crdt_dir))
         .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
@@ -411,7 +417,7 @@ pub fn canonical_heads(
             // stale text over the current content. Such a document becomes safe to
             // share only once a device claims it (`adopt`), which republishes it from
             // git-current content.
-            if manifest.synced_at.is_none() {
+            if manifest.synced_at.is_none() && !(unclaimed && is_body_doc(doc_id)) {
                 continue;
             }
             out.insert(doc_id.clone(), manifest.heads);
@@ -939,22 +945,30 @@ fn sync_round_inner(
             Some(now_stamp()),
             !only_bookkeeping,
         )?;
-    } else if let Some(m) = manifest.as_ref().filter(|m| m.synced_at.is_none()) {
-        // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned,
-        // and that has to be recorded. A client now holds this document's history, so
-        // re-projecting it from git would fork a second, disjoint history that merges
-        // by concatenation (§D8). Stamping `synced_at` is what stops the backfill.
-        let stamped = DocManifest {
-            synced_at: Some(now_stamp()),
-            ..m.clone()
-        };
-        let encoded =
-            serde_json::to_vec(&stamped).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
-        put_manifest(&store, doc_id, &encoded)
-            .map_err(|e| SyncError::Store(e.to_string()))?;
+    } else {
+        // A pure *pull* — no snapshot rewrite, but the doc still becomes client-owned.
+        stamp_owned(&store, doc_id, manifest.as_ref())?;
     }
 
     Ok(SyncRoundResult { reply, changed, only_bookkeeping })
+}
+
+/// Record that a client holds this document's history, if it is not recorded: re-projecting
+/// it from git, or letting another device put its own document in its place ([`adopt_doc`]),
+/// would fork a second, disjoint history that merges by concatenation (§D8).
+fn stamp_owned(store: &FsStore, doc_id: &str, manifest: Option<&DocManifest>) -> Result<(), SyncError> {
+    let Some(m) = manifest.filter(|m| m.synced_at.is_none()) else { return Ok(()) };
+    let stamped = DocManifest { synced_at: Some(now_stamp()), ..m.clone() };
+    let encoded = serde_json::to_vec(&stamped).map_err(|e| SyncError::Store(format!("encode: {e}")))?;
+    put_manifest(store, doc_id, &encoded).map_err(|e| SyncError::Store(e.to_string()))
+}
+
+/// A device is about to be given `doc_id` whole, as it is: from here on it is the history
+/// every device joins ([`stamp_owned`]). The caller holds the document's lock.
+pub fn claim_as_is(crdt_dir: &Path, doc_id: &str) -> Result<(), SyncError> {
+    let store = FsStore::open(PathBuf::from(crdt_dir))
+        .map_err(|e| SyncError::Store(format!("open {}: {e}", crdt_dir.display())))?;
+    stamp_owned(&store, doc_id, read_manifest(&store, doc_id)?.as_ref())
 }
 
 /// The document's origins: every change with no dependencies.

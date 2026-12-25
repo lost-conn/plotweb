@@ -501,6 +501,42 @@ async fn sync_doc(app: &mut TestApp, uri: &str, doc: &mut automerge::AutoCommit)
     panic!("sync did not converge");
 }
 
+/// All of a project can be on a device before any of it is opened there: `heads` lists what
+/// the server wrote itself (an import) too, and whoever fetches it has the history every
+/// other device then joins, so none can put its own document in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_chapter_is_listed_and_fetching_it_claims_it() {
+    let (mut app, book, _, _) = flagged_book().await;
+    app.boot_projects().await;
+    let r = app
+        .post_multipart(&format!("/api/books/{book}/import/confirm"), "a.md", b"# Imported\n\nSalt.\n")
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let doc = format!("chapter:{}", r.json[0]["id"].as_str().unwrap());
+    let base = format!("/api/books/{book}/sync/{doc}");
+    let owned = |app: &TestApp| {
+        let store = rinch_storage::FsStore::open(app.crdt_dir().clone()).unwrap();
+        plotweb_server::sync::read_manifest(&store, &doc).unwrap().unwrap().synced_at.is_some()
+    };
+
+    let heads = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    let listed = heads.json[&doc].clone();
+    assert!(listed.is_array(), "{}", heads.json);
+    assert!(!owned(&app), "listing claims nothing");
+
+    let (status, bytes) = app.get_bytes(&base).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(owned(&app));
+    // Another device, which made its own document from the text, may not replace it.
+    let (status, reply) = app.post_bytes(&format!("{base}/adopt"), &body_update()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&reply).contains("false"), "{}", String::from_utf8_lossy(&reply));
+    let (_, again) = app.get_bytes(&base).await;
+    assert_eq!(again, bytes);
+    let heads = app.get(&format!("/api/books/{book}/sync/heads")).await;
+    assert_eq!(heads.json[&doc], listed);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_schema_2_client_syncs_the_project_and_its_bodies() {
     let (mut app, book, chapters, notes) = flagged_book().await;

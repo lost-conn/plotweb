@@ -136,13 +136,21 @@ fn navigate_to_feedback(state: BookState, store: AppStore, chapter_id: &str, sel
     panes::chapters::do_switch_chapter_inner(state, store, pane, chapter_id, Some(state.pending_feedback_scroll));
 }
 
+/// Whether the server did it; if not, that and why is said over the page.
+fn done<T>(result: &Result<T, api::ApiError>, not_done: &str) -> bool {
+    if let Err(e) = result {
+        crate::local_book::notice(e.after(not_done));
+    }
+    result.is_ok()
+}
+
 fn resolve_feedback(state: BookState, feedback_id: &str) {
     let fid = feedback_id.to_string();
     api::put::<_, serde_json::Value>(
         &format!("/api/books/{}/feedback/{}/resolve", state.bid_signal.get(), fid),
         &serde_json::json!({}),
         move |result| {
-            if state.live() && result.is_ok() {
+            if state.live() && done(&result, "The comment was not changed.") {
                 state.beta_feedback.update(|fb| {
                     if let Some(f) = fb.iter_mut().find(|x| x.id == fid) {
                         f.resolved = !f.resolved;
@@ -158,7 +166,7 @@ fn delete_feedback(state: BookState, feedback_id: &str) {
     api::delete_req::<serde_json::Value>(
         &format!("/api/books/{}/feedback/{}", state.bid_signal.get(), fid),
         move |result| {
-            if state.live() && result.is_ok() {
+            if state.live() && done(&result, "The comment was not deleted.") {
                 state.beta_feedback.update(|fb| fb.retain(|x| x.id != fid));
             }
         },
@@ -173,13 +181,21 @@ fn author_reply(state: BookState, feedback_id: &str) {
     state.reply_drafts.update(|m| {
         m.remove(feedback_id);
     });
+    let id = feedback_id.to_string();
     let bid = state.bid_signal.get();
     let refresh = format!("/api/books/{bid}/feedback");
     api::post::<_, serde_json::Value>(
         &format!("/api/books/{bid}/feedback/{feedback_id}/replies"),
-        &CreateBetaReplyRequest { content },
+        &CreateBetaReplyRequest { content: content.clone() },
         move |result| {
-            if !state.live() || result.is_err() {
+            if !state.live() {
+                return;
+            }
+            if !done(&result, "The reply was not sent.") {
+                // What was written goes back where it was.
+                state.reply_drafts.update(|m| {
+                    m.entry(id).or_insert(content);
+                });
                 return;
             }
             api::get::<Vec<BetaFeedback>>(&refresh, move |fb_result| {

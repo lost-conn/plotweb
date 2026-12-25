@@ -141,7 +141,12 @@ test("a second project that cannot be loaded says so, shows nothing of the first
 
 test("a second project that is slow to load shows nothing of the first meanwhile, and says it is slow", async ({ page }) => {
   test.setTimeout(120_000);
-  const [, iron] = await twoProjects(page);
+  await registerNewUser(page);
+  await createBook(page, "Salt");
+  await addChapter(page, "Only in Salt");
+  // Nothing of it stored here: one that is opens from this device meanwhile (below).
+  const iron = await madeElsewhere(page, "Iron", "Only in Iron");
+  await page.goto("/");
   await jacket(page, "Salt").click();
   await binderReady(page);
   await toDashboard(page);
@@ -155,6 +160,22 @@ test("a second project that is slow to load shows nothing of the first meanwhile
   await release();
   await binderReady(page);
   expect(await chapterTitles(page)).toEqual(["Only in Iron"]);
+});
+
+test("a second project that is slow to load, but stored here, opens from this device meanwhile", async ({ page }) => {
+  test.setTimeout(120_000);
+  const [, iron] = await twoProjects(page);
+  // Not held in memory: only what the device stored.
+  await page.reload();
+  const release = await hold(page, of(iron));
+  await jacket(page, "Iron").click();
+  await binderReady(page);
+  expect(await chapterTitles(page)).toEqual(["Only in Iron"]);
+  await expect(page.locator(".book-workspace")).not.toContainText("Salt");
+  await addChapter(page, "Made meanwhile");
+  await release();
+  await serverChapterId(page, iron, "Made meanwhile");
+  expect(await chapterTitles(page)).toEqual(["Only in Iron", "Made meanwhile"]);
 });
 
 for (const [what, late] of [

@@ -873,12 +873,22 @@ pub fn forget_unsent_label(label: &str) {
 /// How often a book's unopened bodies are swept. Deliberately slower than the
 /// per-document poll: it is a catch-up pass, not a latency path.
 const SWEEP_INTERVAL_MS: u32 = 60_000;
+/// The first comes soon after the project opens, so that all of its text is on this device
+/// before the author goes where there is no connection.
+const FIRST_SWEEP_MS: u32 = 3_000;
+/// How many bodies are fetched at once.
+const PULLS: usize = 4;
 
 thread_local! {
     /// Books with a sweep timer already armed, so re-registering a book doesn't stack
     /// sweeps on top of each other.
     static SWEEPING: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+    /// Bodies to fetch: `(doc, book, the server's fingerprint)`.
+    static TO_PULL: RefCell<std::collections::VecDeque<(String, String, String)>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+    static PULLING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PULL_STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run one exchange for the open body `doc_id`.
@@ -1021,14 +1031,14 @@ fn arm_sweep(book_id: &str) {
     if !fresh {
         return;
     }
-    schedule_sweep(book_id.to_string());
+    schedule_sweep(book_id.to_string(), FIRST_SWEEP_MS);
 }
 
-fn schedule_sweep(book_id: String) {
+fn schedule_sweep(book_id: String, delay_ms: u32) {
     // `unowned` for the same reason the debounced saves are: a callback parked during
     // a render dies with that scope (rinch #141), and the sync loop must outlive any
     // component that happened to be rendering when a nudge armed it.
-    rinch_core::reactive::unowned(|| rinch_core::set_timeout(SWEEP_INTERVAL_MS, move || {
+    rinch_core::reactive::unowned(|| rinch_core::set_timeout(delay_ms, move || {
         // Stop sweeping a book the author has left (the next open re-arms it), or one
         // this build is too old to sync.
         if crate::local_book::open_book_id().as_deref() != Some(book_id.as_str())
@@ -1040,7 +1050,7 @@ fn schedule_sweep(book_id: String) {
             return;
         }
         sweep_book(book_id.clone());
-        schedule_sweep(book_id);
+        schedule_sweep(book_id, SWEEP_INTERVAL_MS);
     }));
 }
 
@@ -1134,6 +1144,8 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
         }
     }
     crate::unreadable::offer(book_id);
+    // One made here that the server has not heard of is in no list of its own.
+    deliver_with_structure(book_id);
     for (doc_id, fingerprint) in server {
         let open = crate::local_store::body_is_open(&doc_id);
         match sweep_action(&doc_id, open, has_unsent(&doc_id)) {
@@ -1145,16 +1157,53 @@ fn sweep_heads(book_id: &str, server: HashMap<String, Vec<String>>) {
             SweepAction::Deliver => deliver_body(&doc_id, book_id),
             SweepAction::Pull => {
                 if let Some(fingerprint) = fingerprint.first().cloned() {
-                    pull_body(doc_id, book_id.to_string(), fingerprint);
+                    TO_PULL.with(|q| {
+                        let mut q = q.borrow_mut();
+                        q.retain(|(doc, ..)| *doc != doc_id);
+                        q.push_back((doc_id, book_id.to_string(), fingerprint));
+                    });
                 }
             }
         }
     }
+    start_pulls();
+}
+
+/// One body being fetched, until this is dropped, however that ended: the next starts then.
+struct Pull;
+
+impl Drop for Pull {
+    fn drop(&mut self) {
+        PULLING.with(|p| p.set(p.get() - 1));
+        start_pulls();
+    }
+}
+
+/// Fetch the bodies waiting, a few at a time.
+fn start_pulls() {
+    // One that ends before it returns (it was up to date) is followed by this same loop.
+    if PULL_STARTING.with(|s| s.replace(true)) {
+        return;
+    }
+    while PULLING.with(|p| p.get()) < PULLS {
+        let Some((doc_id, book_id, fingerprint)) = TO_PULL.with(|q| q.borrow_mut().pop_front()) else { break };
+        if book_is_held(&book_id) {
+            continue;
+        }
+        PULLING.with(|p| p.set(p.get() + 1));
+        pull_body(doc_id, book_id, fingerprint, Pull);
+    }
+    PULL_STARTING.with(|s| s.set(false));
 }
 
 /// Fetch a body whose server fingerprint differs from the one we stored.
-fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
+fn pull_body(doc_id: String, book_id: String, fingerprint: String, pull: Pull) {
     crate::local_store::spawn(async move {
+        let pull = pull;
+        if let Err(e) = crate::local_store::ready_for_bodies().await {
+            log::warn!("sync sweep {doc_id}: {e}");
+            return;
+        }
         match crate::local_store::body_fingerprint(&doc_id).await {
             Ok(Some(known)) if known == fingerprint => return,
             Ok(_) => {}
@@ -1170,6 +1219,7 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
         }
         let url = format!("/api/books/{book_id}/sync/{doc_id}");
         send_get_bytes(&url, move |result| {
+            let pull = pull;
             let bytes = match result {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => return,
@@ -1185,6 +1235,7 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String) {
             }
             crate::local_store::spawn(async move {
                 use crate::local_store::HeadlessInstall;
+                let _pull = pull;
                 match crate::local_store::install_headless_body(&doc_id, &bytes, &fingerprint)
                     .await
                 {
@@ -1443,6 +1494,7 @@ pub(crate) fn forget_account() {
             rinch_core::clear_timeout(timer);
         }
     }
+    TO_PULL.with(|q| q.borrow_mut().clear());
     AWAITING_STRUCTURE.with(|a| a.borrow_mut().clear());
     DELIVERY_STRIKES.with(|s| s.borrow_mut().clear());
     BODY_RETRIES.with(|r| r.borrow_mut().clear());
@@ -2608,6 +2660,22 @@ fn deliver_unsent(book_id: &str) {
     crate::unreadable::offer(book_id);
 }
 
+/// Deliver every closed unsent body of `book_id`; those a structure still unsent may be the
+/// first to name, once that is sent ([`retry_after_structure`]).
+fn deliver_with_structure(book_id: &str) {
+    if !structure_is_unsent(book_id) {
+        deliver_unsent(book_id);
+        return;
+    }
+    PENDING.with(|p| {
+        let pending = p.borrow();
+        let bodies = pending.iter().filter(|(label, of)| of.book_id == book_id && is_body_label(label));
+        AWAITING_STRUCTURE.with(|a| {
+            a.borrow_mut().extend(bodies.map(|(label, _)| (label.clone(), book_id.to_string())));
+        });
+    });
+}
+
 /// The server holds closed body `doc_id` and cannot read it: send it this device's copy, if
 /// that may take its place ([`crate::local_store::may_put_back`]). It counts as unsent until
 /// the server has it, which is true.
@@ -3442,6 +3510,10 @@ pub(crate) fn session_confirmed(user_id: &str) {
     }
     couriers_signed_in(user_id);
     deliver_closed_books();
+    if let Some(book_id) = crate::local_book::open_book_id() {
+        deliver_with_structure(&book_id);
+        sweep_book(book_id);
+    }
     back_online();
 }
 
@@ -4673,6 +4745,26 @@ mod upgrade_tests {
         PENDING.with(|p| assert!(p.borrow().is_empty()));
     }
 
+    /// However a fetch ends (here: with no answer), the next one waiting is made, each once.
+    #[test]
+    fn a_sweep_fetches_every_body_a_few_at_a_time() {
+        new_session();
+        let docs: Vec<String> = (0..PULLS * 2 + 1).map(|n| format!("chapter:p{n}")).collect();
+        PULLING.with(|p| p.set(PULLS - 1));
+        sweep_heads("bp", heads(&docs.iter().map(String::as_str).collect::<Vec<_>>()));
+        let asked = SENT.with(|s| s.borrow().iter().filter(|r| r.contains("/sync/chapter:p")).count());
+        assert_eq!(asked, docs.len());
+        assert_eq!(PULLING.with(|p| p.get()), PULLS - 1);
+
+        // None while as many as may be are under way.
+        PULLING.with(|p| p.set(PULLS));
+        sweep_heads("bp", heads(&["chapter:late"]));
+        assert!(!SENT.with(|s| s.borrow().iter().any(|r| r.contains("chapter:late"))));
+        drop(Pull);
+        assert!(SENT.with(|s| s.borrow().iter().any(|r| r.contains("chapter:late"))));
+        PULLING.with(|p| p.set(0));
+    }
+
     #[test]
     fn a_sweep_that_meets_426_holds_the_book() {
         add(Doc::Book("bs".into()), Phase::Idle);
@@ -4771,6 +4863,31 @@ mod upgrade_tests {
             vec!["DELIVER chapter:k", "DELIVER node:s", "DELIVER note:n"],
             "once each, this book only"
         );
+    }
+
+    /// A chapter made and closed with no connection is in no list of the server's: it goes
+    /// once the project that names it is there, and never waits for the project to be opened
+    /// again.
+    #[test]
+    fn a_closed_body_the_server_has_not_heard_of_goes_after_its_structure() {
+        new_session();
+        TEST_PROJECT_BOOKS.with(|t| t.borrow_mut().insert("bw".into()));
+        PENDING.with(|p| {
+            let mut map = p.borrow_mut();
+            for label in ["project:bw", "chapter:made"] {
+                map.insert(label.into(), Pending { book_id: "bw".into(), seq: 1 });
+            }
+        });
+        sweep_heads("bw", heads(&["project:bw"]));
+        assert!(sent().is_empty(), "the server would not know it: {:?}", sent());
+        PENDING.with(|p| p.borrow_mut().remove("project:bw"));
+        retry_after_structure("bw");
+        assert_eq!(sent(), vec!["DELIVER chapter:made"]);
+        // Not taken (offline again): the next sweep sends it, listed or not.
+        delivery_done("chapter:made");
+        sweep_heads("bw", heads(&["project:bw"]));
+        assert_eq!(sent().len(), 2);
+        delivery_done("chapter:made");
     }
 
     /// P7b review round 2: a bodiless note's text, typed before its node named the body,

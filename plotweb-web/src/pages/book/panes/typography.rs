@@ -201,7 +201,13 @@ fn font_picker(
                         {font_option(__scope, f.family.clone(), f.category.clone(), apply)}
                     }
                     if fonts::font_catalog().get().is_empty() {
-                        div { class: "font-loading", {"Loading fonts..."} }
+                        div { class: "font-loading",
+                            {|| if fonts::catalog_failed() {
+                                "The list of fonts could not be fetched. Check your connection and open the project again."
+                            } else {
+                                "Loading fonts..."
+                            }}
+                        }
                     } else if filtered_fonts(category, &query.get()).is_empty() {
                         div { class: "font-empty", {"No fonts found"} }
                     }

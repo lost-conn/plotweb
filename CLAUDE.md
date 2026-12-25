@@ -195,6 +195,36 @@ schema stays 1, `PushRefusal::LinkDefaults`, no edit of the project, carried by 
 by *Duplicate as draft*). Only the create sheet reads them (`BinderView.link_defaults`): the request names the
 figures, the server never looks, and a link already made never changes.
 
+**The app itself, offline (web)** — `plotweb-web/sw.js` keeps the app on the device, so that after one
+visit it opens with no server. A *build* is one `index.html` and every file it names: Trunk writes the
+hashed names and digests into it, so **`index.html` is the list of files** and there is no build step to
+keep in step (`e2e/tests/app-shell.spec.ts` compares it with the real `dist/`: a new file the app needs at
+start must be named in `index.html`, or it is not there offline). Each build has a cache of its own
+(`plotweb-build-<hash>`), its page put there last, once every file is stored and matches its digest; one
+write to `plotweb-meta` then makes it the current one. The server is asked first at every page load, so a
+deploy is seen at the next one; a build with a file missing, or a page that is not PlotWeb's, is never
+shown while an older whole one is here, and replaces nothing. Builds are dropped once no open tab was
+loaded from them (each tab tells the worker its build, `index.html`'s last script). Under 60 MB of room
+nothing is stored. `/api/` is never looked at, so nothing private is ever in these caches. The desktop
+app needs none of this. **Nothing of the author's is in it**: that is the device's store, below.
+
+**A project's texts are fetched soon after it opens** (`sync.rs`, the sweep: 3 s after opening, when the
+server confirms who is signed in, then every minute; 4 bodies at a time), so chapters and notes never
+opened here can be read and written offline. For this `/sync/heads` of a project-backed book lists the
+bodies the server wrote itself and nobody has claimed yet (an import), and fetching one claims it for
+that device's history in the same step (`sync::claim_as_is`). Any new way of storing a body that is not
+open must call `local_store::ready_for_bodies` first: a new device's one-time clean-up would otherwise run
+at the first body opened and delete it. What a closed body holds unsent goes with every sweep whether the server lists it or not, after the
+project that names it (`deliver_with_structure`). Before all that, or in a project never opened on this device,
+a text not here is said to be so. While the server has not said who is signed in, `api::get` answers a
+project's request at once as unreachable, so the device's copy opens without waiting; signed in, a text
+the server is silent about for 4 s opens from the device (`api::get_text`), a project after 5 s. Find
+reads what the device stores as its panel opens (`local_book::texts_from_device`) and lists a chapter
+whose text is not here as not searched. **What only the server has must say so when it cannot be
+reached**, never look empty: History (`HistoryLists::failed`), beta links (`beta_links_unknown`), the font
+list, a picture not added. Offline there is no new project, picture, import, export, preview, version
+history, reader link, *Duplicate as draft*, project settings (title, description, cover) or token.
+
 **The account's book list (`user:{id}`)** — `plotweb-web/src/local_user.rs`, an Automerge cache of the dashboard's cards (title, cover, `updated_at`), synced at `/api/sync/user`. A device with none takes the server's document (`sync::fetch_user_index`) and builds one from `GET /api/books` only when there is none to take, it cannot be fetched, or the list does not sync there. Every entry is written from a server reply, so a copy the server's replaces is kept as a rescued copy (banner) only if it says something the server does not (`holds_own_work`: a book neither the server's document nor its list names, a title or cover changed here, an unknown field; never `updated_at`), and the false copies older builds kept are dropped by the same rule when the dashboard opens. An entry `GET /api/books` does not list is asked about (`POST /api/books/missing`) and its card hidden only if the server looked and has no such book **and** this device holds no unsent work for it; offline, an error or an older server shows it. The entry itself is never removed. Books cannot be made offline today; if that changes, their entries must carry the reserved field `unpushed` until the server has the book.
 
 **What "Saved" means** — the footer of a scene or note says "Saved" only while the server takes the body: a body holding unsent edits whose last exchange failed or was refused (offline, a server that cannot store it) reads "Saved on this device" (`sync::publish_bodies_kept` → `AppStore::bodies_kept`, per pane by the document bound to it), as a held or never-synced book does, and "Saved" again once an exchange goes through. Merely unsent, for the second or two an edit takes to go, is not said. A request with no answer, a document's or any other, counts as failed (`api::fetch_patiently`: on web aborted after 60 s of silence, longer for a long body and twice as long after each time it was given up on, up to eight times; on desktop rinch's client ends it after 60 s in which nothing moved, `rinch-http`'s `Limits`), so a hang is said, backed off and tried again. **A change given up on may have been made all the same**: nothing asks for it again by itself unless asking twice does no harm, and a message that would say it was not done goes through `ApiError::after`, which says it may have been. An answer nothing can be worked out from is a failure like any other; only a body closed meanwhile ends an exchange quietly. Text typed into a body the engine dropped (403, 404, another document under its name: `sync::DROPPED`) is counted unsent and said to be on this device until the body is registered again. A second 409 straight after taking the server's copy is a failure too (`sync::rerun`, `forget_taken_copy`), never another turn at once. The word count follows the text whatever put it there (`pages/book/recount.rs`), not the server's count. A closed one's is the server's, except that a body with unsent text is counted from this device's copy, once, as the project opens (`local_book::count_unsent_bodies`).
@@ -507,7 +537,7 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   existing) all go through the project or skip `book:` with a log line.
 - **Sync**: doc type `project` (Automerge, same §D8 guard), membership = `project:{id}` plus
   every `nodes[].body` (`chapter:`/`note:`/`node:` ids, live or trashed; kind from the project).
-  `/sync/heads` lists `project:{id}` and live bodies, never `book:`. `book:{id}` answers
+  `/sync/heads` lists `project:{id}` and live bodies (unclaimed ones too), never `book:`. `book:{id}` answers
   **410** `{"error":"moved_to_project","project":"project:{id}"}` to a schema ≥ 2 client.
   While rolled back, `project:{id}` answers 404 (P3 client: rollback notice, local project and
   unsent work kept; they merge again after the re-flag's catch-up, same document).

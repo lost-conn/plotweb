@@ -1222,7 +1222,7 @@ fn insert_image_via_picker(handle: EditorHandle, book_id: &str, on_edit: impl Fn
                     }
                 }
                 Err(e) => {
-                    web_sys::console::error_1(&format!("Image upload failed: {}", e.message).into());
+                    crate::local_book::notice(e.after("The picture was not added."));
                 }
             }
         });

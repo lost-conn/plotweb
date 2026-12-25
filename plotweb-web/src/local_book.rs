@@ -3402,10 +3402,61 @@ fn replace_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
 
 fn merge_sections(rest: &mut Vec<Chapter>, sections: Vec<Chapter>) {
     for section in sections {
-        if !rest.iter().any(|c| c.id == section.id) {
-            rest.push(section);
+        match rest.iter_mut().find(|c| c.id == section.id) {
+            // Known from this device alone so far ([`texts_from_device`]): it has no dates.
+            Some(row) if row.created_at.is_empty() => *row = section,
+            Some(_) => {}
+            None => rest.push(section),
         }
     }
+}
+
+/// Take the text of every section from what this device stores of it, then call `done`: for
+/// Find, which reads all of them. The page's own rows hold what the server had when the
+/// project was opened: not what was written or came in since, and nothing at all of a
+/// project opened without the server. A text stored nowhere here keeps the row it has
+/// ([`text_unknown`]).
+pub(crate) fn texts_from_device(book_id: &str, store: AppStore, done: impl FnOnce() + 'static) {
+    let (book_id, page) = (book_id.to_string(), crate::open_page::current());
+    let wanted: Vec<(Chapter, String)> = rinch_core::untracked(|| store.chapters.get())
+        .into_iter()
+        .filter_map(|c| named_body(&book_id, &c.id).map(|doc| (c, doc)))
+        .collect();
+    spawn(async move {
+        let mut found = Vec::new();
+        for (row, doc) in wanted {
+            // One in an editor is read there.
+            if crate::local_store::body_is_bound(&doc) {
+                continue;
+            }
+            match crate::local_store::stored_body_content(&doc).await {
+                Ok(Some(text)) if text != row.content => found.push(Chapter { content: text, ..row }),
+                Ok(_) => {}
+                Err(e) => log::warn!("local-first project: could not read {doc} to search it: {e}"),
+            }
+            if !crate::open_page::is_current(page) {
+                return;
+            }
+        }
+        if !found.is_empty() {
+            rest_chapters(&book_id, |rest| {
+                for row in found {
+                    match rest.iter_mut().find(|c| c.id == row.id) {
+                        Some(c) => c.content = row.content,
+                        None => rest.push(row),
+                    }
+                }
+            });
+            project(store);
+        }
+        done();
+    });
+}
+
+/// Whether `chapter`'s row holds no text because none is known here, not because it is
+/// empty: it comes from the project's document alone, which names a text for it.
+pub(crate) fn text_unknown(book_id: &str, chapter: &Chapter) -> bool {
+    chapter.content.is_empty() && chapter.created_at.is_empty() && named_body(book_id, &chapter.id).is_some()
 }
 
 thread_local! {
@@ -3955,6 +4006,11 @@ mod tests {
         merge_sections(&mut rest, vec![with("c1", "server"), with("s1", "scene")]);
         assert_eq!(rest[0].content, "typed");
         assert_eq!(rest.len(), 2);
+        // One known from this device alone has no dates, nor any text but what Find read: the
+        // server's row takes its place.
+        let mut rest = vec![Chapter { created_at: String::new(), ..with("c1", "") }];
+        merge_sections(&mut rest, vec![with("c1", "server")]);
+        assert_eq!((rest.len(), rest[0].content.as_str(), rest[0].created_at.is_empty()), (1, "server", false));
     }
 
     fn chapter(id: &str, title: &str, order: i64) -> Chapter {

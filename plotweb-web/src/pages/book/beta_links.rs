@@ -403,7 +403,13 @@ pub(super) fn render_list(
                 div { class: "beta-links-error", role: "alert", {move || error().unwrap_or_default()} }
             }
             if shown.get().is_empty() {
-                div { class: "beta-links-none", "No beta reader links yet." }
+                div { class: "beta-links-none",
+                    {move || if state.beta_links_unknown.get() {
+                        "Beta reader links and feedback are kept on the server, and could not be fetched."
+                    } else {
+                        "No beta reader links yet."
+                    }}
+                }
             }
             div { class: "beta-link-list",
                 for id in shown.get() {

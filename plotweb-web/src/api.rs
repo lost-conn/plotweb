@@ -235,7 +235,19 @@ fn parse<T: DeserializeOwned>(asked: &Asked, result: Result<Response, HttpError>
 // call; who calls again for a change must be sure it may be made twice.
 
 /// `GET url`, deserializing the JSON body into `T`.
+///
+/// A project's, while the server has not said who is signed in ([`crate::session`]), fails
+/// as when nothing answers, and at once: this device's copy is shown for it, which must not
+/// wait for a connection that hangs.
 pub fn get<T: DeserializeOwned + 'static>(url: &str, on_done: impl ApiCallback<T>) {
+    if book_of(url).is_some() && crate::session::unconfirmed() {
+        rinch_core::reactive::unowned(|| {
+            rinch_core::set_timeout(0, move || {
+                on_done(Err(ApiError { status: 0, message: NOT_REACHED.to_string() }))
+            })
+        });
+        return;
+    }
     let req = ours(Request::get(&full_url(url))).header("Content-Type", "application/json");
     let asked = Asked { url: url.to_string(), change: false };
     fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
@@ -290,6 +302,41 @@ pub fn put<B: Serialize, T: DeserializeOwned + 'static>(
         .body_str(&json);
     let asked = Asked { url: url.to_string(), change: true };
     fetch_patiently(req, move |res| on_done(parse::<T>(&asked, res)));
+}
+
+/// How long a text this device holds is waited for from the server.
+const TEXT_PATIENCE_MS: u32 = 4_000;
+
+/// [`get`] for the text of body `doc`: if the server is silent for a few seconds and this
+/// device stores that body, it fails as when nothing answers, so that the stored text is
+/// opened. What the server has comes by sync. `None`: only the server can have it.
+pub fn get_text<T: DeserializeOwned + 'static>(url: &str, doc: Option<String>, on_done: impl ApiCallback<T>) {
+    let Some(doc) = doc else { return get(url, on_done) };
+    let once = std::rc::Rc::new(std::cell::RefCell::new(Some(on_done)));
+    let answered = once.clone();
+    get(url, move |result| {
+        let done = answered.borrow_mut().take();
+        if let Some(done) = done {
+            done(result);
+        }
+    });
+    rinch_core::reactive::unowned(|| {
+        rinch_core::set_timeout(TEXT_PATIENCE_MS, move || {
+            if once.borrow().is_none() {
+                return;
+            }
+            crate::local_store::spawn(async move {
+                if !matches!(crate::local_store::stored_body_content(&doc).await, Ok(Some(_))) {
+                    return;
+                }
+                let done = once.borrow_mut().take();
+                if let Some(done) = done {
+                    log::info!("{doc}: no answer yet; opening this device's copy");
+                    done(Err(ApiError { status: 0, message: NOT_REACHED.to_string() }));
+                }
+            });
+        })
+    });
 }
 
 // ── Custom dictionary ────────────────────────────────────────────────────────
@@ -958,9 +1005,9 @@ mod web_files {
         let window = web_sys::window().unwrap();
         let resp_value = JsFuture::from(window.fetch_with_request(&request))
             .await
-            .map_err(|e| ApiError {
-                status: 0,
-                message: format!("{:?}", e),
+            .map_err(|e| {
+                log::info!("{url}: {e:?}");
+                ApiError { status: 0, message: super::NOT_REACHED.to_string() }
             })?;
         let resp: Response = resp_value.dyn_into().map_err(|_| ApiError {
             status: 0,

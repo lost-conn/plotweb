@@ -43,14 +43,17 @@ async function restore(page: Page) {
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
 }
 
-/** An account with a project "Salt": "One", opened here (so stored), and "Two", never. */
+/** An account with a project "Salt": "One", opened here (so stored), and "Two", not on this device. */
 async function salt(page: Page) {
   const user = await registerNewUser(page, uniqueUser("off"));
   const id = await createBook(page, "Salt");
-  const [one] = await importChapters(page, id, [
+  const [one, two] = await importChapters(page, id, [
     { title: "One", paragraphs: ["Salt is what the sea leaves."] },
     { title: "Two", paragraphs: ["Nobody opened this here."] },
   ]);
+  // A project's texts are fetched a few seconds after it opens. This one had no time to come
+  // (`offline-work.spec.ts` has one that did); `restore` lets it.
+  await page.route(new RegExp(`/sync/chapter:${two}$`), (route) => route.abort());
   const synced = page.waitForResponse(
     (r) => r.url().endsWith(`/sync/chapter:${one}`) && r.request().method() === "POST" && r.ok(),
   );

@@ -92,6 +92,19 @@ enum BookPane {
     Empty,
 }
 
+/// How long the server is waited for before the project opens from this device.
+const DEVICE_COPY_MS: u32 = 5_000;
+
+/// Open the project from what this device stores of it, if it can be.
+fn open_from_device(state: BookState, store: AppStore) {
+    crate::local_book::open_stored(&state.bid_signal.get(), store, move |book| {
+        if state.live() {
+            state.load_failed.set(false);
+            state.font_settings.set(book.font_settings.clone().unwrap_or_default());
+        }
+    });
+}
+
 /// Fetch the book, its chapters, notes and feedback, and open its structure document. If
 /// the server does not send the book or its chapters the page says so (`load_failed`), and
 /// all of it is asked for again, unless the answer was one that will not change. Meanwhile
@@ -180,12 +193,7 @@ fn load_book(state: BookState, store: AppStore, tries: u32) {
                     state.load_refused.set(!crate::open_page::may_pass(status));
                     if crate::open_page::may_pass(status) {
                         // Not open in this session: from what this device stores, if it can.
-                        crate::local_book::open_stored(&bid, store, move |book| {
-                            if state.live() {
-                                state.load_failed.set(false);
-                                font_settings.set(book.font_settings.clone().unwrap_or_default());
-                            }
-                        });
+                        open_from_device(state, store);
                         crate::open_page::retry(state.page, tries, move || load_book(state, store, tries + 1));
                     }
                 }
@@ -279,6 +287,7 @@ fn load_feedback(state: BookState, bid: String) {
         if !state.live() {
             return;
         }
+        state.beta_links_unknown.set(links_result.is_err());
         if let Ok(links) = links_result {
             beta_links.set(links);
         }
@@ -545,6 +554,12 @@ pub fn book_page(book_id: String) -> NodeHandle {
     }));
 
     load_book(state, store, 0);
+    // The server may take its time, or hang: this device's copy opens meanwhile, if it has one.
+    rinch_core::reactive::unowned(|| rinch_core::set_timeout(DEVICE_COPY_MS, move || {
+        if state.live() && store.current_book.get().is_none() {
+            open_from_device(state, store);
+        }
+    }));
 
     // Connect WebSocket for real-time feedback
     {
@@ -876,7 +891,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if title.trim().is_empty() {
             return;
         }
-        show_book_settings_modal.set(false);
+        state.book_settings_error.set(None);
         let bid = bid_signal.get();
         let desc = edit_book_desc.get();
         let cover = edit_book_cover.get();
@@ -893,6 +908,13 @@ pub fn book_page(book_id: String) -> NodeHandle {
             &format!("/api/books/{}", bid),
             &req,
             move |result| {
+                // The sheet stays open, with what was typed, until the server has it.
+                if state.live() {
+                    match &result {
+                        Ok(_) => show_book_settings_modal.set(false),
+                        Err(e) => state.book_settings_error.set(Some(e.after("The settings were not saved."))),
+                    }
+                }
                 if result.is_ok() {
                     // Dual-write: update the dashboard's cached title/cover for this
                     // book in the local `user:` doc (updated_at preserved — the PUT
@@ -1107,6 +1129,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                                 edit_book_title.set(b.title.clone());
                                 edit_book_desc.set(b.description.clone());
                                 edit_book_cover.set(b.cover_image.clone());
+                                state.book_settings_error.set(None);
                                 show_book_settings_modal.set(true);
                             }
                         },

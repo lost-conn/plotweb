@@ -183,8 +183,10 @@ fn fetch_chapter(
     // Nor may anything be typed: it would go to the node still in the editor, or (the
     // page's first) to none, and be replaced by what is fetched.
     crate::local_store::hold_for_text(pane.id, &pane.handle.get());
-    api::get::<Chapter>(
+    let stored = crate::local_book::named_body(&bid, &new_cid);
+    api::get_text::<Chapter>(
         &format!("/api/books/{}/chapters/{}", bid, new_cid),
+        stored,
         move |result| {
         if !state.live() {
             return;

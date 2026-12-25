@@ -328,8 +328,13 @@ where
                                 let Some(file) = files.get(0) else { return; };
                                 let bid = bid.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
-                                    if let Ok(resp) = crate::api::upload_image(&bid, &file).await {
-                                        edit_book_cover.set(Some(resp.url));
+                                    let result = crate::api::upload_image(&bid, &file).await;
+                                    if !state.live() {
+                                        return;
+                                    }
+                                    match result {
+                                        Ok(resp) => edit_book_cover.set(Some(resp.url)),
+                                        Err(e) => state.book_settings_error.set(Some(e.after("The cover was not uploaded."))),
                                     }
                                 });
                                 input.remove();
@@ -341,6 +346,9 @@ where
                         }
                     },
                     {move || if edit_book_cover.get().is_some() { "Change Cover" } else { "Upload Cover" }}
+                }
+                if let Some(why) = state.book_settings_error.get() {
+                    div { class: "restore-error", id: "book-settings-error", role: "alert", {why} }
                 }
                 Space { h: "lg" }
                 Group {

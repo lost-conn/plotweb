@@ -1669,6 +1669,13 @@ async fn body_docs_swept(backend: &Rc<dyn Store>) -> StorageResult<()> {
     Ok(())
 }
 
+/// Before a body is fetched that nobody has opened: run the one-time sweep first. On a device
+/// that has never opened a body it would otherwise run at the first one opened, and delete
+/// all that was fetched until then.
+pub(crate) async fn ready_for_bodies() -> StorageResult<()> {
+    body_docs_swept(&backend().await?).await
+}
+
 // ── Public entry point wired from book.rs ────────────────────────────────────
 
 /// Whether this device knows which body document each of `book_id`'s nodes names: its

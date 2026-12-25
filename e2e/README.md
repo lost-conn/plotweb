@@ -30,6 +30,11 @@ E2E_REUSE_SERVER=1 npx playwright test
 
 - **auth.spec.ts** — login redirect when unauthenticated; register → logout →
   log back in; wrong password; unknown user.
+- **app-shell.spec.ts** — the service worker (`plotweb-web/sw.js`) against small builds served by
+  `site.ts`: a deploy, one that is broken or half there, a foreign page, a tab open over a deploy, no
+  room, moving over from the worker before (`fixtures/sw-v1.js`), and the real build's file list.
+- **offline-work.spec.ts** — the real app from its own host, taken away altogether: a day's work,
+  another device's meanwhile, and what is said of the things that need the server.
 - **books-chapters.spec.ts** — create a book; add a chapter, write content, and
   confirm it survives a full reload; **the lost-edits regression** (leaving the
   editor within the autosave debounce must still save); cross-user book access

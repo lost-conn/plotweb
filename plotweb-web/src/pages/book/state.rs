@@ -337,6 +337,8 @@ pub(super) struct BookState {
     /// Why the pause, resume or delete of a link (its id) did not happen: said wherever
     /// that link is listed.
     pub beta_list_error: Signal<Option<(String, String)>>,
+    /// The links could not be fetched, so none listed does not mean that there are none.
+    pub beta_links_unknown: Signal<bool>,
     /// The link last copied (its id) and whether it got to the clipboard: said wherever
     /// that link is listed. `beta_copies` counts the presses, so only the last one's
     /// "Copied" is taken down.
@@ -505,6 +507,8 @@ pub(super) struct BookState {
 
     // ── Book settings modal ──────────────────────────────────────
     pub show_book_settings_modal: Signal<bool>,
+    /// Why the open project settings were not saved, or their cover not taken.
+    pub book_settings_error: Signal<Option<String>>,
     pub edit_book_title: Signal<String>,
     pub edit_book_desc: Signal<String>,
     pub edit_book_cover: Signal<Option<String>>,
@@ -722,6 +726,7 @@ impl BookState {
             edit_link: LinkForm::new(),
             beta_link_error: Signal::new(None),
             beta_list_error: Signal::new(None),
+            beta_links_unknown: Signal::new(false),
             beta_copy: Signal::new(None),
             beta_copies: Signal::new(0),
 
@@ -812,6 +817,7 @@ impl BookState {
             ms_half: Signal::new(Default::default()),
 
             show_book_settings_modal: Signal::new(false),
+            book_settings_error: Signal::new(None),
             edit_book_title: Signal::new(String::new()),
             edit_book_desc: Signal::new(String::new()),
             edit_book_cover: Signal::new(None),

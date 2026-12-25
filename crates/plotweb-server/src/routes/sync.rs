@@ -213,11 +213,22 @@ pub async fn get_canonical_doc(
 
     let crdt_dir = state.crdt_dir.clone();
     let doc_id_owned = doc_id.clone();
+    // A project's body as it is becomes this device's too, so it is claimed in the same step
+    // (as a sync round that only pulls does), under the lock an adoption takes.
+    let claims = sync::is_body_doc(&doc_id) && state.is_project_book(&book_id);
+    let _lock = match claims {
+        true => Some(state.doc_locks.for_doc(&doc_id).lock_owned().await),
+        false => None,
+    };
     let result =
         tokio::task::spawn_blocking(move || {
             // A body that cannot be read is never handed out as if it were a document.
             if sync::is_body_doc(&doc_id_owned) {
-                return Ok(sync::canonical_body(&crdt_dir, &doc_id_owned)?.map(|(bytes, _)| bytes));
+                let body = sync::canonical_body(&crdt_dir, &doc_id_owned)?;
+                if claims && body.is_some() {
+                    sync::claim_as_is(&crdt_dir, &doc_id_owned)?;
+                }
+                return Ok(body.map(|(bytes, _)| bytes));
             }
             sync::canonical_snapshot(&crdt_dir, &doc_id_owned)
         })
@@ -344,7 +355,9 @@ pub async fn get_book_heads(
         let book = book_id.clone();
         return match tokio::task::spawn_blocking(move || {
             let mine = only_this_books(&crdt_dir, &book, project_docs);
-            sync::canonical_heads(&crdt_dir, &mine)
+            // Every live body, so that all of a project can be on a device before it is
+            // opened there: what the server wrote itself as well.
+            sync::canonical_heads(&crdt_dir, &mine, true)
         })
         .await
         {
@@ -376,7 +389,7 @@ pub async fn get_book_heads(
     let book = book_id.clone();
     let result = tokio::task::spawn_blocking(move || {
         let mine = only_this_books(&crdt_dir, &book, doc_ids);
-        sync::canonical_heads(&crdt_dir, &mine)
+        sync::canonical_heads(&crdt_dir, &mine, false)
     })
     .await;
 
