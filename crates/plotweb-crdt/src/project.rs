@@ -403,6 +403,25 @@ impl Project {
             .unwrap_or_default()
     }
 
+    /// Every id the `nodes` map holds, the node made first in front: by the operation that
+    /// made it, which is the same on every replica and which nothing changes later. Two
+    /// made at once stand by actor.
+    pub fn oldest_first(&self) -> Vec<String> {
+        let Some(nodes) = get_obj(&self.doc, &ROOT, "nodes") else {
+            return Vec::new();
+        };
+        let mut made: Vec<(u64, Vec<u8>, String)> = self
+            .doc
+            .keys(&nodes)
+            .filter_map(|key| match get_obj(&self.doc, &nodes, &key)? {
+                ObjId::Id(counter, actor, _) => Some((counter, actor.to_bytes().to_vec(), key)),
+                ObjId::Root => None,
+            })
+            .collect();
+        made.sort();
+        made.into_iter().map(|(_, _, key)| key).collect()
+    }
+
     /// The highest stamp counter anywhere in the document: every conflicting value, and
     /// the counter of a value whose other parts are unreadable. Counters past
     /// [`tree::MAX_COUNTER`] are not counted (they are unreadable).
