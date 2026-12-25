@@ -56,8 +56,7 @@ A chip does two things, and they are kept apart so a click is never ambiguous:
 
 An empty field shows as a dim chip with a plus (*+ POV*, *+ When*, *+ Status*), so an empty
 card is one quiet line, not a form. *+ With* adds a cast member; it stays at the end of the
-row. While the author types in the prose the card fades with the rest of the chrome (the
-existing `is-writing` class), as the toolbar does.
+row. (It used to fade while the author typed; since 2026-12-25 nothing does.)
 
 The existing **"Notes here"** row (notes whose `@` names this chapter,
 `editor.rs:572`) stays where it is, under the card: it is a different edge (a note saying

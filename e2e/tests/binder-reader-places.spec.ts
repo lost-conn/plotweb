@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createBetaLink } from "./helpers";
-import { chrome, menu, moveTo, row, typeTitle } from "./binder-helpers";
+import { menu, moveTo, row, typeTitle } from "./binder-helpers";
 import { BOOK, asReader, comment, contents, novel, openContents, openPage, passage, select } from "./reader-helpers";
 
 /**
@@ -264,7 +264,6 @@ test("a closed reader leaves nothing behind that selecting text can trip over", 
   await page.locator(".shelf .bk", { hasText: BOOK }).first().click();
   await page.locator("#binder .brow", { hasText: "Dusk" }).click({ timeout: 30_000 });
   await page.locator("#editor-main [data-pm-editor]").getByText("The dusk boat").dblclick();
-  await chrome(page);
   await row(page, "Dusk").hover();
   await row(page, "Dusk").locator(".bprev").click();
   await openPage(page, "One");

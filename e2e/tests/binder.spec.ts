@@ -2,8 +2,7 @@ import { test, expect, Browser, Page } from "@playwright/test";
 import { login, typeInEditor } from "./helpers";
 import {
   binderBook,
-  chrome,
-  dismissToast,
+    dismissToast,
   drag,
   menu,
   moveTo,
@@ -330,7 +329,6 @@ test("an included note takes a role and opens as prose; Undo takes a given role 
   await expect(page.locator(".structure-notice")).toBeHidden();
 
   // A note dragged in takes a role; Undo moves it back and takes the role off with it.
-  await chrome(page);
   await addNote(page, "Idea");
   await drag(page, "Idea", { title: "Two", frac: 0.5 });
   await expect(toast(page)).toContainText("It takes the role Scene from the level stack.");
@@ -450,7 +448,6 @@ test("a scene or note just renamed opens under its new title, and no save puts t
   await expect(page.locator("#editor-main")).toContainText("first chapter");
   await expect(title).toHaveValue("Landfall");
   await typeInEditor(page, "More. ");
-  await chrome(page);
 
   // A note's save writes its title with its text.
   await row(page, "The crew").locator(".brow").click();

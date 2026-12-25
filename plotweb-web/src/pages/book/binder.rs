@@ -1020,7 +1020,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     rsx! {
         div {
             // Above a phone's switcher, never over it (P10f).
-            class: {move || match (state.split, super::stage::switcher_shown(state, store, super::stage::Switcher::Stops)) {
+            class: {move || match (state.split, super::stage::switcher_shown(state, super::stage::Switcher::Stops)) {
                 (false, false) => "binder-toast",
                 (false, true) => "binder-toast above-stops",
                 // The page's own, over the panes: with split panes on it is not in the binder.

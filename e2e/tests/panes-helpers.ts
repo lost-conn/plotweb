@@ -1,6 +1,6 @@
 import { expect, Locator, Page } from "@playwright/test";
 import { createNote, importChapters, registerNewUser } from "./helpers";
-import { chrome, row } from "./binder-helpers";
+import { row } from "./binder-helpers";
 
 /** Shared by the split-pane specs (phase P, P10c; `docs/phase-p10-panes.md` §3, §4, §19). */
 
@@ -50,7 +50,6 @@ export async function focused(page: Page, n: number) {
 
 /** Bring the binder up if it is a sheet that is down. */
 export async function binderUp(page: Page) {
-  await chrome(page);
   const bar = page.locator(".book-sidebar");
   const phone = (page.viewportSize()?.width ?? 1280) <= 768;
   const classes = (await bar.getAttribute("class")) ?? "";
@@ -100,13 +99,11 @@ export async function ready(page: Page, n: number) {
 
 /** Pick `item` in pane `n`'s ⋯ menu. */
 export async function paneMenu(page: Page, n: number, item: string) {
-  await chrome(page);
   await pane(page, n).locator(".ps-more").click();
   await pane(page, n).locator(".pane-menu-item", { hasText: new RegExp(`^${item}$`) }).click();
 }
 
 export async function closePane(page: Page, n: number) {
-  await chrome(page);
   await pane(page, n).locator(".ps-close").click();
 }
 
@@ -145,7 +142,6 @@ export async function panesProject(page: Page, name: string, opts: { width?: num
 
 /** Give the scene in pane `n` this POV (or setting), through its card. */
 export async function setPov(page: Page, n: number, note: string, field: "pov" | "setting" = "pov") {
-  await chrome(page);
   const chip = pane(page, n).locator(`.scene-card .sc-full .sc-chip[data-field=${field}]`);
   await chip.locator(".sc-add").click();
   const picker = pane(page, n).locator(".sc-picker");
@@ -157,7 +153,6 @@ export async function setPov(page: Page, n: number, note: string, field: "pov" |
 
 /** Date the scene in pane `n` through its card. */
 export async function setWhen(page: Page, n: number, when: string) {
-  await chrome(page);
   const chip = pane(page, n).locator(".scene-card .sc-full .sc-chip[data-field=when]");
   await chip.locator(".sc-add").click();
   const input = pane(page, n).locator(".sc-picker .sc-when input");
@@ -194,7 +189,6 @@ export async function serverText(page: Page, bookId: string, kind: "chapters" | 
 /** The Layout tool (P10e): in the tools strip under the binder, or in the rail where the
  * binder is a sheet. */
 export async function layoutTool(page: Page): Promise<Locator> {
-  await chrome(page);
   const strip = page.locator("#tool-layout");
   return (await strip.isVisible()) ? strip : page.locator('#tools-rail [aria-label="Layout"]');
 }

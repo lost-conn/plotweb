@@ -1,6 +1,6 @@
 import { test, expect, CDPSession, Page } from "@playwright/test";
 import { openChapter } from "./helpers";
-import { binderBook, chrome, row } from "./binder-helpers";
+import { binderBook, row } from "./binder-helpers";
 import {
   binderUp,
   clickRow,
@@ -37,7 +37,6 @@ async function three(page: Page, name: string, width: number) {
   await clickRow(page, "Cliff", "Shift");
   for (const n of [0, 1, 2]) await ready(page, n);
   await page.setViewportSize({ width, height: 800 });
-  await chrome(page);
   return made;
 }
 
@@ -80,7 +79,6 @@ test("stops: a key that brings another pane to the front takes the keyboard ther
   await focused(page, 1);
   await expect(editorOf(page, 0)).toHaveText("Harbour text.");
   // Enter on a stop, by a key too.
-  await chrome(page);
   await stops(page).nth(1).focus();
   await page.keyboard.press("Home");
   await focused(page, 0);
@@ -112,23 +110,19 @@ test("on a touch screen a pane left for another never keeps the keyboard", async
   // A stop tapped.
   await stops(page).nth(0).tap();
   await editorOf(page, 0).locator("[data-pm-editor]").tap();
-  await chrome(page);
   await stops(page).nth(1).tap();
   await stray(1);
   // A tab tapped, a tab closed, a split, a preset.
   await page.setViewportSize({ width: 900, height: 800 });
   await editorOf(page, 1).locator("[data-pm-editor]").tap();
-  await chrome(page);
   await tabs(page).nth(2).tap();
   await stray(2);
   await editorOf(page, 2).locator("[data-pm-editor]").tap();
-  await chrome(page);
   await page.locator("#pane-tabs .pane-tab-x").nth(2).tap();
   await paneCount(page, 2);
   await focused(page, 1);
   await stray(1);
   await editorOf(page, 1).locator("[data-pm-editor]").tap();
-  await chrome(page);
   await pane(page, 1).locator(".ps-split").tap();
   await focused(page, 2);
   await stray(2);
@@ -185,7 +179,8 @@ test("a long press on another stop closes it and goes back to the pane in front"
   await page.keyboard.type(" Still here.");
   await expect(editorOf(page, 0)).toHaveText("Harbour text. Still here.");
   // The stop in front, held: its neighbour takes its place, as ever.
-  await chrome(page);
+  // The stops are away while the author writes.
+  await page.keyboard.press("Escape");
   await hold(page, 0, 800);
   await paneCount(page, 1);
   await expect(editorOf(page, 0)).not.toContainText("Harbour");
@@ -198,7 +193,6 @@ test("a long press among more stops than fit; the other buttons are no long pres
   for (const title of ["Cliff", "Ford", "Ines", "Tomas"]) await clickRow(page, title, "Alt");
   await paneCount(page, 5);
   await page.setViewportSize({ width: 390, height: 800 });
-  await chrome(page);
   await stops(page).nth(1).click();
   await focused(page, 1);
   const before = await front(page).textContent();
@@ -220,14 +214,12 @@ test("closing a tab behind the one being written in leaves the keyboard there", 
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" one");
   await expect(editorOf(page, 0)).toContainText("one");
-  await chrome(page);
   await page.locator("#pane-tabs .pane-tab-x").nth(2).click();
   await expect(tabs(page)).toHaveCount(2);
   await page.waitForTimeout(300);
   await page.keyboard.type(" two");
   await expect(editorOf(page, 0)).toHaveText("Harbour text. one two");
   // From its title field, the title field.
-  await chrome(page);
   const title = pane(page, 0).locator(".editor-title-input input");
   await title.click();
   await page.keyboard.press("End");
@@ -242,7 +234,6 @@ test("a middle click on a tab, its × or a stop pastes nothing into the scene", 
   await tabs(page).nth(0).click();
   await focused(page, 0);
   const select = async () => {
-    await chrome(page);
     await pane(page, 0).locator(".editor-title-input input").click({ clickCount: 3 });
     await editorOf(page, 0).locator("[data-pm-editor]").click();
   };
@@ -282,7 +273,6 @@ for (const width of [390, 900]) {
     await expect(text(1)).toHaveText("Next.");
     await expect(text(0)).toHaveText("Harbour text.かな");
     // And back, the caret is where the word ended.
-    await chrome(page);
     await strip.nth(0).click();
     await focused(page, 0);
     await page.waitForTimeout(300);
@@ -341,7 +331,8 @@ test("a refused long press says why, and the next click on that stop is heard", 
   await shows(page, 1, "Cliff");
   await typeIn(page, 1, " Nowhere else.");
   await page.setViewportSize({ width: 390, height: 800 });
-  await chrome(page);
+  // The stops are away while the author writes.
+  await page.keyboard.press("Escape");
   await stops(page).nth(0).click();
   await focused(page, 0);
   await hold(page, 1, 800);

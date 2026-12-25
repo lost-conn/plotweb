@@ -14,6 +14,7 @@ use plotweb_common::{
 };
 
 use crate::api;
+use crate::chrome_settings::Bar;
 use crate::fonts;
 use crate::local_store::SurfaceId;
 use crate::pages::editor_utils;
@@ -23,7 +24,8 @@ mod beta_links;
 mod link_stop;
 mod binder;
 mod calendar_form;
-mod chrome_zone;
+mod bars;
+mod bars_model;
 mod columns;
 #[cfg(any(target_arch = "wasm32", test))]
 mod columns_motion;
@@ -634,55 +636,21 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     };
 
-    // ── Chrome collapse while typing ─────────────────────────────
-    // Sidebar, editor header/toolbar and feedback rail fade (and on desktop
-    // the sidebar and feedback rail also collapse to zero width — CSS on
-    // `editor_writing`, see EDITOR_CSS / book/css.rs) while the author is
-    // actively typing, and return only on Escape or a pointer move into a
-    // reveal zone (`chrome_zone::in_reveal_zone` — a mousemove over the prose
-    // itself is a no-op, see that module) — no idle timer brings it back on
-    // its own, so the chrome stays out of the way for as long as the author
-    // keeps their eyes on the page. Driven off real edits (`EditorHandle::
-    // on_change`), not DOM `keydown`: `#editor-main` is rinch's own
-    // editor-view, not a `contenteditable`, so there is no native
-    // `input`/`keydown` to hang this on at the DOM level the way the
-    // reference mockup does.
-    let stop_writing = move || {
-        editor_writing.set(false);
-    };
-    // The workspace's node, once drawn: where the text is, for the pointer over it.
-    let workspace_node: Signal<Option<NodeHandle>> = Signal::new(None);
-    // Where the pointer last was, and the window's width then, while the chrome is faded:
-    // where it was reaching when it leaves the window.
-    let pointer_was: Signal<Option<(f64, f64, f64)>> = Signal::new(None);
-    let near_chrome = move |x: f64, y: f64, w: f64| {
-        if store.chrome_fade.get().fades_toolbar() {
-            chrome_zone::in_reveal_zone(x, y, w) || stage::reaching_for_a_strip(state, x, y)
-        } else {
-            // Only the sidebar is away: a reach for the toolbar or a pane's strip is not one.
-            chrome_zone::in_sidebar_zone(x, y, w, state.beside())
-        }
-    };
-    // A pointer moved to `(x, y)` while the author writes. `finger`: a tap's own move, which
-    // comes after the caret is placed.
-    let pointer_moved = move |x: f64, y: f64, w: f64, finger: bool| {
-        pointer_was.set((!finger).then_some((x, y, w)));
-        let near = near_chrome(x, y, w);
-        // Beside another pane the chrome fades in place and moves nothing.
-        let over_text = near
-            && !finger
-            && chrome_zone::chrome_moves_text(w)
-            && !state.beside()
-            && over_the_text(state, workspace_node, x, y);
-        if chrome_zone::is_reaching(x, y, w, near, over_text) {
+    // The collapsed bars (`bars`). What is drawn later is asked about Escape before them.
+    bars::install(__scope, state, store);
+
+    // A phone's row of stops is out of the way while the author writes (`stage::switcher_shown`),
+    // until they look up from the text: a tap or the pointer anywhere else.
+    let stop_writing = move || editor_writing.set_if_changed(false);
+    let pointer_moved = move |x: f64, y: f64| {
+        if editor_writing.get() && !over_the_text(state, x, y) {
             stop_writing();
         }
     };
 
-    // ── Set up Ctrl+S, Escape-to-return, and auto-save (once, on mount) ──
+    // ── Set up Ctrl+S, Escape and auto-save (once, on mount) ──
     if let Some(window) = crate::platform::window() {
-        // Ctrl+S — immediate save of the current chapter. Escape — bring the
-        // collapsed chrome back immediately.
+        // Ctrl+S — immediate save of the current chapter.
         // Both listeners below are `forget()`-ed, so they stay bound to `window`
         // for the life of the tab — including after this page's scope is gone.
         // Every signal they touch is freed at that point and `Signal::get()`
@@ -707,8 +675,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 panes::find::open(state, store, event.shift_key());
             } else if event.key() == "Escape" {
                 // Escape belongs to the find panel while it is open — closing it
-                // clears the highlights, which is the thing the author wants
-                // back first. The chrome-collapse escape still runs underneath.
+                // clears the highlights.
                 if panes::find::is_open(state) {
                     panes::find::close(state);
                 }
@@ -748,7 +715,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         if state.split {
             // A phone's keyboard on the screen (P10f, §6.3): the visual viewport is much
             // shorter than the window. The stops' switcher is put away while it is up, and
-            // the chrome comes back when it goes down (the author has stopped typing).
+            // comes back when it goes down (the author has stopped typing).
             if let Some(viewport) = window.visual_viewport() {
                 let resized = wasm_bindgen::closure::Closure::wrap(Box::new(move |_: web_sys::Event| {
                     bail_if_stale!();
@@ -768,32 +735,6 @@ pub fn book_page(book_id: String) -> NodeHandle {
             }
         }
 
-        // A tap's `mousemove` does not say it was a finger's; the pointer event before it does.
-        let finger_last = std::rc::Rc::new(std::cell::Cell::new(false));
-        let kind = wasm_bindgen::closure::Closure::wrap(Box::new({
-            let finger_last = finger_last.clone();
-            move |event: web_sys::Event| {
-                if let Some(pointer) = event.dyn_ref::<web_sys::PointerEvent>() {
-                    finger_last.set(pointer.pointer_type() == "touch");
-                }
-            }
-        }) as Box<dyn FnMut(_)>);
-        for name in ["pointerdown", "pointermove"] {
-            window.add_event_listener_with_callback_and_bool(name, kind.as_ref().unchecked_ref(), true).ok();
-        }
-        kind.forget();
-
-        // Pointer move — brings the chrome back, but only when it's a reach for
-        // the chrome itself (see `chrome_zone::in_reveal_zone`): a strip down the
-        // left edge (the sidebar), a band across the top (topbar/toolbar/"Notes
-        // here"), a strip down the right edge (the feedback rail). A move that
-        // stays over the prose — which is most of them, while reading back what
-        // was just typed, or on the way to a line — is a no-op. Only acts
-        // while collapsed (the `editor_writing.get()` check), so a mousemove
-        // while the chrome is already showing is a no-op rather than a signal
-        // write on every pixel of cursor travel. A layout shift from the
-        // collapse itself never fires this — `mousemove` only follows real
-        // pointer motion.
         let mousemove = wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::MouseEvent| {
             bail_if_stale!();
             // A handle drag whose release was never heard (let go outside the window):
@@ -801,24 +742,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             if event.buttons() == 0 {
                 stage::end_resize(state);
             }
-            if !editor_writing.get() {
-                return;
-            }
-            // `inner_width` is read fresh on every move rather than cached: a
-            // window resize/rotate between two moves must not leave the zone
-            // computed against a stale width.
-            let Some(viewport_w) = crate::platform::window()
-                .and_then(|w| w.inner_width().ok())
-                .and_then(|v| v.as_f64())
-            else {
-                return;
-            };
-            pointer_moved(
-                event.client_x() as f64,
-                event.client_y() as f64,
-                viewport_w,
-                finger_last.get(),
-            );
+            pointer_moved(event.client_x() as f64, event.client_y() as f64);
         }) as Box<dyn FnMut(_)>);
         window.add_event_listener_with_callback("mousemove", mousemove.as_ref().unchecked_ref()).ok();
         mousemove.forget();
@@ -866,8 +790,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // ── Native (desktop) key shortcuts ──────────────────────────
     // The block above is browser-only (`platform::window()` is `None` and
     // `Closure::wrap` aborts off-wasm), which left the desktop app with no
-    // Escape-to-reveal, Ctrl+S or Ctrl+F at all — and, with the chrome faded,
-    // no way back to the dashboard. `on_app_key` is rinch's own window-level key
+    // Escape, Ctrl+S or Ctrl+F at all. `on_app_key` is rinch's own window-level key
     // listener: it hears every press nothing focused has consumed, and is
     // released with this page's scope. Web keeps its `window` listener above
     // (it also handles Enter-in-find via the DOM), so this is native-only.
@@ -906,7 +829,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         }
     });
 
-    // Auto-save on edit, and the chrome fade: each pane's editor's change hook
+    // Auto-save on edit: each pane's editor's change hook
     // (`surface::install`, above).
 
     // ── Book settings save ──────────────────────────────────────
@@ -988,14 +911,14 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div { class: "book-main-pane",
                 {topbar}
                 // Drawn one at a time (P10f, §6.2): the tabs above the pane in front.
-                if stage::switcher_shown(state, store, stage::Switcher::Tabs) {
+                if stage::switcher_shown(state, stage::Switcher::Tabs) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Tabs)}
                 }
                 {stage::render(__scope, state, store, book_id.clone())}
                 {binder::render_move_to(__scope, state, store)}
                 // On a phone (§6.3): the stops along the bottom, away while the author
                 // writes.
-                if stage::switcher_shown(state, store, stage::Switcher::Stops) {
+                if stage::switcher_shown(state, stage::Switcher::Stops) {
                     {stage::render_switcher(__scope, state, store, stage::Switcher::Stops)}
                 }
             }
@@ -1050,6 +973,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             style { {crate::components::sheet::SHEET_CSS} }
             style { {link_stop::CSS} }
             style { {editor_utils::EDITOR_CSS} }
+            style { {bars::BARS_CSS} }
             style { {css::FIND_CSS} }
             // Editor font styles: the page's chrome follows the focused pane's
             // manuscript, and each pane's editor its own (P10b, §5.2 per pane).
@@ -1073,11 +997,8 @@ pub fn book_page(book_id: String) -> NodeHandle {
             div {
                 class: {move || {
                     let mut c = "book-workspace".to_string();
-                    if editor_writing.get() {
-                        c.push_str(" is-writing");
-                    }
-                    if !store.chrome_fade.get().fades_toolbar() {
-                        c.push_str(" keeps-bars");
+                    if bars::collapsed(state, store, Bar::Sidebar) {
+                        c.push_str(" sidebar-away");
                     }
                     if state.read_only.get() {
                         c.push_str(" is-read-only");
@@ -1085,36 +1006,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     if state.beside() {
                         c.push_str(" has-panes");
                     }
-                    if store.editor_columns.get() {
-                        c.push_str(" keeps-size");
-                    }
                     if stage::sheet(state) {
                         c.push_str(" has-rail");
                     }
                     c
                 }},
-                // Edge-reveal for the faded chrome on desktop (web has its
-                // `window` mousemove listener). The workspace fills the window,
-                // so its move coordinates are viewport coordinates.
+                // On the web by its `window` listener. The workspace fills the window, so its
+                // coordinates are the window's.
                 onmousemove: move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         bail_if_stale!();
-                        if !editor_writing.get() {
-                            return;
-                        }
                         let ctx = rinch_core::events::get_click_context();
-                        pointer_moved(ctx.mouse_x as f64, ctx.mouse_y as f64, ctx.viewport_width as f64, false);
-                    }
-                },
-                // Out of the window from beside its edge: pushed past the text, to the chrome.
-                onmouseleave: move || {
-                    bail_if_stale!();
-                    if editor_writing.get()
-                        && let Some((x, y, w)) = pointer_was.get()
-                        && near_chrome(x, y, w)
-                    {
-                        stop_writing();
+                        pointer_moved(ctx.mouse_x as f64, ctx.mouse_y as f64);
                     }
                 },
                 // ── Backdrop for mobile sidebar ──
@@ -1132,12 +1036,19 @@ pub fn book_page(book_id: String) -> NodeHandle {
                     onclick: move || store.sidebar_open.set(false),
                 }
 
-                // ── Sidebar ──
+                // ── Sidebar ── (collapsed, a handle along the edge: `bars`)
+                {bars::handle(__scope, state, store, bars::SIDEBAR)}
                 div {
+                    data-bar: bars::key(bars::SIDEBAR),
+                    onmouseenter: move || bars::pointer_came(state, store, bars::SIDEBAR),
+                    onmouseleave: move || bars::pointer_left(state, store, bars::SIDEBAR),
+                    onfocusin: move || bars::keyboard_came(state, store, bars::SIDEBAR, false),
+                    onfocusout: move || bars::keyboard_moved(state, store, bars::SIDEBAR),
+                    onkeydown: move |e: &KeyEventData| { bars::key_pressed(state, store, bars::SIDEBAR, e); false },
                     // A bottom sheet on a phone (P7c), one from the left beside several panes
                     // (P10c).
                     class: {move || {
-                        let mut c = "book-sidebar".to_string();
+                        let mut c = bars::class(state, store, bars::SIDEBAR, "book-sidebar");
                         if stage::sheet(state) {
                             c.push_str(" is-sheet");
                         }
@@ -1233,6 +1144,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
                             {tools::tool(__scope, "Theme", TablerIcon::Moon, move || tools::toggle_theme(store))}
                         }
                         {tools::tool(__scope, "All projects", TablerIcon::Home, move || tools::all_projects(state, store))}
+                        // Not a sheet's, which is closed instead (a phone's: CSS).
+                        if !stage::sheet(state) {
+                            {bars::toggle(__scope, state, store, bars::SIDEBAR, "tool sidebar-toggle")}
+                        }
                     }
                 }
 
@@ -1271,7 +1186,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
             {panes::find::render(__scope, state, store)}
         }
     };
-    workspace_node.set(page_node.query_selector(".book-workspace"));
+    state.workspace.set(page_node.query_selector(".book-workspace"));
     if split && let Some(workspace) = page_node.query_selector(".book-workspace") {
         // How much room there is for the columns, the binder included (§6.1).
         let bounds = workspace.bounds_signal();
@@ -1286,9 +1201,10 @@ pub fn book_page(book_id: String) -> NodeHandle {
 }
 
 /// Whether `(x, y)` in the window is over the text of the pane the author writes in.
-fn over_the_text(state: BookState, workspace: Signal<Option<NodeHandle>>, x: f64, y: f64) -> bool {
+fn over_the_text(state: BookState, x: f64, y: f64) -> bool {
     let text = format!(".editor-content[data-surface=\"{}\"] [data-pm-editor]", state.focused().id);
-    workspace
+    state
+        .workspace
         .get()
         .and_then(|w| w.query_selector(&text))
         .and_then(|text| text.bounding_rect())

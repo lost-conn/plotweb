@@ -43,9 +43,8 @@ pub struct AppStore {
     /// Which manuscripts of the open project are not spellchecked (synced with it;
     /// `binder_model::Spelling`).
     pub spelling: Signal<crate::binder_model::Spelling>,
-    /// What fades while the author writes, on this device (see
-    /// [`crate::chrome_settings`]).
-    pub chrome_fade: Signal<crate::chrome_settings::ChromeFade>,
+    /// The bars of the book page collapsed on this device (see [`crate::chrome_settings`]).
+    pub collapsed: Signal<crate::chrome_settings::Collapsed>,
     /// Whether a project's page can show panes side by side on **this device** (phase P,
     /// P10c; see [`crate::panes_settings`]). On by default since P10f; a device that turned
     /// it off keeps it off.
@@ -168,7 +167,7 @@ impl AppStore {
             open_body: Signal::new(std::collections::HashMap::new()),
             user_dictionary: Signal::new(Vec::new()),
             spelling: Signal::new(Default::default()),
-            chrome_fade: Signal::new(Default::default()),
+            collapsed: Signal::new(Default::default()),
             split_panes: Signal::new(true),
             editor_columns: Signal::new(false),
             sync_holds: Signal::new(Vec::new()),

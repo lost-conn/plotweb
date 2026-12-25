@@ -276,9 +276,7 @@ pub(super) const NOTES_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 16px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    flex-shrink: 0;
+    padding: 8px 12px 8px 16px;
 }
 .note-editor-topbar-left {
     display: flex;
@@ -286,15 +284,7 @@ pub(super) const NOTES_CSS: &str = r#"
     gap: 8px;
 }
 /* "Notes here" — the `@` edges pointing at the open chapter, read from the
-   manuscript side. Shrinks to zero height (like the topbar/toolbar in
-   EDITOR_CSS) and fades with the rest of the chrome while typing, so it is
-   reference material between sessions rather than something beside the prose.
-   `overflow: hidden` + a fixed `max-height` (comfortably above a few wrapped
-   rows of chips — the row's *width* never changes during the collapse, so
-   whatever wrap arrangement the chips already settled into at rest is stable
-   through the whole animation, only clipped) give `max-height` something
-   numeric to animate to/from 0; see EDITOR_CSS's "Chrome collapse while
-   typing" note for why `none` doesn't work for this. */
+   manuscript side. */
 .chapter-backlinks {
     display: flex;
     align-items: center;
@@ -302,22 +292,6 @@ pub(super) const NOTES_CSS: &str = r#"
     gap: 6px;
     padding: 4px 20px 8px;
     flex-shrink: 0;
-    overflow: hidden;
-    max-height: 120px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
-}
-.editor-layout.is-writing .chapter-backlinks {
-    opacity: 0;
-    pointer-events: none;
-}
-@media (min-width: 769px) {
-    .editor-layout.is-writing .chapter-backlinks {
-        max-height: 0;
-        padding-top: 0;
-        padding-bottom: 0;
-    }
 }
 .chapter-backlinks-label {
     font-size: 11px;
@@ -1787,41 +1761,6 @@ pub(super) const BOOK_WORKSPACE_CSS: &str = r#"
     padding: var(--pw-space-xl) var(--pw-space-2xl);
 }
 
-/* ── Chrome collapse while typing (editor pane) ────────────────────────
-   `.book-workspace.is-writing` is set for as long as the author is actively
-   typing in the chapter editor (see `editor_writing` in book/mod.rs). On
-   desktop the sidebar now collapses all the way to zero width instead of
-   just dimming in place — width/min-width/border-right animate together
-   with opacity so the prose column visibly slides over to the viewport
-   center as the chrome clears. Scoped to `@media (min-width: 769px)`: the
-   ≤768px sidebar is an off-canvas overlay (see the mobile block below) that
-   this collapse must not touch. `.book-sidebar > div` gets a min-width floor
-   matching the resting sidebar width so its content can't reflow or wrap
-   mid-collapse — `overflow: hidden` on the sidebar itself just clips the
-   now-too-wide children as the box shrinks around them. The editor's own
-   header/toolbar/footer/rail fade the same way; see EDITOR_CSS for those
-   rules (the footer stays visible throughout — word count and save state are
-   exactly what you still want mid-sentence). */
-@media (min-width: 769px) {
-    .book-sidebar {
-        transition: width var(--pw-dur-slow) var(--pw-ease),
-            min-width var(--pw-dur-slow) var(--pw-ease),
-            border-right-width var(--pw-dur-slow) var(--pw-ease),
-            opacity var(--pw-dur-slow) var(--pw-ease);
-    }
-    .book-sidebar > div {
-        min-width: 276px;
-        flex-shrink: 0;
-    }
-    .book-workspace.is-writing .book-sidebar {
-        width: 0;
-        min-width: 0;
-        border-right-width: 0;
-        opacity: 0;
-        pointer-events: none;
-    }
-}
-
 /* ── Typography, calendar and the like: one centred column ── */
 
 .chapters-pane {
@@ -2716,7 +2655,7 @@ pub(super) const BINDER_CSS: &str = r#"
    Not in one that stays read-only: a book without a binder, a node with no text. */
 .book-workspace:not(.is-read-only) .editor-content[data-doc*=":"] [data-pm-editor][data-pm-readonly] [data-pm-placeholder] { display: block; }
 /* Nothing to write with where nothing can be written. */
-.book-workspace.is-read-only .editor-layout .toolbar,
+.book-workspace.is-read-only .toolbar-slot,
 .book-workspace.is-read-only .note-edit-tools { display: none; }
 
 /* The scene card (P8b; mockup `.chips`, `.chip`, `.pill`, `.syn`, `.cards`, `.sc`). */
@@ -2726,9 +2665,7 @@ pub(super) const BINDER_CSS: &str = r#"
 .scene-card {
     width: 100%; max-width: var(--pw-measure); margin: 0 auto;
     padding: 6px 48px 4px; flex-shrink: 0; overflow: hidden; max-height: 400px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
-.editor-layout.is-writing .scene-card { opacity: 0; pointer-events: none; }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .sc-chip-slot, .sc-opt-slot { display: contents; }
 .sc-chip {
@@ -2974,9 +2911,9 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane-view { display: contents; }
 .pane.is-beside.off > .pane-body { opacity: .82; }
 /* Kept, not taken away: the prose does not move when its pane is focused. */
-.pane.is-beside.off .toolbar { visibility: hidden; }
+.pane.is-beside.off .toolbar-slot:not(.is-up) > .bar { visibility: hidden; }
 /* In a column too narrow for it in one row: two, rather than tools out of reach. */
-.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; max-height: 96px; }
+.pane.is-narrow .toolbar { flex-wrap: wrap; overflow: visible; }
 
 /* ── The strip ── */
 .pane-strip {
@@ -3063,7 +3000,8 @@ pub(super) const STAGE_CSS: &str = r#"
 
 /* ── What the strip has already ── */
 .pane.is-beside .editor-topbar-left > :first-child,
-.pane.is-beside .note-editor-topbar,
+.pane.is-beside .note-editor-pane > .header-slot,
+.pane.is-beside .bar-alarm,
 .pane.is-beside .tl-back { display: none; }
 /* Its trash, beside the mark in the strip: the save line stays on screen for what it has to
    say about text that is not saved. */
@@ -3110,10 +3048,11 @@ pub(super) const STAGE_CSS: &str = r#"
 .pane.is-short .ps-btn { width: 22px; height: 22px; }
 .pane.is-short .ps-btn svg { width: 14px; height: 14px; }
 .pane.is-short .pane-menu { top: 26px; }
-.pane.is-short.off .toolbar { display: none; }
+.pane.is-short.off .toolbar-slot { display: none; }
 /* What is left of the editor's chrome, kept to one short line each: the prose needs the room.
    The save line goes while another pane has the focus (the strip's dot still says it). */
-.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; }
+.pane.is-short .editor-topbar { padding-top: 0; padding-bottom: 0; max-height: 32px; overflow: hidden; }
+.pane.is-short .bar-toggle { width: 24px; height: 24px; }
 .pane.is-short .editor-title-input input { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .editor-title-read { font-size: 14px; padding-top: 0; padding-bottom: 0; }
 .pane.is-short .toolbar { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: 34px; }
@@ -3257,19 +3196,6 @@ pub(super) const STAGE_CSS: &str = r#"
     z-index: 199;
 }
 
-/* ── While the author writes (§3.1): the chrome fades in place. Nothing changes size, so
-   no other pane's prose moves ── */
-.pane-strip { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
-.has-panes.is-writing:not(.keeps-bars) .pane-strip,
-.has-panes.is-writing:not(.keeps-bars) .pane.on .toolbar,
-.has-panes.is-writing:not(.keeps-bars) .pane.on .editor-topbar,
-.has-panes.is-writing .tools-rail { opacity: 0; pointer-events: none; }
-/* Not the binder asked for as a sheet: with the toolbar kept it can be opened while writing. */
-.has-panes.is-writing .book-sidebar:not(.is-sheet) { opacity: 0; pointer-events: none; }
-@media (min-width: 769px) {
-    .book-workspace.has-panes.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
-}
-
 /* ── The binder's other rows that a pane shows (§3.4) ── */
 .brow-wrap.beside { background: var(--pw-hairline); }
 
@@ -3340,6 +3266,4 @@ pub(super) const STAGE_CSS: &str = r#"
 }
 .pane-tab-x:hover { background: var(--pw-hairline); color: var(--rinch-color-text); }
 .pane-tab-x svg { width: 14px; height: 14px; }
-.has-panes.is-writing:not(.keeps-bars) .pane-switch.is-tabs { opacity: 0; pointer-events: none; }
-.pane-switch.is-tabs { transition: opacity var(--pw-dur-slow) var(--pw-ease); }
 "#;

@@ -12,7 +12,7 @@ import {
   serverNotes,
   typeInEditor,
 } from "./helpers";
-import { binderBook, chrome, menu, row, showSettings } from "./binder-helpers";
+import { binderBook, menu, row, showSettings } from "./binder-helpers";
 import { secondManuscript } from "./legacy-device";
 import { clickRow, editorOf, onePane, paneCount, splitPanes, typeIn } from "./panes-helpers";
 
@@ -149,14 +149,12 @@ const switchIs = (page: Page, on: boolean) =>
 const paneSquiggles = (page: Page, n: number) => editorOf(page, n).locator("[data-pm-deco].pm-spell-error");
 
 async function openSettingsOf(page: Page, manuscript: string) {
-  await chrome(page);
   await row(page, manuscript).locator(".brow").click();
   await expect(page.locator("#manuscript-view .chapters-pane-header")).toContainText(manuscript);
   await showSettings(page);
 }
 
 async function openRow(page: Page, title: string) {
-  await chrome(page);
   await row(page, title).locator(".brow").click();
   await expect(page.locator(".editor-title-input input")).toHaveValue(title);
 }

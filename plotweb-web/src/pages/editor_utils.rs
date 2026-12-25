@@ -448,14 +448,6 @@ pub const EDITOR_CSS: &str = r#"
     background: var(--pw-hairline);
 }
 
-/* The Typography pane's switch row — the same left-aligned block the font and
-   spacing grids sit in, without the two-column grid they need. */
-.typo-switch-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
 .editor-layout {
     display: flex;
     flex-direction: column;
@@ -466,19 +458,7 @@ pub const EDITOR_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 20px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    background: var(--pw-color-deep);
-    flex-shrink: 0;
-    overflow: hidden;
-    /* `max-height` is a fixed value (not `none`), comfortably above the row's
-       resting content height, purely so it has something numeric to animate
-       from/to — see the "Chrome collapse while typing" block below for why. */
-    max-height: 64px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        border-bottom-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
+    padding: 8px 12px 8px 20px;
 }
 
 .editor-topbar-left {
@@ -497,18 +477,9 @@ pub const EDITOR_CSS: &str = r#"
     flex-direction: row;
     align-items: center;
     gap: 2px;
-    padding: 6px 20px;
-    border-bottom: 1px solid var(--rinch-color-border);
-    background: var(--pw-color-deep);
-    flex-shrink: 0;
+    padding: 6px 12px 6px 20px;
     overflow-x: auto;
     overflow-y: hidden;
-    /* Fixed, not `none` — same reasoning as `.editor-topbar` above. */
-    max-height: 52px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        max-height var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        padding var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-        border-bottom-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
 
 .toolbar-separator {
@@ -730,7 +701,7 @@ pub const EDITOR_CSS: &str = r#"
    the text — the mockup's version is `position: absolute` over the canvas,
    but this editor's content can be taller than the viewport (unlike the
    mockup's static sample), so an overlaid footer would sit on top of prose
-   rather than below it. It still fades with the rest of the chrome. */
+   rather than below it. */
 /* `width: 100%` matters: as a flex item this box otherwise shrinks to its
    content, so `max-width` never binds and the two readings huddle together
    mid-column instead of sitting at the ends of the measure they annotate. */
@@ -743,7 +714,6 @@ pub const EDITOR_CSS: &str = r#"
     max-width: var(--pw-measure);
     margin: 0 auto;
     padding: 4px 48px 24px;
-    transition: opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
 }
 
 .editor-word-count {
@@ -795,74 +765,6 @@ pub const EDITOR_CSS: &str = r#"
     font-weight: 400;
 }
 
-/* ── Chrome collapse while typing ────────────────────────────────────
-   `.editor-layout.is-writing` is set for as long as the author is actively
-   typing (see `editor_writing` in book/mod.rs — driven by `EditorHandle::
-   on_change`, the only cross-platform "an edit happened" signal available;
-   there is no DOM `keydown` to hang this on since `#editor-main` isn't
-   `contenteditable`) *and* the per-device "Fade chrome while writing" switch
-   (Typography pane, `crate::chrome_settings`) is on — off, and this class
-   never gets set in the first place.
-   On desktop the topbar and toolbar shrink to zero height (`max-height`, padding and
-   border-bottom-width all animate to 0 together, mirroring how the sidebar
-   collapses width over in book/css.rs) rather than just fading in place, so
-   the prose reclaims the vertical space instead of leaving a blank strip.
-   `overflow: hidden` (set on the resting rule, above) clips each row as it
-   shrinks; their content doesn't reflow during the animation because nothing
-   about their *width* changes, only height, so the fixed `max-height` chosen
-   above is just a number to animate against, not a real constraint on
-   resting content. Both also fade with opacity + `pointer-events: none`, so a
-   row that hasn't finished collapsing yet is inert immediately rather than
-   for the extra instant color/border corners need. The footer is deliberately
-   left out of this — word count and save state are exactly what you still
-   want visible mid-sentence, so it stays fully opaque and clickable the whole
-   time. On desktop the feedback rail collapses to zero width (in step with
-   the `.book-sidebar` collapse over in book/css.rs) for the same "reclaim the
-   space" reason; its inner content gets a min-width floor below so it can't
-   reflow mid-collapse, with `overflow: hidden` on the rail clipping the
-   now-too-wide children. Mobile's bottom-sheet rail keeps the older
-   opacity-only treatment (see the ≤768px block below) since it's summoned
-   deliberately rather than being ambient chrome.
-   `prefers-reduced-motion` (see app_shell.rs) already zeroes every transition
-   duration site-wide, so collapse/return is instant rather than animated for
-   users who asked for that. */
-.editor-layout.is-writing .editor-topbar,
-.editor-layout.is-writing .toolbar {
-    opacity: 0;
-    pointer-events: none;
-}
-/* Height collapse is desktop-only: on a phone the prose jumping up under the
-   on-screen keyboard is worse than a faded strip, so ≤768px keeps fade-only. */
-@media (min-width: 769px) {
-    .editor-layout.is-writing .editor-topbar,
-    .editor-layout.is-writing .toolbar {
-        max-height: 0;
-        padding-top: 0;
-        padding-bottom: 0;
-        border-bottom-width: 0;
-    }
-}
-
-@media (min-width: 769px) {
-    .editor-feedback-sidebar {
-        transition: width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            min-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            border-left-width var(--pw-dur-slow, 320ms) var(--pw-ease, ease),
-            opacity var(--pw-dur-slow, 320ms) var(--pw-ease, ease);
-    }
-    .editor-feedback-sidebar > div {
-        min-width: 300px;
-        flex-shrink: 0;
-    }
-    .editor-layout.is-writing .editor-feedback-sidebar {
-        width: 0;
-        min-width: 0;
-        border-left-width: 0;
-        opacity: 0;
-        pointer-events: none;
-    }
-}
-
 @media (max-width: 768px) {
     .editor-content {
         padding: 16px;
@@ -872,15 +774,6 @@ pub const EDITOR_CSS: &str = r#"
     }
     .toolbar {
         padding: 6px 12px;
-    }
-    /* On the bottom-sheet layout the rail is opened deliberately (tap the
-       header icon) rather than being ambient chrome — collapsing it while
-       typing would be surprising on a surface the reader had to explicitly
-       summon, and mobile has no persistent mouse to bring it back with a
-       pointer move. */
-    .editor-layout.is-writing .editor-feedback-sidebar {
-        opacity: 1;
-        pointer-events: auto;
     }
 }
 "#;
@@ -989,9 +882,7 @@ fn type_on(handle: &EditorHandle, bar: Signal<Option<NodeHandle>>) {
 /// `query_caret_position` is driven from the *model's* byte offset instead, which is
 /// why it works where the browser's does not.
 ///
-/// So this toolbar fades with the rest of the chrome on the typing-collapse
-/// (`is-writing`, see EDITOR_CSS) rather than disappearing only when there's a
-/// selection.
+/// So this toolbar is a row of its own, which the author can collapse (`book::bars`).
 pub fn editor_toolbar(
     __scope: &mut RenderScope,
     handle: EditorHandle,

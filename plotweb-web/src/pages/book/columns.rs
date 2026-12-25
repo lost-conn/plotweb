@@ -24,9 +24,7 @@
 
 use rinch::prelude::NodeHandle;
 
-/// The rules of the mode. The switch (`.keeps-size` on the workspace) also stops the chrome
-/// from changing the editor's size as the author begins to write: a column a line taller
-/// moves every word after it.
+/// The rules of the mode.
 pub(super) const COLUMNS_CSS: &str = r#"
 .editor-scroll[data-columns] { overflow: hidden; }
 .editor-scroll[data-columns] > .editor-content {
@@ -55,16 +53,6 @@ pub(super) const COLUMNS_CSS: &str = r#"
 }
 .columns-pager button:hover { background: var(--pw-hairline); }
 .columns-pager button:disabled { opacity: .3; cursor: default; background: none; }
-.keeps-size.is-writing:not(.keeps-bars) .editor-topbar,
-.keeps-size.is-writing:not(.keeps-bars) .toolbar,
-.keeps-size.is-writing:not(.keeps-bars) .chapter-backlinks,
-.keeps-size.is-writing:not(.keeps-bars) .scene-card { opacity: 0; pointer-events: none; }
-@media (min-width: 769px) {
-    .keeps-size.is-writing:not(.keeps-bars) .editor-feedback-sidebar { opacity: 0; pointer-events: none; }
-    .book-workspace.keeps-size.is-writing .book-sidebar { width: 276px; min-width: 276px; border-right-width: 1px; }
-    /* Not the binder opened as a sheet, as in STAGE_CSS. */
-    .keeps-size.is-writing .book-sidebar:not(.is-sheet) { opacity: 0; pointer-events: none; }
-}
 "#;
 
 /// Where a scene is scrolled to, as [`go_to_place`] takes it: how far into the text the top
@@ -93,6 +81,11 @@ pub(super) fn shows_place(scroller: &NodeHandle, top: f64) -> bool {
     let within = if let Some((_, _, height)) = spread(scroller) { 2.0 * height } else { 2.0 };
     let past = top - place_of(scroller);
     past > -2.0 && past < within
+}
+
+/// Whether `scroller` shows columns: then what keeps the place is here.
+pub(super) fn in_columns(scroller: &NodeHandle) -> bool {
+    scroller.get_attribute("data-columns").is_some()
 }
 
 /// The box that turns its columns, its width and a column's height, while `scroller` shows
@@ -341,7 +334,14 @@ mod web {
                 }
             }
             if self.on() {
+                // Still the text the author had at the top, though it may stand at the foot of
+                // this spread now: one change of size after another (a bar and then the next)
+                // would go back a spread each.
+                let top = self.top.borrow().clone();
                 self.show(self.shown.get());
+                if at.is_some() {
+                    *self.top.borrow_mut() = top;
+                }
             } else {
                 self.remember();
             }
@@ -547,7 +547,7 @@ mod web {
                 view.moved(if y.abs() >= x.abs() { y } else { x }, event.time_stamp());
             }));
 
-            // The pane's size: a window, a divider, a rail opening.
+            // The pane's size: a window, a divider, a rail opening, a bar collapsed.
             let view = Rc::downgrade(self);
             let resized = Closure::<dyn FnMut()>::new(move || {
                 if let Some(view) = view.upgrade().filter(|v| v.pane.handle.is_alive()) {

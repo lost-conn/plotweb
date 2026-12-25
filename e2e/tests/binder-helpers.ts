@@ -1,15 +1,6 @@
 import { expect, Locator, Page } from "@playwright/test";
 import { createBook, importChapters, registerNewUser } from "./helpers";
 
-/** Bring the chrome back if typing collapsed it (the binder is the sidebar). */
-export async function chrome(page: Page) {
-  const ws = page.locator(".book-workspace");
-  if (/is-writing/.test((await ws.getAttribute("class")) ?? "")) {
-    await page.keyboard.press("Escape");
-    await expect(ws).not.toHaveClass(/is-writing/);
-  }
-}
-
 /** Shared by the binder specs (phase P, P7c). */
 
 /** A new user's book holding `chapters`, its binder on, open. */
@@ -75,7 +66,6 @@ async function pointOf(page: Page, on: DropOn): Promise<{ x: number; y: number }
 
 /** A mouse drag of the row titled `from` onto `on` (rinch's synthetic DnD, as notes-dnd). */
 export async function drag(page: Page, from: string, on: DropOn) {
-  await chrome(page);
   const s = await row(page, from).locator(".brow").boundingBox();
   if (!s) throw new Error(`no row ${from}`);
   const cx = s.x + s.width / 2;
@@ -91,7 +81,6 @@ export async function drag(page: Page, from: string, on: DropOn) {
 
 /** Open a row's ⋯ menu and pick `item`. */
 export async function menu(page: Page, title: string, item: string | RegExp) {
-  await chrome(page);
   await row(page, title).hover();
   await row(page, title).locator(".bmore").click();
   await page.locator("#binder .bmenu .bmi", { hasText: item }).first().click();

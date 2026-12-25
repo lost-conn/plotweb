@@ -3,6 +3,9 @@
 Status: **design agreed** (2026-12-18): the author accepted every recommendation in §16
 except Q3, where he chose **(c) never twice**: a scene, note or tool already open in a pane
 is never opened a second time; every way of opening it focuses the pane that has it (§8).
+**Since 2026-12-25 nothing fades while the author writes**, whatever is said of it below: the
+sidebar, the header and the toolbar have collapse buttons (`pages/book/bars_model.rs`). Only a
+phone's stops are still put away.
 Built so far: P10a (§17), P10b (§18) and P10c (§19, behind the "Split panes" switch).
 Written before any code, on `main` at 235d75f (P9 complete). It covers what the book page
 is today and why one pane is baked into it, the layout model and where it is kept, focus

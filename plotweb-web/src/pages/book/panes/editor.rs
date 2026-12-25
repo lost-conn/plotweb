@@ -11,8 +11,10 @@ use crate::rinch_backend::{Editor, ScrollAlign};
 
 use super::super::quote_highlight;
 use super::super::sigils;
+use super::super::bars;
 use super::super::state::{BookState, PaneState, SpellMenu};
 use super::super::BookPane;
+use crate::chrome_settings::Bar;
 use crate::store::AppStore;
 use super::super::feedback::editor_feedback_item;
 
@@ -137,7 +139,6 @@ where
         show_feedback_sidebar,
         pending_feedback_scroll,
         reply_drafts,
-        editor_writing,
         spell_menu,
         ..
     } = state;
@@ -243,16 +244,42 @@ where
         super::super::columns::turn(pane.id, by);
     };
 
+    let header = rsx! {
+        div { class: "editor-topbar",
+            div { class: "editor-topbar-left",
+                ActionIcon {
+                    variant: "subtle",
+                    onclick: go_back_to_chapters,
+                    {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
+                }
+                if state.read_only.get() {
+                    div { class: "editor-title-read", {move || chapter_title.get()} }
+                } else {
+                    TextInput {
+                        class: "editor-title-input",
+                        value_fn: move || chapter_title.get(),
+                        oninput: move |v: String| save_chapter_title_inline(v),
+                    }
+                }
+            }
+            if !current_chapter_feedback().is_empty() {
+                ActionIcon {
+                    variant: {move || if show_feedback_sidebar.get() { "filled".to_string() } else { "subtle".to_string() }},
+                    size: "sm",
+                    onclick: move || show_feedback_sidebar.update(|v| *v = !*v),
+                    {render_tabler_icon(__scope, TablerIcon::MessageCircle, TablerIconStyle::Outline)}
+                }
+            }
+        }
+    };
+    let header = bars::slot(__scope, state, store, pane, Bar::Header, || "", header);
+    let toolbar = editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave);
+    let toolbar_style = move || super::super::surface::toolbar_style(pane.id);
+    let toolbar = bars::slot(__scope, state, store, pane, Bar::Toolbar, toolbar_style, toolbar);
+
     let layout = rsx! {
         div {
-            // Beside other panes the chrome only fades (STAGE_CSS): no pane changes size
-            // because one is written in. Nor with the two-column switch on (COLUMNS_CSS), and with
-            // only the sidebar fading nothing here does.
-            class: {move || if editor_writing.get()
-                && !state.beside()
-                && !store.editor_columns.get()
-                && store.chrome_fade.get().fades_toolbar()
-            { "editor-layout is-writing" } else { "editor-layout" }},
+            class: "editor-layout",
             style: {move || if matches!(active_pane.get(), BookPane::Editor(_)) { "" } else { "display:none;" }},
             data-pane: {pane.id.to_string()},
 
@@ -296,32 +323,7 @@ where
                 }
             }
 
-            div { class: "editor-topbar",
-                div { class: "editor-topbar-left",
-                    ActionIcon {
-                        variant: "subtle",
-                        onclick: go_back_to_chapters,
-                        {render_tabler_icon(__scope, TablerIcon::ArrowLeft, TablerIconStyle::Outline)}
-                    }
-                    if state.read_only.get() {
-                        div { class: "editor-title-read", {move || chapter_title.get()} }
-                    } else {
-                        TextInput {
-                            class: "editor-title-input",
-                            value_fn: move || chapter_title.get(),
-                            oninput: move |v: String| save_chapter_title_inline(v),
-                        }
-                    }
-                }
-                if !current_chapter_feedback().is_empty() {
-                    ActionIcon {
-                        variant: {move || if show_feedback_sidebar.get() { "filled".to_string() } else { "subtle".to_string() }},
-                        size: "sm",
-                        onclick: move || show_feedback_sidebar.update(|v| *v = !*v),
-                        {render_tabler_icon(__scope, TablerIcon::MessageCircle, TablerIconStyle::Outline)}
-                    }
-                }
-            }
+            {header}
 
             // The binder's banners (P7c): excluded, cut, no text yet, beyond the stack. Or,
             // without a binder, that this can only be read.
@@ -336,18 +338,9 @@ where
             {super::super::scene_card::render(__scope, state, store)}
             {super::super::scene_card::render_picker(__scope, state, store)}
 
-            // Formatting toolbar: no selection-driven popover — see the doc comment
-            // on `editor_toolbar` in editor_utils.rs. Anchoring to the caret *is*
-            // possible (the note editor's sigil menu does it); what rinch has no
-            // notification for is a selection changing, which is exactly the moment a
-            // selection popover would need to appear. The toolbar fades with the rest
-            // of the chrome instead, via the shared `is-writing` class.
-            // Hidden (CSS, `.is-read-only`) in a book that can only be read, and while
+            // Not drawn (CSS, `.is-read-only`) in a book that can only be read, nor while
             // there is no text to format (`surface::toolbar_style`).
-            div {
-                style: {move || super::super::surface::toolbar_style(pane.id)},
-                {editor_utils::editor_toolbar(__scope, chapter_handle.get(), book_id.clone(), schedule_chapter_autosave)}
-            }
+            {toolbar}
 
             // Which notes say this chapter dramatises them — the `@` edges read from
             // the manuscript side. Mounted only when there are any, on the same
@@ -436,8 +429,7 @@ where
             }
 
             // Footer: word count + save state. Moved out of the topbar (task 5)
-            // into a quiet strip that fades with the rest of the chrome —
-            // visible when you look, invisible when you write. The "Saved" /
+            // into a quiet strip. The "Saved" /
             // "Saved on this device" distinction is load-bearing for cut-over
             // books (`saved_here_only`) and keeps its exact wording and dot.
             //

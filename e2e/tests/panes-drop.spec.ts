@@ -1,6 +1,6 @@
 import { test, expect, Page, Locator } from "@playwright/test";
 import { returnChrome, serverNotes } from "./helpers";
-import { chrome, row } from "./binder-helpers";
+import { row } from "./binder-helpers";
 import {
   binderUp,
   clickRow,

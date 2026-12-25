@@ -1,7 +1,7 @@
 import { test, expect, Locator, Page } from "@playwright/test";
 import { importChapters, registerNewUser } from "./helpers";
 import { clickRow, serverText } from "./panes-helpers";
-import { chrome, row } from "./binder-helpers";
+import { row } from "./binder-helpers";
 
 /**
  * A word still being composed with an input method when the author leaves the text
@@ -87,7 +87,6 @@ test("pressing another scene's row", async ({ page }) => {
 
 test("tapping another scene's row", async ({ page }) => {
   const at = await composing(page);
-  await chrome(page);
   await tap(at.cdp, row(page, "Cliff").locator(".brow"));
   await cliffTakesTyping(page, at);
   await landedInHarbour(page, at);
@@ -103,7 +102,6 @@ test("another scene opened with no press at all", async ({ page }) => {
 
 test("pressing the title field", async ({ page }) => {
   const at = await composing(page);
-  await chrome(page);
   const title = page.locator(".editor-title-input input");
   await title.click();
   await expect(title).toBeFocused();

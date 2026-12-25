@@ -279,7 +279,15 @@ says why (`check_editable`, `NotAttached::NotEditable`): call `local_store::chan
 
 **What the device's store refuses (it is full, say) is owed and tried again** in the same session: after 2 s, doubling to a minute, as the page is left, and when anything else that had been refused lands. A structure publish goes back into its `local_book::Persister` whole (a replacement still as one, its kept copies kept once), and until it lands the persister is listed in `UNSETTLED`, whether its project is open or not: `enter_project` goes on from that copy *with that persister*, never from the older stored one; a closed project's courier sends the stored copy with the owed one (`with_owed`; where the two cannot simply be merged it waits, and never clears the marker); `keep_now` keeps it, also just before a sign-out or a switch of account drops it (`account::signed_in_as`), after which nothing is tried for that account. A refused body edit waits in `local_store::REFUSED` and is appended again in order; until then deliveries and the next opening read the stored body with it (`refused_on`). An entry of `plotweb_typing/` that could not be taken in is tried again too (`unstored::restore_later`). `AppStore::not_stored` lists what was refused and whether the server has it (`unstored::publish_not_stored`, `sync::server_has`): one banner on every page (`.not-stored`), gone once all is stored, and "Not saved yet" in place of "Saved" where neither has it.
 
-**A formatting button never takes the keyboard**: `data-nofocus` on `.toolbar` covers every button in it, and a press gives the keyboard to its own pane's text if that did not have it (`editor_utils::type_on`), except from a button reached by Tab, which keeps the focus. A mark pressed with nothing selected changes no document, so it schedules no save and does not fade the chrome. Each button's tooltip is its own `title` (never a CSS box, which the
+**The page's bars are collapsed by their buttons, never by typing** (`pages/book/bars_model.rs`, pure: the states and
+every way between them; `bars.rs`, what hears and draws; `chrome_settings.rs`, per device): the sidebar, the header and
+the toolbar, the last two in every pane at once. A collapsed one leaves a handle (`.bar-handle`): the pointer resting on
+it, or Tab, brings the bar up **over** the text, which does not move; a press, a finger's too, expands it for good.
+Whatever goes into a header or a toolbar goes into the node given to `bars::slot`, at any height; if it opens something
+drawn outside its bar, `bars::in_use` must say so, or the bar goes from under it. A new way of changing a bar's room goes
+through `keep_the_place` (one column; `columns` keeps its own). `editor_writing` is only for a phone's stops.
+
+**A formatting button never takes the keyboard**: `data-nofocus` on `.toolbar` covers every button in it, and a press gives the keyboard to its own pane's text if that did not have it (`editor_utils::type_on`), except from a button reached by Tab, which keeps the focus. A mark pressed with nothing selected changes no document, so it schedules no save. Each button's tooltip is its own `title` (never a CSS box, which the
 toolbar's scroll clips) beside a chordless `aria-label`, and shows a chord only where the keymap has
 one: rinch's binds bold, italic, underline, undo and redo, none for headings, lists or alignment.
 
@@ -580,8 +588,8 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   Typography on the project's title row, New manuscript on the Manuscript header, Timeline and Connections on
   the Notes header, Beta readers and the new chapter's **+** on each manuscript's row, Preview on
   every included chapter and scene (`BinderRow::previews`; over the word count on hover or
-  keyboard focus, in the ⋯ menu for touch). The strip at the bottom keeps Layout, History, Theme
-  and All projects; the tools rail, which stands in for the hidden rows, has every tool; Sign out
+  keyboard focus, in the ⋯ menu for touch). The strip at the bottom keeps Layout, History, Theme,
+  All projects and the sidebar's collapse button; the tools rail, which stands in for the hidden rows, has every tool; Sign out
   is there, in Settings and on the dashboard. A row's buttons are siblings of the draggable
   `.brow`, never inside it. The number on Beta readers is that manuscript's unresolved feedback,
   the agent's included (`binder_model::feedback_waiting`, one memo per change of the feedback,

@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { serverNotes, unsentLabels } from "./helpers";
-import { chrome, menu, row, typeTitle } from "./binder-helpers";
+import { menu, row, typeTitle } from "./binder-helpers";
 import {
   clickRow,
   closePane,
@@ -197,7 +197,6 @@ for (const edited of ["text", "title"] as const) {
     await expect.poll(() => unsentLabels(page), { timeout: 60_000 }).toEqual([]);
     // Nothing was set aside, and the text is there once the note is restored.
     await page.locator("#binder-trash").click();
-    await chrome(page);
     await row(page, "Ines").hover();
     await row(page, "Ines").getByText("Restore").click();
     await expect(row(page, "Ines").getByText("Restore")).toHaveCount(0);

@@ -16,7 +16,6 @@ import {
   typeInEditor,
   unsentLabels,
 } from "./helpers";
-import { chrome } from "./binder-helpers";
 import { FLIPS, GIT } from "./switches";
 
 /**
@@ -127,7 +126,6 @@ test("a chapter opened from this device's copy is edited as ever, and the server
   await expect.poll(() => textOf(page, p.book, `chapters/${p.harbour}`), { timeout: 30_000 }).toContain("Gulls");
   const text = await textOf(page, p.book, `chapters/${p.harbour}`);
   expect(text.split("Salt on the wind.").length, text).toBe(2);
-  await chrome(page);
   await openChapter(page, "Inland");
   await expect(page.locator(CHAPTER)).toContainText("The road climbs.");
 });
@@ -164,7 +162,6 @@ test("a device without the text opens the project, says so, and never writes ove
   await expect(other.locator(".toolbar:visible")).toHaveCount(1);
   await typeInEditor(other, " Higher");
   await expect.poll(() => textOf(other, p.book, `chapters/${p.inland}`), { timeout: 30_000 }).toContain("Higher");
-  await chrome(other);
   await chapterRow(other, "Harbour").locator(".brow").click();
   await expect(missing).toBeVisible();
   await other.waitForTimeout(3000);

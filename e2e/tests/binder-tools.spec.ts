@@ -1,5 +1,5 @@
 import { test, expect, Locator, Page } from "@playwright/test";
-import { binderBook, chrome, menu, row } from "./binder-helpers";
+import { binderBook, menu, row } from "./binder-helpers";
 import { asReader, novel, openPage } from "./reader-helpers";
 import { createBetaLink, createNote, openSheet, serverChapterId } from "./helpers";
 
@@ -36,15 +36,16 @@ async function says(page: Page, token: string, chapter: string, quote: string, c
   expect(sent.ok(), await sent.text()).toBeTruthy();
 }
 
-test("the strip keeps four tools, all of them inside it, and the others work by keyboard where they are", async ({ page }) => {
+test("the strip keeps five tools, all of them inside it, and the others work by keyboard where they are", async ({ page }) => {
   test.setTimeout(120_000);
   await binderBook(page, "The Salt Road", BOOK);
   const strip = page.locator(".ws-tools");
-  expect(await strip.locator(".tool").evaluateAll((t) => t.map((x) => x.getAttribute("data-tip")))).toEqual([
+  expect(await strip.locator(".tool").evaluateAll((t) => t.map((x) => x.getAttribute("aria-label")))).toEqual([
     "Layout",
     "History",
     "Theme",
     "All projects",
+    "Collapse sidebar",
   ]);
   const side = await box(page.locator(".book-sidebar"));
   for (const tool of await strip.locator(".tool").all()) {
@@ -124,7 +125,6 @@ test("a chapter's preview takes its word count's place, and opens the reader at 
 test("a scene's preview opens its chapter's page at the scene, and what no reader sees has none", async ({ page }) => {
   test.setTimeout(180_000);
   await novel(page, true);
-  await chrome(page);
   await row(page, "Dusk").hover();
   await row(page, "Dusk").locator(".bprev").click();
   await expect(page.locator("#reader-content")).toContainText("The dusk boat", { timeout: 15_000 });

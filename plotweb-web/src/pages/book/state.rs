@@ -181,8 +181,6 @@ pub(super) struct BookState {
     pub stage_px: Signal<f32>,
     /// The stage's height: what every stacked pane's height in pixels comes from (§4.2).
     pub stage_h: Signal<f32>,
-    /// Where the stage is in the window, for a pointer reaching for a lower pane's strip.
-    pub stage_at: Signal<(f32, f32)>,
     /// What the page says about its panes (one was reused, a follow pane was pinned).
     /// With the pane it is about, when that pane holds text that could not be saved (the
     /// message then offers the way out: `stage::say_stuck`).
@@ -228,18 +226,17 @@ pub(super) struct BookState {
     /// page's own effect keeps it, after opening again whatever was open on another).
     pub opened_as: Signal<(Option<crate::local_book::Structure>, bool)>,
     pub layout_timer: Signal<Option<rinch_core::TimeoutHandle>>,
-    /// True while the author is actively typing in the chapter editor — sidebar,
-    /// editor header/toolbar/"Notes here" row and feedback rail fade (and on
-    /// desktop, the sidebar, chrome rows and feedback rail also collapse to zero
-    /// width/height) while this is set. Set on `EditorHandle::on_change` (a real
-    /// content edit — cross-platform, unlike guessing at DOM `keydown` on a
-    /// surface that isn't `contenteditable`), but only when
-    /// `store.chrome_fade` fades something (the per-device choice — see
-    /// `crate::chrome_settings`, which also says whether only the sidebar goes); cleared on Escape or a
-    /// pointer move into a reveal zone (`chrome_zone::in_reveal_zone`) — no idle
-    /// timeout, and a move over the prose itself does not count, so the chrome
-    /// stays collapsed for as long as the author keeps looking at the page.
+    /// The author is writing in a scene: on a phone the row of pane stops is out of the way
+    /// (`stage::switcher_shown`). Set by a real edit (`EditorHandle::on_change`), cleared by
+    /// a tap, Escape, the soft keyboard going down or another pane in front. Nothing else
+    /// hides by itself.
     pub editor_writing: Signal<bool>,
+    /// The page's `.book-workspace`, once drawn.
+    pub workspace: Signal<Option<rinch::prelude::NodeHandle>>,
+    /// The collapsed bars that are up over the text (`bars_model`), and a count per bar of
+    /// the pointer's comings and goings, for what waits on it (`bars`).
+    pub bars: Signal<super::bars_model::Bars>,
+    pub bar_turns: Signal<std::collections::BTreeMap<super::bars_model::Place, u64>>,
 
     /// The spellcheck suggestion menu, when one is open. See [`SpellMenu`].
     pub spell_menu: Signal<Option<SpellMenu>>,
@@ -661,7 +658,6 @@ impl BookState {
             workspace_px: Signal::new(0.0),
             stage_px: Signal::new(0.0),
             stage_h: Signal::new(0.0),
-            stage_at: Signal::new((0.0, 0.0)),
             pane_toast: Signal::new(None),
             pane_toast_gen: Signal::new(0),
             restore_in: Signal::new(1),
@@ -683,6 +679,9 @@ impl BookState {
             layout_timer: Signal::new(None),
 
             editor_writing: Signal::new(false),
+            workspace: Signal::new(None),
+            bars: Signal::new(Default::default()),
+            bar_turns: Signal::new(Default::default()),
 
             spell_menu: tools.spell_menu,
 

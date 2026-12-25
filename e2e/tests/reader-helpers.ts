@@ -1,6 +1,6 @@
 import { expect, Browser, Page } from "@playwright/test";
 import { typeInEditor } from "./helpers";
-import { binderBook, chrome, menu, moveTo, row, serverSections, setLevels, typeTitle } from "./binder-helpers";
+import { binderBook, menu, moveTo, row, serverSections, setLevels, typeTitle } from "./binder-helpers";
 
 export const BOOK = "Salt Road";
 
@@ -33,7 +33,6 @@ export async function novel(
     await row(page, title).locator(".brow").click();
     await expect(page.locator(".editor-title-input input")).toHaveValue(title);
     await typeInEditor(page, text);
-    await chrome(page);
   }
   await moveTo(page, "Two", "Part One");
   await expect

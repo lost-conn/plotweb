@@ -1,6 +1,6 @@
 import { test, expect, Page } from "@playwright/test";
 import { createNote, openNote, openTimeline, serverChapterId, typeInEditor, unsentLabels } from "./helpers";
-import { binderBook, chrome, menu, row } from "./binder-helpers";
+import { binderBook, menu, row } from "./binder-helpers";
 
 /**
  * Phase P, P9e: Duplicate as draft (`docs/phase-p9-manuscripts.md` §4). The copy is made
@@ -43,7 +43,6 @@ async function askForDraft(page: Page) {
 }
 
 async function openDawn(page: Page, n = 0) {
-  await chrome(page);
   await rows(page, "Dawn").nth(n).locator(".brow").click();
   await expect(page.locator(".editor-title-input input")).toHaveValue("Dawn");
 }

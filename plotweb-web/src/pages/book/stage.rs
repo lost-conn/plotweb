@@ -783,7 +783,7 @@ pub(super) fn open_tool_view(state: BookState, store: AppStore, view: View, how:
 // ── Back (§3.2) ──────────────────────────────────────────────────────────────
 
 /// The element of `pane` that scrolls what it shows.
-fn scroller(pane: PaneState) -> Option<NodeHandle> {
+pub(super) fn scroller(pane: PaneState) -> Option<NodeHandle> {
     pane.find(match pane.view.get() {
         BookPane::Editor(_) => ".editor-scroll",
         BookPane::NoteEditor(_) => ".note-editor-body",
@@ -1813,7 +1813,6 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
             size.set_if_changed((b.width.floor(), b.height.floor()));
             state.stage_px.set_if_changed(b.width.floor());
             state.stage_h.set_if_changed(b.height.floor());
-            state.stage_at.set_if_changed((b.x, b.y));
         }
     });
     stage
@@ -1831,35 +1830,6 @@ fn stage_style(state: BookState, (width, height): (f32, f32)) -> String {
     };
     let tracks: Vec<String> = tracks.iter().map(|w| format!("{w}px")).collect();
     format!("grid-template-columns:{};grid-template-rows:{height}px;", tracks.join(" "))
-}
-
-/// Is a pointer at `(x, y)` in the window reaching for a pane's strip (P10d): the top of
-/// any pane drawn, a stacked one's included, while the chrome is faded for writing.
-pub(super) fn reaching_for_a_strip(state: BookState, x: f64, y: f64) -> bool {
-    if drawn(state) != Drawing::Columns {
-        return false;
-    }
-    let (sx, sy) = stage_origin(state);
-    let size = (state.stage_px.get(), state.stage_h.get());
-    let rects = state.layout.with(|l| panes_model::pane_rects(size.0, size.1, l));
-    super::chrome_zone::at_a_pane_top(
-        x,
-        y,
-        rects.iter().map(|r| (sx + r.left as f64, sy + r.top as f64, r.width as f64)),
-    )
-}
-
-/// Where the stage's top left corner is in the window now: measured at the moment on the
-/// web (the stage can move without changing size, and the bounds signal hears some moves
-/// only once they end), from the last layout pass on desktop, which runs before every
-/// event is handled.
-fn stage_origin(state: BookState) -> (f64, f64) {
-    if let Some(stage) = crate::platform::document().and_then(|d| d.get_element_by_id("pane-stage")) {
-        let at = stage.get_bounding_client_rect();
-        return (at.left(), at.top());
-    }
-    let (x, y) = state.stage_at.get();
-    (x as f64, y as f64)
 }
 
 /// Where pane `id` is drawn on a stage `width` × `height`: its place among the columns, or,
@@ -2344,9 +2314,8 @@ pub(super) enum Switcher {
 }
 
 /// Whether `which` is drawn now: the panes drawn one at a time that way, more than one of
-/// them, and for the stops, not while the author writes with the chrome away (not where
-/// only the sidebar fades) or a phone's keyboard is up (§6.3).
-pub(super) fn switcher_shown(state: BookState, store: AppStore, which: Switcher) -> bool {
+/// them, and for the stops, not while the author writes or a phone's keyboard is up (§6.3).
+pub(super) fn switcher_shown(state: BookState, which: Switcher) -> bool {
     let want = match which {
         Switcher::Tabs => Drawing::Tabs,
         Switcher::Stops => Drawing::Stops,
@@ -2354,8 +2323,7 @@ pub(super) fn switcher_shown(state: BookState, store: AppStore, which: Switcher)
     state.split
         && drawn(state) == want
         && state.layout.with(|l| l.pane_count()) > 1
-        && !(which == Switcher::Stops
-            && ((state.editor_writing.get() && store.chrome_fade.get().fades_toolbar()) || state.keyboard_up.get()))
+        && !(which == Switcher::Stops && (state.editor_writing.get() || state.keyboard_up.get()))
 }
 
 /// Bring pane `id` to the front (its tab or stop pressed): focused, and the keyboard put
@@ -2672,7 +2640,7 @@ pub(super) fn render_toast(__scope: &mut RenderScope, state: BookState, store: A
     rsx! {
         div {
             // Above a phone's switcher, never over it: found covering the stop it named.
-            class: {move || if switcher_shown(state, store, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
+            class: {move || if switcher_shown(state, Switcher::Stops) { "pane-toast above-stops" } else { "pane-toast" }},
             role: "status",
             aria-live: "polite",
             style: {move || if state.pane_toast.get().is_some() { "" } else { "display:none;" }},
@@ -2987,7 +2955,7 @@ mod tests {
 
     #[test]
     fn a_width_draws_tabs_or_stops_and_loses_nothing() {
-        let (state, store) = page(&["harbour", "cliff", "ford"]);
+        let (state, _) = page(&["harbour", "cliff", "ford"]);
         let ids: Vec<PaneId> = state.layout.with(|l| l.panes().map(|p| p.id).collect());
         // Typed into, inside its save's delay.
         let typed = state.pane(ids[2]).unwrap();
@@ -2995,8 +2963,8 @@ mod tests {
         let before = state.layout.with(|l| l.to_json());
         for (width, tabs, stops) in [(1440.0, false, false), (900.0, true, false), (390.0, false, true), (360.0, false, true), (1440.0, false, false)] {
             state.workspace_px.set(width);
-            assert_eq!(switcher_shown(state, store, Switcher::Tabs), tabs, "tabs at {width}px");
-            assert_eq!(switcher_shown(state, store, Switcher::Stops), stops, "stops at {width}px");
+            assert_eq!(switcher_shown(state, Switcher::Tabs), tabs, "tabs at {width}px");
+            assert_eq!(switcher_shown(state, Switcher::Stops), stops, "stops at {width}px");
             assert_eq!(state.layout.with(|l| l.to_json()), before, "the same layout at {width}px");
             assert_eq!(state.panes.with(|p| p.len()), 3, "every pane kept at {width}px");
             assert!(typed.dirty.get(), "nothing flushed at {width}px");
@@ -3004,23 +2972,20 @@ mod tests {
         // The stops are put away while the author writes or the keyboard is up.
         state.workspace_px.set(390.0);
         state.editor_writing.set(true);
-        assert!(!switcher_shown(state, store, Switcher::Stops));
-        // With only the sidebar fading, the stops stay.
-        store.chrome_fade.set(crate::chrome_settings::ChromeFade::Sidebar);
-        assert!(switcher_shown(state, store, Switcher::Stops));
+        assert!(!switcher_shown(state, Switcher::Stops));
         state.editor_writing.set(false);
         state.keyboard_up.set(true);
-        assert!(!switcher_shown(state, store, Switcher::Stops));
+        assert!(!switcher_shown(state, Switcher::Stops));
         state.keyboard_up.set(false);
-        assert!(switcher_shown(state, store, Switcher::Stops));
+        assert!(switcher_shown(state, Switcher::Stops));
     }
 
     #[test]
     fn one_pane_has_no_switcher() {
-        let (state, store) = page(&["harbour"]);
+        let (state, _) = page(&["harbour"]);
         for width in [390.0, 900.0, 1440.0] {
             state.workspace_px.set(width);
-            assert!(!switcher_shown(state, store, Switcher::Tabs) && !switcher_shown(state, store, Switcher::Stops), "{width}px");
+            assert!(!switcher_shown(state, Switcher::Tabs) && !switcher_shown(state, Switcher::Stops), "{width}px");
         }
     }
 

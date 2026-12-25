@@ -92,8 +92,6 @@ test.describe("with the mouse", () => {
       await press.click();
       await inTheText(page);
       await lit(press);
-      // Nothing is written yet, so nothing is hidden or saved: the lit button can be seen.
-      await expect(page.locator(".book-workspace")).not.toHaveClass(/is-writing/);
       await page.keyboard.type("two");
       await expect.poll(() => marked(editor, tag)).toBe("one [two]");
 

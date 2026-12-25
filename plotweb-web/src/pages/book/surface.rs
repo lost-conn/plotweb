@@ -489,7 +489,7 @@ pub(super) fn shown_elsewhere(state: BookState, pane: PaneState, view: &View) ->
 pub(super) fn focus(state: BookState, id: PaneId) {
     if state.layout.with(|l| l.focus) != id {
         if state.split {
-            // The chrome comes back: the author looked up from the prose.
+            // A phone's stops come back: the author looked up from the prose.
             state.editor_writing.set(false);
         }
         state.layout.update(|l| {
@@ -602,21 +602,21 @@ pub(super) fn text_style(pane: PaneId, style: &'static str) -> &'static str {
     if crate::local_store::no_text(pane) { "display:none;" } else { style }
 }
 
-/// The wrapper's of `pane`'s formatting toolbar: not a box of its own, and nothing at all
-/// while there is no text to format ([`render_no_text`]).
+/// The style of `pane`'s formatting toolbar: nothing at all while there is no text to format
+/// ([`render_no_text`]).
 pub(super) fn toolbar_style(pane: PaneId) -> &'static str {
-    if crate::local_store::no_text(pane) { "display: none;" } else { "display: contents;" }
+    if crate::local_store::no_text(pane) { "display: none;" } else { "" }
 }
 
 /// The save line's "opening" ([`shown_status`]).
 pub(super) const OPENING: &str = "Opening\u{2026}";
 
-/// The author typed: the chrome fades while they write, unless this device turned that
-/// off (`store.chrome_fade`). Not for the end of a word the page ended itself: the
-/// author has pressed something, and a phone's stops must not go from under the press.
-fn start_writing(state: BookState, store: AppStore) {
-    if store.chrome_fade.get().fades() && !super::composing::let_go() {
-        state.editor_writing.set(true);
+/// The author typed: a phone's stops make room while they write. Not for the end of a word
+/// the page ended itself: the author has pressed something, and the stops must not go from
+/// under the press.
+fn start_writing(state: BookState) {
+    if !super::composing::let_go() {
+        state.editor_writing.set_if_changed(true);
     }
 }
 
@@ -795,10 +795,10 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
     if rinch_core::untracked(|| store.editor_columns.get()) {
         pane.handle.get().on_key(move |key| state.live() && super::columns::key(pane.id, key));
     }
-    // Auto-save on edit, and mark the editor "writing" so the chrome collapses.
+    // Auto-save on edit, and a phone's stops out of the way.
     // Cross-platform: the editor notifies us after any local edit (typing/paste/IME/
     // commands), and deliberately not for selection-only changes or for `load_doc`, so
-    // opening a node can't re-trigger a save or a collapse.
+    // opening a node can't re-trigger a save.
     pane.handle.get().on_change(move || {
         if !state.live() {
             return;
@@ -808,7 +808,7 @@ fn hooks(state: BookState, store: AppStore, pane: PaneState) {
                 if !state.read_only.get() {
                     crate::word_goals::typed(&state.bid_signal.get(), &id, &pane.handle.get(), store);
                     schedule_scene_save(state, store, pane);
-                    start_writing(state, store);
+                    start_writing(state);
                 }
                 // An open find panel is a question about the document, so an edit is a
                 // new answer: typing (or undoing a replace) has to move the counts.
