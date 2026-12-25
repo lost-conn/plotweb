@@ -861,8 +861,9 @@ test("the tools open beside the scene, and the rail has them all", async ({ page
   await focused(page, 1);
   await expect(pane(page, 1).locator("#timeline-pane")).toBeVisible();
   const rail = page.locator("#tools-rail");
-  // P10c's ten, and the Layout presets (P10e).
-  await expect(rail.locator(".tool")).toHaveCount(11);
+  // P10c's ten, the Layout presets (P10e) and Connections.
+  await expect(rail.locator(".tool")).toHaveCount(12);
+  await expect(rail.locator('[aria-label="Connections"]')).toBeVisible();
   // From a tool's pane another takes its place, never the scene's.
   await rail.locator('[aria-label="History"]').click();
   await paneCount(page, 3);

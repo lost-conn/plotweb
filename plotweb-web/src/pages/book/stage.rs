@@ -146,6 +146,7 @@ pub(super) fn view_title(state: BookState, store: AppStore, view: &View) -> Stri
             .and_then(|r| manuscript_title(store, r))
             .unwrap_or_else(|| "Manuscript".to_string()),
         View::Timeline => "Timeline".to_string(),
+        View::Connections => "Connections".to_string(),
         View::Calendar => "Calendar".to_string(),
         View::History(root) => of("History", root),
         View::Typography(root) => of("Typography", root),
@@ -713,6 +714,7 @@ pub(super) fn show_view(state: BookState, store: AppStore, pane: PaneState, view
                 BookPane::BetaReaders
             }
             View::Timeline => BookPane::Timeline,
+            View::Connections => BookPane::Connections,
             View::Calendar => BookPane::Calendar,
             View::Empty => BookPane::Empty,
         };
@@ -745,7 +747,7 @@ fn fill(state: BookState, store: AppStore, pane: PaneState) {
             state.history.reload(&state.bid_signal.get(), root);
         }
         BookPane::Calendar => super::panes::calendar::load_form_of(state, store),
-        BookPane::Chapters | BookPane::BetaReaders | BookPane::Timeline | BookPane::Empty => {}
+        BookPane::Chapters | BookPane::BetaReaders | BookPane::Timeline | BookPane::Connections | BookPane::Empty => {}
     }
 }
 
@@ -757,6 +759,7 @@ pub(super) fn open_tool(state: BookState, store: AppStore, tool: BookPane, how: 
         BookPane::BetaReaders => View::BetaReaders(root),
         BookPane::History => View::History(root),
         BookPane::Calendar => View::Calendar,
+        BookPane::Connections => View::Connections,
         _ => View::Timeline,
     };
     open_tool_view(state, store, view, how);
@@ -785,6 +788,7 @@ fn scroller(pane: PaneState) -> Option<NodeHandle> {
         BookPane::Editor(_) => ".editor-scroll",
         BookPane::NoteEditor(_) => ".note-editor-body",
         BookPane::Timeline => "#timeline-pane",
+        BookPane::Connections => ".cn-scroll",
         // The manuscript page's cards, or its settings (`ms_halves`); a page of another kind
         // while the project has no binder or no manuscript.
         BookPane::Chapters => {
@@ -1674,6 +1678,7 @@ enum Shows {
     Typography,
     BetaReaders,
     Timeline,
+    Connections,
     History,
     Calendar,
     Empty,
@@ -1687,6 +1692,7 @@ fn shows(view: &BookPane) -> Shows {
         BookPane::Typography => Shows::Typography,
         BookPane::BetaReaders => Shows::BetaReaders,
         BookPane::Timeline => Shows::Timeline,
+        BookPane::Connections => Shows::Connections,
         BookPane::History => Shows::History,
         BookPane::Calendar => Shows::Calendar,
         BookPane::Empty => Shows::Empty,
@@ -2037,6 +2043,7 @@ fn render_pane(__scope: &mut RenderScope, page: BookState, store: AppStore, id: 
                     Shows::Typography => {super::panes::typography::render(__scope, state, store, pane)}
                     Shows::BetaReaders => {super::views::beta_readers(__scope, state, store, pane)}
                     Shows::Timeline => {super::panes::notes::render(__scope, state, store, pane)}
+                    Shows::Connections => {super::panes::connections::render(__scope, state, store, pane)}
                     Shows::History => {super::panes::history::render(__scope, state, store, pane)}
                     Shows::Calendar => {super::panes::calendar::render(__scope, state, store, pane)}
                     Shows::Empty => {render_empty(__scope, state, store, pane)}

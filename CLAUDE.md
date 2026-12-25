@@ -117,6 +117,21 @@ carries a mark per event naming it and per scene with it on the card; "follow" d
 no date waits in the tray (`#tl-rail`); dropped on the line it is dated (`write_note_time`, or a
 scene's *When* by `card::set`), and an event dropped on another is nested (`event_parent`), each with
 an Undo in the binder's toast. These drops are the timeline's only writes.
+**Connections** (`design/08-graph-mockup.html`; the button beside Timeline on the Notes header): one
+note with what it is joined to round it, the project's loose ends, and the whole project as a map. Built as the
+timeline is: `pages/book/connections.rs` (pure: `web` reads the notes, their link index and the cards once per
+change; who is joined to whom and by what, the groups, the loose ends), `connections_layout.rs` (pure: places it
+for the pane's drawn width: a fan from 900px, one-sided from 560px, a list below; and the map), `panes/connections.rs`
+(draws, one element per row or dot **keyed by what it is**). Two notes are joined by an included scene naming
+both on its card, an event naming both with `$`, or one naming the other with `$` or `@`; an excluded or cut scene joins
+nobody and is never counted, only listed, marked, for a pair joined otherwise (as "Appears in"). Notes role-less inside a
+chapter are read from `BinderView.local_notes`. A name no note answers to is a dot keyed `name:{folded}`;
+*Create note* there is the view's only write, the binder's own create, and `Web::find` takes the old key to the new
+note. The map's places are found oldest note first (`Project::oldest_first`: by the operation that made each node, never
+a date, which a note gets only with its text), each from what is older than it, so a new note moves no other,
+and depend on neither the binder's order nor the filter; it is left out in the list form (no room for a finger).
+Only the note in the middle is kept, per project on this device (`plotweb_connections/{book}`, through `kept_here`
+as the timeline's window is).
 **The manuscript filter and the status list (P8d)**: a filter toggle beside the binder's
 Manuscript header opens chips by status (the list, keys scenes still hold that it no longer has,
 *no status*) and POV (notes some scene names, *no POV*) with the notes filter's states (the one
@@ -513,7 +528,7 @@ its creation was not refused (`AppState::is_project_book`). All of it is in
   `project_props::binder_ops_on_two_devices_converge_and_every_push_is_accepted`,
   `binder_model` unit tests, e2e `binder*.spec.ts`.
 - **Every tool sits beside what it acts on** (`pages/book/tools.rs`, what each does, once):
-  Typography on the project's title row, New manuscript on the Manuscript header, Timeline on
+  Typography on the project's title row, New manuscript on the Manuscript header, Timeline and Connections on
   the Notes header, Beta readers and the new chapter's **+** on each manuscript's row, Preview on
   every included chapter and scene (`BinderRow::previews`; over the word count on hover or
   keyboard focus, in the ⋯ menu for touch). The strip at the bottom keeps Layout, History, Theme

@@ -245,6 +245,7 @@ pub(super) fn model_view(state: BookState, store: AppStore, pane: &BookPane) -> 
         BookPane::Typography => View::Typography(state.typography_of.get()),
         BookPane::BetaReaders => View::BetaReaders(super::open_ms::current(state, store)),
         BookPane::Timeline => View::Timeline,
+        BookPane::Connections => View::Connections,
         BookPane::History => View::History(state.history_of.get()),
         BookPane::Calendar => View::Calendar,
         BookPane::Empty => View::Empty,

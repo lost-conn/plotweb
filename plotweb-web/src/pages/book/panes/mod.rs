@@ -11,6 +11,7 @@
 pub(super) mod beta_readers;
 pub(super) mod calendar;
 pub(super) mod chapters;
+pub(super) mod connections;
 pub(super) mod editor;
 pub(super) mod find;
 pub(super) mod history;

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use plotweb_common::tree::{
     Kind, ManuscriptMeta, MoveRefusal, NOTES_ROOT, NodeId, Numbering, Recovery, TRASH_ROOT, Tree,
 };
-use plotweb_crdt::project::{Project, binder};
+use plotweb_crdt::project::{Project, binder, native};
 
 /// Which part of the binder a row is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +169,12 @@ pub struct BinderView {
     pub appears: BTreeMap<String, crate::scenes_model::AppearsView>,
     /// The manuscripts in binder order: (root id, title).
     pub manuscript_titles: Vec<(String, String)>,
+    /// The notes filed inside a chapter (excluded, with no role), which the notes list
+    /// (`AppStore::notes`) leaves out: Connections joins them like any other.
+    pub local_notes: Vec<plotweb_common::Note>,
+    /// Every node's place among them all by when it was made ([`Project::oldest_first`]):
+    /// what the map of Connections places the notes by.
+    pub ages: HashMap<String, usize>,
     /// Every node of every manuscript, collapsed ones' children too, depth first (the
     /// manuscript filter's walk, P8d: [`filter_rows`]).
     pub ms_nodes: Vec<MsNode>,
@@ -274,6 +280,7 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
     view.stored_primary = meta.primary.map(|m| m.0);
     (view.cards, view.named) = crate::scene_card_model::collect(&tree);
     view.statuses = project.statuses();
+    view.ages = project.oldest_first().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
     for root in tree.manuscripts() {
         let meta = metas.get(root).cloned().unwrap_or_default();
@@ -304,6 +311,9 @@ pub fn build(book_id: &str, project: &Project) -> BinderView {
         for id in tree.subtree(root.as_str()) {
             view.manuscript_of.insert(id.0.clone(), root.0.clone());
             let Some(record) = tree.record(id.as_str()) else { continue };
+            if record.role.is_none() && native::is_note(&tree, id.as_str()) {
+                view.local_notes.push(crate::local_book::record_as_note(book_id, record));
+            }
             view.ms_nodes.push(MsNode {
                 parent: (id != *root).then(|| tree.parent(id.as_str()).map(|p| p.0.clone())).flatten(),
                 card: plotweb_common::tree::cards::has_card(&tree, id.as_str()),
@@ -1687,6 +1697,18 @@ mod tests {
         apply(&mut p, |p| binder::set_role(p, "c3", None)).unwrap();
         assert_eq!(build("b", &p).row("c3").unwrap().opens, Opens::Note);
         assert_eq!(opens_of(&p.tree(), &m), Some(Opens::Manuscript));
+    }
+
+    #[test]
+    fn a_note_inside_a_chapter_is_listed_and_no_other_node_is() {
+        let mut p = book();
+        apply(&mut p, |p| binder::create(p, "l1", "Local", "c1", 0, NewNode::Note)).unwrap();
+        // Excluded, but a scene with a card still.
+        apply(&mut p, |p| binder::set_excluded(p, "c2", true)).unwrap();
+        let v = build("b", &p);
+        assert_eq!(v.local_notes.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(), ["Local"]);
+        apply(&mut p, |p| binder::delete(p, "l1")).unwrap();
+        assert!(build("b", &p).local_notes.is_empty());
     }
 
     #[test]

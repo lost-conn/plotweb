@@ -967,6 +967,7 @@ pub(super) fn render(__scope: &mut RenderScope, state: BookState, store: AppStor
                 span { class: "bsec-label", "Notes" }
                 span { class: "bsec-count", {move || store.binder.get().map(|v| v.notes_count.to_string()).unwrap_or_default()} }
                 {tools::header_button(__scope, "tool-timeline", "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store))}
+                {tools::header_button(__scope, "tool-connections", "Connections", TablerIcon::Affiliate, move || tools::connections(state, store))}
                 {tools::header_button(__scope, "tool-new-note", "New note", TablerIcon::Plus, move || {
                     create_and_rename(state, store, NOTES_ROOT, NewNode::Note, "Untitled note")
                 })}

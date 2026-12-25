@@ -118,6 +118,7 @@ fn warm_overrides(dark: bool) -> String {
   --pw-wash: rgba(32, 201, 151, 0.13);
   --pw-event: #5b3d1e;
   --pw-event-hover: #74502a;
+  --pw-join: #6b625a;
   --pw-life: rgba(231, 224, 216, 0.13);
   --pw-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --pw-shadow-2: 0 4px 16px -2px rgba(0, 0, 0, 0.55);
@@ -138,6 +139,7 @@ fn warm_overrides(dark: bool) -> String {
   --pw-wash: rgba(18, 184, 134, 0.11);
   --pw-event: #f8d9c6;
   --pw-event-hover: #f3c5a9;
+  --pw-join: #b3a698;
   --pw-life: rgba(110, 90, 70, 0.17);
   --pw-shadow-1: 0 1px 2px rgba(60, 45, 30, 0.07);
   --pw-shadow-2: 0 4px 16px -2px rgba(60, 45, 30, 0.13);

@@ -26,8 +26,11 @@ mod columns;
 #[cfg(any(target_arch = "wasm32", test))]
 mod columns_motion;
 mod composing;
+mod connections;
+mod connections_layout;
 mod css;
 mod feedback;
+mod kept_here;
 mod flush;
 mod follow;
 mod duplicate;
@@ -80,6 +83,8 @@ enum BookPane {
     BetaReaders,
     /// The notes on a timeline (`panes::notes`).
     Timeline,
+    /// Who is joined to whom (`panes::connections`).
+    Connections,
     /// A node in the pane's editor, note mode (a role-less node: the note editor's tools).
     NoteEditor(String),
     History,
@@ -337,6 +342,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
     // Where the author left this project on this device (P9c, Q6).
     open_ms::restore(state);
     panes::timeline::restore(state);
+    panes::connections::restore(state);
     // The manuscript filter's result, once per write or filter change (P8d).
     ms_filter::install(state, store);
     // How much feedback waits on each manuscript.
@@ -1015,6 +1021,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
                 {panes::typography::render(__scope, state, store, pane)}
                 {views::beta_readers(__scope, state, store, pane)}
                 {panes::notes::render(__scope, state, store, pane)}
+                {panes::connections::render(__scope, state, store, pane)}
                 {panes::history::render(__scope, state, store, pane)}
                 {panes::calendar::render(__scope, state, store, pane)}
             }
@@ -1027,6 +1034,7 @@ pub fn book_page(book_id: String) -> NodeHandle {
         Fragment {
             style { {css::TYPOGRAPHY_CSS} }
             style { {css::NOTES_CSS} }
+            style { {css::CONNECTIONS_CSS} }
             style { {css::BOOK_WORKSPACE_CSS} }
             style { {css::BINDER_CSS} }
             style { {crate::components::dialog::DIALOG_CSS} }
@@ -1283,6 +1291,7 @@ fn render_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> 
     let binder = tools::tool(__scope, "Binder", TablerIcon::LayoutSidebar, move || store.sidebar_open.update(|o| *o = !*o));
     let layout = tools::tool(__scope, "Layout", TablerIcon::LayoutGrid, move || tools::toggle_presets(state));
     let timeline = tools::tool(__scope, "Timeline", TablerIcon::Timeline, move || tools::timeline(state, store));
+    let connections = tools::tool(__scope, "Connections", TablerIcon::Affiliate, move || tools::connections(state, store));
     let typography = tools::tool(__scope, "Typography", TablerIcon::Typography, move || tools::typography(state, store));
     let manuscript = tools::tool(__scope, "New manuscript", TablerIcon::Books, move || manuscripts::open_new(state, store));
     let readers = tools::tool(__scope, "Beta readers", TablerIcon::Users, move || tools::beta_readers(state, store, None));
@@ -1299,6 +1308,7 @@ fn render_rail(__scope: &mut RenderScope, state: BookState, store: AppStore) -> 
             {layout}
             div { class: "rail-group", style: {move || writes()},
                 {timeline}
+                {connections}
                 {typography}
                 {manuscript}
             }

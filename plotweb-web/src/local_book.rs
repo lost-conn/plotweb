@@ -3160,24 +3160,28 @@ pub(crate) fn node_as_chapter(book_id: &str, id: &str) -> Option<Chapter> {
 pub(crate) fn node_as_note(book_id: &str, id: &str) -> Option<Note> {
     with_open_project(book_id, |p| {
         let tree = p.tree();
-        let record = tree.record(id).filter(|_| tree.is_live(id))?;
-        Some(Note {
-            id: id.to_string(),
-            book_id: book_id.to_string(),
-            title: record.title.clone(),
-            content: String::new(),
-            color: record.facets.color.clone(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            span: record.facets.span.clone(),
-            relative: record.facets.relative.clone(),
-            is_entity: record.facets.entity,
-            event_parent: record.facets.event_parent.clone(),
-            pinned: record.facets.pinned,
-            links: record.facets.links.clone().unwrap_or_default(),
-        })
+        tree.record(id).filter(|_| tree.is_live(id)).map(|record| record_as_note(book_id, record))
     })
     .flatten()
+}
+
+/// A node's record as the note it is: what the structure holds of it, never its text.
+pub(crate) fn record_as_note(book_id: &str, record: &plotweb_common::tree::NodeRecord) -> Note {
+    Note {
+        id: record.id.0.clone(),
+        book_id: book_id.to_string(),
+        title: record.title.clone(),
+        content: String::new(),
+        color: record.facets.color.clone(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        span: record.facets.span.clone(),
+        relative: record.facets.relative.clone(),
+        is_entity: record.facets.entity,
+        event_parent: record.facets.event_parent.clone(),
+        pinned: record.facets.pinned,
+        links: record.facets.links.clone().unwrap_or_default(),
+    }
 }
 
 /// Add the sections REST serves (`/sections`: nested ones included) to the open book's

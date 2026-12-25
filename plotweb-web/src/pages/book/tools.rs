@@ -120,6 +120,23 @@ pub(super) fn timeline(state: BookState, store: AppStore) {
     store.sidebar_open.set(false);
 }
 
+/// Who is joined to whom, from the note last open. A page some pane shows already is only
+/// focused, as it was left.
+pub(super) fn connections(state: BookState, store: AppStore) {
+    if state.split {
+        if state.layout.with(|l| l.find(&View::Connections)).is_none() {
+            panes::connections::start(state, store);
+        }
+        stage::open_tool(state, store, BookPane::Connections, How::pressed());
+        return;
+    }
+    if !matches!(state.focused().view.get(), BookPane::Connections) {
+        panes::connections::start(state, store);
+    }
+    surface::show(state, store, BookPane::Connections);
+    store.sidebar_open.set(false);
+}
+
 /// The open manuscript's pages (P9c), named only when there are several.
 pub(super) fn preview(state: BookState, store: AppStore) {
     let manuscript = open_ms::param(state, store);

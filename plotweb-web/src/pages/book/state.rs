@@ -426,6 +426,8 @@ pub(super) struct BookState {
     pub timeline_drop: Signal<Option<f32>>,
     /// The window it shows, what is folded, followed or open in it.
     pub timeline: super::panes::timeline::TimelineView,
+    /// Whose connections are shown, and what is open in them.
+    pub connections: super::panes::connections::ConnectionsView,
     /// Whether excluded and cut scenes show too (P8c, §3.3): off by default.
     pub timeline_unread: Signal<bool>,
     /// The event being dragged, to nest it or take it out.
@@ -768,6 +770,7 @@ impl BookState {
             timeline_dragging: Signal::new(None),
             timeline_drop: Signal::new(None),
             timeline: super::panes::timeline::TimelineView::new(),
+            connections: super::panes::connections::ConnectionsView::new(),
             timeline_unread: Signal::new(false),
             ribbon_dragging: Signal::new(None),
             ribbon_over: Signal::new(None),

@@ -52,7 +52,7 @@ fn timeline_place() -> Option<f64> {
 
 /// Run `f` once laid out, and again once a page switch has surely landed, while the
 /// book page is still the one open.
-fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
+pub(super) fn twice(state: BookState, f: impl Fn() + Clone + 'static) {
     for delay in [0, 250] {
         let f = f.clone();
         rinch_core::reactive::unowned(|| {

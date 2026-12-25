@@ -1349,6 +1349,300 @@ pub(super) const NOTES_CSS: &str = r#"
 }
 "#;
 
+/// The Connections view (`panes/connections.rs`, `design/08-graph-mockup.html`). Its forms are
+/// classes the pane gets from its own drawn width (`connections_layout::form`), never a
+/// media query; everything the lines end at has its place worked out in Rust.
+pub(super) const CONNECTIONS_CSS: &str = r#"
+.cn { font-family: var(--pw-font-ui); display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; flex: 1; }
+.cn-header { flex: none; }
+.cn .tl-seg { flex: none; }
+.cn .tl-seg button { flex: none; max-width: none; }
+.cn .tl-btn[disabled] { opacity: .45; cursor: default; }
+.cn-go { position: relative; z-index: 20; width: 180px; }
+.cn-go input {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    font-size: 14px;
+    padding: 5px 10px;
+    color: var(--rinch-color-text);
+    background: var(--rinch-color-surface);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 6px;
+}
+.cn-go input::placeholder { color: var(--rinch-color-dimmed); opacity: 1; }
+.cn-go input:focus { outline: 2px solid var(--rinch-color-teal-6); outline-offset: -1px; }
+.cn-res {
+    position: absolute;
+    top: 38px;
+    left: 0;
+    width: 250px;
+    box-sizing: border-box;
+    padding: 5px;
+    background: var(--rinch-color-surface);
+    border: 1px solid var(--rinch-color-border);
+    border-radius: 8px;
+    box-shadow: var(--pw-shadow-2);
+}
+.cn-res button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border: 0;
+    background: none;
+    color: var(--rinch-color-text);
+    padding: 6px 9px;
+    border-radius: 4px;
+    font: inherit;
+    font-size: 14px;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-res button:hover { background: var(--pw-hairline); }
+.cn-pop-q { margin-top: 10px; font-size: 13px; line-height: 1.4; color: var(--rinch-color-dimmed); }
+.cn-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.cn-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 0 18px 18px; box-sizing: border-box; }
+.cn-one { position: relative; margin: 0 auto; }
+.cn-col { position: absolute; top: 0; }
+
+/* The marks: the shape says what a note is, the colour is its own. */
+.cn-g { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; }
+.cn-g::before { content: ""; display: block; box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.cn-g.is-both::before { width: 14px; border-radius: 5px; }
+.cn-g.is-ev::before { width: 14px; height: 6px; border-radius: 2px; }
+.cn-g.is-lo::before { background: none; border-radius: 2px; border: 2px solid currentColor; }
+.cn-g.is-no::before { width: 12px; height: 12px; background: none; border: 1.5px dashed currentColor; }
+.cn-c-none { color: var(--rinch-color-dimmed); }
+.cn-g.is-ev { color: var(--rinch-color-orange-6); }
+.cn-c-teal { color: var(--rinch-color-teal-6); }
+.cn-c-blue { color: var(--rinch-color-blue-6); }
+.cn-c-violet { color: var(--rinch-color-violet-6); }
+.cn-c-pink { color: var(--rinch-color-pink-6); }
+.cn-c-red { color: var(--rinch-color-red-6); }
+.cn-c-orange { color: var(--rinch-color-orange-6); }
+.cn-c-yellow { color: var(--rinch-color-yellow-6); }
+.cn-c-green { color: var(--rinch-color-green-6); }
+.cn-c-gray { color: var(--rinch-color-gray-6); }
+
+/* A name: its mark, how it is joined, and what else it is joined to. */
+.book-workspace .cn h2, .book-workspace .cn h3 { font-family: var(--pw-font-ui); }
+.cn-h, .cn-loose-h { font-size: 13px; font-weight: 600; line-height: 20px; color: var(--rinch-color-text); white-space: nowrap; }
+.cn-h { box-sizing: border-box; padding: 12px 6px 0; }
+.cn-num { font-weight: 400; color: var(--rinch-color-dimmed); margin-left: 5px; }
+.cn-row { display: flex; align-items: center; min-width: 0; height: 30px; }
+.cn-col .cn-row, .cn-col .cn-h { position: absolute; left: 0; right: 0; }
+.cn-n {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 1 auto;
+    min-width: 0;
+    height: 28px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-text);
+    font: inherit;
+    font-size: 14.5px;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-t { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cn-m { flex: none; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 400; white-space: nowrap; color: var(--rinch-color-dimmed); }
+/* "after The survey is sold" gives way before the name does. */
+.cn-m.is-long { flex: 0 8 auto; min-width: 48px; max-width: none; }
+.cn-n:hover, .cn-more:hover, .cn-s:hover { background: var(--pw-hairline); }
+.cn-row.is-on .cn-n { background: var(--pw-wash); color: var(--rinch-color-teal-text, var(--rinch-color-teal-6)); font-weight: 600; }
+.cn-row.is-away { opacity: .4; }
+.cn-more {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 26px;
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-dimmed);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+.cn-row.is-under { box-sizing: border-box; margin-left: 13px; padding-left: 12px; border-left: 1.5px solid var(--rinch-color-border); }
+.cn-row.is-under .cn-n { height: 25px; font-size: 13.5px; color: var(--rinch-color-dimmed); }
+.cn-row.is-under .cn-n:hover { color: var(--rinch-color-text); }
+.cn-link {
+    border: 0;
+    border-radius: 5px;
+    background: none;
+    color: var(--rinch-color-dimmed);
+    font: inherit;
+    font-size: 14px;
+    min-width: 0;
+    padding: 3px 6px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.cn-link:hover { color: var(--rinch-color-text); text-decoration: underline; }
+.cn-col.is-left .cn-h { text-align: right; }
+.cn-col.is-left .cn-row, .cn-col.is-left .cn-n { flex-direction: row-reverse; }
+.cn-col.is-left .cn-n { text-align: right; }
+.cn-col.is-left .cn-row.is-under { margin-left: 0; padding-left: 0; border-left: 0; margin-right: 13px; padding-right: 12px; border-right: 1.5px solid var(--rinch-color-border); }
+.cn-n:focus-visible, .cn-more:focus-visible, .cn-s:focus-visible, .cn-link:focus-visible, .cn-res button:focus-visible {
+    outline: 2px solid var(--rinch-color-teal-6);
+    outline-offset: -2px;
+}
+
+/* The lines: thicker with every scene and event together, thin for $, dotted for @. */
+.cn-edges { position: absolute; left: 0; top: 0; pointer-events: none; }
+.cn-edges path, .cn-bar path { fill: none; stroke: var(--pw-join); stroke-linecap: round; }
+.cn path.cn-t3 { stroke-width: 5px; }
+.cn path.cn-t2 { stroke-width: 3.2px; }
+.cn path.cn-t1 { stroke-width: 1.9px; }
+.cn path.cn-rf { stroke-width: 1.1px; }
+.cn path.cn-mn { stroke-width: 1.5px; stroke-dasharray: 0.1px 5px; }
+.cn-edges path.is-hot { stroke: var(--rinch-color-teal-6); }
+.cn-edges path.is-away { opacity: .3; }
+.cn-bar { flex: none; width: 26px; height: 8px; }
+
+/* The middle note, and what is said under it. */
+.cn-me {
+    box-sizing: border-box;
+    padding: 10px 14px 11px;
+    border: 1.5px solid var(--rinch-color-border);
+    border-radius: 10px;
+    background: var(--rinch-color-surface);
+    text-align: center;
+}
+.cn-me.is-no { border-style: dashed; }
+.cn-me-t { font-family: var(--pw-font-display); font-size: 23px; line-height: 1.15; margin-top: 3px; overflow-wrap: anywhere; }
+.cn-me-k { font-size: 13px; color: var(--rinch-color-dimmed); }
+.cn-dt { padding: 14px 2px 0; font-size: 14px; }
+.cn-dt-h { margin: 0 0 8px; font-size: 14.5px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.cn-dt-s { margin: 12px 0 2px; font-size: 13px; font-weight: 600; color: var(--rinch-color-dimmed); }
+.cn-dt-p { margin: 8px 0 0; font-size: 14px; line-height: 1.4; color: var(--rinch-color-dimmed); overflow-wrap: anywhere; }
+.cn-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.cn-acts .tl-btn { flex: none; white-space: nowrap; }
+.cn-s {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--rinch-color-text);
+    padding: 3px 4px;
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.35;
+    text-align: left;
+    cursor: pointer;
+}
+.cn-s.is-aside { color: var(--rinch-color-dimmed); }
+.cn-tick { flex: none; width: 4px; height: 14px; border-radius: 2px; }
+.cn-tick.tone-0 { background: var(--rinch-color-teal-6); }
+.cn-tick.tone-1 { background: var(--rinch-color-violet-6); }
+.cn-tick.tone-2 { background: var(--rinch-color-blue-6); }
+.cn-tick.tone-3 { background: var(--rinch-color-pink-6); }
+.cn-tick.is-cut { background: var(--rinch-color-dimmed); }
+.cn-tick.is-event { width: 10px; height: 5px; margin: 0 -3px; background: var(--rinch-color-orange-6); }
+.cn-key { display: flex; flex-wrap: wrap; flex: none; gap: 4px 18px; padding: 8px 18px; border-top: 1px solid var(--pw-hairline); font-size: 13px; color: var(--rinch-color-dimmed); }
+.cn-key > span { display: inline-flex; align-items: center; gap: 7px; }
+
+/* Loose ends. */
+.cn-loose { display: flex; flex-wrap: wrap; gap: 0 34px; align-items: flex-start; }
+.cn-loose-col { flex: 1 1 28%; min-width: 0; }
+.cn.is-side .cn-loose-col { flex: 0 0 45%; }
+.cn-loose-h { margin: 12px 0 0; }
+.cn-why { margin: 2px 0 8px; font-size: 13.5px; line-height: 1.45; color: var(--rinch-color-dimmed); }
+.cn-none { margin: 0; padding: 8px 0; font-size: 14px; color: var(--rinch-color-dimmed); }
+.cn-res .cn-none { padding: 6px 9px; }
+
+/* The map. */
+.cn-map { position: relative; margin: 0 auto; }
+.cn-dot {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    cursor: pointer;
+}
+.cn-lb {
+    position: absolute;
+    box-sizing: border-box;
+    padding: 0 2px;
+    font-size: 12.5px;
+    line-height: 16px;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-radius: 3px;
+    background: var(--rinch-color-body);
+    color: var(--rinch-color-text);
+}
+.cn-dot.is-middle { box-shadow: 0 0 0 2px var(--rinch-color-teal-6); border-radius: 50%; }
+.cn-dot.is-on { z-index: 4; }
+.cn-dot.is-on .cn-lb { color: var(--rinch-color-teal-text, var(--rinch-color-teal-6)); }
+.cn-dot.is-away { opacity: .16; }
+.cn-dot:focus-visible { outline: 2px solid var(--rinch-color-teal-6); outline-offset: 1px; }
+.cn-edges.is-map path.cn-t3 { stroke-width: 3.1px; }
+.cn-edges.is-map path.cn-t2 { stroke-width: 2px; }
+.cn-edges.is-map path.cn-t1 { stroke-width: 1.2px; }
+.cn-edges.is-map path.cn-rf { stroke-width: .7px; }
+.cn-edges.is-map path.cn-mn { stroke-width: 1px; }
+.cn-edges.is-map path { opacity: .55; }
+.cn-edges.is-map.is-lit path { opacity: .12; }
+.cn-edges.is-map path.is-hot, .cn-edges.is-map.is-lit path.is-hot { opacity: 1; }
+.cn-panel { flex: none; width: 250px; box-sizing: border-box; padding: 0 16px 16px; overflow-y: auto; border-left: 1px solid var(--pw-hairline); }
+.cn.is-side .cn-body { flex-direction: column; }
+.cn.is-side .cn-panel { width: 100%; height: 170px; border-left: 0; border-top: 1px solid var(--pw-hairline); }
+
+/* The one-sided form, and the list a narrow pane and a phone read. */
+.cn.is-side .cn-go { width: 138px; }
+.cn.is-list .tl-title { flex: 1 0 100%; font-size: 24px; }
+.cn.is-list .tl-gap { display: none; }
+.cn.is-list .cn-header { padding: 12px 14px 8px; }
+.cn.is-list .cn-go { flex: 1 1 120px; width: auto; }
+.cn.is-list .cn-go input { min-height: 38px; }
+.cn.is-list .tl-btn { min-height: 38px; }
+/* Said outright: the desktop leaves the text of a taller button at its top. */
+.cn .tl-btn, .cn .tl-seg button { display: inline-flex; align-items: center; justify-content: center; }
+.cn.is-list .tl-seg { flex: 1 1 100%; order: 2; }
+.cn.is-list .tl-seg button { flex: 1; max-width: none; min-height: 38px; }
+.cn.is-list .cn-scroll { padding: 0 14px 24px; }
+.cn.is-list .cn-one { width: auto; }
+.cn.is-list .cn-col, .cn.is-list .cn-col .cn-row, .cn.is-list .cn-col .cn-h { position: static; }
+.cn.is-list .cn-col.is-left { display: none; }
+.cn.is-list .cn-me { margin-top: 4px; }
+.cn.is-list .cn-h { padding: 18px 4px 4px; }
+.cn.is-list .cn-row { height: auto; min-height: 44px; border-bottom: 1px solid var(--pw-hairline); }
+.cn.is-list .cn-n { flex: 1; height: auto; min-height: 42px; padding: 4px; font-size: 15.5px; }
+.cn.is-list .cn-t { flex: 1; white-space: normal; line-height: 1.25; }
+.cn.is-list .cn-more { width: 46px; height: 42px; }
+.cn.is-list .cn-row.is-under { min-height: 40px; border-bottom: 0; }
+.cn.is-list .cn-row.is-under .cn-n { height: auto; min-height: 38px; font-size: 15px; }
+.cn.is-list .cn-link { min-height: 40px; }
+.cn.is-list .cn-in { padding: 0 4px 14px 24px; border-bottom: 1px solid var(--pw-hairline); }
+.cn.is-list .cn-s { min-height: 40px; }
+.cn.is-list .cn-res button { min-height: 40px; }
+.cn.is-list .tl-pop { right: 14px; }
+"#;
+
 /// CSS for the book workspace layout.
 ///
 /// Stage 4b (`design/02-screens.html` `#chapters`): content up, tools down.
