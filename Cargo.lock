@@ -2588,7 +2588,7 @@ dependencies = [
 [[package]]
 name = "rinch-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -2598,7 +2598,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-collab"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-editor-core",
  "thiserror 1.0.69",
@@ -2608,7 +2608,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "pulldown-cmark 0.12.2",
  "regex",
@@ -2621,7 +2621,7 @@ dependencies = [
 [[package]]
 name = "rinch-storage"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "dirs",
  "js-sys",
@@ -2633,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "rinch-words"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "regex",
  "unicode-segmentation",

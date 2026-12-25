@@ -396,19 +396,20 @@ source.
   which our `default-features = false` build requires; rhypedb `master` may not
   have it yet). Once that merges to `master`, repin all three `rhypedb-*` deps in
   the root `Cargo.toml` (and the matching note in `Cargo.toml` / `Dockerfile`).
-- **rinch** is pinned to `rev = d7be593…` in `plotweb-web/Cargo.toml`, kept in
+- **rinch** is pinned to `rev = 7498cdb…` in `plotweb-web/Cargo.toml`, kept in
   sync with the `Dockerfile`'s `RINCH_COMMIT` (and the `rinch-*` git deps in the
   root `Cargo.toml`, `plotweb-crdt` and `plotweb-server` — they must all name the
   same rev). **rinch comes from our fork, `lost-conn/rinch`, branch `plotweb`**
   (upstream `main` plus any unmerged upstream PRs we depend on), rather than from
   `joeleaver/rinch` directly, so every commit we ship against stays reachable.
-  `d7be593` is the current tip of that branch: upstream `main` at ba98c4f98 plus six
+  `7498cdb` is the current tip of that branch: upstream `main` at ba98c4f98 plus seven
   of our pull requests still open upstream: joeleaver/rinch#3878
   (`EditorHandle::finish_composition`; a composed word is written where it was begun
   when the author leaves it), #3880 (a click inside an `<svg>`), #3881 (marks waiting
   at a caret; `EditorHandle::on_stored_marks_change`), #3885 (native replies over 10 MB), #3888
-  (the document hears of a cancelled touch) and #3889 (a native request is limited by its
-  silence, not its whole length). Repin every site above as the
+  (the document hears of a cancelled touch), #3889 (a native request is limited by its
+  silence, not its whole length) and #3890 (the caret keeps its place when a remote update also
+  adds or removes a block). Repin every site above as the
   `plotweb` branch advances; all sites must name the same rev.
 - **yrs moves with rinch.** rinch builds its editor CRDT on yrs 0.28.2 from
   `joeleaver/yrs-fork`, pinned by rev in rinch's own root `Cargo.toml`. We read body
@@ -433,7 +434,8 @@ source.
   Whole-number attributes are encoded differently, and both versions read both
   encodings. Two Markdown conversions changed, both for the better: the text on the
   line under a lone `<br>` is kept on import, and overlapping marks nest properly on
-  export. e37dc91 → d7be593 leaves both crates untouched. The advice below still holds
+  export. e37dc91 → d7be593 leaves both crates untouched.
+  d7be593 → 7498cdb changes where rinch-editor-collab puts the caret, not what it writes. The advice below still holds
   for every bump. Server and SPA ship together, but a browser tab still running a pre-deploy bundle, or a
   native desktop build from before the bump, is such a peer — reload open tabs
   and rebuild the desktop app after a rinch bump.

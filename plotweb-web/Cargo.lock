@@ -3331,7 +3331,7 @@ dependencies = [
 [[package]]
 name = "rinch"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -3387,7 +3387,7 @@ dependencies = [
 [[package]]
 name = "rinch-android"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "android-activity",
  "base64 0.22.1",
@@ -3400,7 +3400,7 @@ dependencies = [
 [[package]]
 name = "rinch-clipboard"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "arboard",
  "js-sys",
@@ -3413,7 +3413,7 @@ dependencies = [
 [[package]]
 name = "rinch-components"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-core",
  "rinch-macros",
@@ -3425,7 +3425,7 @@ dependencies = [
 [[package]]
 name = "rinch-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "thiserror 1.0.69",
  "tracing",
@@ -3435,7 +3435,7 @@ dependencies = [
 [[package]]
 name = "rinch-debug"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
@@ -3447,7 +3447,7 @@ dependencies = [
 [[package]]
 name = "rinch-dom"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -3493,7 +3493,7 @@ dependencies = [
 [[package]]
 name = "rinch-editable"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-words",
 ]
@@ -3501,7 +3501,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-collab"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-editor-core",
  "thiserror 1.0.69",
@@ -3511,7 +3511,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-core"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "pulldown-cmark",
  "regex",
@@ -3524,7 +3524,7 @@ dependencies = [
 [[package]]
 name = "rinch-editor-view"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-core",
  "rinch-editor-collab",
@@ -3535,7 +3535,7 @@ dependencies = [
 [[package]]
 name = "rinch-http"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "js-sys",
  "rinch-core",
@@ -3548,7 +3548,7 @@ dependencies = [
 [[package]]
 name = "rinch-macros"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3558,7 +3558,7 @@ dependencies = [
 [[package]]
 name = "rinch-platform"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "peniko",
  "vello",
@@ -3568,7 +3568,7 @@ dependencies = [
 [[package]]
 name = "rinch-renderer"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "rinch-core",
  "thiserror 1.0.69",
@@ -3580,7 +3580,7 @@ dependencies = [
 [[package]]
 name = "rinch-spell"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "dispatch2",
  "icu_normalizer",
@@ -3596,7 +3596,7 @@ dependencies = [
 [[package]]
 name = "rinch-storage"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "dirs",
  "js-sys",
@@ -3608,7 +3608,7 @@ dependencies = [
 [[package]]
 name = "rinch-tabler-icons"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "heck",
  "rinch-core",
@@ -3620,12 +3620,12 @@ dependencies = [
 [[package]]
 name = "rinch-theme"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 
 [[package]]
 name = "rinch-web"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "js-sys",
  "rinch",
@@ -3641,7 +3641,7 @@ dependencies = [
 [[package]]
 name = "rinch-words"
 version = "0.1.0"
-source = "git+https://github.com/lost-conn/rinch?rev=d7be593#d7be5930305065d8cad66271a14899042ed86406"
+source = "git+https://github.com/lost-conn/rinch?rev=7498cdb#7498cdba92447ca03700b149afc60771876e342d"
 dependencies = [
  "icu_segmenter",
  "regex",
