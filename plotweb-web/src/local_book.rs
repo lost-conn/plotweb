@@ -594,17 +594,16 @@ fn decide_publish(
     }
     let mut keep: Vec<Vec<u8>> = replaced.clone();
     let mut theirs = match stored {
-        None | Some(Stored::Absent) => return Publish { bytes: Some(queued), keep },
+        None | Some(Stored::Absent) => return Publish { bytes: Some(queued), keep, keep_stored: false },
         Some(Stored::Torn) => {
             log::warn!("local-first: {label}: what is stored did not read whole; publishing this tab's copy");
-            return Publish { bytes: Some(queued), keep };
+            return Publish { bytes: Some(queued), keep, keep_stored: true };
         }
         Some(Stored::Whole(doc)) => match load_stored(&doc) {
             Some(theirs) => theirs,
             None => {
-                log::warn!("local-first: {label}: what is stored does not load; keeping it aside");
-                keep.push(doc.snapshot);
-                return Publish { bytes: Some(queued), keep };
+                log::warn!("local-first: {label}: what is stored does not load");
+                return Publish { bytes: Some(queued), keep, keep_stored: true };
             }
         },
     };
@@ -614,7 +613,7 @@ fn decide_publish(
     // under the `SET_ASIDE` the replacement just recorded, so its changes built on what
     // the server refused are carried over by content ([`carry_stored`]) or kept aside.
     if replace && (within(&queued, &mut theirs) || replaced.iter().any(|r| within(r, &mut theirs))) {
-        return Publish { bytes: Some(queued), keep };
+        return Publish { bytes: Some(queued), keep, keep_stored: false };
     }
     let set_aside = SET_ASIDE.with(|s| s.borrow().get(label).cloned().unwrap_or_default());
     let (merge, bytes) = match merge_into_open(label, &mut theirs, &set_aside, decided) {
@@ -631,7 +630,7 @@ fn decide_publish(
                 }
                 (merge, copy.save())
             }
-            Err(_) => return Publish { bytes: Some(queued), keep },
+            Err(_) => return Publish { bytes: Some(queued), keep, keep_stored: false },
         },
     };
     match merge {
@@ -650,7 +649,7 @@ fn decide_publish(
             }
         }
     }
-    Publish { bytes: Some(bytes), keep }
+    Publish { bytes: Some(bytes), keep, keep_stored: false }
 }
 
 /// Whether the copy `ours` (bytes) already holds everything of `theirs`, by history or by
@@ -2419,16 +2418,16 @@ async fn after_replay(
                 .publish_with(None, |stored| {
                     let now = match stored {
                         Some(Stored::Whole(now)) => crate::stored_merge::load_stored(&now),
-                        Some(Stored::Absent) | None => return Publish { bytes: Some(replacement), keep: Vec::new() },
+                        Some(Stored::Absent) | None => return Publish { bytes: Some(replacement), keep: Vec::new(), keep_stored: false },
                         Some(Stored::Torn) => None,
                     };
                     match now {
                         Some(now) if legacy_copy_after_replay(&now, marker.as_deref()) == LegacyCopy::Spent => {
-                            Publish { bytes: Some(replacement), keep: Vec::new() }
+                            Publish { bytes: Some(replacement), keep: Vec::new(), keep_stored: false }
                         }
                         now => {
                             *instead.borrow_mut() = Some(now);
-                            Publish { bytes: None, keep: Vec::new() }
+                            Publish { bytes: None, keep: Vec::new(), keep_stored: false }
                         }
                     }
                 })
@@ -5343,6 +5342,30 @@ mod tests {
         crate::unstored::keep_now();
         assert!(crate::unstored::entries_for_test().is_empty(), "nothing is waiting");
         BOOK.with(|b| *b.borrow_mut() = None);
+    }
+
+    /// A stored project that does not open here is kept as it is before this tab's is
+    /// published over it, once; not when nothing in it was unsent (the server has it).
+    #[test]
+    fn a_stored_project_that_does_not_open_is_kept_before_it_is_replaced() {
+        for (unsent, copies) in [(true, 1), (false, 0)] {
+            let (_dir, store, ds) = new_store();
+            let (_, mut device) = server_and_device();
+            block_on(ds.publish_snapshot(b"not a document")).unwrap();
+            if unsent {
+                block_on(crate::local_store::remember_unsent_in(&store, "project:b", "b")).unwrap();
+            }
+            let persister = Persister::opened(ds.clone(), &mut device);
+            persister.persist_project(&mut device);
+            persister.persist_project(&mut device);
+            assert!(block_on(stored_project(&ds)).unwrap().is_some());
+            let kept = block_on(crate::local_store::rescued_copies_in(&store)).unwrap();
+            assert_eq!(kept.len(), copies, "unsent: {unsent}");
+            for (doc, slot) in kept {
+                let copy = block_on(crate::local_store::read_rescued_copy_in(&store, &doc, &slot)).unwrap().unwrap();
+                assert_eq!(copy.snapshot, b"not a document");
+            }
+        }
     }
 
     /// The copy the changes were made on was replaced (a 409 met by another tab): only what

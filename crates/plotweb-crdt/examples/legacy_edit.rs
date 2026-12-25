@@ -2,6 +2,7 @@
 //!
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> order <id>…
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> append <text>
+//!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> newer <text>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> manuscript <ms id> <ms title> <scene id> <scene title> <pov note id>
 //!     cargo run -p plotweb-crdt --example legacy_edit -- <dir> outline <8 hex digits> <pov note id>
 //!
@@ -15,6 +16,10 @@
 //! `<dir>` holds the stored pieces: `snapshot`, then `delta-…` in filename order. The
 //! edited document is written to `<dir>/out`. `order` sets a `book:` document's chapter
 //! order; `append` adds a paragraph to a body.
+//!
+//! `newer` is not an old build's edit but a later one's: it adds text to the end of a body's
+//! first paragraph and puts a mark on it that no build knows yet
+//! (`e2e/tests/keep-unopenable.spec.ts`).
 //!
 //! `manuscript` (P8c) adds a second manuscript to a `project:` document, with one scene
 //! whose card names a note as its POV. Nothing in the UI makes a second manuscript yet
@@ -54,6 +59,27 @@ fn merged_body(pieces: &[Vec<u8>]) -> Vec<u8> {
     doc.transact().encode_state_as_update_v1(&StateVector::default())
 }
 
+/// A body with `text` at the end of its first paragraph, under a mark today's editor does
+/// not know.
+fn with_unknown_mark(body: &[u8], text: &str) -> Vec<u8> {
+    use yrs::updates::decoder::Decode;
+    use yrs::{Any, Array, Map, Out, ReadTxn, StateVector, Text, Transact};
+    let doc = yrs::Doc::new();
+    doc.transact_mut()
+        .apply_update(yrs::Update::decode_v1(body).expect("a yrs update"))
+        .expect("the update applies");
+    let content = doc.get_or_insert_array("content");
+    {
+        let mut txn = doc.transact_mut();
+        let Some(Out::YMap(block)) = content.get(&txn, 0) else { panic!("the body has no blocks") };
+        let Some(Out::YText(of)) = block.get(&txn, "text") else { panic!("its first block has no text") };
+        let end = of.len(&txn);
+        let mark = yrs::types::Attrs::from([("mark_of_a_later_build".into(), Any::Bool(true))]);
+        of.insert_with_attributes(&mut txn, end, text, mark);
+    }
+    doc.transact().encode_state_as_update_v1(&StateVector::default())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [dir, op, rest @ ..] = args.as_slice() else {
@@ -82,6 +108,10 @@ fn main() {
                 "content": [{ "type": "text", "text": rest.join(" ") }],
             }));
             plotweb_crdt::apply_content(&body, &doc.to_string(), BodyKind::Chapter).expect("write the body")
+        }
+        "newer" => {
+            let [text] = rest else { panic!("newer takes one text") };
+            with_unknown_mark(&merged_body(&pieces), text)
         }
         "manuscript" => {
             use plotweb_common::tree::{ManuscriptMeta, NodeId, pos};

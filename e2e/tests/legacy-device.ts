@@ -118,6 +118,14 @@ export async function legacyParagraph(page: Page, bookId: string, chapterId: str
 }
 
 /**
+ * Unsent text at the end of a chapter's first paragraph, as a PlotWeb newer than this one
+ * would store it: under a mark this build does not know, so it cannot open the document.
+ */
+export async function newerParagraph(page: Page, bookId: string, chapterId: string, text: string) {
+  await edit(page, bookId, `chapter:${chapterId}`, ["newer", text]);
+}
+
+/**
  * A second manuscript in the book's project, holding one scene whose POV is the note
  * `povNoteId` (P8c). Nothing in the UI makes a second manuscript yet (P9 will), so this
  * makes it with the project operations the client runs and leaves it unsent, for the

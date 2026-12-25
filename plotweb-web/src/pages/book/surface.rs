@@ -529,13 +529,16 @@ pub(super) fn note_open_body(store: AppStore, doc_id: String, text: String) {
 /// "Saved" is not said of an edit this device could not store and the server does not have
 /// ("not-stored", `crate::unstored::publish_not_stored`).
 ///
-/// Or unless there is no text to show ("unreadable", `crate::unreadable`).
+/// Or unless there is no text to show ("unreadable", `crate::unreadable`), or it holds a
+/// change this build cannot show and takes no typing ("not-editable").
 pub(super) fn shown_status(pane: PaneId, status: Signal<&'static str>) -> &'static str {
     let status = status.get();
     if crate::local_store::slow_to_open(pane) {
         "opening"
     } else if crate::local_store::no_text(pane) {
         "unreadable"
+    } else if crate::local_store::cannot_edit(pane) {
+        "not-editable"
     } else if status != "not-opened" && crate::local_store::could_not_open(pane) {
         "not-read"
     } else if status == "saved" && not_stored(pane) {
@@ -558,6 +561,10 @@ fn not_stored(pane: PaneId) -> bool {
 
 /// The save line's "not-stored" ([`shown_status`]). The banner says the rest.
 pub(super) const NOT_STORED: &str = "Not saved yet \u{2014} trying again";
+
+/// The save line's "not-editable" ([`shown_status`], `local_store::check_editable`).
+pub(super) const NOT_EDITABLE: &str = "Can\u{2019}t be edited here \u{2014} this version of PlotWeb can\u{2019}t read a \
+     newer change to it. What you wrote is kept. Update PlotWeb, then open it again.";
 
 /// The save line's "not-read" ([`shown_status`]).
 pub(super) const NOT_READ: &str =

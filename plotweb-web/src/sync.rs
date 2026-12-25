@@ -935,6 +935,7 @@ fn exchange_body(label: String, doc: Doc) {
                     let applied = crate::local_store::with_body_session(&doc_id, |s| {
                         s.handle.collab_receive(&diff)
                     });
+                    crate::local_store::change_received(&doc_id);
                     if applied == Some(true) {
                         let doc_id = doc_id.clone();
                         crate::local_store::spawn(async move {
@@ -1244,7 +1245,8 @@ fn pull_body(doc_id: String, book_id: String, fingerprint: String, pull: Pull) {
                     }
                     Ok(HeadlessInstall::LocalAhead) => local_copy_is_ahead(&doc_id, &book_id),
                     Ok(HeadlessInstall::Unreadable) => log::warn!(
-                        "sync sweep {doc_id}: this device's copy does not load; not replacing it"
+                        "sync sweep {doc_id}: this device's copy does not load, and may hold what the server lacks; \
+                         not replacing it"
                     ),
                     Err(e) => log::warn!("sync sweep {doc_id}: not installed: {e}"),
                 }

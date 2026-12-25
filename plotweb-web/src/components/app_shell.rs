@@ -529,9 +529,10 @@ fn rescue_banner(store: AppStore) -> NodeHandle {
 
             span {
                 {move || {
-                    let n = store.rescued.get().len();
-                    let what = if n == 1 { "a copy" } else { "copies" };
-                    format!("This device kept {what} of work that never reached the server ({n}).")
+                    let all = store.rescued.get();
+                    let unopened =
+                        all.iter().filter(|(d, s)| crate::local_store::rescue_does_not_open(d, s)).count();
+                    rescue_message(all.len() - unopened, unopened)
                 }}
             }
 
@@ -544,6 +545,36 @@ fn rescue_banner(store: AppStore) -> NodeHandle {
                 }
             }
         }
+    }
+}
+
+/// The banner's sentence for `shown` copies that can be read, and `unopened` that cannot
+/// (`local_store::rescue_does_not_open`).
+fn rescue_message(shown: usize, unopened: usize) -> String {
+    let what = |n: usize| if n == 1 { "a copy" } else { "copies" };
+    let mut said = Vec::new();
+    if shown > 0 {
+        said.push(format!("This device kept {} of work that never reached the server ({shown}).", what(shown)));
+    }
+    if unopened > 0 {
+        said.push(format!(
+            "This version of PlotWeb can\u{2019}t open {} of your work stored on this device, and kept {} unchanged ({unopened}). \
+             A newer version may be able to show {}.",
+            what(unopened),
+            if unopened == 1 { "it" } else { "them" },
+            if unopened == 1 { "it" } else { "them" },
+        ));
+    }
+    said.join(" ")
+}
+
+/// What the viewer says above a copy, by whether it opens here.
+fn rescue_about(opens: bool) -> &'static str {
+    if opens {
+        "This text was in this browser when the server replaced the document. Copy anything you still want, then discard it."
+    } else {
+        "This version of PlotWeb can\u{2019}t open this copy, or not all of it, so it is kept exactly as it was stored. \
+         A newer version may be able to show it: don\u{2019}t discard it if text of yours is missing."
     }
 }
 
@@ -579,7 +610,9 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                     div { style: "font-weight: 600;", "Kept on this device" }
                     div {
                         style: "font-size: 13px; color: var(--rinch-color-dimmed); margin-top: 2px;",
-                        "This text was in this browser when the server replaced the document. Copy anything you still want, then discard it."
+                        {move || rescue_about(
+                            !store.rescue_open.get().is_some_and(|(d, s)| crate::local_store::rescue_does_not_open(&d, &s)),
+                        )}
                     }
                 }
 
@@ -589,9 +622,13 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                         let Some(json) = store.rescue_text.get() else {
                             return String::new();
                         };
-                        let Some((doc_id, _)) = store.rescue_open.get() else {
+                        let Some((doc_id, slot)) = store.rescue_open.get() else {
                             return String::new();
                         };
+                        // Nothing is shown, so there is nothing to say of it.
+                        if json.is_empty() {
+                            return String::new();
+                        }
                         if doc_id.starts_with("project:") || doc_id.starts_with("book:") {
                             return "This device's chapters and notes for the project, as they were \
                                     when its changes could not be synced. Redo what is missing."
@@ -613,6 +650,9 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                             .filter(|p| !live.iter().any(|l| l.contains(p.as_str())))
                             .count();
                         match only_here {
+                            0 if crate::local_store::rescue_does_not_open(&doc_id, &slot) => {
+                                "What can be read of this copy is already in the chapter.".to_string()
+                            }
                             0 => "Everything in this copy is already in the chapter — \
                                   nothing here is missing from it."
                                 .to_string(),
@@ -629,7 +669,7 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
                     match store.rescue_text.get() {
                         None => div { "Reading…" },
                         Some(json) if json.is_empty() => div {
-                            "This copy could not be projected back to text. The bytes are still stored on this device."
+                            "This copy can\u{2019}t be shown. It is still stored on this device."
                         },
                         Some(_) => div {
                             for (para, only_here) in rescue_rows(&store) {
@@ -678,6 +718,17 @@ fn rescue_viewer(store: AppStore) -> NodeHandle {
 #[cfg(test)]
 mod rescue_comparison {
     use super::*;
+
+    #[test]
+    fn a_copy_that_does_not_open_is_not_called_unsent() {
+        assert_eq!(rescue_message(2, 0), "This device kept copies of work that never reached the server (2).");
+        assert_eq!(
+            rescue_message(0, 1),
+            "This version of PlotWeb can\u{2019}t open a copy of your work stored on this device, and kept it \
+             unchanged (1). A newer version may be able to show it."
+        );
+        assert!(rescue_message(1, 1).starts_with("This device kept a copy of work that never reached the server (1). This"));
+    }
 
     /// The viewer's job is to show what the chapter is missing, not to dump text. A
     /// rescue whose every paragraph is already in the chapter has nothing to act on;

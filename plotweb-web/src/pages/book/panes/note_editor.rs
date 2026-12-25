@@ -1023,6 +1023,7 @@ where
                             "unsupported" => "Unsaved — unsupported content".to_string(),
                             "not-opened" => super::super::stall::NOT_OPENED.to_string(),
                             "not-read" => super::super::surface::NOT_READ.to_string(),
+                            "not-editable" => super::super::surface::NOT_EDITABLE.to_string(),
                             "unreadable" => super::super::surface::missing(pane).status.to_string(),
                             // The note is in the trash: its text goes with it, nothing else is
                             // written there.
