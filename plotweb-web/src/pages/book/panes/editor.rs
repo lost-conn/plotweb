@@ -392,25 +392,96 @@ where
                 }
             }
 
-            div {
-                style: "display: flex; flex: 1; overflow: hidden; position: relative;",
-                div { class: "editor-scroll",
-                    {super::super::surface::render_no_text(__scope, pane)}
-                    // Wrapper keeps the `#editor-main` id the feedback
-                    // scroll-to-text feature queries; the model-first
-                    // editor renders its text nodes inside it.
-                    div {
-                        class: "editor-content",
-                        id: "editor-main",
-                        style: {move || super::super::surface::text_style(pane.id, "")},
-                        data-surface: {pane.id.to_string()},
-                        data-mode: "scene",
-                        data-doc: {move || super::note_editor::doc_attr(state, pane)},
-                        oncontextmenu: open_spell_menu,
-                        onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
-                        Editor {
-                            editor: chapter_handle.get(),
-                            content: String::new(),
+            div { class: "editor-row",
+                div { class: "editor-text",
+                    div { class: "editor-scroll",
+                        {super::super::surface::render_no_text(__scope, pane)}
+                        // Wrapper keeps the `#editor-main` id the feedback
+                        // scroll-to-text feature queries; the model-first
+                        // editor renders its text nodes inside it.
+                        div {
+                            class: "editor-content",
+                            id: "editor-main",
+                            style: {move || super::super::surface::text_style(pane.id, "")},
+                            data-surface: {pane.id.to_string()},
+                            data-mode: "scene",
+                            data-doc: {move || super::note_editor::doc_attr(state, pane)},
+                            oncontextmenu: open_spell_menu,
+                            onclick: move || focus_editor_from_blank_click(&chapter_handle.get()),
+                            Editor {
+                                editor: chapter_handle.get(),
+                                content: String::new(),
+                            }
+                        }
+                    }
+
+                    // Under the text and only as wide as it, so the pager and the save state stay
+                    // clear of the rail. After the scroller, not in it: there it followed the
+                    // prose, and was in sight only at the end of the chapter.
+                    if store.binder.with(|b| b.is_some()) {
+                        {super::super::binder::render_children(__scope, state, store, pane)}
+                    }
+
+                    div { class: "editor-footer",
+                        div {
+                            class: "editor-word-count",
+                            {move || if crate::local_store::no_text(pane.id) {
+                                String::new()
+                            } else {
+                                let n = editor_word_count.get();
+                                format!("{n} {}", crate::binder_model::word_noun(n))
+                            }}
+                        }
+                        {super::word_goal::footer(__scope, store, pane)}
+                        if pages.get().is_some() {
+                            div { class: "columns-pager",
+                                button {
+                                    title: "Earlier columns",
+                                    aria-label: "Earlier columns",
+                                    disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
+                                    onclick: move || turn(-1),
+                                    "\u{2039}"
+                                }
+                                span {
+                                    {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
+                                }
+                                button {
+                                    title: "Later columns",
+                                    aria-label: "Later columns",
+                                    disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
+                                    onclick: move || turn(1),
+                                    "\u{203a}"
+                                }
+                            }
+                        }
+                        div {
+                            class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
+                            {move || match super::super::surface::shown_status(pane.id, save_status) {
+                                "opening" => super::super::surface::OPENING.to_string(),
+                                "not-stored" => super::super::surface::NOT_STORED.to_string(),
+                                "saving" => "Saving...".to_string(),
+                                // "Saved" has to mean the same thing everywhere. For a
+                                // cut-over book sync is how an edit reaches the server,
+                                // so with sync off, or while the server does not take it,
+                                // this save reached this device and nothing else — say so.
+                                "saved" if saved_here_only() => {
+                                    "Saved on this device".to_string()
+                                }
+                                "saved" => "Saved".to_string(),
+                                "error" => "Save failed — retry".to_string(),
+                                // Sync is stalled: rinch cannot project this document onto
+                                // the CRDT (a task list), and in a cut-over book
+                                // sync is the only thing that carries the body. Saying
+                                // "Saved" here is the lie — the text is in this tab and
+                                // nowhere else until the content comes out. See
+                                // `pages::book::stall`.
+                                "unsupported" => "Unsaved — unsupported content".to_string(),
+                                "not-opened" => super::super::stall::NOT_OPENED.to_string(),
+                                "not-read" => super::super::surface::NOT_READ.to_string(),
+                                "not-editable" => super::super::surface::NOT_EDITABLE.to_string(),
+                                "unreadable" => super::super::surface::missing(pane).status.to_string(),
+                                _ => "Unsaved".to_string(),
+                            }}
                         }
                     }
                 }
@@ -457,83 +528,6 @@ where
                             }
                         }
                     }
-                }
-            }
-
-            // Footer: word count + save state. Moved out of the topbar (task 5)
-            // into a quiet strip. The "Saved" /
-            // "Saved on this device" distinction is load-bearing for cut-over
-            // books (`saved_here_only`) and keeps its exact wording and dot.
-            //
-            // It sits in the layout column *after* the content row, not inside
-            // the scroller: placed within `.editor-scroll` it followed the prose
-            // and was pushed below the fold, so the word count and save state
-            // were only reachable by scrolling to the end of the chapter —
-            // strictly worse than the topbar it replaced.
-            if store.binder.with(|b| b.is_some()) {
-                {super::super::binder::render_children(__scope, state, store, pane)}
-            }
-
-            div { class: "editor-footer",
-                div {
-                    class: "editor-word-count",
-                    {move || if crate::local_store::no_text(pane.id) {
-                        String::new()
-                    } else {
-                        let n = editor_word_count.get();
-                        format!("{n} {}", crate::binder_model::word_noun(n))
-                    }}
-                }
-                {super::word_goal::footer(__scope, store, pane)}
-                if pages.get().is_some() {
-                    div { class: "columns-pager",
-                        button {
-                            title: "Earlier columns",
-                            aria-label: "Earlier columns",
-                            disabled: {move || pages.get().is_none_or(|(first, _)| first == 0)},
-                            onclick: move || turn(-1),
-                            "\u{2039}"
-                        }
-                        span {
-                            {move || pages.get().map(|(first, of)| crate::pages::reader_place::folio(first, 2, of)).unwrap_or_default()}
-                        }
-                        button {
-                            title: "Later columns",
-                            aria-label: "Later columns",
-                            disabled: {move || pages.get().is_none_or(|(first, of)| first + 2 >= of)},
-                            onclick: move || turn(1),
-                            "\u{203a}"
-                        }
-                    }
-                }
-                div {
-                    class: {|| format!("save-indicator {}", super::super::surface::shown_status(pane.id, save_status))},
-                    {move || match super::super::surface::shown_status(pane.id, save_status) {
-                        "opening" => super::super::surface::OPENING.to_string(),
-                        "not-stored" => super::super::surface::NOT_STORED.to_string(),
-                        "saving" => "Saving...".to_string(),
-                        // "Saved" has to mean the same thing everywhere. For a
-                        // cut-over book sync is how an edit reaches the server,
-                        // so with sync off, or while the server does not take it,
-                        // this save reached this device and nothing else — say so.
-                        "saved" if saved_here_only() => {
-                            "Saved on this device".to_string()
-                        }
-                        "saved" => "Saved".to_string(),
-                        "error" => "Save failed — retry".to_string(),
-                        // Sync is stalled: rinch cannot project this document onto
-                        // the CRDT (a task list), and in a cut-over book
-                        // sync is the only thing that carries the body. Saying
-                        // "Saved" here is the lie — the text is in this tab and
-                        // nowhere else until the content comes out. See
-                        // `pages::book::stall`.
-                        "unsupported" => "Unsaved — unsupported content".to_string(),
-                        "not-opened" => super::super::stall::NOT_OPENED.to_string(),
-                        "not-read" => super::super::surface::NOT_READ.to_string(),
-                        "not-editable" => super::super::surface::NOT_EDITABLE.to_string(),
-                        "unreadable" => super::super::surface::missing(pane).status.to_string(),
-                        _ => "Unsaved".to_string(),
-                    }}
                 }
             }
         }

@@ -1,4 +1,4 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Locator, Page } from "@playwright/test";
 import {
   createBetaLink,
   createBook,
@@ -126,3 +126,32 @@ test("a comment opened from the beta readers pane opens it, the words in sight",
   await expect(rail(page)).toBeVisible();
   await expect.poll(() => inSight(page)).toContain(30);
 });
+
+test("the rail goes to the bottom, the footer is under the text only", async ({ page }) => {
+  const box = async (at: Locator) => (await at.boundingBox())!;
+  const footer = layout(page).locator(".editor-footer");
+  await page.addInitScript(() => localStorage.setItem("editor/v1/columns", "1"));
+  await commentedScene(page, { width: 1600, height: 900 });
+  await expect(page.locator(".columns-pager")).toBeVisible();
+  const [text, was] = [await room(page), await box(footer)];
+  // Closed: right under the text, centred on it.
+  expect(was.y).toBeCloseTo(text.y + text.height, 0);
+  expect(was.x + was.width / 2).toBeCloseTo(text.x + text.width / 2, 0);
+  for (const width of [1600, 1100]) {
+    await page.setViewportSize({ width, height: 900 });
+    if (await rail(page).isHidden()) await openFeedbackSidebar(page);
+    await page.waitForTimeout(300);
+    const [r, all] = [await box(rail(page)), await box(layout(page))];
+    expect(r.y + r.height).toBeCloseTo(all.y + all.height, 0);
+    for (const part of [footer, footer.locator(".save-indicator"), footer.locator(".editor-word-count")]) {
+      const at = await box(part);
+      expect(at.x + at.width).toBeLessThanOrEqual(r.x);
+      expect(at.y + at.height).toBeLessThanOrEqual(all.y + all.height + 1);
+    }
+    await shot(page, `rail-open-${width}`);
+  }
+});
+
+async function shot(page: Page, name: string) {
+  if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/${name}.png` });
+}

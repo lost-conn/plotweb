@@ -523,8 +523,13 @@ pub const EDITOR_CSS: &str = r#"
     text-indent: 0;
 }
 
+/* The text, with what is said under it, and the feedback rail beside both, to the bottom. */
+.editor-row { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.editor-text { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+
 .editor-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     background: var(--rinch-color-body);
@@ -696,12 +701,7 @@ pub const EDITOR_CSS: &str = r#"
     border-radius: 2px;
 }
 
-/* Word count + save state (task 5): a quiet strip under the prose, inside
-   `.editor-scroll` so it scrolls with the page rather than pinning itself over
-   the text — the mockup's version is `position: absolute` over the canvas,
-   but this editor's content can be taller than the viewport (unlike the
-   mockup's static sample), so an overlaid footer would sit on top of prose
-   rather than below it. */
+/* Word count and save state: a quiet strip under the prose, as wide as it. */
 /* `width: 100%` matters: as a flex item this box otherwise shrinks to its
    content, so `max-width` never binds and the two readings huddle together
    mid-column instead of sitting at the ends of the measure they annotate. */
